@@ -50,25 +50,20 @@ pub struct AccountRelayListStatus {
 
 impl AccountRelayListStatus {
     pub fn empty() -> Self {
+        let empty = |kind| AccountRelayListState {
+            kind,
+            created_at: 0,
+            relays: Vec::new(),
+            read_relays: Vec::new(),
+            write_relays: Vec::new(),
+        };
         let mut status = Self {
             complete: false,
             missing: Vec::new(),
             default_relays: Vec::new(),
             bootstrap_relays: Vec::new(),
-            nip65: AccountRelayListState {
-                kind: KIND_NIP65_RELAY_LIST,
-                created_at: 0,
-                relays: Vec::new(),
-                read_relays: Vec::new(),
-                write_relays: Vec::new(),
-            },
-            inbox: AccountRelayListState {
-                kind: KIND_MARMOT_INBOX_RELAY_LIST,
-                created_at: 0,
-                relays: Vec::new(),
-                read_relays: Vec::new(),
-                write_relays: Vec::new(),
-            },
+            nip65: empty(KIND_NIP65_RELAY_LIST),
+            inbox: empty(KIND_MARMOT_INBOX_RELAY_LIST),
         };
         status.refresh();
         status
@@ -1265,24 +1260,12 @@ fn rank_founding_candidates<'a>(
     checks: &mut KeyPackageChecks<'_, '_>,
     fence: Option<FencedLookup<'_>>,
 ) -> Result<RankedFoundingSelection<'a>, (DirectoryError, Option<KeyPackageRecoveryTarget>)> {
-    let SlotCandidates {
+    let RankedSelection {
         mut candidates,
-        newest_rejection,
         rejected_future,
         legacy_slots,
-        unread_publication,
-    } = slot_candidates(account_id_hex, records, freshness, checks, fence);
-    if unread_publication {
-        return Err((
-            DirectoryError::DirectoryLookupIncomplete(account_id_hex.to_owned()),
-            None,
-        ));
-    }
-    if candidates.is_empty()
-        && let Some((rejected, error)) = newest_rejection
-    {
-        return Err((error, Some(rejected)));
-    }
+    } = slot_candidates(account_id_hex, records, freshness, checks, fence)
+        .into_selection(account_id_hex)?;
     candidates.sort_by(|a, b| {
         let (a_checked, b_checked) = (checks.get(a), checks.get(b));
         let a_stale = !freshness.is_fresh_key_package(a.record.event.created_at);
@@ -1403,17 +1386,6 @@ pub(crate) fn recover_founding_package_targets(
         &mut KeyPackageChecks::Recovery(memo),
         fence,
     )?;
-    if ranked.kept.is_empty() {
-        return Ok((Vec::new(), ranked.rejected_future));
-    }
-    let mut seen_event_ids = BTreeSet::new();
-    let mut targets = Vec::new();
-    let mut push_target = |candidate: &Candidate<'_>| {
-        if seen_event_ids.insert(candidate.record.event.id.clone()) {
-            targets.push(lookup_target(candidate.record));
-        }
-    };
-
     // Cover every allowed-suite candidate (including valid stale fallback
     // packages needed when another suite is only present on a subset of
     // devices) for the overall top `wanted` logical devices.
@@ -1424,17 +1396,21 @@ pub(crate) fn recover_founding_package_targets(
         if overall_has_fresh && !meta.fresh {
             continue;
         }
-        overall_devices.insert(meta.logical_device_key.clone());
+        overall_devices.insert(meta.logical_device_key.as_str());
         if overall_devices.len() >= overall_cap {
             break;
         }
     }
-    for (candidate, meta) in &ranked.kept {
-        if overall_devices.contains(&meta.logical_device_key) {
-            push_target(candidate);
-        }
-    }
-
+    let mut seen_event_ids = BTreeSet::new();
+    let targets = ranked
+        .kept
+        .iter()
+        .filter(|(candidate, meta)| {
+            overall_devices.contains(meta.logical_device_key.as_str())
+                && seen_event_ids.insert(candidate.record.event.id.as_str())
+        })
+        .map(|(candidate, _)| lookup_target(candidate.record))
+        .collect();
     Ok((targets, ranked.rejected_future))
 }
 
@@ -1519,27 +1495,12 @@ fn rank_key_packages<'a>(
     fence: Option<FencedLookup<'_>>,
     dedup: LogicalDeviceDeduplication,
 ) -> Result<RankedSelection<'a>, (DirectoryError, Option<KeyPackageRecoveryTarget>)> {
-    let SlotCandidates {
+    let RankedSelection {
         mut candidates,
-        newest_rejection,
         rejected_future,
         legacy_slots,
-        unread_publication,
-    } = slot_candidates(account_id_hex, records, freshness, checks, fence);
-    // Finding no candidate, by rejection or by absence, describes the
-    // account's packages only when the lookup accounted for every
-    // publication the journal keeps.
-    if unread_publication {
-        return Err((
-            DirectoryError::DirectoryLookupIncomplete(account_id_hex.to_owned()),
-            None,
-        ));
-    }
-    if candidates.is_empty()
-        && let Some((rejected, error)) = newest_rejection
-    {
-        return Err((error, Some(rejected)));
-    }
+    } = slot_candidates(account_id_hex, records, freshness, checks, fence)
+        .into_selection(account_id_hex)?;
     candidates.sort_by(|a, b| {
         let (a_checked, b_checked) = (checks.get(a), checks.get(b));
         a_checked
@@ -1606,6 +1567,33 @@ struct SlotCandidates<'a> {
     unread_publication: bool,
 }
 
+impl<'a> SlotCandidates<'a> {
+    fn into_selection(
+        self,
+        account_id_hex: &str,
+    ) -> Result<RankedSelection<'a>, (DirectoryError, Option<KeyPackageRecoveryTarget>)> {
+        // Finding no candidate, by rejection or by absence, describes the
+        // account's packages only when the lookup accounted for every
+        // publication the journal keeps.
+        if self.unread_publication {
+            return Err((
+                DirectoryError::DirectoryLookupIncomplete(account_id_hex.to_owned()),
+                None,
+            ));
+        }
+        if self.candidates.is_empty()
+            && let Some((rejected, error)) = self.newest_rejection
+        {
+            return Err((error, Some(rejected)));
+        }
+        Ok(RankedSelection {
+            candidates: self.candidates,
+            rejected_future: self.rejected_future,
+            legacy_slots: self.legacy_slots,
+        })
+    }
+}
+
 fn lookup_target(record: &RelayEventRecord) -> KeyPackageRecoveryTarget {
     KeyPackageRecoveryTarget {
         event_id: record.event.id.clone(),
@@ -1640,7 +1628,7 @@ fn slot_candidates<'a>(
             continue;
         }
         let slot = record.event.tag_value("d").unwrap_or_default();
-        if !slot.is_empty() && !slots.insert(slot.to_owned()) {
+        if !slot.is_empty() && !slots.insert(slot) {
             continue;
         }
         if package_is_deleted(
@@ -2380,19 +2368,10 @@ pub(crate) fn barrier_allows(
                 || (created_at == barrier.event_created_at
                     && event_id < barrier.event_id_hex.as_str())
         }
-        PublicKeyPackageBarrierKind::Deletion => {
-            if barrier
-                .deleted_event_id
-                .as_deref()
-                .is_some_and(|deleted| deleted.eq_ignore_ascii_case(event_id))
-            {
-                return false;
-            }
-            if barrier.deleted_event_id.is_some() {
-                return true;
-            }
-            created_at > barrier.event_created_at
-        }
+        PublicKeyPackageBarrierKind::Deletion => match &barrier.deleted_event_id {
+            Some(deleted) => !deleted.eq_ignore_ascii_case(event_id),
+            None => created_at > barrier.event_created_at,
+        },
         PublicKeyPackageBarrierKind::ExactDeletion => created_at > barrier.observed_at,
     }
 }
@@ -2543,23 +2522,19 @@ pub(super) fn cache_watermarks_allow(
     freshness: DirectoryFreshness,
 ) -> bool {
     let future_skew_secs = freshness.max_created_at.saturating_sub(freshness.now);
-    evidence.watermark.as_ref().is_none_or(|barrier| {
-        watermark_allows(
-            event_id,
-            created_at,
-            freshness.now,
-            future_skew_secs,
-            barrier,
-        )
-    }) && evidence.global_eviction.as_ref().is_none_or(|barrier| {
-        watermark_allows(
-            event_id,
-            created_at,
-            freshness.now,
-            future_skew_secs,
-            barrier,
-        )
-    })
+    evidence
+        .watermark
+        .iter()
+        .chain(&evidence.global_eviction)
+        .all(|barrier| {
+            watermark_allows(
+                event_id,
+                created_at,
+                freshness.now,
+                future_skew_secs,
+                barrier,
+            )
+        })
 }
 
 /// Whether the shared journal permits a KeyPackage to remain cached.
@@ -2631,6 +2606,8 @@ pub(crate) fn evidence_allows_fetched_key_package(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::fixtures::{engine_builder, publication, relay_record, sign_package};
+    use cgka_traits::CgkaEngine as _;
     use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
 
     fn package(account: &str, slot: &str, id: &str, created_at: u64) -> RelayEventRecord {
@@ -2816,60 +2793,21 @@ mod tests {
         )
         .unwrap();
         let deletions = [deletion];
+        let deleted = |slot: &str, suite, created_at| {
+            derived_secondary_is_deleted(&account, slot, suite, created_at, &deletions)
+        };
 
         // Primary deletion covers derived secondary up to deletion timestamp.
-        assert!(derived_secondary_is_deleted(
-            &account,
-            &secondary_hex,
-            pq_suite,
-            100,
-            &deletions
-        ));
-        assert!(derived_secondary_is_deleted(
-            &account,
-            &secondary_hex,
-            pq_suite,
-            90,
-            &deletions
-        ));
+        assert!(deleted(&secondary_hex, pq_suite, 100,));
+        assert!(deleted(&secondary_hex, pq_suite, 90,));
         // Newer secondary publication survives.
-        assert!(!derived_secondary_is_deleted(
-            &account,
-            &secondary_hex,
-            pq_suite,
-            101,
-            &deletions
-        ));
+        assert!(!deleted(&secondary_hex, pq_suite, 101,));
         // Wrong ciphersuite does not derive to the same slot; 0x0001 never derives.
-        assert!(!derived_secondary_is_deleted(
-            &account,
-            &secondary_hex,
-            other_suite,
-            90,
-            &deletions
-        ));
-        assert!(!derived_secondary_is_deleted(
-            &account,
-            &secondary_hex,
-            DEFAULT_CIPHERSUITE_ID,
-            90,
-            &deletions
-        ));
+        assert!(!deleted(&secondary_hex, other_suite, 90,));
+        assert!(!deleted(&secondary_hex, DEFAULT_CIPHERSUITE_ID, 90,));
         // Non-canonical (uppercase or wrong-length) or unrelated slot is unaffected.
-        assert!(!derived_secondary_is_deleted(
-            &account,
-            &secondary_hex.to_ascii_uppercase(),
-            pq_suite,
-            90,
-            &deletions
-        ));
-        assert!(!derived_secondary_is_deleted(
-            &account,
-            &unrelated_hex,
-            pq_suite,
-            90,
-            &deletions
-        ));
+        assert!(!deleted(&secondary_hex.to_ascii_uppercase(), pq_suite, 90,));
+        assert!(!deleted(&unrelated_hex, pq_suite, 90,));
     }
 
     #[test]
@@ -2924,34 +2862,9 @@ mod tests {
 
     #[test]
     fn select_fenced_founding_candidates_prefers_fresh_last_resort_over_stale_single_use() {
-        use cgka_traits::CgkaEngine as _;
-        use nostr::prelude::Timestamp as NostrTimestamp;
-        use std::sync::Arc;
-        use transport_nostr_adapter::NostrKeyPackagePublication;
-
-        struct TestProofSigner(Keys);
-        impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for TestProofSigner {
-            fn sign_account_identity_proof(
-                &self,
-                request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
-            ) -> Result<[u8; 64], String> {
-                let event = request
-                    .proof_event()
-                    .and_then(|event| event.finalize(&self.0).map_err(|err| err.to_string()))?;
-                request.signature_from_signed_event(event)
-            }
-        }
-
         let keys = Keys::generate();
         let account = keys.public_key().to_hex();
-        let mut engine = cgka_engine::EngineBuilder::new(
-            storage_sqlite::SqliteAccountStorage::in_memory().unwrap(),
-        )
-        .identity(hex::decode(&account).unwrap())
-        .account_identity_proof_signer(Arc::new(TestProofSigner(keys.clone())))
-        .peeler(Box::new(transport_nostr_peeler::NostrMlsPeeler::default()))
-        .build()
-        .unwrap();
+        let mut engine = engine_builder(&keys).build().unwrap();
 
         let now = 1_700_000_000u64;
         let fresh_ts = now - 60;
@@ -2975,62 +2888,19 @@ mod tests {
         .with_protocol_profile(ProtocolProfile::Current);
         let fresh_last_resort = engine.fresh_key_package().unwrap();
 
-        let make_signed_kp =
-            |key_package: cgka_traits::engine::KeyPackage, slot: &str, created_at| {
-                let metadata = cgka_engine::key_package_metadata(&key_package).unwrap();
-                let unsigned = NostrKeyPackagePublication {
-                    client_name: None,
-                    account_id: cgka_traits::MemberId::new(hex::decode(&account).unwrap()),
-                    key_package,
-                    key_package_slot_id: slot.to_owned(),
-                    key_package_ref: metadata.key_package_ref_hex,
-                    mls_ciphersuite: format!("0x{:04x}", metadata.ciphersuite),
-                    mls_extensions: metadata
-                        .mls_extensions
-                        .iter()
-                        .map(|id| format!("0x{id:04x}"))
-                        .collect(),
-                    mls_proposals: metadata
-                        .mls_proposals
-                        .iter()
-                        .map(|id| format!("0x{id:04x}"))
-                        .collect(),
-                    app_components: metadata
-                        .app_components
-                        .iter()
-                        .filter(|id| {
-                            **id >= cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START
-                        })
-                        .map(|id| format!("0x{id:04x}"))
-                        .collect(),
-                    publish_endpoints: vec![cgka_traits::TransportEndpoint(
-                        "wss://relay.example".into(),
-                    )],
-                }
-                .to_event_at(created_at)
-                .unwrap();
-                let tags = unsigned
-                    .tags
-                    .iter()
-                    .map(|tag| Tag::parse(tag.iter().map(String::as_str)).unwrap())
-                    .collect::<Vec<_>>();
-                let signed =
-                    EventBuilder::new(Kind::from(KIND_MARMOT_KEY_PACKAGE as u16), unsigned.content)
-                        .tags(tags)
-                        .custom_created_at(NostrTimestamp::from_secs(created_at))
-                        .finalize(&keys)
-                        .unwrap();
-                RelayEventRecord {
-                    endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-                    event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
-                }
-            };
-
         let fresh_slot = hex::encode([0x22u8; 32]);
         let stale_slot = hex::encode([0x33u8; 32]);
         let records = vec![
-            make_signed_kp(stale_single_use, &stale_slot, stale_ts),
-            make_signed_kp(fresh_last_resort.clone(), &fresh_slot, fresh_ts),
+            relay_record(&sign_package(
+                &keys,
+                publication(&keys, stale_single_use, &stale_slot),
+                stale_ts,
+            )),
+            relay_record(&sign_package(
+                &keys,
+                publication(&keys, fresh_last_resort.clone(), &fresh_slot),
+                fresh_ts,
+            )),
         ];
         let freshness = DirectoryFreshness::at(now, std::time::Duration::from_secs(300));
 
@@ -3051,25 +2921,57 @@ mod tests {
         );
     }
 
+    fn memoized_package(
+        memo: &mut KeyPackageValidation<'_>,
+        keys: &Keys,
+        slot: &str,
+        created_at: u64,
+        tag: u8,
+        configure: impl FnOnce(&mut CheckedKeyPackage),
+    ) -> RelayEventRecord {
+        let signed = EventBuilder::new(Kind::from(KIND_MARMOT_KEY_PACKAGE as u16), "")
+            .tags([Tag::parse(["d", slot]).unwrap()])
+            .custom_created_at(nostr::prelude::Timestamp::from_secs(created_at))
+            .finalize(keys)
+            .unwrap();
+        let record = relay_record(&signed);
+        let mut checked = CheckedKeyPackage {
+            fetched: FetchedKeyPackage {
+                account_id_hex: keys.public_key().to_hex(),
+                key_package: KeyPackage::new(vec![tag; 32])
+                    .with_protocol_profile(ProtocolProfile::Current),
+                key_package_id: slot.to_owned(),
+                key_package_ref_hex: hex::encode([tag; 32]),
+                key_package_event_id: record.event.id.clone(),
+                created_at,
+                source_relays: vec!["wss://relay.example".to_owned()],
+                relay_lists: AccountRelayListStatus::empty(),
+            },
+            last_resort: false,
+            ciphersuite: DEFAULT_CIPHERSUITE_ID,
+            advertised_ciphersuites: vec![DEFAULT_CIPHERSUITE_ID],
+            carries_v2: true,
+            carries_v3: false,
+            signature_key: vec![0x77; 32],
+            key_package_ref: vec![tag; 32],
+            lifetime: 0..u64::MAX,
+        };
+        configure(&mut checked);
+        memo.checked.insert(
+            record.event.id.clone(),
+            MemoEntry {
+                event: record.event.clone(),
+                checked,
+            },
+        );
+        record
+    }
+
     #[test]
     fn recover_founding_package_targets_preserves_all_suite_candidates_for_selected_devices() {
-        use nostr::prelude::Timestamp as NostrTimestamp;
-
         let keys = Keys::generate();
         let account = keys.public_key().to_hex();
         let pq_suite: u16 = 0x0020;
-
-        let make_signed_kp_record = |slot: &str, created_at: u64| {
-            let signed = EventBuilder::new(Kind::from(KIND_MARMOT_KEY_PACKAGE as u16), "")
-                .tags([Tag::parse(["d", slot]).unwrap()])
-                .custom_created_at(NostrTimestamp::from_secs(created_at))
-                .finalize(&keys)
-                .unwrap();
-            RelayEventRecord {
-                endpoints: vec![TransportEndpoint("wss://relay.example".into())],
-                event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
-            }
-        };
 
         let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
         let fresh_ts_a = now - 60;
@@ -3091,39 +2993,11 @@ mod tests {
                                ciphersuite: u16,
                                advertised_ciphersuites: Vec<u16>,
                                tag: u8| {
-            let record = make_signed_kp_record(slot, created_at);
-            let key_package_ref = vec![tag; 32];
-            memo.checked.insert(
-                record.event.id.clone(),
-                MemoEntry {
-                    event: record.event.clone(),
-                    checked: CheckedKeyPackage {
-                        fetched: FetchedKeyPackage {
-                            account_id_hex: account.clone(),
-                            key_package: KeyPackage {
-                                bytes: vec![tag; 32],
-                                source: None,
-                                protocol_profile: ProtocolProfile::Current,
-                            },
-                            key_package_id: slot.to_owned(),
-                            key_package_ref_hex: hex::encode(&key_package_ref),
-                            key_package_event_id: record.event.id.clone(),
-                            created_at,
-                            source_relays: vec!["wss://relay.example".to_owned()],
-                            relay_lists: AccountRelayListStatus::empty(),
-                        },
-                        last_resort: false,
-                        ciphersuite,
-                        advertised_ciphersuites,
-                        carries_v2: true,
-                        carries_v3: false,
-                        signature_key: vec![tag + 0x10; 32],
-                        key_package_ref,
-                        lifetime: 0..u64::MAX,
-                    },
-                },
-            );
-            record
+            memoized_package(&mut memo, &keys, slot, created_at, tag, |checked| {
+                checked.ciphersuite = ciphersuite;
+                checked.advertised_ciphersuites = advertised_ciphersuites;
+                checked.signature_key.fill(tag + 0x10);
+            })
         };
 
         // Feed stale records first to exercise ranking + cross-suite device linking:
@@ -3194,8 +3068,6 @@ mod tests {
 
     #[test]
     fn founding_ranking_treats_one_signing_key_in_two_slots_as_one_device() {
-        use nostr::prelude::Timestamp as NostrTimestamp;
-
         let keys = Keys::generate();
         let account = keys.public_key().to_hex();
         let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
@@ -3204,46 +3076,9 @@ mod tests {
         // The same device's signing key, published V2-only in one slot and
         // dual-proof in another.
         let mut insert = |slot: &str, created_at: u64, carries_v3: bool, tag: u8| {
-            let signed = EventBuilder::new(Kind::from(KIND_MARMOT_KEY_PACKAGE as u16), "")
-                .tags([Tag::parse(["d", slot]).unwrap()])
-                .custom_created_at(NostrTimestamp::from_secs(created_at))
-                .finalize(&keys)
-                .unwrap();
-            let record = RelayEventRecord {
-                endpoints: vec![TransportEndpoint("wss://relay.example".into())],
-                event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
-            };
-            memo.checked.insert(
-                record.event.id.clone(),
-                MemoEntry {
-                    event: record.event.clone(),
-                    checked: CheckedKeyPackage {
-                        fetched: FetchedKeyPackage {
-                            account_id_hex: account.clone(),
-                            key_package: KeyPackage {
-                                bytes: vec![tag; 32],
-                                source: None,
-                                protocol_profile: ProtocolProfile::Current,
-                            },
-                            key_package_id: slot.to_owned(),
-                            key_package_ref_hex: hex::encode([tag; 32]),
-                            key_package_event_id: record.event.id.clone(),
-                            created_at,
-                            source_relays: vec!["wss://relay.example".to_owned()],
-                            relay_lists: AccountRelayListStatus::empty(),
-                        },
-                        last_resort: false,
-                        ciphersuite: DEFAULT_CIPHERSUITE_ID,
-                        advertised_ciphersuites: vec![DEFAULT_CIPHERSUITE_ID],
-                        carries_v2: true,
-                        carries_v3,
-                        signature_key: vec![0x77; 32],
-                        key_package_ref: vec![tag; 32],
-                        lifetime: 0..u64::MAX,
-                    },
-                },
-            );
-            record
+            memoized_package(&mut memo, &keys, slot, created_at, tag, |checked| {
+                checked.carries_v3 = carries_v3
+            })
         };
         let records = vec![
             insert(&hex::encode([0x51_u8; 32]), now - 60, false, 0x51),
@@ -3269,24 +3104,6 @@ mod tests {
 
     #[test]
     fn select_key_packages_enforces_0x8014_newest_slot_and_fail_closed_anti_downgrade() {
-        use cgka_traits::CgkaEngine as _;
-        use nostr::prelude::Timestamp as NostrTimestamp;
-        use std::sync::Arc;
-        use transport_nostr_adapter::NostrKeyPackagePublication;
-
-        struct TestProofSigner(Keys);
-        impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for TestProofSigner {
-            fn sign_account_identity_proof(
-                &self,
-                request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
-            ) -> Result<[u8; 64], String> {
-                let event = request
-                    .proof_event()
-                    .and_then(|event| event.finalize(&self.0).map_err(|err| err.to_string()))?;
-                request.signature_from_signed_event(event)
-            }
-        }
-
         let keys = Keys::generate();
         let account = keys.public_key().to_hex();
         let slot = hex::encode([0x71_u8; 32]);
@@ -3294,75 +3111,25 @@ mod tests {
         let freshness = DirectoryFreshness::at(now, std::time::Duration::from_secs(300));
 
         let build_kp = |with_0x8014: bool| {
-            let store = storage_sqlite::SqliteAccountStorage::in_memory().unwrap();
             let mut supported: Vec<u16> = cgka_traits::app_components::default_group_components()
                 .into_iter()
                 .collect();
             if with_0x8014 {
                 supported.push(cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
             }
-            let mut engine = cgka_engine::EngineBuilder::new(store)
-                .identity(keys.public_key().to_bytes().to_vec())
-                .peeler(Box::new(transport_nostr_peeler::NostrMlsPeeler::default()))
-                .account_identity_proof_signer(Arc::new(TestProofSigner(keys.clone())))
+            let mut engine = engine_builder(&keys)
                 .supported_app_components(supported)
                 .build()
                 .unwrap();
             engine.fresh_key_package().unwrap()
         };
 
-        let sign_kp = |kp: KeyPackage, created_at: u64, strip_0x8014_tag: bool| {
-            let metadata = key_package_metadata(&kp).unwrap();
-            let mut app_components: Vec<String> = metadata
-                .app_components
-                .iter()
-                .filter(|id| **id >= PRIVATE_USE_APP_COMPONENT_ID_START)
-                .map(|id| format!("0x{id:04x}"))
-                .collect();
+        let sign_kp = |kp, created_at, strip_0x8014_tag| {
+            let mut package = publication(&keys, kp, &slot);
             if strip_0x8014_tag {
-                app_components.retain(|tag| tag != "0x8014");
+                package.app_components.retain(|tag| tag != "0x8014");
             }
-            let unsigned = NostrKeyPackagePublication {
-                client_name: None,
-                account_id: cgka_traits::MemberId::new(hex::decode(&account).unwrap()),
-                key_package: kp,
-                key_package_slot_id: slot.clone(),
-                key_package_ref: metadata.key_package_ref_hex,
-                mls_ciphersuite: format!("0x{:04x}", metadata.ciphersuite),
-                mls_extensions: metadata
-                    .mls_extensions
-                    .iter()
-                    .map(|id| format!("0x{id:04x}"))
-                    .collect(),
-                mls_proposals: metadata
-                    .mls_proposals
-                    .iter()
-                    .map(|id| format!("0x{id:04x}"))
-                    .collect(),
-                app_components,
-                publish_endpoints: vec![TransportEndpoint("wss://relay.example".into())],
-            }
-            .to_event_at(created_at)
-            .unwrap();
-            let signed = EventBuilder::new(
-                Kind::from(KIND_MARMOT_KEY_PACKAGE as u16),
-                unsigned.content.clone(),
-            )
-            .tags(
-                unsigned
-                    .tags
-                    .into_iter()
-                    .map(Tag::parse)
-                    .collect::<Result<Vec<_>, _>>()
-                    .unwrap(),
-            )
-            .custom_created_at(NostrTimestamp::from_secs(created_at))
-            .finalize(&keys)
-            .unwrap();
-            RelayEventRecord {
-                endpoints: vec![TransportEndpoint("wss://relay.example".into())],
-                event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
-            }
+            relay_record(&sign_package(&keys, package, created_at))
         };
 
         let kp_legacy = build_kp(false);
@@ -3382,14 +3149,15 @@ mod tests {
 
         // 1. Newer valid 0x8014 candidate in the slot supersedes an older non-0x8014 candidate.
         let old_record = sign_kp(kp_legacy.clone(), now - 120, false);
-        let new_pq_record = sign_kp(kp_pq.clone(), now - 30, false);
-        let selected = select_key_packages_from_records(
-            &account,
-            &[old_record.clone(), new_pq_record.clone()],
-            freshness,
-            None,
-        )
-        .unwrap();
+        let select = |newer| {
+            select_key_packages_from_records(
+                &account,
+                &[old_record.clone(), newer],
+                freshness,
+                None,
+            )
+        };
+        let selected = select(sign_kp(kp_pq.clone(), now - 30, false)).unwrap();
         assert_eq!(selected.value.len(), 1);
         assert_eq!(selected.value[0].key_package.bytes, kp_pq.bytes);
         assert!(
@@ -3401,64 +3169,13 @@ mod tests {
 
         // 2. Downgraded tag (0x8014 stripped from app_components tag) or malformed 0x8014
         //    newer candidate fails closed and NEVER falls back to the older non-0x8014 candidate.
-        let downgraded_tag_record = sign_kp(kp_pq.clone(), now - 10, true);
-        assert!(
-            select_key_packages_from_records(
-                &account,
-                &[old_record.clone(), downgraded_tag_record],
-                freshness,
-                None,
-            )
-            .is_err()
-        );
+        assert!(select(sign_kp(kp_pq, now - 10, true)).is_err());
 
-        let mut app_components_with_0x8014: Vec<String> = key_package_metadata(&kp_legacy)
-            .unwrap()
-            .app_components
-            .iter()
-            .filter(|id| **id >= PRIVATE_USE_APP_COMPONENT_ID_START)
-            .map(|id| format!("0x{id:04x}"))
-            .collect();
-        app_components_with_0x8014.push("0x8014".to_owned());
-        let missing_ext_0x8014_record = {
-            // Reuse a single event's content and matching `i` KeyPackageRef tag,
-            // changing only `app_components` to claim `0x8014` without carrying the ext.
-            let legacy_event = sign_kp(kp_legacy, now - 8, false).event;
-            let mut tags: Vec<Vec<String>> = legacy_event
-                .tags
-                .into_iter()
-                .filter(|tag| tag.first().map(String::as_str) != Some("app_components"))
-                .collect();
-            let mut ac_tag = vec!["app_components".to_owned()];
-            ac_tag.extend(app_components_with_0x8014);
-            tags.push(ac_tag);
-            let signed = EventBuilder::new(
-                Kind::from(KIND_MARMOT_KEY_PACKAGE as u16),
-                legacy_event.content,
-            )
-            .tags(
-                tags.into_iter()
-                    .map(Tag::parse)
-                    .collect::<Result<Vec<_>, _>>()
-                    .unwrap(),
-            )
-            .custom_created_at(NostrTimestamp::from_secs(now - 8))
-            .finalize(&keys)
-            .unwrap();
-            RelayEventRecord {
-                endpoints: vec![TransportEndpoint("wss://relay.example".into())],
-                event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
-            }
-        };
-        assert!(
-            select_key_packages_from_records(
-                &account,
-                &[old_record, missing_ext_0x8014_record],
-                freshness,
-                None,
-            )
-            .is_err()
-        );
+        // Reuse a single event's content and matching `i` KeyPackageRef tag,
+        // changing only `app_components` to claim `0x8014` without carrying the ext.
+        let mut missing_ext = publication(&keys, kp_legacy, &slot);
+        missing_ext.app_components.push("0x8014".to_owned());
+        assert!(select(relay_record(&sign_package(&keys, missing_ext, now - 8))).is_err());
         // Validly MLS-signed 0x8014 ML-KEM-768 modulus-violation anti-downgrade coverage
         // lives in `crates/marmot-app/src/tests/pq_welcome.rs`.
     }

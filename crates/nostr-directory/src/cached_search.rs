@@ -117,27 +117,16 @@ fn cached_results(
         if let Some(profile) = &mut record.profile {
             profile.source_relays.clear();
         }
-        let Some(found) = user_record_match(&record, query) else {
+        let Some(mut result) = user_record_match(record, query, OFF_GRAPH_SEARCH_RADIUS) else {
             continue;
         };
-        let is_followed_by_searcher = follows.contains(&record.account_id_hex);
-        let radius = if record.account_id_hex == searcher {
-            0
-        } else if is_followed_by_searcher {
-            1
-        } else {
-            OFF_GRAPH_SEARCH_RADIUS
-        };
-        results.push(UserDirectorySearchResult {
-            account_id_hex: record.account_id_hex,
-            npub: record.npub,
-            radius,
-            is_followed_by_searcher,
-            matched_field: found.field,
-            match_quality: found.quality,
-            provider_rank: None,
-            profile: record.profile,
-        });
+        result.is_followed_by_searcher = follows.contains(&result.account_id_hex);
+        if result.account_id_hex == searcher {
+            result.radius = 0;
+        } else if result.is_followed_by_searcher {
+            result.radius = 1;
+        }
+        results.push(result);
     }
     sort_user_search_results(&mut results);
     Ok(results)

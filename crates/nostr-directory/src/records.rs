@@ -618,47 +618,35 @@ pub enum MatchedField {
     Pubkey,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct UserRecordMatch {
-    pub(crate) field: MatchedField,
-    pub(crate) quality: MatchQuality,
-}
-
-impl UserRecordMatch {
-    /// Ranking key: quality first, then which field matched. Sorting by this
-    /// orders best match first.
-    pub(crate) fn rank(&self) -> (MatchQuality, MatchedField) {
-        (self.quality, self.field)
-    }
-}
-
 pub(crate) fn user_record_match(
-    record: &UserDirectoryRecord,
+    record: UserDirectoryRecord,
     query: &str,
-) -> Option<UserRecordMatch> {
-    let mut candidates = vec![
-        (MatchedField::Npub, record.npub.as_str()),
-        (MatchedField::Pubkey, record.account_id_hex.as_str()),
+    radius: u8,
+) -> Option<UserDirectorySearchResult> {
+    let profile = record.profile.as_ref();
+    let candidates = [
+        (MatchedField::Npub, Some(record.npub.as_str())),
+        (MatchedField::Pubkey, Some(record.account_id_hex.as_str())),
+        (MatchedField::Name, profile.and_then(|p| p.name.as_deref())),
+        (
+            MatchedField::Nip05,
+            profile.and_then(|p| p.nip05.as_deref()),
+        ),
+        (
+            MatchedField::DisplayName,
+            profile.and_then(|p| p.display_name.as_deref()),
+        ),
+        (
+            MatchedField::About,
+            profile.and_then(|p| p.about.as_deref()),
+        ),
     ];
-    if let Some(profile) = &record.profile {
-        if let Some(name) = profile.name.as_deref() {
-            candidates.push((MatchedField::Name, name));
-        }
-        if let Some(nip05) = profile.nip05.as_deref() {
-            candidates.push((MatchedField::Nip05, nip05));
-        }
-        if let Some(display_name) = profile.display_name.as_deref() {
-            candidates.push((MatchedField::DisplayName, display_name));
-        }
-        if let Some(about) = profile.about.as_deref() {
-            candidates.push((MatchedField::About, about));
-        }
-    }
-
-    candidates
+    // Ranking key: quality first, then which field matched. Sorting by this
+    // orders best match first.
+    let (match_quality, matched_field) = candidates
         .into_iter()
         .filter_map(|(field, value)| {
-            let value = value.to_lowercase();
+            let value = value?.to_lowercase();
             let quality = if value == query {
                 MatchQuality::Exact
             } else if value.starts_with(query) {
@@ -668,9 +656,19 @@ pub(crate) fn user_record_match(
             } else {
                 return None;
             };
-            Some(UserRecordMatch { field, quality })
+            Some((quality, field))
         })
-        .min_by_key(UserRecordMatch::rank)
+        .min()?;
+    Some(UserDirectorySearchResult {
+        is_followed_by_searcher: false,
+        account_id_hex: record.account_id_hex,
+        npub: record.npub,
+        radius,
+        matched_field,
+        match_quality,
+        provider_rank: None,
+        profile: record.profile,
+    })
 }
 
 pub fn profile_content_json(profile: &UserProfileMetadata) -> serde_json::Value {
@@ -680,39 +678,18 @@ pub fn profile_content_json(profile: &UserProfileMetadata) -> serde_json::Value 
             value.insert(key.clone(), extra_value.clone());
         }
     }
-    if let Some(name) = profile.name.as_ref().filter(|value| !value.is_empty()) {
-        value.insert("name".to_owned(), serde_json::Value::String(name.clone()));
-    }
-    if let Some(display_name) = profile
-        .display_name
-        .as_ref()
-        .filter(|value| !value.is_empty())
-    {
-        value.insert(
-            "display_name".to_owned(),
-            serde_json::Value::String(display_name.clone()),
-        );
-    }
-    if let Some(about) = profile.about.as_ref().filter(|value| !value.is_empty()) {
-        value.insert("about".to_owned(), serde_json::Value::String(about.clone()));
-    }
-    if let Some(picture) = profile.picture.as_ref().filter(|value| !value.is_empty()) {
-        value.insert(
-            "picture".to_owned(),
-            serde_json::Value::String(picture.clone()),
-        );
-    }
-    if let Some(banner) = profile.banner.as_ref().filter(|value| !value.is_empty()) {
-        value.insert(
-            "banner".to_owned(),
-            serde_json::Value::String(banner.clone()),
-        );
-    }
-    if let Some(nip05) = profile.nip05.as_ref().filter(|value| !value.is_empty()) {
-        value.insert("nip05".to_owned(), serde_json::Value::String(nip05.clone()));
-    }
-    if let Some(lud16) = profile.lud16.as_ref().filter(|value| !value.is_empty()) {
-        value.insert("lud16".to_owned(), serde_json::Value::String(lud16.clone()));
+    for (key, field) in [
+        ("name", &profile.name),
+        ("display_name", &profile.display_name),
+        ("about", &profile.about),
+        ("picture", &profile.picture),
+        ("banner", &profile.banner),
+        ("nip05", &profile.nip05),
+        ("lud16", &profile.lud16),
+    ] {
+        if let Some(text) = field.as_ref().filter(|text| !text.is_empty()) {
+            value.insert(key.to_owned(), serde_json::Value::String(text.clone()));
+        }
     }
     serde_json::Value::Object(value)
 }
@@ -1046,40 +1023,27 @@ mod tests {
             MAX_EXTRA_PROFILE_KEY_BYTES
         ));
 
-        let quotes_at_limit = "\"".repeat(2047);
-        let quotes_over = "\"".repeat(2048);
-        assert!(compact_json_within_budget(
-            &quotes_at_limit,
-            MAX_EXTRA_PROFILE_VALUE_BYTES
-        ));
-        assert!(!compact_json_within_budget(
-            &quotes_over,
-            MAX_EXTRA_PROFILE_VALUE_BYTES
-        ));
-
-        let backslashes_at_limit = "\\".repeat(2047);
-        assert!(compact_json_within_budget(
-            &backslashes_at_limit,
-            MAX_EXTRA_PROFILE_VALUE_BYTES
-        ));
-        assert!(!compact_json_within_budget(
-            &format!("{backslashes_at_limit}\\"),
-            MAX_EXTRA_PROFILE_VALUE_BYTES
-        ));
-
-        let newlines_at_limit = "\n".repeat(2047);
-        assert_eq!(
-            serde_json::to_vec(&newlines_at_limit).unwrap().len(),
-            MAX_EXTRA_PROFILE_VALUE_BYTES
-        );
-        assert!(compact_json_within_budget(
-            &newlines_at_limit,
-            MAX_EXTRA_PROFILE_VALUE_BYTES
-        ));
-        assert!(!compact_json_within_budget(
-            &format!("{newlines_at_limit}\n"),
-            MAX_EXTRA_PROFILE_VALUE_BYTES
-        ));
+        let check_boundary = |unit: &str, check_size| {
+            let mut value = unit.repeat(2047);
+            if check_size {
+                assert_eq!(
+                    serde_json::to_vec(&value).unwrap().len(),
+                    MAX_EXTRA_PROFILE_VALUE_BYTES
+                );
+            }
+            assert!(compact_json_within_budget(
+                &value,
+                MAX_EXTRA_PROFILE_VALUE_BYTES
+            ));
+            value.push_str(unit);
+            assert!(!compact_json_within_budget(
+                &value,
+                MAX_EXTRA_PROFILE_VALUE_BYTES
+            ));
+        };
+        check_boundary("\"", false);
+        check_boundary("\\", false);
+        check_boundary("\n", true);
         // SOH encodes as `\u0001` (6 bytes). 683 raw chars are far below a
         // 4096-character cap but still miss the encoded-byte budget.
         let soh_over = "\u{0001}".repeat(683);
@@ -1089,19 +1053,7 @@ mod tests {
             MAX_EXTRA_PROFILE_VALUE_BYTES
         ));
 
-        let utf8_at_limit = "é".repeat(2047);
-        assert_eq!(
-            serde_json::to_vec(&utf8_at_limit).unwrap().len(),
-            MAX_EXTRA_PROFILE_VALUE_BYTES
-        );
-        assert!(compact_json_within_budget(
-            &utf8_at_limit,
-            MAX_EXTRA_PROFILE_VALUE_BYTES
-        ));
-        assert!(!compact_json_within_budget(
-            &format!("{utf8_at_limit}é"),
-            MAX_EXTRA_PROFILE_VALUE_BYTES
-        ));
+        check_boundary("é", true);
     }
 
     #[test]
@@ -1143,35 +1095,35 @@ mod tests {
             profile.source_relays,
             vec!["wss://relay.example".to_owned()]
         );
-        assert_eq!(
-            profile.extra.get("website"),
-            Some(&serde_json::json!("https://example.test"))
-        );
-        assert_eq!(profile.extra.get("bot"), Some(&serde_json::json!(false)));
-        assert_eq!(profile.extra.get("count"), Some(&serde_json::json!(7)));
-        assert_eq!(profile.extra.get("missing"), Some(&serde_json::json!(null)));
-        assert_eq!(
-            profile.extra.get("tags"),
-            Some(&serde_json::json!(["a", "b"]))
-        );
-        assert_eq!(
-            profile.extra.get("nested"),
-            Some(&serde_json::json!({"ok": true, "n": 1}))
-        );
-        assert_eq!(
-            profile.extra.get("unicode"),
-            Some(&serde_json::json!("café ☕"))
-        );
-        assert_eq!(profile.extra.get("later"), Some(&serde_json::json!("kept")));
-        assert!(!profile.extra.contains_key("custom_blob"));
-        assert!(!profile.extra.contains_key("nested_blob"));
-        assert!(!profile.extra.contains_key("array_blob"));
-        assert!(!profile.extra.contains_key(&oversized_key));
-        assert!(!profile.extra.contains_key("created_at"));
-        assert!(!profile.extra.contains_key("source_relays"));
-        assert!(!profile.extra.contains_key("name"));
-        assert!(!profile.extra.contains_key("banner"));
-        assert!(!profile.extra.contains_key("displayName"));
+        for (key, expected) in [
+            ("website", serde_json::json!("https://example.test")),
+            ("bot", serde_json::json!(false)),
+            ("count", serde_json::json!(7)),
+            ("missing", serde_json::json!(null)),
+            ("tags", serde_json::json!(["a", "b"])),
+            ("nested", serde_json::json!({"ok": true, "n": 1})),
+            ("unicode", serde_json::json!("café ☕")),
+            ("later", serde_json::json!("kept")),
+        ] {
+            assert_eq!(profile.extra.get(key), Some(&expected), "{key}");
+        }
+        for key in [
+            "custom_blob",
+            "nested_blob",
+            "array_blob",
+            &oversized_key,
+            "created_at",
+            "source_relays",
+            "name",
+            "banner",
+            "displayName",
+        ] {
+            assert!(!profile.extra.contains_key(key), "{key}");
+        }
+    }
+
+    fn assert_json_size(value: &impl Serialize, size: usize) {
+        assert_eq!(serde_json::to_vec(value).unwrap().len(), size);
     }
 
     #[test]
@@ -1180,22 +1132,10 @@ mod tests {
         let key_over = ascii_xs(255);
         let value_at_limit = ascii_xs(MAX_EXTRA_PROFILE_VALUE_BYTES - 2);
         let value_over = ascii_xs(MAX_EXTRA_PROFILE_VALUE_BYTES - 1);
-        assert_eq!(
-            serde_json::to_vec(&key_at_limit).unwrap().len(),
-            MAX_EXTRA_PROFILE_KEY_BYTES
-        );
-        assert_eq!(
-            serde_json::to_vec(&key_over).unwrap().len(),
-            MAX_EXTRA_PROFILE_KEY_BYTES + 1
-        );
-        assert_eq!(
-            serde_json::to_vec(&value_at_limit).unwrap().len(),
-            MAX_EXTRA_PROFILE_VALUE_BYTES
-        );
-        assert_eq!(
-            serde_json::to_vec(&value_over).unwrap().len(),
-            MAX_EXTRA_PROFILE_VALUE_BYTES + 1
-        );
+        assert_json_size(&key_at_limit, MAX_EXTRA_PROFILE_KEY_BYTES);
+        assert_json_size(&key_over, MAX_EXTRA_PROFILE_KEY_BYTES + 1);
+        assert_json_size(&value_at_limit, MAX_EXTRA_PROFILE_VALUE_BYTES);
+        assert_json_size(&value_over, MAX_EXTRA_PROFILE_VALUE_BYTES + 1);
 
         let profile = profile_from_content(serde_json::json!({
             key_at_limit.clone(): "ok",
@@ -1228,14 +1168,8 @@ mod tests {
             format!("{}aa", "🦦".repeat(63)),
         ] {
             let over = format!("{key}x");
-            assert_eq!(
-                serde_json::to_vec(&key).unwrap().len(),
-                MAX_EXTRA_PROFILE_KEY_BYTES
-            );
-            assert_eq!(
-                serde_json::to_vec(&over).unwrap().len(),
-                MAX_EXTRA_PROFILE_KEY_BYTES + 1
-            );
+            assert_json_size(&key, MAX_EXTRA_PROFILE_KEY_BYTES);
+            assert_json_size(&over, MAX_EXTRA_PROFILE_KEY_BYTES + 1);
             let profile = profile_from_content(serde_json::json!({
                 key.clone(): "kept", over.clone(): "dropped"
             }));
@@ -1253,14 +1187,8 @@ mod tests {
         for index in 0..MAX_EXTRA_PROFILE_FIELDS {
             let key = format!("{index:02}{}", ascii_xs(MAX_EXTRA_PROFILE_KEY_BYTES - 4));
             let value = serde_json::json!(ascii_xs(MAX_EXTRA_PROFILE_VALUE_BYTES - 2));
-            assert_eq!(
-                serde_json::to_vec(&key).unwrap().len(),
-                MAX_EXTRA_PROFILE_KEY_BYTES
-            );
-            assert_eq!(
-                serde_json::to_vec(&value).unwrap().len(),
-                MAX_EXTRA_PROFILE_VALUE_BYTES
-            );
+            assert_json_size(&key, MAX_EXTRA_PROFILE_KEY_BYTES);
+            assert_json_size(&value, MAX_EXTRA_PROFILE_VALUE_BYTES);
             content.insert(key, value);
         }
         let profile = profile_from_content(serde_json::Value::Object(content.clone()));
@@ -1492,17 +1420,9 @@ mod tests {
         let at_limit = "é".repeat(MAX_PROFILE_FIELD_CHARS);
         let over = format!("{at_limit}é");
         let under = "é".repeat(MAX_PROFILE_FIELD_CHARS - 1);
-        assert_profile_policy(ProfileStringPolicy::Multiline, &under, Some(under.as_str()));
-        assert_profile_policy(
-            ProfileStringPolicy::Multiline,
-            &at_limit,
-            Some(at_limit.as_str()),
-        );
-        assert_profile_policy(
-            ProfileStringPolicy::Multiline,
-            &over,
-            Some(at_limit.as_str()),
-        );
+        for (input, expected) in [(&under, &under), (&at_limit, &at_limit), (&over, &at_limit)] {
+            assert_profile_policy(ProfileStringPolicy::Multiline, input, Some(expected));
+        }
 
         let emoji = "🦦".repeat(MAX_PROFILE_FIELD_CHARS);
         assert_eq!(

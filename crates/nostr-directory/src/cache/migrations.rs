@@ -4,6 +4,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use super::{DirectoryCache, DirectoryError};
 
+#[derive(Clone, Copy)]
 struct Migration {
     version: i64,
     name: &'static str,
@@ -80,15 +81,11 @@ fn run(conn: &mut Connection, migrations: &[Migration]) -> Result<(), DirectoryE
     }
     // A current cache needs only reads, even while another connection writes.
     let applied = applied_count(conn, migrations)?;
-    for migration in &migrations[applied..] {
+    for (index, migration) in migrations.iter().enumerate().skip(applied) {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // A concurrent opener may have migrated between the read and our lock.
         // Revalidate under the lock before running any pending body.
-        let applied = applied_count(&tx, migrations)?;
-        if migrations[..applied]
-            .iter()
-            .any(|m| m.version == migration.version)
-        {
+        if index < applied_count(&tx, migrations)? {
             tx.commit()?;
             continue;
         }
@@ -269,16 +266,7 @@ mod tests {
                 "SELECT event_json, complete, bytes, fetched_at, touched_at, share_reference
              FROM public_event_previews WHERE cache_key = 'note'",
                 [],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ))
-                },
+                |row| row.try_into(),
             )
             .unwrap();
         assert_eq!(present, ("{}".into(), true, 262, 100, 200, None));
@@ -287,7 +275,7 @@ mod tests {
                 "SELECT event_json, deleted_through, share_reference
              FROM public_event_previews WHERE cache_key = 'deleted'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| row.try_into(),
             )
             .unwrap();
         assert_eq!(deleted, (None, 20, None));
@@ -371,26 +359,19 @@ mod tests {
             INSERT INTO directory_search_graph_follows VALUES ('search', 'friend', 0, 12);",
         )
         .unwrap();
-        let before: String = conn
-            .query_row(
+        let snapshot = |conn: &Connection| -> String {
+            conn.query_row(
                 "SELECT json_array(account_id_hex, npub, profile_json, metadata_updated_at,
                 metadata_expires_at, follows_known, follows_updated_at, created_at, updated_at)
              FROM directory_search_graph_users",
                 [],
                 |row| row.get(0),
             )
-            .unwrap();
+            .unwrap()
+        };
+        let before = snapshot(&conn);
         run_all(&mut conn).unwrap();
-        let after: String = conn
-            .query_row(
-                "SELECT json_array(account_id_hex, npub, profile_json, metadata_updated_at,
-                metadata_expires_at, follows_known, follows_updated_at, created_at, updated_at)
-             FROM directory_search_graph_users",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(before, after);
+        assert_eq!(before, snapshot(&conn));
         let friend: String = conn
             .query_row(
                 "SELECT follow_account_id_hex FROM directory_search_graph_follows",
@@ -410,50 +391,19 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         )
         .unwrap();
-        let migrations = [
-            Migration {
-                version: 1,
-                name: MIGRATIONS[0].name,
-                apply: version_1,
-            },
-            Migration {
-                version: 2,
-                name: MIGRATIONS[1].name,
-                apply: version_2,
-            },
-            Migration {
-                version: 3,
-                name: MIGRATIONS[2].name,
-                apply: version_3,
-            },
-            Migration {
-                version: 4,
-                name: MIGRATIONS[3].name,
-                apply: version_4,
-            },
-            Migration {
-                version: 5,
-                name: MIGRATIONS[4].name,
-                apply: version_5,
-            },
-            Migration {
-                version: 6,
-                name: MIGRATIONS[5].name,
-                apply: version_6,
-            },
-            Migration {
-                version: 7,
-                name: "0007_test",
-                apply: |tx| {
-                    tx.execute_batch(
-                        "CREATE TABLE rollback_probe (value INTEGER);
+        let mut migrations = MIGRATIONS.to_vec();
+        migrations.push(Migration {
+            version: 7,
+            name: "0007_test",
+            apply: |tx| {
+                tx.execute_batch(
+                    "CREATE TABLE rollback_probe (value INTEGER);
                     INSERT INTO rollback_probe VALUES (1);
                     INSERT INTO directory_known_user_reasons VALUES ('test', 'test', 0, 0);",
-                    )?;
-                    Ok(())
-                },
+                )?;
+                Ok(())
             },
-        ];
+        });
         let error = run(&mut conn, &migrations).unwrap_err();
         assert!(error.to_string().contains("injected failure"));
         assert!(!DirectoryCache::table_exists_locked(&conn, "rollback_probe").unwrap());
@@ -492,7 +442,7 @@ mod tests {
             .query_row(
                 "SELECT state, key_package_ciphersuite FROM follow_availability WHERE follow_account_id_hex = 'aa'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.try_into(),
             )
             .unwrap();
         assert_eq!(state, "ready");

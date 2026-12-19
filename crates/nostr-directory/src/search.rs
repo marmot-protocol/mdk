@@ -1263,28 +1263,24 @@ impl SearchEmitter {
         }
     }
 
-    fn total_result_count(&self) -> usize {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SearchState> {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .results
-            .len()
+    }
+
+    fn total_result_count(&self) -> usize {
+        self.lock_state().results.len()
     }
 
     fn set_searcher(&mut self, searcher: &str, follows: HashSet<String>) {
         self.remember_graph_accounts(0, &[searcher.to_owned()]);
-        self.remember_graph_accounts(1, &follows.iter().cloned().collect::<Vec<_>>());
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .follows = follows;
+        self.remember_graph_accounts(1, &follows);
+        self.lock_state().follows = follows;
     }
 
     fn remember_follows(&mut self, follows: &[String]) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lock_state();
         for id in follows {
             state.follows.insert(id.clone());
             if let Some(result) = state.results.get_mut(id)
@@ -1301,11 +1297,12 @@ impl SearchEmitter {
         self.updates_tx.is_closed()
     }
 
-    fn remember_graph_accounts(&mut self, radius: u8, account_ids: &[String]) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    fn remember_graph_accounts<'a>(
+        &mut self,
+        radius: u8,
+        account_ids: impl IntoIterator<Item = &'a String>,
+    ) {
+        let mut state = self.lock_state();
         for account_id in account_ids {
             let known = state
                 .graph_radii
@@ -1329,10 +1326,7 @@ impl SearchEmitter {
         ranked_pubkeys: Vec<RankedPubkey>,
         radius_start: u8,
     ) -> Vec<RankedPubkey> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = self.lock_state();
         ranked_pubkeys
             .into_iter()
             .filter(|ranked| {
@@ -1352,19 +1346,7 @@ impl SearchEmitter {
     async fn emit_matches(&mut self, radius: u8, records: Vec<UserDirectoryRecord>, query: &str) {
         let mut results = records
             .into_iter()
-            .filter_map(|record| {
-                let search_match = user_record_match(&record, query)?;
-                Some(UserDirectorySearchResult {
-                    is_followed_by_searcher: false,
-                    account_id_hex: record.account_id_hex,
-                    npub: record.npub,
-                    radius,
-                    matched_field: search_match.field,
-                    match_quality: search_match.quality,
-                    provider_rank: None,
-                    profile: record.profile,
-                })
-            })
+            .filter_map(|record| user_record_match(record, query, radius))
             .collect::<Vec<_>>();
         if results.is_empty() {
             return;
@@ -1379,28 +1361,15 @@ impl SearchEmitter {
     async fn emit_ranked_matches(&mut self, records: Vec<RankedDirectoryRecord>, query: &str) {
         let mut results = Vec::new();
         for ranked in records {
-            let Some(search_match) = user_record_match(&ranked.record, query) else {
+            let Some(mut result) = user_record_match(ranked.record, query, OFF_GRAPH_SEARCH_RADIUS)
+            else {
                 continue;
             };
-            let radius = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .graph_radii
-                .get(&ranked.record.account_id_hex)
-                .copied()
-                .unwrap_or(OFF_GRAPH_SEARCH_RADIUS);
-            let provider_rank = (radius == OFF_GRAPH_SEARCH_RADIUS).then_some(ranked.rank);
-            let result = UserDirectorySearchResult {
-                is_followed_by_searcher: false,
-                account_id_hex: ranked.record.account_id_hex,
-                npub: ranked.record.npub,
-                radius,
-                matched_field: search_match.field,
-                match_quality: search_match.quality,
-                provider_rank,
-                profile: ranked.record.profile,
-            };
+            if let Some(radius) = self.lock_state().graph_radii.get(&result.account_id_hex) {
+                result.radius = *radius;
+            }
+            result.provider_rank =
+                (result.radius == OFF_GRAPH_SEARCH_RADIUS).then_some(ranked.rank);
             results.push(result);
         }
         if !results.is_empty() {
@@ -1449,10 +1418,7 @@ impl SearchEmitter {
         let Ok(permit) = self.updates_tx.reserve().await else {
             return;
         };
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lock_state();
         let mut added = Vec::new();
         for mut result in new_results {
             result.is_followed_by_searcher = state.follows.contains(&result.account_id_hex);
@@ -1571,6 +1537,12 @@ mod tests {
         }
     }
 
+    async fn emit_ranked(emitter: &mut SearchEmitter, record: UserDirectoryRecord, rank: f64) {
+        emitter
+            .emit_ranked_matches(vec![RankedDirectoryRecord { record, rank }], "needle")
+            .await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dropping_a_search_stops_both_pending_sources() {
         let (tx, rx) = mpsc::channel(1);
@@ -1632,15 +1604,7 @@ mod tests {
                     Ok(())
                 },
                 async move {
-                    provider_emitter
-                        .emit_ranked_matches(
-                            vec![RankedDirectoryRecord {
-                                record: record_named(&id, "needle"),
-                                rank: 0.75,
-                            }],
-                            "needle",
-                        )
-                        .await;
+                    emit_ranked(&mut provider_emitter, record_named(&id, "needle"), 0.75).await;
                 },
             )
             .await
@@ -1730,15 +1694,7 @@ mod tests {
         );
         let mut fresh = record_named(&id, "needle updated");
         fresh.profile.as_mut().unwrap().created_at = cached_time + 1;
-        emitter
-            .emit_ranked_matches(
-                vec![RankedDirectoryRecord {
-                    record: fresh,
-                    rank: ranked[0].rank,
-                }],
-                "needle",
-            )
-            .await;
+        emit_ranked(&mut emitter, fresh, ranked[0].rank).await;
         let enriched = rx.recv().await.unwrap();
         assert!(enriched.new_results.is_empty());
         assert_eq!(enriched.total_result_count, 1);
@@ -1826,15 +1782,7 @@ mod tests {
         let (updates_tx, mut updates_rx) = mpsc::channel(2);
         let mut emitter = SearchEmitter::new(updates_tx);
         emitter.remember_graph_accounts(1, std::slice::from_ref(&account_id_hex));
-        emitter
-            .emit_ranked_matches(
-                vec![RankedDirectoryRecord {
-                    record: record_named(&account_id_hex, "needle"),
-                    rank: 0.75,
-                }],
-                "needle",
-            )
-            .await;
+        emit_ranked(&mut emitter, record_named(&account_id_hex, "needle"), 0.75).await;
 
         let update = updates_rx.recv().await.expect("ranked result");
         assert_eq!(update.trigger, SearchUpdateTrigger::DiscoveryResultsFound);
@@ -1883,39 +1831,53 @@ mod tests {
         assert!(!layer.truncated);
     }
 
+    fn search_result(
+        id: u8,
+        npub: &str,
+        matched_field: MatchedField,
+        match_quality: MatchQuality,
+        provider_rank: Option<f64>,
+    ) -> UserDirectorySearchResult {
+        UserDirectorySearchResult {
+            is_followed_by_searcher: false,
+            account_id_hex: format!("{id:064x}"),
+            npub: npub.into(),
+            radius: if provider_rank.is_some() {
+                OFF_GRAPH_SEARCH_RADIUS
+            } else {
+                1
+            },
+            matched_field,
+            match_quality,
+            provider_rank,
+            profile: None,
+        }
+    }
+
     #[test]
     fn a_batch_ranks_match_quality_before_matched_field() {
         let mut results = vec![
-            UserDirectorySearchResult {
-                is_followed_by_searcher: false,
-                account_id_hex: format!("{:064x}", 1),
-                npub: "npub-contains-name".into(),
-                radius: 1,
-                matched_field: MatchedField::Name,
-                match_quality: MatchQuality::Contains,
-                provider_rank: None,
-                profile: None,
-            },
-            UserDirectorySearchResult {
-                is_followed_by_searcher: false,
-                account_id_hex: format!("{:064x}", 2),
-                npub: "npub-exact-about".into(),
-                radius: 1,
-                matched_field: MatchedField::About,
-                match_quality: MatchQuality::Exact,
-                provider_rank: None,
-                profile: None,
-            },
-            UserDirectorySearchResult {
-                is_followed_by_searcher: false,
-                account_id_hex: format!("{:064x}", 3),
-                npub: "npub-exact-name".into(),
-                radius: 1,
-                matched_field: MatchedField::Name,
-                match_quality: MatchQuality::Exact,
-                provider_rank: None,
-                profile: None,
-            },
+            search_result(
+                1,
+                "npub-contains-name",
+                MatchedField::Name,
+                MatchQuality::Contains,
+                None,
+            ),
+            search_result(
+                2,
+                "npub-exact-about",
+                MatchedField::About,
+                MatchQuality::Exact,
+                None,
+            ),
+            search_result(
+                3,
+                "npub-exact-name",
+                MatchedField::Name,
+                MatchQuality::Exact,
+                None,
+            ),
         ];
 
         sort_user_search_results(&mut results);
@@ -1932,26 +1894,20 @@ mod tests {
     #[test]
     fn discovery_results_preserve_provider_rank() {
         let mut results = vec![
-            UserDirectorySearchResult {
-                is_followed_by_searcher: false,
-                account_id_hex: format!("{:064x}", 4),
-                npub: "npub-lower-provider-rank".into(),
-                radius: OFF_GRAPH_SEARCH_RADIUS,
-                matched_field: MatchedField::Name,
-                match_quality: MatchQuality::Exact,
-                provider_rank: Some(0.25),
-                profile: None,
-            },
-            UserDirectorySearchResult {
-                is_followed_by_searcher: false,
-                account_id_hex: format!("{:064x}", 5),
-                npub: "npub-higher-provider-rank".into(),
-                radius: OFF_GRAPH_SEARCH_RADIUS,
-                matched_field: MatchedField::About,
-                match_quality: MatchQuality::Contains,
-                provider_rank: Some(0.75),
-                profile: None,
-            },
+            search_result(
+                4,
+                "npub-lower-provider-rank",
+                MatchedField::Name,
+                MatchQuality::Exact,
+                Some(0.25),
+            ),
+            search_result(
+                5,
+                "npub-higher-provider-rank",
+                MatchedField::About,
+                MatchQuality::Contains,
+                Some(0.75),
+            ),
         ];
 
         sort_user_search_results(&mut results);

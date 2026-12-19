@@ -66,6 +66,17 @@ impl<R: DirectoryResources> Directory<R> {
         }
     }
 
+    pub(crate) fn safe_discovered_relays(
+        &self,
+        relays: &[String],
+        context: &str,
+    ) -> Vec<TransportEndpoint> {
+        self.relay_plane.retain_safe_discovered_endpoints(
+            relays.iter().cloned().map(TransportEndpoint).collect(),
+            context,
+        )
+    }
+
     pub(crate) async fn fetch_events_for_account_ids(
         &self,
         account_ids: &[String],
