@@ -547,6 +547,9 @@ canonicalization replay idempotence, quiescence gating, capability negotiation, 
 convergence, same-message replay, restart equivalence for stored convergence input, upgrade publish confirm/fail, and
 group-data update publish confirm/fail.
 
+The suite's private [proptest strategies](tests/support/proptest_support.rs) generate intent sequences, delivery
+profiles, and publish outcomes.
+
 Cheap symbolic properties run more cases. Harness-heavy properties use smaller default counts and larger
 `conformance-slow` counts.
 
@@ -672,7 +675,6 @@ The main public types, for writing tests against the crate:
 - `ConformanceGroupSnapshot` — feature-gated synthetic-test projection of exact canonical group state: leaf identities
   and capabilities, required/application state, lifecycle/profile/admin state, a GroupContext hash, and the adopted
   domain-separated exporter commitment. Raw exporter material is never serialized.
-- `proptest_support` — strategies for arbitrary typed `SendIntent` sequences.
 - `reference_convergence` — a small serializable convergence oracle with its own policy, candidate, score, dependency,
   authorization, and disposition types and no production engine imports. Bounded corpus and proptest adapters compare
   it to the production selector/canonicalizer; the Scenario IR lifecycle comparison reaches the full OpenMLS engine

@@ -3,9 +3,10 @@
 Property tests generate many small cases and check rules that should hold for all of them. When one fails, proptest
 shrinks the input so the failing case is easier to read.
 
-General simulator properties live in `tests/proptest_invariants.rs`. The independent-reference differential property
-stays in `tests/convergence_verification/independent_reference_model.rs` beside the bounded policy corpus and its model/production conversion
-helpers. Shared harness generators live in `src/proptest_support.rs`.
+General simulator properties live in `tests/proptest_invariants.rs` and use private generators in
+`tests/support/proptest_support.rs`. The independent-reference differential property stays in
+`tests/convergence_verification/independent_reference_model.rs` beside the bounded policy corpus and its
+model/production conversion helpers.
 
 ## Case Counts
 

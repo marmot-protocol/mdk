@@ -34,3 +34,9 @@ platforms = [
 # workspace-hack for the host, so replicating every target dependency onto the
 # host would only add builds.
 unify-target-host = "unify-if-both"
+
+# Match the workspace SDK pin so unrelated test builds do not enable local-relay.
+[traversal-excludes]
+third-party = [
+    { name = "nostr-sdk", git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" },
+]

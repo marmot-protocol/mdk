@@ -3187,7 +3187,6 @@ dependencies = [
  "marmot-app",
  "marmot-forensics",
  "marmot-session",
- "media-store",
  "nostr",
  "nostr-directory",
  "nostr-memory",

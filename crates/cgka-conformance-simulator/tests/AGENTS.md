@@ -176,6 +176,7 @@ determinism, reachability, interaction-coverage, and promotion checks when addin
 - **File:** `proptest_invariants.rs`
   - **Owns:** Property tests for selector order, canonicalization, capability matrices, lifecycle/restart behavior,
     generated send/leave histories, and delivery-profile convergence.
+    `support/proptest_support.rs` holds this suite's private intent, delivery, and publish outcome strategies.
 
 - **File:** `process_orchestrator.rs`
   - **Owns:** Multi-process orchestrator: isolated process roots, engine/app-runtime/process public-state equivalence,
