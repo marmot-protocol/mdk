@@ -45,7 +45,11 @@ fn selected(message: &str) -> crate::AttachmentHistoryEntry {
     }
 }
 fn seed(store: &SqliteAccountStorage, message: &str) {
-    store.lock().unwrap().execute("INSERT INTO account_groups(group_id_hex,endpoint,updated_at) VALUES(?1,'',0) ON CONFLICT DO NOTHING",[GROUP]).unwrap();
+    execute(
+        store,
+        "INSERT INTO account_groups(group_id_hex,endpoint,updated_at) VALUES(?1,'',0) ON CONFLICT DO NOTHING",
+        [GROUP],
+    );
     store
         .app_storage()
         .record_app_event(&source(message))
@@ -101,25 +105,165 @@ fn request(store: &SqliteAppStorage, message: &str) -> AttachmentAssetRef {
         other => panic!("expected requested, got {other:?}"),
     }
 }
-fn publish(store: &SqliteAppStorage, r: &AttachmentAssetRef) {
-    let job = store
-        .claim_attachment_acquisition(r, 12, 100)
+fn memory() -> (SqliteAccountStorage, SqliteAppStorage) {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    (store, app)
+}
+
+fn requested(message: &str) -> (SqliteAccountStorage, SqliteAppStorage, AttachmentAssetRef) {
+    let (store, app) = memory();
+    seed(&store, message);
+    let asset = request(&app, message);
+    (store, app, asset)
+}
+
+fn requested_automatically(
+    message: &str,
+) -> (SqliteAccountStorage, SqliteAppStorage, AttachmentAssetRef) {
+    let (store, app) = memory();
+    seed(&store, message);
+    let asset = automatic_asset(&app, message);
+    (store, app, asset)
+}
+
+fn automatic_asset(app: &SqliteAppStorage, message: &str) -> AttachmentAssetRef {
+    automatic_request(app, message, true)
+        .0
         .unwrap()
-        .unwrap();
-    assert_eq!(
-        store
-            .complete_attachment_acquisition(&job, BODY, 12, 10000)
-            .unwrap(),
-        AttachmentPublishResult::Published
+        .reference
+        .unwrap()
+}
+
+#[track_caller]
+fn assert_no_claim(app: &SqliteAppStorage, asset: &AttachmentAssetRef, now: u64, lease_until: u64) {
+    assert!(
+        app.claim_attachment_acquisition(asset, now, lease_until)
+            .unwrap()
+            .is_none()
     );
 }
-fn read(store: &SqliteAppStorage, r: &AttachmentAssetRef) -> Vec<u8> {
-    store
-        .read_retained_attachment(r, 12, 0, 100)
+
+#[track_caller]
+fn claim(
+    app: &SqliteAppStorage,
+    asset: &AttachmentAssetRef,
+    now: u64,
+    lease_until: u64,
+) -> AttachmentAcquisition {
+    app.claim_attachment_acquisition(asset, now, lease_until)
         .unwrap()
         .unwrap()
-        .to_vec()
 }
+
+#[track_caller]
+fn assert_completion(
+    app: &SqliteAppStorage,
+    job: &AttachmentAcquisition,
+    now: u64,
+    budget: u64,
+    expected: AttachmentPublishResult,
+) {
+    assert_eq!(
+        app.complete_attachment_acquisition(job, BODY, now, budget)
+            .unwrap(),
+        expected
+    );
+}
+
+fn publish_reader(
+    app: &SqliteAppStorage,
+    job: &AttachmentAcquisition,
+    bytes: &[u8],
+    now: u64,
+    budget: u64,
+    cancelled: bool,
+) -> StorageResult<AttachmentPublishResult> {
+    app.complete_attachment_acquisition_from_reader(
+        job,
+        &mut std::io::Cursor::new(bytes),
+        bytes.len() as u64,
+        now,
+        budget,
+        &|| cancelled,
+    )
+}
+
+#[track_caller]
+fn acquisition_status(
+    app: &SqliteAppStorage,
+    asset: &AttachmentAssetRef,
+) -> AttachmentAcquisitionStatus {
+    app.attachment_acquisition_status(asset).unwrap().unwrap()
+}
+
+fn candidates(app: &SqliteAppStorage, now: u64, automatic: bool) -> Vec<AttachmentAssetRef> {
+    app.attachment_transfer_candidates(now, 64, automatic)
+        .unwrap()
+}
+
+fn body_visible(
+    app: &SqliteAppStorage,
+    asset: &AttachmentAssetRef,
+    now: u64,
+    limit: usize,
+) -> bool {
+    app.read_retained_attachment(asset, now, 0, limit)
+        .unwrap()
+        .is_some()
+}
+
+#[track_caller]
+fn assert_transfer(
+    app: &SqliteAppStorage,
+    message: &str,
+    automatic: bool,
+    expected: AttachmentTransferState,
+) {
+    assert_eq!(
+        transfer(app, message, automatic).state,
+        expected,
+        "{message}"
+    );
+}
+
+#[track_caller]
+fn scalar<T: rusqlite::types::FromSql>(
+    store: &SqliteAccountStorage,
+    query: &str,
+    params: impl rusqlite::Params,
+) -> T {
+    store
+        .lock()
+        .unwrap()
+        .query_row(query, params, |row| row.get(0))
+        .unwrap()
+}
+
+#[track_caller]
+fn execute(store: &SqliteAccountStorage, statement: &str, params: impl rusqlite::Params) {
+    store.lock().unwrap().execute(statement, params).unwrap();
+}
+
+fn promote_upload(app: &SqliteAppStorage, message: &str, now: u64, budget: u64) -> usize {
+    app.promote_attachment_uploads(GROUP, message, now, budget)
+        .unwrap()
+}
+
+fn publish(store: &SqliteAppStorage, r: &AttachmentAssetRef) {
+    let job = claim(store, r, 12, 100);
+    assert_completion(store, &job, 12, 10000, AttachmentPublishResult::Published);
+}
+
+#[track_caller]
+fn assert_read(store: &SqliteAppStorage, asset: &AttachmentAssetRef) {
+    let body = store
+        .read_retained_attachment(asset, 12, 0, 100)
+        .unwrap()
+        .unwrap();
+    assert_eq!(body.as_slice(), BODY);
+}
+
 /// The runtime's checkpoint flow without its wire file (mdk#2314 step 2b): a
 /// zero offset begins a new checkpoint, and each write records the new
 /// length once its bytes are durable in the wire file. `false` where the
@@ -182,15 +326,8 @@ fn attachment_jobs_and_bytes_survive_encrypted_reopen_and_fence_old_leases() {
     let app = store.app_storage();
     seed(&store, "one");
     let r = request(&app, "one");
-    let old = app
-        .claim_attachment_acquisition(&r, 11, 20)
-        .unwrap()
-        .unwrap();
-    assert!(
-        app.claim_attachment_acquisition(&r, 12, 30)
-            .unwrap()
-            .is_none()
-    );
+    let old = claim(&app, &r, 11, 20);
+    assert_no_claim(&app, &r, 12, 30);
     assert_eq!(request(&app, "one"), r);
     store.close().unwrap();
     let closed = app.attachment_acquisition_status(&r);
@@ -202,26 +339,15 @@ fn attachment_jobs_and_bytes_survive_encrypted_reopen_and_fence_old_leases() {
         app.due_attachment_acquisitions(20, 1).unwrap(),
         vec![r.clone()]
     );
-    let new = app
-        .claim_attachment_acquisition(&r, 20, 30)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        app.complete_attachment_acquisition(&old, BODY, 21, 10000)
-            .unwrap(),
-        AttachmentPublishResult::Superseded
-    );
+    let new = claim(&app, &r, 20, 30);
+    assert_completion(&app, &old, 21, 10000, AttachmentPublishResult::Superseded);
     assert!(!app.fail_attachment_acquisition(&old, Some(99)).unwrap());
-    assert_eq!(
-        app.complete_attachment_acquisition(&new, BODY, 21, 10000)
-            .unwrap(),
-        AttachmentPublishResult::Published
-    );
+    assert_completion(&app, &new, 21, 10000, AttachmentPublishResult::Published);
     store.close().unwrap();
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let app = store.app_storage();
-    assert_eq!(read(&app, &r), BODY);
-    let status = app.attachment_acquisition_status(&r).unwrap().unwrap();
+    assert_read(&app, &r);
+    let status = acquisition_status(&app, &r);
     assert_eq!(status.state, AttachmentAcquisitionState::Ready);
     assert_eq!(status.attempts, 2);
     assert!(
@@ -230,12 +356,7 @@ fn attachment_jobs_and_bytes_survive_encrypted_reopen_and_fence_old_leases() {
             .is_empty()
     );
     let other = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    assert!(
-        other
-            .read_retained_attachment(&r, 12, 0, 100)
-            .unwrap()
-            .is_none()
-    );
+    assert!(!body_visible(&other, &r, 12, 100));
     assert!(!other.retry_attachment_acquisition(&r, 12).unwrap());
     store.close().unwrap();
     let file = std::fs::read(&path).unwrap();
@@ -253,8 +374,7 @@ fn attachment_jobs_and_bytes_survive_encrypted_reopen_and_fence_old_leases() {
 
 #[test]
 fn attachment_removal_survives_rebuild_revalidation_and_requires_explicit_download_again() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     seed(&store, "one");
     seed(&store, "two");
     let one = request(&app, "one");
@@ -262,8 +382,8 @@ fn attachment_removal_survives_rebuild_revalidation_and_requires_explicit_downlo
     publish(&app, &one);
     publish(&app, &two);
     app.rebuild_message_timeline_for_group(GROUP).unwrap();
-    assert_eq!(read(&app, &one), BODY);
-    assert_eq!(read(&app, &two), BODY);
+    assert_read(&app, &one);
+    assert_read(&app, &two);
     assert!(!app.remove_local_attachment(GROUP, "one", u32::MAX).unwrap());
     assert!(app.remove_local_attachment(GROUP, "one", 0).unwrap());
     assert!(app.remove_local_attachment(GROUP, "one", 0).unwrap());
@@ -276,7 +396,7 @@ fn attachment_removal_survives_rebuild_revalidation_and_requires_explicit_downlo
             .unwrap(),
         AttachmentDemand::Suppressed
     );
-    assert_eq!(read(&app, &two), BODY);
+    assert_read(&app, &two);
     assert_eq!(
         app.retained_attachment_byte_count().unwrap(),
         BODY.len() as u64
@@ -296,18 +416,13 @@ fn attachment_removal_survives_rebuild_revalidation_and_requires_explicit_downlo
     };
     assert_ne!(new, one);
     publish(&app, &new);
-    assert_eq!(read(&app, &new), BODY);
-    assert!(
-        app.read_retained_attachment(&one, 12, 0, 100)
-            .unwrap()
-            .is_none()
-    );
+    assert_read(&app, &new);
+    assert!(!body_visible(&app, &one, 12, 100));
 }
 
 #[test]
 fn attachment_invite_visibility_and_source_changes_gate_admission_and_completion() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     seed(&store, "one");
     sql(&store, "UPDATE account_groups SET pending_confirmation=1");
     assert_eq!(
@@ -317,21 +432,10 @@ fn attachment_invite_visibility_and_source_changes_gate_admission_and_completion
     );
     sql(&store, "UPDATE account_groups SET pending_confirmation=0");
     let r = request(&app, "one");
-    let job = app
-        .claim_attachment_acquisition(&r, 11, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &r, 11, 100);
     sql(&store, "UPDATE account_groups SET pending_confirmation=1");
-    assert_eq!(
-        app.complete_attachment_acquisition(&job, BODY, 12, 1000)
-            .unwrap(),
-        AttachmentPublishResult::Superseded
-    );
-    assert!(
-        app.claim_attachment_acquisition(&r, 100, 200)
-            .unwrap()
-            .is_none()
-    );
+    assert_completion(&app, &job, 12, 1000, AttachmentPublishResult::Superseded);
+    assert_no_claim(&app, &r, 100, 200);
     assert!(app.due_attachment_acquisitions(101, 64).unwrap().is_empty());
     sql(&store, "UPDATE account_groups SET pending_confirmation=0");
     assert!(app.retry_attachment_acquisition(&r, 11).unwrap());
@@ -340,14 +444,10 @@ fn attachment_invite_visibility_and_source_changes_gate_admission_and_completion
         &store,
         "UPDATE message_timeline SET received_at=received_at+1",
     );
-    assert_eq!(read(&app, &r), BODY);
+    assert_read(&app, &r);
     // Blocking hides local access without physically evicting retained bytes.
     sql(&store, "UPDATE attachment_history SET visible=0");
-    assert!(
-        app.read_retained_attachment(&r, 12, 0, 100)
-            .unwrap()
-            .is_none()
-    );
+    assert!(!body_visible(&app, &r, 12, 100));
     assert_eq!(
         app.retained_attachment_byte_count().unwrap(),
         BODY.len() as u64
@@ -363,8 +463,7 @@ fn attachment_invite_visibility_and_source_changes_gate_admission_and_completion
 
 #[test]
 fn attachment_deletion_invalidation_and_expiry_erase_bytes_and_reject_late_results() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     seed(&store, "one");
     seed(&store, "two");
     let r = request(&app, "one");
@@ -374,19 +473,12 @@ fn attachment_deletion_invalidation_and_expiry_erase_bytes_and_reject_late_resul
     assert!(app.attachment_acquisition_status(&r).unwrap().is_none());
     assert_eq!(app.retained_attachment_byte_count().unwrap(), 0);
     let r = request(&app, "two");
-    let job = app
-        .claim_attachment_acquisition(&r, 11, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &r, 11, 100);
     let mut deletion = source("deletion");
     deletion.kind = 5;
     deletion.tags = vec![vec!["e".into(), "two".into()]];
     app.record_app_event(&deletion).unwrap();
-    assert_eq!(
-        app.complete_attachment_acquisition(&job, BODY, 12, 1000)
-            .unwrap(),
-        AttachmentPublishResult::Superseded
-    );
+    assert_completion(&app, &job, 12, 1000, AttachmentPublishResult::Superseded);
     seed(&store, "three");
     let r = request(&app, "three");
     publish(&app, &r);
@@ -394,16 +486,8 @@ fn attachment_deletion_invalidation_and_expiry_erase_bytes_and_reject_late_resul
         &store,
         "UPDATE app_events SET retention_expires_at=20 WHERE message_id_hex='three'",
     );
-    assert!(
-        app.read_retained_attachment(&r, 19, 0, 100)
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        app.read_retained_attachment(&r, 20, 0, 100)
-            .unwrap()
-            .is_none()
-    );
+    assert!(body_visible(&app, &r, 19, 100));
+    assert!(!body_visible(&app, &r, 20, 100));
     assert_eq!(app.prune_expired_attachment_acquisitions(20, 1).unwrap(), 1);
     assert_eq!(app.retained_attachment_byte_count().unwrap(), 0);
     assert_eq!(
@@ -413,44 +497,35 @@ fn attachment_deletion_invalidation_and_expiry_erase_bytes_and_reject_late_resul
     );
     seed(&store, "four");
     let r = request(&app, "four");
-    let job = app
-        .claim_attachment_acquisition(&r, 11, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &r, 11, 100);
     sql(
         &store,
         "UPDATE app_events SET retention_expires_at=12 WHERE message_id_hex='four'",
     );
-    assert_eq!(
-        app.complete_attachment_acquisition(&job, BODY, 12, 1000)
-            .unwrap(),
-        AttachmentPublishResult::Superseded
-    );
+    assert_completion(&app, &job, 12, 1000, AttachmentPublishResult::Superseded);
 }
 
 #[test]
 fn attachment_retry_deadlines_capacity_integrity_and_transaction_rollback() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     seed(&store, "one");
     seed(&store, "two");
     let one = request(&app, "one");
     let two = request(&app, "two");
     publish(&app, &one);
-    let job = app
-        .claim_attachment_acquisition(&two, 11, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &two, 11, 100);
     assert_failed_with(
         app.complete_attachment_acquisition(&job, b"wrong", 12, 10000),
         "attachment plaintext digest mismatch",
     );
-    assert_eq!(
-        app.complete_attachment_acquisition(&job, BODY, 12, BODY.len() as u64)
-            .unwrap(),
-        AttachmentPublishResult::CapacityBlocked
+    assert_completion(
+        &app,
+        &job,
+        12,
+        BODY.len() as u64,
+        AttachmentPublishResult::CapacityBlocked,
     );
-    assert_eq!(read(&app, &one), BODY);
+    assert_read(&app, &one);
     assert_eq!(
         app.retained_attachment_byte_count().unwrap(),
         BODY.len() as u64
@@ -462,10 +537,7 @@ fn attachment_retry_deadlines_capacity_integrity_and_transaction_rollback() {
         app.due_attachment_acquisitions(50, 64).unwrap(),
         vec![two.clone()]
     );
-    let job = app
-        .claim_attachment_acquisition(&two, 50, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &two, 50, 100);
     sql(
         &store,
         "CREATE TRIGGER fail_attachment_insert BEFORE INSERT ON retained_attachment_bytes BEGIN SELECT RAISE(ABORT,'injected'); END;",
@@ -479,26 +551,16 @@ fn attachment_retry_deadlines_capacity_integrity_and_transaction_rollback() {
         BODY.len() as u64
     );
     assert_eq!(
-        app.attachment_acquisition_status(&two)
-            .unwrap()
-            .unwrap()
-            .state,
+        acquisition_status(&app, &two).state,
         AttachmentAcquisitionState::Fetching
     );
     sql(&store, "DROP TRIGGER fail_attachment_insert");
-    assert_eq!(
-        app.complete_attachment_acquisition(&job, BODY, 51, 10000)
-            .unwrap(),
-        AttachmentPublishResult::Published
-    );
+    assert_completion(&app, &job, 51, 10000, AttachmentPublishResult::Published);
 }
 
 #[test]
 fn attachment_local_reads_are_bounded_and_account_group_cleanup_is_authoritative() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "one");
-    let r = request(&app, "one");
+    let (store, app, r) = requested("one");
     publish(&app, &r);
     let mut actual = Vec::new();
     for offset in (0..BODY.len()).step_by(3) {
@@ -522,18 +584,14 @@ fn attachment_local_reads_are_bounded_and_account_group_cleanup_is_authoritative
     );
     // Group-list removal (e.g. retained left history) is not source deletion.
     sql(&store, "DELETE FROM account_groups");
-    assert_eq!(read(&app, &r), BODY);
+    assert_read(&app, &r);
     assert!(app.remove_local_attachment(GROUP, "one", 0).unwrap());
     store.delete_local_group_data(GROUP).unwrap();
-    let suppressed: i64 = store
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT count(*) FROM attachment_removal_suppression",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let suppressed: i64 = scalar(
+        &store,
+        "SELECT count(*) FROM attachment_removal_suppression",
+        [],
+    );
     assert_eq!(suppressed, 0);
     seed(&store, "one");
     let new = request(&app, "one");
@@ -542,11 +600,7 @@ fn attachment_local_reads_are_bounded_and_account_group_cleanup_is_authoritative
         &store,
         "UPDATE chat_presentation_meta SET store_epoch=randomblob(16)",
     );
-    assert!(
-        app.read_retained_attachment(&new, 12, 0, 100)
-            .unwrap()
-            .is_none()
-    );
+    assert!(!body_visible(&app, &new, 12, 100));
     assert_eq!(app.retained_attachment_byte_count().unwrap(), 0);
     assert_eq!(format!("{new:?}"), "AttachmentAssetRef { .. }");
 }
@@ -559,11 +613,7 @@ fn attachment_removal_during_download_fences_completion_across_reopen() {
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     seed(&store, "one");
     let r = request(&store.app_storage(), "one");
-    let job = store
-        .app_storage()
-        .claim_attachment_acquisition(&r, 11, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&store.app_storage(), &r, 11, 100);
     assert_eq!(format!("{job:?}"), "AttachmentAcquisition { .. }");
     store
         .app_storage()
@@ -574,12 +624,7 @@ fn attachment_removal_during_download_fences_completion_across_reopen() {
         .unwrap()
         .app_storage();
     store.rebuild_message_timeline_for_group(GROUP).unwrap();
-    assert_eq!(
-        store
-            .complete_attachment_acquisition(&job, BODY, 12, 10000)
-            .unwrap(),
-        AttachmentPublishResult::Superseded
-    );
+    assert_completion(&store, &job, 12, 10000, AttachmentPublishResult::Superseded);
     assert_eq!(
         store
             .request_attachment_acquisition(GROUP, &selected("one"), digest(), 12)
@@ -591,8 +636,7 @@ fn attachment_removal_during_download_fences_completion_across_reopen() {
 
 #[test]
 fn attachment_job_candidate_pages_and_expiry_cleanup_use_bounded_indexes() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     for i in 0..70 {
         let id = format!("m-{i}");
         seed(&store, &id);
@@ -682,8 +726,7 @@ fn attachment_admission_rejects_source_changed_since_shared_parser_validation() 
 
 #[test]
 fn attachment_small_reads_do_not_materialize_the_whole_blob() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     seed(&store, "one");
     seed(&store, "legacy");
     let bytes = vec![7u8; 2 * 1024 * 1024];
@@ -743,31 +786,31 @@ fn attachment_small_reads_do_not_materialize_the_whole_blob() {
     }
 }
 
-/// Request and claim one slot whose source declares `bytes` as its plaintext.
-fn claim_body(store: &SqliteAppStorage, message: &str, bytes: &[u8]) -> AttachmentAcquisition {
-    let hash: [u8; 32] = Sha256::digest(bytes).into();
+fn request_body(store: &SqliteAppStorage, message: &str, hash: [u8; 32]) -> AttachmentDemand {
     let mut event = source(message);
     event.tags[0][2] = format!("x {}", hex::encode(hash));
     store.record_app_event(&event).unwrap();
     let mut selection = selected(message);
     selection.slot = serde_json::to_value(&event.tags[0]).unwrap();
-    let AttachmentDemand::Requested(reference) = store
+    store
         .request_attachment_acquisition(GROUP, &selection, hash, 11)
         .unwrap()
+}
+
+/// Request and claim one slot whose source declares `bytes` as its plaintext.
+fn claim_body(store: &SqliteAppStorage, message: &str, bytes: &[u8]) -> AttachmentAcquisition {
+    let AttachmentDemand::Requested(reference) =
+        request_body(store, message, Sha256::digest(bytes).into())
     else {
         panic!("missing demand")
     };
-    store
-        .claim_attachment_acquisition(&reference, 11, 100)
-        .unwrap()
-        .unwrap()
+    claim(store, &reference, 11, 100)
 }
 
 #[test]
 fn attachment_publication_never_holds_more_than_one_chunk_in_a_sqlite_value() {
     const CHUNK: usize = ATTACHMENT_STAGING_CHUNK_BYTES;
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     seed(&store, "array");
     seed(&store, "chunked");
     let array: Vec<u8> = (0..CHUNK).map(|i| (i % 251) as u8).collect();
@@ -831,22 +874,17 @@ fn attachment_publication_never_holds_more_than_one_chunk_in_a_sqlite_value() {
         app.retained_attachment_byte_count().unwrap(),
         array.len() as u64
     );
-    let bodies: i64 = store
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT (SELECT count(*) FROM attachment_chunk_bodies)+(SELECT count(*) FROM retained_attachment_chunks)",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let bodies: i64 = scalar(
+        &store,
+        "SELECT (SELECT count(*) FROM attachment_chunk_bodies)+(SELECT count(*) FROM retained_attachment_chunks)",
+        [],
+    );
     assert_eq!(bodies, 0);
 }
 
 #[test]
 fn chunk_publication_failing_mid_body_commits_nothing() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     seed(&store, "one");
     let body: Vec<u8> = (0..3 * ATTACHMENT_STAGING_CHUNK_BYTES + 5)
         .map(|i| (i % 239) as u8)
@@ -861,16 +899,14 @@ fn chunk_publication_failing_mid_body_commits_nothing() {
         app.complete_attachment_acquisition(&job, &body, 12, 1 << 30)
             .is_err()
     );
-    let rows: i64 = store
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT (SELECT count(*) FROM retained_attachment_bytes)+(SELECT count(*) FROM retained_attachment_files)
-                   +(SELECT count(*) FROM attachment_chunk_bodies)+(SELECT count(*) FROM retained_attachment_chunks)",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let rows: i64 = scalar(
+        &store,
+        "SELECT (SELECT count(*) FROM retained_attachment_bytes)
+              + (SELECT count(*) FROM retained_attachment_files)
+              + (SELECT count(*) FROM attachment_chunk_bodies)
+              + (SELECT count(*) FROM retained_attachment_chunks)",
+        [],
+    );
     assert_eq!(rows, 0);
     assert_eq!(app.retained_attachment_byte_count().unwrap(), 0);
     // The rolled-back attempt still owns its lease and publishes once the
@@ -896,13 +932,7 @@ fn attachment_policy_park_resumes_on_readmission_but_terminal_failure_does_not()
     seed(&store, "one");
     let reference = request(&store.app_storage(), "one");
     sql(&store, "UPDATE account_groups SET pending_confirmation=1");
-    assert!(
-        store
-            .app_storage()
-            .claim_attachment_acquisition(&reference, 11, 20)
-            .unwrap()
-            .is_none()
-    );
+    assert_no_claim(&store.app_storage(), &reference, 11, 20);
     assert!(
         store
             .app_storage()
@@ -911,12 +941,7 @@ fn attachment_policy_park_resumes_on_readmission_but_terminal_failure_does_not()
             .is_empty()
     );
     assert_eq!(
-        store
-            .app_storage()
-            .attachment_acquisition_status(&reference)
-            .unwrap()
-            .unwrap()
-            .state,
+        acquisition_status(&store.app_storage(), &reference).state,
         AttachmentAcquisitionState::Parked,
     );
     assert_eq!(
@@ -935,18 +960,12 @@ fn attachment_policy_park_resumes_on_readmission_but_terminal_failure_does_not()
         app.due_attachment_acquisitions(11, 64).unwrap(),
         vec![reference.clone()]
     );
-    let job = app
-        .claim_attachment_acquisition(&reference, 11, 20)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &reference, 11, 20);
     assert!(app.fail_attachment_acquisition(&job, None).unwrap());
     assert_eq!(request(&app, "one"), reference);
     assert!(app.due_attachment_acquisitions(11, 64).unwrap().is_empty());
     assert_eq!(
-        app.attachment_acquisition_status(&reference)
-            .unwrap()
-            .unwrap()
-            .state,
+        acquisition_status(&app, &reference).state,
         AttachmentAcquisitionState::Blocked
     );
     assert!(app.retry_attachment_acquisition(&reference, 12).unwrap());
@@ -989,8 +1008,7 @@ fn attachment_background_demand_tracks_sources_and_acceptance() {
 
 #[test]
 fn attachment_worker_acknowledgement_cannot_lose_source_updates_and_removal_stays_suppressed() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     seed(&store, "one");
     let first = app.attachment_worker_demands(1).unwrap().pop().unwrap();
     // A repair can recreate the same slot while the caller holds a work item.
@@ -1051,27 +1069,16 @@ fn attachment_startup_reclaims_only_abandoned_attempts_in_bounded_batches() {
         seed(&store, name);
     }
     let active = request(&app, "active");
-    let old = app
-        .claim_attachment_acquisition(&active, 12, 1200)
-        .unwrap()
-        .unwrap();
+    let old = claim(&app, &active, 12, 1200);
     let second = request(&app, "second");
-    app.claim_attachment_acquisition(&second, 12, 1200)
-        .unwrap()
-        .unwrap();
+    claim(&app, &second, 12, 1200);
     let retry = request(&app, "retry");
-    let job = app
-        .claim_attachment_acquisition(&retry, 12, 1200)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &retry, 12, 1200);
     app.fail_attachment_acquisition(&job, Some(100)).unwrap();
     let ready = request(&app, "ready");
     publish(&app, &ready);
     let blocked = request(&app, "blocked");
-    let job = app
-        .claim_attachment_acquisition(&blocked, 12, 1200)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &blocked, 12, 1200);
     app.fail_attachment_acquisition(&job, None).unwrap();
     store.close().unwrap();
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
@@ -1091,35 +1098,15 @@ fn attachment_startup_reclaims_only_abandoned_attempts_in_bounded_batches() {
     let mut expected = vec![active.clone(), second];
     expected.sort_by(|a, b| a.token.cmp(&b.token));
     assert_eq!(due, expected);
+    assert_completion(&app, &old, 13, 10000, AttachmentPublishResult::Superseded);
+    let new = claim(&app, &active, 13, 100);
+    assert_completion(&app, &new, 13, 10000, AttachmentPublishResult::Published);
+    assert_eq!(acquisition_status(&app, &retry).due, Some(100));
     assert_eq!(
-        app.complete_attachment_acquisition(&old, BODY, 13, 10000)
-            .unwrap(),
-        AttachmentPublishResult::Superseded
-    );
-    let new = app
-        .claim_attachment_acquisition(&active, 13, 100)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        app.complete_attachment_acquisition(&new, BODY, 13, 10000)
-            .unwrap(),
-        AttachmentPublishResult::Published
-    );
-    assert_eq!(
-        app.attachment_acquisition_status(&retry)
-            .unwrap()
-            .unwrap()
-            .due,
-        Some(100)
-    );
-    assert_eq!(
-        app.attachment_acquisition_status(&blocked)
-            .unwrap()
-            .unwrap()
-            .state,
+        acquisition_status(&app, &blocked).state,
         AttachmentAcquisitionState::Blocked
     );
-    assert_eq!(read(&app, &ready), BODY);
+    assert_read(&app, &ready);
 }
 
 /// Worker admission as the app hands it to readmission: room for a download
@@ -1166,10 +1153,7 @@ fn attachment_partial_reopen_preserves_prefix_and_fences_old_attempts() {
     let app = store.app_storage();
     seed(&store, "one");
     let asset = request(&app, "one");
-    let old = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let old = claim(&app, &asset, 12, 100);
     let identity = partial_identity(10);
     assert!(checkpoint(&app, &old, &identity, 0, b"abc", 12).unwrap());
     let wire = app
@@ -1186,10 +1170,7 @@ fn attachment_partial_reopen_preserves_prefix_and_fences_old_attempts() {
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let app = store.app_storage();
     app.resume_attachment_acquisitions(13, 64).unwrap();
-    let job = app
-        .claim_attachment_acquisition(&asset, 13, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 13, 100);
     assert!(
         !app.record_attachment_partial(&old, &identity, &wire, 6, 13)
             .unwrap(),
@@ -1232,18 +1213,14 @@ fn attachment_partial_reopen_preserves_prefix_and_fences_old_attempts() {
 #[test]
 fn a_checkpoint_append_on_a_full_database_reports_capacity() {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     let media = media_store::MediaStore::new(
         dir.path().join(media_store::MEDIA_DIRECTORY),
         crate::SqliteMediaCatalog::new(app.clone()),
     );
     seed(&store, "full");
     let asset = request(&app, "full");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 12, 100);
     let target = app.attachment_checkpoint(&job, partial_identity(10), || 12);
     assert!(media.checkpoint_append(&target, 0, b"abc").unwrap());
     // Recording the length needs more pages than the database may grow.
@@ -1274,18 +1251,15 @@ fn a_checkpoint_append_on_a_full_database_reports_capacity() {
 
 #[test]
 fn attachment_partial_record_rollback_and_terminal_cleanup() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "one");
-    let a = request(&app, "one");
-    let job = app
-        .claim_attachment_acquisition(&a, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (store, app, a) = requested("one");
+    let job = claim(&app, &a, 12, 100);
     let identity = partial_identity(10);
     assert!(checkpoint(&app, &job, &identity, 0, b"abcdef", 12).unwrap());
     // A record that fails leaves the recorded length where it was.
-    store.lock().unwrap().execute_batch("CREATE TRIGGER refuse_record BEFORE UPDATE OF received ON attachment_partial BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+    sql(
+        &store,
+        "CREATE TRIGGER refuse_record BEFORE UPDATE OF received ON attachment_partial BEGIN SELECT RAISE(ABORT,'injected'); END;",
+    );
     assert_failed_with(checkpoint(&app, &job, &identity, 6, b"xyz", 12), "injected");
     assert_eq!(
         app.load_attachment_partial(&job, 12, 10, None)
@@ -1294,33 +1268,21 @@ fn attachment_partial_record_rollback_and_terminal_cleanup() {
             .received,
         6
     );
-    store
-        .lock()
-        .unwrap()
-        .execute_batch("DROP TRIGGER refuse_record;")
-        .unwrap();
+    sql(&store, "DROP TRIGGER refuse_record;");
     // A terminal failure releases the checkpoint row (its wire file follows
     // through the media sweep).
     app.fail_attachment_acquisition(&job, None).unwrap();
     assert_eq!(partial_usage(&store), 0);
-    let rows: i64 = store
-        .lock()
-        .unwrap()
-        .query_row("SELECT count(*) FROM attachment_partial", [], |r| r.get(0))
-        .unwrap();
+    let rows: i64 = scalar(&store, "SELECT count(*) FROM attachment_partial", []);
     assert_eq!(rows, 0);
 }
 #[test]
 fn attachment_partial_expiry_is_bounded_and_shrinking_limit_discards() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     for name in ["one", "two"] {
         seed(&store, name);
         let asset = request(&app, name);
-        let job = app
-            .claim_attachment_acquisition(&asset, 12, 100000)
-            .unwrap()
-            .unwrap();
+        let job = claim(&app, &asset, 12, 100000);
         assert!(checkpoint(&app, &job, &partial_identity(10), 0, b"abc", 12).unwrap());
     }
     assert_eq!(partial_usage(&store), 6);
@@ -1329,10 +1291,7 @@ fn attachment_partial_expiry_is_bounded_and_shrinking_limit_discards() {
     assert_eq!(partial_usage(&store), 0);
     seed(&store, "three");
     let asset = request(&app, "three");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 12, 100);
     assert!(checkpoint(&app, &job, &partial_identity(10), 0, b"abc", 12).unwrap());
     assert_eq!(partial_usage(&store), 3);
     assert!(
@@ -1345,14 +1304,8 @@ fn attachment_partial_expiry_is_bounded_and_shrinking_limit_discards() {
 
 #[test]
 fn attachment_partial_locator_mismatch_does_not_discard_the_checkpoint() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "one");
-    let asset = request(&app, "one");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (store, app, asset) = requested("one");
+    let job = claim(&app, &asset, 12, 100);
     let identity = partial_identity(10);
     assert!(checkpoint(&app, &job, &identity, 0, b"abc", 12).unwrap());
     assert!(
@@ -1377,14 +1330,8 @@ fn attachment_partial_locator_mismatch_does_not_discard_the_checkpoint() {
 
 #[test]
 fn attachment_partial_cleanup_is_locator_ciphertext_and_attempt_scoped() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "one");
-    let asset = request(&app, "one");
-    let old = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (store, app, asset) = requested("one");
+    let old = claim(&app, &asset, 12, 100);
     let identity = partial_identity(10);
     assert!(checkpoint(&app, &old, &identity, 0, b"abc", 12).unwrap());
     for pair in [([1; 32], [3; 32]), ([4; 32], [2; 32])] {
@@ -1396,10 +1343,7 @@ fn attachment_partial_cleanup_is_locator_ciphertext_and_attempt_scoped() {
         assert_eq!(partial_usage(&store), 3);
     }
     app.resume_attachment_acquisitions(13, 64).unwrap();
-    let current = app
-        .claim_attachment_acquisition(&asset, 13, 100)
-        .unwrap()
-        .unwrap();
+    let current = claim(&app, &asset, 13, 100);
     assert!(
         !app.clear_attachment_partial(&old, 13, Some((&[1; 32], &[2; 32])))
             .unwrap()
@@ -1433,8 +1377,7 @@ fn attachment_partial_cleanup_is_locator_ciphertext_and_attempt_scoped() {
 
 #[test]
 fn attachment_local_metadata_is_read_only_and_follows_byte_visibility() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     seed(&store, "one");
     let lookup = |now| {
         app.retained_attachment_asset(GROUP, "one", "source-one", 0, now)
@@ -1461,27 +1404,16 @@ fn attachment_local_metadata_is_read_only_and_follows_byte_visibility() {
     sql(&store, "UPDATE app_events SET retention_expires_at=20");
     assert!(lookup(19).is_some());
     assert!(lookup(20).is_none());
-    assert!(
-        app.read_retained_attachment(&reference, 20, 0, 1)
-            .unwrap()
-            .is_none()
-    );
+    assert!(!body_visible(&app, &reference, 20, 1));
     sql(&store, "UPDATE app_events SET retention_expires_at=NULL");
     app.remove_local_attachment(GROUP, "one", 0).unwrap();
     assert!(lookup(12).is_none());
-    assert!(
-        app.read_retained_attachment(&reference, 12, 0, 1)
-            .unwrap()
-            .is_none()
-    );
+    assert!(!body_visible(&app, &reference, 12, 1));
 }
 
 #[test]
 fn attachment_asset_opaque_references_are_bounded_and_store_scoped() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "one");
-    let reference = request(&app, "one");
+    let (store, app, reference) = requested("one");
     publish(&app, &reference);
     let opaque = reference.to_opaque();
     assert_eq!(AttachmentAssetRef::from_opaque(&opaque).unwrap(), reference);
@@ -1495,22 +1427,12 @@ fn attachment_asset_opaque_references_are_bounded_and_store_scoped() {
         assert!(AttachmentAssetRef::from_opaque(&input).is_err());
     }
     let other = SqliteAccountStorage::in_memory().unwrap();
-    assert!(
-        other
-            .app_storage()
-            .read_retained_attachment(&reference, 12, 0, 1)
-            .unwrap()
-            .is_none()
-    );
+    assert!(!body_visible(&other.app_storage(), &reference, 12, 1));
     sql(
         &store,
         "UPDATE chat_presentation_meta SET store_epoch=randomblob(16)",
     );
-    assert!(
-        app.read_retained_attachment(&reference, 12, 0, 1)
-            .unwrap()
-            .is_none()
-    );
+    assert!(!body_visible(&app, &reference, 12, 1));
     assert!(
         app.retained_attachment_asset(GROUP, "one", "source-one", 0, 12)
             .unwrap()
@@ -1526,11 +1448,7 @@ fn attachment_cancellation_is_durable_and_only_explicit_retry_readmits() {
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     seed(&store, "cancel");
     let reference = request(&store.app_storage(), "cancel");
-    let old = store
-        .app_storage()
-        .claim_attachment_acquisition(&reference, 12, 100)
-        .unwrap()
-        .unwrap();
+    let old = claim(&store.app_storage(), &reference, 12, 100);
     assert!(
         store
             .app_storage()
@@ -1538,12 +1456,12 @@ fn attachment_cancellation_is_durable_and_only_explicit_retry_readmits() {
             .unwrap(),
         "cancel must persist user intent"
     );
-    assert_eq!(
-        store
-            .app_storage()
-            .complete_attachment_acquisition(&old, BODY, 13, 10000)
-            .unwrap(),
-        AttachmentPublishResult::Superseded
+    assert_completion(
+        &store.app_storage(),
+        &old,
+        13,
+        10000,
+        AttachmentPublishResult::Superseded,
     );
     drop(store);
     let store = SqliteAccountStorage::open_encrypted(&path, &key)
@@ -1589,53 +1507,27 @@ fn transfer(store: &SqliteAppStorage, message: &str, automatic: bool) -> Attachm
 }
 #[test]
 fn cancellation_preserves_partial_until_expiry_and_never_removes_ready_bytes() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "partial");
-    let asset = request(&app, "partial");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (store, app, asset) = requested("partial");
+    let job = claim(&app, &asset, 12, 100);
     checkpoint(&app, &job, &partial_identity(10), 0, b"abc", 12).unwrap();
     assert_eq!(partial_usage(&store), 3);
     app.cancel_attachment_acquisition(&asset).unwrap();
     assert_eq!(partial_usage(&store), 3);
-    assert_eq!(
-        transfer(&app, "partial", true).state,
-        AttachmentTransferState::Cancelled
-    );
+    assert_transfer(&app, "partial", true, AttachmentTransferState::Cancelled);
     app.set_attachment_download_policy(&policy(false, 64), 13)
         .unwrap();
     app.set_attachment_download_policy(&policy(true, 128), 14)
         .unwrap();
-    assert_eq!(
-        transfer(&app, "partial", true).state,
-        AttachmentTransferState::Cancelled
-    );
-    assert!(
-        app.attachment_transfer_candidates(20, 64, true)
-            .unwrap()
-            .is_empty()
-    );
+    assert_transfer(&app, "partial", true, AttachmentTransferState::Cancelled);
+    assert!(candidates(&app, 20, true).is_empty());
     app.prune_attachment_partials(12 + 24 * 3600 + 1, 64)
         .unwrap();
     assert_eq!(partial_usage(&store), 0);
     app.explicitly_retry_attachment(&asset, 20).unwrap();
-    let job = app
-        .claim_attachment_acquisition(&asset, 20, 100)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        app.complete_attachment_acquisition(&job, BODY, 21, 10000)
-            .unwrap(),
-        AttachmentPublishResult::Published
-    );
+    let job = claim(&app, &asset, 20, 100);
+    assert_completion(&app, &job, 21, 10000, AttachmentPublishResult::Published);
     assert!(!app.cancel_attachment_acquisition(&asset).unwrap());
-    assert_eq!(
-        transfer(&app, "partial", true).state,
-        AttachmentTransferState::Ready
-    );
+    assert_transfer(&app, "partial", true, AttachmentTransferState::Ready);
     assert_eq!(
         &*app
             .read_retained_attachment(&asset, 21, 0, 100)
@@ -1646,21 +1538,14 @@ fn cancellation_preserves_partial_until_expiry_and_never_removes_ready_bytes() {
 }
 #[test]
 fn disabled_policy_fences_automatic_completion_but_preserves_promoted_explicit_work() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     for m in ["automatic", "explicit"] {
         seed(&store, m);
     }
     let automatic = request(&app, "automatic");
     let explicit = request(&app, "explicit");
-    let automatic_job = app
-        .claim_attachment_acquisition(&automatic, 12, 100)
-        .unwrap()
-        .unwrap();
-    let explicit_job = app
-        .claim_attachment_acquisition(&explicit, 12, 100)
-        .unwrap()
-        .unwrap();
+    let automatic_job = claim(&app, &automatic, 12, 100);
+    let explicit_job = claim(&app, &explicit, 12, 100);
     // Promotion must preserve an already-running attempt, not start a duplicate.
     app.explicitly_retry_attachment(&explicit, 13).unwrap();
     app.set_attachment_download_policy(&policy(false, 64), 14)
@@ -1673,25 +1558,22 @@ fn disabled_policy_fences_automatic_completion_but_preserves_promoted_explicit_w
         app.attachment_transfer_is_active(&explicit_job, 15)
             .unwrap()
     );
-    assert_eq!(
-        transfer(&app, "automatic", false).state,
-        AttachmentTransferState::Paused
+    assert_transfer(&app, "automatic", false, AttachmentTransferState::Paused);
+    assert_completion(
+        &app,
+        &automatic_job,
+        15,
+        10000,
+        AttachmentPublishResult::Superseded,
     );
-    assert_eq!(
-        app.complete_attachment_acquisition(&automatic_job, BODY, 15, 10000)
-            .unwrap(),
-        AttachmentPublishResult::Superseded
+    assert_completion(
+        &app,
+        &explicit_job,
+        15,
+        10000,
+        AttachmentPublishResult::Published,
     );
-    assert_eq!(
-        app.complete_attachment_acquisition(&explicit_job, BODY, 15, 10000)
-            .unwrap(),
-        AttachmentPublishResult::Published
-    );
-    assert!(
-        app.attachment_transfer_candidates(20, 64, false)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(candidates(&app, 20, false).is_empty());
     assert_eq!(
         app.attachment_download_policy(&policy(true, 100)).unwrap(),
         policy(false, 64)
@@ -1699,15 +1581,11 @@ fn disabled_policy_fences_automatic_completion_but_preserves_promoted_explicit_w
 }
 #[test]
 fn cap_increase_readmits_size_failures_but_not_integrity_or_cancelled_work() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     for m in ["size", "integrity", "cancel"] {
         seed(&store, m);
         let asset = request(&app, m);
-        let job = app
-            .claim_attachment_acquisition(&asset, 12, 100)
-            .unwrap()
-            .unwrap();
+        let job = claim(&app, &asset, 12, 100);
         match m {
             "size" => app.block_attachment_size_policy(&job, 64, 13).unwrap(),
             "integrity" => {
@@ -1722,25 +1600,12 @@ fn cap_increase_readmits_size_failures_but_not_integrity_or_cancelled_work() {
     }
     app.set_attachment_download_policy(&policy(true, 64), 13)
         .unwrap();
-    assert!(
-        app.attachment_transfer_candidates(20, 64, true)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(candidates(&app, 20, true).is_empty());
     app.set_attachment_download_policy(&policy(true, 128), 14)
         .unwrap();
-    assert_eq!(
-        app.attachment_transfer_candidates(20, 64, true).unwrap(),
-        vec![request(&app, "size")]
-    );
-    assert_eq!(
-        transfer(&app, "integrity", true).state,
-        AttachmentTransferState::Failed
-    );
-    assert_eq!(
-        transfer(&app, "cancel", true).state,
-        AttachmentTransferState::Cancelled
-    );
+    assert_eq!(candidates(&app, 20, true), vec![request(&app, "size")]);
+    assert_transfer(&app, "integrity", true, AttachmentTransferState::Failed);
+    assert_transfer(&app, "cancel", true, AttachmentTransferState::Cancelled);
     // The cancelled job stays parked off the due index the readmission seeks.
     let cancelled: (i64, Option<i64>, Option<i64>) = store
         .lock()
@@ -1755,70 +1620,48 @@ fn cap_increase_readmits_size_failures_but_not_integrity_or_cancelled_work() {
 }
 #[test]
 fn progress_is_monotonic_per_http_generation_and_fenced_by_attempt() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "progress");
-    let asset = request(&app, "progress");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
-    assert!(
-        app.update_attachment_progress(&job, 13, 1, 8, Some(12), true)
+    let (_store, app, asset) = requested("progress");
+    let job = claim(&app, &asset, 12, 100);
+    let update = |now, received, total, reset| {
+        app.update_attachment_progress(&job, now, 1, received, total, reset)
             .unwrap()
-    );
-    assert!(
-        !app.update_attachment_progress(&job, 13, 1, 7, Some(12), false)
-            .unwrap()
-    );
+    };
+    assert!(update(13, 8, Some(12), true));
+    assert!(!update(13, 7, Some(12), false));
     let first = transfer(&app, "progress", true);
     assert_eq!((first.attempt, first.received), (1, 8));
-    assert!(
-        app.update_attachment_progress(&job, 14, 1, 0, None, true)
-            .unwrap()
-    );
-    assert!(
-        app.update_attachment_progress(&job, 14, 1, 12, Some(12), false)
-            .unwrap()
-    );
+    assert!(update(14, 0, None, true));
+    assert!(update(14, 12, Some(12), false));
     app.update_attachment_phase(&job, 15, 2).unwrap();
     let second = transfer(&app, "progress", true);
     assert_eq!((second.attempt, second.received), (2, 12));
     assert_eq!(second.state, AttachmentTransferState::VerifyingCiphertext);
     app.cancel_attachment_acquisition(&asset).unwrap();
     assert!(!app.update_attachment_phase(&job, 16, 4).unwrap());
-    assert!(
-        !app.update_attachment_progress(&job, 16, 1, 0, None, true)
-            .unwrap()
-    );
+    assert!(!update(16, 0, None, true));
 }
 #[test]
 fn explicit_then_recent_candidates_precede_backfill() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     for (m, t) in [("old", 1), ("new", 30), ("explicit", 2)] {
         seed(&store, m);
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE attachment_history SET received_at=?2 WHERE message_id_hex=?1",
-                params![m, t],
-            )
-            .unwrap();
+        execute(
+            &store,
+            "UPDATE attachment_history SET received_at=?2 WHERE message_id_hex=?1",
+            params![m, t],
+        );
         request(&app, m);
     }
     let explicit = request(&app, "explicit");
     app.explicitly_retry_attachment(&explicit, 12).unwrap();
     assert_eq!(
-        app.attachment_transfer_candidates(20, 64, true).unwrap(),
+        candidates(&app, 20, true),
         vec![explicit, request(&app, "new"), request(&app, "old")]
     );
 }
 #[test]
 fn stale_download_again_does_not_clear_removal_and_valid_request_is_explicit() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     seed(&store, "removed");
     request(&app, "removed");
     app.remove_local_attachment(GROUP, "removed", 0).unwrap();
@@ -1829,62 +1672,35 @@ fn stale_download_again_does_not_clear_removal_and_valid_request_is_explicit() {
             .unwrap(),
         AttachmentDemand::Unavailable
     ));
-    assert_eq!(
-        transfer(&app, "removed", true).state,
-        AttachmentTransferState::Removed
-    );
+    assert_transfer(&app, "removed", true, AttachmentTransferState::Removed);
     let AttachmentDemand::Requested(asset) = app
         .request_attachment_download_again(GROUP, &selected("removed"), digest(), 13)
         .unwrap()
     else {
         panic!("request missing")
     };
-    assert_eq!(
-        app.attachment_transfer_candidates(20, 64, false).unwrap(),
-        vec![asset]
-    );
+    assert_eq!(candidates(&app, 20, false), vec![asset]);
 }
 
 #[test]
 fn attachment_promoted_explicit_transfer_retries_with_full_limit_after_old_cap() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "promoted");
-    let asset = request(&app, "promoted");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (_store, app, asset) = requested("promoted");
+    let job = claim(&app, &asset, 12, 100);
     app.explicitly_retry_attachment(&asset, 13).unwrap();
     app.block_attachment_size_policy(&job, 64, 14).unwrap();
-    assert_eq!(
-        app.attachment_transfer_candidates(20, 64, false).unwrap(),
-        vec![asset]
-    );
-    assert_eq!(
-        transfer(&app, "promoted", false).state,
-        AttachmentTransferState::Queued
-    );
+    assert_eq!(candidates(&app, 20, false), vec![asset]);
+    assert_transfer(&app, "promoted", false, AttachmentTransferState::Queued);
 }
 
 #[test]
 fn attachment_retry_claim_resets_progress_before_any_response_body() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "retry-progress");
-    let asset = request(&app, "retry-progress");
-    let old = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (_store, app, asset) = requested("retry-progress");
+    let old = claim(&app, &asset, 12, 100);
     app.update_attachment_progress(&old, 13, 1, 8, Some(12), true)
         .unwrap();
     let previous = transfer(&app, "retry-progress", true);
     app.fail_attachment_acquisition(&old, Some(14)).unwrap();
-    let current = app
-        .claim_attachment_acquisition(&asset, 14, 100)
-        .unwrap()
-        .unwrap();
+    let current = claim(&app, &asset, 14, 100);
     let claimed = transfer(&app, "retry-progress", true);
     assert_eq!(claimed.state, AttachmentTransferState::Downloading);
     assert!(
@@ -1996,10 +1812,7 @@ fn attachment_transfer_snapshot_does_not_take_the_writer_lock() {
 fn attachment_transfer_candidates_seek_past_future_backoff() {
     use crate::base::query_work_test_support::{QUERY_MEASUREMENT, measure};
     let _guard = QUERY_MEASUREMENT.lock().unwrap();
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "future");
-    let ready = request(&app, "future");
+    let (store, app, ready) = requested("future");
     store.lock().unwrap().execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<20000)
         INSERT INTO attachment_acquisition(token,group_id_hex,message_id_hex,attachment_index,source_message_id_hex,source_epoch,slot_json,plaintext_digest,due,explicit_request)
         SELECT randomblob(16),group_id_hex,message_id_hex,i,source_message_id_hex,source_epoch,slot_json,plaintext_digest,100000,1
@@ -2020,38 +1833,20 @@ fn attachment_transfer_candidates_seek_past_future_backoff() {
 
 #[test]
 fn attachment_partial_forward_progress_resets_backoff_but_replay_does_not() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "slow");
-    let asset = request(&app, "slow");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (store, app, asset) = requested("slow");
+    let job = claim(&app, &asset, 12, 100);
     let identity = partial_identity(12);
     checkpoint(&app, &job, &identity, 0, b"abcd", 13).unwrap();
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE attachment_acquisition SET attempts=9 WHERE token=?1",
-            [&asset.token],
-        )
-        .unwrap();
-    checkpoint(&app, &job, &identity, 0, b"abcd", 14).unwrap();
-    assert_eq!(
-        app.attachment_acquisition_status(&asset)
-            .unwrap()
-            .unwrap()
-            .attempts,
-        9
+    execute(
+        &store,
+        "UPDATE attachment_acquisition SET attempts=9 WHERE token=?1",
+        [&asset.token],
     );
+    checkpoint(&app, &job, &identity, 0, b"abcd", 14).unwrap();
+    assert_eq!(acquisition_status(&app, &asset).attempts, 9);
     checkpoint(&app, &job, &identity, 4, b"ef", 15).unwrap();
     assert_eq!(
-        app.attachment_acquisition_status(&asset)
-            .unwrap()
-            .unwrap()
-            .attempts,
+        acquisition_status(&app, &asset).attempts,
         1,
         "new resumable bytes must break a failure streak"
     );
@@ -2059,14 +1854,8 @@ fn attachment_partial_forward_progress_resets_backoff_but_replay_does_not() {
 
 #[test]
 fn attachment_transfer_snapshot_reports_expiry_even_for_ready_rows() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "expiry");
-    let asset = request(&app, "expiry");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (store, app, asset) = requested("expiry");
+    let job = claim(&app, &asset, 12, 100);
     app.complete_attachment_acquisition(&job, BODY, 13, 1000)
         .unwrap();
     sql(&store, "UPDATE app_events SET retention_expires_at=25");
@@ -2104,15 +1893,7 @@ fn automatic_request(
             &selected(message),
             digest(),
             12,
-            (
-                &AttachmentDownloadPolicy {
-                    automatic: true,
-                    retained_bytes: 10000,
-                    disk_reserve: 0,
-                    transfer_limit: 100,
-                },
-                allowed,
-            ),
+            (&policy(true, 100), allowed),
         )
         .map(|(status, queued, _)| (status, queued))
         .unwrap()
@@ -2124,7 +1905,8 @@ fn automatic_demand_preserves_acquisition_history_after_authoritative_bytes_are_
     let path = dir.path().join("account.sqlite");
     let key = SqlCipherKey::raw([0x34; 32]);
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
-    for message in ["one", "two", "three", "four", "five", "six", "seven"] {
+    let messages = ["one", "two", "three", "four", "five", "six", "seven"];
+    for message in messages {
         seed(&store, message);
         let (state, queued) = automatic_request(&store.app_storage(), message, true);
         assert!(queued);
@@ -2148,7 +1930,7 @@ fn automatic_demand_preserves_acquisition_history_after_authoritative_bytes_are_
         .unwrap()
         .app_storage();
     for _ in 0..10 {
-        for message in ["one", "two", "three", "four", "five", "six", "seven"] {
+        for message in messages {
             let (state, queued) = automatic_request(&store, message, true);
             assert!(!queued);
             assert_eq!(
@@ -2156,12 +1938,7 @@ fn automatic_demand_preserves_acquisition_history_after_authoritative_bytes_are_
                 AttachmentTransferState::PreviouslyAcquiredUnavailable
             );
         }
-        assert!(
-            store
-                .attachment_transfer_candidates(1000, 64, true)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(candidates(&store, 1000, true).is_empty());
     }
     let reference = request(&store, "one");
     assert!(store.explicitly_retry_attachment(&reference, 12).unwrap());
@@ -2174,8 +1951,7 @@ fn automatic_demand_preserves_acquisition_history_after_authoritative_bytes_are_
 
 #[test]
 fn automatic_demand_preserves_suppression_deadlines_and_policy() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     seed(&store, "one");
     assert_eq!(
         automatic_request(&app, "one", false).0.unwrap().state,
@@ -2185,10 +1961,7 @@ fn automatic_demand_preserves_suppression_deadlines_and_policy() {
     let (status, queued) = automatic_request(&app, "one", true);
     assert!(queued);
     let reference = status.unwrap().reference.unwrap();
-    let job = app
-        .claim_attachment_acquisition(&reference, 12, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &reference, 12, 100);
     app.fail_attachment_acquisition(&job, Some(50)).unwrap();
     for _ in 0..10 {
         let (status, queued) = automatic_request(&app, "one", true);
@@ -2214,24 +1987,12 @@ fn automatic_network_budget_survives_progress_reopen_and_repeated_demand() {
     let key = SqlCipherKey::raw([0x35; 32]);
     let mut store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     seed(&store, "one");
-    let reference = automatic_request(&store.app_storage(), "one", true)
-        .0
-        .unwrap()
-        .reference
-        .unwrap();
+    let reference = automatic_asset(&store.app_storage(), "one");
     for attempt in 0..4 {
+        let app = store.app_storage();
         let now = 12 + attempt;
-        let job = store
-            .app_storage()
-            .claim_attachment_acquisition(&reference, now, 100)
-            .unwrap()
-            .unwrap();
-        assert!(
-            store
-                .app_storage()
-                .begin_attachment_network_attempt(&job, now)
-                .unwrap()
-        );
+        let job = claim(&app, &reference, now, 100);
+        assert!(app.begin_attachment_network_attempt(&job, now).unwrap());
         assert!(
             checkpoint(
                 &store.app_storage(),
@@ -2243,21 +2004,11 @@ fn automatic_network_budget_survives_progress_reopen_and_repeated_demand() {
             )
             .unwrap()
         );
-        assert_eq!(
-            store
-                .app_storage()
-                .attachment_acquisition_status(&reference)
-                .unwrap()
-                .unwrap()
-                .attempts,
-            1
-        );
-        store
-            .app_storage()
-            .fail_attachment_acquisition(&job, Some(now + 1))
+        assert_eq!(acquisition_status(&app, &reference).attempts, 1);
+        app.fail_attachment_acquisition(&job, Some(now + 1))
             .unwrap();
         for _ in 0..10 {
-            assert!(!automatic_request(&store.app_storage(), "one", true).1);
+            assert!(!automatic_request(&app, "one", true).1);
         }
         store.close().unwrap();
         store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
@@ -2266,37 +2017,15 @@ fn automatic_network_budget_survives_progress_reopen_and_repeated_demand() {
             .resume_attachment_acquisitions(now + 1, 64)
             .unwrap();
     }
-    assert!(
-        store
-            .app_storage()
-            .claim_attachment_acquisition(&reference, 100, 200)
-            .unwrap()
-            .is_none()
-    );
+    let app = store.app_storage();
+    assert_no_claim(&app, &reference, 100, 200);
     assert_eq!(
-        automatic_request(&store.app_storage(), "one", true)
-            .0
-            .unwrap()
-            .state,
+        automatic_request(&app, "one", true).0.unwrap().state,
         AttachmentTransferState::RetryExhausted
     );
-    assert!(
-        store
-            .app_storage()
-            .explicitly_retry_attachment(&reference, 100)
-            .unwrap()
-    );
-    let job = store
-        .app_storage()
-        .claim_attachment_acquisition(&reference, 100, 200)
-        .unwrap()
-        .unwrap();
-    assert!(
-        store
-            .app_storage()
-            .begin_attachment_network_attempt(&job, 100)
-            .unwrap()
-    );
+    assert!(app.explicitly_retry_attachment(&reference, 100).unwrap());
+    let job = claim(&app, &reference, 100, 200);
+    assert!(app.begin_attachment_network_attempt(&job, 100).unwrap());
 }
 
 #[test]
@@ -2307,30 +2036,12 @@ fn automatic_completed_body_is_terminal_after_capacity_failure_or_process_death(
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     for message in ["capacity", "crash"] {
         seed(&store, message);
-        let reference = automatic_request(&store.app_storage(), message, true)
-            .0
-            .unwrap()
-            .reference
-            .unwrap();
-        let job = store
-            .app_storage()
-            .claim_attachment_acquisition(&reference, 12, 100)
-            .unwrap()
-            .unwrap();
-        assert!(
-            store
-                .app_storage()
-                .mark_attachment_body_completed(&job, 12)
-                .unwrap()
-        );
+        let app = store.app_storage();
+        let reference = automatic_asset(&app, message);
+        let job = claim(&app, &reference, 12, 100);
+        assert!(app.mark_attachment_body_completed(&job, 12).unwrap());
         if message == "capacity" {
-            assert_eq!(
-                store
-                    .app_storage()
-                    .complete_attachment_acquisition(&job, BODY, 12, 0)
-                    .unwrap(),
-                AttachmentPublishResult::CapacityBlocked
-            );
+            assert_completion(&app, &job, 12, 0, AttachmentPublishResult::CapacityBlocked);
         }
     }
     store.close().unwrap();
@@ -2352,20 +2063,12 @@ fn automatic_completed_body_is_terminal_after_capacity_failure_or_process_death(
                 .is_none()
         );
     }
-    assert!(
-        store
-            .attachment_transfer_candidates(1000, 64, true)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(candidates(&store, 1000, true).is_empty());
 }
 
 #[test]
 fn automatic_history_replacement_is_independent_but_slot_removal_stays_suppressed() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "one");
-    let original = request(&app, "one");
+    let (store, app, original) = requested("one");
     publish(&app, &original);
     // Simulate an authoritative source-selection update, not another rendering.
     sql(
@@ -2376,23 +2079,14 @@ fn automatic_history_replacement_is_independent_but_slot_removal_stays_suppresse
         .attachment_control_entry(GROUP, "one", "replacement", 0, 12)
         .unwrap()
         .unwrap();
-    let policy = AttachmentDownloadPolicy {
-        automatic: true,
-        retained_bytes: 10000,
-        disk_reserve: 0,
-        transfer_limit: 100,
-    };
+    let policy = policy(true, 100);
     let (status, queued, _) = app
         .request_automatic_attachment(GROUP, &entry, digest(), 12, (&policy, true))
         .unwrap();
     assert!(queued);
     let replacement = status.unwrap().reference.unwrap();
     assert_ne!(replacement, original);
-    assert!(
-        app.read_retained_attachment(&original, 12, 0, 100)
-            .unwrap()
-            .is_none()
-    );
+    assert!(!body_visible(&app, &original, 12, 100));
     app.remove_attachment_reference(&replacement).unwrap();
     sql(
         &store,
@@ -2411,14 +2105,7 @@ fn automatic_history_replacement_is_independent_but_slot_removal_stays_suppresse
 
 #[test]
 fn automatic_request_can_readmit_eligible_parked_work_without_replacing_identity() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "one");
-    let reference = automatic_request(&app, "one", true)
-        .0
-        .unwrap()
-        .reference
-        .unwrap();
+    let (store, app, reference) = requested_automatically("one");
     sql(&store, "UPDATE attachment_acquisition SET state=5,due=NULL");
     assert!(!automatic_request(&app, "one", false).1);
     let (state, queued) = automatic_request(&app, "one", true);
@@ -2430,66 +2117,30 @@ fn automatic_request_can_readmit_eligible_parked_work_without_replacing_identity
 
 #[test]
 fn automatic_budget_does_not_invalidate_a_live_final_attempt() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "one");
-    let asset = automatic_request(&app, "one", true)
-        .0
-        .unwrap()
-        .reference
-        .unwrap();
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (_store, app, asset) = requested_automatically("one");
+    let job = claim(&app, &asset, 12, 100);
     for _ in 0..64 {
         assert!(app.begin_attachment_network_attempt(&job, 12).unwrap());
     }
-    assert!(
-        app.claim_attachment_acquisition(&asset, 13, 200)
-            .unwrap()
-            .is_none()
-    );
+    assert_no_claim(&app, &asset, 13, 200);
     assert!(app.attachment_transfer_is_active(&job, 13).unwrap());
     assert!(app.mark_attachment_body_completed(&job, 13).unwrap());
-    assert!(
-        app.claim_attachment_acquisition(&asset, 13, 200)
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        app.complete_attachment_acquisition(&job, BODY, 13, 10000)
-            .unwrap(),
-        AttachmentPublishResult::Published
-    );
+    assert_no_claim(&app, &asset, 13, 200);
+    assert_completion(&app, &job, 13, 10000, AttachmentPublishResult::Published);
 }
 
 #[test]
 fn automatic_retry_budget_also_bounds_failures_before_networking() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "one");
-    let asset = automatic_request(&app, "one", true)
-        .0
-        .unwrap()
-        .reference
-        .unwrap();
+    let (_store, app, asset) = requested_automatically("one");
     for now in 12..16 {
-        let job = app
-            .claim_attachment_acquisition(&asset, now, 100)
-            .unwrap()
-            .unwrap();
+        let job = claim(&app, &asset, now, 100);
         assert!(
             app.fail_attachment_acquisition(&job, Some(now + 1))
                 .unwrap()
         );
         assert_eq!(request(&app, "one"), asset);
     }
-    assert!(
-        app.claim_attachment_acquisition(&asset, 16, 100)
-            .unwrap()
-            .is_none()
-    );
+    assert_no_claim(&app, &asset, 16, 100);
     assert_eq!(
         automatic_request(&app, "one", true).0.unwrap().state,
         AttachmentTransferState::RetryExhausted
@@ -2498,20 +2149,10 @@ fn automatic_retry_budget_also_bounds_failures_before_networking() {
 
 #[test]
 fn automatic_permission_flaps_preserve_partial_and_do_not_spend_claim_budget() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "one");
-    let asset = automatic_request(&app, "one", true)
-        .0
-        .unwrap()
-        .reference
-        .unwrap();
+    let (store, app, asset) = requested_automatically("one");
     for round in 0..6 {
         let now = 100 + round * 60;
-        let job = app
-            .claim_attachment_acquisition(&asset, now, now + 180)
-            .unwrap()
-            .unwrap();
+        let job = claim(&app, &asset, now, now + 180);
         assert!(app.begin_attachment_network_attempt(&job, now).unwrap());
         assert!(checkpoint(&app, &job, &partial_identity(100), 0, b"prefix", now).unwrap());
         app.pause_automatic_attachments(now + 1).unwrap();
@@ -2527,11 +2168,7 @@ fn automatic_permission_flaps_preserve_partial_and_do_not_spend_claim_budget() {
             AttachmentTransferState::Paused
         );
         assert!(!automatic_request(&app, "one", true).1);
-        assert!(
-            app.attachment_transfer_candidates(now + 1000, 64, true)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(candidates(&app, now + 1000, true).is_empty());
         assert_eq!(
             app.resume_permitted_attachments(now + 2, [false; 4])
                 .unwrap(),
@@ -2542,11 +2179,7 @@ fn automatic_permission_flaps_preserve_partial_and_do_not_spend_claim_budget() {
                 .unwrap(),
             1
         );
-        assert!(
-            app.claim_attachment_acquisition(&asset, now + 19, now + 180)
-                .unwrap()
-                .is_none()
-        );
+        assert_no_claim(&app, &asset, now + 19, now + 180);
         let counters = store
             .lock()
             .unwrap()
@@ -2558,34 +2191,17 @@ fn automatic_permission_flaps_preserve_partial_and_do_not_spend_claim_budget() {
             .unwrap();
         assert_eq!(counters, (0, (round + 1) as i64));
     }
-    let job = app
-        .claim_attachment_acquisition(&asset, 1000, 1200)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 1000, 1200);
     assert!(app.mark_attachment_body_completed(&job, 1000).unwrap());
-    assert_eq!(
-        app.complete_attachment_acquisition(&job, BODY, 1000, 10000)
-            .unwrap(),
-        AttachmentPublishResult::Published
-    );
+    assert_completion(&app, &job, 1000, 10000, AttachmentPublishResult::Published);
 }
 
 #[test]
 fn automatic_verified_publication_survives_revocation_in_either_receipt_order() {
     for receipt_first in [false, true] {
         for durable_policy in [false, true] {
-            let store = SqliteAccountStorage::in_memory().unwrap();
-            let app = store.app_storage();
-            seed(&store, "one");
-            let asset = automatic_request(&app, "one", true)
-                .0
-                .unwrap()
-                .reference
-                .unwrap();
-            let job = app
-                .claim_attachment_acquisition(&asset, 12, 100)
-                .unwrap()
-                .unwrap();
+            let (_store, app, asset) = requested_automatically("one");
+            let job = claim(&app, &asset, 12, 100);
             if receipt_first {
                 assert!(app.mark_attachment_body_completed(&job, 13).unwrap());
             }
@@ -2599,11 +2215,7 @@ fn automatic_verified_publication_survives_revocation_in_either_receipt_order() 
                 assert!(app.mark_attachment_body_completed(&job, 15).unwrap());
             }
             assert!(!app.begin_attachment_network_attempt(&job, 15).unwrap());
-            assert_eq!(
-                app.complete_attachment_acquisition(&job, BODY, 15, 10000)
-                    .unwrap(),
-                AttachmentPublishResult::Published
-            );
+            assert_completion(&app, &job, 15, 10000, AttachmentPublishResult::Published);
             assert_eq!(
                 &*app
                     .read_retained_attachment(&asset, 15, 0, 100)
@@ -2618,209 +2230,102 @@ fn automatic_verified_publication_survives_revocation_in_either_receipt_order() 
 #[test]
 fn automatic_publication_receipt_does_not_override_cancel_or_removal() {
     for remove in [false, true] {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
-        seed(&store, "one");
-        let asset = automatic_request(&app, "one", true)
-            .0
-            .unwrap()
-            .reference
-            .unwrap();
-        let job = app
-            .claim_attachment_acquisition(&asset, 12, 100)
-            .unwrap()
-            .unwrap();
+        let (_store, app, asset) = requested_automatically("one");
+        let job = claim(&app, &asset, 12, 100);
         assert!(app.mark_attachment_body_completed(&job, 13).unwrap());
         if remove {
             app.remove_attachment_reference(&asset).unwrap();
         } else {
             app.cancel_attachment_acquisition(&asset).unwrap();
         }
-        assert_eq!(
-            app.complete_attachment_acquisition(&job, BODY, 15, 10000)
-                .unwrap(),
-            AttachmentPublishResult::Superseded
-        );
+        assert_completion(&app, &job, 15, 10000, AttachmentPublishResult::Superseded);
     }
 }
 
 #[test]
 fn native_attachment_retry_and_retention_failures_do_not_acquire_host_limits() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "one");
-    let asset = request(&app, "one");
+    let (_store, app, asset) = requested("one");
     for now in 12..22 {
-        let job = app
-            .claim_attachment_acquisition(&asset, now, 100)
-            .unwrap()
-            .unwrap();
+        let job = claim(&app, &asset, now, 100);
         for _ in 0..8 {
             assert!(app.begin_attachment_network_attempt(&job, now).unwrap());
         }
         assert!(app.mark_attachment_body_completed(&job, now).unwrap());
-        assert_eq!(
-            app.complete_attachment_acquisition(&job, BODY, now, 0)
-                .unwrap(),
-            AttachmentPublishResult::CapacityBlocked
-        );
+        assert_completion(&app, &job, now, 0, AttachmentPublishResult::CapacityBlocked);
         assert!(
             app.fail_attachment_acquisition(&job, Some(now + 1))
                 .unwrap()
         );
-        assert_eq!(
-            transfer(&app, "one", true).state,
-            AttachmentTransferState::RetryScheduled
-        );
+        assert_transfer(&app, "one", true, AttachmentTransferState::RetryScheduled);
     }
-    let job = app
-        .claim_attachment_acquisition(&asset, 30, 100)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        app.complete_attachment_acquisition(&job, BODY, 30, 10000)
-            .unwrap(),
-        AttachmentPublishResult::Published
-    );
+    let job = claim(&app, &asset, 30, 100);
+    assert_completion(&app, &job, 30, 10000, AttachmentPublishResult::Published);
 }
 
 #[test]
 fn attachment_preparation_deferral_backs_off_then_fails_until_explicit_retry() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    seed(&store, "one");
-    let asset = request(&store.app_storage(), "one");
-    let status = |store: &SqliteAccountStorage| {
-        store
-            .app_storage()
-            .attachment_acquisition_status(&asset)
-            .unwrap()
-            .unwrap()
-    };
+    let (_store, app, asset) = requested("one");
+    let status = || acquisition_status(&app, &asset);
     let mut now = 11;
     for delay in [15, 30, 60, 120, 240] {
-        assert!(
-            !store
-                .app_storage()
-                .defer_attachment_preparation(&asset, now)
-                .unwrap()
-        );
-        let deferred = status(&store);
+        assert!(!app.defer_attachment_preparation(&asset, now).unwrap());
+        let deferred = status();
         assert_eq!(deferred.state, AttachmentAcquisitionState::RetryScheduled);
         assert_eq!(deferred.due, Some(now + delay));
         assert_eq!(deferred.attempts, 0, "deferral is not a transfer attempt");
         // A job that is not yet due is left untouched.
         assert!(
-            !store
-                .app_storage()
-                .defer_attachment_preparation(&asset, now + delay - 1)
+            !app.defer_attachment_preparation(&asset, now + delay - 1)
                 .unwrap()
         );
-        assert_eq!(status(&store).due, Some(now + delay));
+        assert_eq!(status().due, Some(now + delay));
         now += delay;
     }
+    assert!(app.defer_attachment_preparation(&asset, now).unwrap());
+    assert_eq!(status().state, AttachmentAcquisitionState::Blocked);
+    assert_transfer(&app, "one", true, AttachmentTransferState::Failed);
+    assert_eq!(request(&app, "one"), asset);
     assert!(
-        store
-            .app_storage()
-            .defer_attachment_preparation(&asset, now)
-            .unwrap()
-    );
-    assert_eq!(status(&store).state, AttachmentAcquisitionState::Blocked);
-    assert_eq!(
-        transfer(&store.app_storage(), "one", true).state,
-        AttachmentTransferState::Failed
-    );
-    assert_eq!(request(&store.app_storage(), "one"), asset);
-    assert!(
-        store
-            .app_storage()
-            .due_attachment_acquisitions(u32::MAX.into(), 64)
+        app.due_attachment_acquisitions(u32::MAX.into(), 64)
             .unwrap()
             .is_empty()
     );
     // Explicit retry starts a fresh window; a claim also ends the streak.
-    assert!(
-        store
-            .app_storage()
-            .explicitly_retry_attachment(&asset, now)
-            .unwrap()
-    );
+    assert!(app.explicitly_retry_attachment(&asset, now).unwrap());
     for _ in 0..(MAX_PREPARATION_DEFERRALS - 1) {
-        assert!(
-            !store
-                .app_storage()
-                .defer_attachment_preparation(&asset, now)
-                .unwrap()
-        );
-        now = status(&store).due.unwrap();
+        assert!(!app.defer_attachment_preparation(&asset, now).unwrap());
+        now = status().due.unwrap();
     }
-    let job = store
-        .app_storage()
-        .claim_attachment_acquisition(&asset, now, now + 100)
-        .unwrap()
-        .unwrap();
-    assert!(
-        store
-            .app_storage()
-            .fail_attachment_acquisition(&job, Some(now))
-            .unwrap()
-    );
-    assert!(
-        !store
-            .app_storage()
-            .defer_attachment_preparation(&asset, now)
-            .unwrap()
-    );
-    assert_eq!(status(&store).due, Some(now + 15));
+    let job = claim(&app, &asset, now, now + 100);
+    assert!(app.fail_attachment_acquisition(&job, Some(now)).unwrap());
+    assert!(!app.defer_attachment_preparation(&asset, now).unwrap());
+    assert_eq!(status().due, Some(now + 15));
 }
 
 #[test]
 fn automatic_transport_budget_counts_each_attempt_and_keeps_size_cause_visible() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "one");
-    let asset = automatic_request(&app, "one", true)
-        .0
-        .unwrap()
-        .reference
-        .unwrap();
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (_store, app, asset) = requested_automatically("one");
+    let job = claim(&app, &asset, 12, 100);
     for _ in 0..64 {
         assert!(app.begin_attachment_network_attempt(&job, 12).unwrap());
     }
     assert!(!app.begin_attachment_network_attempt(&job, 12).unwrap());
     app.block_attachment_size_policy(&job, 64, 12).unwrap();
-    assert_eq!(
-        transfer(&app, "one", true).state,
-        AttachmentTransferState::PolicyBlocked
-    );
+    assert_transfer(&app, "one", true, AttachmentTransferState::PolicyBlocked);
     app.set_attachment_download_policy(&policy(true, 128), 13)
         .unwrap();
-    assert!(
-        app.claim_attachment_acquisition(&asset, 14, 100)
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        transfer(&app, "one", true).state,
-        AttachmentTransferState::RetryExhausted
-    );
+    assert_no_claim(&app, &asset, 14, 100);
+    assert_transfer(&app, "one", true, AttachmentTransferState::RetryExhausted);
 }
 
 #[test]
 fn attachment_permission_readmission_is_bounded_and_skips_denied_categories() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO account_groups(group_id_hex,endpoint,updated_at) VALUES(?1,'',0)",
-            [GROUP],
-        )
-        .unwrap();
+    let (store, app) = memory();
+    execute(
+        &store,
+        "INSERT INTO account_groups(group_id_hex,endpoint,updated_at) VALUES(?1,'',0)",
+        [GROUP],
+    );
     for i in 0..70 {
         let message = format!("slot-{i:03}");
         let mut event = source(&message);
@@ -2847,11 +2352,7 @@ fn attachment_permission_readmission_is_bounded_and_skips_denied_categories() {
         };
         app.park_attachment_permission(&asset).unwrap();
     }
-    assert!(
-        app.attachment_transfer_candidates(1000, 64, true)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(candidates(&app, 1000, true).is_empty());
     let still_parked = || -> Vec<i64> {
         let conn = store.lock().unwrap();
         let mut stmt = conn
@@ -2869,12 +2370,7 @@ fn attachment_permission_readmission_is_bounded_and_skips_denied_categories() {
     // One page across every category: the images fill it, and the other
     // category gets no room in the same call.
     assert_eq!(app.resume_permitted_attachments(13, [true; 4]).unwrap(), 64);
-    assert_eq!(
-        app.attachment_transfer_candidates(13, 64, true)
-            .unwrap()
-            .len(),
-        64
-    );
+    assert_eq!(candidates(&app, 13, true).len(), 64);
     let left = still_parked();
     assert_eq!(left.len(), 6);
     // A denied category is skipped: only the five others readmit.
@@ -2892,17 +2388,11 @@ fn attachment_permission_readmission_is_bounded_and_skips_denied_categories() {
 fn attachment_terminal_failure_clears_permission_pause() {
     for opted_in in [false, true] {
         for exhausted in [false, true] {
-            let store = SqliteAccountStorage::in_memory().unwrap();
-            let app = store.app_storage();
-            seed(&store, "one");
-            let asset = request(&app, "one");
+            let (store, app, asset) = requested("one");
             if opted_in {
                 app.enable_attachment_automatic_history(&asset).unwrap();
             }
-            let job = app
-                .claim_attachment_acquisition(&asset, 12, 100)
-                .unwrap()
-                .unwrap();
+            let job = claim(&app, &asset, 12, 100);
             if exhausted {
                 for _ in 0..64 {
                     assert!(app.begin_attachment_network_attempt(&job, 12).unwrap());
@@ -2912,15 +2402,11 @@ fn attachment_terminal_failure_clears_permission_pause() {
             // Cover hard failure and the exhausted-budget terminal arm.
             let retry = (opted_in && exhausted).then_some(30);
             assert!(app.fail_attachment_acquisition(&job, retry).unwrap());
-            let paused: bool = store
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT permission_paused FROM attachment_acquisition",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
+            let paused: bool = scalar(
+                &store,
+                "SELECT permission_paused FROM attachment_acquisition",
+                [],
+            );
             assert!(!paused);
             assert_eq!(
                 transfer(&app, "one", true).state,
@@ -2951,11 +2437,7 @@ fn attachment_idle_permission_resume_is_read_only() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     seed(&store, "one");
     request(&store.app_storage(), "one");
-    store
-        .lock()
-        .unwrap()
-        .execute_batch("PRAGMA query_only=ON")
-        .unwrap();
+    sql(&store, "PRAGMA query_only=ON");
     assert_eq!(
         store
             .app_storage()
@@ -2973,35 +2455,38 @@ fn parked_headroom(store: &SqliteAccountStorage, asset: &AttachmentAssetRef) -> 
     column(store, asset, "storage_blocked_headroom")
 }
 fn column(store: &SqliteAccountStorage, asset: &AttachmentAssetRef, name: &str) -> Option<i64> {
-    store
-        .lock()
-        .unwrap()
-        .query_row(
-            &format!("SELECT {name} FROM attachment_acquisition WHERE token=?1"),
-            [&asset.token],
-            |r| r.get(0),
-        )
-        .unwrap()
+    scalar(
+        store,
+        &format!("SELECT {name} FROM attachment_acquisition WHERE token=?1"),
+        [&asset.token],
+    )
 }
 fn park(store: &SqliteAppStorage, job: &AttachmentAcquisition, headroom: u64, now: u64) {
     assert!(store.block_attachment_storage(job, headroom, now).unwrap());
 }
 fn due(store: &SqliteAppStorage, asset: &AttachmentAssetRef) -> Option<u64> {
-    store
-        .attachment_acquisition_status(asset)
-        .unwrap()
-        .unwrap()
-        .due
+    acquisition_status(store, asset).due
 }
 /// Readmit with a transfer limit small enough that admission never interferes.
 fn readmit(store: &SqliteAppStorage, now: u64, reserve: u64, free: u64, automatic: bool) -> usize {
+    readmit_with_limit(store, now, reserve, free, automatic, 1)
+}
+
+fn readmit_with_limit(
+    store: &SqliteAppStorage,
+    now: u64,
+    reserve: u64,
+    free: u64,
+    automatic: bool,
+    limit: u64,
+) -> usize {
     store
         .readmit_storage_blocked_attachments(
             now,
             reserve,
             free,
             automatic,
-            admission(reserve, free, 1),
+            admission(reserve, free, limit),
             |_| 0,
         )
         .unwrap()
@@ -3012,46 +2497,29 @@ fn readmit(store: &SqliteAppStorage, now: u64, reserve: u64, free: u64, automati
 /// fits below the free space, and clears on either retry path.
 #[test]
 fn storage_block_parks_until_space_or_retry_and_keeps_checkpoints() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     for m in ["disk", "cancel", "size"] {
         seed(&store, m);
     }
     let asset = request(&app, "disk");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 12, 100);
     checkpoint(&app, &job, &partial_identity(10), 0, b"abc", 12).unwrap();
     park(&app, &job, 8192, 12);
     assert!(
         !app.block_attachment_storage(&job, 8192, 12).unwrap(),
         "only the live attempt parks"
     );
-    assert_eq!(
-        transfer(&app, "disk", true).state,
-        AttachmentTransferState::StorageBlocked
-    );
+    assert_transfer(&app, "disk", true, AttachmentTransferState::StorageBlocked);
     assert_eq!(transfer(&app, "disk", true).retry_at, None);
     assert_eq!(partial_usage(&store), 3, "checkpoints survive parking");
-    assert!(
-        app.attachment_transfer_candidates(20, 64, true)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(candidates(&app, 20, true).is_empty());
     // Cancelled and size-blocked work stays parked whatever the free space.
     let cancelled = request(&app, "cancel");
-    let cancelled_job = app
-        .claim_attachment_acquisition(&cancelled, 12, 100)
-        .unwrap()
-        .unwrap();
+    let cancelled_job = claim(&app, &cancelled, 12, 100);
     app.cancel_attachment_acquisition(&cancelled).unwrap();
     assert!(!app.block_attachment_storage(&cancelled_job, 1, 12).unwrap());
     let sized = request(&app, "size");
-    let sized_job = app
-        .claim_attachment_acquisition(&sized, 12, 100)
-        .unwrap()
-        .unwrap();
+    let sized_job = claim(&app, &sized, 12, 100);
     app.block_attachment_size_policy(&sized_job, 64, 13)
         .unwrap();
     assert_eq!(
@@ -3066,25 +2534,16 @@ fn storage_block_parks_until_space_or_retry_and_keeps_checkpoints() {
         "an automatic row waits for automatic acquisition to be enabled"
     );
     assert_eq!(readmit(&app, 21, 1000, 1000 + fits(8192), true), 1);
-    assert_eq!(
-        transfer(&app, "disk", true).state,
-        AttachmentTransferState::Queued
-    );
+    assert_transfer(&app, "disk", true, AttachmentTransferState::Queued);
     assert_eq!(parked_headroom(&store, &asset), None);
     assert_eq!(
-        app.attachment_transfer_candidates(21, 64, true).unwrap(),
+        candidates(&app, 21, true),
         vec![asset.clone()],
         "a first park readmits without delay"
     );
     assert_eq!(partial_usage(&store), 3, "readmission keeps the prefix");
-    assert_eq!(
-        transfer(&app, "cancel", true).state,
-        AttachmentTransferState::Cancelled
-    );
-    assert_eq!(
-        transfer(&app, "size", true).state,
-        AttachmentTransferState::PolicyBlocked
-    );
+    assert_transfer(&app, "cancel", true, AttachmentTransferState::Cancelled);
+    assert_transfer(&app, "size", true, AttachmentTransferState::PolicyBlocked);
     assert_eq!(
         readmit(&app, 23, 0, u64::MAX, true),
         0,
@@ -3092,30 +2551,17 @@ fn storage_block_parks_until_space_or_retry_and_keeps_checkpoints() {
     );
     // A second and third park wait out the park streak before they are due
     // again, so a target that free space keeps crossing cannot drive a hot loop.
-    let job = app
-        .claim_attachment_acquisition(&asset, 24, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 24, 100);
     park(&app, &job, 8192, 24);
     assert_eq!(readmit(&app, 30, 0, fits(8192), true), 1);
     assert_eq!(due(&app, &asset), Some(45), "second park: 15 s");
-    assert!(
-        app.attachment_transfer_candidates(44, 64, true)
-            .unwrap()
-            .is_empty()
-    );
-    let job = app
-        .claim_attachment_acquisition(&asset, 45, 100)
-        .unwrap()
-        .unwrap();
+    assert!(candidates(&app, 44, true).is_empty());
+    let job = claim(&app, &asset, 45, 100);
     park(&app, &job, 8192, 45);
     assert_eq!(readmit(&app, 50, 0, fits(8192), true), 1);
     assert_eq!(due(&app, &asset), Some(80), "third park: 30 s");
     // Checkpoint progress ends the park streak: the next park is immediate.
-    let job = app
-        .claim_attachment_acquisition(&asset, 80, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 80, 100);
     checkpoint(&app, &job, &partial_identity(10), 3, b"de", 80).unwrap();
     assert_eq!(column(&store, &asset, "storage_park_count"), Some(0));
     park(&app, &job, 8192, 80);
@@ -3123,30 +2569,19 @@ fn storage_block_parks_until_space_or_retry_and_keeps_checkpoints() {
     assert_eq!(due(&app, &asset), Some(81), "progress reset the streak");
     // Explicit retry readmits at once, clears the parked marker on both paths
     // and forgets earlier parks, so a user who freed space is not made to wait.
-    let job = app
-        .claim_attachment_acquisition(&asset, 81, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 81, 100);
     park(&app, &job, 8192, 81);
     let job = {
         assert_eq!(readmit(&app, 82, 0, fits(8192), true), 1);
-        app.claim_attachment_acquisition(&asset, 97, 200)
-            .unwrap()
-            .unwrap()
+        claim(&app, &asset, 97, 200)
     };
     park(&app, &job, 8192, 97);
     assert_eq!(column(&store, &asset, "storage_park_count"), Some(3));
     assert!(app.retry_attachment_acquisition(&asset, 98).unwrap());
-    assert_eq!(
-        transfer(&app, "disk", true).state,
-        AttachmentTransferState::Queued
-    );
+    assert_transfer(&app, "disk", true, AttachmentTransferState::Queued);
     assert_eq!(parked_headroom(&store, &asset), None);
     assert_eq!(column(&store, &asset, "storage_park_count"), Some(0));
-    let job = app
-        .claim_attachment_acquisition(&asset, 98, 200)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 98, 200);
     park(&app, &job, 8192, 98);
     assert_eq!(readmit(&app, 99, 0, fits(8192), true), 1);
     assert_eq!(
@@ -3154,16 +2589,10 @@ fn storage_block_parks_until_space_or_retry_and_keeps_checkpoints() {
         Some(99),
         "no inherited backoff after retry"
     );
-    let job = app
-        .claim_attachment_acquisition(&asset, 99, 200)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 99, 200);
     park(&app, &job, 8192, 99);
     assert!(app.explicitly_retry_attachment(&asset, 100).unwrap());
-    assert_eq!(
-        transfer(&app, "disk", false).state,
-        AttachmentTransferState::Queued
-    );
+    assert_transfer(&app, "disk", false, AttachmentTransferState::Queued);
     assert_eq!(parked_headroom(&store, &asset), None);
     assert_eq!(column(&store, &asset, "storage_park_count"), Some(0));
     assert_eq!(
@@ -3172,10 +2601,7 @@ fn storage_block_parks_until_space_or_retry_and_keeps_checkpoints() {
         "retry cleared the parked marker"
     );
     // Retry racing readmission in either order leaves one queued row.
-    let job = app
-        .claim_attachment_acquisition(&asset, 101, 200)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 101, 200);
     park(&app, &job, 8192, 101);
     assert_eq!(
         readmit(&app, 102, 0, fits(8192), false),
@@ -3184,10 +2610,7 @@ fn storage_block_parks_until_space_or_retry_and_keeps_checkpoints() {
     );
     assert!(app.explicitly_retry_attachment(&asset, 102).unwrap());
     assert_eq!(
-        app.attachment_acquisition_status(&asset)
-            .unwrap()
-            .unwrap()
-            .state,
+        acquisition_status(&app, &asset).state,
         AttachmentAcquisitionState::Queued
     );
     assert_eq!(parked_headroom(&store, &asset), None);
@@ -3198,14 +2621,8 @@ fn storage_block_parks_until_space_or_retry_and_keeps_checkpoints() {
 /// limits (worker admission), instead of being bounced back to a retry timer.
 #[test]
 fn storage_readmission_waits_for_admission_capacity() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "small");
-    let asset = request(&app, "small");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (_store, app, asset) = requested("small");
+    let job = claim(&app, &asset, 12, 100);
     park(&app, &job, 1024, 12);
     let limit = 4 * 1024 * 1024;
     assert!(
@@ -3213,31 +2630,12 @@ fn storage_readmission_waits_for_admission_capacity() {
         "the target fits before admission would"
     );
     assert_eq!(
-        app.readmit_storage_blocked_attachments(
-            13,
-            1000,
-            1000 + 2 * limit - 1,
-            true,
-            admission(1000, 1000 + 2 * limit - 1, limit),
-            |_| 0
-        )
-        .unwrap(),
+        readmit_with_limit(&app, 13, 1000, 1000 + 2 * limit - 1, true, limit),
         0
     );
+    assert_transfer(&app, "small", true, AttachmentTransferState::StorageBlocked);
     assert_eq!(
-        transfer(&app, "small", true).state,
-        AttachmentTransferState::StorageBlocked
-    );
-    assert_eq!(
-        app.readmit_storage_blocked_attachments(
-            13,
-            1000,
-            1000 + 2 * limit,
-            true,
-            admission(1000, 1000 + 2 * limit, limit),
-            |_| 0
-        )
-        .unwrap(),
+        readmit_with_limit(&app, 13, 1000, 1000 + 2 * limit, true, limit),
         1
     );
 }
@@ -3248,14 +2646,8 @@ fn storage_readmission_waits_for_admission_capacity() {
 /// row without a checkpoint keeps waiting for the whole two limits.
 #[test]
 fn storage_readmission_credits_the_saved_checkpoint() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "saved");
-    let asset = request(&app, "saved");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (_store, app, asset) = requested("saved");
+    let job = claim(&app, &asset, 12, 100);
     let limit = 8 * 1024 * 1024;
     let saved = 6 * 1024 * 1024;
     let identity = partial_identity(limit);
@@ -3265,33 +2657,14 @@ fn storage_readmission_credits_the_saved_checkpoint() {
     let needed = 2 * limit - saved;
     assert!(needed < 2 * limit && fits(1024) < needed);
     assert_eq!(
-        app.readmit_storage_blocked_attachments(
-            13,
-            1000,
-            1000 + needed - 1,
-            true,
-            admission(1000, 1000 + needed - 1, limit),
-            |_| 0
-        )
-        .unwrap(),
+        readmit_with_limit(&app, 13, 1000, 1000 + needed - 1, true, limit),
         0
     );
     assert_eq!(
-        app.readmit_storage_blocked_attachments(
-            13,
-            1000,
-            1000 + needed,
-            true,
-            admission(1000, 1000 + needed, limit),
-            |_| 0
-        )
-        .unwrap(),
+        readmit_with_limit(&app, 13, 1000, 1000 + needed, true, limit),
         1
     );
-    assert_eq!(
-        transfer(&app, "saved", true).state,
-        AttachmentTransferState::Queued
-    );
+    assert_transfer(&app, "saved", true, AttachmentTransferState::Queued);
 }
 
 /// Admission filters parked rows before the page is limited: a full page of
@@ -3299,37 +2672,27 @@ fn storage_readmission_credits_the_saved_checkpoint() {
 /// two whole limits) cannot hide a lower-priority checkpointed job that fits.
 #[test]
 fn readmission_is_not_starved_by_a_page_admission_refuses() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     let limit = 8 * 1024 * 1024;
     let saved = 6 * 1024 * 1024;
     let prioritize = |asset: &AttachmentAssetRef, priority: i64| {
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE attachment_acquisition SET priority_at=?2 WHERE token=?1",
-                params![asset.token, priority],
-            )
-            .unwrap();
+        execute(
+            &store,
+            "UPDATE attachment_acquisition SET priority_at=?2 WHERE token=?1",
+            params![asset.token, priority],
+        );
     };
     for index in 0..ATTACHMENT_ACQUISITION_BATCH_LIMIT {
         let message = format!("busy{index}");
         seed(&store, &message);
         let asset = request(&app, &message);
-        let job = app
-            .claim_attachment_acquisition(&asset, 12, 100)
-            .unwrap()
-            .unwrap();
+        let job = claim(&app, &asset, 12, 100);
         park(&app, &job, 1024, 12);
         prioritize(&asset, 100);
     }
     seed(&store, "saved");
     let asset = request(&app, "saved");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 12, 100);
     let identity = partial_identity(limit);
     assert!(checkpoint(&app, &job, &identity, 0, &vec![7; saved as usize], 12).unwrap());
     park(&app, &job, 1024, 12);
@@ -3343,14 +2706,8 @@ fn readmission_is_not_starved_by_a_page_admission_refuses() {
             .unwrap(),
         1
     );
-    assert_eq!(
-        transfer(&app, "saved", true).state,
-        AttachmentTransferState::Queued
-    );
-    assert_eq!(
-        transfer(&app, "busy0", true).state,
-        AttachmentTransferState::StorageBlocked
-    );
+    assert_transfer(&app, "saved", true, AttachmentTransferState::Queued);
+    assert_transfer(&app, "busy0", true, AttachmentTransferState::StorageBlocked);
 }
 
 /// Cancelling a storage-parked job clears its marker, so the kept prefix
@@ -3358,22 +2715,13 @@ fn readmission_is_not_starved_by_a_page_admission_refuses() {
 /// pinning quota forever.
 #[test]
 fn cancelled_storage_park_releases_its_prefix_on_expiry() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "parked");
-    let asset = request(&app, "parked");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (store, app, asset) = requested("parked");
+    let job = claim(&app, &asset, 12, 100);
     checkpoint(&app, &job, &partial_identity(10), 0, b"abc", 12).unwrap();
     park(&app, &job, 8192, 12);
     app.cancel_attachment_acquisition(&asset).unwrap();
     assert_eq!(parked_headroom(&store, &asset), None);
-    assert_eq!(
-        transfer(&app, "parked", true).state,
-        AttachmentTransferState::Cancelled
-    );
+    assert_transfer(&app, "parked", true, AttachmentTransferState::Cancelled);
     assert_eq!(readmit(&app, 13, 0, u64::MAX, true), 0);
     assert_eq!(
         partial_usage(&store),
@@ -3393,14 +2741,8 @@ fn cancelled_storage_park_releases_its_prefix_on_expiry() {
 /// extend the park streak, and a later ordinary failure renders as `Failed`.
 #[test]
 fn permission_owned_parks_record_no_storage_target_or_streak() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "paused");
-    let asset = request(&app, "paused");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (store, app, asset) = requested("paused");
+    let job = claim(&app, &asset, 12, 100);
     app.pause_automatic_attachments(13).unwrap();
     park(&app, &job, 8192, 13);
     assert_eq!(
@@ -3409,10 +2751,7 @@ fn permission_owned_parks_record_no_storage_target_or_streak() {
         "a permission-owned park carries no storage target"
     );
     assert_eq!(app.resume_permitted_attachments(40, [true; 4]).unwrap(), 1);
-    let job = app
-        .claim_attachment_acquisition(&asset, 41, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 41, 100);
     park(&app, &job, 8192, 41);
     assert_eq!(parked_headroom(&store, &asset), Some(8192));
     assert_eq!(readmit(&app, 42, 0, u64::MAX, true), 1);
@@ -3423,10 +2762,7 @@ fn permission_owned_parks_record_no_storage_target_or_streak() {
         now, 43,
         "a permission-owned park does not count toward the park streak"
     );
-    let job = app
-        .claim_attachment_acquisition(&asset, now, now + 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, now, now + 100);
     app.fail_attachment_acquisition(&job, None).unwrap();
     assert_eq!(
         transfer(&app, "paused", true).state,
@@ -3440,10 +2776,7 @@ fn permission_owned_parks_record_no_storage_target_or_streak() {
 /// exhausted work.
 #[test]
 fn storage_parks_do_not_spend_the_automatic_history_budget() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "auto");
-    let asset = request(&app, "auto");
+    let (store, app, asset) = requested("auto");
     app.enable_attachment_automatic_history(&asset).unwrap();
     let mut now = 12;
     for _ in 0..4 {
@@ -3457,10 +2790,7 @@ fn storage_parks_do_not_spend_the_automatic_history_budget() {
         assert_eq!(readmit(&app, now, 0, u64::MAX, true), 1);
         now = due(&app, &asset).unwrap();
     }
-    assert_eq!(
-        transfer(&app, "auto", true).state,
-        AttachmentTransferState::Queued
-    );
+    assert_transfer(&app, "auto", true, AttachmentTransferState::Queued);
     assert!(
         app.claim_attachment_acquisition(&asset, now, now + 100)
             .unwrap()
@@ -3475,18 +2805,12 @@ fn storage_parks_do_not_spend_the_automatic_history_budget() {
 /// Explicit retry forgets the streak.
 #[test]
 fn repeated_parks_record_their_own_need_and_back_off() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "chunked");
-    let asset = request(&app, "chunked");
+    let (store, app, asset) = requested("chunked");
     let mib = 1024 * 1024;
     let mut now = 12;
     let mut delays = vec![];
     for target in [445, 470, 460, 480, 485, 486, 487, 488, 489, 490, 491, 492] {
-        let job = app
-            .claim_attachment_acquisition(&asset, now, now + 100)
-            .unwrap()
-            .unwrap();
+        let job = claim(&app, &asset, now, now + 100);
         assert!(
             app.block_attachment_storage(&job, target * mib, now)
                 .unwrap()
@@ -3503,10 +2827,7 @@ fn repeated_parks_record_their_own_need_and_back_off() {
         [0, 15, 30, 60, 120, 240, 480, 960, 1920, 3600, 3600, 3600],
         "readmissions are spaced by the park streak, at most one an hour once it saturates"
     );
-    let job = app
-        .claim_attachment_acquisition(&asset, now, now + 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, now, now + 100);
     assert!(app.block_attachment_storage(&job, 7 * mib, now).unwrap());
     assert!(app.retry_attachment_acquisition(&asset, now + 1).unwrap());
     assert_eq!(column(&store, &asset, "storage_park_count"), Some(0));
@@ -3518,14 +2839,8 @@ fn repeated_parks_record_their_own_need_and_back_off() {
 #[test]
 fn retry_after_a_park_longer_than_a_day_keeps_the_prefix() {
     for explicit in [false, true] {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
-        seed(&store, "parked");
-        let asset = request(&app, "parked");
-        let job = app
-            .claim_attachment_acquisition(&asset, 12, 100)
-            .unwrap()
-            .unwrap();
+        let (_store, app, asset) = requested("parked");
+        let job = claim(&app, &asset, 12, 100);
         checkpoint(&app, &job, &partial_identity(10), 0, b"abc", 12).unwrap();
         park(&app, &job, 8192, 12);
         let later = 12 + 72 * 60 * 60;
@@ -3544,10 +2859,7 @@ fn retry_after_a_park_longer_than_a_day_keeps_the_prefix() {
             0,
             "the next tick prunes nothing once the row is queued"
         );
-        let job = app
-            .claim_attachment_acquisition(&asset, later, later + 100)
-            .unwrap()
-            .unwrap();
+        let job = claim(&app, &asset, later, later + 100);
         assert_eq!(
             app.attachment_partial_extent(&job, later, (&[1; 32], &[2; 32]))
                 .unwrap(),
@@ -3569,40 +2881,14 @@ fn retry_after_a_park_longer_than_a_day_keeps_the_prefix() {
 /// stays parked and simply starts the body over when it is readmitted.
 #[test]
 fn storage_parked_prefixes_expire_after_the_maximum_parked_age() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    seed(&store, "stale");
-    let asset = request(&store.app_storage(), "stale");
-    let job = store
-        .app_storage()
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
-    checkpoint(
-        &store.app_storage(),
-        &job,
-        &partial_identity(10),
-        0,
-        b"abc",
-        12,
-    )
-    .unwrap();
-    park(&store.app_storage(), &job, 8192, 12);
+    let (store, app, asset) = requested("stale");
+    let job = claim(&app, &asset, 12, 100);
+    checkpoint(&app, &job, &partial_identity(10), 0, b"abc", 12).unwrap();
+    park(&app, &job, 8192, 12);
     let limit = 12 + STORAGE_PARKED_PREFIX_MAX_AGE_SECONDS;
-    assert_eq!(
-        store
-            .app_storage()
-            .prune_attachment_partials(limit - 1, 64)
-            .unwrap(),
-        0
-    );
+    assert_eq!(app.prune_attachment_partials(limit - 1, 64).unwrap(), 0);
     assert_eq!(partial_usage(&store), 3);
-    assert_eq!(
-        store
-            .app_storage()
-            .prune_attachment_partials(limit, 64)
-            .unwrap(),
-        1
-    );
+    assert_eq!(app.prune_attachment_partials(limit, 64).unwrap(), 1);
     assert_eq!(partial_usage(&store), 0);
     assert_eq!(
         parked_headroom(&store, &asset),
@@ -3610,11 +2896,11 @@ fn storage_parked_prefixes_expire_after_the_maximum_parked_age() {
         "the target is unchanged; a next attempt that needs more parks again"
     );
     assert_eq!(
-        transfer(&store.app_storage(), "stale", true).state,
+        transfer(&app, "stale", true).state,
         AttachmentTransferState::StorageBlocked,
         "the row stays parked without its prefix"
     );
-    assert_eq!(readmit(&store.app_storage(), limit, 0, u64::MAX, true), 1);
+    assert_eq!(readmit(&app, limit, 0, u64::MAX, true), 1);
 }
 
 /// A permission-owned park does not advance the storage park streak,
@@ -3622,15 +2908,9 @@ fn storage_parked_prefixes_expire_after_the_maximum_parked_age() {
 /// so a later network failure backs off as if the parks never happened.
 #[test]
 fn storage_park_streak_counts_only_storage_owned_parks() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "streak");
-    let asset = request(&app, "streak");
+    let (store, app, asset) = requested("streak");
     for now in [12, 13] {
-        let job = app
-            .claim_attachment_acquisition(&asset, now, now + 100)
-            .unwrap()
-            .unwrap();
+        let job = claim(&app, &asset, now, now + 100);
         assert_eq!(column(&store, &asset, "attempts"), Some(1));
         assert!(app.block_attachment_storage(&job, 8192, now).unwrap());
         assert_eq!(
@@ -3642,10 +2922,7 @@ fn storage_park_streak_counts_only_storage_owned_parks() {
         sql(&store, "UPDATE attachment_acquisition SET due=0");
     }
     assert_eq!(column(&store, &asset, "storage_park_count"), Some(2));
-    let job = app
-        .claim_attachment_acquisition(&asset, 14, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 14, 100);
     app.pause_automatic_attachments(14).unwrap();
     assert!(app.block_attachment_storage(&job, 1 << 20, 14).unwrap());
     assert_eq!(column(&store, &asset, "storage_park_count"), Some(2));
@@ -3653,10 +2930,7 @@ fn storage_park_streak_counts_only_storage_owned_parks() {
     assert_eq!(app.resume_permitted_attachments(15, [true; 4]).unwrap(), 1);
     sql(&store, "UPDATE attachment_acquisition SET due=0");
     // A network failure after the parks backs off from one claim, not four.
-    let job = app
-        .claim_attachment_acquisition(&asset, 15, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 15, 100);
     assert_eq!(column(&store, &asset, "attempts"), Some(1));
     app.fail_attachment_acquisition(&job, Some(30)).unwrap();
     app.cancel_attachment_acquisition(&asset).unwrap();
@@ -3668,21 +2942,12 @@ fn storage_park_streak_counts_only_storage_owned_parks() {
 /// permission readmission path requeues it for a fresh capacity check.
 #[test]
 fn storage_block_under_permission_pause_stays_permission_owned() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "paused");
-    let asset = request(&app, "paused");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (store, app, asset) = requested("paused");
+    let job = claim(&app, &asset, 12, 100);
     checkpoint(&app, &job, &partial_identity(10), 0, b"abc", 12).unwrap();
     app.pause_automatic_attachments(13).unwrap();
     park(&app, &job, 8192, 13);
-    assert_eq!(
-        transfer(&app, "paused", true).state,
-        AttachmentTransferState::Paused
-    );
+    assert_transfer(&app, "paused", true, AttachmentTransferState::Paused);
     assert_eq!(partial_usage(&store), 3);
     assert_eq!(
         readmit(&app, 14, 0, u64::MAX, true),
@@ -3690,24 +2955,20 @@ fn storage_block_under_permission_pause_stays_permission_owned() {
         "permission, not space, owns the row"
     );
     assert_eq!(app.resume_permitted_attachments(40, [true; 4]).unwrap(), 1);
-    assert_eq!(
-        transfer(&app, "paused", true).state,
-        AttachmentTransferState::Queued
-    );
+    assert_transfer(&app, "paused", true, AttachmentTransferState::Queued);
     assert_eq!(partial_usage(&store), 3);
-    let job = app
-        .claim_attachment_acquisition(&asset, 41, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 41, 100);
     assert_eq!(
         parked_headroom(&store, &asset),
         None,
         "the permission-owned park recorded no storage target"
     );
     park(&app, &job, 8192, 41);
-    assert_eq!(
-        transfer(&app, "paused", true).state,
-        AttachmentTransferState::StorageBlocked
+    assert_transfer(
+        &app,
+        "paused",
+        true,
+        AttachmentTransferState::StorageBlocked,
     );
 }
 
@@ -3716,23 +2977,16 @@ fn storage_block_under_permission_pause_stays_permission_owned() {
 /// still loads for the readmitted attempt.
 #[test]
 fn storage_parked_checkpoints_are_exempt_from_idle_expiry() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     for m in ["parked", "idle"] {
         seed(&store, m);
     }
     let parked = request(&app, "parked");
-    let job = app
-        .claim_attachment_acquisition(&parked, 12, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &parked, 12, 100);
     checkpoint(&app, &job, &partial_identity(10), 0, b"abc", 12).unwrap();
     park(&app, &job, 8192, 12);
     let idle = request(&app, "idle");
-    let idle_job = app
-        .claim_attachment_acquisition(&idle, 12, 100)
-        .unwrap()
-        .unwrap();
+    let idle_job = claim(&app, &idle, 12, 100);
     checkpoint(&app, &idle_job, &partial_identity(10), 0, b"abcd", 12).unwrap();
     assert_eq!(partial_usage(&store), 7);
     let far_future = 12 + 48 * 60 * 60;
@@ -3762,10 +3016,7 @@ fn storage_parked_checkpoints_are_exempt_from_idle_expiry() {
         "until its exemption ends"
     );
     assert_eq!(readmit(&app, far_future, 0, u64::MAX, true), 1);
-    let job = app
-        .claim_attachment_acquisition(&parked, far_future, far_future + 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &parked, far_future, far_future + 100);
     assert_eq!(
         app.attachment_partial_extent(&job, far_future + 1, (&[1; 32], &[2; 32]))
             .unwrap(),
@@ -3797,29 +3048,13 @@ fn storage_parked_checkpoints_are_exempt_from_idle_expiry() {
 /// room exists the same attempt publishes.
 #[test]
 fn publication_into_a_full_database_commits_nothing_and_reports_capacity() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "full");
-    let asset = request(&app, "full");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
-    let body: Vec<u8> = (0..2 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
-    let digest: [u8; 32] = Sha256::digest(&body).into();
-    sql(
-        &store,
-        &format!(
-            "UPDATE attachment_acquisition SET plaintext_digest=x'{}'",
-            hex::encode(digest)
-        ),
-    );
+    let (store, app, asset) = requested("full");
+    let job = claim(&app, &asset, 12, 100);
+    let body = large_body(&store);
     let job = {
         // Reclaim the attempt under the corrected digest.
         app.fail_attachment_acquisition(&job, Some(13)).unwrap();
-        app.claim_attachment_acquisition(&asset, 13, 100)
-            .unwrap()
-            .unwrap()
+        claim(&app, &asset, 13, 100)
     };
     app.limit_database_pages_for_test(0).unwrap();
     assert!(matches!(
@@ -3827,11 +3062,7 @@ fn publication_into_a_full_database_commits_nothing_and_reports_capacity() {
         Err(StorageError::Capacity(_))
     ));
     assert_eq!(app.retained_attachment_byte_count().unwrap(), 0);
-    assert!(
-        app.read_retained_attachment(&asset, 13, 0, 10)
-            .unwrap()
-            .is_none()
-    );
+    assert!(!body_visible(&app, &asset, 13, 10));
     assert!(app.attachment_transfer_is_active(&job, 13).unwrap());
     app.limit_database_pages_for_test(1 << 30).unwrap();
     assert_eq!(
@@ -3845,28 +3076,27 @@ fn publication_into_a_full_database_commits_nothing_and_reports_capacity() {
     );
 }
 
-/// On a database that cannot grow by a single page, a refused publication
-/// still parks: the park rewrites fixed-size columns of an existing row and
-/// the checkpoint's expiry, and needs no new page.
-#[test]
-fn storage_park_needs_no_new_page_after_a_full_publication() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "full");
-    let asset = request(&app, "full");
+fn large_body(store: &SqliteAccountStorage) -> Vec<u8> {
     let body: Vec<u8> = (0..2 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
     let digest: [u8; 32] = Sha256::digest(&body).into();
     sql(
-        &store,
+        store,
         &format!(
             "UPDATE attachment_acquisition SET plaintext_digest=x'{}'",
             hex::encode(digest)
         ),
     );
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    body
+}
+
+/// On a database that cannot grow by a single page, a refused publication
+/// still parks: the park rewrites fixed-size columns of an existing row and
+/// the checkpoint's expiry, and needs no new page.
+#[test]
+fn storage_park_needs_no_new_page_after_a_full_publication() {
+    let (store, app, asset) = requested("full");
+    let body = large_body(&store);
+    let job = claim(&app, &asset, 12, 100);
     checkpoint(&app, &job, &partial_identity(10), 0, b"abc", 12).unwrap();
     app.limit_database_pages_for_test(0).unwrap();
     assert!(matches!(
@@ -3878,10 +3108,7 @@ fn storage_park_needs_no_new_page_after_a_full_publication() {
             .unwrap(),
         "the park write fits without a new page"
     );
-    assert_eq!(
-        transfer(&app, "full", true).state,
-        AttachmentTransferState::StorageBlocked
-    );
+    assert_transfer(&app, "full", true, AttachmentTransferState::StorageBlocked);
     assert_eq!(partial_usage(&store), 3);
     app.limit_database_pages_for_test(1 << 30).unwrap();
 }
@@ -3891,14 +3118,8 @@ fn storage_park_needs_no_new_page_after_a_full_publication() {
 /// query-only connection proves it, since any write statement fails there.
 #[test]
 fn storage_readmission_probe_is_read_only_while_nothing_fits() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "probe");
-    let asset = request(&app, "probe");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (store, app, asset) = requested("probe");
+    let job = claim(&app, &asset, 12, 100);
     park(&app, &job, 8192, 12);
     sql(&store, "PRAGMA query_only=1");
     assert_eq!(
@@ -3933,21 +3154,17 @@ fn storage_readmission_probe_is_read_only_while_nothing_fits() {
 /// eventual completion ends the park streak.
 #[test]
 fn storage_park_after_a_receipt_keeps_automatic_history_attemptable() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "receipt");
-    let asset = request(&app, "receipt");
+    let (store, app, asset) = requested("receipt");
     app.enable_attachment_automatic_history(&asset).unwrap();
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 12, 100);
     assert!(app.mark_attachment_body_completed(&job, 12).unwrap());
     park(&app, &job, 8192, 12);
     assert_eq!(column(&store, &asset, "body_completed"), Some(0));
-    assert_eq!(
-        transfer(&app, "receipt", true).state,
-        AttachmentTransferState::StorageBlocked
+    assert_transfer(
+        &app,
+        "receipt",
+        true,
+        AttachmentTransferState::StorageBlocked,
     );
     assert_eq!(readmit(&app, 13, 0, u64::MAX, true), 1);
     assert_eq!(
@@ -3963,17 +3180,10 @@ fn storage_park_after_a_receipt_keeps_automatic_history_attemptable() {
     assert_eq!(column(&store, &asset, "storage_park_count"), Some(2));
     assert_eq!(readmit(&app, 14, 0, u64::MAX, true), 1);
     let due = due(&app, &asset).unwrap();
-    let job = app
-        .claim_attachment_acquisition(&asset, due, due + 100)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        app.complete_attachment_acquisition(&job, BODY, due, 10000)
-            .unwrap(),
-        AttachmentPublishResult::Published
-    );
+    let job = claim(&app, &asset, due, due + 100);
+    assert_completion(&app, &job, due, 10000, AttachmentPublishResult::Published);
     assert_eq!(column(&store, &asset, "storage_park_count"), Some(0));
-    assert_eq!(read(&app, &asset), BODY);
+    assert_read(&app, &asset);
 }
 
 /// mdk#2241: a body of at most one staging chunk publishes as an array row that
@@ -3981,20 +3191,10 @@ fn storage_park_after_a_receipt_keeps_automatic_history_attemptable() {
 /// without rewriting the row.
 #[test]
 fn array_publication_declares_length_and_skips_the_trigger_rewrite() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "array");
-    let asset = request(&app, "array");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (store, app, asset) = requested("array");
+    let job = claim(&app, &asset, 12, 100);
     let before = store.lock().unwrap().total_changes();
-    assert_eq!(
-        app.complete_attachment_acquisition(&job, BODY, 12, 10000)
-            .unwrap(),
-        AttachmentPublishResult::Published
-    );
+    assert_completion(&app, &job, 12, 10000, AttachmentPublishResult::Published);
     // Exactly the row insert, the usage charge and the job state change: the
     // `byte_len<0` normalizing UPDATE in the insert trigger matched no row.
     assert_eq!(store.lock().unwrap().total_changes() - before, 3);
@@ -4015,21 +3215,18 @@ fn array_publication_declares_length_and_skips_the_trigger_rewrite() {
         app.retained_attachment_byte_count().unwrap(),
         BODY.len() as u64
     );
-    assert_eq!(read(&app, &asset), BODY);
+    assert_read(&app, &asset);
     // The retired bind-the-whole-body form pays the trigger rewrite inside one
     // statement: insert, row rewrite and usage charge also count three, which
     // is the copy the publication path no longer makes.
     seed(&store, "legacy");
     let legacy = request(&app, "legacy");
     let before = store.lock().unwrap().total_changes();
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO retained_attachment_bytes(token,bytes) VALUES(?1,?2)",
-            params![legacy.token, BODY],
-        )
-        .unwrap();
+    execute(
+        &store,
+        "INSERT INTO retained_attachment_bytes(token,bytes) VALUES(?1,?2)",
+        params![legacy.token, BODY],
+    );
     assert_eq!(store.lock().unwrap().total_changes() - before, 3);
 }
 
@@ -4037,29 +3234,16 @@ fn array_publication_declares_length_and_skips_the_trigger_rewrite() {
 /// completed; the live attempt still can.
 #[test]
 fn a_stale_attempt_cannot_mark_the_body_completed() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "one");
-    let asset = request(&app, "one");
-    let old = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (store, app, asset) = requested("one");
+    let old = claim(&app, &asset, 12, 100);
     app.resume_attachment_acquisitions(13, 64).unwrap();
-    let current = app
-        .claim_attachment_acquisition(&asset, 13, 100)
-        .unwrap()
-        .unwrap();
+    let current = claim(&app, &asset, 13, 100);
     let body_completed = || -> i64 {
-        store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT body_completed FROM attachment_acquisition WHERE token=?1",
-                [&asset.token],
-                |r| r.get(0),
-            )
-            .unwrap()
+        scalar(
+            &store,
+            "SELECT body_completed FROM attachment_acquisition WHERE token=?1",
+            [&asset.token],
+        )
     };
     assert!(!app.mark_attachment_body_completed(&old, 13).unwrap());
     assert_eq!(body_completed(), 0);
@@ -4075,10 +3259,7 @@ fn preparation_parks_due_jobs_whose_source_became_ineligible() {
         "UPDATE attachment_history SET visible=0",
         "UPDATE account_groups SET pending_confirmation=1",
     ] {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
-        seed(&store, "one");
-        let asset = request(&app, "one");
+        let (store, app, asset) = requested("one");
         assert!(
             app.prepare_attachment_acquisition(&asset, 12)
                 .unwrap()
@@ -4101,12 +3282,65 @@ fn preparation_parks_due_jobs_whose_source_became_ineligible() {
             )
             .unwrap();
         assert_eq!(parked, (5, None), "{mutation}");
-        assert!(
-            app.attachment_transfer_candidates(12, 64, true)
-                .unwrap()
-                .is_empty(),
-            "{mutation}"
+        assert!(candidates(&app, 12, true).is_empty(), "{mutation}");
+    }
+}
+
+fn sent_source(message: &str) -> StoredAppEvent {
+    StoredAppEvent {
+        direction: "sent".into(),
+        ..source(message)
+    }
+}
+
+/// Create an accepted outgoing source without bypassing the storage projection.
+fn sent(store: &SqliteAccountStorage, message: &str) {
+    seed(store, message);
+    store
+        .app_storage()
+        .record_app_event(&sent_source(message))
+        .unwrap();
+}
+
+/// Count all canonical and upload staging bytes under the shared quota.
+fn usage(store: &SqliteAccountStorage) -> u64 {
+    store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT byte_count FROM attachment_retention_usage WHERE id=1",
+            [],
+            |r| nonnegative(r, 0),
+        )
+        .unwrap()
+}
+
+fn ownerless_uploads(
+    store: &SqliteAccountStorage,
+    stage: impl Fn(&SqliteAppStorage, &str) -> Vec<u8>,
+) {
+    let app = store.app_storage();
+    seed(store, "seed");
+    for (id, pending) in [("pending-ownerless", true), ("confirmed-ownerless", false)] {
+        let mut event = sent_source(id);
+        if pending {
+            event.source_message_id_hex = None;
+            event.source_epoch = None;
+        }
+        app.record_app_event(&event).unwrap();
+        let token = stage(&app, id);
+        sql(
+            store,
+            "CREATE TRIGGER fail_owner BEFORE INSERT ON outgoing_attachment_upload_owners BEGIN SELECT RAISE(ABORT,'generated owner fault'); END;",
         );
+        assert_failed_with(
+            app.protect_attachment_uploads(GROUP, id, &event.tags),
+            "generated owner fault",
+        );
+        sql(store, "DROP TRIGGER fail_owner");
+        app.abandon_attachment_uploads(&[token]).unwrap();
+        app.abandon_bound_attachment_uploads(GROUP, &[selected(id).slot])
+            .unwrap();
     }
 }
 
@@ -4119,10 +3353,13 @@ mod promotion;
 
 #[test]
 fn automatic_request_moves_queued_work_ahead_of_newer_backlog_but_not_taps() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     for (message, received_at) in [("shown", 10), ("newer", 20), ("tapped", 5)] {
-        store.lock().unwrap().execute("INSERT INTO account_groups(group_id_hex,endpoint,updated_at) VALUES(?1,'',0) ON CONFLICT DO NOTHING",[GROUP]).unwrap();
+        execute(
+            &store,
+            "INSERT INTO account_groups(group_id_hex,endpoint,updated_at) VALUES(?1,'',0) ON CONFLICT DO NOTHING",
+            [GROUP],
+        );
         app.record_app_event(&StoredAppEvent {
             received_at,
             ..source(message)
@@ -4135,15 +3372,11 @@ fn automatic_request_moves_queued_work_ahead_of_newer_backlog_but_not_taps() {
             .unwrap()
             .iter()
             .map(|r| {
-                store
-                    .lock()
-                    .unwrap()
-                    .query_row(
-                        "SELECT message_id_hex FROM attachment_acquisition WHERE token=?1",
-                        [&r.token],
-                        |row| row.get(0),
-                    )
-                    .unwrap()
+                scalar(
+                    &store,
+                    "SELECT message_id_hex FROM attachment_acquisition WHERE token=?1",
+                    [&r.token],
+                )
             })
             .collect()
     };
@@ -4155,12 +3388,7 @@ fn automatic_request_moves_queued_work_ahead_of_newer_backlog_but_not_taps() {
         .unwrap();
     app.request_explicit_attachment(GROUP, &tapped, digest(), 25)
         .unwrap();
-    let policy = AttachmentDownloadPolicy {
-        automatic: true,
-        retained_bytes: 10000,
-        disk_reserve: 0,
-        transfer_limit: 100,
-    };
+    let policy = policy(true, 100);
     let shown = app
         .attachment_control_entry(GROUP, "shown", "source-shown", 0, 30)
         .unwrap()
@@ -4176,15 +3404,11 @@ fn automatic_request_moves_queued_work_ahead_of_newer_backlog_but_not_taps() {
     // A later request in the same clock second still goes first, and
     // repeating the leading request leaves its priority where it is.
     let priority = |message: &str| -> i64 {
-        store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT priority_at FROM attachment_acquisition WHERE message_id_hex=?1",
-                [message],
-                |row| row.get(0),
-            )
-            .unwrap()
+        scalar(
+            &store,
+            "SELECT priority_at FROM attachment_acquisition WHERE message_id_hex=?1",
+            [message],
+        )
     };
     let newer = app
         .attachment_control_entry(GROUP, "newer", "source-newer", 0, 30)
@@ -4223,8 +3447,7 @@ fn automatic_request_moves_queued_work_ahead_of_newer_backlog_but_not_taps() {
 /// storage-blocked with their targets.
 #[test]
 fn storage_readmission_funds_parked_jobs_together_in_start_order() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     let floor = STORAGE_READMIT_MARGIN_BYTES;
     let first = park_with_priority(&store, "first", 1000, 30);
     let second = park_with_priority(&store, "second", 1000, 20);
@@ -4255,17 +3478,13 @@ fn storage_readmission_funds_parked_jobs_together_in_start_order() {
 /// space.
 #[test]
 fn storage_readmission_funds_explicit_work_first() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     let tapped = park_with_priority(&store, "tapped", 1000, 5);
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE attachment_acquisition SET explicit_request=1 WHERE token=?1",
-            [&tapped.token],
-        )
-        .unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition SET explicit_request=1 WHERE token=?1",
+        [&tapped.token],
+    );
     let newer = park_with_priority(&store, "newer", 1000, 50);
     assert_eq!(
         readmit_funded(&app, STORAGE_READMIT_MARGIN_BYTES + 1500, |_| 0),
@@ -4280,8 +3499,7 @@ fn storage_readmission_funds_explicit_work_first() {
 /// a second job is not released into space the first will use.
 #[test]
 fn storage_readmission_charges_the_live_admission_need() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     let stale = park_with_priority(&store, "stale", 100, 30);
     let next = park_with_priority(&store, "next", 100, 20);
     let floor = STORAGE_READMIT_MARGIN_BYTES;
@@ -4301,19 +3519,13 @@ fn park_with_priority(
     let app = store.app_storage();
     seed(store, message);
     let asset = request(&app, message);
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 12, 100);
     park(&app, &job, headroom, 12);
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE attachment_acquisition SET priority_at=?2 WHERE token=?1",
-            params![asset.token, priority],
-        )
-        .unwrap();
+    execute(
+        store,
+        "UPDATE attachment_acquisition SET priority_at=?2 WHERE token=?1",
+        params![asset.token, priority],
+    );
     asset
 }
 
@@ -4356,27 +3568,19 @@ fn readmit_funded(store: &SqliteAppStorage, free: u64, need: impl Fn(Option<u64>
 /// first still needs.
 #[test]
 fn storage_readmission_counts_a_readmitted_job_through_checkpoint_progress() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     let floor = STORAGE_READMIT_MARGIN_BYTES;
     let first = park_with_priority(&store, "first", 1000, 30);
     let second = park_with_priority(&store, "second", 1000, 20);
     assert_eq!(readmit_funded(&app, floor + 1500, |_| 1000), 1);
-    let job = app
-        .claim_attachment_acquisition(&first, 13, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &first, 13, 100);
     let identity = partial_identity(4096);
     assert!(checkpoint(&app, &job, &identity, 0, &[7; 64], 13).unwrap());
-    let streak: i64 = store
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT storage_park_count FROM attachment_acquisition WHERE token=?1",
-            [&first.token],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let streak: i64 = scalar(
+        &store,
+        "SELECT storage_park_count FROM attachment_acquisition WHERE token=?1",
+        [&first.token],
+    );
     assert_eq!(streak, 0, "progress clears the park streak");
     assert_eq!(
         readmit_funded(&app, floor + 1500, |_| 1000),
@@ -4400,14 +3604,8 @@ fn storage_readmission_counts_a_readmitted_job_through_checkpoint_progress() {
 /// so it cannot keep a parked job blocked while the worker could start it.
 #[test]
 fn storage_readmission_ignores_retrying_jobs_it_did_not_release() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "backoff");
-    let busy = request(&app, "backoff");
-    let job = app
-        .claim_attachment_acquisition(&busy, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (store, app, busy) = requested("backoff");
+    let job = claim(&app, &busy, 12, 100);
     assert!(checkpoint(&app, &job, &partial_identity(4096), 0, &[7; 64], 12).unwrap());
     sql(
         &store,
@@ -4427,8 +3625,7 @@ fn storage_readmission_ignores_retrying_jobs_it_did_not_release() {
 /// automatic rows (mdk#2923).
 #[test]
 fn attachment_work_schedule_names_the_earliest_timed_candidate() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     let next = |automatic| app.attachment_work_schedule(automatic).unwrap().next_at;
     assert_eq!(
         app.attachment_work_schedule(true).unwrap(),
@@ -4446,17 +3643,11 @@ fn attachment_work_schedule_names_the_earliest_timed_candidate() {
         app.attachment_work_schedule(true).unwrap().pending_now,
         "its demand"
     );
-    let job = app
-        .claim_attachment_acquisition(&one, 11, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &one, 11, 100);
     assert_eq!(next(true), Some(100), "the lease end");
     assert!(app.fail_attachment_acquisition(&job, Some(50)).unwrap());
     assert_eq!(next(true), Some(50), "the retry");
-    let job = app
-        .claim_attachment_acquisition(&one, 50, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &one, 50, 100);
     app.complete_attachment_acquisition(&job, BODY, 50, 10000)
         .unwrap();
     assert_eq!(next(true), None, "published");
