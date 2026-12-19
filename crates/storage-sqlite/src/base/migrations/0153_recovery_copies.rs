@@ -88,10 +88,11 @@ fn install_epoch(record: &[u8]) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuples, schema_at};
     use crate::base::migrations::run_through;
     use crate::base::test_support::{gid, sample_group};
     use cgka_traits::EpochId;
-    use rusqlite::{Connection, params};
+    use rusqlite::params;
 
     /// Every existing group starts with the copy its engine record holds (0 for
     /// a record from before the field existed), unknown only when the record
@@ -99,8 +100,7 @@ mod tests {
     /// names its rejoin's floor and when it was raised, and a floor its copy.
     #[test]
     fn existing_groups_start_with_their_recorded_copy() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 152).unwrap();
+        let mut conn = schema_at(152);
         let mut rejoined = sample_group(gid(1), 9, 2);
         rejoined.join_epoch = EpochId(0);
         rejoined.local_copy_install_epoch = EpochId(7);
@@ -123,18 +123,11 @@ mod tests {
         }
         run_through(&mut conn, 153).unwrap();
         type CopyRow = (Vec<u8>, Option<i64>, Option<i64>, Option<i64>);
-        let rows: Vec<CopyRow> = conn
-            .prepare(
-                "SELECT group_id, install_epoch, floor_seconds, notice_revision
+        let rows: Vec<CopyRow> = query_tuples(
+            &conn,
+            "SELECT group_id, install_epoch, floor_seconds, notice_revision
                  FROM account_recovery_copies ORDER BY group_id",
-            )
-            .unwrap()
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        );
         assert_eq!(
             rows,
             [

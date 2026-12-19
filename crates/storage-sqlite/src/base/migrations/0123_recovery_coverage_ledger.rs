@@ -42,21 +42,13 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::base::migrations::{MIGRATIONS, run};
-    use rusqlite::Connection;
+    use crate::base::migrations::fixtures::{query_value, schema_at};
 
     /// The ledger starts empty and rejects inverted ranges.
     #[test]
     fn ledger_starts_empty_and_rejects_inverted_ranges() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..123]).unwrap();
-        let rows: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM account_recovery_coverage",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let conn = schema_at(123);
+        let rows: i64 = query_value(&conn, "SELECT COUNT(*) FROM account_recovery_coverage");
         assert_eq!(rows, 0);
         assert!(
             conn.execute(

@@ -36,15 +36,14 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::base::migrations::run_through;
-    use rusqlite::{Connection, params};
+    use crate::base::migrations::fixtures::schema_at;
+    use rusqlite::params;
 
     /// Migration 0236 creates both WITHOUT ROWID route pacing/budget tables
     /// and enforces their CHECK constraints.
     #[test]
     fn schema_236_creates_recovery_route_pacing_tables_and_enforces_checks() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 236).unwrap();
+        let conn = schema_at(236);
 
         for table in [
             "account_recovery_route_budget",

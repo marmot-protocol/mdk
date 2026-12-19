@@ -27,6 +27,7 @@ END;
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::schema_at;
     use crate::base::migrations::{MIGRATIONS, run};
 
     #[test]
@@ -43,8 +44,7 @@ mod tests {
             "text/plain",
             "IMAGE/SVG+XML",
         ];
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..86]).unwrap();
+        let mut conn = schema_at(86);
         conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
         for (index, mime) in media_types.iter().enumerate() {
             let slot = serde_json::json!(["imeta", format!("m {mime}")]).to_string();
@@ -63,8 +63,7 @@ mod tests {
 
     #[test]
     fn upgrade_preserves_jobs_with_large_historical_backoff_counters() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..86]).unwrap();
+        let mut conn = schema_at(86);
         conn.execute_batch("PRAGMA foreign_keys=OFF;
             INSERT INTO attachment_acquisition(token,group_id_hex,message_id_hex,attachment_index,source_message_id_hex,source_epoch,slot_json,plaintext_digest,attempts,due)
             VALUES(randomblob(16),'g','m',0,'s',1,'[\"imeta\",\"m VIDEO/mp4\"]',randomblob(32),99,1234);").unwrap();

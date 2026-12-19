@@ -25,6 +25,7 @@ mod tests {
     use crate::app::message_drafts::{
         ATTACHMENT_SUMMARIES_SQL, revisioned::SELECTED_ATTACHMENTS_SQL,
     };
+    use crate::base::migrations::fixtures::{query_tuple, query_value};
     use crate::base::migrations::{MIGRATIONS, Migration, run};
     use cgka_traits::storage::StorageError;
     use rusqlite::{Connection, params};
@@ -56,12 +57,10 @@ mod tests {
                 .unwrap();
             }
             let revision = |conn: &Connection| -> i64 {
-                conn.query_row(
+                query_value(
+                    conn,
                     "SELECT revision FROM message_draft_revisions WHERE group_id_hex='group'",
-                    [],
-                    |r| r.get(0),
                 )
-                .unwrap()
             };
             let before = revision(&conn);
             assert!(
@@ -76,10 +75,10 @@ mod tests {
                 )
                 .is_err()
             );
-            let index_count: i64 = conn.query_row(
+            let index_count: i64 = query_value(
+                &conn,
                 "SELECT count(*) FROM sqlite_master WHERE name='message_draft_attachment_descriptors'",
-                [], |r| r.get(0),
-            ).unwrap();
+            );
             assert_eq!(index_count, 0, "failed migration must roll back its index");
             run(&mut conn, MIGRATIONS).unwrap();
             run(&mut conn, MIGRATIONS).unwrap();
@@ -88,13 +87,10 @@ mod tests {
                 before,
                 "migration must not change draft revisions"
             );
-            let draft: (String, i64, i64) = conn
-                .query_row(
-                    "SELECT content,created_at_ms,updated_at_ms FROM message_drafts",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .unwrap();
+            let draft: (String, i64, i64) = query_tuple(
+                &conn,
+                "SELECT content,created_at_ms,updated_at_ms FROM message_drafts",
+            );
             assert_eq!(draft, ("saved text".into(), 1, 2));
             let preserved: i64 = conn.query_row(
                 "SELECT count(*) FROM message_draft_attachments WHERE plaintext=?1

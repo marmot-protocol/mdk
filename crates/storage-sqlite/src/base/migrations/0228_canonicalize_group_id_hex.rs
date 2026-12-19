@@ -118,6 +118,14 @@ const HANDLED_COLUMNS: &[(&str, &str)] = &[
     ("small_state_items", "group_id_hex"),
 ];
 
+const ACQUISITION_CHILDREN: &[&str] = &[
+    "attachment_partial_chunk",
+    "attachment_partial",
+    "media_file_refs",
+    "retained_attachment_files",
+    "retained_attachment_bytes",
+];
+
 pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
     // Defer FK constraint checks until transaction commit while keeping
     // `PRAGMA foreign_keys` enabled. Every child table is canonicalized before
@@ -147,49 +155,30 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
         canonicalize_non_key_column(tx, table, column)?;
     }
 
+    let dedup = |table: &str, keys: &[&str], order: &str| {
+        canonicalize_dedup_table(tx, table, "group_id_hex", keys, order, None)
+    };
+
     // Phase 2: Leaf/child tables of `content_removal_validation`, `app_events`,
     // `account_groups`, and `chat_list_rows` (canonicalized BEFORE parents so
     // deleting a non-lowercase parent duplicate never cascades or triggers a
     // delete against migrated canonical children).
-    canonicalize_dedup_table(
-        tx,
+    dedup(
         "content_removal_legacy_holds",
-        "group_id_hex",
         &["message_id_hex", "target_message_id_hex"],
         "",
-        None,
     )?;
-    canonicalize_dedup_table(
-        tx,
+    dedup(
         "content_removal_validation",
-        "group_id_hex",
         &["message_id_hex"],
         "state DESC",
-        None,
     )?;
-    canonicalize_dedup_table(
-        tx,
-        "content_reports",
-        "group_id_hex",
-        &["report_id_hex"],
-        "reported_at DESC",
-        None,
-    )?;
-    canonicalize_dedup_table(
-        tx,
-        "app_event_imports",
-        "group_id_hex",
-        &["message_id_hex"],
-        "imported_at DESC",
-        None,
-    )?;
-    canonicalize_dedup_table(
-        tx,
+    dedup("content_reports", &["report_id_hex"], "reported_at DESC")?;
+    dedup("app_event_imports", &["message_id_hex"], "imported_at DESC")?;
+    dedup(
         "encrypted_media_epoch_secret_references",
-        "group_id_hex",
         &["message_id_hex", "component_id", "source_epoch"],
         "",
-        None,
     )?;
     canonicalize_dedup_table(
         tx,
@@ -199,29 +188,16 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
         "",
         Some("file_key"),
     )?;
-    canonicalize_dedup_table(
-        tx,
-        "kept_recipient_receipts",
-        "group_id_hex",
-        &["message_id_hex"],
-        "",
-        None,
-    )?;
-    canonicalize_dedup_table(
-        tx,
+    dedup("kept_recipient_receipts", &["message_id_hex"], "")?;
+    dedup(
         "message_modifier_edges",
-        "group_id_hex",
         &["modifier_message_id_hex", "target_message_id_hex"],
         "recorded_at DESC",
-        None,
     )?;
-    canonicalize_dedup_table(
-        tx,
+    dedup(
         "outgoing_attachment_upload_owners",
-        "group_id_hex",
         &["token", "message_id_hex"],
         "",
-        None,
     )?;
     canonicalize_attachment_removal_suppression(tx)?;
     canonicalize_dedup_table(
@@ -232,130 +208,45 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
         "",
         None,
     )?;
-    canonicalize_dedup_table(
-        tx,
+    for table in [
         "agent_item_expired_targets",
-        "group_id_hex",
-        &["message_id_hex"],
-        "",
-        None,
-    )?;
-    canonicalize_dedup_table(
-        tx,
         "content_expired_targets",
-        "group_id_hex",
-        &["message_id_hex"],
-        "",
-        None,
-    )?;
-    canonicalize_dedup_table(
-        tx,
         "content_pruned_controls",
-        "group_id_hex",
-        &["message_id_hex"],
-        "",
-        None,
-    )?;
+    ] {
+        dedup(table, &["message_id_hex"], "")?;
+    }
     canonicalize_local_message_submissions(tx)?;
-    canonicalize_dedup_table(
-        tx,
-        "chat_list_unread_dirty_messages",
-        "group_id_hex",
-        &["message_id_hex"],
-        "",
-        None,
-    )?;
-    canonicalize_dedup_table(
-        tx,
+    dedup("chat_list_unread_dirty_messages", &["message_id_hex"], "")?;
+    dedup(
         "chat_list_unread_messages",
-        "group_id_hex",
         &["message_id_hex"],
         "mentions_local DESC, timeline_order_class DESC, timeline_order_primary DESC, timeline_order_phase DESC, timeline_order_at DESC",
-        None,
     )?;
-    canonicalize_dedup_table(
-        tx,
-        "chat_list_unread_ready_groups",
-        "group_id_hex",
-        &[],
-        "",
-        None,
-    )?;
-    canonicalize_dedup_table(
-        tx,
-        "chat_notification_settings",
-        "group_id_hex",
-        &[],
-        "updated_at_ms DESC",
-        None,
-    )?;
+    dedup("chat_list_unread_ready_groups", &[], "")?;
+    dedup("chat_notification_settings", &[], "updated_at_ms DESC")?;
     canonicalize_chat_presentation_dependencies(tx)?;
-    canonicalize_dedup_table(
-        tx,
-        "chat_presentation_members",
-        "group_id_hex",
-        &["member_id_hex"],
-        "",
-        None,
-    )?;
-    canonicalize_dedup_table(
-        tx,
-        "chat_presentation_row_work",
-        "group_id_hex",
-        &[],
-        "",
-        None,
-    )?;
-    canonicalize_dedup_table(
-        tx,
+    dedup("chat_presentation_members", &["member_id_hex"], "")?;
+    dedup("chat_presentation_row_work", &[], "")?;
+    dedup(
         "conversation_read_state",
-        "group_id_hex",
         &[],
         "updated_at DESC, last_read_timeline_at DESC",
-        None,
     )?;
-    canonicalize_dedup_table(
-        tx,
-        "direct_conversation_members",
-        "group_id_hex",
-        &["member_id_hex"],
-        "",
-        None,
-    )?;
+    dedup("direct_conversation_members", &["member_id_hex"], "")?;
     canonicalize_group_push_gossip_state(tx)?;
-    canonicalize_dedup_table(
-        tx,
+    dedup(
         "pending_push_registration_shares",
-        "group_id_hex",
         &[],
         "registration_updated_at_ms DESC, queued_at_ms DESC",
-        None,
     )?;
-    canonicalize_dedup_table(
-        tx,
-        "avatar_acquisition_bootstrap",
-        "group_id_hex",
-        &[],
-        "",
-        None,
-    )?;
-    canonicalize_dedup_table(
-        tx,
+    dedup("avatar_acquisition_bootstrap", &[], "")?;
+    dedup(
         "account_group_app_components",
-        "group_id_hex",
         &["component_id"],
         "updated_at DESC",
-        None,
     )?;
     canonicalize_message_draft_revisions(tx)?;
-    canonicalize_dedup_table(
-        tx,
-        "message_draft_submissions",
-        "group_id_hex",
-        &[],
-        "revision DESC",
-        None,
-    )?;
+    dedup("message_draft_submissions", &[], "revision DESC")?;
     canonicalize_message_drafts_and_attachments(tx)?;
 
     // Phase 3: Remaining FK children of `app_events` and `account_groups`
@@ -363,42 +254,22 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
     // `chat_list_rows`), followed by their parents `app_events` and
     // `account_groups`. Doing every child before its parent ensures deleting a
     // colliding non-lowercase parent duplicate cascades zero rows.
-    canonicalize_dedup_table(
-        tx,
+    dedup(
         "attachment_worker_demand",
-        "group_id_hex",
         &["message_id_hex", "attachment_index"],
         "",
-        None,
     )?;
     canonicalize_attachment_acquisition(tx)?;
-    canonicalize_dedup_table(tx, "blocked_pending_invites", "group_id_hex", &[], "", None)?;
+    dedup("blocked_pending_invites", &[], "")?;
 
     let pins_changed = canonicalize_chat_pin_positions(tx)?;
-    let chat_list_changed = canonicalize_dedup_table(
-        tx,
+    let chat_list_changed = dedup(
         "chat_list_rows",
-        "group_id_hex",
         &[],
         "updated_at DESC, activity_sort_at DESC",
-        None,
     )?;
-    canonicalize_dedup_table(
-        tx,
-        "app_events",
-        "group_id_hex",
-        &["message_id_hex"],
-        "insert_order DESC",
-        None,
-    )?;
-    let account_groups_changed = canonicalize_dedup_table(
-        tx,
-        "account_groups",
-        "group_id_hex",
-        &[],
-        "updated_at DESC",
-        None,
-    )?;
+    dedup("app_events", &["message_id_hex"], "insert_order DESC")?;
+    let account_groups_changed = dedup("account_groups", &[], "updated_at DESC")?;
     if account_groups_changed || pins_changed || chat_list_changed {
         refresh_chat_list_pin_columns(tx)?;
     }
@@ -411,13 +282,10 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
     // canonical `attachment_history` rows and validates canonical
     // `attachment_acquisition` rows.
     let timeline_changed = canonicalize_message_timeline(tx)?;
-    canonicalize_dedup_table(
-        tx,
+    dedup(
         "attachment_history",
-        "group_id_hex",
         &["message_id_hex", "attachment_index"],
         "visible DESC, received_at DESC",
-        None,
     )?;
     canonicalize_attachment_history_versions(tx)?;
     // Drop any worker demand rows left orphaned after deduplicating colliding
@@ -439,13 +307,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
         // When `PRAGMA foreign_keys = OFF` on a caller-configured connection,
         // `attachment_acquisition_source_UPDATE` deleting an incompatible
         // acquisition row does not cascade to its token-keyed children.
-        for child_table in [
-            "attachment_partial_chunk",
-            "attachment_partial",
-            "media_file_refs",
-            "retained_attachment_files",
-            "retained_attachment_bytes",
-        ] {
+        for child_table in ACQUISITION_CHILDREN {
             tx.execute(
                 &format!(
                     "DELETE FROM \"{child_table}\"
@@ -463,36 +325,24 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
     canonicalize_encrypted_media_secrets(tx)?;
     canonicalize_local_group_deletion_frontiers(tx)?;
     canonicalize_secure_delete_checkpoint_intents(tx)?;
-    canonicalize_dedup_table(
-        tx,
+    let push_keys = &[
+        "member_id_hex",
+        "leaf_index",
+        "platform",
+        "server_pubkey_hex",
+    ];
+    dedup(
         "group_push_tokens",
-        "group_id_hex",
-        &[
-            "member_id_hex",
-            "leaf_index",
-            "platform",
-            "server_pubkey_hex",
-        ],
+        push_keys,
         "owner_ts DESC, updated_at_ms DESC",
-        None,
     )?;
-    canonicalize_dedup_table(
-        tx,
+    dedup(
         "group_push_token_tombstones",
-        "group_id_hex",
-        &[
-            "member_id_hex",
-            "leaf_index",
-            "platform",
-            "server_pubkey_hex",
-        ],
+        push_keys,
         "owner_ts DESC, created_at_ms DESC",
-        None,
     )?;
-    canonicalize_dedup_table(
-        tx,
+    dedup(
         "pending_push_registration_removals",
-        "group_id_hex",
         &[
             "platform",
             "server_pubkey_hex",
@@ -500,49 +350,33 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
             "registration_updated_at_ms",
         ],
         "queued_at_ms DESC",
-        None,
     )?;
-    canonicalize_dedup_table(
-        tx,
+    dedup(
         "device_groups",
-        "group_id_hex",
         &[],
         "CASE WHEN trust IN ('created', 'linked') THEN 0 WHEN trust IN ('creating', 'awaiting_welcome') THEN 1 ELSE 2 END, recorded_at DESC",
-        None,
     )?;
     canonicalize_device_group_joins(tx)?;
-    canonicalize_dedup_table(
-        tx,
+    dedup(
         "device_group_messages",
-        "group_id_hex",
         &["app_event_id"],
         "recorded_at DESC, CASE WHEN message_id_hex IS NOT NULL THEN 0 ELSE 1 END",
-        None,
     )?;
-    canonicalize_dedup_table(
-        tx,
+    dedup(
         "device_links",
-        "group_id_hex",
         &["slot_hex"],
         "COALESCE(decided_at, linked_at) DESC, linked_at DESC",
-        None,
     )?;
     canonicalize_device_removals(tx)?;
-    canonicalize_dedup_table(
-        tx,
+    dedup(
         "history_deliveries_owed",
-        "group_id_hex",
         &["receiver_slot_hex"],
         "revision DESC, owed_at DESC",
-        None,
     )?;
-    canonicalize_dedup_table(
-        tx,
+    dedup(
         "invitation_decisions",
-        "group_id_hex",
         &["generation"],
         "version DESC, declined DESC",
-        None,
     )?;
     canonicalize_dedup_table(
         tx,
@@ -553,57 +387,22 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
         None,
     )?;
     canonicalize_link_chat_report_pages(tx)?;
-    canonicalize_dedup_table(
-        tx,
+    dedup(
         "small_state_items",
-        "group_id_hex",
         &["item"],
         "COALESCE(version, -1) DESC, updated_at DESC",
-        None,
     )?;
 
     Ok(())
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum ValueKey {
     Null,
     Integer(i64),
     Real(u64),
     Text(String),
     Blob(Vec<u8>),
-}
-
-impl Eq for ValueKey {}
-
-impl PartialOrd for ValueKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for ValueKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        fn tag(v: &ValueKey) -> u8 {
-            match v {
-                ValueKey::Null => 0,
-                ValueKey::Integer(_) => 1,
-                ValueKey::Real(_) => 2,
-                ValueKey::Text(_) => 3,
-                ValueKey::Blob(_) => 4,
-            }
-        }
-        tag(self)
-            .cmp(&tag(other))
-            .then_with(|| match (self, other) {
-                (ValueKey::Null, ValueKey::Null) => std::cmp::Ordering::Equal,
-                (ValueKey::Integer(a), ValueKey::Integer(b)) => a.cmp(b),
-                (ValueKey::Real(a), ValueKey::Real(b)) => a.cmp(b),
-                (ValueKey::Text(a), ValueKey::Text(b)) => a.cmp(b),
-                (ValueKey::Blob(a), ValueKey::Blob(b)) => a.cmp(b),
-                _ => std::cmp::Ordering::Equal,
-            })
-    }
 }
 
 impl From<&Value> for ValueKey {
@@ -855,29 +654,29 @@ fn canonicalize_dedup_table(
     Ok(true)
 }
 
+fn group_rows<T>(conn: &Connection, lower_id: &str, sql: &str) -> StorageResult<Vec<T>>
+where
+    T: for<'a> TryFrom<&'a rusqlite::Row<'a>, Error = rusqlite::Error>,
+{
+    conn.prepare(sql)
+        .storage()?
+        .query_map([lower_id], |row| row.try_into())
+        .storage()?
+        .collect::<rusqlite::Result<_>>()
+        .storage()
+}
+
 fn canonicalize_attachment_removal_suppression(conn: &Connection) -> StorageResult<()> {
-    let targets = non_lowercase_targets(conn, "attachment_removal_suppression", "group_id_hex")?;
-    if targets.is_empty() {
-        return Ok(());
-    }
-    for lower_id in targets {
+    for lower_id in non_lowercase_targets(conn, "attachment_removal_suppression", "group_id_hex")? {
         // `reason = 0` (`ByYou`) always dominates `reason = 1` (`BySetting`).
-        let merged: Vec<(String, i64, i64)> = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT message_id_hex, attachment_index, MIN(reason)
+        let merged: Vec<(String, i64, i64)> = group_rows(
+            conn,
+            &lower_id,
+            "SELECT message_id_hex, attachment_index, MIN(reason)
                      FROM attachment_removal_suppression
                      WHERE lower(group_id_hex) = ?1
                      GROUP BY message_id_hex, attachment_index",
-                )
-                .storage()?;
-            stmt.query_map([&lower_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?
-        };
+        )?;
         conn.execute(
             "DELETE FROM attachment_removal_suppression
              WHERE lower(group_id_hex) = ?1 AND group_id_hex != ?1",
@@ -900,24 +699,14 @@ fn canonicalize_attachment_removal_suppression(conn: &Connection) -> StorageResu
 }
 
 fn canonicalize_chat_presentation_dependencies(conn: &Connection) -> StorageResult<()> {
-    let targets = non_lowercase_targets(conn, "chat_presentation_dependencies", "group_id_hex")?;
-    if targets.is_empty() {
-        return Ok(());
-    }
-    for lower_id in targets {
-        let rows: Vec<(String, i64)> = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT member_id_hex, roles
+    for lower_id in non_lowercase_targets(conn, "chat_presentation_dependencies", "group_id_hex")? {
+        let rows: Vec<(String, i64)> = group_rows(
+            conn,
+            &lower_id,
+            "SELECT member_id_hex, roles
                      FROM chat_presentation_dependencies
                      WHERE lower(group_id_hex) = ?1",
-                )
-                .storage()?;
-            stmt.query_map([&lower_id], |row| Ok((row.get(0)?, row.get(1)?)))
-                .storage()?
-                .collect::<Result<Vec<_>, _>>()
-                .storage()?
-        };
+        )?;
         let mut merged_roles: BTreeMap<String, i64> = BTreeMap::new();
         for (member_id_hex, roles) in rows {
             *merged_roles.entry(member_id_hex).or_insert(0) |= roles;
@@ -943,11 +732,7 @@ fn canonicalize_chat_presentation_dependencies(conn: &Connection) -> StorageResu
 }
 
 fn canonicalize_group_push_gossip_state(conn: &Connection) -> StorageResult<()> {
-    let targets = non_lowercase_targets(conn, "group_push_gossip_state", "group_id_hex")?;
-    if targets.is_empty() {
-        return Ok(());
-    }
-    for lower_id in targets {
+    for lower_id in non_lowercase_targets(conn, "group_push_gossip_state", "group_id_hex")? {
         let (
             joined_at_ms,
             last_announced_at_ms,
@@ -1014,11 +799,7 @@ fn canonicalize_group_push_gossip_state(conn: &Connection) -> StorageResult<()> 
 }
 
 fn canonicalize_message_draft_revisions(conn: &Connection) -> StorageResult<()> {
-    let targets = non_lowercase_targets(conn, "message_draft_revisions", "group_id_hex")?;
-    if targets.is_empty() {
-        return Ok(());
-    }
-    for lower_id in targets {
+    for lower_id in non_lowercase_targets(conn, "message_draft_revisions", "group_id_hex")? {
         let (revision, composition): (i64, i64) = conn
             .query_row(
                 "SELECT MAX(revision), MAX(composition)
@@ -1164,31 +945,19 @@ fn dedup_rows_by_key_column(
 }
 
 fn canonicalize_local_message_submissions(conn: &Connection) -> StorageResult<()> {
-    let targets = non_lowercase_targets(conn, "local_message_submissions", "group_id_hex")?;
-    if targets.is_empty() {
-        return Ok(());
-    }
-    for lower_id in targets {
+    for lower_id in non_lowercase_targets(conn, "local_message_submissions", "group_id_hex")? {
         // Resolve both UNIQUE constraints (`(group_id_hex, client_token)` and
         // `(group_id_hex, message_id_hex)`) keeping the newest `sequence DESC`.
-        let rows: Vec<(i64, String, String, Option<String>)> = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT sequence, group_id_hex, client_token, message_id_hex
+        let rows: Vec<(i64, String, String, Option<String>)> = group_rows(
+            conn,
+            &lower_id,
+            "SELECT sequence, group_id_hex, client_token, message_id_hex
                      FROM local_message_submissions
                      WHERE lower(group_id_hex) = ?1
                      ORDER BY sequence DESC,
                               CASE WHEN group_id_hex = ?1 THEN 0 ELSE 1 END,
                               group_id_hex ASC",
-                )
-                .storage()?;
-            stmt.query_map([&lower_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?
-        };
+        )?;
         let mut seen_tokens = BTreeSet::new();
         let mut seen_messages = BTreeSet::new();
         for (sequence, _spelling, client_token, message_id_hex) in rows {
@@ -1309,28 +1078,16 @@ fn canonicalize_message_timeline(conn: &Connection) -> StorageResult<bool> {
 }
 
 fn canonicalize_attachment_history_versions(conn: &Connection) -> StorageResult<()> {
-    let targets = non_lowercase_targets(conn, "attachment_history_versions", "group_id_hex")?;
-    if targets.is_empty() {
-        return Ok(());
-    }
-    for lower_id in targets {
-        let rows: Vec<(String, Vec<u8>, i64, i64)> = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT group_id_hex, generation, revision, additions
+    for lower_id in non_lowercase_targets(conn, "attachment_history_versions", "group_id_hex")? {
+        let rows: Vec<(String, Vec<u8>, i64, i64)> = group_rows(
+            conn,
+            &lower_id,
+            "SELECT group_id_hex, generation, revision, additions
                      FROM attachment_history_versions
                      WHERE lower(group_id_hex) = ?1
                      ORDER BY CASE WHEN group_id_hex = ?1 THEN 0 ELSE 1 END,
                               revision DESC, group_id_hex ASC",
-                )
-                .storage()?;
-            stmt.query_map([&lower_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?
-        };
+        )?;
         let generation = rows[0].1.clone();
         let max_revision = rows.iter().map(|r| r.2).max().unwrap_or(0);
         let revision = if rows.len() > 1 {
@@ -1376,15 +1133,11 @@ fn has_orphaned_attachment_worker_demand(conn: &Connection) -> StorageResult<boo
 }
 
 fn canonicalize_attachment_acquisition(conn: &Connection) -> StorageResult<()> {
-    let targets = non_lowercase_targets(conn, "attachment_acquisition", "group_id_hex")?;
-    if targets.is_empty() {
-        return Ok(());
-    }
-    for lower_id in targets {
-        let rows: Vec<(Vec<u8>, String, i64)> = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT token, message_id_hex, attachment_index
+    for lower_id in non_lowercase_targets(conn, "attachment_acquisition", "group_id_hex")? {
+        let rows: Vec<(Vec<u8>, String, i64)> = group_rows(
+            conn,
+            &lower_id,
+            "SELECT token, message_id_hex, attachment_index
                      FROM attachment_acquisition
                      WHERE lower(group_id_hex) = ?1
                      ORDER BY CASE WHEN state = 3 THEN 0 ELSE 1 END,
@@ -1394,15 +1147,7 @@ fn canonicalize_attachment_acquisition(conn: &Connection) -> StorageResult<()> {
                               CASE WHEN group_id_hex = ?1 THEN 0 ELSE 1 END,
                               group_id_hex ASC,
                               token ASC",
-                )
-                .storage()?;
-            stmt.query_map([&lower_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?
-        };
+        )?;
         let mut seen = BTreeSet::new();
         for (token, message_id_hex, attachment_index) in rows {
             if !seen.insert((message_id_hex, attachment_index)) {
@@ -1416,13 +1161,7 @@ fn canonicalize_attachment_acquisition(conn: &Connection) -> StorageResult<()> {
                     [&token],
                 )
                 .storage()?;
-                for child_table in [
-                    "attachment_partial_chunk",
-                    "attachment_partial",
-                    "media_file_refs",
-                    "retained_attachment_files",
-                    "retained_attachment_bytes",
-                ] {
+                for child_table in ACQUISITION_CHILDREN {
                     conn.execute(
                         &format!("DELETE FROM \"{child_table}\" WHERE token = ?1"),
                         [&token],
@@ -1448,15 +1187,11 @@ fn canonicalize_attachment_acquisition(conn: &Connection) -> StorageResult<()> {
 }
 
 fn canonicalize_encrypted_media_watermarks(conn: &Connection) -> StorageResult<()> {
-    let targets = non_lowercase_targets(
+    for lower_id in non_lowercase_targets(
         conn,
         "encrypted_media_epoch_secret_retirement_watermarks",
         "group_id_hex",
-    )?;
-    if targets.is_empty() {
-        return Ok(());
-    }
-    for lower_id in targets {
+    )? {
         let (retired_through_epoch, retired_at_unix_seconds): (i64, i64) = conn
             .query_row(
                 "SELECT MAX(retired_through_epoch), MAX(retired_at_unix_seconds)
@@ -1494,9 +1229,6 @@ fn canonicalize_encrypted_media_watermarks(conn: &Connection) -> StorageResult<(
 
 fn canonicalize_encrypted_media_secrets(conn: &Connection) -> StorageResult<()> {
     let targets = non_lowercase_targets(conn, "encrypted_media_epoch_secrets", "group_id_hex")?;
-    if targets.is_empty() {
-        return Ok(());
-    }
     struct SecretRow {
         spelling: String,
         component_id: i64,
@@ -1616,11 +1348,7 @@ fn canonicalize_encrypted_media_secrets(conn: &Connection) -> StorageResult<()> 
 }
 
 fn canonicalize_local_group_deletion_frontiers(conn: &Connection) -> StorageResult<()> {
-    let targets = non_lowercase_targets(conn, "local_group_deletion_frontiers", "group_id_hex")?;
-    if targets.is_empty() {
-        return Ok(());
-    }
-    for lower_id in targets {
+    for lower_id in non_lowercase_targets(conn, "local_group_deletion_frontiers", "group_id_hex")? {
         let message_insert_order: i64 = conn
             .query_row(
                 "SELECT MAX(message_insert_order)
@@ -1830,11 +1558,7 @@ fn merge_checkpoint_intent_json<'a>(
 }
 
 fn canonicalize_device_group_joins(conn: &Connection) -> StorageResult<()> {
-    let targets = non_lowercase_targets(conn, "device_group_joins", "group_id_hex")?;
-    if targets.is_empty() {
-        return Ok(());
-    }
-    for lower_id in targets {
+    for lower_id in non_lowercase_targets(conn, "device_group_joins", "group_id_hex")? {
         let joined_at: i64 = conn
             .query_row(
                 "SELECT MAX(joined_at) FROM device_group_joins WHERE lower(group_id_hex) = ?1",
@@ -1860,27 +1584,15 @@ fn canonicalize_device_group_joins(conn: &Connection) -> StorageResult<()> {
 }
 
 fn canonicalize_device_removals(conn: &Connection) -> StorageResult<()> {
-    let targets = non_lowercase_targets(conn, "device_removals", "group_id_hex")?;
-    if targets.is_empty() {
-        return Ok(());
-    }
-    for lower_id in targets {
-        let merged: Vec<(String, i64, Option<i64>)> = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT slot_hex, MAX(requested_at), MAX(slot_withdrawn_at)
+    for lower_id in non_lowercase_targets(conn, "device_removals", "group_id_hex")? {
+        let merged: Vec<(String, i64, Option<i64>)> = group_rows(
+            conn,
+            &lower_id,
+            "SELECT slot_hex, MAX(requested_at), MAX(slot_withdrawn_at)
                      FROM device_removals
                      WHERE lower(group_id_hex) = ?1
                      GROUP BY slot_hex",
-                )
-                .storage()?;
-            stmt.query_map([&lower_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?
-        };
+        )?;
         conn.execute(
             "DELETE FROM device_removals WHERE lower(group_id_hex) = ?1 AND group_id_hex != ?1",
             [&lower_id],
@@ -1906,11 +1618,7 @@ fn canonicalize_device_removals(conn: &Connection) -> StorageResult<()> {
 }
 
 fn canonicalize_link_chat_report_pages(conn: &Connection) -> StorageResult<()> {
-    let targets = non_lowercase_targets(conn, "link_chat_report_pages", "group_id")?;
-    if targets.is_empty() {
-        return Ok(());
-    }
-    for lower_id in targets {
+    for lower_id in non_lowercase_targets(conn, "link_chat_report_pages", "group_id")? {
         // Every page row for a group belongs to one `(link_ref, revision)`
         // inventory; keep only the single winning spelling's pages so pages
         // from distinct revisions are never mixed.
@@ -1949,20 +1657,13 @@ fn canonicalize_link_chat_report_pages(conn: &Connection) -> StorageResult<()> {
 #[cfg(test)]
 mod tests {
     use super::HANDLED_COLUMNS;
+    use crate::base::migrations::fixtures::{query_tuple, query_value, schema_at_fk};
     use crate::base::migrations::run_through;
-    use rusqlite::Connection;
     use std::collections::BTreeSet;
-
-    fn open_pre_228_fk() -> Connection {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 227).unwrap();
-        conn
-    }
 
     #[test]
     fn migration_0228_covers_every_text_group_id_column_in_schema() {
-        let mut conn = open_pre_228_fk();
+        let mut conn = schema_at_fk(227);
         run_through(&mut conn, 228).unwrap();
 
         let tables: Vec<String> = {
@@ -2013,7 +1714,7 @@ mod tests {
 
     #[test]
     fn migration_0228_canonicalizes_mixed_case_rows_and_is_idempotent() {
-        let mut conn = open_pre_228_fk();
+        let mut conn = schema_at_fk(227);
         let gid = "AbCdEf01";
         let lower = "abcdef01";
         let digest = vec![0x11u8; 32];
@@ -2128,11 +1829,8 @@ mod tests {
 
         run_through(&mut conn, 228).unwrap();
 
-        let fk_violations: i64 = conn
-            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let fk_violations: i64 =
+            query_value(&conn, "SELECT count(*) FROM pragma_foreign_key_check");
         assert_eq!(fk_violations, 0);
 
         // Verify all rows are now lowercase and intact.
@@ -2168,15 +1866,12 @@ mod tests {
                 count, 1,
                 "{table}.{column} should hold canonical lowercase row"
             );
-            let remaining_upper: i64 = conn
-                .query_row(
-                    &format!(
-                        "SELECT count(*) FROM \"{table}\" WHERE \"{column}\" != lower(\"{column}\")"
-                    ),
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
+            let remaining_upper: i64 = query_value(
+                &conn,
+                &format!(
+                    "SELECT count(*) FROM \"{table}\" WHERE \"{column}\" != lower(\"{column}\")"
+                ),
+            );
             assert_eq!(
                 remaining_upper, 0,
                 "{table}.{column} must have no uppercase rows"
@@ -2188,7 +1883,7 @@ mod tests {
             .query_row(
                 "SELECT list_pin_ordinal, list_pin_position FROM chat_list_rows WHERE group_id_hex = ?1",
                 [lower],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |row| row.try_into(),
             )
             .unwrap();
         assert_eq!((pin_ord, pin_pos), (0, Some(0)));
@@ -2205,7 +1900,7 @@ mod tests {
 
     #[test]
     fn migration_0228_merges_colliding_case_duplicates_deterministically() {
-        let mut conn = open_pre_228_fk();
+        let mut conn = schema_at_fk(227);
         let digest = vec![0x44u8; 32];
         let hash32 = vec![0x55u8; 32];
         let token_low = vec![0x01u8; 16];
@@ -2367,87 +2062,60 @@ mod tests {
 
         run_through(&mut conn, 228).unwrap();
 
-        let fk_violations: i64 = conn
-            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let fk_violations: i64 =
+            query_value(&conn, "SELECT count(*) FROM pragma_foreign_key_check");
         assert_eq!(fk_violations, 0);
 
-        let profile_name: String = conn
-            .query_row(
-                "SELECT profile_name FROM account_groups WHERE group_id_hex = 'aabb'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let profile_name: String = query_value(
+            &conn,
+            "SELECT profile_name FROM account_groups WHERE group_id_hex = 'aabb'",
+        );
         assert_eq!(profile_name, "New Name");
 
         // Both canonical and migrated children survived parent dedup.
-        let expired_count: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM agent_item_expired_targets WHERE group_id_hex = 'aabb'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let expired_count: i64 = query_value(
+            &conn,
+            "SELECT count(*) FROM agent_item_expired_targets WHERE group_id_hex = 'aabb'",
+        );
         assert_eq!(expired_count, 2);
 
-        let pin_ordinal: i64 = conn
-            .query_row(
-                "SELECT ordinal FROM chat_pin_positions WHERE group_id_hex = 'aabb'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let pin_ordinal: i64 = query_value(
+            &conn,
+            "SELECT ordinal FROM chat_pin_positions WHERE group_id_hex = 'aabb'",
+        );
         assert_eq!(pin_ordinal, 1);
 
-        let (plaintext, source_id): (String, String) = conn
-            .query_row(
-                "SELECT plaintext, source_message_id_hex FROM app_events WHERE group_id_hex = 'aabb' AND message_id_hex = 'm1'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
+        let (plaintext, source_id): (String, String) = query_tuple(
+            &conn,
+            "SELECT plaintext, source_message_id_hex FROM app_events WHERE group_id_hex = 'aabb' AND message_id_hex = 'm1'",
+        );
         assert_eq!((plaintext.as_str(), source_id.as_str()), ("new", "src-new"));
 
         // Completed acquisition row won and kept its retained bytes; loser's child row was cleaned up.
-        let (acq_token, acq_state): (Vec<u8>, i64) = conn
-            .query_row(
-                "SELECT token, state FROM attachment_acquisition WHERE group_id_hex = 'aabb' AND message_id_hex = 'm1' AND attachment_index = 0",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
+        let (acq_token, acq_state): (Vec<u8>, i64) = query_tuple(
+            &conn,
+            "SELECT token, state FROM attachment_acquisition WHERE group_id_hex = 'aabb' AND message_id_hex = 'm1' AND attachment_index = 0",
+        );
         assert_eq!(acq_token, token_hi);
         assert_eq!(acq_state, 3);
-        let retained_count: i64 = conn
-            .query_row("SELECT count(*) FROM retained_attachment_bytes", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let retained_count: i64 =
+            query_value(&conn, "SELECT count(*) FROM retained_attachment_bytes");
         assert_eq!(retained_count, 2);
 
         // Consolidating colliding completed attachment rows must not emit
         // spurious `attachment_body_removals` entries.
-        let body_removals: i64 = conn
-            .query_row("SELECT count(*) FROM attachment_body_removals", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let body_removals: i64 =
+            query_value(&conn, "SELECT count(*) FROM attachment_body_removals");
         assert_eq!(
             body_removals, 0,
             "duplicate attachment consolidation must not emit body-removal journal entries"
         );
 
         // Trusted (`linked`) device group must beat a newer `untrusted` duplicate.
-        let (dg_trust, dg_kp): (String, Option<String>) = conn
-            .query_row(
-                "SELECT trust, key_package_ref_hex FROM device_groups WHERE group_id_hex = 'aabb'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
+        let (dg_trust, dg_kp): (String, Option<String>) = query_tuple(
+            &conn,
+            "SELECT trust, key_package_ref_hex FROM device_groups WHERE group_id_hex = 'aabb'",
+        );
         assert_eq!(dg_trust, "linked");
         assert_eq!(dg_kp.as_deref(), Some("kp-1"));
 
@@ -2462,7 +2130,7 @@ mod tests {
                      ORDER BY client_token ASC",
                 )
                 .unwrap();
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            stmt.query_map([], |row| row.try_into())
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap()
@@ -2477,91 +2145,67 @@ mod tests {
         );
 
         // ByYou (0) beat BySetting (1).
-        let suppression_reason: i64 = conn
-            .query_row(
-                "SELECT reason FROM attachment_removal_suppression WHERE group_id_hex = 'aabb' AND message_id_hex = 'm1' AND attachment_index = 0",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let suppression_reason: i64 = query_value(
+            &conn,
+            "SELECT reason FROM attachment_removal_suppression WHERE group_id_hex = 'aabb' AND message_id_hex = 'm1' AND attachment_index = 0",
+        );
         assert_eq!(suppression_reason, 0);
 
         // Winning draft and its attachment kept; losing draft's attachment removed.
-        let draft_content: String = conn
-            .query_row(
-                "SELECT content FROM message_drafts WHERE group_id_hex = 'aabb'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let draft_content: String = query_value(
+            &conn,
+            "SELECT content FROM message_drafts WHERE group_id_hex = 'aabb'",
+        );
         assert_eq!(draft_content, "new draft");
-        let draft_att_id: String = conn
-            .query_row(
-                "SELECT attachment_id FROM message_draft_attachments WHERE group_id_hex = 'aabb'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let draft_att_id: String = query_value(
+            &conn,
+            "SELECT attachment_id FROM message_draft_attachments WHERE group_id_hex = 'aabb'",
+        );
         assert_eq!(draft_att_id, "att-new");
 
         // Watermark merged MAX(retired_through_epoch) and MAX(retired_at_unix_seconds).
-        let (wm_epoch, wm_at): (i64, i64) = conn
-            .query_row(
-                "SELECT retired_through_epoch, retired_at_unix_seconds
+        let (wm_epoch, wm_at): (i64, i64) = query_tuple(
+            &conn,
+            "SELECT retired_through_epoch, retired_at_unix_seconds
                  FROM encrypted_media_epoch_secret_retirement_watermarks
                  WHERE group_id_hex = 'aabb'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
+        );
         assert_eq!((wm_epoch, wm_at), (9, 200));
 
         // Secret took newer bytes while preserving retention_managed = 1.
-        let (secret, retention_managed): (Vec<u8>, i64) = conn
-            .query_row(
-                "SELECT secret, retention_managed
+        let (secret, retention_managed): (Vec<u8>, i64) = query_tuple(
+            &conn,
+            "SELECT secret, retention_managed
                  FROM encrypted_media_epoch_secrets
                  WHERE group_id_hex = 'aabb' AND component_id = 32776 AND source_epoch = 12",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(secret, vec![0x22, 0x22]);
         assert_eq!(retention_managed, 1);
 
         // Deletion frontier kept MAX insert order, non-empty routes, and invitation standing.
-        let (frontier_order, routes, pending): (i64, String, Option<i64>) = conn
-            .query_row(
-                "SELECT message_insert_order, prior_nostr_routes_json, pending_confirmation
+        let (frontier_order, routes, pending): (i64, String, Option<i64>) = query_tuple(
+            &conn,
+            "SELECT message_insert_order, prior_nostr_routes_json, pending_confirmation
                  FROM local_group_deletion_frontiers WHERE group_id_hex = 'aabb'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(frontier_order, 15);
         assert_eq!(routes, "[{\"nostr_group_id_hex\":\"11\"}]");
         assert_eq!(pending, Some(1));
 
         // Checkpoint intents merged cleanly into single lowercase rows.
-        let local_intent_json: String = conn
-            .query_row(
-                "SELECT result_json FROM secure_delete_checkpoint_intents
+        let local_intent_json: String = query_value(
+            &conn,
+            "SELECT result_json FROM secure_delete_checkpoint_intents
                  WHERE operation_kind = 'local_group' AND scope = 'aabb'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        );
         let local_intent: serde_json::Value = serde_json::from_str(&local_intent_json).unwrap();
         assert_eq!(local_intent["deleted_rows"], 10);
 
-        let retention_intent_json: String = conn
-            .query_row(
-                "SELECT result_json FROM secure_delete_checkpoint_intents
+        let retention_intent_json: String = query_value(
+            &conn,
+            "SELECT result_json FROM secure_delete_checkpoint_intents
                  WHERE operation_kind = 'retention' AND scope = 'aabb'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        );
         let retention_intent: serde_json::Value =
             serde_json::from_str(&retention_intent_json).unwrap();
         assert_eq!(retention_intent["pruned_messages"], 6);
@@ -2574,15 +2218,12 @@ mod tests {
         // Every handled TEXT group-id column across the schema must be
         // strictly canonical lowercase after migration 0228.
         for &(table, column) in HANDLED_COLUMNS {
-            let non_lower: i64 = conn
-                .query_row(
-                    &format!(
-                        "SELECT count(*) FROM \"{table}\" WHERE \"{column}\" IS NOT NULL AND \"{column}\" != lower(\"{column}\")"
-                    ),
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
+            let non_lower: i64 = query_value(
+                &conn,
+                &format!(
+                    "SELECT count(*) FROM \"{table}\" WHERE \"{column}\" IS NOT NULL AND \"{column}\" != lower(\"{column}\")"
+                ),
+            );
             assert_eq!(
                 non_lower, 0,
                 "{table}.{column} must contain no non-lowercase rows after migration 0228"

@@ -143,11 +143,8 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{count, query_value, schema_at};
     use crate::base::migrations::{MIGRATIONS, run};
-
-    fn count(conn: &rusqlite::Connection, query: &str) -> i64 {
-        conn.query_row(query, [], |row| row.get(0)).unwrap()
-    }
 
     const FILE: &str = "x'000000000000000000000000000000c1'";
 
@@ -156,8 +153,7 @@ mod tests {
     /// file references require a ready cache file and the last one deletes it.
     #[test]
     fn avatar_media_upgrade_keeps_rows_and_triggers() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..113]).unwrap();
+        let mut conn = schema_at(113);
         assert_eq!(MIGRATIONS[113].version, 114);
         conn.execute_batch(
             "INSERT INTO avatar_assets(owner_key, source_key, token, content_revision, bytes,
@@ -254,8 +250,7 @@ mod tests {
     /// and owners without an image are kept.
     #[test]
     fn avatar_media_upgrade_caps_what_it_copies() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..113]).unwrap();
+        let mut conn = schema_at(113);
         let ten_mib = 10 * 1024 * 1024;
         // Tokens in owner order, so equal sizes are kept in that order and
         // owner-3 is the one past the cap.
@@ -292,14 +287,11 @@ mod tests {
         )
         .unwrap();
         run(&mut conn, MIGRATIONS).unwrap();
-        let demand: String = conn
-            .query_row(
-                "SELECT group_concat(owner_key) FROM
+        let demand: String = query_value(
+            &conn,
+            "SELECT group_concat(owner_key) FROM
                     (SELECT owner_key FROM avatar_identity_demand ORDER BY owner_key)",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(
             demand, "owner-0,placeholder",
             "only the dropped owner's (owner-3) demand goes; a kept owner and a placeholder stay"

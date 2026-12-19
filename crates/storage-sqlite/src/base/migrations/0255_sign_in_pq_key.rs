@@ -18,13 +18,13 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_value, schema_at};
     use crate::base::migrations::run_through;
     use rusqlite::Connection;
 
     #[test]
     fn migration_255_leaves_existing_rows_unrecorded_and_refuses_a_malformed_hash() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 254).unwrap();
+        let mut conn = schema_at(254);
         let insert = |conn: &Connection, slot: &str, hash: &str| {
             conn.execute_batch(&format!(
                 "INSERT INTO account_sign_ins (
@@ -44,13 +44,10 @@ mod tests {
 
         run_through(&mut conn, 255).unwrap();
 
-        let legacy: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT pq_key_hash FROM account_sign_ins WHERE slot_id_hex = 'legacy'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let legacy: Option<Vec<u8>> = query_value(
+            &conn,
+            "SELECT pq_key_hash FROM account_sign_ins WHERE slot_id_hex = 'legacy'",
+        );
         assert_eq!(legacy, None);
         insert(&conn, "absent", "x''").unwrap();
         insert(&conn, "key", &format!("x'{}'", "ab".repeat(32))).unwrap();

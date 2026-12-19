@@ -202,13 +202,13 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_value, schema_at};
     use crate::base::migrations::{MIGRATIONS, run};
     use rusqlite::Connection;
 
     #[test]
     fn populated_upgrade_classifies_mixed_case_engine_ids() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..71]).unwrap();
+        let mut conn = schema_at(71);
         conn.execute_batch(
             "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES ('aBcD','',0);
             INSERT INTO chat_list_rows(group_id_hex, updated_at) VALUES ('aBcD',0);
@@ -218,9 +218,7 @@ mod tests {
         .unwrap();
         run(&mut conn, MIGRATIONS).unwrap();
         assert_eq!(
-            conn.query_row("SELECT list_scope FROM chat_list_rows", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
+            query_value::<i64>(&conn, "SELECT list_scope FROM chat_list_rows"),
             2
         );
     }
@@ -250,10 +248,7 @@ mod tests {
         );
         run(&mut conn, MIGRATIONS).unwrap();
         assert_eq!(
-            conn.query_row("SELECT revision FROM chat_list_navigation_meta", [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .unwrap(),
+            query_value::<i64>(&conn, "SELECT revision FROM chat_list_navigation_meta"),
             0
         );
     }

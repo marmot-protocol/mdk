@@ -52,6 +52,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::query_tuple;
     use crate::base::migrations::{MIGRATIONS, run};
     use rusqlite::Connection;
 
@@ -62,13 +63,10 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         let end = MIGRATIONS.iter().position(|m| m.version == 126).unwrap() + 1;
         run(&mut conn, &MIGRATIONS[..end]).unwrap();
-        let state: (i64, i64) = conn
-            .query_row(
-                "SELECT generation, pruned_through FROM account_recovery_coverage_uncover_state",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        let state: (i64, i64) = query_tuple(
+            &conn,
+            "SELECT generation, pruned_through FROM account_recovery_coverage_uncover_state",
+        );
         assert_eq!(state, (0, 0));
         conn.execute(
             "INSERT INTO account_recovery_coverage_uncovers VALUES (1, NULL, NULL, 10, NULL, 0)",

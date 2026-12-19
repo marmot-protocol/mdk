@@ -66,15 +66,13 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::base::migrations::run_through;
-    use rusqlite::Connection;
+    use crate::base::migrations::fixtures::schema_at;
 
     /// A run's head columns and the schedule's writer columns are set
     /// together or not at all.
     #[test]
     fn a_head_and_a_seen_writer_are_whole_or_absent() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 164).unwrap();
+        let conn = schema_at(164);
         let hash = "a".repeat(64);
         for (sql, whole) in [
             (

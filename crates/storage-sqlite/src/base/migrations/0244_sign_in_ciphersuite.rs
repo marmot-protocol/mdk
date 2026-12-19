@@ -15,13 +15,13 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_value, schema_at};
     use crate::base::migrations::run_through;
-    use rusqlite::{Connection, params};
+    use rusqlite::params;
 
     #[test]
     fn migration_244_defaults_existing_rows_and_stores_secondary_ciphersuite() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 243).unwrap();
+        let mut conn = schema_at(243);
         conn.execute_batch(
             "INSERT INTO account_sign_ins (
                  slot_id_hex, before_this_device, client, appeared_at, last_published_at,
@@ -33,13 +33,10 @@ mod tests {
 
         run_through(&mut conn, 244).unwrap();
 
-        let legacy_cs: i64 = conn
-            .query_row(
-                "SELECT ciphersuite FROM account_sign_ins WHERE slot_id_hex = 'legacy'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let legacy_cs: i64 = query_value(
+            &conn,
+            "SELECT ciphersuite FROM account_sign_ins WHERE slot_id_hex = 'legacy'",
+        );
         assert_eq!(legacy_cs, 1);
 
         conn.execute(
@@ -51,13 +48,10 @@ mod tests {
             params![i64::from(0x0020_u16)],
         )
         .unwrap();
-        let pq_cs: i64 = conn
-            .query_row(
-                "SELECT ciphersuite FROM account_sign_ins WHERE slot_id_hex = 'pq'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let pq_cs: i64 = query_value(
+            &conn,
+            "SELECT ciphersuite FROM account_sign_ins WHERE slot_id_hex = 'pq'",
+        );
         assert_eq!(pq_cs, 0x0020);
     }
 }

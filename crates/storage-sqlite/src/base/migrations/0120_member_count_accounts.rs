@@ -119,6 +119,7 @@ fn repeated_accounts(record: &[u8]) -> Option<Vec<Vec<u8>>> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::schema_at;
     use crate::base::migrations::{MIGRATIONS, run};
     use rusqlite::{Connection, params};
 
@@ -193,8 +194,7 @@ mod tests {
     /// records are left alone.
     #[test]
     fn leaf_counts_become_account_counts() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..119]).unwrap();
+        let mut conn = schema_at(119);
         // An unnamed 1:1 whose peer has two devices.
         insert(&conn, 0x01, "", Some(3), &record(&[0xaa, 0xbb, 0xbb]));
         // Two devices of one account and nobody else, with the single peer

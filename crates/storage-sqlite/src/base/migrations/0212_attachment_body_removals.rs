@@ -107,6 +107,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::query_value;
     use crate::base::migrations::run_through;
     use rusqlite::Connection;
 
@@ -132,18 +133,16 @@ mod tests {
                 VALUES(x'00000000000000000000000000000002',zeroblob(16),zeroblob(16),100,0);",
         ).unwrap();
         run_through(&mut conn, 212).unwrap();
-        let body: Vec<u8> = conn.query_row(
+        let body: Vec<u8> = query_value(
+            &conn,
             "SELECT bytes FROM retained_attachment_bytes WHERE token=x'00000000000000000000000000000001'",
-            [], |r| r.get(0),
-        ).unwrap();
+        );
         assert_eq!(body, [1, 2]);
         assert_eq!(
-            conn.query_row(
-                "SELECT sum(body_completed) FROM attachment_acquisition",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
+            query_value::<i64>(
+                &conn,
+                "SELECT sum(body_completed) FROM attachment_acquisition"
+            ),
             1
         );
         assert_eq!(
