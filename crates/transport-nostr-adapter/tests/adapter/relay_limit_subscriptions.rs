@@ -446,6 +446,19 @@ fn sweep_relay(fx: &Fixture, url: &str, request_timeout: Duration) -> SdkSweepRe
     )
 }
 
+fn compare_with_empty_set(
+    relay: &SdkSweepRelay,
+    index: usize,
+) -> futures::future::BoxFuture<'_, CompareReply> {
+    CompareRelay::compare(
+        relay,
+        compare_route(index),
+        compare_range(),
+        &[],
+        COMPARE_SET_LIMIT,
+    )
+}
+
 async fn run_compare_pass(
     fx: &Fixture,
     url: &str,
@@ -1880,14 +1893,7 @@ async fn neg_waits_cancel_and_isolate() {
     for index in 0..8 {
         let relay = sweep_relay(&fx, &url, SETTLE_TIMEOUT);
         owners.push(tokio::spawn(async move {
-            CompareRelay::compare(
-                &relay,
-                compare_route(index),
-                compare_range(),
-                &[],
-                COMPARE_SET_LIMIT,
-            )
-            .await
+            compare_with_empty_set(&relay, index).await
         }));
     }
     assert!(
@@ -1919,14 +1925,7 @@ async fn neg_waits_cancel_and_isolate() {
     );
 
     let waiting_relay = sweep_relay(&fx, &url, Duration::from_millis(80));
-    let expired = CompareRelay::compare(
-        &waiting_relay,
-        compare_route(0),
-        compare_range(),
-        &[],
-        COMPARE_SET_LIMIT,
-    )
-    .await;
+    let expired = compare_with_empty_set(&waiting_relay, 0).await;
     assert!(
         owners.iter().all(|owner| !owner.is_finished()),
         "owners must still hold their permits"
@@ -1945,13 +1944,7 @@ async fn neg_waits_cancel_and_isolate() {
     );
     {
         let queued_relay = sweep_relay(&fx, &url, SETTLE_TIMEOUT);
-        let mut queued = Box::pin(CompareRelay::compare(
-            &queued_relay,
-            compare_route(0),
-            compare_range(),
-            &[],
-            COMPARE_SET_LIMIT,
-        ));
+        let mut queued = compare_with_empty_set(&queued_relay, 0);
         assert!(
             futures::poll!(queued.as_mut()).is_pending(),
             "the queued comparison is actually polled to Pending"
@@ -2065,13 +2058,7 @@ async fn neg_sessions_are_freed_on_every_failure_path() {
                 let before = fx.limit.stats();
                 let started = Instant::now();
                 let relay = sweep_relay(&fx, &url, SETTLE_TIMEOUT);
-                let mut pass = Box::pin(CompareRelay::compare(
-                    &relay,
-                    compare_route(0),
-                    compare_range(),
-                    &[],
-                    COMPARE_SET_LIMIT,
-                ));
+                let mut pass = compare_with_empty_set(&relay, 0);
                 tokio::select! {
                     reply = pass.as_mut() => {
                         panic!("{label}: completed before its observed drop stage: {reply:?}");
@@ -2160,14 +2147,7 @@ async fn timed_compares(
     for _ in 0..passes {
         let relay = sweep_relay(fx, url, request_timeout);
         let started = Instant::now();
-        let reply = CompareRelay::compare(
-            &relay,
-            compare_route(0),
-            compare_range(),
-            &[],
-            COMPARE_SET_LIMIT,
-        )
-        .await;
+        let reply = compare_with_empty_set(&relay, 0).await;
         out.push((started.elapsed(), reply));
     }
     out
@@ -2312,14 +2292,7 @@ async fn reconciliation_names_why_each_relay_failed() {
         fx.limit.set_neg_fault(fault);
         let rounds_before = fx.limit.stats().neg_fingerprint_rounds;
         let relay = sweep_relay(&fx, &url, timeout);
-        let reply = CompareRelay::compare(
-            &relay,
-            compare_route(0),
-            compare_range(),
-            &[],
-            COMPARE_SET_LIMIT,
-        )
-        .await;
+        let reply = compare_with_empty_set(&relay, 0).await;
         match expect_closed {
             Some(category) => assert!(
                 matches!(reply, CompareReply::Closed(ClosedReason(Some(c))) if c == category),
@@ -2362,14 +2335,8 @@ async fn reconciliation_names_why_each_relay_failed() {
     capped
         .wait_for(SETTLE_TIMEOUT, |s| s.open_connections() == 1)
         .await;
-    let capped_reply = CompareRelay::compare(
-        &sweep_relay(&fx, &capped.url(), Duration::from_secs(2)),
-        compare_route(0),
-        compare_range(),
-        &[],
-        COMPARE_SET_LIMIT,
-    )
-    .await;
+    let capped_reply =
+        compare_with_empty_set(&sweep_relay(&fx, &capped.url(), Duration::from_secs(2)), 0).await;
     assert!(
         matches!(
             capped_reply,
@@ -2377,14 +2344,8 @@ async fn reconciliation_names_why_each_relay_failed() {
         ),
         "neg_cap: {capped_reply:?}"
     );
-    let not_in_pool_reply = CompareRelay::compare(
-        &sweep_relay(&fx, "ws://127.0.0.1:9", SETTLE_TIMEOUT),
-        compare_route(0),
-        compare_range(),
-        &[],
-        COMPARE_SET_LIMIT,
-    )
-    .await;
+    let not_in_pool_reply =
+        compare_with_empty_set(&sweep_relay(&fx, "ws://127.0.0.1:9", SETTLE_TIMEOUT), 0).await;
     assert!(
         matches!(
             not_in_pool_reply,
@@ -2393,14 +2354,7 @@ async fn reconciliation_names_why_each_relay_failed() {
         "not_in_pool: {not_in_pool_reply:?}"
     );
     let dead = dead_relay(&fx.sdk).await;
-    let dead_reply = CompareRelay::compare(
-        &sweep_relay(&fx, &dead, SETTLE_TIMEOUT),
-        compare_route(0),
-        compare_range(),
-        &[],
-        COMPARE_SET_LIMIT,
-    )
-    .await;
+    let dead_reply = compare_with_empty_set(&sweep_relay(&fx, &dead, SETTLE_TIMEOUT), 0).await;
     assert!(
         matches!(
             dead_reply,

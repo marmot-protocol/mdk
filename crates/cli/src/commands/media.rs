@@ -126,19 +126,14 @@ pub(crate) async fn media_command_with_runtime(
             let group_id_hex = normalize_group_id_hex(&group)?;
             let group_id = GroupId::new(hex::decode(&group_id_hex)?);
             let file_hash_hex = normalize_sha256_hex(&file_hash)?;
-            let messages = runtime.messages_with_query(
-                &account.account_id_hex,
-                AppMessageQuery {
-                    group_id_hex: Some(group_id_hex.clone()),
-                    kinds: None,
-                    limit: None,
-                },
-            )?;
+            let messages = group_messages(runtime, &account.account_id_hex, &group_id_hex)?;
             let (message_id_hex, reference) = media_message_attachment_for_hash(
-                messages,
+                &messages,
                 &file_hash_hex,
                 app.allow_loopback_blob_endpoints(),
             )?;
+            let message_id_hex = message_id_hex.to_owned();
+            drop(messages);
             let output_path = media_output_path(output, &reference.file_name);
             let download = runtime
                 .download_media(
@@ -166,14 +161,7 @@ pub(crate) async fn media_command_with_runtime(
             ensure_signing_capable(&account)?;
             app.status(&account.label)?;
             let group_id_hex = normalize_group_id_hex(&group)?;
-            let messages = runtime.messages_with_query(
-                &account.account_id_hex,
-                AppMessageQuery {
-                    group_id_hex: Some(group_id_hex.clone()),
-                    kinds: None,
-                    limit: None,
-                },
-            )?;
+            let messages = group_messages(runtime, &account.account_id_hex, &group_id_hex)?;
             let media = media_records_json(messages, app.allow_loopback_blob_endpoints());
             media_list_output(&account.account_id_hex, &group_id_hex, media)
         }
@@ -197,16 +185,13 @@ pub(crate) async fn media_command_with_runtime(
                     Ok(file_hash_hex) => {
                         let messages = match projected.as_ref() {
                             Some(messages) => messages,
-                            None => projected.insert(runtime.messages_with_query(
+                            None => projected.insert(group_messages(
+                                runtime,
                                 &account.account_id_hex,
-                                AppMessageQuery {
-                                    group_id_hex: Some(group_id_hex.clone()),
-                                    kinds: None,
-                                    limit: None,
-                                },
+                                &group_id_hex,
                             )?),
                         };
-                        media_attachment_for_hash(messages.clone(), &file_hash_hex, allow_loopback)?
+                        media_attachment_for_hash(messages, &file_hash_hex, allow_loopback)?
                     }
                     Err(_) => parse_media_reference_json(attachment)?,
                 };
@@ -386,10 +371,25 @@ fn parse_media_reference_json(raw: &str) -> Result<MediaAttachmentReference, WnE
     })
 }
 
+fn group_messages(
+    runtime: &MarmotAppRuntime,
+    account_id: &str,
+    group_id_hex: &str,
+) -> Result<Vec<AppMessageRecord>, AppError> {
+    runtime.messages_with_query(
+        account_id,
+        AppMessageQuery {
+            group_id_hex: Some(group_id_hex.to_owned()),
+            kinds: None,
+            limit: None,
+        },
+    )
+}
+
 fn media_records_json(messages: Vec<AppMessageRecord>, allow_loopback_http: bool) -> Vec<Value> {
     let mut records = Vec::new();
     for message in messages {
-        let caption = (!message.plaintext.is_empty()).then(|| message.plaintext.clone());
+        let caption = (!message.plaintext.is_empty()).then_some(&message.plaintext);
         for (attachment_index, reference) in
             media_attachments_from_message(&message, allow_loopback_http)
                 .into_iter()
@@ -466,7 +466,7 @@ fn send_summary_json(summary: marmot_app::SendSummary) -> Value {
 }
 
 fn media_attachment_for_hash(
-    messages: Vec<AppMessageRecord>,
+    messages: &[AppMessageRecord],
     file_hash_hex: &str,
     allow_loopback_http: bool,
 ) -> Result<MediaAttachmentReference, WnError> {
@@ -477,19 +477,19 @@ fn media_attachment_for_hash(
 /// [`media_attachment_for_hash`] plus the id of the message carrying the
 /// chosen reference, which `download_media` checks against the block list
 /// right before it dials.
-fn media_message_attachment_for_hash(
-    messages: Vec<AppMessageRecord>,
+fn media_message_attachment_for_hash<'a>(
+    messages: &'a [AppMessageRecord],
     file_hash_hex: &str,
     allow_loopback_http: bool,
-) -> Result<(String, MediaAttachmentReference), WnError> {
+) -> Result<(&'a str, MediaAttachmentReference), WnError> {
     // The plaintext hash is content-addressed, so re-uploading a file after
     // the group moved on is a second reference with the same hash and a newer
     // `source_epoch`. Projection order is oldest-first; the newest reference
     // is the one the sender can still deliver, and the one whose epoch a
     // stale-epoch refusal should report. Ties keep the later row.
-    let mut newest: Option<(String, MediaAttachmentReference)> = None;
+    let mut newest: Option<(&str, MediaAttachmentReference)> = None;
     for message in messages {
-        for reference in media_attachments_from_message(&message, allow_loopback_http) {
+        for reference in media_attachments_from_message(message, allow_loopback_http) {
             if reference.plaintext_sha256 != file_hash_hex {
                 continue;
             }
@@ -497,7 +497,7 @@ fn media_message_attachment_for_hash(
                 .as_ref()
                 .is_none_or(|(_, current)| reference.source_epoch >= current.source_epoch)
             {
-                newest = Some((message.message_id_hex.clone(), reference));
+                newest = Some((message.message_id_hex.as_str(), reference));
             }
         }
     }
@@ -735,7 +735,7 @@ mod tests {
             ["ok.png", "also-ok.png"]
         );
 
-        let later = media_attachment_for_hash(vec![message], &hex::encode([0x23; 32]), false)
+        let later = media_attachment_for_hash(&[message], &hex::encode([0x23; 32]), false)
             .expect("download lookup must reach the later valid sibling");
         assert_eq!(later.file_name, "also-ok.png");
     }
@@ -752,15 +752,14 @@ mod tests {
         newer.source_epoch = Some(5);
         let hash = hex::encode([0x12; 32]);
 
-        let chosen = media_attachment_for_hash(vec![older.clone(), newer.clone()], &hash, false)
+        let chosen = media_attachment_for_hash(&[older.clone(), newer.clone()], &hash, false)
             .expect("hash lookup");
         assert_eq!(chosen.source_epoch, 5);
         assert_eq!(chosen.file_name, "new.png");
 
         // Order-insensitive: the newest epoch still wins if projection order
         // ever changes.
-        let chosen =
-            media_attachment_for_hash(vec![newer, older], &hash, false).expect("hash lookup");
+        let chosen = media_attachment_for_hash(&[newer, older], &hash, false).expect("hash lookup");
         assert_eq!(chosen.source_epoch, 5);
     }
 
