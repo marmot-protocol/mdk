@@ -1,6 +1,19 @@
 use super::*;
 use storage_sqlite::SqliteTimingOperation;
 
+fn count_write_begins(account: &Account) -> Arc<AtomicUsize> {
+    let writes = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&writes);
+    account
+        ._storage
+        .set_timing_observer(Some(Arc::new(move |op, _, _| {
+            if op == SqliteTimingOperation::WriteBegin {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        })));
+    writes
+}
+
 /// Verifies Slice B transaction batching and rollback safety (#4446):
 /// 1. A 4-route proven batch (with non-zero bytes and slicing width updates)
 ///    settles in a single SQLite `WriteBegin` transaction (not 1 + 4 + 4).
@@ -16,9 +29,7 @@ async fn recovery_runner_batch_settle_uses_one_write_tx_and_preserves_open_attem
     // Phase 1: 4-route proven batch with events + slicing growth -> 1 WriteBegin
     // in the settle phase (after begin_batch completes).
     {
-        let account = account();
-        let clock = Clock::new();
-        let t0 = clock.now();
+        let (account, clock, t0) = account().with_clock();
         let floor = t0 - HOUR;
         let routes = [group(1), group(2), group(3), group(4)];
         let events = vec![
@@ -31,25 +42,8 @@ async fn recovery_runner_batch_settle_uses_one_write_tx_and_preserves_open_attem
             .with_events(events)
             .with_group_batching()
             .build();
-        let host = TestHost::new(
-            &account,
-            &clock,
-            routes.iter().map(|r| required(r, &[RELAY])).collect(),
-            &[&relay],
-        );
-        for route in &routes {
-            account.goal(route, floor);
-            host.tails.stand(route, RELAY, t0);
-        }
-        let writes = Arc::new(AtomicUsize::new(0));
-        let writes_obs = Arc::clone(&writes);
-        account
-            ._storage
-            .set_timing_observer(Some(Arc::new(move |op, _, _| {
-                if op == SqliteTimingOperation::WriteBegin {
-                    writes_obs.fetch_add(1, Ordering::SeqCst);
-                }
-            })));
+        let host = account.host_with_debt(&clock, &relay, &routes.each_ref(), floor, t0);
+        let writes = count_write_begins(&account);
 
         let (mut runner, _handle) = runner(&host, test_policy());
         let open = runner.open_attempts();
@@ -74,24 +68,13 @@ async fn recovery_runner_batch_settle_uses_one_write_tx_and_preserves_open_attem
     // Phase 2: outer transaction rollback mid-batch (RAISE(ROLLBACK) on g3)
     // leaves zero routes certified and keeps all 4 routes in `OpenAttempts`.
     {
-        let account = account();
-        let clock = Clock::new();
-        let t0 = clock.now();
+        let (account, clock, t0) = account().with_clock();
         let floor = t0 - HOUR;
         let routes = [group(1), group(2), group(3), group(4)];
         let relay = ModelRelay::new(RELAY, caps(500, false))
             .with_group_batching()
             .build();
-        let host = TestHost::new(
-            &account,
-            &clock,
-            routes.iter().map(|r| required(r, &[RELAY])).collect(),
-            &[&relay],
-        );
-        for route in &routes {
-            account.goal(route, floor);
-            host.tails.stand(route, RELAY, t0);
-        }
+        let host = account.host_with_debt(&clock, &relay, &routes.each_ref(), floor, t0);
         let faults = account.fault_connection();
         faults
             .execute_batch(&format!(
@@ -121,8 +104,7 @@ async fn recovery_runner_batch_settle_uses_one_write_tx_and_preserves_open_attem
 
         // Phase 3: refunding all 4 open attempts on a failed outer tx restores
         // all 4 keys; on an open DB it runs in 1 WriteBegin.
-        let closed = super::account();
-        closed._storage.close().unwrap();
+        let closed = closed_account();
         open.refund(&closed.app, &test_policy().unit, clock.now());
         for route in &routes {
             assert!(
@@ -130,15 +112,7 @@ async fn recovery_runner_batch_settle_uses_one_write_tx_and_preserves_open_attem
                 "failed outer refund transaction must retain open attempt keys for retry"
             );
         }
-        let writes = Arc::new(AtomicUsize::new(0));
-        let writes_obs = Arc::clone(&writes);
-        account
-            ._storage
-            .set_timing_observer(Some(Arc::new(move |op, _, _| {
-                if op == SqliteTimingOperation::WriteBegin {
-                    writes_obs.fetch_add(1, Ordering::SeqCst);
-                }
-            })));
+        let writes = count_write_begins(&account);
         open.refund(&account.app, &test_policy().unit, clock.now());
         assert!(open.is_empty());
         assert_eq!(
@@ -151,24 +125,12 @@ async fn recovery_runner_batch_settle_uses_one_write_tx_and_preserves_open_attem
     // Phase 4: single-route settle with slicing change uses 1 WriteBegin
     // (1 begin + 1 stage + 1 settle = 3 total, NOT 4 with a separate slicing tx).
     {
-        let account = account();
-        let clock = Clock::new();
-        let t0 = clock.now();
+        let (account, clock, t0) = account().with_clock();
         let floor = t0 - HOUR;
         let g1 = group(1);
         let relay = ModelRelay::new(RELAY, caps(500, false)).build();
-        let host = TestHost::new(&account, &clock, vec![required(&g1, &[RELAY])], &[&relay]);
-        account.goal(&g1, floor);
-        host.tails.stand(&g1, RELAY, t0);
-        let writes = Arc::new(AtomicUsize::new(0));
-        let writes_obs = Arc::clone(&writes);
-        account
-            ._storage
-            .set_timing_observer(Some(Arc::new(move |op, _, _| {
-                if op == SqliteTimingOperation::WriteBegin {
-                    writes_obs.fetch_add(1, Ordering::SeqCst);
-                }
-            })));
+        let host = account.host_with_debt(&clock, &relay, &[&g1], floor, t0);
+        let writes = count_write_begins(&account);
         let (mut runner, _handle) = runner(&host, test_policy());
         let summary = ran(runner.step().await);
         assert_eq!(summary.outcome, Outcome::Advanced);
