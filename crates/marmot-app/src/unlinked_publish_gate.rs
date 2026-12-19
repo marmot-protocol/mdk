@@ -412,10 +412,6 @@ impl UnlinkedPublishGate {
             check: PublishStopCheck::for_account(app, account_id_hex, entry),
         }
     }
-
-    fn stopped(&self) -> bool {
-        self.check.stopped()
-    }
 }
 
 #[async_trait]
@@ -531,7 +527,7 @@ impl NostrRelayClient for UnlinkedPublishGate {
         event: &NostrTransportEvent,
         required_acks: usize,
     ) -> Result<NostrPublishOutcome, TransportAdapterError> {
-        if self.stopped() {
+        if self.check.stopped() {
             return Err(unlinked_refusal());
         }
         self.inner
@@ -546,7 +542,7 @@ impl NostrRelayClient for UnlinkedPublishGate {
         event: &NostrTransportEvent,
         required_acks: usize,
     ) -> Result<NostrPublishOutcome, TransportAdapterError> {
-        if self.stopped() {
+        if self.check.stopped() {
             return Err(unlinked_refusal());
         }
         self.inner
@@ -559,7 +555,7 @@ impl NostrRelayClient for UnlinkedPublishGate {
         account_id: &MemberId,
         requests: &[NostrEventPublishRequest],
     ) -> Vec<Result<NostrPublishOutcome, TransportAdapterError>> {
-        if self.stopped() {
+        if self.check.stopped() {
             return refuse_all(requests);
         }
         self.inner
@@ -572,7 +568,7 @@ impl NostrRelayClient for UnlinkedPublishGate {
         account_id: &MemberId,
         requests: &[NostrEventPublishRequest],
     ) -> NostrPublishBatch {
-        if self.stopped() {
+        if self.check.stopped() {
             return refused_batch(requests);
         }
         self.inner
@@ -584,7 +580,7 @@ impl NostrRelayClient for UnlinkedPublishGate {
         &self,
         requests: &[NostrEventPublishRequest],
     ) -> Vec<Result<NostrPublishOutcome, TransportAdapterError>> {
-        if self.stopped() {
+        if self.check.stopped() {
             return refuse_all(requests);
         }
         self.inner.publish_events(requests).await
@@ -594,7 +590,7 @@ impl NostrRelayClient for UnlinkedPublishGate {
         &self,
         requests: &[NostrEventPublishRequest],
     ) -> NostrPublishBatch {
-        if self.stopped() {
+        if self.check.stopped() {
             return refused_batch(requests);
         }
         self.inner.publish_events_with_timings(requests).await
@@ -635,13 +631,7 @@ mod tests {
         let requests: Vec<_> = (0..64)
             .map(|_| NostrEventPublishRequest {
                 endpoints: Vec::new(),
-                event: NostrTransportEvent::new_unsigned(
-                    "00".repeat(32),
-                    1,
-                    Vec::new(),
-                    String::new(),
-                    &cgka_traits::SystemWallClock,
-                ),
+                event: sample_event(),
                 required_acks: 1,
             })
             .collect();
@@ -677,6 +667,31 @@ mod tests {
         assert!(refused > 0, "some batches were decided while stopped");
     }
 
+    #[cfg(unix)]
+    fn transient_app(
+        dir: &tempfile::TempDir,
+        relay: Arc<ScriptedPushRelayClient>,
+    ) -> crate::MarmotApp {
+        crate::MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            crate::MarmotAppConfig::white_noise()
+                .with_allow_loopback_relay_endpoints(true)
+                .with_device_groups(true),
+        )
+        .with_test_relay_client(relay)
+    }
+
+    fn sample_event() -> NostrTransportEvent {
+        NostrTransportEvent::new_unsigned(
+            "00".repeat(32),
+            1,
+            Vec::new(),
+            String::new(),
+            &cgka_traits::SystemWallClock,
+        )
+    }
+
     /// A handle handed out during a transient storage/filesystem lookup failure
     /// must share `entry.stop` so publishing recovers once the error clears or
     /// `lift_failed_link_publish_stop` runs, and subsequent lookups reuse the
@@ -688,23 +703,10 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app = crate::MarmotApp::with_relay_and_config(
-            dir.path(),
-            "wss://relay.example",
-            crate::MarmotAppConfig::white_noise()
-                .with_allow_loopback_relay_endpoints(true)
-                .with_device_groups(true),
-        )
-        .with_test_relay_client(relay.clone());
+        let app = transient_app(&dir, relay.clone());
         let alice = app.account_home().create_account("alice").unwrap();
         let bob = app.account_home().create_account("bob").unwrap();
-        let sample_event = NostrTransportEvent::new_unsigned(
-            "00".repeat(32),
-            1,
-            Vec::new(),
-            String::new(),
-            &cgka_traits::SystemWallClock,
-        );
+        let sample_event = sample_event();
         let endpoints = vec![TransportEndpoint("wss://relay.example".to_owned())];
 
         // 1. Transient failure on alice: symlink loop makes DB existence check fail.
@@ -792,23 +794,10 @@ mod tests {
     async fn same_publisher_recovers_on_retry_and_clean_removal_probe_after_transient_error() {
         let dir = tempfile::tempdir().unwrap();
         let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app = crate::MarmotApp::with_relay_and_config(
-            dir.path(),
-            "wss://relay.example",
-            crate::MarmotAppConfig::white_noise()
-                .with_allow_loopback_relay_endpoints(true)
-                .with_device_groups(true),
-        )
-        .with_test_relay_client(relay.clone());
+        let app = transient_app(&dir, relay.clone());
         let alice = app.account_home().create_account("alice").unwrap();
         let bob = app.account_home().create_account("bob").unwrap();
-        let sample_event = NostrTransportEvent::new_unsigned(
-            "00".repeat(32),
-            1,
-            Vec::new(),
-            String::new(),
-            &cgka_traits::SystemWallClock,
-        );
+        let sample_event = sample_event();
         let endpoints = vec![TransportEndpoint("wss://relay.example".to_owned())];
 
         // 1. Same publisher adapter retries after transient lookup failure.

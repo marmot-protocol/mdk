@@ -13,22 +13,60 @@
 
 use super::*;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sends_and_group_changes_continue_while_the_group_subscription_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+fn scripted_app(
+    dir: &tempfile::TempDir,
+    endpoint: &str,
+) -> (MarmotApp, Arc<ScriptedPushRelayClient>) {
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    let app = MarmotApp::with_relay(dir.path(), endpoint).with_test_relay_client(relay.clone());
+    (app, relay)
+}
+
+async fn assert_commit_retry(
+    client: &mut AppClient,
+    group: &GroupId,
+    relay: &ScriptedPushRelayClient,
+    epoch: cgka_traits::types::EpochId,
+) {
+    relay.reject_next_publish();
+    let error = client
+        .update_group_profile(group, Some("refused"), None)
+        .await
+        .unwrap_err();
+    assert_refused_everywhere(&error);
+    let state = client.runtime.epoch_state(group).unwrap();
+    assert!(
+        matches!(state, cgka_traits::engine_state::EpochState::Stable { .. }),
+        "the refused commit rolled back: {state:?}"
+    );
+    assert_eq!(state.epoch(), epoch);
+
+    client
+        .update_group_profile(group, Some("accepted"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        client.runtime.epoch_state(group).unwrap().epoch().0,
+        epoch.0 + 1
+    );
+
+    assert!(
+        !client.runtime.has_pending_outbound_fanouts(group).unwrap(),
+        "no relay is owed a retry"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sends_and_group_changes_continue_while_the_group_subscription_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, relay) = scripted_app(&dir, SAFE_RELAY);
     let mut client = app.client("alice").await.unwrap();
     relay.refuse_group_subscribes(true);
-    let group = client
-        .create_group("unreachable", &[])
+    let group = reinit_continuity::create_chat(&mut client, "unreachable")
         .await
-        .unwrap()
-        .operation
         .expect("eligible fixture members");
     assert!(
         client.has_pending_runtime_group_subscription_refresh(),
@@ -79,11 +117,7 @@ async fn sends_and_group_changes_continue_while_the_group_subscription_is_refuse
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tolerated_refresh_failure_arms_the_subscription_retry() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (app, _) = scripted_app(&dir, SAFE_RELAY);
     let mut client = app.client("alice").await.unwrap();
     assert!(!client.pending_runtime_group_subscription_refresh);
 
@@ -152,48 +186,16 @@ fn assert_refused_everywhere(error: &AppError) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_group_relay_the_safety_rule_refuses_is_a_definite_non_delivery() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), SAFE_RELAY).with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_app(&dir, SAFE_RELAY);
     let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("unsafe route", &[])
+    let group = reinit_continuity::create_chat(&mut client, "unsafe route")
         .await
-        .unwrap()
-        .operation
         .expect("eligible fixture members");
     route_group_through(&mut client, &group, &[SAFE_RELAY, UNSAFE_RELAY]).await;
     let epoch = client.runtime.epoch_state(&group).unwrap().epoch();
     let attempted = relay.attempted_routes().len();
 
-    relay.reject_next_publish();
-    let error = client
-        .update_group_profile(&group, Some("refused"), None)
-        .await
-        .unwrap_err();
-    assert_refused_everywhere(&error);
-    let state = client.runtime.epoch_state(&group).unwrap();
-    assert!(
-        matches!(state, cgka_traits::engine_state::EpochState::Stable { .. }),
-        "the refused commit rolled back: {state:?}"
-    );
-    assert_eq!(state.epoch(), epoch);
-
-    client
-        .update_group_profile(&group, Some("accepted"), None)
-        .await
-        .unwrap();
-    assert_eq!(
-        client.runtime.epoch_state(&group).unwrap().epoch().0,
-        epoch.0 + 1
-    );
-
-    assert!(
-        !client.runtime.has_pending_outbound_fanouts(&group).unwrap(),
-        "no relay is owed a retry"
-    );
+    assert_commit_retry(&mut client, &group, &relay, epoch).await;
     let routes = relay.attempted_routes()[attempted..].to_vec();
     assert_eq!(routes.len(), 2, "{routes:?}");
     assert!(
@@ -211,17 +213,10 @@ async fn a_group_relay_the_safety_rule_refuses_is_a_definite_non_delivery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_group_whose_relays_all_fail_the_safety_rule_sends_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), SAFE_RELAY).with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_app(&dir, SAFE_RELAY);
     let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("unsafe route", &[])
+    let group = reinit_continuity::create_chat(&mut client, "unsafe route")
         .await
-        .unwrap()
-        .operation
         .expect("eligible fixture members");
     route_group_through(&mut client, &group, &[UNSAFE_RELAY]).await;
     let epoch = client.runtime.epoch_state(&group).unwrap().epoch();
@@ -264,46 +259,15 @@ const RESPELLED_GROUP_RELAY: &str = "wss://Relay.example:443";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_commit_counts_the_answer_of_a_group_relay_spelled_another_way() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), SAFE_RELAY).with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_app(&dir, SAFE_RELAY);
     let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("respelled route", &[])
+    let group = reinit_continuity::create_chat(&mut client, "respelled route")
         .await
-        .unwrap()
-        .operation
         .expect("eligible fixture members");
     route_group_through(&mut client, &group, &[RESPELLED_GROUP_RELAY]).await;
     let epoch = client.runtime.epoch_state(&group).unwrap().epoch();
 
-    relay.reject_next_publish();
-    let error = client
-        .update_group_profile(&group, Some("refused"), None)
-        .await
-        .unwrap_err();
-    assert_refused_everywhere(&error);
-    let state = client.runtime.epoch_state(&group).unwrap();
-    assert!(
-        matches!(state, cgka_traits::engine_state::EpochState::Stable { .. }),
-        "the refused commit rolled back: {state:?}"
-    );
-    assert_eq!(state.epoch(), epoch);
-
-    client
-        .update_group_profile(&group, Some("accepted"), None)
-        .await
-        .unwrap();
-    assert_eq!(
-        client.runtime.epoch_state(&group).unwrap().epoch().0,
-        epoch.0 + 1
-    );
-    assert!(
-        !client.runtime.has_pending_outbound_fanouts(&group).unwrap(),
-        "no relay is owed a retry"
-    );
+    assert_commit_retry(&mut client, &group, &relay, epoch).await;
 }
 
 /// Regression for mdk#4012: a send in healthy Group A must not synchronously
@@ -317,20 +281,12 @@ async fn healthy_group_send_does_not_block_on_unrelated_dirty_relay_refresh() {
     const STALLED_RELAY: &str = "wss://stalled-b.example/";
 
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app =
-        MarmotApp::with_relay(dir.path(), HEALTHY_RELAY).with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_app(&dir, HEALTHY_RELAY);
     let mut client = app.client("alice").await.unwrap();
 
     // 1. Healthy Group A is already subscribed on HEALTHY_RELAY.
-    let group_a = client
-        .create_group("healthy-a", &[])
+    let group_a = reinit_continuity::create_chat(&mut client, "healthy-a")
         .await
-        .unwrap()
-        .operation
         .expect("eligible fixture members");
     assert!(
         relay
@@ -343,11 +299,8 @@ async fn healthy_group_send_does_not_block_on_unrelated_dirty_relay_refresh() {
     //    subscription refresh leaves `retry_repacks` and `pending_unsubscribes`
     //    dirty on STALLED_RELAY while `pending_runtime_group_subscription_refresh`
     //    is armed.
-    let group_b = client
-        .create_group("dirty-b", &[])
+    let group_b = reinit_continuity::create_chat(&mut client, "dirty-b")
         .await
-        .unwrap()
-        .operation
         .expect("eligible fixture members");
     // Give Group B a live route on STALLED_RELAY first, then rotate it while
     // STALLED_RELAY fails both subscribe and unsubscribe so both dirty paths
@@ -370,11 +323,8 @@ async fn healthy_group_send_does_not_block_on_unrelated_dirty_relay_refresh() {
 
     // Now forget a third group on STALLED_RELAY while unsubscribe fails,
     // leaving a pending unsubscribe queued on STALLED_RELAY.
-    let group_stale = client
-        .create_group("stale-b", &[])
+    let group_stale = reinit_continuity::create_chat(&mut client, "stale-b")
         .await
-        .unwrap()
-        .operation
         .expect("eligible fixture members");
     let route_stale = NostrRoutingV1::new([0xB9; 32], vec![STALLED_RELAY.to_owned()]).unwrap();
     client
@@ -461,11 +411,8 @@ async fn healthy_group_send_does_not_block_on_unrelated_dirty_relay_refresh() {
     relay.block_subscribes_for_endpoint(None);
     relay.block_unsubscribes_for_endpoint(None);
     relay.refuse_group_subscribes(true);
-    let group_c = client
-        .create_group("new-healthy-c", &[])
+    let group_c = reinit_continuity::create_chat(&mut client, "new-healthy-c")
         .await
-        .unwrap()
-        .operation
         .expect("eligible fixture members");
     relay.refuse_group_subscribes(false);
     relay.block_subscribes_for_endpoint(Some(STALLED_RELAY));

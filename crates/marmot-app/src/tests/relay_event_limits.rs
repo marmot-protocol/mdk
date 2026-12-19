@@ -2,6 +2,23 @@
 
 use super::*;
 
+fn limited_deployment(limits: &[(&str, u64)]) -> MarmotDeployment {
+    MarmotDeployment {
+        // Clearing media endpoints keeps > 64 KiB founding creates inline and
+        // offline for the fixture boundary checks instead of uploading
+        // ratchet-tree blobs to White Noise's live Blossom servers (#3516).
+        new_group_media_endpoints: Vec::new(),
+        relay_event_limits: limits
+            .iter()
+            .map(|(relay, max_event_bytes)| RelayEventLimit {
+                relay: (*relay).to_owned(),
+                max_event_bytes: *max_event_bytes,
+            })
+            .collect(),
+        ..MarmotDeployment::white_noise()
+    }
+}
+
 /// An app whose deployment gives these relays known event limits. Its group
 /// relay is `wss://relay.example`.
 fn app_with_event_limits(
@@ -19,20 +36,7 @@ fn app_with_config_and_event_limits(
     limits: &[(&str, u64)],
     config: MarmotAppConfig,
 ) -> MarmotApp {
-    let deployment = MarmotDeployment {
-        // Clearing media endpoints keeps > 64 KiB founding creates inline and
-        // offline for the fixture boundary checks instead of uploading
-        // ratchet-tree blobs to White Noise's live Blossom servers (#3516).
-        new_group_media_endpoints: Vec::new(),
-        relay_event_limits: limits
-            .iter()
-            .map(|(relay, max_event_bytes)| RelayEventLimit {
-                relay: (*relay).to_owned(),
-                max_event_bytes: *max_event_bytes,
-            })
-            .collect(),
-        ..MarmotDeployment::white_noise()
-    };
+    let deployment = limited_deployment(limits);
     MarmotApp::with_relays_and_config(
         dir.path(),
         vec!["wss://relay.example".into()],
@@ -55,11 +59,8 @@ async fn group_events_over_a_known_limit_are_refused_unsent() {
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let app = app_with_event_limits(&dir, relay.clone(), &[("wss://relay.example", 200)]);
     let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("limited", &[])
+    let group = reinit_continuity::create_chat(&mut client, "limited")
         .await
-        .unwrap()
-        .operation
         .expect("eligible fixture members");
     let epoch = client.runtime.epoch_state(&group).unwrap().epoch();
     let attempted = relay.attempted_events().len();
@@ -103,32 +104,34 @@ async fn group_events_over_a_known_limit_are_refused_unsent() {
     );
 }
 
-/// A create whose founding Welcome fits none of the invitee's inbox relays is
-/// refused before anything is written: no group, no Welcome owed, and nothing
-/// reaches a relay.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_create_whose_welcome_fits_no_inbox_relay_is_refused_unsent() {
-    let dir = tempfile::tempdir().unwrap();
+fn limited_inbox(
+    dir: &tempfile::TempDir,
+) -> (
+    marmot_account::AccountSummary,
+    Arc<ScriptedPushRelayClient>,
+    MarmotApp,
+) {
     let home = AccountHome::open(dir.path());
     home.create_account("alice").unwrap();
     let bob = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_with_event_limits(&dir, relay.clone(), &[("wss://inbox.example", 200)]);
-    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://inbox.example");
-    app.client("bob")
-        .await
-        .unwrap()
-        .publish_key_package()
-        .await
-        .unwrap();
-    let mut alice = app.client("alice").await.unwrap();
-    let attempted = relay.attempted_events().len();
+    let app = app_with_event_limits(dir, relay.clone(), &[("wss://inbox.example", 200)]);
+    (bob, relay, app)
+}
 
-    let error = alice
-        .create_group("invite", &[&bob.account_id_hex])
-        .await
-        .unwrap_err();
+fn sender_after_bob_publishes(app: &MarmotApp) -> impl Future<Output = AppClient> {
+    crate::client::boxed(|| async move {
+        app.client("bob")
+            .await
+            .unwrap()
+            .publish_key_package()
+            .await
+            .unwrap();
+        app.client("alice").await.unwrap()
+    })
+}
 
+fn assert_oversized_welcome(error: &AppError) {
     assert!(
         matches!(
             error,
@@ -139,6 +142,25 @@ async fn a_create_whose_welcome_fits_no_inbox_relay_is_refused_unsent() {
         ),
         "{error:?}"
     );
+}
+
+/// A create whose founding Welcome fits none of the invitee's inbox relays is
+/// refused before anything is written: no group, no Welcome owed, and nothing
+/// reaches a relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_whose_welcome_fits_no_inbox_relay_is_refused_unsent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bob, relay, app) = limited_inbox(&dir);
+    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://inbox.example");
+    let mut alice = sender_after_bob_publishes(&app).await;
+    let attempted = relay.attempted_events().len();
+
+    let error = alice
+        .create_group("invite", &[&bob.account_id_hex])
+        .await
+        .unwrap_err();
+
+    assert_oversized_welcome(&error);
     assert!(app.groups("alice").unwrap().is_empty(), "no group was made");
     assert!(alice.pending_welcome_deliveries().unwrap().is_empty());
     assert_eq!(
@@ -154,11 +176,7 @@ async fn a_create_whose_welcome_fits_no_inbox_relay_is_refused_unsent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_create_whose_welcome_fits_one_inbox_relay_sends_it_only_there() {
     let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    home.create_account("alice").unwrap();
-    let bob = home.create_account("bob").unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_with_event_limits(&dir, relay.clone(), &[("wss://inbox.example", 200)]);
+    let (bob, relay, app) = limited_inbox(&dir);
     let mut inboxes = AccountRelayListStatus::empty();
     inboxes.inbox.created_at = 1;
     inboxes.inbox.relays = vec!["wss://inbox.example".into(), "wss://open.example".into()];
@@ -166,13 +184,7 @@ async fn a_create_whose_welcome_fits_one_inbox_relay_sends_it_only_there() {
     app.directory()
         .remember_directory_relay_lists(&bob.account_id_hex, &inboxes)
         .unwrap();
-    app.client("bob")
-        .await
-        .unwrap()
-        .publish_key_package()
-        .await
-        .unwrap();
-    let mut alice = app.client("alice").await.unwrap();
+    let mut alice = sender_after_bob_publishes(&app).await;
 
     alice
         .create_group("invite", &[&bob.account_id_hex])
@@ -199,26 +211,13 @@ async fn a_create_whose_welcome_fits_one_inbox_relay_sends_it_only_there() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_invite_whose_welcome_fits_no_inbox_relay_is_refused_unsent() {
     let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    home.create_account("alice").unwrap();
-    let bob = home.create_account("bob").unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_with_event_limits(&dir, relay.clone(), &[("wss://inbox.example", 200)]);
+    let (bob, relay, app) = limited_inbox(&dir);
     app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
         .unwrap();
     remember_test_member_inbox(&app, &bob.account_id_hex, "wss://inbox.example");
-    app.client("bob")
+    let mut alice = sender_after_bob_publishes(&app).await;
+    let group = reinit_continuity::create_chat(&mut alice, "invite")
         .await
-        .unwrap()
-        .publish_key_package()
-        .await
-        .unwrap();
-    let mut alice = app.client("alice").await.unwrap();
-    let group = alice
-        .create_group("invite", &[])
-        .await
-        .unwrap()
-        .operation
         .expect("eligible fixture members");
     let epoch = alice.runtime.epoch_state(&group).unwrap().epoch();
     let attempted = relay.attempted_events().len();
@@ -228,16 +227,7 @@ async fn an_invite_whose_welcome_fits_no_inbox_relay_is_refused_unsent() {
         .await
         .unwrap_err();
 
-    assert!(
-        matches!(
-            error,
-            AppError::EventTooLarge {
-                artifact: OversizedArtifact::Welcome,
-                ..
-            }
-        ),
-        "{error:?}"
-    );
+    assert_oversized_welcome(&error);
     let state = alice.runtime.epoch_state(&group).unwrap();
     assert!(
         matches!(state, cgka_traits::engine_state::EpochState::Stable { .. }),
@@ -643,20 +633,7 @@ fn queueing_app_with_event_limits(
     limits: &[(&str, u64)],
     quiescence_ms: u64,
 ) -> MarmotApp {
-    let deployment = MarmotDeployment {
-        // Clearing media endpoints keeps > 64 KiB founding creates inline and
-        // offline for the fixture boundary checks instead of uploading
-        // ratchet-tree blobs to White Noise's live Blossom servers (#3516).
-        new_group_media_endpoints: Vec::new(),
-        relay_event_limits: limits
-            .iter()
-            .map(|(relay, max_event_bytes)| RelayEventLimit {
-                relay: (*relay).to_owned(),
-                max_event_bytes: *max_event_bytes,
-            })
-            .collect(),
-        ..MarmotDeployment::white_noise()
-    };
+    let deployment = limited_deployment(limits);
     MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",

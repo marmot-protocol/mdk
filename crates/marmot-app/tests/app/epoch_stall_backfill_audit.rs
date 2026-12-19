@@ -26,47 +26,22 @@
 //!
 //! The arm is driven through `AppClient::next_event` exactly as
 //! `next_event_backfill.rs` does — the deterministic seam that avoids the full
-//! runtime. Harness helpers (`mock_relay`, `open_store`, `test_unix_now_seconds`,
-//! `publish_garbage_group_message_at`) are copied from `next_event_backfill.rs`
-//! and the audit-JSONL readers (`AuditRowTracker`, `rows_of_kind`) from
-//! `cursor_persistence.rs`, following the established test convention of
-//! duplicating these helpers rather than sharing them.
+//! runtime. Both tests share the same kind-445 probe and join path.
 
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the fixture dials local relays directly; the proxy policy is crate-private"
-)]
-
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use crate::limited_relay;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use limited_relay::{TestRelay, mock_relay};
+use crate::cursor_persistence::{AuditRowTracker, rows_of_kind};
+use crate::limited_relay::{TestRelay, mock_relay};
+use crate::next_event_backfill::{BACKFILL_THRESHOLD, join_bob, publish_burst};
+use crate::{invite_bob, publish_bob_key_package, test_unix_now_seconds};
 use marmot_account::AccountHome;
 use marmot_app::{AuditLogSettings, CursorPersistence, MarmotApp, MarmotAppConfig};
-use nostr_sdk::prelude::{
-    Client as NostrSdkClient, EventBuilder, FinalizeEvent, Keys, Kind, Tag,
-    Timestamp as NostrTimestamp,
-};
 use tokio::time::{sleep, timeout};
-use transport_nostr_adapter::{NostrRelayClient, NostrSdkRelayClient};
-use transport_nostr_peeler::{NOSTR_GROUP_CONTENT_MIN_LEN, NostrTransportEvent};
-
-/// Mirrors `marmot_app::client::history_recovery::epoch_stall::EPOCH_STALL_BACKFILL_THRESHOLD`
-/// (crate-private, hence mirrored): the number of distinct undecryptable
-/// messages a group must accumulate at one stalled epoch before the runtime
-/// arms a full-history epoch-gap backfill.
-const BACKFILL_THRESHOLD: usize = 8;
-
 /// How long the arming `next_event` call is allowed to run before the test
 /// gives up. With the arm it returns as soon as the threshold-crossing delivery
 /// fires; the bound guards against a permanent hang.
 const NEXT_EVENT_DEADLINE: Duration = Duration::from_secs(10);
-
-/// Deadline for bob's welcome to arrive and the group to become live.
-const JOIN_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Mirrors `marmot_app::client::history_recovery::epoch_stall::EPOCH_STALL_ESCALATION_ARM_THRESHOLD`
 /// (crate-private, hence mirrored): backfills one group may arm in an
@@ -134,86 +109,6 @@ fn open_store_with_config(
 /// (`Group::transport_message_predates_local_copy`, mdk#3536).
 fn stall_probe_created_at() -> u64 {
     test_unix_now_seconds() + cgka_traits::group::PRE_WELCOME_CLOCK_SKEW_SECS
-}
-
-fn test_unix_now_seconds() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-/// Publish an envelope-shaped undecryptable kind-445 probe with a fresh
-/// ephemeral key and a caller-chosen `created_at`, h-tagged to
-/// `nostr_group_id_hex`. Copied from `next_event_backfill.rs`: real kind-445
-/// senders are always a fresh per-event key, and a zero-nonce marker body peels
-/// to a clean `PeelerError::DecryptFailed`, the `IngestOutcome::TransportDeferred`
-/// shape the epoch-stall detector counts.
-async fn publish_garbage_group_message_at(
-    relay_url: &str,
-    nostr_group_id_hex: &str,
-    created_at: u64,
-    marker: &str,
-) {
-    let mut envelope = vec![0u8; 12];
-    envelope.extend_from_slice(format!("backfill-audit-probe:{marker}").as_bytes());
-    assert!(envelope.len() >= NOSTR_GROUP_CONTENT_MIN_LEN);
-    let ephemeral = Keys::generate();
-    let signed = EventBuilder::new(Kind::MlsGroupMessage, BASE64_STANDARD.encode(envelope))
-        .tags([Tag::custom("h", [nostr_group_id_hex.to_owned()])])
-        .custom_created_at(NostrTimestamp::from_secs(created_at))
-        .finalize(&ephemeral)
-        .expect("sign ephemeral kind-445 test event");
-    let transport_event =
-        NostrTransportEvent::from_nostr_event(&signed).expect("dto from signed event");
-    let relay_client = NostrSdkRelayClient::new(NostrSdkClient::builder().build());
-    relay_client
-        .publish_event(
-            &[cgka_traits::TransportEndpoint(relay_url.to_owned())],
-            &transport_event,
-            1,
-        )
-        .await
-        .expect("publish garbage kind-445 test event");
-}
-
-/// Incremental reader over an account's forensic audit JSONL files: each call
-/// returns only the rows appended since the previous call, so a burst can be
-/// asserted in isolation. Copied from `cursor_persistence.rs`.
-#[derive(Default)]
-struct AuditRowTracker {
-    consumed_lines: HashMap<String, usize>,
-}
-
-impl AuditRowTracker {
-    fn new_rows(&mut self, app: &MarmotApp, account_ref: &str) -> Vec<serde_json::Value> {
-        let mut files = app.audit_log_files().unwrap();
-        files.sort_by(|a, b| a.path.cmp(&b.path));
-        let mut rows = Vec::new();
-        for file in files.iter().filter(|file| file.account_ref == account_ref) {
-            let text = std::fs::read_to_string(&file.path).unwrap();
-            let lines = text.lines().collect::<Vec<_>>();
-            let seen = self.consumed_lines.entry(file.path.clone()).or_insert(0);
-            for line in &lines[*seen..] {
-                marmot_forensics::v5::Record::from_json(line.as_bytes())
-                    .expect("real v5 recovery row");
-                let mut row = serde_json::from_str::<serde_json::Value>(line).unwrap();
-                row["kind"] = row["event"].clone();
-                rows.push(row);
-            }
-            *seen = lines.len();
-        }
-        rows
-    }
-}
-
-fn rows_of_kind<'rows>(
-    rows: &'rows [serde_json::Value],
-    kind: &str,
-) -> Vec<&'rows serde_json::Value> {
-    rows.iter()
-        .filter(|row| row["kind"]["type"] == kind)
-        .collect()
 }
 
 /// Sum the `deliveries` counter across every `sync_drain` row: positive
@@ -284,10 +179,7 @@ async fn stalled_bob_in_a_live_group_with_config(
     app_bob
         .set_audit_log_settings(AuditLogSettings { enabled: true })
         .unwrap();
-    {
-        let mut bob_setup = app_bob.client("bob").await.unwrap();
-        bob_setup.publish_key_package().await.unwrap();
-    }
+    publish_bob_key_package(&app_bob).await;
 
     // --- alice: separate store, creates the group so bob has a live group
     // subscription to receive undecryptable traffic on, and commits to it when a
@@ -296,36 +188,8 @@ async fn stalled_bob_in_a_live_group_with_config(
     home_alice.create_account("alice").unwrap();
     let app_alice = open_store(dir_alice, &url);
     let mut alice = app_alice.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("epoch-stall backfill audit", &[bob_id.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let group_id_hex = hex::encode(group_id.as_slice());
-
-    // bob joins by draining the welcome; poll `sync` until the group is live so
-    // its route is subscribed and later garbage is delivered on it.
-    let mut bob = app_bob.client("bob").await.unwrap();
-    let deadline = Instant::now() + JOIN_DEADLINE;
-    loop {
-        bob.sync().await.unwrap();
-        if app_bob.group("bob", &group_id_hex).unwrap().is_some() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "bob did not join the group within the deadline",
-        );
-        sleep(Duration::from_millis(50)).await;
-    }
-
-    let nostr_group_id_hex = app_bob
-        .group("bob", &group_id_hex)
-        .unwrap()
-        .expect("bob's group projection")
-        .nostr_routing
-        .nostr_group_id_hex;
+    let group_id = invite_bob(&mut alice, "epoch-stall backfill audit", &bob_id).await;
+    let (bob, nostr_group_id_hex) = join_bob(&app_bob, &group_id).await;
 
     StalledGroup {
         _relay: relay,
@@ -339,22 +203,68 @@ async fn stalled_bob_in_a_live_group_with_config(
 }
 
 impl StalledGroup {
+    async fn burst(&self, created_at: u64, prefix: &str, count: usize) {
+        publish_burst(
+            &self.relay_url,
+            &self.nostr_group_id_hex,
+            created_at,
+            &format!("backfill-audit-probe:{prefix}"),
+            count,
+        )
+        .await;
+    }
+
+    async fn drain_until_armed(
+        &mut self,
+        audit: &mut AuditRowTracker,
+    ) -> Result<Vec<serde_json::Value>, tokio::time::error::Elapsed> {
+        let mut rows = Vec::new();
+        timeout(NEXT_EVENT_DEADLINE, async {
+            loop {
+                self.bob.sync().await.expect("live admission succeeds");
+                rows.extend(audit.new_rows(&self.app_bob, "bob"));
+                if !rows_of_kind(&rows, "epoch_stall_backfill_armed").is_empty() {
+                    break;
+                }
+            }
+        })
+        .await?;
+        Ok(rows)
+    }
+
+    #[cfg(marmot_app_feature = "test-policy-overrides")]
+    async fn prepare_failing_run(&mut self, advance: &str, probes: &str) -> u64 {
+        for run in 0..(ESCALATION_ARM_THRESHOLD - 1) {
+            assert!(self.stall_bob_for_one_run(run).await.is_empty());
+            self.advance_bobs_epoch(&format!("{advance}-{run}")).await;
+        }
+        let stalled_epoch = self.bobs_epoch();
+        self.burst(stall_probe_created_at(), probes, BACKFILL_THRESHOLD + 1)
+            .await;
+        stalled_epoch
+    }
+
+    #[cfg(marmot_app_feature = "test-policy-overrides")]
+    fn assert_escalation(&self, reported: &[marmot_app::EpochStallEscalation], stalled_epoch: u64) {
+        assert_eq!(reported.len(), 1);
+        let escalation = &reported[0];
+        assert_eq!(escalation.group_id, self.group_id);
+        assert_eq!(escalation.stalled_epoch, stalled_epoch);
+        assert_eq!(escalation.arms, ESCALATION_ARM_THRESHOLD as u32);
+    }
+
     /// Spray `BACKFILL_THRESHOLD` distinct undecryptable messages at bob's group
     /// route and drain them, which arms one epoch-gap backfill at bob's current
     /// epoch. Returns every escalation the draining syncs reported; the callers
     /// assert the arm rows themselves, so a run that failed to arm cannot leave
     /// an absence assertion holding vacuously.
     async fn stall_bob_for_one_run(&mut self, run: usize) -> Vec<marmot_app::EpochStallEscalation> {
-        let created_at = stall_probe_created_at();
-        for probe in 0..BACKFILL_THRESHOLD {
-            publish_garbage_group_message_at(
-                &self.relay_url,
-                &self.nostr_group_id_hex,
-                created_at,
-                &format!("run-{run}-probe-{probe}"),
-            )
-            .await;
-        }
+        self.burst(
+            stall_probe_created_at(),
+            &format!("run-{run}-probe"),
+            BACKFILL_THRESHOLD,
+        )
+        .await;
         let mut escalations = Vec::new();
         for _ in 0..5 {
             escalations.extend(self.bob.sync().await.unwrap().epoch_stall_escalations);
@@ -424,7 +334,7 @@ impl StalledGroup {
     /// nothing folded early.
     async fn carry_bob_through_an_epoch(&mut self, name: &str) {
         let before = self.bobs_epoch();
-        let mut audit_rows = AuditRowTracker::default();
+        let mut audit_rows = AuditRowTracker::new("real v5 recovery row");
         let _baseline = audit_rows.new_rows(&self.app_bob, "bob");
         let mut commits = Vec::new();
         for step in ["a", "b"] {
@@ -514,31 +424,15 @@ async fn arming_a_backfill_records_one_epoch_stall_backfill_armed_row() {
     // messages at bob's live epoch. Present-dated so they clear any since floor
     // and reach bob's live subscription; distinct markers make distinct event
     // ids, hence distinct undecryptables at the one stalled epoch.
-    let created_at = stall_probe_created_at();
-    for arm in 0..BACKFILL_THRESHOLD {
-        publish_garbage_group_message_at(
-            &live.relay_url,
-            &live.nostr_group_id_hex,
-            created_at,
-            &format!("arm-{arm}"),
-        )
+    live.burst(stall_probe_created_at(), "arm", BACKFILL_THRESHOLD)
         .await;
-    }
 
-    let mut audit_rows = AuditRowTracker::default();
-    let mut rows = Vec::new();
+    let mut audit_rows = AuditRowTracker::new("real v5 recovery row");
     // Native admission can consume the whole burst in one bounded turn.
-    timeout(NEXT_EVENT_DEADLINE, async {
-        loop {
-            live.bob.sync().await.expect("live admission succeeds");
-            rows.extend(audit_rows.new_rows(&live.app_bob, "bob"));
-            if !rows_of_kind(&rows, "epoch_stall_backfill_armed").is_empty() {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("the burst arms recovery within the existing deadline");
+    let rows = live
+        .drain_until_armed(&mut audit_rows)
+        .await
+        .expect("the burst arms recovery within the existing deadline");
     let armed = rows_of_kind(&rows, "epoch_stall_backfill_armed");
     assert_eq!(
         armed.len(),
@@ -586,7 +480,7 @@ async fn undecryptable_traffic_ingested_only_while_frozen_arms_on_the_next_advan
         nostr_group_id_hex,
     } = stalled_bob_in_a_live_group(&dir_bob, &dir_alice).await;
     let stalled_epoch = bob.group_mls_state(&group_id).unwrap().epoch;
-    let mut audit_rows = AuditRowTracker::default();
+    let mut audit_rows = AuditRowTracker::new("real v5 recovery row");
     let _setup_rows = audit_rows.new_rows(&app_bob, "bob");
     drop(bob);
     drop(app_bob);
@@ -599,16 +493,14 @@ async fn undecryptable_traffic_ingested_only_while_frozen_arms_on_the_next_advan
         MarmotAppConfig::white_noise().with_cursor_persistence(CursorPersistence::Frozen),
     );
     let mut frozen = app_frozen.client("bob").await.unwrap();
-    let created_at = stall_probe_created_at();
-    for arm in 0..BACKFILL_THRESHOLD {
-        publish_garbage_group_message_at(
-            &relay_url,
-            &nostr_group_id_hex,
-            created_at,
-            &format!("frozen-{arm}"),
-        )
-        .await;
-    }
+    publish_burst(
+        &relay_url,
+        &nostr_group_id_hex,
+        stall_probe_created_at(),
+        "backfill-audit-probe:frozen",
+        BACKFILL_THRESHOLD,
+    )
+    .await;
     let mut frozen_rows = Vec::new();
     let collected = timeout(NEXT_EVENT_DEADLINE, async {
         loop {
@@ -624,9 +516,9 @@ async fn undecryptable_traffic_ingested_only_while_frozen_arms_on_the_next_advan
         frozen_rows.extend(audit_rows.new_rows(&app_frozen, "bob"));
         let retained = ingested_message_ids(&frozen_rows).len();
         let kept = dir_bob.keep();
-        std::fs::write(
-            kept.join("frozen-deadline-audit.json"),
-            serde_json::to_vec_pretty(&frozen_rows).unwrap(),
+        fs_private::write_private(
+            &kept.join("frozen-deadline-audit.json"),
+            &serde_json::to_vec_pretty(&frozen_rows).unwrap(),
         )
         .unwrap();
         drop(frozen);
@@ -678,20 +570,12 @@ async fn below_threshold_undecryptable_traffic_records_no_backfill_armed_row() {
 
     // Consume the setup rows (join-phase drains) so the delivery evidence
     // below counts the probes alone, not the welcome traffic.
-    let mut audit_rows = AuditRowTracker::default();
+    let mut audit_rows = AuditRowTracker::new("real v5 recovery row");
     let _setup_rows = audit_rows.new_rows(&live.app_bob, "bob");
 
     // One below the threshold: enough to accumulate a stall run but never arm.
-    let created_at = stall_probe_created_at();
-    for probe in 0..(BACKFILL_THRESHOLD - 1) {
-        publish_garbage_group_message_at(
-            &live.relay_url,
-            &live.nostr_group_id_hex,
-            created_at,
-            &format!("below-{probe}"),
-        )
+    live.burst(stall_probe_created_at(), "below", BACKFILL_THRESHOLD - 1)
         .await;
-    }
 
     // The probes arm nothing, so `next_event` would block — drain with `sync`,
     // which returns after each drain window. Several passes give the mock relay
@@ -726,31 +610,15 @@ async fn a_second_stall_burst_at_the_same_epoch_records_no_further_row() {
     let mut live = stalled_bob_in_a_live_group(&dir_bob, &dir_alice).await;
 
     let stalled_epoch = live.bob.group_mls_state(&live.group_id).unwrap().epoch;
-    let mut audit_rows = AuditRowTracker::default();
+    let mut audit_rows = AuditRowTracker::new("real v5 recovery row");
 
     // First burst arms the backfill (row 1).
     let created_at = stall_probe_created_at();
-    for arm in 0..BACKFILL_THRESHOLD {
-        publish_garbage_group_message_at(
-            &live.relay_url,
-            &live.nostr_group_id_hex,
-            created_at,
-            &format!("arm-{arm}"),
-        )
-        .await;
-    }
-    let mut arm_rows = Vec::new();
-    timeout(NEXT_EVENT_DEADLINE, async {
-        loop {
-            live.bob.sync().await.expect("live admission succeeds");
-            arm_rows.extend(audit_rows.new_rows(&live.app_bob, "bob"));
-            if !rows_of_kind(&arm_rows, "epoch_stall_backfill_armed").is_empty() {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("the first burst arms recovery within the existing deadline");
+    live.burst(created_at, "arm", BACKFILL_THRESHOLD).await;
+    let arm_rows = live
+        .drain_until_armed(&mut audit_rows)
+        .await
+        .expect("the first burst arms recovery within the existing deadline");
     assert_eq!(
         rows_of_kind(&arm_rows, "epoch_stall_backfill_armed").len(),
         1,
@@ -766,15 +634,7 @@ async fn a_second_stall_burst_at_the_same_epoch_records_no_further_row() {
         stalled_epoch,
         "sanity: undecryptable traffic must not have advanced bob's epoch",
     );
-    for again in 0..BACKFILL_THRESHOLD {
-        publish_garbage_group_message_at(
-            &live.relay_url,
-            &live.nostr_group_id_hex,
-            created_at,
-            &format!("again-{again}"),
-        )
-        .await;
-    }
+    live.burst(created_at, "again", BACKFILL_THRESHOLD).await;
     for _ in 0..5 {
         live.bob.sync().await.unwrap();
         sleep(Duration::from_millis(50)).await;
@@ -807,7 +667,7 @@ async fn repeated_arming_without_recovery_escalates_exactly_once() {
     let dir_bob = tempfile::tempdir().unwrap();
     let dir_alice = tempfile::tempdir().unwrap();
     let mut live = stalled_bob_in_a_live_group(&dir_bob, &dir_alice).await;
-    let mut audit_rows = AuditRowTracker::default();
+    let mut audit_rows = AuditRowTracker::new("real v5 recovery row");
     let _setup_rows = audit_rows.new_rows(&live.app_bob, "bob");
 
     let mut escalations = Vec::new();
@@ -906,7 +766,7 @@ async fn a_clean_recovery_reported_as_a_passage_ends_the_arm_run() {
     let dir_bob = tempfile::tempdir().unwrap();
     let dir_alice = tempfile::tempdir().unwrap();
     let mut live = stalled_bob_in_a_live_group(&dir_bob, &dir_alice).await;
-    let mut audit_rows = AuditRowTracker::default();
+    let mut audit_rows = AuditRowTracker::new("real v5 recovery row");
     let _setup_rows = audit_rows.new_rows(&live.app_bob, "bob");
 
     // Arm one: bob stalls at the epoch he starts on.
@@ -966,22 +826,9 @@ async fn escalation_from_completed_delivery_survives_later_sync_failure() {
 
     // Two prior arms establish one unrecovered run. Each burst has exactly the
     // configured number of deliveries, so no N+1 exists to trigger the fault.
-    for run in 0..(ESCALATION_ARM_THRESHOLD - 1) {
-        assert!(live.stall_bob_for_one_run(run).await.is_empty());
-        live.advance_bobs_epoch(&format!("advanced-{run}")).await;
-    }
-
-    let stalled_epoch = live.bobs_epoch();
-    let created_at = stall_probe_created_at();
-    for probe in 0..=BACKFILL_THRESHOLD {
-        publish_garbage_group_message_at(
-            &live.relay_url,
-            &live.nostr_group_id_hex,
-            created_at,
-            &format!("failing-run-probe-{probe}"),
-        )
+    let stalled_epoch = live
+        .prepare_failing_run("advanced", "failing-run-probe")
         .await;
-    }
 
     let failure = live
         .bob
@@ -994,11 +841,10 @@ async fn escalation_from_completed_delivery_survives_later_sync_failure() {
             .to_string()
             .contains("injected catch-up delivery failure")
     );
-    assert_eq!(failure.partial_summary.epoch_stall_escalations.len(), 1);
-    let escalation = &failure.partial_summary.epoch_stall_escalations[0];
-    assert_eq!(escalation.group_id, live.group_id);
-    assert_eq!(escalation.stalled_epoch, stalled_epoch);
-    assert_eq!(escalation.arms, ESCALATION_ARM_THRESHOLD as u32);
+    live.assert_escalation(
+        &failure.partial_summary.epoch_stall_escalations,
+        stalled_epoch,
+    );
 }
 
 #[cfg(marmot_app_feature = "test-policy-overrides")]
@@ -1010,23 +856,9 @@ async fn compatibility_sync_retains_escalation_after_failure() {
         .with_dev_fail_sync_before_delivery(BACKFILL_THRESHOLD as u64);
     let mut live = stalled_bob_in_a_live_group_with_config(&dir_bob, &dir_alice, config).await;
 
-    for run in 0..(ESCALATION_ARM_THRESHOLD - 1) {
-        assert!(live.stall_bob_for_one_run(run).await.is_empty());
-        live.advance_bobs_epoch(&format!("compatibility-advanced-{run}"))
-            .await;
-    }
-
-    let stalled_epoch = live.bobs_epoch();
-    let created_at = stall_probe_created_at();
-    for probe in 0..=BACKFILL_THRESHOLD {
-        publish_garbage_group_message_at(
-            &live.relay_url,
-            &live.nostr_group_id_hex,
-            created_at,
-            &format!("compatibility-failing-run-probe-{probe}"),
-        )
+    let stalled_epoch = live
+        .prepare_failing_run("compatibility-advanced", "compatibility-failing-run-probe")
         .await;
-    }
 
     let error = live
         .bob
@@ -1044,11 +876,7 @@ async fn compatibility_sync_retains_escalation_after_failure() {
         .sync()
         .await
         .expect("the retained client must surface the stashed escalation");
-    assert_eq!(recovered.epoch_stall_escalations.len(), 1);
-    let escalation = &recovered.epoch_stall_escalations[0];
-    assert_eq!(escalation.group_id, live.group_id);
-    assert_eq!(escalation.stalled_epoch, stalled_epoch);
-    assert_eq!(escalation.arms, ESCALATION_ARM_THRESHOLD as u32);
+    live.assert_escalation(&recovered.epoch_stall_escalations, stalled_epoch);
     assert!(
         live.bob
             .sync()
@@ -1072,23 +900,9 @@ async fn escalation_survives_failed_projection_checkpoint() {
         .with_dev_fail_sync_before_boundary_save(BACKFILL_THRESHOLD as u64);
     let mut live = stalled_bob_in_a_live_group_with_config(&dir_bob, &dir_alice, config).await;
 
-    for run in 0..(ESCALATION_ARM_THRESHOLD - 1) {
-        assert!(live.stall_bob_for_one_run(run).await.is_empty());
-        live.advance_bobs_epoch(&format!("checkpoint-advanced-{run}"))
-            .await;
-    }
-
-    let stalled_epoch = live.bobs_epoch();
-    let created_at = stall_probe_created_at();
-    for probe in 0..=BACKFILL_THRESHOLD {
-        publish_garbage_group_message_at(
-            &live.relay_url,
-            &live.nostr_group_id_hex,
-            created_at,
-            &format!("checkpoint-failing-probe-{probe}"),
-        )
+    let stalled_epoch = live
+        .prepare_failing_run("checkpoint-advanced", "checkpoint-failing-probe")
         .await;
-    }
 
     let failure = live
         .bob
@@ -1103,11 +917,10 @@ async fn escalation_survives_failed_projection_checkpoint() {
     );
     assert!(failure.partial_summary.messages.is_empty());
     assert!(failure.partial_summary.joined_groups.is_empty());
-    assert_eq!(failure.partial_summary.epoch_stall_escalations.len(), 1);
-    let escalation = &failure.partial_summary.epoch_stall_escalations[0];
-    assert_eq!(escalation.group_id, live.group_id);
-    assert_eq!(escalation.stalled_epoch, stalled_epoch);
-    assert_eq!(escalation.arms, ESCALATION_ARM_THRESHOLD as u32);
+    live.assert_escalation(
+        &failure.partial_summary.epoch_stall_escalations,
+        stalled_epoch,
+    );
 }
 
 /// An epoch bob passes through cleanly — he keeps up with alice's commits
@@ -1120,7 +933,7 @@ async fn an_epoch_passed_cleanly_between_arms_never_escalates() {
     let dir_bob = tempfile::tempdir().unwrap();
     let dir_alice = tempfile::tempdir().unwrap();
     let mut live = stalled_bob_in_a_live_group(&dir_bob, &dir_alice).await;
-    let mut audit_rows = AuditRowTracker::default();
+    let mut audit_rows = AuditRowTracker::new("real v5 recovery row");
     let _setup_rows = audit_rows.new_rows(&live.app_bob, "bob");
 
     let mut escalations = live.stall_bob_for_one_run(0).await;

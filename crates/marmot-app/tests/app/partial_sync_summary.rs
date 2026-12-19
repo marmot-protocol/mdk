@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use crate::limited_relay;
+use crate::{invite_bob, limited_relay, publish_bob_key_package};
 use cgka_traits::GroupId;
 use limited_relay::TestRelay;
 use marmot_account::AccountHome;
@@ -49,24 +49,6 @@ fn open_store_with_post_ack_failure(dir: &tempfile::TempDir, relay_url: &str) ->
         .with_allow_loopback_relay_endpoints(true)
         .with_dev_fail_ingest_after_application_event_ack();
     MarmotApp::with_relay_and_config(dir.path(), relay_url.to_owned(), config)
-}
-
-async fn wait_for_event<F>(
-    events: &mut tokio::sync::broadcast::Receiver<MarmotAppEvent>,
-    mut matches_event: F,
-) where
-    F: FnMut(&MarmotAppEvent) -> bool,
-{
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let event = events.recv().await.expect("runtime event stream");
-            if matches_event(&event) {
-                return;
-            }
-        }
-    })
-    .await
-    .expect("matching runtime event");
 }
 
 struct PendingMessageBatch {
@@ -132,32 +114,30 @@ async fn pending_message_batch(messages: Vec<String>) -> PendingMessageBatch {
     app_bob_boot1
         .set_audit_log_settings(AuditLogSettings { enabled: true })
         .unwrap();
-    {
-        let mut bob_setup = app_bob_boot1.client("bob").await.unwrap();
-        bob_setup.publish_key_package().await.unwrap();
-    }
+    publish_bob_key_package(&app_bob_boot1).await;
     let runtime_bob_boot1 = MarmotAppRuntime::new(app_bob_boot1.clone());
     let mut events_bob_boot1 = runtime_bob_boot1.subscribe();
     runtime_bob_boot1.start().await.unwrap();
 
     let mut alice = app_alice.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("partial sync summary", &[bob_id.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events_bob_boot1, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined {
-                account_id_hex,
-                group_id: joined,
-                ..
-            } if account_id_hex == &bob_id && joined == &group_id
-        )
+    let group_id = invite_bob(&mut alice, "partial sync summary", &bob_id).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = events_bob_boot1.recv().await.expect("runtime event stream");
+            if matches!(
+                event,
+                MarmotAppEvent::GroupJoined {
+                    account_id_hex,
+                    group_id: joined,
+                    ..
+                } if account_id_hex == bob_id && joined == group_id
+            ) {
+                return;
+            }
+        }
     })
-    .await;
+    .await
+    .expect("matching runtime event");
     runtime_bob_boot1.shutdown().await;
 
     PendingMessageBatch {
@@ -340,10 +320,7 @@ async fn pending_welcome(group_name: &str) -> PendingWelcome {
     home_bob.create_account("bob").unwrap();
     let bob_id = home_bob.account("bob").unwrap().account_id_hex;
     let app_bob_setup = open_store(&bob_dir, &relay_url, None);
-    {
-        let mut bob = app_bob_setup.client("bob").await.unwrap();
-        bob.publish_key_package().await.unwrap();
-    }
+    publish_bob_key_package(&app_bob_setup).await;
     drop(app_bob_setup);
 
     let alice_dir = tempfile::tempdir().unwrap();
@@ -351,12 +328,7 @@ async fn pending_welcome(group_name: &str) -> PendingWelcome {
     home_alice.create_account("alice").unwrap();
     let app_alice = open_store(&alice_dir, &relay_url, None);
     let mut alice = app_alice.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group(group_name, &[bob_id.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = invite_bob(&mut alice, group_name, &bob_id).await;
     PendingWelcome {
         _relay: relay,
         relay_url,
@@ -461,18 +433,8 @@ async fn route_changing_delivery_persists_seen_id_before_later_failure() {
     home_alice.create_account("alice").unwrap();
     let app_alice = open_store(&alice_dir, &relay_url, None);
     let mut alice = app_alice.client("alice").await.unwrap();
-    let first_group_id = alice
-        .create_group("route boundary one", &[bob_id.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let second_group_id = alice
-        .create_group("route boundary two", &[bob_id.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let first_group_id = invite_bob(&mut alice, "route boundary one", &bob_id).await;
+    let second_group_id = invite_bob(&mut alice, "route boundary two", &bob_id).await;
     let expected_groups = [first_group_id, second_group_id];
 
     // Both welcomes are already stored on the relay before this sync starts,
