@@ -154,6 +154,36 @@ fn epoch(conn: &Connection) -> StorageResult<Vec<u8>> {
     )
     .storage()
 }
+
+fn mark_retained(conn: &Connection, job: &AttachmentAcquisition) -> StorageResult<()> {
+    conn.execute(
+        "UPDATE attachment_acquisition SET state=3,due=NULL,attempt=NULL,storage_blocked_headroom=NULL,storage_park_count=0,storage_readmitted=0 WHERE token=?1",
+        [&job.reference.token],
+    )
+    .storage()?;
+    Ok(())
+}
+
+fn due_references(
+    conn: &Connection,
+    sql: &str,
+    now: u64,
+    limit: usize,
+) -> StorageResult<Vec<AttachmentAssetRef>> {
+    let store_epoch = epoch(conn)?;
+    conn.prepare(sql)
+        .storage()?
+        .query_map(params![u64_to_i64(now)?, limit as i64], |row| {
+            Ok(AttachmentAssetRef {
+                store_epoch: store_epoch.clone(),
+                token: row.get(0)?,
+            })
+        })
+        .storage()?
+        .collect::<Result<Vec<_>, _>>()
+        .storage()
+}
+
 fn matches_store(conn: &Connection, reference: &AttachmentAssetRef) -> StorageResult<bool> {
     Ok(epoch(conn)? == reference.store_epoch)
 }
@@ -206,10 +236,7 @@ pub(crate) fn reconcile_attachment_acquisition_tx(
         AND h.slot_json=attachment_acquisition.slot_json)"
     );
     let group = canonical_group_id_hex(group);
-    let mut args = vec![rusqlite::types::Value::Text(group.into_owned())];
-    if let Some(message) = message {
-        args.push(rusqlite::types::Value::Text(message.to_owned()));
-    }
+    let args = std::iter::once(group.as_ref()).chain(message);
     conn.execute(&query, rusqlite::params_from_iter(args))
         .storage()?;
     Ok(())
@@ -440,24 +467,12 @@ impl SqliteAppStorage {
             return Err(invalid("invalid attachment job page limit"));
         }
         let conn = self.lock()?;
-        let store_epoch = epoch(&conn)?;
-        let mut statement = conn.prepare(
+        due_references(
+            &conn,
             "SELECT token FROM attachment_acquisition WHERE due<=?1 ORDER BY due,token LIMIT ?2",
-        ).storage()?;
-        let tokens = statement
-            .query_map(params![u64_to_i64(now)?, limit as i64], |r| {
-                r.get::<_, Vec<u8>>(0)
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        Ok(tokens
-            .into_iter()
-            .map(|token| AttachmentAssetRef {
-                store_epoch: store_epoch.clone(),
-                token,
-            })
-            .collect())
+            now,
+            limit,
+        )
     }
 
     /// Reclaim abandoned attempts once, under the new account worker's exclusive
@@ -711,11 +726,7 @@ impl SqliteAppStorage {
                 )
                 .storage()?;
             }
-            conn.execute(
-                "UPDATE attachment_acquisition SET state=3,due=NULL,attempt=NULL,storage_blocked_headroom=NULL,storage_park_count=0,storage_readmitted=0 WHERE token=?1",
-                [&job.reference.token],
-            )
-            .storage()?;
+            mark_retained(&conn, job)?;
             Ok(AttachmentPublishResult::Published)
         })
     }

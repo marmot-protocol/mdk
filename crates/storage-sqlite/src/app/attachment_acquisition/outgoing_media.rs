@@ -156,37 +156,29 @@ impl SqliteAppStorage {
                  ORDER BY u.token,h.group_id_hex,h.message_id_hex LIMIT ?4",
             )
             .storage()?;
-        let rows = stmt
-            .query_map(
-                params![
-                    token,
-                    group,
-                    message,
-                    i64::try_from(limit).unwrap_or(i64::MAX)
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Vec<u8>>(3)?,
-                    ))
-                },
-            )
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
+        let mut rows = stmt
+            .query(params![
+                token,
+                group,
+                message,
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ])
             .storage()?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(token, group_id_hex, message_id_hex, file)| {
-                Some(AttachmentUploadOwner {
+        let mut owners = Vec::new();
+        while let Some(row) = rows.next().storage()? {
+            let token = row.get(0).storage()?;
+            let group_id_hex = row.get(1).storage()?;
+            let message_id_hex = row.get(2).storage()?;
+            if let Some(file) = FileId::from_slice(&row.get::<_, Vec<u8>>(3).storage()?) {
+                owners.push(AttachmentUploadOwner {
                     token,
                     group_id_hex,
                     message_id_hex,
-                    file: FileId::from_slice(&file)?,
-                })
-            })
-            .collect())
+                    file,
+                });
+            }
+        }
+        Ok(owners)
     }
 
     /// Deletes upload `token` if its file `file` was lost (missing or
@@ -299,15 +291,10 @@ impl StageTarget for AttachmentUploadStage {
     }
 }
 
-/// One slot of the published message that this upload can fill.
-struct Candidate {
-    entry: crate::AttachmentHistoryEntry,
-}
-
 impl AttachmentUploadPromotion {
     /// The visible, confirmed, unexpired and not-removed slots of the message
     /// that carry this upload's source descriptor, one per attachment index.
-    fn candidates(&self, now: u64) -> StorageResult<Vec<Candidate>> {
+    fn candidates(&self, now: u64) -> StorageResult<Vec<crate::AttachmentHistoryEntry>> {
         let conn = self.storage.lock()?;
         let mut stmt = conn
             .prepare(
@@ -326,8 +313,7 @@ impl AttachmentUploadPromotion {
                 ORDER BY h.attachment_index",
             )
             .storage()?;
-        let mut seen = std::collections::HashSet::new();
-        let rows = stmt
+        let mut rows = stmt
             .query_map(
                 params![self.group, self.message, self.token, u64_to_i64(now)?],
                 |r| {
@@ -349,11 +335,8 @@ impl AttachmentUploadPromotion {
             .storage()?
             .collect::<Result<Vec<_>, _>>()
             .storage()?;
-        Ok(rows
-            .into_iter()
-            .filter(|entry| seen.insert(entry.attachment_index))
-            .map(|entry| Candidate { entry })
-            .collect())
+        rows.dedup_by_key(|entry| entry.attachment_index);
+        Ok(rows)
     }
 
     /// The upload's file and its digest, if it is still this upload's.
@@ -406,7 +389,7 @@ impl AttachmentUploadPromotion {
         // A slot that already holds its body needs nothing from this upload,
         // but still counts toward consuming it.
         let mut satisfied = false;
-        for Candidate { entry } in self.candidates(now)? {
+        for entry in self.candidates(now)? {
             let AttachmentDemand::Requested(asset) =
                 self.storage
                     .request_attachment_acquisition(&self.group, &entry, digest, now)?
