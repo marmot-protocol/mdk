@@ -42,6 +42,15 @@ impl HeldSweep {
         *self.route.lock().unwrap() = None;
         self.release.notify_waiters();
     }
+    async fn wait_for_sweeps(&self, count: usize) {
+        timeout(SETTLE, async {
+            while self.held.load(Ordering::SeqCst) < count {
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("a sweep of the owed day reaches the relay");
+    }
 }
 
 struct ReleaseOnDrop(HeldSweep);
@@ -225,14 +234,15 @@ impl RunnerWorker {
     }
 }
 
-/// The runner's survey is the account's recovery status:
-/// lost history puts the group in it, announced once per change, and once
-/// served it leaves again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_workers_runner_announces_what_it_catches_up() {
-    let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
+async fn worker_with_held_sweeps() -> (
+    HeldSweep,
+    ReleaseOnDrop,
+    nostr_sdk::local_relay::LocalRelay,
+    u64,
+    RunnerWorker,
+) {
     let hold = HeldSweep::default();
-    let _release = ReleaseOnDrop(hold.clone());
+    let release = ReleaseOnDrop(hold.clone());
     let relay = crate::tests::limited_relay::app_relay_builder()
         .query_policy(hold.clone())
         .build();
@@ -241,6 +251,34 @@ async fn the_workers_runner_announces_what_it_catches_up() {
     let started = crate::unix_now_seconds();
     let worker = RunnerWorker::start(&url).await;
     worker.served_after(started).await;
+
+    (hold, release, relay, started, worker)
+}
+
+async fn wait_for_announcement(events: &mut broadcast::Receiver<MarmotAppEvent>, reason: &str) {
+    timeout(SETTLE, async {
+        loop {
+            let mut announced = false;
+            while let Ok(event) = events.try_recv() {
+                announced |= matches!(event, MarmotAppEvent::RecoveryStatusChanged { .. });
+            }
+            if announced {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect(reason);
+}
+
+/// The runner's survey is the account's recovery status:
+/// lost history puts the group in it, announced once per change, and once
+/// served it leaves again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_workers_runner_announces_what_it_catches_up() {
+    let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
+    let (hold, _release, _relay, _, worker) = crate::client::boxed(worker_with_held_sweeps).await;
     timeout(SETTLE, worker.pass().await).await.unwrap().unwrap();
     let group_hex = worker.group_hex();
     let status = || async {
@@ -257,13 +295,6 @@ async fn the_workers_runner_announces_what_it_catches_up() {
     hold.arm(&worker.route_hex);
     worker.lose_a_day();
     let _pass = worker.pass().await;
-    let announced = |events: &mut broadcast::Receiver<MarmotAppEvent>| {
-        let mut announced = false;
-        while let Ok(event) = events.try_recv() {
-            announced |= matches!(event, MarmotAppEvent::RecoveryStatusChanged { .. });
-        }
-        announced
-    };
     timeout(SETTLE, async {
         while !status()
             .await
@@ -275,13 +306,7 @@ async fn the_workers_runner_announces_what_it_catches_up() {
     })
     .await
     .expect("the group's newly owed day is catching up");
-    timeout(SETTLE, async {
-        while !announced(&mut events) {
-            sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("the change is announced");
+    wait_for_announcement(&mut events, "the change is announced").await;
 
     hold.release();
     timeout(SETTLE, async {
@@ -295,13 +320,7 @@ async fn the_workers_runner_announces_what_it_catches_up() {
     })
     .await
     .expect("the served day leaves the status");
-    timeout(SETTLE, async {
-        while !announced(&mut events) {
-            sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("so is its leaving");
+    wait_for_announcement(&mut events, "so is its leaving").await;
     worker.runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -313,16 +332,7 @@ async fn the_workers_runner_announces_what_it_catches_up() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_right_after_the_recovery_event_sees_the_survey_it_announces() {
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
-    let hold = HeldSweep::default();
-    let _release = ReleaseOnDrop(hold.clone());
-    let relay = crate::tests::limited_relay::app_relay_builder()
-        .query_policy(hold.clone())
-        .build();
-    relay.run().await.unwrap();
-    let url = relay.url().await.to_string();
-    let started = crate::unix_now_seconds();
-    let worker = RunnerWorker::start(&url).await;
-    worker.served_after(started).await;
+    let (hold, _release, _relay, _, worker) = crate::client::boxed(worker_with_held_sweeps).await;
     timeout(SETTLE, worker.pass().await).await.unwrap().unwrap();
     let group_hex = worker.group_hex();
     // Re-read at each event, as a host does, until a read shows `catching`.
@@ -381,29 +391,8 @@ async fn a_read_right_after_the_recovery_event_sees_the_survey_it_announces() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reconnected_workers_runner_still_announces_what_it_catches_up() {
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
-    let hold = HeldSweep::default();
-    let _release = ReleaseOnDrop(hold.clone());
-    let relay = crate::tests::limited_relay::app_relay_builder()
-        .query_policy(hold.clone())
-        .build();
-    relay.run().await.unwrap();
-    let url = relay.url().await.to_string();
-    let started = crate::unix_now_seconds();
-    let worker = RunnerWorker::start(&url).await;
-    worker.served_after(started).await;
+    let (hold, _release, _relay, _, worker) = crate::client::boxed(worker_with_held_sweeps).await;
     timeout(SETTLE, worker.pass().await).await.unwrap().unwrap();
-    let held = |count: usize| {
-        let hold = hold.clone();
-        async move {
-            timeout(SETTLE, async {
-                while hold.held.load(Ordering::SeqCst) < count {
-                    sleep(Duration::from_millis(25)).await;
-                }
-            })
-            .await
-            .expect("a sweep of the owed day reaches the relay");
-        }
-    };
 
     // Lose a day whose sweep the relay holds: the runner, stuck in that
     // quantum, surveys no more once the change is announced.
@@ -411,21 +400,8 @@ async fn a_reconnected_workers_runner_still_announces_what_it_catches_up() {
     worker.lose_a_day();
     let mut events = worker.runtime.subscribe();
     let _pass = worker.pass().await;
-    held(1).await;
-    let announced = |events: &mut broadcast::Receiver<MarmotAppEvent>| {
-        let mut announced = false;
-        while let Ok(event) = events.try_recv() {
-            announced |= matches!(event, MarmotAppEvent::RecoveryStatusChanged { .. });
-        }
-        announced
-    };
-    timeout(SETTLE, async {
-        while !announced(&mut events) {
-            sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("the change is announced");
+    hold.wait_for_sweeps(1).await;
+    wait_for_announcement(&mut events, "the change is announced").await;
 
     // The reconnect's client starts knowing nothing; its runner's first
     // survey finds the day still owed, and that is announced.
@@ -434,14 +410,8 @@ async fn a_reconnected_workers_runner_still_announces_what_it_catches_up() {
         .shared_services()
         .relay_plane()
         .simulate_notification_consumer_exit_for_test();
-    held(2).await;
-    timeout(SETTLE, async {
-        while !announced(&mut events) {
-            sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("the new runner's survey is announced");
+    hold.wait_for_sweeps(2).await;
+    wait_for_announcement(&mut events, "the new runner's survey is announced").await;
     let group_hex = worker.group_hex();
     assert!(
         worker
@@ -625,16 +595,8 @@ async fn the_workers_runner_serves_debt_and_answers_a_pass() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_and_close_stops_the_runner_mid_quantum() {
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
-    let hold = HeldSweep::default();
-    let _release = ReleaseOnDrop(hold.clone());
-    let relay = crate::tests::limited_relay::app_relay_builder()
-        .query_policy(hold.clone())
-        .build();
-    relay.run().await.unwrap();
-    let url = relay.url().await.to_string();
-    let started = crate::unix_now_seconds();
-    let worker = RunnerWorker::start(&url).await;
-    worker.served_after(started).await;
+    let (hold, _release, _relay, started, worker) =
+        crate::client::boxed(worker_with_held_sweeps).await;
     // Drain startup debt before arming the hold so no background lane can
     // start on the widened day and be preempted by `drain_lanes` when the
     // explicit pass below arrives (mdk#4054).
@@ -677,16 +639,7 @@ async fn shutdown_and_close_stops_the_runner_mid_quantum() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reconnect_mid_quantum_gives_the_preempted_attempt_back() {
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
-    let hold = HeldSweep::default();
-    let _release = ReleaseOnDrop(hold.clone());
-    let relay = crate::tests::limited_relay::app_relay_builder()
-        .query_policy(hold.clone())
-        .build();
-    relay.run().await.unwrap();
-    let url = relay.url().await.to_string();
-    let started = crate::unix_now_seconds();
-    let worker = RunnerWorker::start(&url).await;
-    worker.served_after(started).await;
+    let (hold, _release, _relay, _, worker) = crate::client::boxed(worker_with_held_sweeps).await;
     // A pass waits for the step in flight, so what the account owed at start
     // is served first.
     timeout(SETTLE, worker.pass().await)
@@ -703,18 +656,6 @@ async fn a_reconnect_mid_quantum_gives_the_preempted_attempt_back() {
             .recovery_account_usage(crate::unix_now_seconds())
             .unwrap()
             .attempts
-    };
-    let held = |count: usize| {
-        let hold = hold.clone();
-        async move {
-            timeout(SETTLE, async {
-                while hold.held.load(Ordering::SeqCst) < count {
-                    sleep(Duration::from_millis(25)).await;
-                }
-            })
-            .await
-            .expect("a sweep of the owed day reaches the relay");
-        }
     };
 
     let inbox_served = || {
@@ -746,7 +687,7 @@ async fn a_reconnect_mid_quantum_gives_the_preempted_attempt_back() {
         )
         .unwrap();
     let _pass = worker.pass().await;
-    held(1).await;
+    hold.wait_for_sweeps(1).await;
     let in_flight = charged();
     let before_reconnect = hold.held.load(Ordering::SeqCst);
 
@@ -755,7 +696,7 @@ async fn a_reconnect_mid_quantum_gives_the_preempted_attempt_back() {
         .shared_services()
         .relay_plane()
         .simulate_notification_consumer_exit_for_test();
-    held(before_reconnect + 1).await;
+    hold.wait_for_sweeps(before_reconnect + 1).await;
     let inbox = u64::from(inbox_served().is_some_and(|served| served >= after_startup));
     assert_eq!(
         charged(),

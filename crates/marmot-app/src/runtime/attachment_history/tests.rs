@@ -38,6 +38,18 @@ async fn cached_attachment_policy_reads_preserve_first_open_history() {
     assert!(after.active.is_empty());
 }
 
+async fn observe_startup(
+    runtime: &MarmotAppRuntime,
+    ready: impl Fn(&crate::NativeStartupSnapshot) -> bool,
+) -> Result<(), tokio::time::error::Elapsed> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !ready(&runtime.accounts.app.startup_diagnostics_snapshot()) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+}
+
 /// Concurrent cache-lock waits consume one scope each and remain snapshot-visible without evicting history.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[expect(
@@ -56,19 +68,12 @@ async fn blocked_attachment_policy_reads_use_one_scope_each() {
             tokio::spawn(async move { runtime.attachment_download_policy(&account).await })
         })
         .collect();
-    let ready = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let snapshot = runtime.accounts.app.startup_diagnostics_snapshot();
-            if snapshot.active.len() == READS
-                && snapshot
-                    .active
-                    .iter()
-                    .all(|scope| scope.stage == crate::NativeStartupStage::AccountStorageCache)
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+    let ready = observe_startup(&runtime, |snapshot| {
+        snapshot.active.len() == READS
+            && snapshot
+                .active
+                .iter()
+                .all(|scope| scope.stage == crate::NativeStartupStage::AccountStorageCache)
     })
     .await;
     let blocked = runtime.accounts.app.startup_diagnostics_snapshot();
@@ -118,41 +123,18 @@ async fn dropped_attachment_future_keeps_worker_observable_until_exit() {
                 .await
         })
     };
-    let ready = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if runtime
-                .accounts
-                .app
-                .startup_diagnostics_snapshot()
-                .active
-                .iter()
-                .any(|scope| scope.stage == crate::NativeStartupStage::AttachmentLocalRead)
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+    let ready = observe_startup(&runtime, |snapshot| {
+        snapshot
+            .active
+            .iter()
+            .any(|scope| scope.stage == crate::NativeStartupStage::AttachmentLocalRead)
     })
     .await;
     read.abort();
     let aborted = read.await;
     let blocked = runtime.accounts.app.startup_diagnostics_snapshot();
     drop(held);
-    let drained = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if runtime
-                .accounts
-                .app
-                .startup_diagnostics_snapshot()
-                .active
-                .is_empty()
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
+    let drained = observe_startup(&runtime, |snapshot| snapshot.active.is_empty()).await;
     let after = runtime.accounts.app.startup_diagnostics_snapshot();
     runtime.shutdown_and_close().await.unwrap();
     assert!(ready.is_ok());
@@ -208,6 +190,41 @@ fn add(store: &SqliteAppStorage, i: usize) {
         })
         .unwrap();
 }
+async fn alice_page(
+    runtime: &MarmotAppRuntime,
+    group: &GroupId,
+    limit: usize,
+    cursor: Option<AttachmentHistoryCursor>,
+) -> Box<AttachmentPage> {
+    let AttachmentPageRead::Page(page) = runtime
+        .attachment_history_page("alice", group, limit, cursor)
+        .await
+        .unwrap()
+    else {
+        panic!("page")
+    };
+    page
+}
+
+fn chat_message(plaintext: &str, tags: Vec<Vec<String>>) -> StoredAppEvent {
+    StoredAppEvent {
+        group_id_hex: "ab".repeat(16),
+        message_id_hex: "01".repeat(32),
+        source_message_id_hex: Some("02".repeat(32)),
+        source_epoch: Some(1),
+        direction: "received".into(),
+        sender: "cd".repeat(32),
+
+        plaintext: plaintext.into(),
+        kind: 9,
+        tags,
+        recorded_at: 1,
+        received_at: 1,
+        origin_commit_id: None,
+        moderation_grant: false,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attachment_discovery_traverses_sparse_albums_without_engine_or_network() {
     let dir = tempfile::tempdir().unwrap();
@@ -366,13 +383,7 @@ async fn attachment_discovery_fences_changes_isolates_accounts_and_closes() {
             .unwrap(),
         AttachmentPageRead::RestartRequired
     ));
-    let AttachmentPageRead::Page(fresh) = runtime
-        .attachment_history_page("alice", &group, 100, None)
-        .await
-        .unwrap()
-    else {
-        panic!("page")
-    };
+    let fresh = alice_page(&runtime, &group, 100, None).await;
     assert!(
         fresh
             .entries
@@ -394,13 +405,7 @@ async fn attachment_discovery_fences_changes_isolates_accounts_and_closes() {
             .unwrap()
             .requires_restart_since(&fresh.version)
     );
-    let AttachmentPageRead::Page(after_invalidation) = runtime
-        .attachment_history_page("alice", &group, 100, None)
-        .await
-        .unwrap()
-    else {
-        panic!("page")
-    };
+    let after_invalidation = alice_page(&runtime, &group, 100, None).await;
     assert_eq!(after_invalidation.entries.len(), fresh.entries.len() - 3);
     assert!(after_invalidation.entries.iter().all(|entry| {
         entry.message_id_hex != format!("{:064x}", 14)
@@ -481,16 +486,9 @@ async fn attachment_discovery_roles_preserve_slots_and_refresh() {
         "44".repeat(32)
     );
     photo[3] = format!("ciphertext_sha256 {}", "44".repeat(32));
-    let mut event = StoredAppEvent {
-        group_id_hex: "ab".repeat(16),
-        message_id_hex: "01".repeat(32),
-        source_message_id_hex: Some("02".repeat(32)),
-        source_epoch: Some(1),
-        direction: "received".into(),
-        sender: "cd".repeat(32),
-        plaintext: ":wave:".into(),
-        kind: 9,
-        tags: vec![
+    let mut event = chat_message(
+        ":wave:",
+        vec![
             photo,
             vec!["imeta".into(), "v future".into()],
             tag("image/png"),
@@ -498,11 +496,7 @@ async fn attachment_discovery_roles_preserve_slots_and_refresh() {
             vec!["emoji".into(), "wave".into(), emoji_url.clone()],
             vec!["emoji".into(), "alias".into(), emoji_url.clone()],
         ],
-        recorded_at: 1,
-        received_at: 1,
-        origin_commit_id: None,
-        moderation_grant: false,
-    };
+    );
     store.app_storage().record_app_event(&event).unwrap();
     // Newer ordinary chat pushes the album far outside a recent conversation window.
     for i in 1..350 {
@@ -518,25 +512,13 @@ async fn attachment_discovery_roles_preserve_slots_and_refresh() {
     store.app_storage().record_app_event(&event).unwrap();
     let runtime = app.runtime();
     let group = GroupId::new(vec![0xab; 16]);
-    let AttachmentPageRead::Page(first) = runtime
-        .attachment_history_page("alice", &group, 1, None)
-        .await
-        .unwrap()
-    else {
-        panic!("page")
-    };
+    let first = alice_page(&runtime, &group, 1, None).await;
     assert_eq!(first.entries[0].role, AttachmentRole::InlineEmoji);
     assert!(first.next_cursor.is_some());
     let mut cursor = first.next_cursor.clone();
     let mut album = Vec::new();
     while let Some(next) = cursor {
-        let AttachmentPageRead::Page(page) = runtime
-            .attachment_history_page("alice", &group, 1, Some(next))
-            .await
-            .unwrap()
-        else {
-            panic!("page")
-        };
+        let page = alice_page(&runtime, &group, 1, Some(next)).await;
         assert_eq!(page.entries.len(), 1);
         album.extend(
             page.entries
@@ -561,20 +543,14 @@ async fn attachment_discovery_roles_preserve_slots_and_refresh() {
             ..
         }
     ));
-    assert!(matches!(
-        album[2].attachment,
-        MediaAttachmentOutcome::Accepted {
-            attachment_index: 2,
-            ..
-        }
-    ));
-    assert!(matches!(
-        album[3].attachment,
-        MediaAttachmentOutcome::Accepted {
-            attachment_index: 3,
-            ..
-        }
-    ));
+    for index in [2, 3] {
+        assert!(matches!(
+            album[index].attachment,
+            MediaAttachmentOutcome::Accepted {
+                attachment_index, ..
+            } if attachment_index as usize == index
+        ));
+    }
     // Removing the tag preserves the image's acquisition reference but changes its role.
     event.tags.pop();
     store.app_storage().record_app_event(&event).unwrap();
@@ -583,13 +559,7 @@ async fn attachment_discovery_roles_preserve_slots_and_refresh() {
         .await
         .unwrap();
     assert!(changed.requires_restart_since(&first.version));
-    let AttachmentPageRead::Page(fresh) = runtime
-        .attachment_history_page("alice", &group, 1, None)
-        .await
-        .unwrap()
-    else {
-        panic!("page")
-    };
+    let fresh = alice_page(&runtime, &group, 1, None).await;
     assert_eq!(fresh.entries[0].role, AttachmentRole::Shared);
     assert_eq!(fresh.entries[0].attachment, first.entries[0].attachment);
     assert!(runtime.accounts.workers.lock().await.is_empty());
@@ -687,7 +657,7 @@ async fn reaction_artwork_lookup_keeps_source_identity_and_safe_fallbacks() {
             &storage_sqlite::StoredAccountState {
                 label: "alice".into(),
                 groups: vec![storage_sqlite::StoredAccountGroup {
-                    group_id_hex: group_hex.clone(),
+                    group_id_hex: group_hex,
                     endpoint: String::new(),
                     profile_name: String::new(),
                     profile_description: String::new(),
@@ -716,21 +686,7 @@ async fn reaction_artwork_lookup_keeps_source_identity_and_safe_fallbacks() {
             300,
         )
         .unwrap();
-    let root = StoredAppEvent {
-        group_id_hex: group_hex,
-        message_id_hex: "01".repeat(32),
-        source_message_id_hex: Some("02".repeat(32)),
-        source_epoch: Some(1),
-        direction: "received".into(),
-        sender: "cd".repeat(32),
-        plaintext: "root".into(),
-        kind: 9,
-        tags: Vec::new(),
-        recorded_at: 1,
-        received_at: 1,
-        origin_commit_id: None,
-        moderation_grant: false,
-    };
+    let root = chat_message("root", Vec::new());
     store.app_storage().record_app_event(&root).unwrap();
     let runtime = app.runtime();
     let url = format!("https://media.example/{}.bin", "11".repeat(32));
@@ -817,13 +773,7 @@ async fn reaction_artwork_lookup_keeps_source_identity_and_safe_fallbacks() {
     }
     // Named but rejected artwork remains parser-local, never a Shared orphan
     // in either discovery surface. Accepted duplicate slots keep their role.
-    let AttachmentPageRead::Page(page) = runtime
-        .attachment_history_page("alice", &group, 100, None)
-        .await
-        .unwrap()
-    else {
-        panic!("missing group page")
-    };
+    let page = alice_page(&runtime, &group, 100, None).await;
     assert!(!page.entries.is_empty());
     assert!(
         page.entries

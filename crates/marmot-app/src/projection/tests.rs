@@ -1,14 +1,19 @@
 use super::*;
 
+fn open_projection() -> (tempfile::TempDir, LegacyAccountProjectionDb) {
+    let dir = tempfile::tempdir().unwrap();
+    let key = SqlCipherKey::new("test-key").unwrap();
+    let db = LegacyAccountProjectionDb::open(dir.path().join("app.sqlite3"), &key).unwrap();
+    (dir, db)
+}
+
 #[test]
 #[cfg(unix)]
 fn legacy_projection_db_is_owner_only_on_disk() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = tempfile::tempdir().unwrap();
-    let key = SqlCipherKey::new("test-key").unwrap();
+    let (dir, _db) = open_projection();
     let path = dir.path().join("app.sqlite3");
-    let _db = LegacyAccountProjectionDb::open(path.clone(), &key).unwrap();
 
     assert_eq!(
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -18,23 +23,12 @@ fn legacy_projection_db_is_owner_only_on_disk() {
 
 #[test]
 fn save_state_rolls_back_all_tables_when_component_write_fails() {
-    let dir = tempfile::tempdir().unwrap();
-    let key = SqlCipherKey::new("test-key").unwrap();
-    let mut db = LegacyAccountProjectionDb::open(dir.path().join("app.sqlite3"), &key).unwrap();
+    let (_dir, mut db) = open_projection();
     let original = AccountState {
         label: "alice".to_owned(),
         seen_events: vec!["event-before".to_owned()],
         last_transport_timestamp: Some(1_700_000_001),
-        groups: vec![AppGroupRecord::new(
-            "aa".to_owned(),
-            test_routing([0xAA; 32], "ws://127.0.0.1:18080"),
-            "before".to_owned(),
-            "".to_owned(),
-            AppGroupImageInput::default(),
-            AppGroupAdminPolicyComponent::new(Vec::new()),
-            AppGroupMessageRetentionComponent::disabled(),
-        )]
-        .into(),
+        groups: vec![test_group(0xaa, 18080, "before")].into(),
     };
     db.save_state(&original).unwrap();
     db.conn
@@ -52,16 +46,7 @@ fn save_state_rolls_back_all_tables_when_component_write_fails() {
         label: "alice".to_owned(),
         seen_events: vec!["event-after".to_owned()],
         last_transport_timestamp: Some(1_700_000_002),
-        groups: vec![AppGroupRecord::new(
-            "bb".to_owned(),
-            test_routing([0xBB; 32], "ws://127.0.0.1:18081"),
-            "after".to_owned(),
-            "".to_owned(),
-            AppGroupImageInput::default(),
-            AppGroupAdminPolicyComponent::new(Vec::new()),
-            AppGroupMessageRetentionComponent::disabled(),
-        )]
-        .into(),
+        groups: vec![test_group(0xbb, 18081, "after")].into(),
     };
 
     assert!(db.save_state(&updated).is_err());
@@ -78,18 +63,8 @@ fn save_state_rolls_back_all_tables_when_component_write_fails() {
 
 #[test]
 fn load_state_keeps_the_retired_agent_text_stream_component_row() {
-    let dir = tempfile::tempdir().unwrap();
-    let key = SqlCipherKey::new("test-key").unwrap();
-    let mut db = LegacyAccountProjectionDb::open(dir.path().join("app.sqlite3"), &key).unwrap();
-    let mut group = AppGroupRecord::new(
-        "aa".to_owned(),
-        test_routing([0xAA; 32], "ws://127.0.0.1:18080"),
-        "agent".to_owned(),
-        "".to_owned(),
-        AppGroupImageInput::default(),
-        AppGroupAdminPolicyComponent::new(Vec::new()),
-        AppGroupMessageRetentionComponent::disabled(),
-    );
+    let (_dir, mut db) = open_projection();
+    let mut group = test_group(0xaa, 18080, "agent");
     let retired = AppGroupOpaqueComponent {
         component_id: 0x8006,
         component: "marmot.group.agent-text-stream.quic.v1".to_owned(),
@@ -112,66 +87,37 @@ fn load_state_keeps_the_retired_agent_text_stream_component_row() {
 
 #[test]
 fn save_state_does_not_rewrite_unchanged_group_rows() {
-    let dir = tempfile::tempdir().unwrap();
-    let key = SqlCipherKey::new("test-key").unwrap();
-    let mut db = LegacyAccountProjectionDb::open(dir.path().join("app.sqlite3"), &key).unwrap();
+    let (_dir, mut db) = open_projection();
     let state = AccountState {
         label: "alice".to_owned(),
         seen_events: Vec::new(),
         last_transport_timestamp: Some(1_700_000_003),
         groups: vec![
-            AppGroupRecord::new(
-                "aa".to_owned(),
-                test_routing([0xAA; 32], "ws://127.0.0.1:18080"),
-                "alpha".to_owned(),
-                "".to_owned(),
-                AppGroupImageInput::default(),
-                AppGroupAdminPolicyComponent::new(Vec::new()),
-                AppGroupMessageRetentionComponent::disabled(),
-            ),
-            AppGroupRecord::new(
-                "bb".to_owned(),
-                test_routing([0xBB; 32], "ws://127.0.0.1:18081"),
-                "beta".to_owned(),
-                "".to_owned(),
-                AppGroupImageInput::default(),
-                AppGroupAdminPolicyComponent::new(Vec::new()),
-                AppGroupMessageRetentionComponent::disabled(),
-            ),
+            test_group(0xaa, 18080, "alpha"),
+            test_group(0xbb, 18081, "beta"),
         ]
         .into(),
     };
     db.save_state(&state).unwrap();
     db.conn
-        .execute_batch(
-            "CREATE TABLE write_audit (table_name TEXT NOT NULL);
-             CREATE TRIGGER audit_groups_insert
-             AFTER INSERT ON groups
-             BEGIN
-                INSERT INTO write_audit (table_name) VALUES ('groups');
-             END;
-             CREATE TRIGGER audit_groups_update
-             AFTER UPDATE ON groups
-             BEGIN
-                INSERT INTO write_audit (table_name) VALUES ('groups');
-             END;
-             CREATE TRIGGER audit_components_insert
-             AFTER INSERT ON group_app_components
-             BEGIN
-                INSERT INTO write_audit (table_name) VALUES ('group_app_components');
-             END;
-             CREATE TRIGGER audit_components_update
-             AFTER UPDATE ON group_app_components
-             BEGIN
-                INSERT INTO write_audit (table_name) VALUES ('group_app_components');
-             END;
-             CREATE TRIGGER audit_components_delete
-             AFTER DELETE ON group_app_components
-             BEGIN
-                INSERT INTO write_audit (table_name) VALUES ('group_app_components');
-             END;",
-        )
+        .execute_batch("CREATE TABLE write_audit (table_name TEXT NOT NULL);")
         .unwrap();
+    for (table, action) in [
+        ("groups", "INSERT"),
+        ("groups", "UPDATE"),
+        ("group_app_components", "INSERT"),
+        ("group_app_components", "UPDATE"),
+        ("group_app_components", "DELETE"),
+    ] {
+        db.conn
+            .execute_batch(&format!(
+                "CREATE TRIGGER audit_{table}_{action} AFTER {action} ON {table}
+             BEGIN
+                INSERT INTO write_audit (table_name) VALUES ('{table}');
+             END;"
+            ))
+            .unwrap();
+    }
 
     let mut state_with_seen_event = state.clone();
     state_with_seen_event
@@ -188,9 +134,7 @@ fn save_state_does_not_rewrite_unchanged_group_rows() {
 
 #[test]
 fn save_state_retains_only_recent_seen_events() {
-    let dir = tempfile::tempdir().unwrap();
-    let key = SqlCipherKey::new("test-key").unwrap();
-    let mut db = LegacyAccountProjectionDb::open(dir.path().join("app.sqlite3"), &key).unwrap();
+    let (_dir, mut db) = open_projection();
     let seen_events = (0..(crate::MAX_SEEN_EVENT_IDS + 2))
         .map(|index| format!("event-{index:05}"))
         .collect::<Vec<_>>();
@@ -198,16 +142,7 @@ fn save_state_retains_only_recent_seen_events() {
         label: "alice".to_owned(),
         seen_events,
         last_transport_timestamp: Some(1_700_000_004),
-        groups: vec![AppGroupRecord::new(
-            "aa".to_owned(),
-            test_routing([0xAA; 32], "ws://127.0.0.1:18080"),
-            "chat".to_owned(),
-            "".to_owned(),
-            AppGroupImageInput::default(),
-            AppGroupAdminPolicyComponent::new(Vec::new()),
-            AppGroupMessageRetentionComponent::disabled(),
-        )]
-        .into(),
+        groups: vec![test_group(0xaa, 18080, "chat")].into(),
     };
 
     db.save_state(&state).unwrap();
@@ -227,9 +162,7 @@ fn save_state_retains_only_recent_seen_events() {
 
 #[test]
 fn save_state_refreshes_reseen_event_recency() {
-    let dir = tempfile::tempdir().unwrap();
-    let key = SqlCipherKey::new("test-key").unwrap();
-    let mut db = LegacyAccountProjectionDb::open(dir.path().join("app.sqlite3"), &key).unwrap();
+    let (_dir, mut db) = open_projection();
     db.conn
         .execute(
             "INSERT INTO seen_events (event_id, seen_at) VALUES (?1, ?2)",
@@ -259,9 +192,7 @@ fn save_state_refreshes_reseen_event_recency() {
 
 #[test]
 fn prune_group_messages_before_removes_only_expired_group_rows() {
-    let dir = tempfile::tempdir().unwrap();
-    let key = SqlCipherKey::new("test-key").unwrap();
-    let db = LegacyAccountProjectionDb::open(dir.path().join("app.sqlite3"), &key).unwrap();
+    let (_dir, db) = open_projection();
     for (message_id_hex, group_id_hex, recorded_at) in [
         ("old-aa", "aa", 10),
         ("new-aa", "aa", 20),
@@ -288,29 +219,29 @@ fn prune_group_messages_before_removes_only_expired_group_rows() {
 
     assert_eq!(db.prune_group_messages_before("aa", 15).unwrap(), 1);
 
-    let aa = db
-        .messages(AppMessageQuery {
-            group_id_hex: Some("aa".to_owned()),
-            kinds: None,
-            limit: None,
-        })
-        .unwrap();
-    assert_eq!(aa.len(), 1);
-    assert_eq!(aa[0].message_id_hex, "new-aa");
-    let bb = db
-        .messages(AppMessageQuery {
-            group_id_hex: Some("bb".to_owned()),
-            kinds: None,
-            limit: None,
-        })
-        .unwrap();
-    assert_eq!(bb.len(), 1);
-    assert_eq!(bb[0].message_id_hex, "old-bb");
+    for (group, expected) in [("aa", "new-aa"), ("bb", "old-bb")] {
+        let messages = db
+            .messages(AppMessageQuery {
+                group_id_hex: Some(group.to_owned()),
+                kinds: None,
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].message_id_hex, expected);
+    }
 }
 
-fn test_routing(nostr_group_id: [u8; 32], relay: &str) -> AppGroupNostrRoutingComponent {
-    AppGroupNostrRoutingComponent::new(
-        crate::NostrRoutingV1::new(nostr_group_id, vec![relay.to_owned()]).unwrap(),
+fn test_group(byte: u8, port: u16, name: &str) -> AppGroupRecord {
+    let relay = format!("ws://127.0.0.1:{port}");
+    let routing = crate::NostrRoutingV1::new([byte; 32], vec![relay]).unwrap();
+    AppGroupRecord::new(
+        hex::encode([byte]),
+        AppGroupNostrRoutingComponent::new(routing).unwrap(),
+        name.to_owned(),
+        String::new(),
+        AppGroupImageInput::default(),
+        AppGroupAdminPolicyComponent::new(Vec::new()),
+        AppGroupMessageRetentionComponent::disabled(),
     )
-    .unwrap()
 }

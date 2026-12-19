@@ -166,18 +166,10 @@ impl WelcomeRuns {
     /// this where it takes a wait up and where a wave settles.
     pub(super) fn answer_waiting(&mut self, client: &AppClient, shared: &RuntimeSharedServices) {
         let settled = self.settled();
-        let (ready, waiting) = std::mem::take(&mut self.drains)
-            .into_iter()
-            .partition::<Vec<_>, _>(|(upto, _)| settled(*upto));
-        self.drains = waiting;
-        for (_, respond) in ready {
+        for (_, respond) in self.drains.extract_if(.., |(upto, _)| settled(*upto)) {
             let _ = super::reply(respond, (), client);
         }
-        let (ready, waiting) = std::mem::take(&mut self.reads)
-            .into_iter()
-            .partition::<Vec<_>, _>(|(upto, _)| settled(*upto));
-        self.reads = waiting;
-        for (_, respond) in ready {
+        for (_, respond) in self.reads.extract_if(.., |(upto, _)| settled(*upto)) {
             let permit = shared.observer.product().permit();
             let _ = super::respond_diagnosed(
                 shared,
@@ -200,22 +192,17 @@ impl WelcomeRuns {
         client: &mut AppClient,
         shared: &RuntimeSharedServices,
     ) {
-        self.adopt(client);
-        for (_, abort, _) in &self.in_flight {
-            abort.abort();
-        }
-        while let Some(EndedRun {
-            message_ids,
-            tail,
-            run,
-            ..
-        }) = self.running.next().await
-        {
-            let _ = client.settle_welcome_wave(message_ids, tail, run).await;
+        loop {
             self.adopt(client);
             for (_, abort, _) in &self.in_flight {
                 abort.abort();
             }
+            let Some(ended) = self.running.next().await else {
+                break;
+            };
+            let _ = client
+                .settle_welcome_wave(ended.message_ids, ended.tail, ended.run)
+                .await;
         }
         self.in_flight.clear();
         self.answer_waiting(client, shared);

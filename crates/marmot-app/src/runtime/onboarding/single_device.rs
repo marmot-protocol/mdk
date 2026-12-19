@@ -172,11 +172,7 @@ impl AccountSetup<'_> {
         let (account_id, attempt) = self.records().peek_onboarding_attempt(account_ref)?;
         let transaction = self.app().onboarding_transaction(&account_id);
         let _transaction = transaction.lock().await;
-        let mut checkpoint = self
-            .records()
-            .onboarding_checkpoint(account_ref)?
-            .ok_or_else(onboarding_error)?;
-        self.require_captured_attempt(&checkpoint, attempt)?;
+        let mut checkpoint = self.captured_checkpoint(account_ref, attempt)?;
         let step = &checkpoint.snapshot.steps[OnboardingStep::SingleDevice.index()];
         if checkpoint.snapshot.recovery_epoch.as_deref() != recovery_epoch
             || checkpoint.snapshot.revision != revision

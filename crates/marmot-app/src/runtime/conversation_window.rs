@@ -32,7 +32,6 @@ const REFRESH_DELAY: Duration = Duration::from_millis(10);
 // Before first authority, a busy worker may enrich the local window later.
 // Bound that display wait, not the lifetime of an established window command.
 const AUTHORITY_WAIT: Duration = Duration::from_millis(50);
-const DRAIN_LIMIT: usize = 1024;
 pub const CONVERSATION_WINDOW_MAX_ROWS: usize = 200;
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -950,14 +949,7 @@ impl MarmotAppRuntime {
             let send_ready = telemetry.observe(RuntimeOp::ConversationSendReady);
             let app = &self.accounts.app;
             let requested_group = group.clone();
-            let mut sources = Sources {
-                avatars: app.inner.presentation_signals.avatars.subscribe(),
-                events: self.events.subscribe(),
-                profiles: app.inner.presentation_signals.profile_updates.subscribe(),
-                presentation: app.inner.presentation_signals.updates.subscribe(),
-                drafts: app.inner.presentation_signals.drafts.subscribe(),
-                stopping: self.shared.lifecycle().subscribe_shutdown(),
-            };
+            let mut sources = Sources::subscribe(self);
             let mut resets = app.inner.presentation_signals.account_resets.subscribe();
             let position = ConversationWindowQuery {
                 opening: query,
@@ -1155,22 +1147,24 @@ struct Sources {
     stopping: watch::Receiver<bool>,
 }
 impl Sources {
+    fn subscribe(runtime: &MarmotAppRuntime) -> Self {
+        let signals = &runtime.accounts.app.inner.presentation_signals;
+        Self {
+            avatars: signals.avatars.subscribe(),
+            events: runtime.events.subscribe(),
+            profiles: signals.profile_updates.subscribe(),
+            presentation: signals.updates.subscribe(),
+            drafts: signals.drafts.subscribe(),
+            stopping: runtime.shared.lifecycle().subscribe_shutdown(),
+        }
+    }
+
     fn drain(&mut self) {
-        for _ in 0..self.avatars.len().min(DRAIN_LIMIT) {
-            let _ = self.avatars.try_recv();
-        }
-        for _ in 0..self.events.len().min(DRAIN_LIMIT) {
-            let _ = self.events.try_recv();
-        }
-        for _ in 0..self.profiles.len().min(DRAIN_LIMIT) {
-            let _ = self.profiles.try_recv();
-        }
-        for _ in 0..self.presentation.len().min(DRAIN_LIMIT) {
-            let _ = self.presentation.try_recv();
-        }
-        for _ in 0..self.drafts.len().min(DRAIN_LIMIT) {
-            let _ = self.drafts.try_recv();
-        }
+        super::drain_window_invalidations(&mut self.avatars);
+        super::drain_window_invalidations(&mut self.events);
+        super::drain_window_invalidations(&mut self.profiles);
+        super::drain_window_invalidations(&mut self.presentation);
+        super::drain_window_invalidations(&mut self.drafts);
     }
     async fn invalidated(&mut self, reader: &Reader, current: &ConversationWindowSnapshot) {
         let group_hex = hex::encode(reader.group.as_slice());

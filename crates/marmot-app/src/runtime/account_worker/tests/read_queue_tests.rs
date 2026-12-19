@@ -172,122 +172,62 @@ async fn reads_from_published_state(
     let before = queued();
     // Each read answers within the settle bound, named if it does not.
     macro_rules! answers {
-        ($read:literal, $call:expr) => {
-            timeout(SETTLE, $call)
+        ($read:ident $(, $arg:expr)*) => {
+            answers!(stringify!($read); $read $(, $arg)*)
+        };
+        ($label:expr; $read:ident $(, $arg:expr)*) => {
+            timeout(SETTLE, accounts.$read(account $(, $arg)*))
                 .await
-                .unwrap_or_else(|_| panic!("a held {behind:?} keeps {} waiting", $read))
+                .unwrap_or_else(|_| panic!("a held {behind:?} keeps {} waiting", $label))
         };
     }
-    answers!("quarantined_groups", accounts.quarantined_groups(account)).unwrap();
-    answers!(
-        "group_commit_delivery",
-        accounts.group_commit_delivery(account, group)
-    )
-    .unwrap();
-    answers!(
-        "maintenance_status",
-        accounts.maintenance_status(account, group)
-    )
-    .unwrap();
-    answers!(
-        "key_package_maintenance_status",
-        accounts.key_package_maintenance_status(account)
-    )
-    .unwrap();
-    answers!(
-        "diagnostic_key_package_maintenance_status",
-        accounts.diagnostic_key_package_maintenance_status(account)
-    )
-    .unwrap()
-    .expect("the worker is running");
-    answers!(
-        "durably_owned_key_packages",
-        accounts.durably_owned_key_packages(account)
-    )
-    .unwrap();
-    answers!(
-        "periodic_maintenance_policy",
-        accounts.periodic_maintenance_policy(account)
-    )
-    .unwrap();
-    answers!(
-        "backup_restore_status",
-        accounts.backup_restore_status(account)
-    )
-    .unwrap();
-    answers!(
-        "watch_backup_restore",
-        accounts.watch_backup_restore(account)
-    )
-    .unwrap();
+    answers!(quarantined_groups).unwrap();
+    answers!(group_commit_delivery, group).unwrap();
+    answers!(maintenance_status, group).unwrap();
+    answers!(key_package_maintenance_status).unwrap();
+    answers!(diagnostic_key_package_maintenance_status)
+        .unwrap()
+        .expect("the worker is running");
+    answers!(durably_owned_key_packages).unwrap();
+    answers!(periodic_maintenance_policy).unwrap();
+    answers!(backup_restore_status).unwrap();
+    answers!(watch_backup_restore).unwrap();
     let profile_loads = || telemetry.snapshot().account_profile_load.attempts;
     let loads_before = profile_loads();
-    answers!("group_members", accounts.group_members(account, group)).unwrap();
+    answers!(group_members, group).unwrap();
     assert_eq!(
         profile_loads(),
         loads_before + 1,
         "a member read records the profile load it names members by"
     );
+    answers!(group_member_ids_page, std::slice::from_ref(group)).unwrap();
+    answers!(group_mls_state, group).unwrap();
+    answers!(diagnostic_group_mls_state, group)
+        .unwrap()
+        .expect("the worker is running");
+    answers!(group_roster, group).unwrap();
+    answers!(group_co_members).unwrap();
     answers!(
-        "group_member_ids_page",
-        accounts.group_member_ids_page(account, std::slice::from_ref(group))
-    )
-    .unwrap();
-    answers!("group_mls_state", accounts.group_mls_state(account, group)).unwrap();
-    answers!(
-        "diagnostic_group_mls_state",
-        accounts.diagnostic_group_mls_state(account, group)
-    )
-    .unwrap()
-    .expect("the worker is running");
-    answers!("group_roster", accounts.group_roster(account, group)).unwrap();
-    answers!("group_co_members", accounts.group_co_members(account)).unwrap();
-    answers!(
-        "group_app_component",
-        accounts.group_app_component(
-            account,
-            group,
-            cgka_traits::app_components::APP_OWNED_APP_COMPONENT_ID_START
-        )
+        group_app_component,
+        group,
+        cgka_traits::app_components::APP_OWNED_APP_COMPONENT_ID_START
     )
     .unwrap();
     assert!(matches!(
-        answers!(
-            "group_app_component in protocol space",
-            accounts.group_app_component(account, group, 0)
-        ),
+        answers!("group_app_component in protocol space"; group_app_component, group, 0),
         Err(AppError::InvalidAppComponent(_))
     ));
-    answers!(
-        "prepared_group_images",
-        accounts.prepared_group_images(account)
-    )
-    .unwrap();
+    answers!(prepared_group_images).unwrap();
     assert!(matches!(
-        answers!(
-            "prepared_group_image_status",
-            accounts.prepared_group_image_status(account, "probe".into())
-        ),
+        answers!(prepared_group_image_status, "probe".into()),
         Err(AppError::InvalidEncryptedMedia(message))
             if message == "prepared group image upload was not found"
     ));
-    answers!("started_fresh", accounts.started_fresh(account)).unwrap();
-    answers!(
-        "chat_history_imports",
-        accounts.chat_history_imports(account)
-    )
-    .unwrap();
-    answers!("history_notices", accounts.history_notices(account)).unwrap();
-    answers!(
-        "account_recovery_status",
-        accounts.account_recovery_status(account)
-    )
-    .unwrap();
-    answers!(
-        "group_recovery_status",
-        accounts.group_recovery_status(account, group)
-    )
-    .unwrap();
+    answers!(started_fresh).unwrap();
+    answers!(chat_history_imports).unwrap();
+    answers!(history_notices).unwrap();
+    answers!(account_recovery_status).unwrap();
+    answers!(group_recovery_status, group).unwrap();
     assert_eq!(queued(), before, "a read of A queued on the worker");
 }
 
@@ -414,15 +354,7 @@ async fn profile_failures_answer_from_published_state(
     assert!(app.profiles_by_id().is_ok(), "the profile load recovers");
 }
 
-fn sample(telemetry: &PerformanceRecorder, operation: RuntimeOp) -> RuntimePerformanceSnapshot {
-    telemetry
-        .snapshot()
-        .runtime_operations
-        .into_iter()
-        .find(|sample| sample.operation == operation)
-        .unwrap()
-}
-
+use super::writer_hold_tests::sample;
 /// The probes sent while one unit was held, and its series before them.
 struct HeldUnit {
     behind: RuntimeOp,

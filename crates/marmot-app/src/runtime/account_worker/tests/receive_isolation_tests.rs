@@ -27,6 +27,45 @@ fn runtime_op_count(runtime: &crate::MarmotAppRuntime, op: RuntimeOp) -> u64 {
         .map_or(0, |entry| entry.started)
 }
 
+async fn start_accounts(app: &MarmotApp) -> crate::MarmotAppRuntime {
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+
+    for account in ["alice", "bob"] {
+        runtime
+            .accounts()
+            .wait_for_account_network_startup_to_settle(account)
+            .await
+            .unwrap();
+    }
+    runtime
+}
+
+fn assert_no_reconnect(runtime: &crate::MarmotAppRuntime, cause: &str) {
+    for (op, action) in [
+        (RuntimeOp::WorkerReconnectWait, "enter reconnect backoff"),
+        (RuntimeOp::WorkerReopen, "tear down and reopen AppClient"),
+        (RuntimeOp::ReconnectCommandRejected, "drop commands"),
+    ] {
+        assert_eq!(
+            runtime_op_count(runtime, op),
+            0,
+            "{cause} must not {action}"
+        );
+    }
+}
+
+async fn send_in_healthy_group(runtime: &crate::MarmotAppRuntime, group: &GroupId, message: &[u8]) {
+    let send_a = runtime
+        .send_message("bob", group, message.to_vec())
+        .await
+        .expect("healthy group A send must succeed immediately");
+    assert_eq!(
+        send_a.accept_disposition,
+        cgka_traits::SendAcceptDisposition::Published
+    );
+}
+
 fn live_group_delivery_for_bob(
     bob_id_hex: &str,
     group_b: &GroupId,
@@ -91,41 +130,18 @@ async fn setup_alice_and_bob_in_two_groups(
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(relay.clone());
     remember_test_member_inbox(&app, &bob_id, "wss://relay.example");
-    let runtime = crate::MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    runtime
-        .accounts()
-        .wait_for_account_network_startup_to_settle("alice")
-        .await
-        .unwrap();
-    runtime
-        .accounts()
-        .wait_for_account_network_startup_to_settle("bob")
-        .await
-        .unwrap();
+    let runtime = start_accounts(&app).await;
 
-    let group_a = runtime
-        .create_group(
-            "alice",
-            "healthy-group-a",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let group_b = runtime
-        .create_group(
-            "alice",
-            "faulty-group-b",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let create = async |name: &str| {
+        runtime
+            .create_group("alice", name, std::slice::from_ref(&bob_id), None)
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members")
+    };
+    let group_a = create("healthy-group-a").await;
+    let group_b = create("faulty-group-b").await;
     relay.replies_handled().await;
 
     let group_a_hex = hex::encode(group_a.as_slice());
@@ -308,31 +324,10 @@ async fn corrupted_openmls_event_in_group_b_does_not_reconnect_or_block_group_a(
     .await
     .expect("bob terminalizes and remembers corrupted group_b event");
 
-    assert_eq!(
-        runtime_op_count(&runtime, RuntimeOp::WorkerReconnectWait),
-        0,
-        "corrupted event in group B must not enter reconnect backoff"
-    );
-    assert_eq!(
-        runtime_op_count(&runtime, RuntimeOp::WorkerReopen),
-        0,
-        "corrupted event in group B must not tear down and reopen AppClient"
-    );
-    assert_eq!(
-        runtime_op_count(&runtime, RuntimeOp::ReconnectCommandRejected),
-        0,
-        "corrupted event in group B must not drop commands"
-    );
+    assert_no_reconnect(&runtime, "corrupted event in group B");
 
     // Concurrent send in healthy Group A must succeed immediately.
-    let send_a = runtime
-        .send_message("bob", &group_a, b"healthy-group-a-message".to_vec())
-        .await
-        .expect("healthy group A send must succeed immediately");
-    assert_eq!(
-        send_a.accept_disposition,
-        cgka_traits::SendAcceptDisposition::Published
-    );
+    send_in_healthy_group(&runtime, &group_a, b"healthy-group-a-message").await;
 
     // Re-serving the bad event and catching up must stay clean (no reopen loop).
     runtime
@@ -379,33 +374,25 @@ async fn transient_live_receive_busy_error_spills_for_retry_without_reconnecting
         crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
     );
     remember_test_member_inbox(&app, &bob_id, &url);
-    let runtime = crate::MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    runtime
-        .accounts()
-        .wait_for_account_network_startup_to_settle("alice")
-        .await
-        .unwrap();
-    runtime
-        .accounts()
-        .wait_for_account_network_startup_to_settle("bob")
-        .await
-        .unwrap();
+    let runtime = start_accounts(&app).await;
 
-    let group_a = runtime
-        .create_group_with_options(
-            "alice",
-            "healthy-group-a",
-            std::slice::from_ref(&bob_id),
-            crate::AppCreateGroupOptions {
-                relays: Some(vec![url.clone()]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let create = async |name: &str, relay: String| {
+        runtime
+            .create_group_with_options(
+                "alice",
+                name,
+                std::slice::from_ref(&bob_id),
+                crate::AppCreateGroupOptions {
+                    relays: Some(vec![relay]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members")
+    };
+    let group_a = create("healthy-group-a", url.clone()).await;
 
     let group_a_hex = hex::encode(group_a.as_slice());
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -435,22 +422,24 @@ async fn transient_live_receive_busy_error_spills_for_retry_without_reconnecting
         account_label: "bob".to_owned(),
         transport_group_id: None,
     });
-    let group_b = runtime
-        .create_group_with_options(
-            "alice",
-            "spilled-welcome-group-b",
-            std::slice::from_ref(&bob_id),
-            crate::AppCreateGroupOptions {
-                relays: Some(vec![url]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_b = create("spilled-welcome-group-b", url).await;
     let group_b_hex = hex::encode(group_b.as_slice());
 
+    let spill_status = || {
+        let fault_consumed = runtime
+            .shared_services()
+            .fail_live_receipt_check_once
+            .lock()
+            .unwrap()
+            .is_none();
+        let spilled_rows = bob_storage
+            .app_storage()
+            .spilled_account_deliveries(10, u64::MAX >> 2)
+            .unwrap()
+            .deliveries
+            .len();
+        (fault_consumed, spilled_rows)
+    };
     // Wait until Bob's worker consumes the armed fault and parks the Welcome in
     // `account_delivery_spill`. Before the fix, this emits
     // `AccountError("runtime receive failed: ...")` and tears down `AppClient`
@@ -477,18 +466,7 @@ async fn transient_live_receive_busy_error_spills_for_retry_without_reconnecting
                 }
                 Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {}
             }
-            let fault_consumed = runtime
-                .shared_services()
-                .fail_live_receipt_check_once
-                .lock()
-                .unwrap()
-                .is_none();
-            let spilled_rows = bob_storage
-                .app_storage()
-                .spilled_account_deliveries(10, u64::MAX >> 2)
-                .unwrap()
-                .deliveries
-                .len();
+            let (fault_consumed, spilled_rows) = spill_status();
             if fault_consumed && spilled_rows > 0 {
                 break;
             }
@@ -497,18 +475,7 @@ async fn transient_live_receive_busy_error_spills_for_retry_without_reconnecting
     })
     .await
     .unwrap_or_else(|_| {
-        let fault_consumed = runtime
-            .shared_services()
-            .fail_live_receipt_check_once
-            .lock()
-            .unwrap()
-            .is_none();
-        let spilled_rows = bob_storage
-            .app_storage()
-            .spilled_account_deliveries(10, u64::MAX >> 2)
-            .unwrap()
-            .deliveries
-            .len();
+        let (fault_consumed, spilled_rows) = spill_status();
         let has_b = app.group("bob", &group_b_hex).unwrap().is_some();
         panic!(
             "bob's worker did not spill faulted Group B Welcome: \
@@ -518,30 +485,9 @@ async fn transient_live_receive_busy_error_spills_for_retry_without_reconnecting
 
     // Immediately verify zero teardown/reconnect and healthy Group A liveness
     // (both send AND live receive) while Group B's Welcome is parked in spill.
-    assert_eq!(
-        runtime_op_count(&runtime, RuntimeOp::WorkerReconnectWait),
-        0,
-        "transient Busy error must not enter reconnect backoff"
-    );
-    assert_eq!(
-        runtime_op_count(&runtime, RuntimeOp::WorkerReopen),
-        0,
-        "transient Busy error must not tear down and reopen AppClient"
-    );
-    assert_eq!(
-        runtime_op_count(&runtime, RuntimeOp::ReconnectCommandRejected),
-        0,
-        "transient Busy error must not drop commands"
-    );
+    assert_no_reconnect(&runtime, "transient Busy error");
 
-    let send_a = runtime
-        .send_message("bob", &group_a, b"healthy-group-a-during-spill".to_vec())
-        .await
-        .expect("healthy group A send must succeed immediately");
-    assert_eq!(
-        send_a.accept_disposition,
-        cgka_traits::SendAcceptDisposition::Published
-    );
+    send_in_healthy_group(&runtime, &group_a, b"healthy-group-a-during-spill").await;
     runtime
         .send_message("alice", &group_a, b"healthy-group-a-live-receive".to_vec())
         .await
@@ -567,15 +513,7 @@ async fn transient_live_receive_busy_error_spills_for_retry_without_reconnecting
     .await
     .expect("spilled Group B Welcome must retry and join without teardown");
 
-    assert_eq!(
-        runtime_op_count(&runtime, RuntimeOp::WorkerReconnectWait),
-        0
-    );
-    assert_eq!(runtime_op_count(&runtime, RuntimeOp::WorkerReopen), 0);
-    assert_eq!(
-        runtime_op_count(&runtime, RuntimeOp::ReconnectCommandRejected),
-        0
-    );
+    assert_no_reconnect(&runtime, "retrying a spilled Welcome");
 
     runtime.shutdown().await;
 }

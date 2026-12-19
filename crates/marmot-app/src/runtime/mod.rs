@@ -66,6 +66,15 @@ const MEDIA_REPLAY_LIMIT: usize = 4;
 /// Attachment downloads in flight at once across every account of a runtime.
 pub(crate) const ATTACHMENT_TRANSFER_LIMIT: usize = 4;
 
+fn drain_window_invalidations<T: Clone>(receiver: &mut broadcast::Receiver<T>) {
+    // Receiver::len includes messages already overwritten after lag. Bound drain
+    // attempts even when a paused consumer missed millions of invalidations.
+    const LIMIT: usize = 1024;
+    for _ in 0..receiver.len().min(LIMIT) {
+        let _ = receiver.try_recv();
+    }
+}
+
 mod account_attention;
 pub(crate) mod account_worker;
 mod audit_delivery_status;
@@ -382,20 +391,10 @@ impl<'a> AccountLifecycleFences<'a> {
             .setup
             .fence_generated_teardown(manager, &expected.account_id_hex)
             .await;
-        // A label may have been reused while foreground setup finished.
-        // Check before purging reports and again after taking worker_transactions.
-        manager.resolve_original(expected)?;
-        let (moderation_reports, _) = manager.fence_moderation_reports(&expected.label).await;
-        let generated_removal = manager
-            .setup
-            .fence_generated_removal(&generated_teardown)
-            .await;
-        Ok(Self {
-            _generated_teardown: Some(generated_teardown),
-            _generated_setup: None,
-            _moderation_reports: moderation_reports,
-            _generated_removal: Some(generated_removal),
-        })
+        let mut fences =
+            Self::acquire_for_removal_with_teardown(manager, expected, &generated_teardown).await?;
+        fences._generated_teardown = Some(generated_teardown);
+        Ok(fences)
     }
 
     async fn acquire_for_reset(
@@ -621,7 +620,7 @@ impl MessageSubscriptionSeenIds {
     /// emitted without entering the seen set, so one malformed update cannot
     /// suppress later distinct updates that also lack a canonical id.
     fn should_emit(&mut self, id: String) -> bool {
-        id.is_empty() || self.insert(id)
+        self.insert(id)
     }
 
     #[cfg(test)]
@@ -637,6 +636,20 @@ impl MessageSubscriptionSeenIds {
 
 impl Default for RuntimeSharedServices {
     fn default() -> Self {
+        Self::with_services(
+            MarmotRelayPlane::runtime_default(APP_RUNTIME_RELAY_REBUILD_LOOKBACK),
+            marmot_observability::Observer::default(),
+            MarmotServiceEndpoints::default(),
+        )
+    }
+}
+
+impl RuntimeSharedServices {
+    fn with_services(
+        relay_plane: MarmotRelayPlane,
+        observer: marmot_observability::Observer,
+        service_endpoints: MarmotServiceEndpoints,
+    ) -> Self {
         Self {
             recovery_credits: Arc::new(StdMutex::new(
                 account_worker::recovery_credits::shared_recovery_credit_pool(),
@@ -663,8 +676,8 @@ impl Default for RuntimeSharedServices {
             attachment_cancellations: watch::channel(()).0,
             backup_background_conditions: watch::channel(BackupBackgroundConditions::default()).0,
             attachment_permissions: attachment_permission::Permissions::default(),
-            relay_plane: MarmotRelayPlane::runtime_default(APP_RUNTIME_RELAY_REBUILD_LOOKBACK),
-            observer: marmot_observability::Observer::default(),
+            relay_plane,
+            observer,
             product_worker: Arc::new(StdMutex::new(None)),
             diagnostics_executor: Arc::new(StdMutex::new(None)),
             lifecycle: RuntimeLifecycle::new(),
@@ -673,7 +686,7 @@ impl Default for RuntimeSharedServices {
                 RelayTelemetryRuntimeConfig::default(),
             )),
             audit_otlp_sender: Arc::new(StdMutex::new(None)),
-            service_endpoints: MarmotServiceEndpoints::default(),
+            service_endpoints,
             audit_log_tracker_uploader: None,
             audit_retention: None,
             create_group_catch_up_barrier: Arc::new(StdMutex::new(None)),
@@ -685,9 +698,7 @@ impl Default for RuntimeSharedServices {
             next_catch_up_barrier: Arc::new(StdMutex::new(None)),
         }
     }
-}
 
-impl RuntimeSharedServices {
     #[cfg(test)]
     fn run_external_setup_hook(&self) {
         let hook = self.after_external_setup_lookup.lock().unwrap().take();
@@ -705,6 +716,14 @@ impl RuntimeSharedServices {
         self.backup_background_conditions
             .send_replace(BackupBackgroundConditions { wifi, charging });
         Ok(())
+    }
+
+    #[cfg(any(test, feature = "app-performance-telemetry"))]
+    fn clear_local_submission_queue(&self) {
+        self.local_submission_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 
     fn local_submission_gate(&self, account: &str) -> Arc<Mutex<()>> {
@@ -749,62 +768,20 @@ impl RuntimeSharedServices {
             app.inner.config.usage_diagnostics_silent
                 || app.inner.config.cursor_persistence == crate::CursorPersistence::Frozen,
         );
-        let lifecycle = RuntimeLifecycle::new();
-        let audit_otlp_sender = Arc::new(StdMutex::new(None));
-        let audit_retention = crate::audit_log::AuditRetentionWorker::new(app.clone());
-        let audit_log_tracker_uploader = AuditLogTrackerUploader::new(
-            app.clone(),
-            audit_otlp_sender.clone(),
-            lifecycle.clone(),
-            audit_retention.clone(),
+        let mut services = Self::with_services(
+            app.inner.relay_plane.clone(),
+            marmot_observability::Observer::sharing(&app.inner.product_analytics),
+            app.service_endpoints().clone(),
         );
-        Self {
-            recovery_credits: Arc::new(StdMutex::new(
-                account_worker::recovery_credits::shared_recovery_credit_pool(),
-            )),
-            #[cfg(test)]
-            ordinary_drop_once: Arc::new(StdMutex::new(None)),
-            #[cfg(test)]
-            fail_live_receipt_check_once: Arc::new(StdMutex::new(None)),
-            #[cfg(test)]
-            isolation_probe: Default::default(),
-            #[cfg(test)]
-            ordinary_drop_witness: Arc::new(StdMutex::new(None)),
-            #[cfg(test)]
-            ordinary_delivery_dropped: Arc::new(Notify::new()),
-            #[cfg(test)]
-            after_external_setup_lookup: Default::default(),
-            attachment_transfer: Arc::new(tokio::sync::Semaphore::new(ATTACHMENT_TRANSFER_LIMIT)),
-            attachment_limit_bound: Default::default(),
-            attachment_updates: Default::default(),
-            local_submission_wakeups: watch::channel(()).0,
-            local_submission_queue: Arc::new(StdMutex::new(Default::default())),
-            media_submission_gates: Arc::new(StdMutex::new(Default::default())),
-            media_replay_slots: Arc::new(Semaphore::new(MEDIA_REPLAY_LIMIT)),
-            attachment_cancellations: watch::channel(()).0,
-            backup_background_conditions: watch::channel(BackupBackgroundConditions::default()).0,
-            attachment_permissions: attachment_permission::Permissions::default(),
-            relay_plane: app.inner.relay_plane.clone(),
-            observer: marmot_observability::Observer::sharing(&app.inner.product_analytics),
-            product_worker: Arc::new(StdMutex::new(None)),
-            diagnostics_executor: Arc::new(StdMutex::new(None)),
-            lifecycle,
-            relay_telemetry_exporter: Arc::new(StdMutex::new(None)),
-            relay_telemetry_runtime_config: Arc::new(StdMutex::new(
-                RelayTelemetryRuntimeConfig::default(),
-            )),
-            audit_otlp_sender,
-            service_endpoints: app.service_endpoints().clone(),
-            audit_log_tracker_uploader: Some(audit_log_tracker_uploader),
-            audit_retention: Some(audit_retention),
-            create_group_catch_up_barrier: Arc::new(StdMutex::new(None)),
-            #[cfg(any(test, feature = "test-policy-overrides"))]
-            next_startup_sync_barrier: Arc::new(StdMutex::new(None)),
-            #[cfg(any(test, feature = "test-policy-overrides"))]
-            next_scheduled_convergence_barrier: Arc::new(StdMutex::new(None)),
-            #[cfg(any(test, feature = "test-policy-overrides"))]
-            next_catch_up_barrier: Arc::new(StdMutex::new(None)),
-        }
+        let audit_retention = crate::audit_log::AuditRetentionWorker::new(app.clone());
+        services.audit_log_tracker_uploader = Some(AuditLogTrackerUploader::new(
+            app.clone(),
+            services.audit_otlp_sender.clone(),
+            services.lifecycle.clone(),
+            audit_retention.clone(),
+        ));
+        services.audit_retention = Some(audit_retention);
+        services
     }
 
     pub fn relay_plane(&self) -> &MarmotRelayPlane {
@@ -1383,6 +1360,15 @@ pub struct LocalCleanupReport {
     pub reason: Option<String>,
 }
 
+impl LocalCleanupReport {
+    fn from_result(result: Result<(), AppError>) -> Self {
+        Self {
+            completed: result.is_ok(),
+            reason: result.as_ref().err().map(wipe_failure_reason),
+        }
+    }
+}
+
 /// Options for the non-destructive sign-out path
 /// ([`MarmotAppRuntime::sign_out`]).
 ///
@@ -1609,6 +1595,14 @@ struct Nip46Binding {
     generation: u64,
     previous: marmot_account::Nip46SessionWrite,
     previous_signer: Option<Arc<dyn crate::ExternalAccountSigner>>,
+}
+
+impl Nip46Binding {
+    fn unbind(self) -> Result<(), AppError> {
+        self.session
+            .unbind_account(&self.previous, self.previous_signer, self.generation)
+            .map_err(AppError::from)
+    }
 }
 
 /// Host-visible readiness for account setup. Local readiness is sufficient
@@ -3871,12 +3865,30 @@ impl MarmotAppRuntime {
             .accounts
             .send_message(account_ref, group_id, payload)
             .await?;
+        self.refresh_last_message(account_ref, group_id);
+        Ok(summary)
+    }
+
+    async fn send_chat_event(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+        intent: AppMessageIntent,
+    ) -> Result<SendSummary, AppError> {
+        let summary = self
+            .accounts
+            .send_app_event(account_ref, group_id, intent)
+            .await?;
+        self.refresh_last_message(account_ref, group_id);
+        Ok(summary)
+    }
+
+    fn refresh_last_message(&self, account_ref: &str, group_id: &GroupId) {
         let _ = self.publish_chat_list_projection_refresh(
             account_ref,
             &hex::encode(group_id.as_slice()),
             ChatListUpdateTrigger::NewLastMessage,
         );
-        Ok(summary)
     }
 
     /// Send kind-9 text that also carries application tags, such as NIP-30
@@ -3889,20 +3901,12 @@ impl MarmotAppRuntime {
         content: String,
         tags: Vec<Vec<String>>,
     ) -> Result<SendSummary, AppError> {
-        let summary = self
-            .accounts
-            .send_app_event(
-                account_ref,
-                group_id,
-                AppMessageIntent::TaggedChat { content, tags },
-            )
-            .await?;
-        let _ = self.publish_chat_list_projection_refresh(
+        self.send_chat_event(
             account_ref,
-            &hex::encode(group_id.as_slice()),
-            ChatListUpdateTrigger::NewLastMessage,
-        );
-        Ok(summary)
+            group_id,
+            AppMessageIntent::TaggedChat { content, tags },
+        )
+        .await
     }
 
     pub async fn send_group_system_event(
@@ -4605,31 +4609,9 @@ impl MarmotAppRuntime {
         group_id_hex: &str,
         muted_until_ms: Option<i64>,
     ) -> Result<ChatNotificationSettings, AppError> {
-        let observed = self.shared.observer.product().observed(
-            crate::ProductFamily::Notification,
-            "mute",
-            crate::ProductUnit::Action,
-        );
-        let work = || -> Result<ChatNotificationSettings, AppError> {
-            let account = self.accounts.resolve(account_ref)?;
-            let settings =
-                self.accounts
-                    .app
-                    .set_chat_muted(&account.label, group_id_hex, muted_until_ms)?;
-            let row = self
-                .accounts
-                .app
-                .refresh_chat_list_row(&account.label, &settings.group_id_hex)?;
-            self.publish_chat_list_projection_update(
-                account.account_id_hex,
-                account.label,
-                settings.group_id_hex.clone(),
-                row,
-                ChatListUpdateTrigger::MuteChanged,
-            );
-            Ok(settings)
-        };
-        observed.run(work, marmot_observability::success_or_failure)
+        self.change_mute(account_ref, "mute", |app, label| {
+            app.set_chat_muted(label, group_id_hex, muted_until_ms)
+        })
     }
 
     pub fn clear_chat_muted(
@@ -4637,17 +4619,25 @@ impl MarmotAppRuntime {
         account_ref: &str,
         group_id_hex: &str,
     ) -> Result<ChatNotificationSettings, AppError> {
+        self.change_mute(account_ref, "unmute", |app, label| {
+            app.clear_chat_muted(label, group_id_hex)
+        })
+    }
+
+    fn change_mute(
+        &self,
+        account_ref: &str,
+        action: &'static str,
+        change: impl FnOnce(&MarmotApp, &str) -> Result<ChatNotificationSettings, AppError>,
+    ) -> Result<ChatNotificationSettings, AppError> {
         let observed = self.shared.observer.product().observed(
             crate::ProductFamily::Notification,
-            "unmute",
+            action,
             crate::ProductUnit::Action,
         );
         let work = || -> Result<ChatNotificationSettings, AppError> {
             let account = self.accounts.resolve(account_ref)?;
-            let settings = self
-                .accounts
-                .app
-                .clear_chat_muted(&account.label, group_id_hex)?;
+            let settings = change(&self.accounts.app, &account.label)?;
             let row = self
                 .accounts
                 .app
@@ -4836,23 +4826,15 @@ impl MarmotAppRuntime {
         sticker_ref: crate::AppStickerRef,
         message_tags: Vec<Vec<String>>,
     ) -> Result<SendSummary, AppError> {
-        let summary = self
-            .accounts
-            .send_app_event(
-                account_ref,
-                group_id,
-                AppMessageIntent::Sticker {
-                    sticker_ref,
-                    message_tags,
-                },
-            )
-            .await?;
-        let _ = self.publish_chat_list_projection_refresh(
+        self.send_chat_event(
             account_ref,
-            &hex::encode(group_id.as_slice()),
-            ChatListUpdateTrigger::NewLastMessage,
-        );
-        Ok(summary)
+            group_id,
+            AppMessageIntent::Sticker {
+                sticker_ref,
+                message_tags,
+            },
+        )
+        .await
     }
 
     pub async fn unreact_from_message(
@@ -4891,24 +4873,16 @@ impl MarmotAppRuntime {
         target_message_id: &str,
         text: &str,
     ) -> Result<SendSummary, AppError> {
-        let summary = self
-            .accounts
-            .send_app_event(
-                account_ref,
-                group_id,
-                AppMessageIntent::Reply {
-                    target_message_id: target_message_id.to_owned(),
-                    text: text.to_owned(),
-                    tags: Vec::new(),
-                },
-            )
-            .await?;
-        let _ = self.publish_chat_list_projection_refresh(
+        self.send_chat_event(
             account_ref,
-            &hex::encode(group_id.as_slice()),
-            ChatListUpdateTrigger::NewLastMessage,
-        );
-        Ok(summary)
+            group_id,
+            AppMessageIntent::Reply {
+                target_message_id: target_message_id.to_owned(),
+                text: text.to_owned(),
+                tags: Vec::new(),
+            },
+        )
+        .await
     }
 
     pub async fn delete_message(
@@ -5029,24 +5003,16 @@ impl MarmotAppRuntime {
         caption: Option<String>,
         message_tags: Vec<Vec<String>>,
     ) -> Result<SendSummary, AppError> {
-        let summary = self
-            .accounts
-            .send_app_event(
-                account_ref,
-                group_id,
-                AppMessageIntent::Media {
-                    message_tags,
-                    attachments,
-                    caption,
-                },
-            )
-            .await?;
-        let _ = self.publish_chat_list_projection_refresh(
+        self.send_chat_event(
             account_ref,
-            &hex::encode(group_id.as_slice()),
-            ChatListUpdateTrigger::NewLastMessage,
-        );
-        Ok(summary)
+            group_id,
+            AppMessageIntent::Media {
+                message_tags,
+                attachments,
+                caption,
+            },
+        )
+        .await
     }
 
     /// Send a NIP-22 thread message (kind 1111) answering `parent_message_id`:
@@ -5065,26 +5031,18 @@ impl MarmotAppRuntime {
         attachments: Vec<MediaAttachmentReference>,
         message_tags: Vec<Vec<String>>,
     ) -> Result<SendSummary, AppError> {
-        let summary = self
-            .accounts
-            .send_app_event(
-                account_ref,
-                group_id,
-                AppMessageIntent::ThreadMessage {
-                    parent_message_id: parent_message_id.to_owned(),
-                    content,
-                    attachments,
-                    message_tags,
-                    placement: None,
-                },
-            )
-            .await?;
-        let _ = self.publish_chat_list_projection_refresh(
+        self.send_chat_event(
             account_ref,
-            &hex::encode(group_id.as_slice()),
-            ChatListUpdateTrigger::NewLastMessage,
-        );
-        Ok(summary)
+            group_id,
+            AppMessageIntent::ThreadMessage {
+                parent_message_id: parent_message_id.to_owned(),
+                content,
+                attachments,
+                message_tags,
+                placement: None,
+            },
+        )
+        .await
     }
 
     /// Build an authenticated `imeta` tag for an optimistic host-side record
@@ -5687,24 +5645,11 @@ impl MarmotAppRuntime {
             }
 
             // Only cleanup errors after the durable write belong in the report.
-            match self
-                .accounts
-                .deactivate_account_marking(account_ref, false)
-                .await?
-            {
-                Ok(()) => {
-                    outcome.local_cleanup = LocalCleanupReport {
-                        completed: true,
-                        reason: None,
-                    };
-                }
-                Err(err) => {
-                    outcome.local_cleanup = LocalCleanupReport {
-                        completed: false,
-                        reason: Some(wipe_failure_reason(&err)),
-                    };
-                }
-            }
+            outcome.local_cleanup = LocalCleanupReport::from_result(
+                self.accounts
+                    .deactivate_account_marking(account_ref, false)
+                    .await?,
+            );
 
             Ok(outcome)
         };
@@ -5920,24 +5865,11 @@ impl MarmotAppRuntime {
         // drops in-memory caches, and removes the account directory (MLS DB,
         // media, KeyPackage material, SQL row) plus the secret-store nsec in a
         // single all-or-nothing step.
-        match self
-            .accounts
-            .remove_account_fenced(&account, &generated_setup_fence)
-            .await
-        {
-            Ok(()) => {
-                outcome.local_cleanup = LocalCleanupReport {
-                    completed: true,
-                    reason: None,
-                };
-            }
-            Err(err) => {
-                outcome.local_cleanup = LocalCleanupReport {
-                    completed: false,
-                    reason: Some(wipe_failure_reason(&err)),
-                };
-            }
-        }
+        outcome.local_cleanup = LocalCleanupReport::from_result(
+            self.accounts
+                .remove_account_fenced(&account, &generated_setup_fence)
+                .await,
+        );
 
         Ok(outcome)
     }
@@ -6514,17 +6446,7 @@ impl MarmotAppRuntime {
         account_ref: &str,
         user_account_id_hex: &str,
     ) -> Result<Vec<String>, AppError> {
-        let observed = self.shared.observer.product().observed(
-            crate::ProductFamily::Directory,
-            "follow",
-            crate::ProductUnit::Action,
-        );
-        let work = async move {
-            self.set_following(account_ref, user_account_id_hex, true)
-                .await
-        };
-        observed
-            .run_async(work, marmot_observability::success_or_failure)
+        self.change_following(account_ref, user_account_id_hex, true)
             .await
     }
 
@@ -6535,17 +6457,26 @@ impl MarmotAppRuntime {
         account_ref: &str,
         user_account_id_hex: &str,
     ) -> Result<Vec<String>, AppError> {
+        self.change_following(account_ref, user_account_id_hex, false)
+            .await
+    }
+
+    async fn change_following(
+        &self,
+        account_ref: &str,
+        user_account_id_hex: &str,
+        following: bool,
+    ) -> Result<Vec<String>, AppError> {
         let observed = self.shared.observer.product().observed(
             crate::ProductFamily::Directory,
-            "unfollow",
+            if following { "follow" } else { "unfollow" },
             crate::ProductUnit::Action,
         );
-        let work = async move {
-            self.set_following(account_ref, user_account_id_hex, false)
-                .await
-        };
         observed
-            .run_async(work, marmot_observability::success_or_failure)
+            .run_async(
+                self.set_following(account_ref, user_account_id_hex, following),
+                marmot_observability::success_or_failure,
+            )
             .await
     }
 
@@ -7534,11 +7465,7 @@ impl MarmotAppRuntime {
             .finish_nip46_adoptions(nip46::Nip46AdoptionScope::Runtime)
             .await;
         #[cfg(any(test, feature = "app-performance-telemetry"))]
-        self.shared
-            .local_submission_queue
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        self.shared.clear_local_submission_queue();
         self.accounts.app.stop_emoji_set_installs();
         for task in self.accounts.app.abort_all_public_indexer_copies() {
             let _ = task.await;
@@ -7678,11 +7605,7 @@ impl MarmotAppRuntime {
             .finish_nip46_adoptions(nip46::Nip46AdoptionScope::App)
             .await;
         #[cfg(any(test, feature = "app-performance-telemetry"))]
-        self.shared
-            .local_submission_queue
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        self.shared.clear_local_submission_queue();
         let indexer_copies = self.accounts.app.abort_all_public_indexer_copies();
         #[cfg(test)]
         self.stall_shutdown_phase_for_test(ShutdownTestPhase::StorageClose)
@@ -8194,6 +8117,17 @@ impl AccountManager {
             return Err(AccountHomeError::UnknownAccount(expected.account_id_hex.clone()).into());
         }
         Ok(account)
+    }
+
+    fn reactivate_for_setup(&self, account: &mut AccountSummary) -> Result<(), AppError> {
+        if account.signed_out {
+            *account = self
+                .app
+                .account_home()
+                .set_account_signed_out(&account.label, false)?;
+            self.app.inner.presentation_signals.catalog_changed();
+        }
+        Ok(())
     }
 
     fn schedule_audit_log_tracker_update(&self, trigger: &'static str) {
@@ -9718,13 +9652,7 @@ impl AccountManager {
                         {
                             return self.rollback_import_after_setup_failure(&account, err.into());
                         }
-                        if account.signed_out {
-                            account = self
-                                .app
-                                .account_home()
-                                .set_account_signed_out(&account.label, false)?;
-                            self.app.inner.presentation_signals.catalog_changed();
-                        }
+                        self.reactivate_for_setup(&mut account)?;
                         let publication =
                             self.publish_initial_key_package_for_account(&account).await;
                         match publication {
@@ -9776,13 +9704,7 @@ impl AccountManager {
                     )
                     .await;
                 }
-                if account.signed_out {
-                    account = self
-                        .app
-                        .account_home()
-                        .set_account_signed_out(&account.label, false)?;
-                    self.app.inner.presentation_signals.catalog_changed();
-                }
+                self.reactivate_for_setup(&mut account)?;
                 self.retry_and_reconcile_for_account(&account.account_id_hex)
                     .await?;
                 self.app
@@ -9930,13 +9852,7 @@ impl AccountManager {
                         let relay_lists = self.resolve_external_relays(&account, &request).await?;
 
                         let key_package_bytes = if request.publish_initial_key_package {
-                            if account.signed_out {
-                                account = self
-                                    .app
-                                    .account_home()
-                                    .set_account_signed_out(&account.label, false)?;
-                                self.app.inner.presentation_signals.catalog_changed();
-                            }
+                            self.reactivate_for_setup(&mut account)?;
                             self.app.account_home().set_account_setup_phase(
                                 &account.label,
                                 AccountSetupPhase::KeyPackagePublicationStarted,
@@ -9981,13 +9897,7 @@ impl AccountManager {
                             ),
                         )
                         .await;
-                        if account.signed_out {
-                            account = self
-                                .app
-                                .account_home()
-                                .set_account_signed_out(&account.label, false)?;
-                            self.app.inner.presentation_signals.catalog_changed();
-                        }
+                        self.reactivate_for_setup(&mut account)?;
                         self.retry_and_reconcile_for_account(&account.account_id_hex)
                             .await?;
                         // Journal cleanup may remove its first file before failing.
@@ -10050,17 +9960,7 @@ impl AccountManager {
                             {
                                 // Setup owns the handoff: retain committed retry material,
                                 // otherwise restore the prior callback and credential record.
-                                let cleanup = blocking_app_task(move || {
-                                    binding
-                                        .session
-                                        .unbind_account(
-                                            &binding.previous,
-                                            binding.previous_signer,
-                                            binding.generation,
-                                        )
-                                        .map_err(AppError::from)
-                                })
-                                .await;
+                                let cleanup = blocking_app_task(move || binding.unbind()).await;
                                 let reconciliation =
                                     self.reconcile_nip46_cleanup(&account.account_id_hex).await;
                                 cleanup?;
@@ -10157,13 +10057,7 @@ impl AccountManager {
         // must not turn its maintenance work into first-time provisioning.
         let adoption = async {
             let relay_lists = self.resolve_external_relays(&account, &request).await?;
-            if account.signed_out {
-                account = self
-                    .app
-                    .account_home()
-                    .set_account_signed_out(&account.label, false)?;
-                self.app.inner.presentation_signals.catalog_changed();
-            }
+            self.reactivate_for_setup(&mut account)?;
             let key_package_bytes = if request.publish_initial_key_package {
                 Some(
                     self.publish_initial_key_package_for_account(&account)
@@ -10206,17 +10100,7 @@ impl AccountManager {
                     Ok(())
                 };
                 let cleanup = if let Some(binding) = binding {
-                    blocking_app_task(move || {
-                        binding
-                            .session
-                            .unbind_account(
-                                &binding.previous,
-                                binding.previous_signer,
-                                binding.generation,
-                            )
-                            .map_err(AppError::from)
-                    })
-                    .await
+                    blocking_app_task(move || binding.unbind()).await
                 } else {
                     Ok(())
                 };
@@ -10885,11 +10769,7 @@ impl AccountManager {
     pub async fn shutdown(&self) {
         self.shared.lifecycle().begin_shutdown();
         #[cfg(any(test, feature = "app-performance-telemetry"))]
-        self.shared
-            .local_submission_queue
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        self.shared.clear_local_submission_queue();
         self.finish_nip46_adoptions(nip46::Nip46AdoptionScope::Runtime)
             .await;
         self.app.stop_emoji_set_installs();

@@ -49,6 +49,61 @@ async fn within_hold<T>(read: &str, call: impl std::future::Future<Output = T>) 
         .unwrap_or_else(|_| panic!("{read} must not wait out the held hydration pipeline"))
 }
 
+async fn solo_groups<const N: usize>(client: &mut AppClient, names: [&str; N]) -> [GroupId; N] {
+    let mut groups = Vec::with_capacity(N);
+    for name in names {
+        groups.push(
+            client
+                .create_group(name, &[])
+                .await
+                .unwrap()
+                .operation
+                .expect("a group with no other members"),
+        );
+    }
+
+    groups.try_into().unwrap()
+}
+
+fn damage_group(storage: &storage_sqlite::SqliteAccountStorage, damaged: &GroupId) {
+    // A protocol profile the stored MLS group does not carry fails its
+    // hydration, which quarantines it.
+
+    let mut record = storage.get_group(damaged).unwrap();
+    assert_ne!(
+        record.protocol_profile,
+        cgka_traits::group::ProtocolProfile::Legacy
+    );
+    record.protocol_profile = cgka_traits::group::ProtocolProfile::Legacy;
+    storage.put_group(&record).unwrap();
+}
+
+async fn unhydrated_after_publish(
+    runtime: &crate::MarmotAppRuntime,
+    relay: &ScriptedPushRelayClient,
+    events: &mut crate::RuntimeEventsSubscription,
+    group: &str,
+    message: &str,
+) -> usize {
+    loop {
+        if let Some(source) = runtime
+            .accounts
+            .app
+            .timeline_message("alice", group, message)
+            .unwrap()
+            .and_then(|row| row.source_message_id_hex)
+        {
+            assert!(relay.published_event_ids().contains(&source));
+            break;
+        }
+        events.recv().await.expect("runtime event stream closed");
+    }
+    runtime
+        .unhydrated_group_count_for_test("alice")
+        .await
+        .unwrap()
+}
+
 /// A read answers from the acknowledging version: live for a group that
 /// hydrates, `UnknownGroup` for one its hydration quarantines. Each asks
 /// the worker once, and a read of a group already hydrated asks nothing.
@@ -61,31 +116,12 @@ async fn hydration_is_acknowledged_as_live_and_quarantined() {
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let fixture = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(relay.clone());
-    let mut groups = Vec::new();
-    {
+    let [live, damaged] = {
         let mut client = fixture.client("alice").await.unwrap();
-        for name in ["live", "damaged"] {
-            groups.push(
-                client
-                    .create_group(name, &[])
-                    .await
-                    .unwrap()
-                    .operation
-                    .expect("a group with no other members"),
-            );
-        }
-    }
-    let [live, damaged] = groups.try_into().unwrap();
-    // A protocol profile the stored MLS group does not carry fails its
-    // hydration, which quarantines it.
+        solo_groups(&mut client, ["live", "damaged"]).await
+    };
     let storage = fixture.account_storage("alice").unwrap();
-    let mut record = storage.get_group(&damaged).unwrap();
-    assert_ne!(
-        record.protocol_profile,
-        cgka_traits::group::ProtocolProfile::Legacy
-    );
-    record.protocol_profile = cgka_traits::group::ProtocolProfile::Legacy;
-    storage.put_group(&record).unwrap();
+    damage_group(&storage, &damaged);
     drop(storage);
 
     let runtime = crate::MarmotAppRuntime::new(held_app(&dir, relay));
@@ -151,12 +187,7 @@ async fn hydration_is_acknowledged_as_live_and_quarantined() {
     );
 
     assert_eq!(
-        runtime
-            .shared_services()
-            .app_performance_telemetry()
-            .snapshot()
-            .account_group_hydration
-            .attempts,
+        hydration_attempts(&runtime),
         1,
         "the hydration pipeline is still held"
     );
@@ -273,21 +304,14 @@ async fn startup_publishes_while_another_chat_and_welcome_inventory_wait() {
             .await
             .unwrap();
         let group = hex::encode(target.as_slice());
-        loop {
-            if let Some(source) = app
-                .timeline_message("alice", &group, &accepted.message_id_hex)
-                .unwrap()
-                .and_then(|row| row.source_message_id_hex)
-            {
-                assert!(relay.published_event_ids().contains(&source));
-                break;
-            }
-            events.recv().await.expect("runtime event stream closed");
-        }
-        runtime
-            .unhydrated_group_count_for_test("alice")
-            .await
-            .unwrap()
+        unhydrated_after_publish(
+            &runtime,
+            &relay,
+            &mut events,
+            &group,
+            &accepted.message_id_hex,
+        )
+        .await
     })
     .await;
     let welcome_inventory_still_waiting = futures::poll!(&mut welcome_deliveries).is_pending();
@@ -401,21 +425,14 @@ async fn synchronous_sends_publish_during_hydration_without_waiting_for_secondar
             )
             .await
             .unwrap();
-        loop {
-            if let Some(source) = app
-                .timeline_message("alice", &second, &accepted.message_id_hex)
-                .unwrap()
-                .and_then(|row| row.source_message_id_hex)
-            {
-                assert!(relay.published_event_ids().contains(&source));
-                break;
-            }
-            events.recv().await.expect("runtime event stream closed");
-        }
-        runtime
-            .unhydrated_group_count_for_test("alice")
-            .await
-            .unwrap()
+        unhydrated_after_publish(
+            &runtime,
+            &relay,
+            &mut events,
+            &second,
+            &accepted.message_id_hex,
+        )
+        .await
     })
     .await;
     relay.indexer_publish_release.notify_waiters();
@@ -515,18 +532,7 @@ async fn prepared_media_reaction_publishes_while_another_chat_awaits_hydration()
     .with_test_relay_client(relay.clone());
     let (group, target, reference) = {
         let mut client = app.client("alice").await.unwrap();
-        let group = client
-            .create_group("emoji chat", &[])
-            .await
-            .unwrap()
-            .operation
-            .unwrap();
-        client
-            .create_group("unrelated chat", &[])
-            .await
-            .unwrap()
-            .operation
-            .unwrap();
+        let [group, _] = solo_groups(&mut client, ["emoji chat", "unrelated chat"]).await;
         let target = client
             .send(&group, b"react to this")
             .await
@@ -842,24 +848,12 @@ async fn a_hydration_request_behind_a_forget_answers_its_group_gone() {
         .create_account("alice")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let groups = {
+    let [forgotten, read] = {
         let fixture = MarmotApp::with_relay(dir.path(), "wss://relay.example")
             .with_test_relay_client(relay.clone());
         let mut client = fixture.client("alice").await.unwrap();
-        let mut groups = Vec::new();
-        for name in ["forgotten", "read"] {
-            groups.push(
-                client
-                    .create_group(name, &[])
-                    .await
-                    .unwrap()
-                    .operation
-                    .expect("a group with no other members"),
-            );
-        }
-        groups
+        solo_groups(&mut client, ["forgotten", "read"]).await
     };
-    let [forgotten, read] = groups.try_into().unwrap();
     let runtime = crate::MarmotAppRuntime::new(held_app(&dir, relay));
     runtime.reconcile_accounts().await.unwrap();
 
@@ -1111,18 +1105,8 @@ async fn held_groups(dir: &tempfile::TempDir, relay: Arc<ScriptedPushRelayClient
     let fixture = MarmotApp::with_relays(dir.path(), vec![RELAY_A.to_owned(), RELAY_B.to_owned()])
         .with_test_relay_client(relay.clone());
     let mut client = fixture.client("alice").await.unwrap();
-    let mut groups = Vec::new();
-    for name in ["owed", "quiet", "damaged", "halted"] {
-        groups.push(
-            client
-                .create_group(name, &[])
-                .await
-                .unwrap()
-                .operation
-                .expect("a group with no other members"),
-        );
-    }
-    let [owed, quiet, damaged, halted] = groups.try_into().unwrap();
+    let [owed, quiet, damaged, halted] =
+        solo_groups(&mut client, ["owed", "quiet", "damaged", "halted"]).await;
     relay.make_endpoints_unavailable(&[RELAY_B]);
     client
         .update_group_profile(&owed, Some("owed"), None)
@@ -1156,15 +1140,7 @@ async fn held_groups(dir: &tempfile::TempDir, relay: Arc<ScriptedPushRelayClient
     let mut record = storage.get_group(&halted).unwrap();
     record.unrecoverable = true;
     storage.put_group(&record).unwrap();
-    // A protocol profile the stored MLS group does not carry fails its
-    // hydration, which quarantines it.
-    let mut record = storage.get_group(&damaged).unwrap();
-    assert_ne!(
-        record.protocol_profile,
-        cgka_traits::group::ProtocolProfile::Legacy
-    );
-    record.protocol_profile = cgka_traits::group::ProtocolProfile::Legacy;
-    storage.put_group(&record).unwrap();
+    damage_group(&storage, &damaged);
     HeldGroups {
         owed,
         quiet,

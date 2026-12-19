@@ -15,9 +15,6 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 pub const CHAT_LIST_WINDOW_INITIAL_ROWS: usize = 50;
 pub const CHAT_LIST_WINDOW_MAX_ROWS: usize = 200;
-// Receiver::len includes messages already overwritten after lag. Bound drain
-// attempts even when a paused consumer missed millions of invalidations.
-const INVALIDATION_DRAIN_LIMIT: usize = 1024;
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum ChatListWindowError {
@@ -514,22 +511,12 @@ impl Sources {
             || chat_list_event_route(event).is_some_and(|(account, _)| account == reader.account_id)
     }
     fn drain(&mut self) {
-        for _ in 0..self.drafts.len().min(INVALIDATION_DRAIN_LIMIT) {
-            let _ = self.drafts.try_recv();
-        }
-        for _ in 0..self.avatars.len().min(INVALIDATION_DRAIN_LIMIT) {
-            let _ = self.avatars.try_recv();
-        }
+        super::drain_window_invalidations(&mut self.drafts);
+        super::drain_window_invalidations(&mut self.avatars);
         // Drain only the bounded queued prefix. Events arriving during a read stay queued.
-        for _ in 0..self.events.len().min(INVALIDATION_DRAIN_LIMIT) {
-            let _ = self.events.try_recv();
-        }
-        for _ in 0..self.presentation.len().min(INVALIDATION_DRAIN_LIMIT) {
-            let _ = self.presentation.try_recv();
-        }
-        for _ in 0..self.profiles.len().min(INVALIDATION_DRAIN_LIMIT) {
-            let _ = self.profiles.try_recv();
-        }
+        super::drain_window_invalidations(&mut self.events);
+        super::drain_window_invalidations(&mut self.presentation);
+        super::drain_window_invalidations(&mut self.profiles);
     }
     async fn invalidated(
         &mut self,

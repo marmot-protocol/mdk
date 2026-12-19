@@ -55,6 +55,7 @@ pub struct AutomaticAttachmentRequest {
 #[derive(Clone, Default)]
 pub(super) struct Permissions(Arc<Mutex<HashMap<Vec<u8>, Permission>>>);
 
+#[derive(Default)]
 struct Permission {
     account_id: String,
     generation: Option<String>,
@@ -348,11 +349,7 @@ impl Permissions {
         let mut map = self.lock();
         let entry = map.entry(store.to_vec()).or_insert_with(|| Permission {
             account_id: account_id.to_owned(),
-            generation: None,
-            applied: false,
-            network_class: None,
-            legacy_override: None,
-            revocation_epoch: 0,
+            ..Default::default()
         });
         entry.revocation_epoch = entry.revocation_epoch.wrapping_add(1).max(1);
     }
@@ -460,6 +457,26 @@ impl AvatarPermissionLease {
         let network = effective_network_class_for(entry, self.mode);
         self.policy.remote_avatars.allows(network)
     }
+}
+
+fn refresh_avatar_policy(
+    shared: &super::RuntimeSharedServices,
+    app: &crate::MarmotApp,
+    storage: &SqliteAppStorage,
+    store: &[u8],
+    account: marmot_account::AccountSummary,
+    now: u64,
+) -> Result<(), AppError> {
+    let policy = storage.automatic_fetch_policy()?;
+    let filter = shared.attachment_permissions.avatar_work_filter(
+        store,
+        &account.account_id_hex,
+        &app.inner.config,
+        policy,
+    );
+    storage.sync_avatar_policy_holds(now, &filter)?;
+    notify_policy_change(shared, app, account.label);
+    Ok(())
 }
 
 /// Broadcast attachment and avatar wake/cancellation signals directly from a
@@ -573,17 +590,7 @@ impl MarmotAppRuntime {
             }
             let now = crate::unix_now_seconds();
             storage.app_storage().pause_automatic_attachments(now)?;
-            let fetch_policy = storage.app_storage().automatic_fetch_policy()?;
-            let avatar_filter = shared.attachment_permissions.avatar_work_filter(
-                &store,
-                &account.account_id_hex,
-                &app.inner.config,
-                fetch_policy,
-            );
-            storage
-                .app_storage()
-                .sync_avatar_policy_holds(now, &avatar_filter)?;
-            notify_policy_change(&shared, &app, account.label);
+            refresh_avatar_policy(&shared, &app, &storage.app_storage(), &store, account, now)?;
             Ok(generation)
         })
         .await
@@ -606,7 +613,7 @@ impl MarmotAppRuntime {
             if account.signed_out {
                 return Ok(false);
             }
-            let applied = {
+            {
                 let mut map = shared.attachment_permissions.lock();
                 let Some(p) = map.get_mut(&store) else {
                     return Ok(false);
@@ -617,22 +624,16 @@ impl MarmotAppRuntime {
                 p.network_class = Some(network_class);
                 p.legacy_override = None;
                 p.applied = true;
-                true
-            };
-            if applied {
-                let fetch_policy = storage.app_storage().automatic_fetch_policy()?;
-                let avatar_filter = shared.attachment_permissions.avatar_work_filter(
-                    &store,
-                    &account.account_id_hex,
-                    &app.inner.config,
-                    fetch_policy,
-                );
-                storage
-                    .app_storage()
-                    .sync_avatar_policy_holds(crate::unix_now_seconds(), &avatar_filter)?;
-                notify_policy_change(&shared, &app, account.label);
             }
-            Ok(applied)
+            refresh_avatar_policy(
+                &shared,
+                &app,
+                &storage.app_storage(),
+                &store,
+                account,
+                crate::unix_now_seconds(),
+            )?;
+            Ok(true)
         })
         .await
     }
@@ -677,17 +678,7 @@ impl MarmotAppRuntime {
                         .note_policy_revocation(&store, &account.account_id_hex);
                     storage.app_storage().pause_automatic_attachments(now)?;
                 }
-                let fetch_policy = storage.app_storage().automatic_fetch_policy()?;
-                let avatar_filter = shared.attachment_permissions.avatar_work_filter(
-                    &store,
-                    &account.account_id_hex,
-                    &app.inner.config,
-                    fetch_policy,
-                );
-                storage
-                    .app_storage()
-                    .sync_avatar_policy_holds(now, &avatar_filter)?;
-                notify_policy_change(&shared, &app, account.label);
+                refresh_avatar_policy(&shared, &app, &storage.app_storage(), &store, account, now)?;
             }
             Ok(changed)
         })
@@ -710,17 +701,7 @@ impl MarmotAppRuntime {
                     .attachment_permissions
                     .note_policy_revocation(&store, &account.account_id_hex);
                 storage.app_storage().pause_automatic_attachments(now)?;
-                let fetch_policy = storage.app_storage().automatic_fetch_policy()?;
-                let avatar_filter = shared.attachment_permissions.avatar_work_filter(
-                    &store,
-                    &account.account_id_hex,
-                    &app.inner.config,
-                    fetch_policy,
-                );
-                storage
-                    .app_storage()
-                    .sync_avatar_policy_holds(now, &avatar_filter)?;
-                notify_policy_change(&shared, &app, account.label);
+                refresh_avatar_policy(&shared, &app, &storage.app_storage(), &store, account, now)?;
             }
             Ok(changed)
         })

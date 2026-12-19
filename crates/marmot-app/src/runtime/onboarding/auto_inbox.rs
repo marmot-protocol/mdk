@@ -76,6 +76,35 @@ pub(super) fn auto_inbox_discovery_complete(
 }
 
 impl AccountSetup<'_> {
+    fn pause_inbox_on_error(
+        &self,
+        c: &mut OnboardingCheckpoint,
+        error: &AppError,
+    ) -> Result<bool, AppError> {
+        set_operation_error(c, OnboardingStep::InboxRelays, error);
+        self.save_onboarding(c)?;
+        Ok(false)
+    }
+
+    fn pause_for_missing_inbox(&self, c: &mut OnboardingCheckpoint) -> Result<bool, AppError> {
+        c.set(
+            OnboardingStep::InboxRelays,
+            OnboardingStatus::NeedsInput,
+            vec![missing_record_finding()],
+        );
+        self.save_onboarding(c)?;
+        Ok(false)
+    }
+
+    fn save_checking_inbox(&self, c: &mut OnboardingCheckpoint) -> Result<(), AppError> {
+        c.set(
+            OnboardingStep::InboxRelays,
+            OnboardingStatus::Checking,
+            Vec::new(),
+        );
+        self.save_onboarding(c)
+    }
+
     /// First policy-allowed, non-onion recommended inbox relay from
     /// `options.defaults_for(OnboardingStep::InboxRelays)`.
     pub(super) fn recommended_inbox_relay(&self, c: &OnboardingCheckpoint) -> Option<String> {
@@ -208,9 +237,7 @@ impl AccountSetup<'_> {
         let signer = match self.app().account_signer_for_summary(&account) {
             Ok(signer) => signer.as_nostr_signer(),
             Err(error) => {
-                set_operation_error(c, OnboardingStep::InboxRelays, &error);
-                self.save_onboarding(c)?;
-                return Ok(false);
+                return self.pause_inbox_on_error(c, &error);
             }
         };
         self.require_live_onboarding_attempt(c)?;
@@ -247,19 +274,11 @@ impl AccountSetup<'_> {
                 self.require_live_onboarding_attempt(c)?;
                 c.auto_inbox = None;
                 c.auto_inbox_declined = true;
-                c.set(
-                    OnboardingStep::InboxRelays,
-                    OnboardingStatus::NeedsInput,
-                    vec![missing_record_finding()],
-                );
-                self.save_onboarding(c)?;
-                return Ok(false);
+                return self.pause_for_missing_inbox(c);
             }
             Err(error) => {
                 self.require_live_onboarding_attempt(c)?;
-                set_operation_error(c, OnboardingStep::InboxRelays, &error);
-                self.save_onboarding(c)?;
-                return Ok(false);
+                return self.pause_inbox_on_error(c, &error);
             }
         };
         c.auto_inbox = Some(PendingAutoInbox {
@@ -268,13 +287,9 @@ impl AccountSetup<'_> {
             phase: PendingAutoInboxPhase::Signed { event },
             may_have_published: Some(false),
         });
-        c.set(
-            OnboardingStep::InboxRelays,
-            OnboardingStatus::Checking,
-            Vec::new(),
-        );
+
         // Durable checkpoint of exact signed bytes before any network send.
-        self.save_onboarding(c)?;
+        self.save_checking_inbox(c)?;
         // Local signing ran synchronously after complete discovery; external
         // signing is asynchronous and requires one pre-send freshness check.
         self.drive_pending_auto_inbox(c, !account.external_signing)
@@ -307,9 +322,7 @@ impl AccountSetup<'_> {
             let signer = match self.app().account_signer_for_summary(&account) {
                 Ok(signer) => signer.as_nostr_signer(),
                 Err(error) => {
-                    set_operation_error(c, OnboardingStep::InboxRelays, &error);
-                    self.save_onboarding(c)?;
-                    return Ok(false);
+                    return self.pause_inbox_on_error(c, &error);
                 }
             };
 
@@ -349,13 +362,7 @@ impl AccountSetup<'_> {
                             // Recommended defaults changed (e.g. policy retired the
                             // pre-signed relay); abort instead of sending stale bytes.
                             c.auto_inbox = None;
-                            c.set(
-                                OnboardingStep::InboxRelays,
-                                OnboardingStatus::NeedsInput,
-                                vec![missing_record_finding()],
-                            );
-                            self.save_onboarding(c)?;
-                            return Ok(false);
+                            return self.pause_for_missing_inbox(c);
                         }
                         StepCheckOutcome::Checked {
                             status: OnboardingStatus::RetryableFailure,
@@ -401,15 +408,11 @@ impl AccountSetup<'_> {
                     phase: PendingAutoInboxPhase::Sending { event },
                     may_have_published: Some(true),
                 });
-                c.set(
-                    OnboardingStep::InboxRelays,
-                    OnboardingStatus::Checking,
-                    Vec::new(),
-                );
+
                 // Persist `Sending` and in-flight exposure immediately before
                 // invoking the publisher so a crash mid-send stays conservative
                 // and retries republish these exact signed bytes.
-                self.save_onboarding(c)?;
+                self.save_checking_inbox(c)?;
             } else if let Some(pending) = c.auto_inbox.as_mut()
                 && pending.may_have_published != Some(true)
             {
@@ -471,9 +474,7 @@ impl AccountSetup<'_> {
                                 AppError::ExternalSignerUnavailable(_)
                                     | AppError::ExternalSignerRejected
                             ) {
-                                set_operation_error(c, OnboardingStep::InboxRelays, &app_error);
-                                self.save_onboarding(c)?;
-                                return Ok(false);
+                                return self.pause_inbox_on_error(c, &app_error);
                             }
                             Vec::new()
                         }
@@ -522,15 +523,11 @@ impl AccountSetup<'_> {
                 },
                 may_have_published: Some(true),
             });
-            c.set(
-                OnboardingStep::InboxRelays,
-                OnboardingStatus::Checking,
-                Vec::new(),
-            );
+
             // Checkpoint publication acceptance BEFORE fallible directory
             // ingestion and kind-1059 route verification so an ingestion error
             // or crash after relay ACK never republishes or loses the receipt.
-            self.save_onboarding(c)?;
+            self.save_checking_inbox(c)?;
         }
 
         // Phase 3: Verifying -> idempotently ingest accepted event into the
@@ -604,13 +601,7 @@ impl AccountSetup<'_> {
                 StepCheckOutcome::CreateMissingInbox(_) => {
                     // `seen_signed_inbox_list` is already true, so this arm is
                     // unreachable; fail closed to manual selection.
-                    c.set(
-                        OnboardingStep::InboxRelays,
-                        OnboardingStatus::NeedsInput,
-                        vec![missing_record_finding()],
-                    );
-                    self.save_onboarding(c)?;
-                    return Ok(false);
+                    return self.pause_for_missing_inbox(c);
                 }
             }
         }
