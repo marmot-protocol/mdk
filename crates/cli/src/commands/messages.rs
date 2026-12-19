@@ -1598,7 +1598,7 @@ mod tests {
     /// under the same token: one message, and the same answer both times.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_send_repeated_under_its_client_token_is_one_message() {
-        let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
         let home = tempfile::tempdir().unwrap();
         let account_home = AccountHome::open(home.path());
         let alice = account_home.create_account("alice").unwrap().account_id_hex;
@@ -1740,7 +1740,7 @@ mod tests {
         assert_eq!(message_text_from_stdin("kept\n\n".into()), "kept\n");
         assert_eq!(message_text_from_stdin(" as is ".into()), " as is ");
 
-        let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
         let home = tempfile::tempdir().unwrap();
         let account_home = AccountHome::open(home.path());
         let alice = account_home.create_account("alice").unwrap().account_id_hex;

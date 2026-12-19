@@ -5461,6 +5461,84 @@ fn subscriptions_reach_an_account_stored_under_a_label() {
 }
 
 #[test]
+fn daemon_forwarded_send_supports_text_stdin_and_client_token() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let socket = home.path().join("dev").join("wnd.sock");
+    let alice = create_account(home.path());
+    let created_group = run_json(
+        home.path(),
+        &["--account", &alice, "groups", "create", "stdin-token"],
+    );
+    let group_id = created_group["group_id"].as_str().expect("group id");
+
+    let daemon = DaemonGuard::start(&socket, |wnd| {
+        wnd.arg("--home")
+            .arg(home.path())
+            .arg("--discovery-relays")
+            .arg(test_relay_url())
+            .arg("--default-account-relays")
+            .arg(test_relay_url())
+            .arg("--secret-store")
+            .arg("file")
+            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
+            .env("WN_DEV_SETTLEMENT_QUIESCENCE_MS", "0")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+    });
+
+    let body = "--reply-to=literal --client-token=literal\nsecond line";
+    let send_args = [
+        "--account",
+        &alice,
+        "messages",
+        "send",
+        "--text-stdin",
+        "--group",
+        group_id,
+        "--client-token",
+        "daemon-tok-1",
+    ];
+    let first = run_json_with_stdin(home.path(), &send_args, &format!("{body}\n"));
+    assert_eq!(first["status"], "completed");
+    assert_eq!(first["client_token"], "daemon-tok-1");
+    assert_eq!(
+        first["message_ids"],
+        serde_json::json!([first["message_id"]])
+    );
+
+    let repeated = run_json_with_stdin(home.path(), &send_args, &format!("{body}\n"));
+    assert_eq!(repeated, first);
+
+    let status = run_json(
+        home.path(),
+        &[
+            "--account",
+            &alice,
+            "messages",
+            "send-status",
+            group_id,
+            "daemon-tok-1",
+        ],
+    );
+    assert_eq!(status["status"], "completed");
+    assert_eq!(status["message_id"], first["message_id"]);
+
+    let listed = run_json(
+        home.path(),
+        &["--account", &alice, "messages", "list", group_id],
+    );
+    let texts: Vec<&str> = listed["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .filter_map(|m| m["plaintext"].as_str())
+        .collect();
+    assert_eq!(texts, [body]);
+
+    daemon.stop();
+}
+
+#[test]
 fn notifications_subscribe_streams_runtime_notifications_from_daemon() {
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");

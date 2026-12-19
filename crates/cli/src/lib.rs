@@ -552,11 +552,24 @@ fn read_message_text_for_cli(cli: &mut Cli) -> Result<(), WnError> {
         return Ok(());
     };
     if let MessageCommand::Send {
+        group_flag,
         text_stdin: true,
         stdin_text,
+        args,
         ..
     } = command
     {
+        let has_extra_text = if group_flag.is_some() {
+            !args.is_empty()
+        } else {
+            if args.is_empty() {
+                return Err(WnError::MissingGroupId);
+            }
+            args.len() > 1
+        };
+        if has_extra_text {
+            return Err(WnError::TextStdinWithMessageText);
+        }
         let mut read = String::new();
         std::io::stdin().read_to_string(&mut read)?;
         *stdin_text = Some(commands::messages::message_text_from_stdin(read));
@@ -2309,6 +2322,39 @@ mod tests {
             client_token(&[&send[..], &["hi", "--client-token", "alert-1"]].concat());
         assert_eq!(token, None);
         assert_eq!(args, ["hi", "--client-token", "alert-1"]);
+    }
+
+    #[test]
+    fn text_stdin_rejects_missing_group_or_extra_text_before_reading_stdin() {
+        let mut missing_group =
+            Cli::try_parse_from(["wn", "messages", "send", "--text-stdin"]).expect("parse");
+        let err = super::read_message_text_for_cli(&mut missing_group).unwrap_err();
+        assert_eq!(super::wn_error_json(&err)["code"], "missing_group_id");
+
+        let mut extra_with_flag = Cli::try_parse_from([
+            "wn",
+            "messages",
+            "send",
+            "--text-stdin",
+            "--group",
+            "GROUP",
+            "extra",
+        ])
+        .expect("parse");
+        let err = super::read_message_text_for_cli(&mut extra_with_flag).unwrap_err();
+        assert_eq!(
+            super::wn_error_json(&err)["code"],
+            "text_stdin_with_message_text"
+        );
+
+        let mut extra_positional =
+            Cli::try_parse_from(["wn", "messages", "send", "--text-stdin", "GROUP", "extra"])
+                .expect("parse");
+        let err = super::read_message_text_for_cli(&mut extra_positional).unwrap_err();
+        assert_eq!(
+            super::wn_error_json(&err)["code"],
+            "text_stdin_with_message_text"
+        );
     }
 
     #[test]
