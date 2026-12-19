@@ -3532,33 +3532,23 @@ fn relay_health_check_probes_one_shot_and_through_daemon() {
     wait_for_daemon_worker_startup(home.path(), &socket_str, &account_id);
 
     // Wait for the daemon worker's own startup inbox check to finish before issuing `--check`.
-    let deadline = Instant::now() + POLL_TIMEOUT;
-    loop {
-        let current = run_json(
-            home.path(),
-            &[
-                "--socket",
-                &socket_str,
-                "--account",
-                &account_id,
-                "relays",
-                "health",
-            ],
-        );
-        let still_checking = current["rows"]
-            .as_array()
-            .expect("rows")
-            .iter()
-            .any(|row| row["checking"] == true);
-        if !still_checking {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "daemon startup relay check did not settle: {current}"
-        );
-        std::thread::sleep(POLL_INTERVAL);
-    }
+    poll_json_without_relay_until(
+        home.path(),
+        &[
+            "--socket",
+            &socket_str,
+            "--account",
+            &account_id,
+            "relays",
+            "health",
+        ],
+        POLL_TIMEOUT,
+        |current| {
+            current["rows"]
+                .as_array()
+                .is_some_and(|rows| !rows.iter().any(|row| row["checking"] == true))
+        },
+    );
 
     let daemon_checked = run_json(
         home.path(),
@@ -3613,24 +3603,28 @@ fn daemon_relay_health_check_reports_relay_check_running_while_probe_in_flight()
     // A silent TCP listener accepts connections and holds them open so the
     // daemon worker's inbox probe remains in flight long enough to assert
     // `checking: true` and `AppError::RelayCheckRunning`.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind holding listener");
-    listener
-        .set_nonblocking(true)
-        .expect("nonblocking holding listener");
+    let holder_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("holding listener runtime");
+    let listener = holder_runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .expect("bind holding listener");
     let holder_url = format!(
         "ws://{}",
         listener.local_addr().expect("holding listener addr")
     );
-    let (stop_tx, stop_rx) = std_mpsc::channel::<()>();
-    let holder_thread = std::thread::spawn(move || {
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder_task = holder_runtime.spawn(async move {
         let mut held = Vec::new();
-        while stop_rx.try_recv().is_err() {
-            match listener.accept() {
-                Ok((stream, _)) => held.push(stream),
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break,
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => held.push(stream),
+                    Err(_) => break,
+                },
             }
         }
         drop(held);
@@ -3667,33 +3661,24 @@ fn daemon_relay_health_check_reports_relay_check_running_while_probe_in_flight()
     start_daemon_on_relay(home.path(), &socket, relay.url());
 
     // Wait until the daemon reports the holding inbox relay as actively checking.
-    let deadline = Instant::now() + POLL_TIMEOUT;
-    loop {
-        let snapshot = run_json(
-            home.path(),
-            &[
-                "--socket",
-                &socket_str,
-                "--account",
-                &account_id,
-                "relays",
-                "health",
-            ],
-        );
-        let checking = snapshot["rows"]
-            .as_array()
-            .expect("rows")
-            .iter()
-            .any(|row| row["url"] == holder_url && row["checking"] == true);
-        if checking {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "daemon never reported holding relay as checking: {snapshot}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    poll_json_without_relay_until(
+        home.path(),
+        &[
+            "--socket",
+            &socket_str,
+            "--account",
+            &account_id,
+            "relays",
+            "health",
+        ],
+        POLL_TIMEOUT,
+        |snapshot| {
+            snapshot["rows"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row["url"] == holder_url && row["checking"] == true)
+            })
+        },
+    );
 
     let err = run_json_error(
         home.path(),
@@ -3713,7 +3698,9 @@ fn daemon_relay_health_check_reports_relay_check_running_while_probe_in_flight()
 
     stop_daemon_cleanly(&socket);
     let _ = stop_tx.send(());
-    holder_thread.join().expect("join holding listener thread");
+    holder_runtime
+        .block_on(holder_task)
+        .expect("join holding listener task");
 }
 
 #[test]
