@@ -160,7 +160,7 @@ impl AppClient {
         group_id: &GroupId,
         scan: GroupPqKeyScan,
     ) -> Result<(), AppError> {
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         // A copy that ended here keeps no conflicts: its leaves never change
         // again, and an invite to it can no longer be accepted.
         if self.pq_key_group_ended(group_id) {
@@ -201,7 +201,7 @@ impl AppClient {
             return;
         }
         let result = (|| -> Result<bool, AppError> {
-            let storage = self.app.account_storage(&self.state.label)?.app_storage();
+            let storage = self.app_storage()?;
             let mut changed = false;
             for group_hex in storage.pq_key_scanned_groups()? {
                 let Ok(bytes) = hex::decode(&group_hex) else {
@@ -254,7 +254,7 @@ impl AppClient {
         if peers.is_empty() {
             return Ok(false);
         }
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         let (accepted, changed) = storage.check_key_package_pq_keys(&peers, unix_now_seconds())?;
         self.peer_pq_key_alerts_changed |= changed;
         let mut verdicts = accepted.into_iter();
@@ -305,7 +305,7 @@ impl AppClient {
             .ensure_group_hydrated(group_id)
             .map_err(AppError::from)?;
         let leaves = self.peer_pq_leaves(group_id)?;
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         if storage.pq_key_conflicts(&leaves)?.is_empty() {
             return Ok(());
         }
@@ -317,13 +317,13 @@ impl AppClient {
     /// Fails when the leaves cannot be read, so nothing accepts unchecked.
     pub(crate) fn has_peer_pq_key_conflicts(&self, group_id: &GroupId) -> Result<bool, AppError> {
         let leaves = self.peer_pq_leaves(group_id)?;
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         Ok(!storage.pq_key_conflicts(&leaves)?.is_empty())
     }
 
     /// The peer key alerts the user has not dismissed, the earliest first.
     pub(crate) fn peer_pq_key_alerts(&self) -> Result<Vec<PeerPqKeyAlert>, AppError> {
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         Ok(storage
             .peer_pq_key_alerts()?
             .into_iter()
@@ -355,7 +355,7 @@ impl AppClient {
     ) -> Result<(), AppError> {
         let observed = parse_key_hash(observed_pq_key_hash_hex)?;
         let account = crate::ids::account_id_hex_from_ref(account_id_hex)?;
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         if storage.confirm_peer_pq_key(&account, observed, unix_now_seconds())? {
             self.peer_pq_key_alerts_changed = true;
         }
@@ -373,7 +373,7 @@ impl AppClient {
     ) -> Result<(), AppError> {
         let observed = parse_key_hash(observed_pq_key_hash_hex)?;
         let account = crate::ids::account_id_hex_from_ref(account_id_hex)?;
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         if storage.dismiss_peer_pq_key_alert(&account, observed, unix_now_seconds())? {
             self.peer_pq_key_alerts_changed = true;
         }
