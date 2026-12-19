@@ -678,9 +678,7 @@ impl MarmotApp {
     ///
     /// Re-enable only after `sonar-stickers` accepts a caller-supplied fetch
     /// that this runtime can pin the same way as Blossom and profile-image
-    /// downloads. External-signer accounts remain unsupported for that future
-    /// path: Blossom would otherwise require one authorization signature per
-    /// asset.
+    /// downloads.
     pub async fn import_signal_sticker_pack(
         &self,
         _account_ref: &str,
