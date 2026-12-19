@@ -1053,6 +1053,40 @@ mod tests {
     use super::*;
     use crate::SqliteAccountStorage;
 
+    fn version(id: &str, created_at: u64) -> StoredStickerPackVersion {
+        StoredStickerPackVersion {
+            event_id_hex: id.repeat(32),
+            created_at,
+        }
+    }
+
+    fn enqueue(store: &SqliteAppStorage, coordinate: &str, installed: bool, at: u64) {
+        store
+            .enqueue_sticker_install_operation(coordinate, installed, at)
+            .unwrap();
+    }
+
+    fn asset_for(
+        store: &SqliteAppStorage,
+        coordinate: &str,
+        shortcode: &str,
+        hash: &str,
+    ) -> Option<StoredSticker> {
+        store.sticker_for_ref(coordinate, shortcode, hash).unwrap()
+    }
+
+    fn history_rows(store: &SqliteAppStorage, coordinate: &str) -> i64 {
+        store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM app_sticker_assets WHERE pack_coordinate = ?1",
+                rusqlite::params![coordinate],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
     fn sticker(shortcode: &str, hash: &str) -> StoredSticker {
         StoredSticker {
             shortcode: shortcode.to_owned(),
@@ -1170,18 +1204,8 @@ mod tests {
             "pack with reused image hash must store successfully"
         );
 
-        assert!(
-            store
-                .sticker_for_ref(&pack.coordinate, "wave", &shared_hash)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            store
-                .sticker_for_ref(&pack.coordinate, "dance", &shared_hash)
-                .unwrap()
-                .is_some()
-        );
+        assert!(asset_for(&store, &pack.coordinate, "wave", &shared_hash).is_some());
+        assert!(asset_for(&store, &pack.coordinate, "dance", &shared_hash).is_some());
     }
 
     #[test]
@@ -1189,9 +1213,7 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
         let installed = pack(&"11".repeat(32), 1, &"aa".repeat(32));
         assert!(store.replace_sticker_pack_if_newer(&installed).unwrap());
-        store
-            .enqueue_sticker_install_operation(&installed.coordinate, true, 1)
-            .unwrap();
+        enqueue(&store, &installed.coordinate, true, 1);
         for index in 2..6 {
             let mut extra = pack(
                 &format!("{index:02x}").repeat(32),
@@ -1206,8 +1228,8 @@ mod tests {
         // the next one's only reference was deleted, which releases it.
         let referenced = format!("30031:{}:pack-2", "bb".repeat(32));
         let withdrawn = format!("30031:{}:pack-3", "bb".repeat(32));
-        record_sticker_message(&store, "kept", &referenced, false);
-        record_sticker_message(&store, "gone", &withdrawn, true);
+        record_sticker_message(&store, "kept", &referenced, &"aa".repeat(32), false);
+        record_sticker_message(&store, "gone", &withdrawn, &"aa".repeat(32), true);
 
         let removed = store.prune_uninstalled_sticker_discovery(2, "").unwrap();
         assert_eq!(removed, 3);
@@ -1224,6 +1246,7 @@ mod tests {
         store: &SqliteAppStorage,
         message_id: &str,
         coordinate: &str,
+        hash: &str,
         deleted: bool,
     ) {
         store
@@ -1236,13 +1259,7 @@ mod tests {
                  ) VALUES ('group', ?1, 'received', 'alice', '', 9, ?2, 1, 1, '{}', ?3)",
                 rusqlite::params![
                     message_id,
-                    serde_json::to_string(&vec![vec![
-                        "sticker",
-                        coordinate,
-                        "wave",
-                        "aa".repeat(32).as_str(),
-                    ]])
-                    .unwrap(),
+                    serde_json::to_string(&[["sticker", coordinate, "wave", hash]]).unwrap(),
                     i64::from(deleted),
                 ],
             )
@@ -1309,17 +1326,9 @@ mod tests {
 
         let older = pack(&"00".repeat(32), 9, &hash_b);
         assert!(!store.replace_sticker_pack_if_newer(&older).unwrap());
+        assert!(asset_for(&store, &first.coordinate, "wave", &hash_a).is_some());
         assert!(
-            store
-                .sticker_for_ref(&first.coordinate, "wave", &hash_a)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            store
-                .sticker_for_ref(&first.coordinate, "wave", &hash_b)
-                .unwrap()
-                .is_some(),
+            asset_for(&store, &first.coordinate, "wave", &hash_b).is_some(),
             "a losing historical version must still resolve its exact asset"
         );
         let current = store.sticker_pack(&first.coordinate).unwrap().unwrap();
@@ -1329,19 +1338,12 @@ mod tests {
         let tie_winner = pack(&"aa".repeat(32), 10, &hash_b);
         assert!(store.replace_sticker_pack_if_newer(&tie_winner).unwrap());
         assert_eq!(
-            store
-                .sticker_for_ref(&first.coordinate, "wave", &hash_a)
-                .unwrap()
+            asset_for(&store, &first.coordinate, "wave", &hash_a)
                 .unwrap()
                 .sha256,
             hash_a
         );
-        assert!(
-            store
-                .sticker_for_ref(&first.coordinate, "wave", &hash_b)
-                .unwrap()
-                .is_some()
-        );
+        assert!(asset_for(&store, &first.coordinate, "wave", &hash_b).is_some());
 
         // A winner that fails while rewriting the pack's items leaves the
         // stored pack and its assets exactly as they were.
@@ -1364,10 +1366,7 @@ mod tests {
         );
         for shortcode in ["wave", "cover"] {
             assert!(
-                store
-                    .sticker_for_ref(&first.coordinate, shortcode, &hash_c)
-                    .unwrap()
-                    .is_none(),
+                asset_for(&store, &first.coordinate, shortcode, &hash_c).is_none(),
                 "the failed winner's {shortcode} asset must roll back"
             );
         }
@@ -1390,10 +1389,7 @@ mod tests {
         moved.stickers[0].emoji = None;
         assert!(store.replace_sticker_pack_if_newer(&moved).unwrap());
         assert_eq!(
-            store
-                .sticker_for_ref(&first.coordinate, "wave", &hash_a)
-                .unwrap()
-                .unwrap(),
+            asset_for(&store, &first.coordinate, "wave", &hash_a).unwrap(),
             moved.stickers[0]
         );
         assert_eq!(
@@ -1405,10 +1401,7 @@ mod tests {
         for losing in [&first, &older] {
             assert!(!store.replace_sticker_pack_if_newer(losing).unwrap());
             assert_eq!(
-                store
-                    .sticker_for_ref(&first.coordinate, "wave", &hash_a)
-                    .unwrap()
-                    .unwrap(),
+                asset_for(&store, &first.coordinate, "wave", &hash_a).unwrap(),
                 moved.stickers[0]
             );
             assert_eq!(
@@ -1421,17 +1414,11 @@ mod tests {
         assert!(store.replace_sticker_pack_if_newer(&changed).unwrap());
         assert!(!store.replace_sticker_pack_if_newer(&older).unwrap());
         assert_eq!(
-            store
-                .sticker_for_ref(&first.coordinate, "wave", &hash_a)
-                .unwrap()
-                .unwrap(),
+            asset_for(&store, &first.coordinate, "wave", &hash_a).unwrap(),
             moved.stickers[0]
         );
         assert_eq!(
-            store
-                .sticker_for_ref(&first.coordinate, "wave", &hash_b)
-                .unwrap()
-                .unwrap(),
+            asset_for(&store, &first.coordinate, "wave", &hash_b).unwrap(),
             changed.stickers[0]
         );
         assert_eq!(
@@ -1454,18 +1441,12 @@ mod tests {
         moved.stickers[0].url = "https://example.com/moved.webp".to_owned();
         assert!(store.replace_sticker_pack_if_newer(&moved).unwrap());
         assert_eq!(
-            store
-                .sticker_for_ref(&first.coordinate, "cover", &hash)
-                .unwrap()
-                .unwrap(),
+            asset_for(&store, &first.coordinate, "cover", &hash).unwrap(),
             moved.stickers[0]
         );
         assert!(!store.replace_sticker_pack_if_newer(&first).unwrap());
         assert_eq!(
-            store
-                .sticker_for_ref(&first.coordinate, "cover", &hash)
-                .unwrap()
-                .unwrap(),
+            asset_for(&store, &first.coordinate, "cover", &hash).unwrap(),
             moved.stickers[0]
         );
     }
@@ -1499,10 +1480,7 @@ mod tests {
 
         for asset in winner.stickers.iter().chain(winner.cover.iter()) {
             assert!(
-                store
-                    .sticker_for_ref(&coordinate, &asset.shortcode, &asset.sha256)
-                    .unwrap()
-                    .is_some(),
+                asset_for(&store, &coordinate, &asset.shortcode, &asset.sha256).is_some(),
                 "winning asset {} was evicted while trimming",
                 asset.shortcode
             );
@@ -1515,9 +1493,7 @@ mod tests {
         let stored_pack = pack(&"bb".repeat(32), 10, &"11".repeat(32));
         store.replace_sticker_pack_if_newer(&stored_pack).unwrap();
 
-        store
-            .enqueue_sticker_install_operation(&stored_pack.coordinate, true, 11)
-            .unwrap();
+        enqueue(&store, &stored_pack.coordinate, true, 11);
         assert_eq!(
             store
                 .sticker_packs(true, None, 100)
@@ -1528,9 +1504,7 @@ mod tests {
             vec![stored_pack.coordinate.clone()]
         );
 
-        store
-            .enqueue_sticker_install_operation(&stored_pack.coordinate, false, 12)
-            .unwrap();
+        enqueue(&store, &stored_pack.coordinate, false, 12);
         assert!(store.sticker_packs(true, None, 100).unwrap().is_empty());
     }
 
@@ -1564,29 +1538,18 @@ mod tests {
     #[test]
     fn stale_outbox_commit_cannot_clear_operations_rebased_over_newer_remote() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        let base = StoredStickerPackVersion {
-            event_id_hex: "cc".repeat(32),
-            created_at: 5,
-        };
+        let base = version("cc", 5);
         store
             .replace_installed_sticker_packs_if_newer(&base, &["pack-a".to_owned()])
             .unwrap();
-        store
-            .enqueue_sticker_install_operation("pack-b", true, 6)
-            .unwrap();
+        enqueue(&store, "pack-b", true, 6);
 
-        let remote = StoredStickerPackVersion {
-            event_id_hex: "dd".repeat(32),
-            created_at: 8,
-        };
+        let remote = version("dd", 8);
         store
             .replace_installed_sticker_packs_if_newer(&remote, &["pack-c".to_owned()])
             .unwrap();
 
-        let stale_outbox = StoredStickerPackVersion {
-            event_id_hex: "ee".repeat(32),
-            created_at: 7,
-        };
+        let stale_outbox = version("ee", 7);
         assert!(
             !store
                 .commit_installed_sticker_publication(
@@ -1606,36 +1569,19 @@ mod tests {
     fn winning_commit_clears_only_the_operations_its_list_represents() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
         store
-            .replace_installed_sticker_packs_if_newer(
-                &StoredStickerPackVersion {
-                    event_id_hex: "cc".repeat(32),
-                    created_at: 5,
-                },
-                &["pack-d".to_owned()],
-            )
+            .replace_installed_sticker_packs_if_newer(&version("cc", 5), &["pack-d".to_owned()])
             .unwrap();
         // Represented by the committed list [pack-a]: install a, uninstall c.
-        store
-            .enqueue_sticker_install_operation("pack-a", true, 6)
-            .unwrap();
-        store
-            .enqueue_sticker_install_operation("pack-c", false, 6)
-            .unwrap();
+        enqueue(&store, "pack-a", true, 6);
+        enqueue(&store, "pack-c", false, 6);
         // Not represented: install b is missing, uninstall d is contradicted.
-        store
-            .enqueue_sticker_install_operation("pack-b", true, 7)
-            .unwrap();
-        store
-            .enqueue_sticker_install_operation("pack-d", false, 7)
-            .unwrap();
+        enqueue(&store, "pack-b", true, 7);
+        enqueue(&store, "pack-d", false, 7);
 
         assert!(
             store
                 .commit_installed_sticker_publication(
-                    &StoredStickerPackVersion {
-                        event_id_hex: "dd".repeat(32),
-                        created_at: 8,
-                    },
+                    &version("dd", 8),
                     &["pack-a".to_owned(), "pack-d".to_owned()],
                 )
                 .unwrap()
@@ -1664,30 +1610,16 @@ mod tests {
             .map(|index| format!("pack-{index}"))
             .collect::<Vec<_>>();
         store
-            .replace_installed_sticker_packs_if_newer(
-                &StoredStickerPackVersion {
-                    event_id_hex: "cc".repeat(32),
-                    created_at: 5,
-                },
-                &initial,
-            )
+            .replace_installed_sticker_packs_if_newer(&version("cc", 5), &initial)
             .unwrap();
-        store
-            .enqueue_sticker_install_operation("local-pack", true, 6)
-            .unwrap();
+        enqueue(&store, "local-pack", true, 6);
         assert_eq!(store.desired_installed_sticker_packs().unwrap().len(), 100);
 
         let remote = (0..100)
             .map(|index| format!("remote-pack-{index}"))
             .collect::<Vec<_>>();
         store
-            .replace_installed_sticker_packs_if_newer(
-                &StoredStickerPackVersion {
-                    event_id_hex: "dd".repeat(32),
-                    created_at: 7,
-                },
-                &remote,
-            )
+            .replace_installed_sticker_packs_if_newer(&version("dd", 7), &remote)
             .unwrap();
         assert_eq!(store.desired_installed_sticker_packs().unwrap().len(), 101);
 
@@ -1706,25 +1638,7 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
         let coordinate = pack(&"11".repeat(32), 1, &"aa".repeat(32)).coordinate;
         let referenced_hash = format!("{:064x}", 7);
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO message_timeline (
-                group_id_hex, message_id_hex, direction, sender, plaintext, kind,
-                tags_json, timeline_at, received_at, reactions_json, deleted
-             ) VALUES ('group', 'message', 'received', 'alice', '', 9, ?1, 1, 1, '{}', 0)",
-                rusqlite::params![
-                    serde_json::to_string(&vec![vec![
-                        "sticker",
-                        coordinate.as_str(),
-                        "wave",
-                        referenced_hash.as_str(),
-                    ]])
-                    .unwrap()
-                ],
-            )
-            .unwrap();
+        record_sticker_message(&store, "message", &coordinate, &referenced_hash, false);
         for index in 0..=MAX_STICKER_ASSET_HISTORY_ROWS {
             let mut winner = pack(
                 &format!("{index:064x}"),
@@ -1735,23 +1649,12 @@ mod tests {
             assert!(store.replace_sticker_pack_if_newer(&winner).unwrap());
         }
         assert_eq!(
-            store
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT COUNT(*) FROM app_sticker_assets WHERE pack_coordinate = ?1",
-                    rusqlite::params![coordinate],
-                    |row| row.get::<_, i64>(0),
-                )
-                .unwrap(),
+            history_rows(&store, &coordinate),
             MAX_STICKER_ASSET_HISTORY_ROWS,
             "winning replacements trim history to exactly the cap"
         );
         assert!(
-            store
-                .sticker_for_ref(&coordinate, "wave", &referenced_hash)
-                .unwrap()
-                .is_some(),
+            asset_for(&store, &coordinate, "wave", &referenced_hash).is_some(),
             "a retained message must keep its exact historical sticker asset"
         );
     }
@@ -1766,67 +1669,30 @@ mod tests {
             let older = pack(&format!("{index:064x}"), 10, &format!("{:064x}", index + 1));
             assert!(!store.replace_sticker_pack_if_newer(&older).unwrap());
         }
-        let history_rows = |store: &SqliteAppStorage| {
-            store
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT COUNT(*) FROM app_sticker_assets WHERE pack_coordinate = ?1",
-                    rusqlite::params![coordinate],
-                    |row| row.get::<_, i64>(0),
-                )
-                .unwrap()
-        };
-        assert_eq!(history_rows(&store), MAX_STICKER_ASSET_HISTORY_ROWS);
+        assert_eq!(
+            history_rows(&store, &coordinate),
+            MAX_STICKER_ASSET_HISTORY_ROWS
+        );
 
         // A retained message references a hash that no stored version holds.
         let referenced_hash = format!("{:064x}", 9_000);
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO message_timeline (
-                group_id_hex, message_id_hex, direction, sender, plaintext, kind,
-                tags_json, timeline_at, received_at, reactions_json, deleted
-             ) VALUES ('group', 'message', 'received', 'alice', '', 9, ?1, 1, 1, '{}', 0)",
-                rusqlite::params![
-                    serde_json::to_string(&vec![vec![
-                        "sticker",
-                        coordinate.as_str(),
-                        "wave",
-                        referenced_hash.as_str(),
-                    ]])
-                    .unwrap()
-                ],
-            )
-            .unwrap();
-        assert!(
-            store
-                .sticker_for_ref(&coordinate, "wave", &referenced_hash)
-                .unwrap()
-                .is_none()
-        );
+        record_sticker_message(&store, "message", &coordinate, &referenced_hash, false);
+        assert!(asset_for(&store, &coordinate, "wave", &referenced_hash).is_none());
 
         // Its authorizing pack event arrives late and loses NIP-01 ordering.
         let losing = pack(&"ee".repeat(32), 10, &referenced_hash);
         assert!(!store.replace_sticker_pack_if_newer(&losing).unwrap());
 
         assert!(
-            store
-                .sticker_for_ref(&coordinate, "wave", &referenced_hash)
-                .unwrap()
-                .is_some(),
+            asset_for(&store, &coordinate, "wave", &referenced_hash).is_some(),
             "a retained exact reference must land even when history is full"
         );
         assert!(
-            store
-                .sticker_for_ref(&coordinate, "cover", &referenced_hash)
-                .unwrap()
-                .is_none(),
+            asset_for(&store, &coordinate, "cover", &referenced_hash).is_none(),
             "unreferenced assets of a losing pack stay refused at the cap"
         );
         assert_eq!(
-            history_rows(&store),
+            history_rows(&store, &coordinate),
             MAX_STICKER_ASSET_HISTORY_ROWS,
             "the retained row replaces unreferenced history instead of growing it"
         );
@@ -1836,10 +1702,7 @@ mod tests {
         assert_eq!(stored.cover, current.cover);
         for sticker in current.stickers.iter().chain(current.cover.iter()) {
             assert!(
-                store
-                    .sticker_for_ref(&coordinate, &sticker.shortcode, &sticker.sha256)
-                    .unwrap()
-                    .is_some(),
+                asset_for(&store, &coordinate, &sticker.shortcode, &sticker.sha256).is_some(),
                 "current assets are never evicted for a losing event"
             );
         }
