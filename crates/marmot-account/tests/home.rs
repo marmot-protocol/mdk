@@ -4347,3 +4347,18 @@ fn account_home_reset_restores_the_marker_under_the_reimport_label() {
         0x00
     );
 }
+
+/// Cancelling a generated setup throws the key away, so nothing is left behind
+/// for it, even if the user revealed the nsec before cancelling.
+#[test]
+fn account_home_rollback_of_a_generated_setup_leaves_no_marker_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let account = home.create_nostr_account_for_setup().unwrap();
+    let _ = home.reveal_nsec(&account.label).unwrap();
+
+    home.rollback_account_setup::<AccountHomeError>(&account, || Ok(()))
+        .unwrap();
+
+    assert!(!home.account_dir(&account.account_id_hex).exists());
+}

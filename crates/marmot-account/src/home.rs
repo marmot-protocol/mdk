@@ -1295,17 +1295,23 @@ impl AccountHome {
             .key_security_byte(&account.label)
             .map_or(true, |byte| byte == 0x00);
         let removed = self.remove_account_locked(account.clone(), preserve_account_id_credential);
-        let restored = if was_weak
-            && (account.label == account.account_id_hex
-                || !path_present(&self.account_record_path(&account.account_id_hex))?)
-        {
-            write_private_json(
+        // A record that cannot be checked counts as occupied: skip the restore
+        // instead of writing into a directory that may belong to another account.
+        let reimport_slot_free = account.label == account.account_id_hex
+            || path_present(&self.account_record_path(&account.account_id_hex))
+                .is_ok_and(|present| !present);
+        let restored = if was_weak && reimport_slot_free {
+            let written = write_private_json(
                 self.account_dir(&account.account_id_hex)
                     .join(ACCOUNT_KEY_SECURITY_FILE),
                 &StoredKeySecurity {
                     key_security_byte: 0x00,
                 },
-            )
+            );
+            // The restore created a directory after the removal invalidated the
+            // account cache.
+            self.invalidate_accounts_cache();
+            written
         } else {
             Ok(())
         };
@@ -2145,8 +2151,17 @@ impl AccountHome {
 
         self.reconcile_pending_credential_cleanups_best_effort_locked();
         before_remove()?;
-        self.remove_account_keeping_key_security_locked(account, setup.reused_account_id_credential)
-            .map_err(E::from)
+        // A generated identity is discarded with its setup, so no reimport will
+        // ever read a marker for it. An import is retried, so its marker stays.
+        if setup.kind == AccountSetupKind::GeneratedIdentity {
+            self.remove_account_locked(account, setup.reused_account_id_credential)
+        } else {
+            self.remove_account_keeping_key_security_locked(
+                account,
+                setup.reused_account_id_credential,
+            )
+        }
+        .map_err(E::from)
     }
 
     /// Roll back an unpublished import, keeping any signing credential
