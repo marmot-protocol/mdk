@@ -102,12 +102,11 @@ async fn a_foreign_slot_publication_is_replaced_by_a_newer_one() {
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = DeletingKeyPackages::default();
-    let mut runtime = slot_runtime(
-        current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+    let mut runtime = open_slot(
+        dir.path().join("alice.sqlite"),
+        &key,
         publisher.clone(),
         &wall,
-        0,
-        &[KEY_ENDPOINT],
     );
     runtime.publish_fresh_key_package().await.unwrap();
     let published = slot_lifecycle(&runtime).authored_event_created_at.unwrap();
@@ -153,12 +152,11 @@ async fn a_foreign_publication_too_far_ahead_is_deleted_by_id_and_never_blocks_r
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = DeletingKeyPackages::default();
     let open = || {
-        slot_runtime(
-            current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+        open_slot(
+            dir.path().join("alice.sqlite"),
+            &key,
             publisher.clone(),
             &wall,
-            0,
-            &[KEY_ENDPOINT],
         )
     };
     let mut runtime = open();
@@ -231,12 +229,11 @@ async fn a_foreign_publication_this_device_can_no_longer_outrank_is_dropped() {
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = DeletingKeyPackages::default();
-    let mut runtime = slot_runtime(
-        current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+    let mut runtime = open_slot(
+        dir.path().join("alice.sqlite"),
+        &key,
         publisher.clone(),
         &wall,
-        0,
-        &[KEY_ENDPOINT],
     );
     runtime.publish_fresh_key_package().await.unwrap();
     runtime
@@ -265,12 +262,11 @@ async fn paused_or_withdrawn_slots_ignore_foreign_publications() {
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = DeletingKeyPackages::default();
-    let mut runtime = slot_runtime(
-        current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+    let mut runtime = open_slot(
+        dir.path().join("alice.sqlite"),
+        &key,
         publisher.clone(),
         &wall,
-        0,
-        &[KEY_ENDPOINT],
     );
     runtime.publish_fresh_key_package().await.unwrap();
 
@@ -301,12 +297,11 @@ async fn an_emptied_slot_is_refilled_at_most_once_a_day() {
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = DeletingKeyPackages::default();
     let open = || {
-        slot_runtime(
-            current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+        open_slot(
+            dir.path().join("alice.sqlite"),
+            &key,
             publisher.clone(),
             &wall,
-            0,
-            &[KEY_ENDPOINT],
         )
     };
     let mut runtime = open();
@@ -437,12 +432,11 @@ async fn beyond_skew_foreign_publication_is_deleted_without_existing_lifecycle()
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = DeletingKeyPackages::default();
-    let mut runtime = slot_runtime(
-        current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+    let mut runtime = open_slot(
+        dir.path().join("alice.sqlite"),
+        &key,
         publisher.clone(),
         &wall,
-        0,
-        &[KEY_ENDPOINT],
     );
     assert!(slot_lifecycle_opt(&runtime).is_none());
 
@@ -467,12 +461,11 @@ async fn externally_exposed_slot_deletion_error_keeps_refresh_due() {
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = DeletingKeyPackages::default();
-    let mut runtime = slot_runtime(
-        current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+    let mut runtime = open_slot(
+        dir.path().join("alice.sqlite"),
+        &key,
         publisher.clone(),
         &wall,
-        0,
-        &[KEY_ENDPOINT],
     );
     runtime.publish_fresh_key_package().await.unwrap();
     let weekly = slot_lifecycle(&runtime).refresh_at.unwrap();
@@ -509,30 +502,22 @@ where
 async fn primary_emptied_slot_refill_cascades_fresh_republish_to_active_secondary_slot() {
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
 
-    const PQ_ID: u16 = 0x0020;
-
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("kp primary deletion cascades secondary");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = DeletingKeyPackages::default();
-    let session = AccountDeviceSession::open(
-        mock_session_config(dir.path().join("alice.sqlite"), &key, b"alice", Arc::new(MockSealer))
-            .supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_ID]),
-    )
-    .unwrap();
-    let mut runtime = slot_runtime(session, publisher.clone(), &wall, 0, &[KEY_ENDPOINT]);
+    let mut runtime = open_secondary_slot(
+        dir.path().join("alice.sqlite"),
+        &key,
+        publisher.clone(),
+        &wall,
+    );
 
     runtime.run_due_maintenance().await.unwrap();
     assert_eq!(publisher.publications.publications().len(), 2);
-    let primary_before = runtime
-        .key_package_maintenance_status_for(DEFAULT_CIPHERSUITE_ID)
-        .unwrap()
-        .unwrap();
-    let secondary_before = runtime
-        .key_package_maintenance_status_for(PQ_ID)
-        .unwrap()
-        .unwrap();
+    let primary_before = slot_lifecycle_for(&runtime, DEFAULT_CIPHERSUITE_ID);
+    let secondary_before = slot_lifecycle_for(&runtime, PQ_ID);
 
     // Advance past the 1-day refill floor; only the primary slot is observed empty.
     wall.set(now + DAY + 10);
@@ -541,10 +526,7 @@ async fn primary_emptied_slot_refill_cascades_fresh_republish_to_active_secondar
             .refill_emptied_slot_for(DEFAULT_CIPHERSUITE_ID, &[TransportEndpoint(KEY_ENDPOINT.into())])
             .unwrap()
     );
-    let secondary_flagged = runtime
-        .key_package_maintenance_status_for(PQ_ID)
-        .unwrap()
-        .unwrap();
+    let secondary_flagged = slot_lifecycle_for(&runtime, PQ_ID);
     assert_eq!(secondary_flagged.slot_withdrawn_at, None);
     assert_eq!(secondary_flagged.slot_withdrawal_pending_at, None);
     assert_eq!(
@@ -553,14 +535,8 @@ async fn primary_emptied_slot_refill_cascades_fresh_republish_to_active_secondar
     );
 
     runtime.run_due_maintenance().await.unwrap();
-    let primary_after = runtime
-        .key_package_maintenance_status_for(DEFAULT_CIPHERSUITE_ID)
-        .unwrap()
-        .unwrap();
-    let secondary_after = runtime
-        .key_package_maintenance_status_for(PQ_ID)
-        .unwrap()
-        .unwrap();
+    let primary_after = slot_lifecycle_for(&runtime, DEFAULT_CIPHERSUITE_ID);
+    let secondary_after = slot_lifecycle_for(&runtime, PQ_ID);
     assert_ne!(
         primary_after.current_key_package_ref,
         primary_before.current_key_package_ref
@@ -578,23 +554,9 @@ async fn primary_emptied_slot_refill_cascades_fresh_republish_to_active_secondar
     let db_disable = dir.path().join("alice_disable_after_refill.sqlite");
     let pub_disable = DeletingKeyPackages::default();
     let wall2 = Arc::new(TestWallClock::new(now));
-    let mut rt_disable = slot_runtime(
-        AccountDeviceSession::open(
-            mock_session_config(&db_disable, &key, b"alice", Arc::new(MockSealer))
-                .supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_ID]),
-        )
-        .unwrap(),
-        pub_disable.clone(),
-        &wall2,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut rt_disable = open_secondary_slot(&db_disable, &key, pub_disable.clone(), &wall2);
     rt_disable.run_due_maintenance().await.unwrap();
-    let expected_pq_slot = rt_disable
-        .key_package_maintenance_status_for(PQ_ID)
-        .unwrap()
-        .unwrap()
-        .stable_slot_id;
+    let expected_pq_slot = slot_lifecycle_for(&rt_disable, PQ_ID).stable_slot_id;
     wall2.set(now + DAY + 10);
     assert!(
         rt_disable
@@ -606,19 +568,7 @@ async fn primary_emptied_slot_refill_cascades_fresh_republish_to_active_secondar
     );
     drop(rt_disable);
 
-    let mut rt_disabled = slot_runtime(
-        AccountDeviceSession::open(mock_session_config(
-            &db_disable,
-            &key,
-            b"alice",
-            Arc::new(MockSealer),
-        ))
-        .unwrap(),
-        pub_disable.clone(),
-        &wall2,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut rt_disabled = open_slot(&db_disable, &key, pub_disable.clone(), &wall2);
     rt_disabled.run_due_maintenance().await.unwrap();
     assert_eq!(
         pub_disabled_slots(&pub_disable),

@@ -74,13 +74,7 @@ async fn a_withdrawn_slot_stays_empty_until_the_device_runs_again() {
     let key = raw_test_key("kp slot withdrawn");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = WithdrawingKeyPackages::default();
-    let mut runtime = slot_runtime(
-        current_session(&database, &key, b"alice"),
-        publisher.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut runtime = open_slot(&database, &key, publisher.clone(), &wall);
     runtime.publish_fresh_key_package().await.unwrap();
     let published = slot_lifecycle(&runtime);
 
@@ -112,13 +106,7 @@ async fn a_withdrawn_slot_stays_empty_until_the_device_runs_again() {
 
     // Signed back in, the device republishes into its slot at once, after the
     // withdrawal.
-    let mut runtime = slot_runtime(
-        current_session(&database, &key, b"alice"),
-        publisher.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut runtime = open_slot(&database, &key, publisher.clone(), &wall);
     assert!(runtime.key_package_network_maintenance_due().unwrap());
     runtime.run_due_maintenance().await.unwrap();
     let publications = publisher.publications.publications();
@@ -135,13 +123,7 @@ async fn a_withdrawal_no_relay_accepts_leaves_the_slot_as_it_was() {
     let key = raw_test_key("kp slot withdrawal refused");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = WithdrawingKeyPackages::default();
-    let mut runtime = slot_runtime(
-        current_session(&database, &key, b"alice"),
-        publisher.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut runtime = open_slot(&database, &key, publisher.clone(), &wall);
     runtime.publish_fresh_key_package().await.unwrap();
     let before = slot_lifecycle(&runtime);
 
@@ -158,13 +140,7 @@ async fn a_withdrawal_no_relay_accepts_leaves_the_slot_as_it_was() {
 
     // ... and the slot is still this device's to keep fresh when it runs
     // again.
-    let mut runtime = slot_runtime(
-        current_session(&database, &key, b"alice"),
-        publisher.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut runtime = open_slot(&database, &key, publisher.clone(), &wall);
     runtime.run_due_maintenance().await.unwrap();
     assert_eq!(publisher.publications.publications().len(), 2);
 }
@@ -175,12 +151,11 @@ async fn a_refused_second_withdrawal_keeps_the_first_one() {
     let key = raw_test_key("kp slot second withdrawal refused");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = WithdrawingKeyPackages::default();
-    let mut runtime = slot_runtime(
-        current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+    let mut runtime = open_slot(
+        dir.path().join("alice.sqlite"),
+        &key,
         publisher.clone(),
         &wall,
-        0,
-        &[KEY_ENDPOINT],
     );
     runtime.publish_fresh_key_package().await.unwrap();
     let published = slot_lifecycle(&runtime);
@@ -207,13 +182,7 @@ async fn a_restart_while_withdrawing_the_slot_republishes_it() {
     let key = raw_test_key("kp slot withdrawal restart");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = WithdrawingKeyPackages::default();
-    let mut runtime = slot_runtime(
-        current_session(&database, &key, b"alice"),
-        publisher.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut runtime = open_slot(&database, &key, publisher.clone(), &wall);
     runtime.publish_fresh_key_package().await.unwrap();
 
     // The process stops while the request is out.
@@ -229,13 +198,7 @@ async fn a_restart_while_withdrawing_the_slot_republishes_it() {
 
     // The withdrawal was recorded before it went out, so a relay may have
     // dropped the slot: the next run republishes into it.
-    let mut runtime = slot_runtime(
-        current_session(&database, &key, b"alice"),
-        publisher.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut runtime = open_slot(&database, &key, publisher.clone(), &wall);
     let withdrawn_at = slot_lifecycle(&runtime).slot_withdrawn_at.unwrap();
     runtime.run_due_maintenance().await.unwrap();
     let publications = publisher.publications.publications();
@@ -251,13 +214,7 @@ async fn a_replacement_prepared_before_the_withdrawal_is_not_published_after_it(
     let key = raw_test_key("kp slot withdrawal pending");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = WithdrawingKeyPackages::default();
-    let mut runtime = slot_runtime(
-        current_session(&database, &key, b"alice"),
-        publisher.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut runtime = open_slot(&database, &key, publisher.clone(), &wall);
     runtime.publish_fresh_key_package().await.unwrap();
     let prepared = runtime
         .prepare_fresh_key_package(vec![TransportEndpoint(KEY_ENDPOINT.into())])
@@ -277,13 +234,7 @@ async fn a_replacement_prepared_before_the_withdrawal_is_not_published_after_it(
     // Relays drop it with the slot, so a newer one replaces it, and its key
     // is retained like any superseded replacement: for the grace period
     // after the newer one's confirmed publication.
-    let mut runtime = slot_runtime(
-        current_session(&database, &key, b"alice"),
-        publisher.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut runtime = open_slot(&database, &key, publisher.clone(), &wall);
     runtime.run_due_maintenance().await.unwrap();
     let publications = publisher.publications.publications();
     assert_eq!(publications.len(), 2);
@@ -311,15 +262,8 @@ async fn withdrawing_again_after_the_clock_moves_back_keeps_the_later_time() {
     let key = raw_test_key("kp slot withdrawal clock");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = WithdrawingKeyPackages::default();
-    let runtime = |publisher: &WithdrawingKeyPackages| {
-        slot_runtime(
-            current_session(&database, &key, b"alice"),
-            publisher.clone(),
-            &wall,
-            0,
-            &[KEY_ENDPOINT],
-        )
-    };
+    let runtime =
+        |publisher: &WithdrawingKeyPackages| open_slot(&database, &key, publisher.clone(), &wall);
     let mut first = runtime(&publisher);
     first.publish_fresh_key_package().await.unwrap();
     let start = wall.now().0;
@@ -352,13 +296,7 @@ async fn a_device_that_never_published_withdraws_nothing() {
     let key = raw_test_key("kp slot withdrawal unpublished");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = WithdrawingKeyPackages::default();
-    let mut runtime = slot_runtime(
-        current_session(&database, &key, b"alice"),
-        publisher.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut runtime = open_slot(&database, &key, publisher.clone(), &wall);
     assert_eq!(runtime.withdraw_key_package_slot().await.unwrap(), 0);
     assert!(publisher.withdrawals().is_empty());
 
@@ -370,13 +308,7 @@ async fn a_device_that_never_published_withdraws_nothing() {
     drop(runtime);
 
     // The device publishes once it runs again.
-    let mut runtime = slot_runtime(
-        current_session(&database, &key, b"alice"),
-        publisher.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut runtime = open_slot(&database, &key, publisher.clone(), &wall);
     runtime.publish_fresh_key_package().await.unwrap();
     assert_eq!(publisher.publications.publications().len(), 1);
 }
@@ -386,25 +318,14 @@ async fn sign_out_withdraws_primary_and_derived_secondary_slots() {
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
     use cgka_traits::app_components::{DeviceSlotId, derive_suite_slot};
 
-    const PQ_ID: u16 = 0x0020;
-
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
     let key = raw_test_key("pq sign out withdraws all slots");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = WithdrawingKeyPackages::default();
-    let session = AccountDeviceSession::open(
-        mock_session_config(&database, &key, b"alice", Arc::new(MockSealer))
-            .supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_ID]),
-    )
-    .unwrap();
-    let mut runtime = slot_runtime(session, publisher.clone(), &wall, 0, &[KEY_ENDPOINT]);
+    let mut runtime = open_secondary_slot(&database, &key, publisher.clone(), &wall);
     runtime.run_due_maintenance().await.unwrap();
-    let primary_slot = runtime
-        .key_package_maintenance_status_for(DEFAULT_CIPHERSUITE_ID)
-        .unwrap()
-        .unwrap()
-        .stable_slot_id;
+    let primary_slot = slot_lifecycle_for(&runtime, DEFAULT_CIPHERSUITE_ID).stable_slot_id;
     let primary_bytes: DeviceSlotId = hex::decode(&primary_slot).unwrap().try_into().unwrap();
     let expected_secondary = hex::encode(derive_suite_slot(&primary_bytes, PQ_ID));
 
@@ -422,14 +343,12 @@ async fn sign_out_withdraws_primary_and_derived_secondary_slots() {
 async fn removed_device_withdrawal_covers_primary_supported_and_extra_secondary_slots() {
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
     use cgka_traits::app_components::{
-        ACCOUNT_DEVICES_COMPONENT_ID, AppComponentData, DEVICE_ROSTER_COMPONENT_ID,
-        DeviceEntryV1, DeviceRosterOperationV1, DeviceRosterUpdateV1, DeviceRosterV1,
-        DeviceSlotId, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, RejectedSlotReasonV1,
-        RejectedSlotV1, default_group_components, derive_suite_slot,
+        AppComponentData, DEVICE_ROSTER_COMPONENT_ID, DeviceEntryV1, DeviceRosterOperationV1,
+        DeviceRosterUpdateV1, DeviceRosterV1, DeviceSlotId, NOSTR_ROUTING_COMPONENT_ID,
+        NostrRoutingV1, RejectedSlotReasonV1, RejectedSlotV1, derive_suite_slot,
         encode_device_roster_update_v1, encode_device_roster_v1, encode_nostr_routing_v1,
     };
 
-    const PQ_ID: u16 = 0x0020;
     const PQ_EXTRA_ID: u16 = 0x0021;
 
     let dir = relaxed_storage_dir().unwrap();
@@ -439,25 +358,13 @@ async fn removed_device_withdrawal_covers_primary_supported_and_extra_secondary_
     let phone_slot: DeviceSlotId = [0x11; 32];
     let removed_slot: DeviceSlotId = [0x22; 32];
     let device_group = GroupId::new(vec![0xDA; 16]);
-    let mut supported = default_group_components();
-    supported.extend([
-        ACCOUNT_DEVICES_COMPONENT_ID,
-        DEVICE_ROSTER_COMPONENT_ID,
-        NOSTR_ROUTING_COMPONENT_ID,
-    ]);
+    let supported = device_components();
     let session = AccountDeviceSession::open(
-        SessionConfig::new(
+        device_slot_config(
             dir.path().join("phone.sqlite"),
             duplicate_test_key(&key),
-            pad32(b"alice"),
-            Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
-            Arc::new(nostr_sealer(b"alice")),
+            supported,
         )
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: deterministic_nostr_keys(b"alice"),
-        }))
-        .protocol_profile(ProtocolProfile::Current)
-        .supported_app_components(supported)
         .supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_ID]),
     )
     .unwrap();
@@ -467,22 +374,16 @@ async fn removed_device_withdrawal_covers_primary_supported_and_extra_secondary_
         ))
         .unwrap();
     let publisher = WithdrawingKeyPackages::default();
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = routed_slot_runtime(
         session,
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .key_package_endpoints(vec![TransportEndpoint(KEY_ENDPOINT.into())])
-            .with_group_route(
-                device_group.clone(),
-                vec![0x7e; 32],
-                vec![TransportEndpoint("wss://device-group-rem.example".into())],
-            ),
         publisher.clone(),
-    )
-    .with_maintenance_sources(
         wall,
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
+        0,
+        key_package_routing(&[KEY_ENDPOINT]).with_group_route(
+            device_group.clone(),
+            vec![0x7e; 32],
+            vec![TransportEndpoint("wss://device-group-rem.example".into())],
+        ),
     );
     let mut roster = DeviceRosterV1 {
         leaf_tag_key: [0x36; 32].into(),
@@ -506,10 +407,6 @@ async fn removed_device_withdrawal_covers_primary_supported_and_extra_secondary_
         .session_mut()
         .create_group_with_chosen_id_and_audit_context(
             CreateGroupRequest {
-                name: "device group".into(),
-                description: String::new(),
-                members: Vec::new(),
-                required_features: Vec::new(),
                 app_components: vec![
                     AppComponentData {
                         component_id: DEVICE_ROSTER_COMPONENT_ID,
@@ -520,7 +417,7 @@ async fn removed_device_withdrawal_covers_primary_supported_and_extra_secondary_
                         data: routing_component,
                     },
                 ],
-                initial_admins: Vec::new(),
+                ..group_request("device group", Vec::new())
             },
             device_group.clone(),
             None,
