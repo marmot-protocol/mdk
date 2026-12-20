@@ -1,7 +1,7 @@
 ---
 title: "Account Relay Health — Host Integration and UX Contract"
 created: 2026-12-19
-updated: 2026-12-19
+updated: 2026-12-20
 tags: [marmot, relays, relay-health, nip-11, app-core, ios, macos, android, cli]
 status: contract
 ---
@@ -11,10 +11,10 @@ status: contract
 Cross-app integration and UX contract for account-owned relay health, NIP-11 advisories, warning dismissal/snooze, and
 consent-gated 1-tap repair across White Noise iOS, White Noise macOS, White Noise Android, and the `wn` CLI.
 
-This document specifies the target contract tracked in
-[mdk#4637](https://github.com/marmot-protocol/mdk/issues/4637). Each section marks what is already implemented on
-`master` versus what is additive target surface under `#4637`, so all four hosts and MDK bindings converge on one
-behavioral contract.
+This document specifies the account-relay health contract delivered under
+[mdk#4637](https://github.com/marmot-protocol/mdk/issues/4637). All account-relay milestones (`#4640`, `#4641`, `#4645`,
+`#4652`, `#4682`, `#4688`, and the NIP-11 projection/warming/repair integration) are implemented on `master`, so all
+four hosts and MDK bindings share one behavioral contract.
 
 Scope: v1 covers **account-owned relay lists** — Inbox (kind `10050`) and NIP-65 general read/write (kind `10002`).
 Group routing relays are pinned to deployment-operated relays today and will adopt a companion group-scoped health
@@ -32,7 +32,7 @@ layer.
 | --- | --- | --- |
 | Dial policy classification (`Allowed`, `Retired`, `Invalid`, `Unsafe`) | MDK (`transport-nostr`) | Uses `RelaySafetyPolicy` and the centralized retired-relay denylist. |
 | Live socket connection status (`account_relay_liveness`) | MDK (`marmot-app`) | Connection state only; never proves inbox delivery or relay policy acceptance. |
-| Isolated inbox probes (on `master`) & NIP-65 reachability probes (target `#4637`) | MDK (`marmot-app`) | Short-lived isolated `ScopedDirectoryClient` per relay; never mutates live pools or telemetry. |
+| Isolated inbox probes & NIP-65 reachability probes (on `master`) | MDK (`marmot-app`) | Short-lived isolated `ScopedDirectoryClient` per relay; never mutates live pools or telemetry. |
 | NIP-11 fetch, sanitization, and runtime-learned limits | MDK (`marmot-app`, `storage-sqlite`) | Dial-safety pinned HTTPS GET (`Accept: application/nostr+json`), 64 KiB cap, no redirects. |
 | Persistence split (`shared.sqlite3` vs. `app-cache.sqlite3`) | MDK (`storage-sqlite`) | Public relay metadata in `shared.sqlite3`; account-private checks and snoozes in `app-cache.sqlite3`. |
 | Thresholds, ≥ 12h hysteresis, offline-device rule, `local_signing` guard | MDK (`marmot-app`) | Hosts never hardcode counts, byte floors, PoW limits, or outage durations. |
@@ -52,30 +52,26 @@ MDK stores relay health data in two distinct SQLite databases per
   NIP-11 relay capability documents and runtime-learned limits (`learned_max_event_bytes`,
   `learned_min_pow_difficulty`). Bounded to `512` relays (`RELAY_NIP11_CACHE_MAX_ENTRIES`), with zero account-private
   provenance. `Debug` implementations redact `relay_url`, `name`, `software`, and `version`.
-- **`app-cache.sqlite3` (per-account SQLCipher DB — target `#4637`):** Account-private relay health observations
+- **`app-cache.sqlite3` (per-account SQLCipher DB — on `master`):** Account-private relay health observations
   (`last_healthy_unix`, `unhealthy_since_unix`, `consecutive_failures`, last `CheckRecord`) and per-account warning
-  dismissal/snooze records. Keeping these in the encrypted per-account cache ensures one account's relay set, check
-  history, and dismissals never leak into `shared.sqlite3` or to sibling accounts on the same installation.
+  dismissal/snooze records (`relay_health_observations` and `relay_warning_dismissals`, migration v7). Keeping these in
+  the encrypted per-account cache ensures one account's relay set, check history, and dismissals never leak into
+  `shared.sqlite3` or to sibling accounts on the same installation.
 
 ### Measurement Invariants Owned by MDK
 
-1. **Offline-device rule and online corroboration (on `master`, extended in `#4637`):** A check run that reaches zero
-   relays establishes nothing and mutates neither row states nor failure streaks. A relay's `Unreachable` or `TimedOut`
-   outcome counts as a **corroborated failure** only when MDK has positive evidence that this device is online during
-   the same check window:
-   - *On `master`:* A run dials only the account's allowed inbox relays, so another inbox relay in the same run must
-     answer (any outcome other than `Unreachable`, `TimedOut`, `InvalidRequest`, or `LocalBusy`; notably `RateLimited`
-     proves the device is online while `LocalBusy` does not).
-   - *Target `#4637` online corroboration:* Because dialing only the inbox list cannot corroborate when *every* inbox
-     relay (or a sole inbox relay) is down, a `#4637` reachability run combines the account's allowed Inbox and NIP-65
-     relays and — whenever none of them answers — checks an independent reference: either a relay already confirmed
-     `Connected` in `account_relay_liveness` during the same window or a bounded probe to the deployment's
-     policy-allowed default relays (deduplicated against the account's lists; reference-only relays never appear in
-     `rows` or raise account warnings). If no independent reference is configured (for example a neutral deployment
-     with no defaults and no other answering relay), MDK conservatively treats the device as potentially offline and
-     records no failure, so `AllInboxRelaysUnreachable` and single-relay outages require online corroboration and never
-     fire falsely offline.
-2. **≥ 12-hour unreachability hysteresis and check cadence (target `#4637`):** Transient outages stay
+1. **Offline-device rule and online corroboration (on `master`):** A check run that reaches zero relays establishes
+   nothing and mutates neither row states nor failure streaks. A relay's `Unreachable` or `TimedOut` outcome counts as a
+   **corroborated failure** only when MDK has positive evidence that this device is online during the same check window:
+   a reachability run combines the account's allowed Inbox and NIP-65 relays and — whenever none of them answers —
+   checks an independent reference: either a relay already confirmed `Connected` in `account_relay_liveness` during the
+   same window or a bounded probe to up to 4 of the deployment's policy-allowed default relays (deduplicated against the
+   account's lists; reference-only relays never appear in `rows` or raise account warnings; notably `RateLimited` proves
+   the device is online while `LocalBusy` does not). If no independent reference is configured (for example a neutral
+   deployment with no defaults and no other answering relay), MDK conservatively treats the device as potentially
+   offline and records no failure, so `AllInboxRelaysUnreachable` and single-relay outages require online corroboration
+   and never fire falsely offline.
+2. **≥ 12-hour unreachability hysteresis and check cadence (on `master`):** Transient outages stay
    `RelayHealthState::Suspected` (rendered inline as "Could not verify") and emit zero warnings. A relay raises a
    persistent-unreachability warning only once **both** hold across restarts:
    - elapsed unhealthy duration `now_unix - unhealthy_since_unix >= 43_200` (12-hour minimum), **and**
@@ -83,27 +79,30 @@ MDK stores relay health data in two distinct SQLite databases per
    Any single healthy answer immediately resets `unhealthy_since_unix = None`, resets `consecutive_failures = 0`, and
    updates `last_healthy_unix`.
 
-   *Check cadence:* On `master`, the account worker runs one automatic inbox check per worker start/reconnect (only
-   when `local_signing == true`) plus manual checks on `check_account_relays`. Under `#4637`, a running account worker
-   adds a bounded periodic reachability check (target interval: 6 hours with jitter, subject to OS foreground and
-   background execution limits — MDK never assumes indefinite mobile background execution). Because reachability-only
-   probes do not require NIP-42 AUTH signing, periodic reachability checks may run for external-signer accounts
-   without prompting NIP-46 or Amber, while authenticated inbox policy checks remain gated by the `local_signing` rule
-   below. The 12-hour threshold is a **minimum** outage duration, not a guaranteed detection SLA: actual detection
-   latency depends on when the app runs and has network access.
+   *Check cadence:* The account worker runs one automatic check per worker start/reconnect (when `local_signing == true`),
+   manual checks on `check_account_relays`, and a bounded periodic reachability check (target interval: 6 hours with
+   deterministic 0–30 minute jitter, subject to OS foreground and background execution limits — MDK never assumes
+   indefinite mobile background execution). Because reachability-only probes do not require NIP-42 AUTH signing,
+   periodic reachability checks run for external-signer accounts without prompting NIP-46 or Amber, while authenticated
+   inbox policy checks remain gated by the `local_signing` rule below. The 12-hour threshold is a **minimum** outage
+   duration, not a guaranteed detection SLA: actual detection latency depends on when the app runs and has network
+   access.
 3. **`local_signing` guard (on `master`):** Automatic authenticated inbox checks on account worker startup or
    reconnect run only when the account signs with its own local key (`local_key == true`). For remote or host external
    signers (NIP-46, Amber), MDK never triggers unasked background NIP-42 AUTH prompts; authenticated checks run only on
    explicit user action (`check_account_relays`), and policy refusals (`AuthenticationRequired`, `PaymentRequired`,
    `Restricted`) stay `Suspected` rather than `Failing` because the external signer may have declined or timed out the
    challenge.
-4. **Proactive NIP-11 warming bounds (target `#4637`):** NIP-11 fetches run lazily or via bounded background warming on
-   account startup, relay-list edits, and `check_account_relays` (respecting `RelayCapsCache` freshness windows and
-   dial-safety timeouts) without blocking UI reads. `account_relay_health` itself never dials or waits on the network.
-5. **Debounced change announcements (on `master`, extended in `#4637`):** `AccountRelayHealth::announced()` strips
-   transient fields (`liveness`, `checked_at_unix`, `checking`, and non-transitioning failure counters) so
-   `RelayHealthChanged` fires only when rows, states, faults, capabilities, warnings, or dismissal states meaningfully
-   change.
+4. **Proactive NIP-11 warming bounds (on `master`):** Bounded, non-blocking background NIP-11 warming runs on account
+   worker startup, relay-list changes, `check_account_relays`, and periodic check cycles via
+   `RelayCapsCache::warm_relays_with_policy` (up to `24` unique policy-allowed relays at concurrency `4`, skipping fresh
+   entries and respecting dial-safety timeouts and offline test mode) without blocking UI reads. `account_relay_health`
+   itself never dials or waits on the network.
+5. **Debounced change announcements (on `master`):** `AccountRelayHealth::announced()` strips transient fields
+   (`liveness`, `checked_at_unix`, `checking`, `last_healthy_unix`, `unhealthy_since_unix`, `consecutive_failures`,
+   elapsed unreachable durations, `dismissed_until_unix`, and transient non-`Available` NIP-11 fetch statuses
+   normalized to `Unknown`) so `RelayHealthChanged` fires only when rows, states, faults, capabilities, warnings, or
+   dismissal states meaningfully change without flapping on negative-cache expiry.
 6. **Privacy-safe diagnostics (on `master`):** Per [Observability](overview/observability.md), relay URLs, NIP-11
    strings, and raw `AccountRelayHealth` DTOs are display data for the account's owner and must never be written to
    logs, crash reports, analytics, or OTLP telemetry.
@@ -112,10 +111,9 @@ MDK stores relay health data in two distinct SQLite databases per
 
 ## 2. Severity-to-UI Presentation Contract
 
-Hosts drive all app-level prominence from **`active_highest_severity`** (target `#4637`: the highest severity among
-warnings where `dismissed == false`; hosts adopting before `#4637` lands fall back to `highest_severity`).
-`highest_severity` remains the unfiltered maximum across all warnings (including snoozed ones) for Relay Settings and
-diagnostics.
+Hosts drive all app-level prominence from **`active_highest_severity`** (on `master`: the highest severity among
+warnings where `dismissed == false`). `highest_severity` remains the unfiltered maximum across all warnings (including
+snoozed ones) for Relay Settings and diagnostics.
 
 ### Cross-App Presentation Matrix
 
@@ -153,7 +151,7 @@ diagnostics.
 ### Metric Interpolation Contract
 
 To prevent thresholds from drifting across four apps, `AccountRelayWarning` carries optional C-ABI-friendly numeric
-metrics (target `#4637`):
+metrics (on `master`):
 
 - `observed_value: Option<u64>` (C: `bool has_observed_value; uint64_t observed_value;`)
 - `recommended_value: Option<u64>` (C: `bool has_recommended_value; uint64_t recommended_value;`)
@@ -183,18 +181,18 @@ MDK sorts warnings in the deterministic priority order listed below.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `InboxListEmpty` | On `master` | `Critical` | Published inbox list has 0 entries; external senders have nowhere to deliver invitations. | `[]` | None | `AddInboxRelay` | **No invitation relays configured.** Other people cannot send you chat invitations until you add at least one inbox relay. | Add Relays |
 | `NoAllowedInboxRelay` | On `master` | `Critical` | Published inbox list is non-empty, and every entry is `NotAllowed` or check-confirmed `Failing` (`local_signing`). | All inbox entries | None | `RemoveInboxRelay`, `AddInboxRelay` | **Your invitation relays aren't working.** None of your listed inbox relays can receive invitations right now. Replace them so people can reach you. | Fix Relays |
-| `AllInboxRelaysUnreachable` | Target `#4637` | `Critical` | Published inbox list is non-empty, **zero usable inbox relays remain**, and at least one entry is persistently unreachable/timing out for **≥ 12h** (`>= 43_200s`) across **≥ 2** corroborated checks (relying on `#4637` online corroboration when no inbox relay answers). Covers both all-unreachable lists (including a dead sole inbox relay) and mixed lists whose remaining entries are `NotAllowed` or `Failing`. Supersedes `InboxRelayUnreachable`. | Persistently unreachable inbox entries | Shortest outage among `relays` / `43_200` (**seconds**) | `RemoveInboxRelay`, `AddInboxRelay` | **No working invitation relays.** None of your invitation relays are currently available (`{relay_count}` unreachable for over `{observed_duration}`). Replace or add working relays so you don't miss invitations. | Fix Relays |
+| `AllInboxRelaysUnreachable` | On `master` | `Critical` | Published inbox list is non-empty, **zero usable inbox relays remain**, and at least one entry is persistently unreachable/timing out for **≥ 12h** (`>= 43_200s`) across **≥ 2** corroborated checks (relying on online corroboration when no inbox relay answers). Covers both all-unreachable lists (including a dead sole inbox relay) and mixed lists whose remaining entries are `NotAllowed` or `Failing`. Supersedes `InboxRelayUnreachable`. | Persistently unreachable inbox entries | Shortest outage among `relays` / `43_200` (**seconds**) | `RemoveInboxRelay`, `AddInboxRelay` | **No working invitation relays.** None of your invitation relays are currently available (`{relay_count}` unreachable for over `{observed_duration}`). Replace or add working relays so you don't miss invitations. | Fix Relays |
 | `InboxRelaysNotAllowed` | On `master` | `Warning` | At least one inbox entry is `NotAllowed` (`Retired`, `Invalid`, or `Unsafe`) beside ≥ 1 usable inbox entry. | Refused inbox entries | None | `RemoveInboxRelay` | **Unsupported invitation relay listed.** `{relay_count}` inbox relay(s) cannot be used (`{fault_summary}`). Remove them so senders don't deliver invitations to dead addresses. | Remove Relays |
 | `InboxRelayFailing` | On `master` | `Warning` | At least one inbox entry is `Failing` (refused inbox read under `local_signing`: `AuthenticationRequired`, `PaymentRequired`, or `Restricted`) beside ≥ 1 usable inbox entry. | Failing inbox entries | None | `RemoveInboxRelay` | **An invitation relay refused access.** `{relay_count}` inbox relay(s) rejected your account when checked. Remove them to avoid missed invitations. | Remove Relays |
-| `InboxRelayUnreachable` | Target `#4637` | `Warning` | One or more allowed inbox relays have been persistently unreachable/timing out for **≥ 12h** (`>= 43_200s`) across **≥ 2** corroborated checks (offline-device rule), beside ≥ 1 usable inbox relay. | Persistently unreachable inbox entries | Longest outage among listed relays / `43_200` (**seconds**) | `RemoveInboxRelay` | **An invitation relay has been offline.** `{relay_count}` inbox relay(s) haven't responded for `{observed_duration}`. Consider removing them. | Review Relays |
-| `InboxRelayRestrictsSenders` | Target `#4637` | `Warning` | An allowed inbox relay's NIP-11 document advertises `auth_required`, `payment_required`, or `restricted_writes`, which can block third-party inviters even when the owner's own read succeeds. | Restricted inbox entries | None | `RemoveInboxRelay` | **An invitation relay restricts senders.** `{relay_count}` inbox relay(s) require authentication, payment, or restricted access, which can block new people from inviting you. | Review Relays |
-| `RelayEventLimitTooSmall` | Target `#4637` | `Warning` (`< 128 KiB`) or `Notice` (`< 512 KiB`) | Effective max event size (`min(deployment_override, max_message_length - 10, max_content_length, learned_max_event_bytes)`) is **`< 131_072` bytes (128 KiB, `COMMIT_SIZE_FLOOR_BYTES`, recommended minimum)** → `Warning`; or `131_072..524_288` bytes (**`< 512 KiB`**) → `Notice` (headroom for large / post-quantum events). Emitted separately per severity tier if relays fall into both buckets. | Matching account relays | Smallest effective limit among `relays` / `131_072` (`Warning`) or `524_288` (`Notice`) (**bytes**) | `RemoveInboxRelay` or `RemoveNip65Relay` (by role) | **`Warning`:** **Relay size limit is too small.** `{relay_count}` relay(s) limit events to `{observed_bytes}` (at least `{recommended_bytes}` is recommended). Mention invitation impact only when an affected relay has the `Inbox` role.<br>**`Notice`:** **Limited relay size headroom.** `{relay_count}` relay(s) cap events at `{observed_bytes}` (`{recommended_bytes}` or more is recommended for large updates). | Review Relays |
-| `Nip65RelayUnreachable` | Target `#4637` | `Warning` | One or more allowed NIP-65-only relays have been persistently unreachable/timing out for **≥ 12h** (`>= 43_200s`) across **≥ 2** corroborated checks (offline-device rule). Never escalates to `Critical` because NIP-65 falls back to defaults. | Persistently unreachable NIP-65 entries | Longest outage among listed relays / `43_200` (**seconds**) | `RemoveNip65Relay` | **A general relay has been offline.** `{relay_count}` relay(s) in your general relay list haven't responded for `{observed_duration}`. | Review Relays |
-| `Nip65RelaysNotAllowed` | Target `#4637` | `Warning` | Published NIP-65 list includes one or more `NotAllowed` entries (`Retired`, `Invalid`, or `Unsafe`). Never escalates to `Critical` because MDK falls back to default relays for KeyPackage publication and discovery. | Refused NIP-65 entries | None | `RemoveNip65Relay` | **Unsupported general relay listed.** `{relay_count}` relay(s) in your general relay list cannot be used and slow down discovery. | Remove Relays |
-| `RelayRequiresHighPow` | Target `#4637` | `Warning` (`> 22` bits) or `Notice` (`16..=22` bits) | Effective PoW requirement (`max(nip11.min_pow_difficulty, learned_min_pow_difficulty)`) exceeds **`22` bits** (`MAX_WELCOME_POW_DIFFICULTY`, beyond MDK's mining cap) → `Warning`; or is **`16..=22` bits** (within cap but adds noticeable CPU/delay) → `Notice`. | Matching account relays | Highest required difficulty among `relays` / `22` (`Warning`) or `15` (`Notice`) (**PoW bits**) | `RemoveInboxRelay` or `RemoveNip65Relay` (by role) | **`Warning`:** **Relay requires unsupported spam protection.** `{relay_count}` relay(s) require more computational work (`{observed_bits}` bits, max supported `{recommended_bits}`) than clients support. Mention blocked invitations only when an affected relay has the `Inbox` role.<br>**`Notice`:** **Relay requires high spam protection.** `{relay_count}` relay(s) require extra spam-protection work (`{observed_bits}` bits), which can slow down publishing on mobile devices. Mention delayed invitations only when an affected relay has the `Inbox` role. | Review Relays |
-| `TooManyInboxRelays` | Target `#4637` | `Warning` (`> 10`) or `Notice` (`> 4`) | Allowed inbox relay count is **`> 10`** → `Warning` (above `16`, MDK caps inbox checks at `MAX_CHECKED_RELAYS = 16` and Welcome delivery falls back from one-by-one relay passes at `MAX_RELAYS_ASKED_ONE_BY_ONE = 16` to a single whole-route request); **`5..=10`** → `Notice`. | Excess/all inbox entries | Current inbox relay count / `4` (**relay count**) | `TrimInboxRelays` | **`Warning`:** **Too many invitation relays.** You have `{observed_count}` inbox relays (recommended: `{recommended_count}` or fewer). Extra relays slow down sync and may be skipped by senders.<br>**`Notice`:** **Many invitation relays configured.** You have `{observed_count}` inbox relays; keeping `{recommended_count}` or fewer improves battery life and reliability. | Trim Relays |
-| `TooManyRelays` | Target `#4637` | `Warning` (`> 16`) or `Notice` (`> 8`) | Total unique configured account relays (union of Inbox + NIP-65) is **`> 16`** → `Warning` (above MDK's 16-relay fanout/onboarding cap); **`9..=16`** → `Notice` (directory lookups cap at `SEARCH_MAX_WRITE_RELAYS_PER_AUTHOR = 4` per author). | All account relay entries | Current total unique relay count / `8` (**relay count**) | `TrimRelays` | **`Warning`:** **Too many relays configured.** Your account lists `{observed_count}` relays (recommended: `{recommended_count}` or fewer). Trimming unused relays improves startup speed and battery life.<br>**`Notice`:** **Large relay list.** Your account lists `{observed_count}` relays; keeping `{recommended_count}` or fewer keeps connections fast and reliable. | Trim Relays |
-| `SingleInboxRelay` | On `master` | `Notice` | Exactly 1 **usable** inbox relay remains in the published inbox list (`Allowed`, not `Failing`, and under `#4637` not persistently unreachable), leaving no redundancy if that relay goes down. | That single relay | `1` / `2` (**relay count**, target `#4637`) | `AddInboxRelay` | **Only one invitation relay configured.** Adding a second inbox relay helps ensure you still receive invitations if one relay goes offline. | Add Relay |
+| `InboxRelayUnreachable` | On `master` | `Warning` | One or more allowed inbox relays have been persistently unreachable/timing out for **≥ 12h** (`>= 43_200s`) across **≥ 2** corroborated checks (offline-device rule), beside ≥ 1 usable inbox relay. | Persistently unreachable inbox entries | Longest outage among listed relays / `43_200` (**seconds**) | `RemoveInboxRelay` | **An invitation relay has been offline.** `{relay_count}` inbox relay(s) haven't responded for `{observed_duration}`. Consider removing them. | Review Relays |
+| `InboxRelayRestrictsSenders` | On `master` | `Warning` | An allowed inbox relay's NIP-11 document advertises `auth_required`, `payment_required`, or `restricted_writes` (beside ≥ 1 usable inbox relay), which can block third-party inviters even when the owner's own read succeeds. | Restricted inbox entries | None | `RemoveInboxRelay` | **An invitation relay restricts senders.** `{relay_count}` inbox relay(s) require authentication, payment, or restricted access, which can block new people from inviting you. | Review Relays |
+| `RelayEventLimitTooSmall` | On `master` | `Warning` (`< 128 KiB`) or `Notice` (`< 512 KiB`) | Effective max event size (`min(deployment_override, max_message_length - 10, max_content_length, learned_max_event_bytes)`) on an allowed account relay is **`< 131_072` bytes (128 KiB, `COMMIT_SIZE_FLOOR_BYTES`, recommended minimum)** → `Warning`; or `131_072..524_288` bytes (**`< 512 KiB`**) → `Notice` (headroom for large / post-quantum events). Emitted separately per severity tier if relays fall into both buckets. Never emitted when unknown. | Matching account relays | Smallest effective limit among `relays` / `131_072` (`Warning`) or `524_288` (`Notice`) (**bytes**) | `RemoveInboxRelay` and/or `RemoveNip65Relay` (by role) | **`Warning`:** **Relay size limit is too small.** `{relay_count}` relay(s) limit events to `{observed_bytes}` (at least `{recommended_bytes}` is recommended). Mention invitation impact only when an affected relay has the `Inbox` role.<br>**`Notice`:** **Limited relay size headroom.** `{relay_count}` relay(s) cap events at `{observed_bytes}` (`{recommended_bytes}` or more is recommended for large updates). | Review Relays |
+| `Nip65RelayUnreachable` | On `master` | `Warning` | One or more allowed NIP-65-only relays have been persistently unreachable/timing out for **≥ 12h** (`>= 43_200s`) across **≥ 2** corroborated checks (offline-device rule). Never escalates to `Critical` because NIP-65 falls back to defaults. | Persistently unreachable NIP-65 entries | Longest outage among listed relays / `43_200` (**seconds**) | `RemoveNip65Relay` | **A general relay has been offline.** `{relay_count}` relay(s) in your general relay list haven't responded for `{observed_duration}`. | Review Relays |
+| `Nip65RelaysNotAllowed` | On `master` | `Warning` | Published NIP-65 list includes one or more `NotAllowed` entries (`Retired`, `Invalid`, or `Unsafe`). Never escalates to `Critical` because MDK falls back to default relays for KeyPackage publication and discovery. | Refused NIP-65 entries | None | `RemoveNip65Relay` | **Unsupported general relay listed.** `{relay_count}` relay(s) in your general relay list cannot be used and slow down discovery. | Remove Relays |
+| `RelayRequiresHighPow` | On `master` | `Warning` (`> 22` bits) or `Notice` (`16..=22` bits) | Effective PoW requirement (`max(nip11.min_pow_difficulty, learned_min_pow_difficulty)`) on an allowed account relay exceeds **`22` bits** (`MAX_WELCOME_POW_DIFFICULTY`, beyond MDK's mining cap) → `Warning`; or is **`16..=22` bits** (within cap but adds noticeable CPU/delay) → `Notice`. Emitted separately per severity tier if relays fall into both buckets. | Matching account relays | Highest required difficulty among `relays` / `22` (`Warning`) or `15` (`Notice`) (**PoW bits**) | `RemoveInboxRelay` and/or `RemoveNip65Relay` (by role) | **`Warning`:** **Relay requires unsupported spam protection.** `{relay_count}` relay(s) require more computational work (`{observed_bits}` bits, max supported `{recommended_bits}`) than clients support. Mention blocked invitations only when an affected relay has the `Inbox` role.<br>**`Notice`:** **Relay requires high spam protection.** `{relay_count}` relay(s) require extra spam-protection work (`{observed_bits}` bits), which can slow down publishing on mobile devices. Mention delayed invitations only when an affected relay has the `Inbox` role. | Review Relays |
+| `TooManyInboxRelays` | On `master` | `Warning` (`> 10`) or `Notice` (`> 4`) | Allowed inbox relay count is **`> 10`** → `Warning` (above `16`, MDK caps inbox checks at `MAX_CHECKED_RELAYS = 16` and Welcome delivery falls back from one-by-one relay passes at `MAX_RELAYS_ASKED_ONE_BY_ONE = 16` to a single whole-route request); **`5..=10`** → `Notice`. | Excess/all inbox entries | Current inbox relay count / `4` (**relay count**) | `TrimInboxRelays` | **`Warning`:** **Too many invitation relays.** You have `{observed_count}` inbox relays (recommended: `{recommended_count}` or fewer). Extra relays slow down sync and may be skipped by senders.<br>**`Notice`:** **Many invitation relays configured.** You have `{observed_count}` inbox relays; keeping `{recommended_count}` or fewer improves battery life and reliability. | Trim Relays |
+| `TooManyRelays` | On `master` | `Warning` (`> 16`) or `Notice` (`> 8`) | Total unique configured account relays (union of Inbox + NIP-65) is **`> 16`** → `Warning` (above MDK's 16-relay fanout/onboarding cap); **`9..=16`** → `Notice` (directory lookups cap at `SEARCH_MAX_WRITE_RELAYS_PER_AUTHOR = 4` per author). | All account relay entries | Current total unique relay count / `8` (**relay count**) | `TrimRelays` | **`Warning`:** **Too many relays configured.** Your account lists `{observed_count}` relays (recommended: `{recommended_count}` or fewer). Trimming unused relays improves startup speed and battery life.<br>**`Notice`:** **Large relay list.** Your account lists `{observed_count}` relays; keeping `{recommended_count}` or fewer keeps connections fast and reliable. | Trim Relays |
+| `SingleInboxRelay` | On `master` | `Notice` | Exactly 1 **usable** inbox relay remains in the published inbox list (`Allowed`, not `Failing`, and not persistently unreachable), leaving no redundancy if that relay goes down. | That single relay | `1` / `2` (**relay count**) | `AddInboxRelay` | **Only one invitation relay configured.** Adding a second inbox relay helps ensure you still receive invitations if one relay goes offline. | Add Relay |
 
 ### Warning Interactions and Deduplication
 
@@ -218,7 +216,7 @@ Each `RelayHealthRow` represents one canonical relay URL across the account's In
 
 ### Row Fields
 
-**Already on `master`:**
+**All fields are on `master`:**
 
 - `url: String` — Canonical relay URL (key of `account_relay_liveness`; unparseable entries appear as published,
   trimmed).
@@ -230,21 +228,18 @@ Each `RelayHealthRow` represents one canonical relay URL across the account's In
   `Offline`).
 - `checked_at_unix: Option<u64>` — Unix seconds of the check that decided `state`.
 - `checking: bool` — `true` while an active check of this relay is running.
-
-**Additive target fields (`#4637`):**
-
 - `last_healthy_unix: Option<u64>` — Most recent Unix timestamp when a check proved this relay healthy (persisted in
   `app-cache.sqlite3`).
 - `unhealthy_since_unix: Option<u64>` — Unix timestamp of the first corroborated failure in the current unbroken
   unhealthy streak (persisted in `app-cache.sqlite3`; `None` when healthy or never failed).
 - `consecutive_failures: u32` — Number of corroborated failed checks in the current unbroken streak (persisted in
   `app-cache.sqlite3`; resets to `0` on any healthy check).
-- `capabilities: RelayCapabilitiesSummary` — Summary projected from `shared.sqlite3` (`relay_nip11_cache`),
-  deployment overrides (`relayEventLimits`), and runtime-learned limits:
+- `capabilities: RelayCapabilitiesSummary` — Summary projected locally without network I/O from `shared.sqlite3`
+  (`relay_nip11_cache`), deployment overrides (`relayEventLimits`), and runtime-learned limits:
 
 | Field | Type | Source & Meaning |
 | --- | --- | --- |
-| `nip11_status` | `RelayNip11Status` (`Unfetched`, `Available`, `Unavailable`, `Malformed`) | Outcome of the latest NIP-11 fetch. Distinguishes "not fetched / unreachable / malformed" from an `Available` document that omits optional limits. |
+| `nip11_status` | `RelayNip11Status` (`Unknown`, `Available`, `Unavailable`, `Malformed`) | Outcome of the latest NIP-11 fetch. Distinguishes "not fetched / expired / unreachable / malformed" from an `Available` document that omits optional limits. |
 | `effective_max_event_bytes` | `Option<u64>` | Minimum of deployment override, `limitation.max_message_length - 10` (framing), `limitation.max_content_length`, and fresh runtime-learned `TooLarge` refusal. `None` when no source sets a limit. |
 | `max_content_length` | `Option<u64>` | Raw NIP-11 `limitation.max_content_length`, when advertised. |
 | `min_pow_difficulty` | `Option<u8>` | Maximum of NIP-11 `limitation.min_pow_difficulty` and fresh runtime-learned `pow:` refusal. `None` when 0 or absent. |
@@ -254,6 +249,7 @@ Each `RelayHealthRow` represents one canonical relay URL across the account's In
 | `supports_negentropy` | `bool` | `true` when NIP-11 `supported_nips` includes NIP-77 (`77`). |
 | `name` | `Option<String>` | Sanitized NIP-11 `name`, bounded to ≤ 128 UTF-8 bytes. |
 | `software` | `Option<String>` | Sanitized NIP-11 `software`, bounded to ≤ 256 UTF-8 bytes. |
+| `version` | `Option<String>` | Sanitized NIP-11 `version`, bounded to ≤ 64 UTF-8 bytes. |
 
 ### Privacy and Hostile-Content Rules for Untrusted NIP-11 Strings
 
@@ -261,15 +257,13 @@ NIP-11 metadata comes from third-party relay operators and is untrusted input. F
 [Hostile Content](overview/hostile-content.md) (rules R4, R5, R7, R8) and
 [Observability](overview/observability.md):
 
-1. **MDK sanitization before exposure (target `#4637`):** On `master` (`#4641`), `relay_nip11_cache`'s
-   `normalize_display_field` trims surrounding whitespace (converting empty strings to `None`) and truncates on valid
-   UTF-8 boundaries to `128` bytes (`name`) and `256` bytes (`software`), and `RelayCapsCache` does not yet parse
-   `name`/`software`. Before exposing `RelayCapabilitiesSummary` under `#4637`, MDK must also strip ASCII/Unicode
-   control characters, newlines, invisible formatting characters, and Unicode bidirectional overrides/isolates
-   (matching [Hostile Content](overview/hostile-content.md#r8-display-safe-names) R8) both when persisting into
-   `relay_nip11_cache` and when projecting `RelayCapabilitiesSummary`.
-2. **Plain text only in every host:** Hosts **must** render `name` and `software` as static, non-interactive plain
-   text. Never parse Markdown or HTML, never auto-link URLs inside `software` (many relays set `software` to a git
+1. **MDK sanitization before exposure (on `master`):** Both `relay_nip11_cache` and `RelayCapsCache` strip
+   non-whitespace ASCII/Unicode control characters, invisible formatting characters, and Unicode bidirectional
+   overrides/isolates (matching [Hostile Content](overview/hostile-content.md#r8-display-safe-names) R8), collapse
+   whitespace runs (including newlines/tabs) to single spaces, trim edges, and truncate on valid UTF-8 boundaries to
+   `128` bytes (`name`), `256` bytes (`software`), and `64` bytes (`version`).
+2. **Plain text only in every host:** Hosts **must** render `name`, `software`, and `version` as static, non-interactive
+   plain text. Never parse Markdown or HTML, never auto-link URLs inside `software` (many relays set `software` to a git
    URL), and never interpret terminal escape sequences (CLI passes every untrusted string through `terminal_safe_text`).
 3. **Canonical URL stays primary:** Always display the canonical relay `url` (or its host) as the primary row title and
    `name` only as secondary subtitle text, so a hostile relay cannot impersonate a well-known relay by setting `name`
@@ -284,7 +278,7 @@ NIP-11 metadata comes from third-party relay operators and is untrusted input. F
 
 ## 5. Warning Dismissal / Snooze Semantics
 
-Warning dismissal is owned by MDK and persisted per account in encrypted `app-cache.sqlite3` (target `#4637`), so
+Warning dismissal is owned by MDK and persisted per account in encrypted `app-cache.sqlite3` (on `master`), so
 snoozing a warning works consistently across restarts and follows one rule set across all four apps.
 
 ### Keying and TTL
@@ -314,7 +308,7 @@ A stored dismissal stops suppressing a warning immediately when **any** of the f
    opportunistically on write.
 4. **Explicit clear:** Calling `clear_dismissed_relay_warnings(account_ref)` deletes all dismissal rows for the account.
 
-### Target API and Interaction with `active_highest_severity`
+### API and Interaction with `active_highest_severity` (on `master`)
 
 - `AccountRelayWarning` gains:
   - `affected_relays_fingerprint: String` — Deterministic hash of `warning.relays`, paired with `kind` to form the
@@ -335,11 +329,11 @@ A stored dismissal stops suppressing a warning immediately when **any** of the f
 ## 6. Consent-Gated 1-Tap Repair Flow (`RelayRepairProposal`)
 
 MDK generalizes the lossless, tag-preserving onboarding repair logic in
-`crates/marmot-app/src/runtime/onboarding/relay_repair.rs` into a live account repair flow (target `#4637`). MDK **never**
-edits or republishes kind `10050` or kind `10002` events on its own; every mutation requires an explicit user
-confirmation of a concrete proposal.
+`crates/marmot-app/src/runtime/onboarding/relay_repair.rs` into a live account repair flow (`crates/marmot-app/src/relay_repair.rs`,
+on `master`). MDK **never** edits or republishes kind `10050` or kind `10002` events on its own; every mutation requires
+an explicit user confirmation of a concrete proposal.
 
-### Target API Shape
+### API Shape (on `master`)
 
 - `propose_relay_repair(account_ref, scope: RelayRepairScope) -> Result<RelayRepairProposal, AppError>`
   - Pure local computation over cached kind `10050` / `10002` signed events, dial policy, persisted health checks,
@@ -481,29 +475,29 @@ surface additively to keep host upgrades mechanical:
   (`active_highest_severity`, per-row `last_healthy_unix` / `unhealthy_since_unix` / `consecutive_failures` /
   `capabilities`, per-warning `observed_value` / `recommended_value` / `affected_relays_fingerprint` / `dismissed` /
   `dismissed_until_unix`).
-- **Plain-text safety:** Every untrusted string (`url`, `capabilities.name`, `capabilities.software`) passes through
-  `terminal_safe_text` before output; `Suspected` renders as `could not verify`.
-- **Target companion commands (`#4637`):**
-  - Dismissal/snooze controls (e.g., `wn relays dismiss` / `wn relays clear-dismissals`) exercising
-    `dismiss_relay_warning` and `clear_dismissed_relay_warnings`.
-  - `wn relays repair [--scope ...] [--dry-run] [--yes]` exercising `propose_relay_repair` (printed as a readable diff
-    and `--json` proposal) and `apply_relay_repair` (gated on interactive confirmation or explicit `--yes`, never
-    applying implicitly).
+- **Plain-text safety:** Every untrusted string (`url`, `capabilities.name`, `capabilities.software`,
+  `capabilities.version`) passes through `terminal_safe_text` before output; `Suspected` renders as `could not verify`.
+- **Companion repair command (on `master`):**
+  - `wn relays repair [--scope all|inbox|nip65] [--apply --proposal-id <id>]` exercises `propose_relay_repair`
+    (printed as a readable diff and `--json` proposal) and `apply_relay_repair` (gated on explicit `--apply
+    --proposal-id <id>`, never applying implicitly).
+- **Optional CLI follow-up:** Dedicated CLI dismissal commands (wrapping `dismiss_relay_warning` /
+  `clear_dismissed_relay_warnings`, already exposed in Rust, UniFFI, and C ABI) may be added separately if needed.
 
 ### Phased Adoption Across Hosts
 
-Hosts can adopt the contract incrementally as `#4637` milestones land without blocking on later stages:
+All four surfaces are available on `master` in Rust, `marmot-uniffi` (`MarmotKit`), and `marmot-c`; hosts can still
+adopt them incrementally:
 
-1. **Today (`master`):** Subscribe to `RelayHealthChanged`, read `account_relay_health`, display the 5 shipped inbox
-   warnings using the Severity-to-UI table above (keyed on `highest_severity`), keep `default` branches on all relay
-   health enums, and wire an explicit "Check Relays" button to `check_account_relays`.
-2. **With capabilities & expanded warnings:** Render `RelayCapabilitiesSummary` and reachability history in Relay
-   Settings, interpolate `observed_value` / `recommended_value` across all 14 `RelayWarningKind` variants, and apply
-   the plain-text hostile-content rules to `name` / `software`.
-3. **With dismissal/snooze:** Switch app-level banner/badge triggers from `highest_severity` to
-   `active_highest_severity` and wire `dismiss_relay_warning` / `clear_dismissed_relay_warnings` (omitting Dismiss on
-   `Critical`).
-4. **With consent-gated repair:** Replace manual-only CTAs on banners and settings cards with the `RelayRepairProposal`
+1. **Core banner & checks:** Subscribe to `RelayHealthChanged`, read `account_relay_health`, display warnings using the
+   Severity-to-UI table above, keep `default` branches on all relay health enums, and wire an explicit "Check Relays"
+   button to `check_account_relays`.
+2. **Capabilities & expanded warnings:** Render `RelayCapabilitiesSummary` and reachability history in Relay Settings,
+   interpolate `observed_value` / `recommended_value` across all 14 `RelayWarningKind` variants, and apply the
+   plain-text hostile-content rules to `name` / `software` / `version`.
+3. **Dismissal/snooze:** Drive app-level banner/badge triggers from `active_highest_severity` and wire
+   `dismiss_relay_warning` / `clear_dismissed_relay_warnings` (omitting Dismiss on `Critical`).
+4. **Consent-gated repair:** Replace manual-only CTAs on banners and settings cards with the `RelayRepairProposal`
    confirmation sheet backed by `propose_relay_repair` and `apply_relay_repair`.
 
 ---

@@ -1233,19 +1233,31 @@ impl DirectoryCache {
         Self::query_relay_warning_dismissals(&conn)
     }
 
-    /// Persist a relay warning dismissal, replacing any prior dismissal for the same warning kind.
+    /// Persist a relay warning dismissal, replacing any prior dismissal for the
+    /// same `(warning_kind, severity)` bucket or `(warning_kind, fingerprint)`
+    /// key while letting sibling severity buckets (for example `Warning` and
+    /// `Notice` on `RelayEventLimitTooSmall` or `RelayRequiresHighPow`) coexist.
     pub fn put_relay_warning_dismissal(
         &self,
         dismissal: &RelayWarningDismissalRecord,
     ) -> Result<(), DirectoryError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        tx.prepare_cached("DELETE FROM relay_warning_dismissals WHERE warning_kind = ?1")?
-            .execute(params![&dismissal.warning_kind])?;
+        tx.prepare_cached(
+            "DELETE FROM relay_warning_dismissals
+             WHERE warning_kind = ?1
+               AND severity = ?2
+               AND affected_relays_fingerprint != ?3",
+        )?
+        .execute(params![
+            &dismissal.warning_kind,
+            &dismissal.severity,
+            &dismissal.affected_relays_fingerprint,
+        ])?;
         let dismissed_at = i64::try_from(dismissal.dismissed_at_unix).unwrap_or(i64::MAX);
         let expires_at = i64::try_from(dismissal.expires_at_unix).unwrap_or(i64::MAX);
         tx.prepare_cached(
-            "INSERT INTO relay_warning_dismissals (
+            "INSERT OR REPLACE INTO relay_warning_dismissals (
                 warning_kind,
                 affected_relays_fingerprint,
                 severity,
@@ -2464,16 +2476,48 @@ mod tests {
         };
         cache.put_relay_warning_dismissal(&dismissal_a).unwrap();
         cache.put_relay_warning_dismissal(&dismissal_b).unwrap();
-        // Replacing same warning_kind overwrites previous fingerprint row.
+        // Replacing same (warning_kind, severity) bucket overwrites its previous fingerprint row.
         let dismissal_a2 = RelayWarningDismissalRecord {
             affected_relays_fingerprint: "fp1-updated".into(),
-            severity: "warning".into(),
-            ..dismissal_a
+            ..dismissal_a.clone()
         };
         cache.put_relay_warning_dismissal(&dismissal_a2).unwrap();
         assert_eq!(
             cache.relay_warning_dismissals().unwrap(),
             vec![dismissal_b.clone(), dismissal_a2.clone()]
+        );
+
+        // Distinct severity buckets for the same warning_kind (e.g. dual-bucket
+        // RelayEventLimitTooSmall Warning + Notice) coexist independently.
+        let dismissal_a_warning = RelayWarningDismissalRecord {
+            affected_relays_fingerprint: "fp1-warning".into(),
+            severity: "warning".into(),
+            ..dismissal_a.clone()
+        };
+        cache
+            .put_relay_warning_dismissal(&dismissal_a_warning)
+            .unwrap();
+        assert_eq!(
+            cache.relay_warning_dismissals().unwrap(),
+            vec![
+                dismissal_b.clone(),
+                dismissal_a2.clone(),
+                dismissal_a_warning.clone(),
+            ]
+        );
+        // Escalating the same (warning_kind, fingerprint) updates the existing row in place.
+        let dismissal_a2_escalated = RelayWarningDismissalRecord {
+            severity: "warning".into(),
+            dismissed_at_unix: 2_000,
+            expires_at_unix: 20_000,
+            ..dismissal_a2.clone()
+        };
+        cache
+            .put_relay_warning_dismissal(&dismissal_a2_escalated)
+            .unwrap();
+        assert_eq!(
+            cache.relay_warning_dismissals().unwrap(),
+            vec![dismissal_b.clone(), dismissal_a2_escalated.clone()]
         );
 
         // Survives close and reopen of encrypted cache.
@@ -2486,13 +2530,13 @@ mod tests {
         );
         assert_eq!(
             reopened.relay_warning_dismissals().unwrap(),
-            vec![dismissal_b, dismissal_a2.clone()]
+            vec![dismissal_b, dismissal_a2_escalated.clone()]
         );
 
         let dismissal_a_stale = RelayWarningDismissalRecord {
             affected_relays_fingerprint: "fp1".into(),
             severity: "notice".into(),
-            ..dismissal_a2.clone()
+            ..dismissal_a2_escalated.clone()
         };
         // Deleting an older snapshot for the same kind must not remove the newer replacement.
         reopened
@@ -2501,7 +2545,7 @@ mod tests {
         assert_eq!(reopened.relay_warning_dismissals().unwrap().len(), 2);
         // Deleting the exact observed record removes it.
         reopened
-            .delete_stale_relay_warning_dismissals(&[dismissal_a2])
+            .delete_stale_relay_warning_dismissals(&[dismissal_a2_escalated])
             .unwrap();
         assert_eq!(reopened.relay_warning_dismissals().unwrap().len(), 1);
         reopened.clear_relay_warning_dismissals().unwrap();

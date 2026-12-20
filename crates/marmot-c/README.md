@@ -71,18 +71,20 @@ subscription rules below.
 contract](../marmot-uniffi/README.md#account-relay-health), including the condition for each warning, persisted
 reachability observations and warning dismissals. It blocks the calling thread for a local read and never dials. It
 returns an owned `MarmotAccountRelayHealth`; release the whole result with `marmot_account_relay_health_free`.
-`falls_back_to_defaults` on its own says nothing about invitations; the warnings do. Read optional fields only when
-their matching presence flag is true: `has_fault` / `fault`, `has_checked_at_unix` / `checked_at_unix`,
-`has_last_healthy_unix` / `last_healthy_unix`, `has_unhealthy_since_unix` / `unhealthy_since_unix` on rows;
-`has_observed_value` / `observed_value`, `has_recommended_value` / `recommended_value`, and
-`has_dismissed_until_unix` / `dismissed_until_unix` on warnings (alongside `affected_relays_fingerprint`); and
-`has_highest_severity` / `highest_severity` and `has_active_highest_severity` / `active_highest_severity` on the root
-record. `roles` and `actions` are arrays of their enums with explicit lengths. `MARMOT_EVENT_RELAY_HEALTH_CHANGED` says
-to read it again and carries no relays; also read it when the account starts and when the relay screen opens. For
-`NoAllowedInboxRelay` and `AllInboxRelaysUnreachable`, remove the broken entries and add an allowed relay in one
-`marmot_set_account_inbox_relays` call, since an empty inbox list is rejected. Later versions append values to
-`MarmotRelayWarningKind`, `MarmotRelayHealthFault`, `MarmotRelayRepairAction`, `MarmotRelayRole` and
-`MarmotRelayHealthState`: keep a default case.
+`falls_back_to_defaults` on its own says nothing about invitations; the warnings do. Read optional fields only when their matching presence flag is true: `has_fault` / `fault`, `has_checked_at_unix` /
+`checked_at_unix`, `has_last_healthy_unix` / `last_healthy_unix`, `has_unhealthy_since_unix` / `unhealthy_since_unix` on
+rows; `has_effective_max_event_bytes` / `effective_max_event_bytes`, `has_max_content_length` / `max_content_length`,
+and `has_min_pow_difficulty` / `min_pow_difficulty` on each row's inline `capabilities` (`MarmotRelayCapabilitiesSummary`,
+whose nullable `name`, `software`, and `version` strings are owned by the root result and released by
+`marmot_account_relay_health_free`); `has_observed_value` / `observed_value`, `has_recommended_value` /
+`recommended_value`, and `has_dismissed_until_unix` / `dismissed_until_unix` on warnings (alongside
+`affected_relays_fingerprint`); and `has_highest_severity` / `highest_severity` and `has_active_highest_severity` /
+`active_highest_severity` on the root record. `roles` and `actions` are arrays of their enums with explicit lengths.
+`MARMOT_EVENT_RELAY_HEALTH_CHANGED` says to read it again and carries no relays; also read it when the account starts
+and when the relay screen opens. For `NoAllowedInboxRelay` and `AllInboxRelaysUnreachable`, remove the broken entries
+and add an allowed relay in one `marmot_set_account_inbox_relays` call, since an empty inbox list is rejected. Later
+versions append values to `MarmotRelayWarningKind`, `MarmotRelayHealthFault`, `MarmotRelayRepairAction`,
+`MarmotRelayRole`, `MarmotRelayHealthState`, and `MarmotRelayNip11Status`: keep a default case.
 
 `marmot_check_account_relays` runs the shared [relay check](../marmot-uniffi/README.md#inbox-checks) across allowed
 inbox and NIP-65 relays and writes the account's relay health after it, freed with `marmot_account_relay_health_free`.

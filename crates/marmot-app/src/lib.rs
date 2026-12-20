@@ -474,9 +474,10 @@ pub use notifications::{
 };
 pub use profile_pseudonyms::{default_profile_pseudonym, random_profile_pseudonym};
 pub use relay_health::{
-    AccountRelayHealth, AccountRelayWarning, DEFAULT_RELAY_WARNING_SNOOZE_SECS, RelayHealthFault,
-    RelayHealthRow, RelayHealthState, RelayListPresence, RelayRepairAction, RelayRole,
-    RelayWarningKind, RelayWarningSeverity,
+    AccountRelayHealth, AccountRelayWarning, DEFAULT_RELAY_WARNING_SNOOZE_SECS,
+    RelayCapabilitiesSummary, RelayHealthFault, RelayHealthRow, RelayHealthState,
+    RelayListPresence, RelayNip11Status, RelayRepairAction, RelayRole, RelayWarningKind,
+    RelayWarningSeverity,
 };
 pub use relay_repair::{
     RelayRepairApplyOutcome, RelayRepairEntry, RelayRepairMode, RelayRepairProposal,
@@ -2100,13 +2101,6 @@ impl MarmotApp {
 
     /// Non-dialing read of the cached NIP-11 capability snapshot and effective
     /// limits for `endpoint`, ready for `AccountRelayHealth` projection.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "projected into AccountRelayHealth in the follow-up PR once #4645 lands"
-        )
-    )]
     pub(crate) fn cached_relay_info(&self, endpoint: &str) -> relay_caps::CachedRelayInfo {
         let deployment_limit = relay_event_limits::configured_limit_for(
             &self.inner.config.deployment.relay_event_limits,
@@ -2120,13 +2114,7 @@ impl MarmotApp {
     }
 
     /// Non-dialing read of effective cached limits for `endpoint`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "projected into AccountRelayHealth in the follow-up PR once #4645 lands"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn cached_effective_limits(
         &self,
         endpoint: &str,
@@ -2142,15 +2130,14 @@ impl MarmotApp {
         )
     }
 
+    /// Whether proactive NIP-11 warming is enabled for this app instance.
+    pub(crate) fn relay_caps_warming_enabled(&self) -> bool {
+        !self.inner.relay_caps.is_offline_disabled()
+    }
+
     /// Proactively warm cached NIP-11 documents for up to
     /// [`relay_caps::MAX_WARM_RELAYS`] allowed unique relays.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called from account worker startup and relay checks in follow-up PR once #4645 lands"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) async fn warm_relay_caps(&self, endpoints: &[String]) {
         self.inner
             .relay_caps

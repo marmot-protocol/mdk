@@ -2493,10 +2493,15 @@ async fn run_app_runtime_account_worker(
                     &mut relay_checks,
                     &mut announced_relay_health,
                 );
-                // Once per client, beside it: the first configuration with
-                // checkable relays starts the worker's automatic check (local key only).
-                if health_read && relay_checks.start_own(&client, &account_label) {
-                    publish_relay_check_state(&relay_check_state, &client, &relay_checks);
+                // On worker start and every relay-list change, trigger bounded
+                // non-blocking NIP-11 warming beside the worker (skips fresh
+                // entries and respects offline/dial-safety policy), and once
+                // per client start the worker's automatic check (local key only).
+                if health_read {
+                    relay_checks.start_warm(&client, &account_label);
+                    if relay_checks.start_own(&client, &account_label) {
+                        publish_relay_check_state(&relay_check_state, &client, &relay_checks);
+                    }
                 }
                 relay_config_work = match client.sync_relay_liveness().await {
                     // A failed health or KeyPackage routing read still owes reconciliation.
@@ -2598,6 +2603,7 @@ async fn run_app_runtime_account_worker(
                         }
                     }
                     relay_checks::RelayCheckEvent::PeriodicDue => {
+                        relay_checks.start_warm(&client, &account_label);
                         if relay_checks.start_periodic(&client, &account_label) {
                             publish_relay_check_state(&relay_check_state, &client, &relay_checks);
                         }
@@ -2615,6 +2621,21 @@ async fn run_app_runtime_account_worker(
                         if !health_read {
                             relay_config_work = RelayConfigWork::Ready;
                         }
+                    }
+                    relay_checks::RelayCheckEvent::CapsWarmed => {
+                        let health_read = publish_relay_health_change(
+                            &mut client,
+                            &events,
+                            &account_id_hex,
+                            &account_label,
+                            &relay_check_state,
+                            &mut relay_checks,
+                            &mut announced_relay_health,
+                        );
+                        if !health_read {
+                            relay_config_work = RelayConfigWork::Ready;
+                        }
+                        relay_checks.finish_warm(&client);
                     }
                 }
             }
@@ -11956,6 +11977,8 @@ fn publish_relay_health_change(
 
 /// A host asks for an inbox check: answer now when it is refused or has
 /// nothing to dial, else publish that a check runs; it answers when it ends.
+/// Also kicks bounded non-blocking NIP-11 warming whenever the check request
+/// is accepted (not refused with `RelayCheckRunning`).
 fn take_relay_check_request(
     relay_checks: &mut relay_checks::RelayChecks,
     client: &AppClient,
@@ -11965,9 +11988,15 @@ fn take_relay_check_request(
 ) {
     match relay_checks.request(client, account_label, respond) {
         Some((respond, result)) => {
+            if !matches!(result, Err(AppError::RelayCheckRunning)) {
+                relay_checks.start_warm(client, account_label);
+            }
             let _ = reply(respond, result, client);
         }
-        None => publish_relay_check_state(state, client, relay_checks),
+        None => {
+            relay_checks.start_warm(client, account_label);
+            publish_relay_check_state(state, client, relay_checks);
+        }
     }
 }
 

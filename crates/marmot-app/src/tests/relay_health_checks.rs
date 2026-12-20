@@ -2945,3 +2945,395 @@ async fn relay_repair_records_replication_journal_before_publish_even_when_inter
     gated_server.abort();
     relay_b.server.abort();
 }
+
+/// Loopback server that serves a NIP-11 JSON document on plain HTTP GETs
+/// (`Accept: application/nostr+json`) and answers WebSocket `REQ`s with `EOSE`
+/// on the same address, counting NIP-11 HTTP requests.
+struct Nip11TestRelay {
+    url: String,
+    nip11_fetches: Arc<AtomicUsize>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+async fn nip11_and_ws_relay(nip11_json: Arc<std::sync::Mutex<String>>) -> Nip11TestRelay {
+    use tokio::io::AsyncWriteExt as _;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let nip11_fetches = Arc::new(AtomicUsize::new(0));
+    let server = tokio::spawn({
+        let nip11_fetches = nip11_fetches.clone();
+        async move {
+            let mut connections = tokio::task::JoinSet::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let nip11_json = nip11_json.clone();
+                let nip11_fetches = nip11_fetches.clone();
+                connections.spawn(async move {
+                    let mut peek_buf = [0u8; 2048];
+                    let Ok(n) = stream.peek(&mut peek_buf).await else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&peek_buf[..n]).to_ascii_lowercase();
+                    if head.contains("upgrade: websocket") {
+                        let Ok(mut socket) = accept_async(stream).await else {
+                            return;
+                        };
+                        while let Some(Ok(message)) = socket.next().await {
+                            let Message::Text(text) = message else {
+                                continue;
+                            };
+                            let Ok(frame) = serde_json::from_str::<serde_json::Value>(&text) else {
+                                continue;
+                            };
+                            match frame[0].as_str() {
+                                Some("REQ") => {
+                                    let _ = socket
+                                        .send(Message::Text(
+                                            serde_json::json!(["EOSE", frame[1]]).to_string().into(),
+                                        ))
+                                        .await;
+                                }
+                                Some("EVENT") => {
+                                    let id = frame[1]["id"].as_str().unwrap_or_default();
+                                    let _ = socket
+                                        .send(Message::Text(
+                                            serde_json::json!(["OK", id, true, ""]).to_string().into(),
+                                        ))
+                                        .await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        nip11_fetches.fetch_add(1, Ordering::SeqCst);
+                        let body = nip11_json.lock().unwrap().clone();
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/nostr+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body,
+                        );
+                        let _ = stream.write_all(reply.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    }
+                });
+            }
+        }
+    });
+    Nip11TestRelay {
+        url,
+        nip11_fetches,
+        server,
+    }
+}
+
+/// Bounded proactive NIP-11 warming runs in the background on worker startup,
+/// relay-list changes, and `check_account_relays` without blocking
+/// `account_relay_health`, emits `RelayHealthChanged` when newly warmed
+/// capabilities change `announced()`, skips fresh entries on repeat checks,
+/// feeds NIP-11 faults into `propose_relay_repair` / `apply_relay_repair`
+/// revalidation, and stays completely disabled under `test-support` offline mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proactive_nip11_warming_projects_capabilities_warnings_and_fires_change_without_flapping()
+{
+    let restricted_doc = Arc::new(std::sync::Mutex::new(
+        serde_json::json!({
+            "name": "Restricted\nRelay\u{202E}",
+            "software": "strfry",
+            "version": "1.2.3",
+            "supported_nips": [1, 77],
+            "limitation": {
+                "max_message_length": 65_546,
+                "max_content_length": 65_536,
+                "min_pow_difficulty": 24,
+                "auth_required": true
+            }
+        })
+        .to_string(),
+    ));
+    let good_doc = Arc::new(std::sync::Mutex::new(
+        serde_json::json!({
+            "name": "Good Relay",
+            "software": "strfry",
+            "version": "2.0.0",
+            "supported_nips": [1, 77],
+            "limitation": {
+                "max_message_length": 1_048_586
+            }
+        })
+        .to_string(),
+    ));
+    let third_doc = Arc::new(std::sync::Mutex::new(
+        serde_json::json!({
+            "name": "Third Relay",
+            "limitation": {
+                "max_message_length": 262_154,
+                "min_pow_difficulty": 18
+            }
+        })
+        .to_string(),
+    ));
+
+    let bad_relay = nip11_and_ws_relay(restricted_doc.clone()).await;
+    let good_relay = nip11_and_ws_relay(good_doc.clone()).await;
+    let third_relay = nip11_and_ws_relay(third_doc.clone()).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let account = marmot_account::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = crate::MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![good_relay.url.clone(), third_relay.url.clone()],
+        crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
+    );
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.inbox.created_at = crate::unix_now_seconds();
+    lists.inbox.event_id = Some("ev-inbox-nip11".into());
+    lists.inbox.relays = vec![bad_relay.url.clone(), good_relay.url.clone()];
+    lists.inbox.raw_tags = Some(vec![
+        vec!["relay".into(), bad_relay.url.clone()],
+        vec!["relay".into(), good_relay.url.clone()],
+    ]);
+    lists.inbox.content = Some(String::new());
+    lists.nip65.created_at = lists.inbox.created_at;
+    lists.nip65.relays = vec![good_relay.url.clone()];
+    lists.nip65.raw_tags = Some(vec![vec!["r".into(), good_relay.url.clone()]]);
+    lists.nip65.content = Some(String::new());
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    // 1. Worker start triggers background NIP-11 warming and emits RelayHealthChanged.
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let mut events = runtime.subscribe();
+    runtime.reconcile_accounts().await.unwrap();
+
+    let health = timeout(Duration::from_secs(15), async {
+        loop {
+            next_health_change(&mut events, &account.account_id_hex).await;
+            let health = runtime.account_relay_health(&account.label).await.unwrap();
+            let bad = health.rows.iter().find(|r| r.url == bad_relay.url).unwrap();
+            let good = health
+                .rows
+                .iter()
+                .find(|r| r.url == good_relay.url)
+                .unwrap();
+            if bad.capabilities.nip11_status == crate::RelayNip11Status::Available
+                && good.capabilities.nip11_status == crate::RelayNip11Status::Available
+                && bad.state == RelayHealthState::Healthy
+                && good.state == RelayHealthState::Healthy
+            {
+                return health;
+            }
+        }
+    })
+    .await
+    .expect("startup warming and health check settle capabilities and states");
+
+    let bad_row = health.rows.iter().find(|r| r.url == bad_relay.url).unwrap();
+    assert_eq!(bad_row.capabilities.effective_max_event_bytes, Some(65_536));
+    assert_eq!(bad_row.capabilities.max_content_length, Some(65_536));
+    assert_eq!(bad_row.capabilities.min_pow_difficulty, Some(24));
+    assert!(bad_row.capabilities.auth_required);
+    assert!(bad_row.capabilities.supports_negentropy);
+    assert_eq!(
+        bad_row.capabilities.name.as_deref(),
+        Some("Restricted Relay")
+    );
+    assert_eq!(bad_row.capabilities.software.as_deref(), Some("strfry"));
+    assert_eq!(bad_row.capabilities.version.as_deref(), Some("1.2.3"));
+
+    let warning_kinds: Vec<_> = health
+        .warnings
+        .iter()
+        .map(|w| (w.kind, w.severity, w.observed_value, w.recommended_value))
+        .collect();
+    assert_eq!(
+        warning_kinds,
+        vec![
+            (
+                RelayWarningKind::InboxRelayRestrictsSenders,
+                RelayWarningSeverity::Warning,
+                None,
+                None,
+            ),
+            (
+                RelayWarningKind::RelayEventLimitTooSmall,
+                RelayWarningSeverity::Warning,
+                Some(65_536),
+                Some(131_072),
+            ),
+            (
+                RelayWarningKind::RelayRequiresHighPow,
+                RelayWarningSeverity::Warning,
+                Some(24),
+                Some(22),
+            ),
+        ]
+    );
+    let fetches_after_start = bad_relay.nip11_fetches.load(Ordering::SeqCst);
+    assert_eq!(fetches_after_start, 1);
+
+    // 2. Subsequent `check_account_relays` skips already-fresh NIP-11 entries
+    //    and emits no spurious `RelayHealthChanged`.
+    let _ = runtime.check_account_relays(&account.label).await.unwrap();
+    assert_eq!(
+        bad_relay.nip11_fetches.load(Ordering::SeqCst),
+        fetches_after_start
+    );
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(event, MarmotAppEvent::RelayHealthChanged { .. }),
+            "fresh NIP-11 cache must not flap RelayHealthChanged on re-check"
+        );
+    }
+
+    // 3. `propose_relay_repair` diagnoses the small/restricted/high-PoW relay
+    //    and replaces it with the eligible default (`third_relay`).
+    let proposal = runtime
+        .propose_relay_repair(&account.label, crate::RelayRepairScope::InboxOnly)
+        .await
+        .unwrap();
+    assert_eq!(proposal.mode, crate::RelayRepairMode::Applicable);
+    assert_eq!(proposal.removing.len(), 1);
+    assert_eq!(proposal.removing[0].url, bad_relay.url);
+    assert_eq!(
+        proposal.removing[0].reason,
+        Some(crate::RelayRepairReason::EventLimitTooSmall)
+    );
+    assert_eq!(proposal.adding.len(), 1);
+    assert_eq!(proposal.adding[0].url, third_relay.url);
+
+    // 4. Mutating cached NIP-11 (learning a smaller limit on `third_relay`)
+    //    causes `apply_relay_repair` revalidation to fail with
+    //    `StaleRelayRepairProposal` without signing or publishing.
+    app.inner.relay_caps.note_max_event_bytes_with_policy(
+        &third_relay.url,
+        &app.inner.config.relay_safety_policy(),
+        64 * 1024,
+    );
+    let stale_err = runtime
+        .apply_relay_repair(&account.label, proposal)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(stale_err, crate::AppError::StaleRelayRepairProposal),
+        "expected StaleRelayRepairProposal after NIP-11 shift, got {stale_err:?}"
+    );
+
+    // 5. Updating the account's relay list triggers background warming for the
+    //    newly added relay and emits `RelayHealthChanged`.
+    let fourth_doc = Arc::new(std::sync::Mutex::new(
+        serde_json::json!({
+            "name": "Fourth Relay",
+            "limitation": { "max_message_length": 262_154 }
+        })
+        .to_string(),
+    ));
+    let fourth_relay = nip11_and_ws_relay(fourth_doc).await;
+    let mut updated_lists = lists.clone();
+    updated_lists.inbox.created_at += 10;
+    updated_lists.inbox.relays.push(fourth_relay.url.clone());
+    updated_lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &updated_lists)
+        .unwrap();
+    let _ = app
+        .inner
+        .presentation_signals
+        .profile_updates
+        .send(account.account_id_hex.clone());
+
+    let after_edit = timeout(Duration::from_secs(15), async {
+        loop {
+            next_health_change(&mut events, &account.account_id_hex).await;
+            let h = runtime.account_relay_health(&account.label).await.unwrap();
+            if h.rows
+                .iter()
+                .find(|r| r.url == fourth_relay.url)
+                .is_some_and(|r| r.capabilities.nip11_status == crate::RelayNip11Status::Available)
+            {
+                return h;
+            }
+        }
+    })
+    .await
+    .expect("relay-list change warms newly added relay in background");
+    let fourth_row = after_edit
+        .rows
+        .iter()
+        .find(|r| r.url == fourth_relay.url)
+        .unwrap();
+    assert_eq!(
+        fourth_row.capabilities.name.as_deref(),
+        Some("Fourth Relay")
+    );
+    assert_eq!(
+        fourth_row.capabilities.effective_max_event_bytes,
+        Some(262_144)
+    );
+
+    runtime.shutdown().await;
+    bad_relay.server.abort();
+    good_relay.server.abort();
+    third_relay.server.abort();
+    fourth_relay.server.abort();
+}
+
+/// Offline `test-support` cache disables background NIP-11 warming completely:
+/// zero HTTP NIP-11 fetches are made on worker startup or `check_account_relays`.
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_test_mode_disables_proactive_nip11_warming() {
+    let doc = Arc::new(std::sync::Mutex::new(
+        serde_json::json!({ "name": "Should Not Fetch" }).to_string(),
+    ));
+    let relay = nip11_and_ws_relay(doc).await;
+    let dir = tempfile::tempdir().unwrap();
+    let account = marmot_account::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let mut app = crate::MarmotApp::with_relay_and_config(
+        dir.path(),
+        relay.url.clone(),
+        crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
+    );
+    app.inner_mut().relay_caps = crate::relay_caps::RelayCapsCache::disabled_for_test();
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.inbox.created_at = crate::unix_now_seconds();
+    lists.inbox.relays = vec![relay.url.clone()];
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let mut events = runtime.subscribe();
+    runtime.reconcile_accounts().await.unwrap();
+    // Wait for the worker's startup check to settle before invoking manual check.
+    timeout(Duration::from_secs(15), async {
+        loop {
+            next_health_change(&mut events, &account.account_id_hex).await;
+            let h = runtime.account_relay_health(&account.label).await.unwrap();
+            if h.rows
+                .iter()
+                .find(|r| r.url == relay.url)
+                .is_some_and(|r| r.state == RelayHealthState::Healthy && !r.checking)
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("startup check settles on offline test app");
+    let health = runtime.check_account_relays(&account.label).await.unwrap();
+    assert_eq!(relay.nip11_fetches.load(Ordering::SeqCst), 0);
+    let row = health.rows.iter().find(|r| r.url == relay.url).unwrap();
+    assert_eq!(
+        row.capabilities.nip11_status,
+        crate::RelayNip11Status::Unknown
+    );
+    runtime.shutdown().await;
+    relay.server.abort();
+}

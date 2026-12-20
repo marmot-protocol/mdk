@@ -1140,8 +1140,16 @@ relay is up or serves invitations; `liveness` is only the connection state.
   address, localhost or onion), `Failing` and `Suspected`, and is `None` otherwise. `liveness` is the row's
   `account_relay_liveness` status. `checked_at_unix` is when the check that decided `state` asked the relay, `checking`
   says a check of it is running, `last_healthy_unix` is when it last answered cleanly (`Healthy`),
-  `unhealthy_since_unix` is when its current continuous non-healthy streak started, and `consecutive_failures` is the
-  number of consecutive failed checks in that streak (persisted across restarts).
+  `unhealthy_since_unix` is when its current continuous non-healthy streak started, `consecutive_failures` is the
+  number of consecutive failed checks in that streak (persisted across restarts), and `capabilities`
+  (`RelayCapabilitiesSummaryFfi`) projects cached NIP-11 metadata and effective event/PoW limits locally without
+  dialing: `nip11_status` (`RelayNip11StatusFfi`: `Unknown`, `Available`, `Unavailable`, `Malformed`),
+  `effective_max_event_bytes` (minimum of deployment override, `max_message_length - 10`, `max_content_length`, and
+  fresh runtime-learned `TooLarge` refusal), `max_content_length`, `min_pow_difficulty` (maximum of NIP-11
+  `min_pow_difficulty` and fresh runtime-learned `pow:` refusal), `auth_required`, `payment_required`,
+  `restricted_writes`, `supports_negentropy`, and sanitized optional display strings `name`, `software`, and `version`.
+  Render `name`, `software`, and `version` as static plain text only (never Markdown, HTML, or auto-linked URLs) and
+  keep the canonical relay `url` as the primary title.
 - `warnings`, ordered from the most severe; `highest_severity`, the highest severity across all warnings (`None` without
   warnings); and `active_highest_severity`, the highest severity among non-dismissed warnings (`None` when no active
   warnings remain).
@@ -1165,11 +1173,14 @@ allows it, counting each canonical URL once:
 | `InboxRelaysNotAllowed` | `Warning` | Some inbox entries are not allowed, beside at least one usable inbox relay | the entries not allowed | `RemoveInboxRelay` | none |
 | `InboxRelayFailing` | `Warning` | Some inbox entries are `Failing`, beside at least one usable inbox relay: each refused to serve this account's inbox when checked | the failing entries | `RemoveInboxRelay` | none |
 | `InboxRelayUnreachable` | `Warning` | Some inbox entries have been persistently unreachable or timing out for at least 12 hours across at least 2 corroborated failed checks, beside at least one other usable inbox relay | the unreachable entries | `RemoveInboxRelay` | max unhealthy seconds / `43200` |
+| `InboxRelayRestrictsSenders` | `Warning` | Allowed inbox relays advertise NIP-11 `auth_required`, `payment_required`, or `restricted_writes`, beside at least one usable inbox relay | restricted inbox entries | `RemoveInboxRelay` | none |
+| `RelayEventLimitTooSmall` | `Warning` (< 128 KiB) / `Notice` (< 512 KiB) | Allowed account relays have `effective_max_event_bytes` below 128 KiB (`Warning`) or in 128 KiB..512 KiB (`Notice`); emitted separately per severity tier when both buckets match; never emitted when unknown | matching account relays | `RemoveInboxRelay` and/or `RemoveNip65Relay` (by role) | smallest limit bytes / `131072` (`Warning`) or `524288` (`Notice`) |
 | `SingleInboxRelay` | `Notice` | Exactly one inbox entry is usable (allowed, not `Failing`, and not persistently unreachable): an invitation sent through the list reaches this device at most there | that relay | `AddInboxRelay` | `1` / `2` |
 | `TooManyInboxRelays` | `Notice` (> 4) / `Warning` (> 10) | The published inbox list names more allowed relays than recommended (MDK truncates inbox checks and fanout at 16) | allowed inbox entries | `TrimInboxRelays` | allowed inbox count / `4` |
 | `TooManyRelays` | `Notice` (> 8) / `Warning` (> 16) | Combined inbox and NIP-65 lists name more distinct relays than recommended | every row | `TrimRelays` | total count / `8` |
 | `Nip65RelayUnreachable` | `Warning` | One or more NIP-65-only relays (not also in the inbox list) have been persistently unreachable or timing out for at least 12 hours across at least 2 corroborated failed checks | the unreachable NIP-65 entries | `RemoveNip65Relay` | max unhealthy seconds / `43200` |
 | `Nip65RelaysNotAllowed` | `Warning` | The NIP-65 list names relays refused by policy | the refused NIP-65 entries | `RemoveNip65Relay` | none |
+| `RelayRequiresHighPow` | `Warning` (> 22 bits) / `Notice` (16..=22 bits) | Allowed account relays require NIP-13 PoW above 22 bits (`Warning`) or in 16..=22 bits (`Notice`); emitted separately per severity tier when both buckets match | matching account relays | `RemoveInboxRelay` and/or `RemoveNip65Relay` (by role) | highest required bits / `22` (`Warning`) or `15` (`Notice`) |
 
 `Unchecked` and transiently `Suspected` entries (< 12 hours or < 2 failed checks) count as usable: only a refusal a
 check established takes an entry out for `NoAllowedInboxRelay`, and persistent unreachability (>= 12 hours and >= 2
@@ -1200,9 +1211,11 @@ dismissals for the account and returns the updated `AccountRelayHealthFfi`. Both
 ### Consent-gated relay repair
 
 `propose_relay_repair(account_ref, scope)` computes a `RelayRepairProposalFfi` purely from locally held kind `10050`
-(inbox) and kind `10002` (NIP-65) lists, dial policy, persisted relay health checks, and deployment defaults. It performs
-zero network I/O and never signs or publishes, so remote or host signers (NIP-46, Amber) are never prompted while
-previewing. `scope` selects `All`, `InboxOnly`, or `Nip65Only`. The returned `mode` is `Applicable` (ready to confirm),
+(inbox) and kind `10002` (NIP-65) lists, dial policy, persisted relay health checks, cached NIP-11 capabilities
+(flagging `< 128 KiB` event limits, inbox sender restrictions, and `> 22`-bit PoW, ranking `< 512 KiB` and moderate-PoW
+entries first during excess trims, and filtering replacement defaults by the same capability rules), and deployment
+defaults. It performs zero network I/O and never signs or publishes, so remote or host signers (NIP-46, Amber) are
+never prompted while previewing. `scope` selects `All`, `InboxOnly`, or `Nip65Only`. The returned `mode` is `Applicable` (ready to confirm),
 `NoChanges` (held lists already match the recommended plan), or `ManualReview` (for example when fewer than two
 repair-eligible inbox relays would remain, when a held event was truncated or has malformed relay tags, or when a
 future-dated event blocks monotonic replacement). Modifying the inbox list always requires at least two repair-eligible
@@ -1237,7 +1250,10 @@ unauthenticated reachability-only probes that never prompt the signer (clearing 
 `Unchecked` when a relay answers, without claiming `Healthy` or `Failing`); call `check_account_relays` from a user
 action for an authenticated check. NIP-65 reachability probes never prompt a signer. Observations persist per
 `(canonical_relay_url, probe_kind)` in the account's `app-cache.sqlite3` so reachability state and >= 12-hour
-unreachability hysteresis survive restarts.
+unreachability hysteresis survive restarts. The account worker also runs bounded, non-blocking background NIP-11 warming
+on worker startup, relay-list changes, `check_account_relays`, and periodic check cycles (skipping fresh cached entries
+and respecting dial safety without prompting external signers or blocking `account_relay_health`), emitting
+`RelayHealthChanged` when newly warmed capabilities change the announced snapshot.
 
 | State | When |
 | --- | --- |
@@ -1263,10 +1279,10 @@ fires nothing; the check and dismissal commands return their answer. Only a runn
 list-driven events, so also read the query when the account starts and when the relay screen opens. It carries no
 relays, and a missed, late or repeated event is harmless because the query is the source of truth.
 
-Later versions add kinds, faults, actions and states. Keep a default branch in every `match`/`when`/`switch` over
-`RelayWarningKindFfi`, `RelayHealthFaultFfi`, `RelayRepairActionFfi`, `RelayRoleFfi` and `RelayHealthStateFfi`. Rows
-and warnings name the account's own relays: show them to the account's owner, and keep them out of logs and
-diagnostics. Their `Debug` output omits URLs.
+Later versions add kinds, faults, actions, statuses and states. Keep a default branch in every `match`/`when`/`switch`
+over `RelayWarningKindFfi`, `RelayHealthFaultFfi`, `RelayRepairActionFfi`, `RelayRoleFfi`, `RelayHealthStateFfi`, and
+`RelayNip11StatusFfi`. Rows and warnings name the account's own relays: show them to the account's owner, and keep them
+out of logs and diagnostics. Their `Debug` output omits URLs and NIP-11 display strings.
 
 ## Public Nostr event verification
 

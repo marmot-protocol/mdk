@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep};
 use tokio_util::sync::CancellationToken;
 
@@ -46,6 +47,19 @@ pub(super) enum RelayCheckEvent {
     /// streak crossed the 12-hour hysteresis threshold; local relay health
     /// should be re-evaluated and announced (independent of network probes).
     LocalWakeup,
+    /// A bounded background NIP-11 capability warming pass finished; relay
+    /// health should be re-evaluated and announced if capabilities changed.
+    CapsWarmed,
+}
+
+struct RunningCapsWarm {
+    task: JoinHandle<()>,
+}
+
+impl Drop for RunningCapsWarm {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 struct Running {
@@ -69,11 +83,18 @@ enum AutoCheckState {
 pub(super) struct RelayChecks {
     running: Option<Running>,
     auto_check: AutoCheckState,
-    /// Cancels the current client's check.
+    /// Cancels the current client's check and background NIP-11 warming.
     cancel: CancellationToken,
     /// Checks of a replaced client, still finishing. The worker waits for
     /// them when it returns.
     retired: Vec<RunningInboxCheck>,
+    /// Bounded background NIP-11 warming task for the current client.
+    warming: Option<RunningCapsWarm>,
+    /// Coalesced target list for one follow-up warm pass if relay lists or a
+    /// check request arrived while a warm pass was already in flight.
+    pending_warm: Option<Vec<String>>,
+    /// Warming tasks of a replaced client, drained on worker shutdown.
+    retired_warms: Vec<RunningCapsWarm>,
     /// Periodic reachability check timer (6h + jitter, or test override).
     periodic_sleep: Pin<Box<Sleep>>,
     periodic_account_seed: String,
@@ -93,6 +114,9 @@ impl RelayChecks {
             auto_check: AutoCheckState::Pending,
             cancel: CancellationToken::new(),
             retired: Vec::new(),
+            warming: None,
+            pending_warm: None,
+            retired_warms: Vec::new(),
             periodic_sleep: Box::pin(tokio::time::sleep_until(Instant::now() + initial_delay)),
             periodic_account_seed: account_id_hex.to_owned(),
             periodic_cycle: 1,
@@ -242,6 +266,54 @@ impl RelayChecks {
         }
     }
 
+    /// Start (or coalesce) a bounded, non-blocking background NIP-11 warming
+    /// pass for `label`'s policy-allowed account and default relays.
+    ///
+    /// Skips fresh cached entries, respects dial safety and `test-support`
+    /// offline mode, never prompts an external signer, and never blocks
+    /// `account_relay_health` or relay checks.
+    pub(super) fn start_warm(&mut self, client: &AppClient, label: &str) {
+        if !client.app.relay_caps_warming_enabled() {
+            return;
+        }
+        let Ok(targets) = client.app.relay_caps_warm_targets(label) else {
+            return;
+        };
+        if targets.is_empty() {
+            return;
+        }
+        if self.warming.is_some() {
+            self.pending_warm = Some(targets);
+            return;
+        }
+        self.spawn_warm(client, targets);
+    }
+
+    /// Launch any coalesced follow-up NIP-11 warming pass queued while the
+    /// previous pass was in flight.
+    pub(super) fn finish_warm(&mut self, client: &AppClient) {
+        if let Some(targets) = self.pending_warm.take()
+            && client.app.relay_caps_warming_enabled()
+            && !targets.is_empty()
+        {
+            self.spawn_warm(client, targets);
+        }
+    }
+
+    fn spawn_warm(&mut self, client: &AppClient, targets: Vec<String>) {
+        let cache = client.app.inner.relay_caps.clone();
+        let policy = client.app.inner.config.relay_safety_policy();
+        let cancel = self.cancel.clone();
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                () = cache.warm_relays_with_policy(&targets, &policy) => {}
+            }
+        });
+        self.warming = Some(RunningCapsWarm { task });
+    }
+
     /// The relays the running check dials.
     pub(super) fn checking(&self) -> BTreeSet<String> {
         self.running
@@ -251,16 +323,26 @@ impl RelayChecks {
     }
 
     /// Next relay-check event: either the running check's outcome, the
-    /// periodic reachability check timer when idle, or a local wakeup (warning
-    /// snooze expiration or 12-hour hysteresis threshold crossing). Cancel-safe.
+    /// periodic reachability check timer when idle, a local wakeup (warning
+    /// snooze expiration or 12-hour hysteresis threshold crossing), or a
+    /// completed background NIP-11 warming pass. Cancel-safe.
     pub(super) async fn next_event(&mut self) -> RelayCheckEvent {
         let running = &mut self.running;
         let periodic_sleep = &mut self.periodic_sleep;
         let wakeup_sleep = &mut self.local_wakeup_sleep;
         let wakeup_unix = &mut self.local_wakeup_unix;
+        let warming = &mut self.warming;
         let wakeup_fut = async {
             match wakeup_sleep.as_mut() {
                 Some(sleep) => sleep.as_mut().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let warm_fut = async {
+            match warming.as_mut() {
+                Some(active) => {
+                    let _ = (&mut active.task).await;
+                }
                 None => std::future::pending::<()>().await,
             }
         };
@@ -279,6 +361,10 @@ impl RelayChecks {
                 *wakeup_sleep = None;
                 *wakeup_unix = None;
                 RelayCheckEvent::LocalWakeup
+            }
+            () = warm_fut => {
+                *warming = None;
+                RelayCheckEvent::CapsWarmed
             }
         }
     }
@@ -306,27 +392,36 @@ impl RelayChecks {
         running.respond.map(|respond| (respond, result))
     }
 
-    /// Before the worker replaces its client: cancel its check. Its result
-    /// never reaches the next client, and a host waiting on it hears the
-    /// worker dropped its reply.
+    /// Before the worker replaces its client: cancel its check and warming.
+    /// Their results never reach the next client, and a host waiting on a
+    /// check hears the worker dropped its reply.
     pub(super) fn replace(&mut self) {
         self.retired.retain(|check| !check.is_finished());
+        self.retired_warms.retain(|warm| !warm.task.is_finished());
         self.cancel.cancel();
         self.cancel = CancellationToken::new();
         self.auto_check = AutoCheckState::Pending;
         self.arm_periodic();
         self.local_wakeup_sleep = None;
         self.local_wakeup_unix = None;
+        self.pending_warm = None;
         self.retired
             .extend(self.running.take().map(|running| running.check));
+        self.retired_warms.extend(self.warming.take());
     }
 
-    /// When the worker returns: cancel the check and wait for its task.
+    /// When the worker returns: cancel the check and warming tasks and wait
+    /// for them to finish.
     pub(super) async fn end(&mut self) {
         self.cancel.cancel();
+        self.pending_warm = None;
         let running = self.running.take().map(|running| running.check);
         for check in running.into_iter().chain(self.retired.drain(..)) {
             check.end().await;
+        }
+        let warming = self.warming.take();
+        for mut warm in warming.into_iter().chain(self.retired_warms.drain(..)) {
+            let _ = (&mut warm.task).await;
         }
     }
 }

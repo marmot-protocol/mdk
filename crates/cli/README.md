@@ -675,11 +675,15 @@ wn usage-diagnostics disable
   follows-of-follows).
 - `notifications subscribe` (deprecated) streams daemon-backed local notification updates as JSON lines.
 - `relays health` (alias `relay health`) inspects the account's held inbox and NIP-65 relay lists, dial policy, live
-  liveness (when forwarded through `wnd`), and inbox warnings without dialing. Pass `--check` to actively probe allowed
-  inbox relays; when `wnd` is already running an inbox check for the account, `--check` fails with
+  liveness (when forwarded through `wnd`), persisted reachability observations, cached NIP-11 capabilities/limits, and
+  prioritized warnings without dialing. Pass `--check` to actively probe allowed inbox and NIP-65 relays (and trigger
+  bounded NIP-11 warming); when `wnd` is already running a relay check for the account, `--check` fails with
   `relay_check_running`. With `--json`, `result` contains `account_id`, `npub`, `inbox_list`,
-  `falls_back_to_defaults`, `highest_severity`, `rows` (`url`, `roles`, `state`, `fault`, `liveness`,
-  `checked_at_unix`, `checking`), and prioritized `warnings` (`kind`, `severity`, `relays`, `actions`).
+  `falls_back_to_defaults`, `highest_severity`, `active_highest_severity`, `rows` (`url`, `roles`, `state`, `fault`,
+  `liveness`, `checked_at_unix`, `checking`, `last_healthy_unix`, `unhealthy_since_unix`, `consecutive_failures`,
+  `capabilities`), and prioritized `warnings` (`kind`, `severity`, `relays`, `actions`, `observed_value`,
+  `recommended_value`, `dismissed`, `affected_relays_fingerprint`, `dismissed_until_unix`). Human output renders concise
+  capability pills (size limit, PoW, restrictions, negentropy, sanitized `name`/`software`/`version`) and warnings.
 - `relays repair` (alias `relay repair`) previews a consent-gated relay-list repair proposal locally without dialing or
   signing (`--scope all|inbox|nip65`, default `all`), printing its `proposal_id`. Pass `--apply --proposal-id <id>` to
   bind confirmation to the previewed proposal, revalidate locally (failing with `stale_relay_repair_proposal` if lists

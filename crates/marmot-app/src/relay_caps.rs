@@ -96,16 +96,19 @@ pub(crate) struct CachedEffectiveLimits {
     /// Effective serialized event byte limit: minimum of deployment override,
     /// `max_message_length - 10`, and fresh learned `TooLarge` upper bound.
     /// Does not fold `max_content_length` (which counts `event.content` chars).
+    #[cfg(test)]
     pub(crate) max_serialized_event_bytes: Option<u64>,
     /// Effective overall event limit for health advisories: minimum of
     /// deployment override, `max_message_length - 10`, `max_content_length`,
     /// and fresh learned `TooLarge` upper bound.
     pub(crate) max_event_bytes: Option<u64>,
     /// Raw NIP-11 `limitation.max_message_length`, when advertised.
+    #[cfg(test)]
     pub(crate) max_message_length: Option<u64>,
     /// Raw NIP-11 `limitation.max_content_length`, when advertised.
     pub(crate) max_content_length: Option<u64>,
     /// Fresh runtime-learned `TooLarge` upper bound, if any.
+    #[cfg(test)]
     pub(crate) learned_max_event_bytes: Option<u64>,
     /// Effective NIP-13 PoW difficulty: maximum of NIP-11 `min_pow_difficulty`
     /// and any fresh runtime-learned `pow:` refusal.
@@ -117,13 +120,6 @@ pub(crate) struct CachedEffectiveLimits {
 ///
 /// Untrusted display metadata (`name`, `software`, `version`) is sanitized and
 /// redacted in [`fmt::Debug`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "projected into AccountRelayHealth in the follow-up PR once #4645 lands"
-    )
-)]
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct CachedRelayInfo {
     pub(crate) status: Nip11FetchStatus,
@@ -134,36 +130,43 @@ pub(crate) struct CachedRelayInfo {
     pub(crate) payment_required: bool,
     pub(crate) restricted_writes: bool,
     pub(crate) supports_negentropy: bool,
+    #[cfg(test)]
     pub(crate) max_limit: Option<u32>,
+    #[cfg(test)]
     pub(crate) max_event_tags: Option<u32>,
+    #[cfg(test)]
     pub(crate) created_at_lower_limit: Option<u64>,
+    #[cfg(test)]
     pub(crate) supported_nips: Vec<u16>,
     pub(crate) name: Option<String>,
     pub(crate) software: Option<String>,
     pub(crate) version: Option<String>,
+    #[cfg(test)]
     pub(crate) fetched_at_unix: Option<u64>,
 }
 
 impl fmt::Debug for CachedRelayInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CachedRelayInfo")
-            .field("status", &self.status)
+        let mut s = f.debug_struct("CachedRelayInfo");
+        s.field("status", &self.status)
             .field("max_event_bytes", &self.max_event_bytes)
             .field("max_content_length", &self.max_content_length)
             .field("min_pow_difficulty", &self.min_pow_difficulty)
             .field("auth_required", &self.auth_required)
             .field("payment_required", &self.payment_required)
             .field("restricted_writes", &self.restricted_writes)
-            .field("supports_negentropy", &self.supports_negentropy)
-            .field("max_limit", &self.max_limit)
+            .field("supports_negentropy", &self.supports_negentropy);
+        #[cfg(test)]
+        s.field("max_limit", &self.max_limit)
             .field("max_event_tags", &self.max_event_tags)
             .field("created_at_lower_limit", &self.created_at_lower_limit)
-            .field("supported_nips", &self.supported_nips)
-            .field("has_name", &self.name.is_some())
+            .field("supported_nips", &self.supported_nips);
+        s.field("has_name", &self.name.is_some())
             .field("has_software", &self.software.is_some())
-            .field("has_version", &self.version.is_some())
-            .field("fetched_at_unix", &self.fetched_at_unix)
-            .finish()
+            .field("has_version", &self.version.is_some());
+        #[cfg(test)]
+        s.field("fetched_at_unix", &self.fetched_at_unix);
+        s.finish()
     }
 }
 
@@ -721,7 +724,7 @@ impl RelayCapsCache {
         }
     }
 
-    fn is_offline_disabled(&self) -> bool {
+    pub(crate) fn is_offline_disabled(&self) -> bool {
         #[cfg(feature = "test-support")]
         {
             self.offline_disabled
@@ -964,13 +967,7 @@ impl RelayCapsCache {
     /// hydrating from `SharedStore` on cold start for public relay URLs and
     /// combining any deployment override, fresh NIP-11 document, and fresh
     /// runtime-learned `TooLarge` / `pow:` bounds.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "projected into AccountRelayHealth in the follow-up PR once #4645 lands"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn cached_effective_limits_with_policy(
         &self,
         endpoint: &str,
@@ -1005,13 +1002,6 @@ impl RelayCapsCache {
 
     /// Non-dialing read of the full cached capability snapshot for `endpoint`,
     /// ready for `AccountRelayHealth` projection.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "projected into AccountRelayHealth in the follow-up PR once #4645 lands"
-        )
-    )]
     pub(crate) fn cached_relay_info_with_policy(
         &self,
         endpoint: &str,
@@ -1043,6 +1033,7 @@ impl RelayCapsCache {
         let fresh_slot = entry
             .and_then(|entry| entry.nip11.as_ref())
             .filter(|slot| now < slot.fresh_until);
+        #[cfg(test)]
         let (status, fetched_at_unix, doc) = match fresh_slot {
             Some(slot) => (
                 slot.status,
@@ -1050,6 +1041,11 @@ impl RelayCapsCache {
                 slot.document.as_ref(),
             ),
             None => (Nip11FetchStatus::Unknown, None, None),
+        };
+        #[cfg(not(test))]
+        let (status, doc) = match fresh_slot {
+            Some(slot) => (slot.status, slot.document.as_ref()),
+            None => (Nip11FetchStatus::Unknown, None),
         };
         CachedRelayInfo {
             status,
@@ -1060,15 +1056,20 @@ impl RelayCapsCache {
             payment_required: doc.is_some_and(|doc| doc.payment_required),
             restricted_writes: doc.is_some_and(|doc| doc.restricted_writes),
             supports_negentropy: doc.is_some_and(|doc| doc.caps.negentropy),
+            #[cfg(test)]
             max_limit: doc.and_then(|doc| doc.caps.max_limit),
+            #[cfg(test)]
             max_event_tags: doc.and_then(|doc| doc.max_event_tags),
+            #[cfg(test)]
             created_at_lower_limit: doc.and_then(|doc| doc.created_at_lower_limit),
+            #[cfg(test)]
             supported_nips: doc
                 .map(|doc| doc.supported_nips.clone())
                 .unwrap_or_default(),
             name: doc.and_then(|doc| doc.name.clone()),
             software: doc.and_then(|doc| doc.software.clone()),
             version: doc.and_then(|doc| doc.version.clone()),
+            #[cfg(test)]
             fetched_at_unix,
         }
     }
@@ -1080,13 +1081,6 @@ impl RelayCapsCache {
     /// fresh cached entries in memory or `SharedStore`. Cancel-safe: dropping
     /// the returned future aborts in-flight HTTP fetches and cleans up
     /// single-flight locks without corrupting completed entries.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called from account worker startup and relay checks in follow-up PR once #4645 lands"
-        )
-    )]
     pub(crate) async fn warm_relays_with_policy(
         &self,
         endpoints: impl IntoIterator<Item = impl AsRef<str>>,
@@ -1513,6 +1507,7 @@ fn effective_limits_from_entry(
         .and_then(|entry| entry.learned_max_event_bytes)
         .filter(|bound| now < bound.fresh_until)
         .map(|bound| bound.value);
+    #[cfg(test)]
     let max_serialized_event_bytes = [
         deployment_max_event_bytes,
         message_event_limit,
@@ -1540,10 +1535,13 @@ fn effective_limits_from_entry(
         (a, b) => a.or(b),
     };
     CachedEffectiveLimits {
+        #[cfg(test)]
         max_serialized_event_bytes,
         max_event_bytes,
+        #[cfg(test)]
         max_message_length,
         max_content_length,
+        #[cfg(test)]
         learned_max_event_bytes,
         min_pow_difficulty,
     }

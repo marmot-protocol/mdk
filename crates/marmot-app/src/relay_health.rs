@@ -29,6 +29,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::relay_caps::{CachedRelayInfo, MAX_WARM_RELAYS, Nip11FetchStatus};
 use nostr_directory::{
     AccountRelayListStatus, DirectoryAccount, DirectoryCache, DirectoryResources,
     RelayHealthObservationRecord, RelayWarningDismissalRecord,
@@ -66,6 +67,27 @@ pub(crate) const RECOMMENDED_MAX_TOTAL_RELAYS: usize = 8;
 
 /// Warning ceiling for total distinct account relays (`Warning` above this).
 pub(crate) const WARNING_MAX_TOTAL_RELAYS: usize = 16;
+
+/// Event-size floor in bytes (128 KiB, matching `COMMIT_SIZE_FLOOR_BYTES`).
+/// Effective limits strictly below this raise a `Warning` (`RelayEventLimitTooSmall`).
+pub(crate) const RELAY_EVENT_LIMIT_WARNING_BYTES: u64 =
+    transport_nostr::COMMIT_SIZE_FLOOR_BYTES as u64;
+
+/// Recommended event-size headroom in bytes (512 KiB) for large / post-quantum
+/// events. Effective limits in `128 KiB .. 512 KiB` raise a `Notice`.
+pub(crate) const RELAY_EVENT_LIMIT_NOTICE_BYTES: u64 = 512 * 1024;
+
+/// Maximum NIP-13 proof-of-work difficulty supported by MDK (22 bits, matching
+/// `MAX_WELCOME_POW_DIFFICULTY`). Higher requirements raise a `Warning`.
+pub(crate) const RELAY_POW_WARNING_MAX_BITS: u8 = 22;
+
+/// Minimum NIP-13 proof-of-work difficulty that raises a moderate-PoW `Notice`
+/// (16..=22 bits).
+pub(crate) const RELAY_POW_NOTICE_MIN_BITS: u8 = 16;
+
+/// Recommended maximum PoW difficulty (15 bits) reported as `recommended_value`
+/// on a `Notice`-tier `RelayRequiresHighPow` warning.
+pub(crate) const RELAY_POW_NOTICE_RECOMMENDED_MAX_BITS: u8 = 15;
 
 /// The account's relay health: one row per relay it uses and the warnings
 /// those rows raise. Relay URLs here are display data for the account's owner.
@@ -114,6 +136,118 @@ pub enum RelayListPresence {
     Published,
 }
 
+/// Outcome of the latest NIP-11 relay information document fetch.
+///
+/// Only [`Self::Available`] carries parsed NIP-11 capabilities, so an unfetched,
+/// expired, unreachable, or malformed document is never mistaken for a document
+/// advertising no limits. Later versions may append statuses: keep a default
+/// branch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RelayNip11Status {
+    /// No fresh NIP-11 fetch outcome is cached (never fetched, expired, or refused).
+    #[default]
+    Unknown,
+    /// A valid NIP-11 document was fetched and parsed.
+    Available,
+    /// The relay was unreachable, timed out, or returned a non-2xx reply.
+    Unavailable,
+    /// The relay returned an oversized, non-UTF-8, or invalid JSON reply.
+    Malformed,
+}
+
+impl From<Nip11FetchStatus> for RelayNip11Status {
+    fn from(status: Nip11FetchStatus) -> Self {
+        match status {
+            Nip11FetchStatus::Unknown => Self::Unknown,
+            Nip11FetchStatus::Available => Self::Available,
+            Nip11FetchStatus::Unavailable => Self::Unavailable,
+            Nip11FetchStatus::Malformed => Self::Malformed,
+        }
+    }
+}
+
+/// Cached NIP-11 capability summary and effective limits projected onto one
+/// [`RelayHealthRow`] without performing network I/O.
+///
+/// `name`, `software`, and `version` are untrusted operator-supplied metadata
+/// sanitized by MDK to bounded plain text; render them as static plain text
+/// only and keep the canonical relay URL as the primary title. Their values are
+/// redacted in [`std::fmt::Debug`].
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RelayCapabilitiesSummary {
+    /// Outcome of the latest NIP-11 fetch.
+    pub nip11_status: RelayNip11Status,
+    /// Effective overall event limit in bytes: minimum of deployment override,
+    /// `limitation.max_message_length - 10`, `limitation.max_content_length`,
+    /// and any fresh runtime-learned `TooLarge` refusal. `None` when unknown.
+    pub effective_max_event_bytes: Option<u64>,
+    /// Raw NIP-11 `limitation.max_content_length`, when advertised.
+    pub max_content_length: Option<u64>,
+    /// Effective NIP-13 PoW difficulty: maximum of NIP-11
+    /// `limitation.min_pow_difficulty` and any fresh runtime-learned `pow:`
+    /// refusal. `None` when 0 or absent.
+    pub min_pow_difficulty: Option<u8>,
+    /// `true` when NIP-11 `limitation.auth_required` is true (always `false`
+    /// unless `nip11_status == Available`).
+    pub auth_required: bool,
+    /// `true` when NIP-11 `limitation.payment_required` is true.
+    pub payment_required: bool,
+    /// `true` when NIP-11 `limitation.restricted_writes` is true.
+    pub restricted_writes: bool,
+    /// `true` when NIP-11 `supported_nips` includes NIP-77 (`77`).
+    pub supports_negentropy: bool,
+    /// Sanitized NIP-11 `name`, bounded to <= 128 UTF-8 bytes.
+    pub name: Option<String>,
+    /// Sanitized NIP-11 `software`, bounded to <= 256 UTF-8 bytes.
+    pub software: Option<String>,
+    /// Sanitized NIP-11 `version`, bounded to <= 64 UTF-8 bytes.
+    pub version: Option<String>,
+}
+
+impl RelayCapabilitiesSummary {
+    /// Whether this relay's NIP-11 document advertises any sender restriction
+    /// (`auth_required`, `payment_required`, or `restricted_writes`).
+    pub(crate) fn restricts_senders(&self) -> bool {
+        self.auth_required || self.payment_required || self.restricted_writes
+    }
+}
+
+impl From<CachedRelayInfo> for RelayCapabilitiesSummary {
+    fn from(info: CachedRelayInfo) -> Self {
+        Self {
+            nip11_status: info.status.into(),
+            effective_max_event_bytes: info.max_event_bytes,
+            max_content_length: info.max_content_length,
+            min_pow_difficulty: info.min_pow_difficulty,
+            auth_required: info.auth_required,
+            payment_required: info.payment_required,
+            restricted_writes: info.restricted_writes,
+            supports_negentropy: info.supports_negentropy,
+            name: info.name,
+            software: info.software,
+            version: info.version,
+        }
+    }
+}
+
+impl std::fmt::Debug for RelayCapabilitiesSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayCapabilitiesSummary")
+            .field("nip11_status", &self.nip11_status)
+            .field("effective_max_event_bytes", &self.effective_max_event_bytes)
+            .field("max_content_length", &self.max_content_length)
+            .field("min_pow_difficulty", &self.min_pow_difficulty)
+            .field("auth_required", &self.auth_required)
+            .field("payment_required", &self.payment_required)
+            .field("restricted_writes", &self.restricted_writes)
+            .field("supports_negentropy", &self.supports_negentropy)
+            .field("has_name", &self.name.is_some())
+            .field("has_software", &self.software.is_some())
+            .field("has_version", &self.version.is_some())
+            .finish()
+    }
+}
+
 /// One relay the account's lists name.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RelayHealthRow {
@@ -143,6 +277,8 @@ pub struct RelayHealthRow {
     /// Number of consecutive failed checks in the current non-healthy streak,
     /// persisted across restarts; `0` when healthy or unchecked.
     pub consecutive_failures: u32,
+    /// Cached NIP-11 capabilities and effective event/PoW limits for this relay.
+    pub capabilities: RelayCapabilitiesSummary,
 }
 
 impl std::fmt::Debug for RelayHealthRow {
@@ -158,6 +294,7 @@ impl std::fmt::Debug for RelayHealthRow {
             .field("last_healthy_unix", &self.last_healthy_unix)
             .field("unhealthy_since_unix", &self.unhealthy_since_unix)
             .field("consecutive_failures", &self.consecutive_failures)
+            .field("capabilities", &self.capabilities)
             .finish()
     }
 }
@@ -401,13 +538,31 @@ pub enum RelayWarningKind {
     /// Warning: the NIP-65 list names relays refused by policy (retired,
     /// invalid, or unsafe). `observed_value` and `recommended_value` are `None`.
     Nip65RelaysNotAllowed,
+    /// Warning (< 128 KiB) or Notice (128 KiB .. 512 KiB): one or more allowed
+    /// account relays advertise or enforce an effective max event size below
+    /// recommended limits. `observed_value` is the smallest limit among `relays`
+    /// in bytes; `recommended_value` is `131_072` (`Warning`) or `524_288`
+    /// (`Notice`). Emitted separately per severity tier when relays fall into
+    /// both buckets. Never emitted when the limit is unknown.
+    RelayEventLimitTooSmall,
+    /// Warning: one or more allowed inbox relays advertise NIP-11
+    /// `auth_required`, `payment_required`, or `restricted_writes`, which can
+    /// block third-party Welcome senders even when the owner's own read passes.
+    /// `observed_value` and `recommended_value` are `None`.
+    InboxRelayRestrictsSenders,
+    /// Warning (> 22 bits) or Notice (16..=22 bits): one or more allowed
+    /// account relays require high NIP-13 proof-of-work difficulty.
+    /// `observed_value` is the highest required difficulty in bits among
+    /// `relays`; `recommended_value` is `22` (`Warning`) or `15` (`Notice`).
+    /// Emitted separately per severity tier when relays fall into both buckets.
+    RelayRequiresHighPow,
 }
 
 impl RelayWarningKind {
     /// Baseline severity for this warning kind. Dynamic-severity kinds
-    /// (`TooManyInboxRelays`, `TooManyRelays`) may escalate on
-    /// [`AccountRelayWarning::severity`]; callers should always read
-    /// `warning.severity`.
+    /// (`TooManyInboxRelays`, `TooManyRelays`, `RelayEventLimitTooSmall`,
+    /// `RelayRequiresHighPow`) may escalate on [`AccountRelayWarning::severity`];
+    /// callers should always read `warning.severity`.
     pub fn severity(self) -> RelayWarningSeverity {
         match self {
             Self::InboxListEmpty | Self::NoAllowedInboxRelay | Self::AllInboxRelaysUnreachable => {
@@ -416,11 +571,14 @@ impl RelayWarningKind {
             Self::InboxRelaysNotAllowed
             | Self::InboxRelayFailing
             | Self::InboxRelayUnreachable
+            | Self::InboxRelayRestrictsSenders
             | Self::Nip65RelayUnreachable
             | Self::Nip65RelaysNotAllowed => RelayWarningSeverity::Warning,
-            Self::SingleInboxRelay | Self::TooManyInboxRelays | Self::TooManyRelays => {
-                RelayWarningSeverity::Notice
-            }
+            Self::SingleInboxRelay
+            | Self::TooManyInboxRelays
+            | Self::TooManyRelays
+            | Self::RelayEventLimitTooSmall
+            | Self::RelayRequiresHighPow => RelayWarningSeverity::Notice,
         }
     }
 
@@ -431,7 +589,10 @@ impl RelayWarningKind {
                 RelayRepairAction::RemoveInboxRelay,
                 RelayRepairAction::AddInboxRelay,
             ],
-            Self::InboxRelaysNotAllowed | Self::InboxRelayFailing | Self::InboxRelayUnreachable => {
+            Self::InboxRelaysNotAllowed
+            | Self::InboxRelayFailing
+            | Self::InboxRelayUnreachable
+            | Self::InboxRelayRestrictsSenders => {
                 vec![RelayRepairAction::RemoveInboxRelay]
             }
             Self::TooManyInboxRelays => vec![RelayRepairAction::TrimInboxRelays],
@@ -439,6 +600,10 @@ impl RelayWarningKind {
             Self::Nip65RelayUnreachable | Self::Nip65RelaysNotAllowed => {
                 vec![RelayRepairAction::RemoveNip65Relay]
             }
+            Self::RelayEventLimitTooSmall | Self::RelayRequiresHighPow => vec![
+                RelayRepairAction::RemoveInboxRelay,
+                RelayRepairAction::RemoveNip65Relay,
+            ],
         }
     }
 
@@ -459,11 +624,14 @@ impl RelayWarningKind {
             Self::InboxRelaysNotAllowed => 3,
             Self::InboxRelayFailing => 4,
             Self::InboxRelayUnreachable => 5,
-            Self::Nip65RelayUnreachable => 6,
-            Self::Nip65RelaysNotAllowed => 7,
-            Self::TooManyInboxRelays => 8,
-            Self::TooManyRelays => 9,
-            Self::SingleInboxRelay => 10,
+            Self::InboxRelayRestrictsSenders => 6,
+            Self::RelayEventLimitTooSmall => 7,
+            Self::Nip65RelayUnreachable => 8,
+            Self::Nip65RelaysNotAllowed => 9,
+            Self::RelayRequiresHighPow => 10,
+            Self::TooManyInboxRelays => 11,
+            Self::TooManyRelays => 12,
+            Self::SingleInboxRelay => 13,
         }
     }
 
@@ -480,6 +648,9 @@ impl RelayWarningKind {
             Self::AllInboxRelaysUnreachable => "all_inbox_relays_unreachable",
             Self::Nip65RelayUnreachable => "nip65_relay_unreachable",
             Self::Nip65RelaysNotAllowed => "nip65_relays_not_allowed",
+            Self::RelayEventLimitTooSmall => "relay_event_limit_too_small",
+            Self::InboxRelayRestrictsSenders => "inbox_relay_restricts_senders",
+            Self::RelayRequiresHighPow => "relay_requires_high_pow",
         }
     }
 
@@ -496,6 +667,9 @@ impl RelayWarningKind {
             "all_inbox_relays_unreachable" => Some(Self::AllInboxRelaysUnreachable),
             "nip65_relay_unreachable" => Some(Self::Nip65RelayUnreachable),
             "nip65_relays_not_allowed" => Some(Self::Nip65RelaysNotAllowed),
+            "relay_event_limit_too_small" => Some(Self::RelayEventLimitTooSmall),
+            "inbox_relay_restricts_senders" => Some(Self::InboxRelayRestrictsSenders),
+            "relay_requires_high_pow" => Some(Self::RelayRequiresHighPow),
             _ => None,
         }
     }
@@ -610,16 +784,32 @@ fn observed_unhealthy_secs(row: &RelayHealthRow, now_unix: u64) -> Option<u64> {
     Some(reference.saturating_sub(since))
 }
 
+fn removal_actions_for_rows(rows: &[&RelayHealthRow]) -> Vec<RelayRepairAction> {
+    let mut actions = Vec::new();
+    if rows.iter().any(|row| row.roles.contains(&RelayRole::Inbox)) {
+        actions.push(RelayRepairAction::RemoveInboxRelay);
+    }
+    if rows
+        .iter()
+        .any(|row| row.roles.contains(&RelayRole::Write) || row.roles.contains(&RelayRole::Read))
+    {
+        actions.push(RelayRepairAction::RemoveNip65Relay);
+    }
+    actions
+}
+
 /// The account's relay health from its held `lists`, with every relay judged
 /// by `classify` (the relay plane's dial policy), each allowed relay's state
-/// by its persisted + live observation in `checks`, and `dismissals` evaluated
-/// against `now_unix`. Returns the health projection plus any stored dismissal
-/// kind keys that expired, escalated in severity, or whose affected relay set
-/// changed (for auto-clearing from SQLite).
+/// by its persisted + live observation in `checks`, its cached NIP-11
+/// capabilities from `capabilities_for`, and `dismissals` evaluated against
+/// `now_unix`. Returns the health projection plus any stored dismissal records
+/// that expired, escalated in severity, or whose affected relay set changed
+/// (for auto-clearing from SQLite).
 pub(crate) fn account_relay_health_with_dismissals(
     lists: &AccountRelayListStatus,
     classify: impl FnOnce(Vec<String>) -> Vec<RelayEndpointClassification>,
     checks: &CheckSnapshot,
+    capabilities_for: impl Fn(&str) -> RelayCapabilitiesSummary,
     dismissals: &[WarningDismissal],
     now_unix: u64,
 ) -> (AccountRelayHealth, Vec<WarningDismissal>) {
@@ -657,6 +847,11 @@ pub(crate) fn account_relay_health_with_dismissals(
                 (None, None) => (RelayHealthState::Unchecked, None),
             };
             let allowed_check = check.filter(|_| state != RelayHealthState::NotAllowed);
+            let capabilities = if state == RelayHealthState::NotAllowed {
+                RelayCapabilitiesSummary::default()
+            } else {
+                capabilities_for(&url)
+            };
             RelayHealthRow {
                 checked_at_unix: allowed_check
                     .filter(|check| check.state != RelayHealthState::Unchecked)
@@ -670,6 +865,7 @@ pub(crate) fn account_relay_health_with_dismissals(
                 state,
                 fault,
                 liveness: RelayLivenessStatus::Unknown,
+                capabilities,
             }
         })
         .collect::<Vec<_>>();
@@ -706,6 +902,9 @@ pub(crate) fn account_relay_health_with_dismissals(
     let allowed_inbox = inbox_urls(&|row| row.state != RelayHealthState::NotAllowed);
     let refused = inbox_urls(&|row| row.state == RelayHealthState::NotAllowed);
     let failing = inbox_urls(&|row| row.state == RelayHealthState::Failing);
+    let restricted_inbox = inbox_urls(&|row| {
+        row.state != RelayHealthState::NotAllowed && row.capabilities.restricts_senders()
+    });
     let unreachable_inbox_rows = inbox
         .iter()
         .copied()
@@ -717,31 +916,34 @@ pub(crate) fn account_relay_health_with_dismissals(
         .collect::<Vec<_>>();
 
     let mut warnings = Vec::new();
-    let mut push_warning = |kind: RelayWarningKind,
-                            severity: RelayWarningSeverity,
-                            relays: Vec<String>,
-                            observed_value: Option<u64>,
-                            recommended_value: Option<u64>| {
-        let fingerprint = affected_relays_fingerprint(&relays);
-        warnings.push(AccountRelayWarning {
-            kind,
-            severity,
-            relays,
-            actions: kind.actions(),
-            observed_value,
-            recommended_value,
-            dismissed: false,
-            affected_relays_fingerprint: fingerprint,
-            dismissed_until_unix: None,
-        });
-    };
+    let mut push_warning_with_actions =
+        |kind: RelayWarningKind,
+         severity: RelayWarningSeverity,
+         relays: Vec<String>,
+         actions: Vec<RelayRepairAction>,
+         observed_value: Option<u64>,
+         recommended_value: Option<u64>| {
+            let fingerprint = affected_relays_fingerprint(&relays);
+            warnings.push(AccountRelayWarning {
+                kind,
+                severity,
+                relays,
+                actions,
+                observed_value,
+                recommended_value,
+                dismissed: false,
+                affected_relays_fingerprint: fingerprint,
+                dismissed_until_unix: None,
+            });
+        };
 
     if inbox_list == RelayListPresence::Published {
         if inbox.is_empty() {
-            push_warning(
+            push_warning_with_actions(
                 RelayWarningKind::InboxListEmpty,
                 RelayWarningSeverity::Critical,
                 Vec::new(),
+                RelayWarningKind::InboxListEmpty.actions(),
                 None,
                 None,
             );
@@ -754,36 +956,40 @@ pub(crate) fn account_relay_health_with_dismissals(
                 .iter()
                 .filter_map(|row| observed_unhealthy_secs(row, now_unix))
                 .min();
-            push_warning(
+            push_warning_with_actions(
                 RelayWarningKind::AllInboxRelaysUnreachable,
                 RelayWarningSeverity::Critical,
                 unreachable_inbox,
+                RelayWarningKind::AllInboxRelaysUnreachable.actions(),
                 min_secs,
                 Some(PERSISTENT_UNREACHABLE_MIN_SECS),
             );
         } else if usable.is_empty() {
-            push_warning(
+            push_warning_with_actions(
                 RelayWarningKind::NoAllowedInboxRelay,
                 RelayWarningSeverity::Critical,
                 inbox.iter().map(|row| row.url.clone()).collect(),
+                RelayWarningKind::NoAllowedInboxRelay.actions(),
                 None,
                 None,
             );
         } else {
             if !refused.is_empty() {
-                push_warning(
+                push_warning_with_actions(
                     RelayWarningKind::InboxRelaysNotAllowed,
                     RelayWarningSeverity::Warning,
                     refused,
+                    RelayWarningKind::InboxRelaysNotAllowed.actions(),
                     None,
                     None,
                 );
             }
             if !failing.is_empty() {
-                push_warning(
+                push_warning_with_actions(
                     RelayWarningKind::InboxRelayFailing,
                     RelayWarningSeverity::Warning,
                     failing,
+                    RelayWarningKind::InboxRelayFailing.actions(),
                     None,
                     None,
                 );
@@ -793,19 +999,31 @@ pub(crate) fn account_relay_health_with_dismissals(
                     .iter()
                     .filter_map(|row| observed_unhealthy_secs(row, now_unix))
                     .max();
-                push_warning(
+                push_warning_with_actions(
                     RelayWarningKind::InboxRelayUnreachable,
                     RelayWarningSeverity::Warning,
                     unreachable_inbox,
+                    RelayWarningKind::InboxRelayUnreachable.actions(),
                     max_secs,
                     Some(PERSISTENT_UNREACHABLE_MIN_SECS),
                 );
             }
+            if !restricted_inbox.is_empty() {
+                push_warning_with_actions(
+                    RelayWarningKind::InboxRelayRestrictsSenders,
+                    RelayWarningSeverity::Warning,
+                    restricted_inbox,
+                    RelayWarningKind::InboxRelayRestrictsSenders.actions(),
+                    None,
+                    None,
+                );
+            }
             if usable.len() == 1 {
-                push_warning(
+                push_warning_with_actions(
                     RelayWarningKind::SingleInboxRelay,
                     RelayWarningSeverity::Notice,
                     usable,
+                    RelayWarningKind::SingleInboxRelay.actions(),
                     Some(1),
                     Some(2),
                 );
@@ -818,14 +1036,119 @@ pub(crate) fn account_relay_health_with_dismissals(
                 RelayWarningSeverity::Notice
             };
             let count = allowed_inbox.len() as u64;
-            push_warning(
+            push_warning_with_actions(
                 RelayWarningKind::TooManyInboxRelays,
                 severity,
                 allowed_inbox,
+                RelayWarningKind::TooManyInboxRelays.actions(),
                 Some(count),
                 Some(RECOMMENDED_MAX_INBOX_RELAYS as u64),
             );
         }
+    }
+
+    // NIP-11 / effective event-size limit warnings across all allowed account relays.
+    // Never warn when `effective_max_event_bytes` is unknown (`None`).
+    let mut small_limit_warning_rows: Vec<&RelayHealthRow> = Vec::new();
+    let mut small_limit_notice_rows: Vec<&RelayHealthRow> = Vec::new();
+    let mut high_pow_warning_rows: Vec<&RelayHealthRow> = Vec::new();
+    let mut high_pow_notice_rows: Vec<&RelayHealthRow> = Vec::new();
+    for row in &rows {
+        if row.state == RelayHealthState::NotAllowed {
+            continue;
+        }
+        if let Some(limit) = row.capabilities.effective_max_event_bytes {
+            if limit < RELAY_EVENT_LIMIT_WARNING_BYTES {
+                small_limit_warning_rows.push(row);
+            } else if limit < RELAY_EVENT_LIMIT_NOTICE_BYTES {
+                small_limit_notice_rows.push(row);
+            }
+        }
+        if let Some(difficulty) = row.capabilities.min_pow_difficulty {
+            if difficulty > RELAY_POW_WARNING_MAX_BITS {
+                high_pow_warning_rows.push(row);
+            } else if difficulty >= RELAY_POW_NOTICE_MIN_BITS {
+                high_pow_notice_rows.push(row);
+            }
+        }
+    }
+    if !small_limit_warning_rows.is_empty() {
+        let min_limit = small_limit_warning_rows
+            .iter()
+            .filter_map(|row| row.capabilities.effective_max_event_bytes)
+            .min();
+        let actions = removal_actions_for_rows(&small_limit_warning_rows);
+        let urls = small_limit_warning_rows
+            .iter()
+            .map(|row| row.url.clone())
+            .collect();
+        push_warning_with_actions(
+            RelayWarningKind::RelayEventLimitTooSmall,
+            RelayWarningSeverity::Warning,
+            urls,
+            actions,
+            min_limit,
+            Some(RELAY_EVENT_LIMIT_WARNING_BYTES),
+        );
+    }
+    if !small_limit_notice_rows.is_empty() {
+        let min_limit = small_limit_notice_rows
+            .iter()
+            .filter_map(|row| row.capabilities.effective_max_event_bytes)
+            .min();
+        let actions = removal_actions_for_rows(&small_limit_notice_rows);
+        let urls = small_limit_notice_rows
+            .iter()
+            .map(|row| row.url.clone())
+            .collect();
+        push_warning_with_actions(
+            RelayWarningKind::RelayEventLimitTooSmall,
+            RelayWarningSeverity::Notice,
+            urls,
+            actions,
+            min_limit,
+            Some(RELAY_EVENT_LIMIT_NOTICE_BYTES),
+        );
+    }
+    if !high_pow_warning_rows.is_empty() {
+        let max_pow = high_pow_warning_rows
+            .iter()
+            .filter_map(|row| row.capabilities.min_pow_difficulty)
+            .max()
+            .map(u64::from);
+        let actions = removal_actions_for_rows(&high_pow_warning_rows);
+        let urls = high_pow_warning_rows
+            .iter()
+            .map(|row| row.url.clone())
+            .collect();
+        push_warning_with_actions(
+            RelayWarningKind::RelayRequiresHighPow,
+            RelayWarningSeverity::Warning,
+            urls,
+            actions,
+            max_pow,
+            Some(u64::from(RELAY_POW_WARNING_MAX_BITS)),
+        );
+    }
+    if !high_pow_notice_rows.is_empty() {
+        let max_pow = high_pow_notice_rows
+            .iter()
+            .filter_map(|row| row.capabilities.min_pow_difficulty)
+            .max()
+            .map(u64::from);
+        let actions = removal_actions_for_rows(&high_pow_notice_rows);
+        let urls = high_pow_notice_rows
+            .iter()
+            .map(|row| row.url.clone())
+            .collect();
+        push_warning_with_actions(
+            RelayWarningKind::RelayRequiresHighPow,
+            RelayWarningSeverity::Notice,
+            urls,
+            actions,
+            max_pow,
+            Some(u64::from(RELAY_POW_NOTICE_RECOMMENDED_MAX_BITS)),
+        );
     }
 
     // NIP-65 warnings (policy-refused and persistently unreachable).
@@ -840,10 +1163,11 @@ pub(crate) fn account_relay_health_with_dismissals(
         .map(|row| row.url.clone())
         .collect::<Vec<_>>();
     if !nip65_refused.is_empty() {
-        push_warning(
+        push_warning_with_actions(
             RelayWarningKind::Nip65RelaysNotAllowed,
             RelayWarningSeverity::Warning,
             nip65_refused,
+            RelayWarningKind::Nip65RelaysNotAllowed.actions(),
             None,
             None,
         );
@@ -866,10 +1190,11 @@ pub(crate) fn account_relay_health_with_dismissals(
             .iter()
             .map(|row| row.url.clone())
             .collect();
-        push_warning(
+        push_warning_with_actions(
             RelayWarningKind::Nip65RelayUnreachable,
             RelayWarningSeverity::Warning,
             urls,
+            RelayWarningKind::Nip65RelayUnreachable.actions(),
             max_secs,
             Some(PERSISTENT_UNREACHABLE_MIN_SECS),
         );
@@ -883,18 +1208,23 @@ pub(crate) fn account_relay_health_with_dismissals(
             RelayWarningSeverity::Notice
         };
         let count = rows.len() as u64;
-        push_warning(
+        push_warning_with_actions(
             RelayWarningKind::TooManyRelays,
             severity,
             rows.iter().map(|row| row.url.clone()).collect(),
+            RelayWarningKind::TooManyRelays.actions(),
             Some(count),
             Some(RECOMMENDED_MAX_TOTAL_RELAYS as u64),
         );
     }
 
-    // Apply persisted warning dismissals and collect exact stale dismissals to auto-clear.
-    // Critical warnings are never dismissible; ignore and prune any persisted critical row.
-    let mut active_dismissals: BTreeMap<RelayWarningKind, &WarningDismissal> = BTreeMap::new();
+    // Apply persisted warning dismissals keyed by `(warning_kind, fingerprint)`
+    // so dual-severity kinds (`RelayEventLimitTooSmall`, `RelayRequiresHighPow`)
+    // track their `Warning` and `Notice` buckets independently, while still
+    // auto-clearing any dismissal that expires, escalates in severity, or no
+    // longer matches an active warning once the relevant state is known.
+    let mut active_dismissals: BTreeMap<(RelayWarningKind, &str), &WarningDismissal> =
+        BTreeMap::new();
     let mut stale_dismissals: Vec<WarningDismissal> = Vec::new();
     for dismissal in dismissals {
         if dismissal.kind.is_critical_kind()
@@ -903,40 +1233,57 @@ pub(crate) fn account_relay_health_with_dismissals(
         {
             stale_dismissals.push(dismissal.clone());
         } else {
-            active_dismissals.insert(dismissal.kind, dismissal);
+            active_dismissals.insert(
+                (
+                    dismissal.kind,
+                    dismissal.affected_relays_fingerprint.as_str(),
+                ),
+                dismissal,
+            );
         }
     }
+    let mut matched_keys: BTreeSet<(RelayWarningKind, &str)> = BTreeSet::new();
     for warning in &mut warnings {
+        let key = (warning.kind, warning.affected_relays_fingerprint.as_str());
         if warning.severity == RelayWarningSeverity::Critical {
-            if let Some(dismissal) = active_dismissals.get(&warning.kind) {
+            if let Some(dismissal) = active_dismissals.get(&key) {
+                matched_keys.insert(key);
                 stale_dismissals.push((*dismissal).clone());
             }
             continue;
         }
-        if let Some(dismissal) = active_dismissals.get(&warning.kind) {
-            if dismissal.affected_relays_fingerprint == warning.affected_relays_fingerprint
-                && warning.severity <= dismissal.severity
-            {
+        if let Some(dismissal) = active_dismissals.get(&key) {
+            matched_keys.insert(key);
+            if warning.severity <= dismissal.severity {
                 warning.dismissed = true;
                 warning.dismissed_until_unix = Some(dismissal.expires_at_unix);
             } else {
-                // Auto-clear when severity escalates or the affected relay set changes.
+                // Auto-clear when severity escalates on the same affected relay set.
                 stale_dismissals.push((*dismissal).clone());
             }
         }
     }
-    // Prune stored dismissals whose warning resolved once the relevant
-    // relay list(s) are known, so removing and later restoring a configuration
-    // (e.g. single relay A -> A+B -> A) does not silently resurrect an old snooze.
-    let emitted_kinds: BTreeSet<RelayWarningKind> =
-        warnings.iter().map(|warning| warning.kind).collect();
+    // Prune stored dismissals whose warning resolved or whose affected relay
+    // set changed once the relevant relay list(s) — and for NIP-11 warnings,
+    // fresh NIP-11 documents — are known, so removing and later restoring a
+    // configuration never resurrects an old snooze while cold-start expired
+    // NIP-11 caches never prematurely wipe a user's 14-day snooze.
     let inbox_known = inbox_list == RelayListPresence::Published;
     let nip65_known = lists.nip65.created_at > 0 || !lists.nip65.relays.is_empty();
-    for (&kind, &dismissal) in &active_dismissals {
-        if emitted_kinds.contains(&kind) {
+    let all_allowed_inbox_nip11_available = inbox
+        .iter()
+        .filter(|row| row.state != RelayHealthState::NotAllowed)
+        .all(|row| row.capabilities.nip11_status == RelayNip11Status::Available);
+    let all_allowed_nip11_available = rows
+        .iter()
+        .filter(|row| row.state != RelayHealthState::NotAllowed)
+        .all(|row| row.capabilities.nip11_status == RelayNip11Status::Available);
+    for (&key, &dismissal) in &active_dismissals {
+        if matched_keys.contains(&key) {
             continue;
         }
-        let relevant_lists_known = match kind {
+        let kind = key.0;
+        let relevant_state_known = match kind {
             RelayWarningKind::InboxListEmpty
             | RelayWarningKind::NoAllowedInboxRelay
             | RelayWarningKind::InboxRelaysNotAllowed
@@ -945,12 +1292,18 @@ pub(crate) fn account_relay_health_with_dismissals(
             | RelayWarningKind::TooManyInboxRelays
             | RelayWarningKind::InboxRelayUnreachable
             | RelayWarningKind::AllInboxRelaysUnreachable => inbox_known,
+            RelayWarningKind::InboxRelayRestrictsSenders => {
+                inbox_known && all_allowed_inbox_nip11_available
+            }
             RelayWarningKind::Nip65RelayUnreachable | RelayWarningKind::Nip65RelaysNotAllowed => {
                 nip65_known
             }
             RelayWarningKind::TooManyRelays => inbox_known && nip65_known,
+            RelayWarningKind::RelayEventLimitTooSmall | RelayWarningKind::RelayRequiresHighPow => {
+                inbox_known && nip65_known && all_allowed_nip11_available
+            }
         };
-        if relevant_lists_known {
+        if relevant_state_known {
             stale_dismissals.push(dismissal.clone());
         }
     }
@@ -991,9 +1344,12 @@ fn policy_fault(policy: RelayEndpointPolicy) -> Option<RelayHealthFault> {
 
 impl AccountRelayHealth {
     /// The answer a host is told changed: without liveness, check timestamps,
-    /// checks in progress, raw streak counters or elapsed-duration ticks, so a
-    /// check that confirms the answer (or transient liveness flaps) announces
-    /// nothing while state/warning/severity/dismissal transitions always do.
+    /// checks in progress, raw streak counters, elapsed-duration ticks, or
+    /// transient negative NIP-11 fetch statuses (`Unavailable` / `Malformed`
+    /// normalized to `Unknown`), so a check that confirms the answer (or
+    /// transient liveness / 5-minute negative-NIP-11-cache flaps) announces
+    /// nothing while state/capability/warning/severity/dismissal transitions
+    /// always do.
     pub(crate) fn announced(mut self) -> Self {
         for row in &mut self.rows {
             row.liveness = RelayLivenessStatus::Unknown;
@@ -1002,6 +1358,9 @@ impl AccountRelayHealth {
             row.last_healthy_unix = None;
             row.unhealthy_since_unix = None;
             row.consecutive_failures = 0;
+            if row.capabilities.nip11_status != RelayNip11Status::Available {
+                row.capabilities.nip11_status = RelayNip11Status::Unknown;
+            }
         }
         for warning in &mut self.warnings {
             warning.dismissed_until_unix = None;
@@ -1211,6 +1570,50 @@ impl crate::MarmotApp {
             .map_err(crate::AppError::from)
     }
 
+    /// Non-dialing projection of cached NIP-11 capabilities and effective
+    /// limits for one canonical relay URL.
+    pub(crate) fn relay_capabilities_summary(&self, endpoint: &str) -> RelayCapabilitiesSummary {
+        self.cached_relay_info(endpoint).into()
+    }
+
+    /// Up to [`MAX_WARM_RELAYS`] unique policy-allowed relays to proactively
+    /// warm NIP-11 documents for `label`: account inbox relays first, then
+    /// NIP-65 relays, then deployment default relays (so repair eligibility
+    /// checks also see fresh default capabilities).
+    pub(crate) fn relay_caps_warm_targets(
+        &self,
+        label: &str,
+    ) -> Result<Vec<String>, crate::AppError> {
+        let lists = self.account_relay_list_status(label)?;
+        let mut seen = BTreeSet::new();
+        let mut ordered = Vec::new();
+        for relay in lists
+            .inbox
+            .relays
+            .iter()
+            .chain(lists.nip65.relays.iter())
+            .chain(lists.nip65.write_relays.iter())
+            .chain(lists.nip65.read_relays.iter())
+            .chain(self.inner.relay_urls.iter())
+        {
+            let url = canonical_relay(relay);
+            if seen.insert(url.clone()) {
+                ordered.push(url);
+            }
+        }
+        let classified = self.inner.relay_plane.classify_relay_endpoints(ordered);
+        Ok(classified
+            .into_iter()
+            .filter(|item| item.policy == RelayEndpointPolicy::Allowed)
+            .map(|item| {
+                item.normalized_endpoint
+                    .map(|url| canonical_relay(&url))
+                    .unwrap_or_else(|| canonical_relay(&item.endpoint))
+            })
+            .take(MAX_WARM_RELAYS)
+            .collect())
+    }
+
     /// Determine checkable inbox and NIP-65 relay targets for `label` from its
     /// cached relay lists and dial policy without reading or pruning persisted
     /// observations/dismissals.
@@ -1223,6 +1626,7 @@ impl crate::MarmotApp {
             &lists,
             |urls| self.inner.relay_plane.classify_relay_endpoints(urls),
             &CheckSnapshot::default(),
+            |_| RelayCapabilitiesSummary::default(),
             &[],
             0,
         );
@@ -1267,6 +1671,7 @@ impl crate::MarmotApp {
             &lists,
             |urls| self.inner.relay_plane.classify_relay_endpoints(urls),
             &merged_snapshot,
+            |url| self.relay_capabilities_summary(url),
             &[],
             now_unix,
         );
@@ -1317,6 +1722,7 @@ impl crate::MarmotApp {
             lists,
             |urls| self.inner.relay_plane.classify_relay_endpoints(urls),
             &merged_snapshot,
+            |url| self.relay_capabilities_summary(url),
             &dismissals,
             crate::unix_now_seconds(),
         );
@@ -1390,6 +1796,7 @@ impl crate::MarmotApp {
             &lists,
             |urls| self.inner.relay_plane.classify_relay_endpoints(urls),
             &merged_snapshot,
+            |url| self.relay_capabilities_summary(url),
             &dismissals,
             now_unix,
         );
@@ -1576,6 +1983,7 @@ mod tests {
             lists,
             |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
             checks,
+            |_| RelayCapabilitiesSummary::default(),
             &[],
             1_000,
         )
@@ -2538,6 +2946,7 @@ mod tests {
             &status_5,
             |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
             &CheckSnapshot::default(),
+            |_| RelayCapabilitiesSummary::default(),
             std::slice::from_ref(&dismissal),
             5_000,
         );
@@ -2568,6 +2977,7 @@ mod tests {
             &empty_inbox,
             |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
             &CheckSnapshot::default(),
+            |_| RelayCapabilitiesSummary::default(),
             std::slice::from_ref(&critical_dismissal),
             5_000,
         );
@@ -2585,6 +2995,7 @@ mod tests {
             &status_5,
             |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
             &CheckSnapshot::default(),
+            |_| RelayCapabilitiesSummary::default(),
             std::slice::from_ref(&dismissal),
             10_000,
         );
@@ -2598,6 +3009,7 @@ mod tests {
             &status_6,
             |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
             &CheckSnapshot::default(),
+            |_| RelayCapabilitiesSummary::default(),
             std::slice::from_ref(&dismissal),
             5_000,
         );
@@ -2617,6 +3029,7 @@ mod tests {
             &status_11,
             |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
             &CheckSnapshot::default(),
+            |_| RelayCapabilitiesSummary::default(),
             std::slice::from_ref(&dismissal_11_notice),
             5_000,
         );
@@ -2938,6 +3351,7 @@ mod tests {
             &status,
             |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
             &checks,
+            |_| RelayCapabilitiesSummary::default(),
             &[],
             t_6h,
         );
@@ -2950,6 +3364,7 @@ mod tests {
             &status,
             |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
             &checks,
+            |_| RelayCapabilitiesSummary::default(),
             &[],
             t_13h,
         );
@@ -3050,5 +3465,470 @@ mod tests {
             "dismissal pruned when warning resolved must not resurface"
         );
         assert_eq!(restored.active_highest_severity, Some(Notice));
+    }
+
+    /// NIP-11 capability projection, exact threshold boundaries for
+    /// `RelayEventLimitTooSmall`, `InboxRelayRestrictsSenders`, and
+    /// `RelayRequiresHighPow`, role-derived actions, `NotAllowed` stripping,
+    /// `announced()` capability transitions, and `Debug` redaction.
+    #[test]
+    fn nip11_capabilities_and_warnings_project_thresholds_actions_and_debug_redaction() {
+        use RelayWarningKind::{
+            InboxRelayRestrictsSenders, RelayEventLimitTooSmall, RelayRequiresHighPow,
+        };
+
+        let small_warn_inbox = "wss://a-small-warn.example".to_owned();
+        let small_notice_nip65 = "wss://b-small-notice.example".to_owned();
+        let restricted_inbox = "wss://c-restricted.example".to_owned();
+        let high_pow_both = "wss://d-high-pow.example".to_owned();
+        let mod_pow_nip65 = "wss://e-mod-pow.example".to_owned();
+        let healthy_unknown_limit = "wss://f-unknown-limit.example".to_owned();
+        let exact_ok_limit = "wss://g-exact-ok.example".to_owned();
+        let retired_relay = retired();
+
+        let mut status = AccountRelayListStatus::empty();
+        status.inbox.created_at = 10;
+        status.inbox.relays = vec![
+            small_warn_inbox.clone(),
+            restricted_inbox.clone(),
+            high_pow_both.clone(),
+            healthy_unknown_limit.clone(),
+            retired_relay.clone(),
+        ];
+        status.nip65.created_at = 10;
+        status.nip65.relays = vec![
+            small_notice_nip65.clone(),
+            high_pow_both.clone(),
+            mod_pow_nip65.clone(),
+            exact_ok_limit.clone(),
+        ];
+        status.nip65.write_relays = status.nip65.relays.clone();
+        status.nip65.read_relays = status.nip65.relays.clone();
+        status.refresh();
+
+        let caps_map = BTreeMap::from([
+            (
+                small_warn_inbox.clone(),
+                RelayCapabilitiesSummary {
+                    nip11_status: RelayNip11Status::Available,
+                    effective_max_event_bytes: Some(RELAY_EVENT_LIMIT_WARNING_BYTES - 1),
+                    max_content_length: Some(RELAY_EVENT_LIMIT_WARNING_BYTES - 1),
+                    min_pow_difficulty: Some(15), // below 16 -> no PoW warning
+                    supports_negentropy: true,
+                    name: Some("Secret Name".into()),
+                    software: Some("https://git.example/secret".into()),
+                    version: Some("9.9.9-secret".into()),
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            (
+                small_notice_nip65.clone(),
+                RelayCapabilitiesSummary {
+                    nip11_status: RelayNip11Status::Available,
+                    effective_max_event_bytes: Some(RELAY_EVENT_LIMIT_WARNING_BYTES),
+                    auth_required: true, // NIP-65-only -> must NOT raise InboxRelayRestrictsSenders
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            (
+                restricted_inbox.clone(),
+                RelayCapabilitiesSummary {
+                    nip11_status: RelayNip11Status::Available,
+                    effective_max_event_bytes: Some(RELAY_EVENT_LIMIT_NOTICE_BYTES - 1),
+                    restricted_writes: true,
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            (
+                high_pow_both.clone(),
+                RelayCapabilitiesSummary {
+                    nip11_status: RelayNip11Status::Available,
+                    effective_max_event_bytes: Some(RELAY_EVENT_LIMIT_NOTICE_BYTES), // == 512 KiB -> no size warning
+                    min_pow_difficulty: Some(RELAY_POW_WARNING_MAX_BITS + 1), // 23 -> Warning
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            (
+                mod_pow_nip65.clone(),
+                RelayCapabilitiesSummary {
+                    nip11_status: RelayNip11Status::Available,
+                    min_pow_difficulty: Some(RELAY_POW_NOTICE_MIN_BITS), // 16 -> Notice
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            (
+                healthy_unknown_limit.clone(),
+                RelayCapabilitiesSummary {
+                    nip11_status: RelayNip11Status::Available,
+                    // Unknown limit (None) must never raise RelayEventLimitTooSmall.
+                    effective_max_event_bytes: None,
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            (
+                exact_ok_limit.clone(),
+                RelayCapabilitiesSummary {
+                    nip11_status: RelayNip11Status::Available,
+                    effective_max_event_bytes: Some(RELAY_EVENT_LIMIT_NOTICE_BYTES),
+                    min_pow_difficulty: Some(15),
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+            (
+                retired_relay.clone(),
+                RelayCapabilitiesSummary {
+                    nip11_status: RelayNip11Status::Available,
+                    effective_max_event_bytes: Some(1_024),
+                    min_pow_difficulty: Some(30),
+                    auth_required: true,
+                    ..RelayCapabilitiesSummary::default()
+                },
+            ),
+        ]);
+
+        let (projected, stale) = account_relay_health_with_dismissals(
+            &status,
+            |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
+            &CheckSnapshot::default(),
+            |url| caps_map.get(url).cloned().unwrap_or_default(),
+            &[],
+            1_000,
+        );
+        assert!(stale.is_empty());
+
+        // NotAllowed rows strip capabilities to default and do not emit NIP-11 warnings.
+        let retired_row = projected
+            .rows
+            .iter()
+            .find(|r| r.url == retired_relay)
+            .unwrap();
+        assert_eq!(retired_row.state, RelayHealthState::NotAllowed);
+        assert_eq!(
+            retired_row.capabilities,
+            RelayCapabilitiesSummary::default()
+        );
+
+        // Debug redacts display strings (`name`, `software`, `version`).
+        let small_row = projected
+            .rows
+            .iter()
+            .find(|r| r.url == small_warn_inbox)
+            .unwrap();
+        let debug_str = format!("{small_row:?}");
+        for secret in ["Secret Name", "git.example/secret", "9.9.9-secret"] {
+            assert!(!debug_str.contains(secret), "{debug_str}");
+        }
+        assert!(debug_str.contains("has_name: true"), "{debug_str}");
+
+        let summary: Vec<_> = projected
+            .warnings
+            .iter()
+            .map(|w| {
+                (
+                    w.kind,
+                    w.severity,
+                    w.relays.clone(),
+                    w.actions.clone(),
+                    w.observed_value,
+                    w.recommended_value,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    InboxRelaysNotAllowed,
+                    Warning,
+                    vec![retired_relay.clone()],
+                    vec![RelayRepairAction::RemoveInboxRelay],
+                    None,
+                    None,
+                ),
+                (
+                    InboxRelayRestrictsSenders,
+                    Warning,
+                    vec![restricted_inbox.clone()],
+                    vec![RelayRepairAction::RemoveInboxRelay],
+                    None,
+                    None,
+                ),
+                (
+                    RelayEventLimitTooSmall,
+                    Warning,
+                    vec![small_warn_inbox.clone()],
+                    vec![RelayRepairAction::RemoveInboxRelay],
+                    Some(RELAY_EVENT_LIMIT_WARNING_BYTES - 1),
+                    Some(RELAY_EVENT_LIMIT_WARNING_BYTES),
+                ),
+                (
+                    RelayRequiresHighPow,
+                    Warning,
+                    vec![high_pow_both.clone()],
+                    vec![
+                        RelayRepairAction::RemoveInboxRelay,
+                        RelayRepairAction::RemoveNip65Relay,
+                    ],
+                    Some(23),
+                    Some(22),
+                ),
+                (
+                    RelayEventLimitTooSmall,
+                    Notice,
+                    vec![small_notice_nip65.clone(), restricted_inbox.clone()],
+                    vec![
+                        RelayRepairAction::RemoveInboxRelay,
+                        RelayRepairAction::RemoveNip65Relay,
+                    ],
+                    Some(RELAY_EVENT_LIMIT_WARNING_BYTES),
+                    Some(RELAY_EVENT_LIMIT_NOTICE_BYTES),
+                ),
+                (
+                    RelayRequiresHighPow,
+                    Notice,
+                    vec![mod_pow_nip65.clone()],
+                    vec![RelayRepairAction::RemoveNip65Relay],
+                    Some(16),
+                    Some(15),
+                ),
+            ]
+        );
+
+        // Capability transition changes `announced()`; confirming same capabilities does not.
+        let (baseline, _) = account_relay_health_with_dismissals(
+            &status,
+            |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
+            &CheckSnapshot::default(),
+            |_| RelayCapabilitiesSummary::default(),
+            &[],
+            1_000,
+        );
+        assert_ne!(baseline.clone().announced(), projected.clone().announced());
+        // Transient negative NIP-11 fetch outcomes (`Unavailable` / `Malformed`)
+        // without learned limits or warnings must not flap `announced()`.
+        let (negative_only, _) = account_relay_health_with_dismissals(
+            &status,
+            |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
+            &CheckSnapshot::default(),
+            |url| {
+                if url == small_warn_inbox {
+                    RelayCapabilitiesSummary {
+                        nip11_status: RelayNip11Status::Unavailable,
+                        ..RelayCapabilitiesSummary::default()
+                    }
+                } else {
+                    RelayCapabilitiesSummary {
+                        nip11_status: RelayNip11Status::Malformed,
+                        ..RelayCapabilitiesSummary::default()
+                    }
+                }
+            },
+            &[],
+            1_500,
+        );
+        assert_eq!(
+            baseline.announced(),
+            negative_only.announced(),
+            "Unknown <-> Unavailable/Malformed without capability changes must not flap announced()"
+        );
+        let (confirmed, _) = account_relay_health_with_dismissals(
+            &status,
+            |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
+            &CheckSnapshot::default(),
+            |url| caps_map.get(url).cloned().unwrap_or_default(),
+            &[],
+            2_000,
+        );
+        assert_eq!(projected.announced(), confirmed.announced());
+    }
+
+    /// Dual-bucket NIP-11 warnings (`Warning` + `Notice` for
+    /// `RelayEventLimitTooSmall` and `RelayRequiresHighPow`) dismiss
+    /// independently, auto-resurface on severity escalation over the same
+    /// relay set, and preserve stored snoozes across cold-start expired NIP-11
+    /// (`Unknown`) until fresh `Available` NIP-11 confirms clearance.
+    #[test]
+    fn nip11_warning_dismissals_track_dual_buckets_resurface_on_escalation_and_survive_cold_cache()
+    {
+        use RelayWarningKind::{
+            InboxRelayRestrictsSenders, RelayEventLimitTooSmall, RelayRequiresHighPow,
+        };
+
+        let a = "wss://a.example".to_owned();
+        let b = "wss://b.example".to_owned();
+        let status = lists("nip11-dismissals", Some(vec![a.clone(), b.clone()]));
+        let w = "wss://write.example".to_owned();
+
+        let dual_caps = |url: &str| {
+            if url == a {
+                RelayCapabilitiesSummary {
+                    nip11_status: RelayNip11Status::Available,
+                    effective_max_event_bytes: Some(64 * 1024),
+                    min_pow_difficulty: Some(24),
+                    auth_required: true,
+                    ..RelayCapabilitiesSummary::default()
+                }
+            } else if url == b {
+                RelayCapabilitiesSummary {
+                    nip11_status: RelayNip11Status::Available,
+                    effective_max_event_bytes: Some(256 * 1024),
+                    min_pow_difficulty: Some(18),
+                    ..RelayCapabilitiesSummary::default()
+                }
+            } else {
+                RelayCapabilitiesSummary {
+                    nip11_status: RelayNip11Status::Available,
+                    effective_max_event_bytes: Some(1024 * 1024),
+                    ..RelayCapabilitiesSummary::default()
+                }
+            }
+        };
+
+        let fp_a = affected_relays_fingerprint(std::slice::from_ref(&a));
+        let fp_b = affected_relays_fingerprint(std::slice::from_ref(&b));
+        let dismiss_limit_notice = WarningDismissal {
+            kind: RelayEventLimitTooSmall,
+            affected_relays_fingerprint: fp_b.clone(),
+            severity: Notice,
+            dismissed_at_unix: 1_000,
+            expires_at_unix: 10_000,
+        };
+        let dismiss_limit_warning = WarningDismissal {
+            kind: RelayEventLimitTooSmall,
+            affected_relays_fingerprint: fp_a.clone(),
+            severity: Warning,
+            dismissed_at_unix: 1_000,
+            expires_at_unix: 10_000,
+        };
+        let dismiss_pow_notice = WarningDismissal {
+            kind: RelayRequiresHighPow,
+            affected_relays_fingerprint: fp_b.clone(),
+            severity: Notice,
+            dismissed_at_unix: 1_000,
+            expires_at_unix: 10_000,
+        };
+        let dismiss_restricts = WarningDismissal {
+            kind: InboxRelayRestrictsSenders,
+            affected_relays_fingerprint: fp_a.clone(),
+            severity: Warning,
+            dismissed_at_unix: 1_000,
+            expires_at_unix: 10_000,
+        };
+
+        // Dismissing Notice bucket of RelayEventLimitTooSmall does NOT suppress
+        // Warning bucket and is NOT falsely pruned as stale.
+        let (notice_only, stale) = account_relay_health_with_dismissals(
+            &status,
+            |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
+            &CheckSnapshot::default(),
+            dual_caps,
+            std::slice::from_ref(&dismiss_limit_notice),
+            5_000,
+        );
+        assert!(stale.is_empty());
+        let warn_bucket = notice_only
+            .warnings
+            .iter()
+            .find(|w| w.kind == RelayEventLimitTooSmall && w.severity == Warning)
+            .unwrap();
+        let notice_bucket = notice_only
+            .warnings
+            .iter()
+            .find(|w| w.kind == RelayEventLimitTooSmall && w.severity == Notice)
+            .unwrap();
+        assert!(!warn_bucket.dismissed);
+        assert!(notice_bucket.dismissed);
+
+        // Both Warning and Notice buckets can be dismissed simultaneously.
+        let (both_dismissed, stale) = account_relay_health_with_dismissals(
+            &status,
+            |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
+            &CheckSnapshot::default(),
+            dual_caps,
+            &[dismiss_limit_notice.clone(), dismiss_limit_warning.clone()],
+            5_000,
+        );
+        assert!(stale.is_empty());
+        assert!(
+            both_dismissed
+                .warnings
+                .iter()
+                .filter(|w| w.kind == RelayEventLimitTooSmall)
+                .all(|w| w.dismissed)
+        );
+
+        // Severity escalation on same relay `b`: limit drops 256 KiB -> 64 KiB
+        // and PoW rises 18 -> 24 bits -> both Notice dismissals auto-resurface
+        // and are returned in `stale`.
+        let escalated_caps = |url: &str| {
+            if url == b {
+                RelayCapabilitiesSummary {
+                    nip11_status: RelayNip11Status::Available,
+                    effective_max_event_bytes: Some(64 * 1024),
+                    min_pow_difficulty: Some(24),
+                    ..RelayCapabilitiesSummary::default()
+                }
+            } else {
+                RelayCapabilitiesSummary {
+                    nip11_status: RelayNip11Status::Available,
+                    effective_max_event_bytes: Some(1024 * 1024),
+                    ..RelayCapabilitiesSummary::default()
+                }
+            }
+        };
+        let (escalated, stale) = account_relay_health_with_dismissals(
+            &status,
+            |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
+            &CheckSnapshot::default(),
+            escalated_caps,
+            &[dismiss_limit_notice.clone(), dismiss_pow_notice.clone()],
+            5_000,
+        );
+        assert_eq!(stale.len(), 2);
+        assert!(stale.contains(&dismiss_limit_notice));
+        assert!(stale.contains(&dismiss_pow_notice));
+        assert!(
+            escalated
+                .warnings
+                .iter()
+                .all(|w| !w.dismissed && w.severity == Warning)
+        );
+
+        // Cold start with expired NIP-11 cache (`Unknown`): stored NIP-11
+        // dismissals must NOT be pruned until fresh `Available` NIP-11 loads.
+        let (cold_start, stale) = account_relay_health_with_dismissals(
+            &status,
+            |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
+            &CheckSnapshot::default(),
+            |_| RelayCapabilitiesSummary::default(),
+            &[dismiss_limit_warning.clone(), dismiss_restricts.clone()],
+            5_000,
+        );
+        assert!(cold_start.warnings.is_empty());
+        assert!(
+            stale.is_empty(),
+            "expired/unwarmed NIP-11 cache must not wipe stored snoozes: {stale:?}"
+        );
+
+        // Once fresh `Available` NIP-11 proves all relays clean, stale snoozes prune.
+        let (cleared, stale) = account_relay_health_with_dismissals(
+            &status,
+            |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
+            &CheckSnapshot::default(),
+            |url| {
+                let _ = url == w;
+                RelayCapabilitiesSummary {
+                    nip11_status: RelayNip11Status::Available,
+                    effective_max_event_bytes: Some(1024 * 1024),
+                    ..RelayCapabilitiesSummary::default()
+                }
+            },
+            &[dismiss_limit_warning.clone(), dismiss_restricts.clone()],
+            5_000,
+        );
+        assert!(cleared.warnings.is_empty());
+        assert_eq!(stale.len(), 2);
+        assert!(stale.contains(&dismiss_limit_warning));
+        assert!(stale.contains(&dismiss_restricts));
     }
 }

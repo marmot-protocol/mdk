@@ -8,11 +8,11 @@ use cgka_traits::TransportEndpoint;
 use marmot_account::AccountHome;
 use marmot_app::{
     AccountRelayHealth, AccountRelayListState, AccountRelayListStatus, AccountRelayWarning,
-    AppError, MarmotApp, MarmotAppRuntime, RelayHealthFault, RelayHealthRow, RelayHealthState,
-    RelayListPresence, RelayLivenessStatus, RelayRepairAction, RelayRepairApplyOutcome,
-    RelayRepairEntry, RelayRepairMode, RelayRepairProposal, RelayRepairReason, RelayRepairScope,
-    RelayRepairTagChange, RelayRepairTagDisposition, RelayRole, RelayWarningKind,
-    RelayWarningSeverity,
+    AppError, MarmotApp, MarmotAppRuntime, RelayCapabilitiesSummary, RelayHealthFault,
+    RelayHealthRow, RelayHealthState, RelayListPresence, RelayLivenessStatus, RelayNip11Status,
+    RelayRepairAction, RelayRepairApplyOutcome, RelayRepairEntry, RelayRepairMode,
+    RelayRepairProposal, RelayRepairReason, RelayRepairScope, RelayRepairTagChange,
+    RelayRepairTagDisposition, RelayRole, RelayWarningKind, RelayWarningSeverity,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -388,6 +388,23 @@ fn relay_health_row_json(row: &RelayHealthRow) -> Value {
         "last_healthy_unix": row.last_healthy_unix,
         "unhealthy_since_unix": row.unhealthy_since_unix,
         "consecutive_failures": row.consecutive_failures,
+        "capabilities": relay_capabilities_json(&row.capabilities),
+    })
+}
+
+fn relay_capabilities_json(capabilities: &RelayCapabilitiesSummary) -> Value {
+    json!({
+        "nip11_status": relay_nip11_status_str(capabilities.nip11_status),
+        "effective_max_event_bytes": capabilities.effective_max_event_bytes,
+        "max_content_length": capabilities.max_content_length,
+        "min_pow_difficulty": capabilities.min_pow_difficulty,
+        "auth_required": capabilities.auth_required,
+        "payment_required": capabilities.payment_required,
+        "restricted_writes": capabilities.restricted_writes,
+        "supports_negentropy": capabilities.supports_negentropy,
+        "name": capabilities.name,
+        "software": capabilities.software,
+        "version": capabilities.version,
     })
 }
 
@@ -457,6 +474,7 @@ fn relay_health_row_plain(row: &RelayHealthRow) -> String {
     if row.checking {
         details.push("checking".to_owned());
     }
+    append_capability_pills(&row.capabilities, &mut details);
     format!(
         "  {} [{}] {} ({})",
         terminal_safe_text(&row.url),
@@ -464,6 +482,64 @@ fn relay_health_row_plain(row: &RelayHealthRow) -> String {
         relay_health_state_plain(row.state),
         details.join(", "),
     )
+}
+
+fn format_bytes_pill(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= MIB && bytes.is_multiple_of(MIB) {
+        format!("{}MiB", bytes / MIB)
+    } else if bytes >= KIB && bytes.is_multiple_of(KIB) {
+        format!("{}KiB", bytes / KIB)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+fn append_capability_pills(caps: &RelayCapabilitiesSummary, details: &mut Vec<String>) {
+    if caps.nip11_status != RelayNip11Status::Unknown {
+        details.push(format!(
+            "nip11={}",
+            relay_nip11_status_str(caps.nip11_status)
+        ));
+    }
+    if let Some(limit) = caps.effective_max_event_bytes {
+        details.push(format!("max_event={}", format_bytes_pill(limit)));
+    }
+    if let Some(pow) = caps.min_pow_difficulty {
+        details.push(format!("pow={pow}"));
+    }
+    let mut restrictions = Vec::new();
+    if caps.auth_required {
+        restrictions.push("auth");
+    }
+    if caps.payment_required {
+        restrictions.push("payment");
+    }
+    if caps.restricted_writes {
+        restrictions.push("writes");
+    }
+    if !restrictions.is_empty() {
+        details.push(format!("restricts={}", restrictions.join("+")));
+    }
+    if caps.supports_negentropy {
+        details.push("negentropy".to_owned());
+    }
+    if let Some(name) = caps.name.as_deref() {
+        details.push(format!("name={}", terminal_safe_text(name)));
+    }
+    match (caps.software.as_deref(), caps.version.as_deref()) {
+        (Some(software), Some(version)) => details.push(format!(
+            "software={}/{}",
+            terminal_safe_text(software),
+            terminal_safe_text(version),
+        )),
+        (Some(software), None) => {
+            details.push(format!("software={}", terminal_safe_text(software)))
+        }
+        (None, Some(version)) => details.push(format!("version={}", terminal_safe_text(version))),
+        (None, None) => {}
+    }
 }
 
 fn relay_health_warning_plain(warning: &AccountRelayWarning) -> String {
@@ -480,6 +556,27 @@ fn relay_health_warning_plain(warning: &AccountRelayWarning) -> String {
             .collect::<Vec<_>>()
             .join(", ");
         parts.push(format!("relays={relays}"));
+    }
+    match warning.kind {
+        RelayWarningKind::RelayEventLimitTooSmall => {
+            if let (Some(observed), Some(recommended)) =
+                (warning.observed_value, warning.recommended_value)
+            {
+                parts.push(format!(
+                    "limit={}/recommended={}",
+                    format_bytes_pill(observed),
+                    format_bytes_pill(recommended),
+                ));
+            }
+        }
+        RelayWarningKind::RelayRequiresHighPow => {
+            if let (Some(observed), Some(recommended)) =
+                (warning.observed_value, warning.recommended_value)
+            {
+                parts.push(format!("pow={observed}/max={recommended}"));
+            }
+        }
+        _ => {}
     }
     if !warning.actions.is_empty() {
         let actions = warning
@@ -558,6 +655,15 @@ fn relay_liveness_str(liveness: RelayLivenessStatus) -> &'static str {
     }
 }
 
+fn relay_nip11_status_str(status: RelayNip11Status) -> &'static str {
+    match status {
+        RelayNip11Status::Unknown => "unknown",
+        RelayNip11Status::Available => "available",
+        RelayNip11Status::Unavailable => "unavailable",
+        RelayNip11Status::Malformed => "malformed",
+    }
+}
+
 fn relay_warning_kind_str(kind: RelayWarningKind) -> &'static str {
     match kind {
         RelayWarningKind::InboxListEmpty => "inbox_list_empty",
@@ -571,6 +677,9 @@ fn relay_warning_kind_str(kind: RelayWarningKind) -> &'static str {
         RelayWarningKind::AllInboxRelaysUnreachable => "all_inbox_relays_unreachable",
         RelayWarningKind::Nip65RelayUnreachable => "nip65_relay_unreachable",
         RelayWarningKind::Nip65RelaysNotAllowed => "nip65_relays_not_allowed",
+        RelayWarningKind::RelayEventLimitTooSmall => "relay_event_limit_too_small",
+        RelayWarningKind::InboxRelayRestrictsSenders => "inbox_relay_restricts_senders",
+        RelayWarningKind::RelayRequiresHighPow => "relay_requires_high_pow",
     }
 }
 
@@ -902,11 +1011,13 @@ mod tests {
             unlinked: false,
         };
         let hostile_url = "wss://retired.example\u{1b}]8;;https://evil.example\u{7}".to_owned();
+        let hostile_name = "Relay\u{1b}[31mName\u{7}".to_owned();
+        let hostile_software = "strfry\u{1b}]8;;https://evil.example\u{7}".to_owned();
         let health = AccountRelayHealth {
             inbox_list: RelayListPresence::Published,
             falls_back_to_defaults: false,
             highest_severity: Some(RelayWarningSeverity::Warning),
-            active_highest_severity: Some(RelayWarningSeverity::Notice),
+            active_highest_severity: Some(RelayWarningSeverity::Warning),
             rows: vec![
                 RelayHealthRow {
                     url: "wss://a.example".to_owned(),
@@ -919,6 +1030,19 @@ mod tests {
                     last_healthy_unix: Some(1_700_000_000),
                     unhealthy_since_unix: None,
                     consecutive_failures: 0,
+                    capabilities: RelayCapabilitiesSummary {
+                        nip11_status: RelayNip11Status::Available,
+                        effective_max_event_bytes: Some(65_536),
+                        max_content_length: Some(65_536),
+                        min_pow_difficulty: Some(24),
+                        auth_required: true,
+                        payment_required: false,
+                        restricted_writes: true,
+                        supports_negentropy: true,
+                        name: Some(hostile_name.clone()),
+                        software: Some(hostile_software.clone()),
+                        version: Some("1.0".to_owned()),
+                    },
                 },
                 RelayHealthRow {
                     url: "wss://b.example".to_owned(),
@@ -931,6 +1055,7 @@ mod tests {
                     last_healthy_unix: None,
                     unhealthy_since_unix: Some(1_700_000_005),
                     consecutive_failures: 1,
+                    capabilities: RelayCapabilitiesSummary::default(),
                 },
                 RelayHealthRow {
                     url: "wss://c.example".to_owned(),
@@ -943,6 +1068,7 @@ mod tests {
                     last_healthy_unix: None,
                     unhealthy_since_unix: Some(1_700_000_010),
                     consecutive_failures: 1,
+                    capabilities: RelayCapabilitiesSummary::default(),
                 },
                 RelayHealthRow {
                     url: hostile_url.clone(),
@@ -955,6 +1081,7 @@ mod tests {
                     last_healthy_unix: None,
                     unhealthy_since_unix: None,
                     consecutive_failures: 0,
+                    capabilities: RelayCapabilitiesSummary::default(),
                 },
             ],
             warnings: vec![
@@ -981,6 +1108,45 @@ mod tests {
                     dismissed_until_unix: Some(1_701_209_700),
                 },
                 AccountRelayWarning {
+                    kind: RelayWarningKind::InboxRelayRestrictsSenders,
+                    severity: RelayWarningSeverity::Warning,
+                    relays: vec!["wss://a.example".to_owned()],
+                    actions: vec![RelayRepairAction::RemoveInboxRelay],
+                    observed_value: None,
+                    recommended_value: None,
+                    dismissed: false,
+                    affected_relays_fingerprint: "fp-restricts".into(),
+                    dismissed_until_unix: None,
+                },
+                AccountRelayWarning {
+                    kind: RelayWarningKind::RelayEventLimitTooSmall,
+                    severity: RelayWarningSeverity::Warning,
+                    relays: vec!["wss://a.example".to_owned()],
+                    actions: vec![
+                        RelayRepairAction::RemoveInboxRelay,
+                        RelayRepairAction::RemoveNip65Relay,
+                    ],
+                    observed_value: Some(65_536),
+                    recommended_value: Some(131_072),
+                    dismissed: false,
+                    affected_relays_fingerprint: "fp-small".into(),
+                    dismissed_until_unix: None,
+                },
+                AccountRelayWarning {
+                    kind: RelayWarningKind::RelayRequiresHighPow,
+                    severity: RelayWarningSeverity::Warning,
+                    relays: vec!["wss://a.example".to_owned()],
+                    actions: vec![
+                        RelayRepairAction::RemoveInboxRelay,
+                        RelayRepairAction::RemoveNip65Relay,
+                    ],
+                    observed_value: Some(24),
+                    recommended_value: Some(22),
+                    dismissed: false,
+                    affected_relays_fingerprint: "fp-pow".into(),
+                    dismissed_until_unix: None,
+                },
+                AccountRelayWarning {
                     kind: RelayWarningKind::SingleInboxRelay,
                     severity: RelayWarningSeverity::Notice,
                     relays: vec!["wss://a.example".to_owned()],
@@ -999,7 +1165,20 @@ mod tests {
         assert_eq!(output.json["inbox_list"], "published");
         assert_eq!(output.json["falls_back_to_defaults"], false);
         assert_eq!(output.json["highest_severity"], "warning");
-        assert_eq!(output.json["active_highest_severity"], "notice");
+        assert_eq!(output.json["active_highest_severity"], "warning");
+        let unknown_caps = json!({
+            "nip11_status": "unknown",
+            "effective_max_event_bytes": null,
+            "max_content_length": null,
+            "min_pow_difficulty": null,
+            "auth_required": false,
+            "payment_required": false,
+            "restricted_writes": false,
+            "supports_negentropy": false,
+            "name": null,
+            "software": null,
+            "version": null,
+        });
         assert_eq!(
             output.json["rows"],
             json!([
@@ -1014,6 +1193,19 @@ mod tests {
                     "last_healthy_unix": 1_700_000_000_u64,
                     "unhealthy_since_unix": null,
                     "consecutive_failures": 0_u32,
+                    "capabilities": {
+                        "nip11_status": "available",
+                        "effective_max_event_bytes": 65_536_u64,
+                        "max_content_length": 65_536_u64,
+                        "min_pow_difficulty": 24_u8,
+                        "auth_required": true,
+                        "payment_required": false,
+                        "restricted_writes": true,
+                        "supports_negentropy": true,
+                        "name": hostile_name,
+                        "software": hostile_software,
+                        "version": "1.0",
+                    },
                 },
                 {
                     "url": "wss://b.example",
@@ -1026,6 +1218,7 @@ mod tests {
                     "last_healthy_unix": null,
                     "unhealthy_since_unix": 1_700_000_005_u64,
                     "consecutive_failures": 1_u32,
+                    "capabilities": unknown_caps,
                 },
                 {
                     "url": "wss://c.example",
@@ -1038,6 +1231,7 @@ mod tests {
                     "last_healthy_unix": null,
                     "unhealthy_since_unix": 1_700_000_010_u64,
                     "consecutive_failures": 1_u32,
+                    "capabilities": unknown_caps,
                 },
                 {
                     "url": hostile_url,
@@ -1050,6 +1244,7 @@ mod tests {
                     "last_healthy_unix": null,
                     "unhealthy_since_unix": null,
                     "consecutive_failures": 0_u32,
+                    "capabilities": unknown_caps,
                 },
             ])
         );
@@ -1079,6 +1274,39 @@ mod tests {
                     "dismissed_until_unix": 1_701_209_700_u64,
                 },
                 {
+                    "kind": "inbox_relay_restricts_senders",
+                    "severity": "warning",
+                    "relays": ["wss://a.example"],
+                    "actions": ["remove_inbox_relay"],
+                    "observed_value": null,
+                    "recommended_value": null,
+                    "dismissed": false,
+                    "affected_relays_fingerprint": "fp-restricts",
+                    "dismissed_until_unix": null,
+                },
+                {
+                    "kind": "relay_event_limit_too_small",
+                    "severity": "warning",
+                    "relays": ["wss://a.example"],
+                    "actions": ["remove_inbox_relay", "remove_nip65_relay"],
+                    "observed_value": 65_536_u64,
+                    "recommended_value": 131_072_u64,
+                    "dismissed": false,
+                    "affected_relays_fingerprint": "fp-small",
+                    "dismissed_until_unix": null,
+                },
+                {
+                    "kind": "relay_requires_high_pow",
+                    "severity": "warning",
+                    "relays": ["wss://a.example"],
+                    "actions": ["remove_inbox_relay", "remove_nip65_relay"],
+                    "observed_value": 24_u64,
+                    "recommended_value": 22_u64,
+                    "dismissed": false,
+                    "affected_relays_fingerprint": "fp-pow",
+                    "dismissed_until_unix": null,
+                },
+                {
                     "kind": "single_inbox_relay",
                     "severity": "notice",
                     "relays": ["wss://a.example"],
@@ -1097,15 +1325,18 @@ mod tests {
         assert_eq!(
             output.plain,
             [
-                "relay health: inbox_list=published severity=notice falls_back_to_defaults=false",
+                "relay health: inbox_list=published severity=warning falls_back_to_defaults=false",
                 "relays:",
-                "  wss://a.example [inbox, write, read] healthy (liveness=connected, checked_at=1700000000)",
+                "  wss://a.example [inbox, write, read] healthy (liveness=connected, checked_at=1700000000, nip11=available, max_event=64KiB, pow=24, restricts=auth+writes, negentropy, name=Relay[31mName, software=strfry]8;;https://evil.example/1.0)",
                 "  wss://b.example [inbox] could not verify (fault=unreachable, liveness=offline, checked_at=1700000005, checking)",
                 "  wss://c.example [inbox] failing (fault=authentication_required, liveness=connecting, checked_at=1700000010)",
                 "  wss://retired.example]8;;https://evil.example [inbox] not allowed (fault=retired, liveness=unknown)",
                 "warnings:",
                 "  [warning] inbox_relays_not_allowed relays=wss://retired.example]8;;https://evil.example actions=remove_inbox_relay (dismissed until 1701209600)",
                 "  [warning] inbox_relay_failing relays=wss://c.example actions=remove_inbox_relay (dismissed until 1701209700)",
+                "  [warning] inbox_relay_restricts_senders relays=wss://a.example actions=remove_inbox_relay",
+                "  [warning] relay_event_limit_too_small relays=wss://a.example limit=64KiB/recommended=128KiB actions=remove_inbox_relay, remove_nip65_relay",
+                "  [warning] relay_requires_high_pow relays=wss://a.example pow=24/max=22 actions=remove_inbox_relay, remove_nip65_relay",
                 "  [notice] single_inbox_relay relays=wss://a.example actions=add_inbox_relay",
             ]
             .join("\n")
