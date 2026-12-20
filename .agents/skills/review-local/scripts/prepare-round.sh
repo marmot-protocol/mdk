@@ -3,13 +3,14 @@
 # seat, a read-only input directory holding the diff, the context, the
 # guidelines and the prompt, and an output directory no reviewer is given.
 #
-# usage: prepare-round.sh <seat-a> [<seat-b>] --round n [--user-approved]
+# usage: prepare-round.sh <seat-a> [<seat-b>] --round n [--user-approved | --arbiter-approved]
 #                         [--context file] [--notes file] [--base ref]
 #   seat       codex | claude | antigravity | cursor | opencode; one seat only to replace a
 #              seat that could not run (see SKILL.md)
 #   --round    this round's number (SKILL.md says how to count). Rounds after
 #              the first need --notes. Rounds past the limit need
-#              --user-approved: the user read the stop report and chose to go on
+#              --arbiter-approved (allows round 4 only) or --user-approved:
+#              the Staff Arbiter or user read the stop report and chose to go on
 #   --context  what the change is for: the issue text or the user's request
 #   --notes    later rounds only: previous findings and the author's answers
 #   --base     defaults to the remote's default branch (origin/HEAD)
@@ -22,7 +23,7 @@ set -euo pipefail
 round_limit=3
 
 usage() {
-  echo "usage: prepare-round.sh <seat-a> [<seat-b>] --round n [--user-approved] [--context file] [--notes file] [--base ref]" >&2
+  echo "usage: prepare-round.sh <seat-a> [<seat-b>] --round n [--user-approved | --arbiter-approved] [--context file] [--notes file] [--base ref]" >&2
   exit 2
 }
 
@@ -37,9 +38,15 @@ notes_file=""
 base_ref=""
 round=""
 user_approved=0
+arbiter_approved=0
 while [[ $# -gt 0 ]]; do
   if [[ $1 == --user-approved ]]; then
     user_approved=1
+    shift
+    continue
+  fi
+  if [[ $1 == --arbiter-approved ]]; then
+    arbiter_approved=1
     shift
     continue
   fi
@@ -63,10 +70,14 @@ if [[ $round -gt 1 && -z $notes_file ]]; then
   exit 2
 fi
 if [[ $round -gt $round_limit && $user_approved -eq 0 ]]; then
-  echo "round $round is past the limit of $round_limit. Stop: write the report in" >&2
-  echo "SKILL.md's 'When review does not converge', end your turn and wait for the" >&2
-  echo "user. Pass --user-approved only once they have chosen to go on." >&2
-  exit 3
+  if [[ $arbiter_approved -eq 1 && $round -eq $((round_limit + 1)) ]]; then
+    :
+  else
+    echo "round $round is past the limit of $round_limit. Stop: invoke the Staff Arbiter" >&2
+    echo "or write the report in SKILL.md's 'When review does not converge' and wait for" >&2
+    echo "the user. Pass --arbiter-approved for round $((round_limit + 1)) only, or --user-approved." >&2
+    exit 3
+  fi
 fi
 
 for seat in "${seats[@]}"; do

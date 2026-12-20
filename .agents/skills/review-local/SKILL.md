@@ -82,7 +82,7 @@ allow rules, so a launch does not stall on a prompt.
 
 | Script | Does |
 | --- | --- |
-| `prepare-round.sh <seat-a> [<seat-b>] --round n [--user-approved] [--context file] [--notes file] [--base ref]` | Fetches, finds the merge base, and gives each seat a checkout plus read-only copies of the diff, commit series, checklist, guidelines, context, notes, and prompt. Prints `REVIEW_DIR`, `OUT_DIR`, `BASE`, `HEAD_SHA`, `ROUND`. Refuses a round past 3 without `--user-approved` |
+| `prepare-round.sh <seat-a> [<seat-b>] --round n [--user-approved \| --arbiter-approved] [--context file] [--notes file] [--base ref]` | Fetches, finds the merge base, and gives each seat a checkout plus read-only copies of the diff, commit series, checklist, guidelines, context, notes, and prompt. Prints `REVIEW_DIR`, `OUT_DIR`, `BASE`, `HEAD_SHA`, `ROUND`. Refuses a round past 3 without `--arbiter-approved` (round 4 only) or `--user-approved` |
 | `launch-review.sh <seat> <review-dir> <out-dir>` | Runs one seat with its restriction flags. Review → `<out-dir>/<seat>.md`, stamped with the seat and model; log → `<out-dir>/<seat>.log` |
 | `check-seat.sh <seat> <review-dir> <out-dir> <exit-code>` | Decides one seat: exit 0, a final `VERDICT:` line, and a checkout with no writes |
 | `cleanup-round.sh <review-dir>` | Removes the round's checkouts and inputs |
@@ -223,10 +223,41 @@ Signs of a flawed design or request:
 - A fix that works only by assuming something the system does not guarantee
   (timing, ordering, sizes, a trusted peer).
 
-**Stopping means ending your turn with a report.** If a seat is still
-running, wait for its verdict first, but do not start fixing anything. Then
-step back. Reread the original request and its issue, and the whole branch,
-not only the last round, and ask:
+### Staff Arbiter before human escalation
+
+Before interrupting the human on a non-converging review (when no `AGENTS.md`
+invariant would be weakened), invoke a **Staff Arbiter**: 1–2 high-reasoning,
+read-only seat(s) distinct from the author (for example Codex high/max
+reasoning, Gemini Carbon, or Claude Opus max effort). Give the Arbiter the
+original issue/request, the full branch diff, and all findings grouped by root
+cause across rounds. The Arbiter does not edit code; it returns exactly one
+structured verdict line:
+
+- `ARBITER_VERDICT: override-merge` — the remaining findings are non-blocking
+  nits or false positives and the committed head is safe to ship. Record
+  `Local-Review: <seat-a> + <seat-b> + arbiter(<arbiter-seat>) override-merge @ <reviewed-short-sha>`
+  (or `arbiter(<arbiter-a> + <arbiter-b>)` when two Arbiter seats agreed) and
+  proceed to open/merge.
+- `ARBITER_VERDICT: one-more-round` — a narrow, well-defined tail remains.
+  Apply the Arbiter's surgical instructions and run round 4 with
+  `--arbiter-approved` (`prepare-round.sh` caps `--arbiter-approved` strictly
+  at round 4 so the loop cannot spin). If round 4 still ends without two merge
+  verdicts, escalate to the human.
+- `ARBITER_VERDICT: redesign` — the current approach has a real design flaw;
+  the Arbiter states the root cause and architectural steer. Rework once on a
+  clean design; if the reworked branch still fails to converge, escalate to the
+  human.
+- `ARBITER_VERDICT: escalate-human` — a genuine product, spec, or trade-off
+  decision belongs to the user.
+
+**Anti-deadlock rule:** If two Arbiter seats run and disagree on the verdict,
+do **not** run another Arbiter round — treat disagreement as immediate
+`ARBITER_VERDICT: escalate-human` and emit the human report below.
+
+**Escalating to the human means ending your turn with a report.** If a seat is
+still running, wait for its verdict first, but do not start fixing anything.
+Then step back. Reread the original request and its issue, and the whole
+branch, not only the last round, and ask:
 
 - Does the change still solve the problem that was asked?
 - Was that problem stated correctly?
@@ -239,7 +270,8 @@ they decide with concrete context:
 
 - the request as you understood it, and anything in it that now looks wrong;
 - what you built and why;
-- the findings across all rounds, grouped by root cause rather than by round;
+- the findings across all rounds, grouped by root cause rather than by round,
+  plus the Staff Arbiter's assessment;
 - the flaw you think is behind them, with your evidence;
 - two or three ways forward (for example a different design, a narrower scope,
   accepting a stated limitation, or reworking the request), each with its

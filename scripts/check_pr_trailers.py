@@ -58,6 +58,11 @@ CROSS_MODEL_REVIEW = re.compile(
     r"^(?P<seat_a>[a-z][a-z0-9_-]*)\s*\+\s*(?P<seat_b>[a-z][a-z0-9_-]*)"
     r"\s+merge\s+@\s*(?P<sha>[0-9a-f]{7,40})(?:\s+.*)?$"
 )
+ARBITER_OVERRIDE_REVIEW = re.compile(
+    r"^(?P<seat_a>[a-z][a-z0-9_-]*)\s*\+\s*(?P<seat_b>[a-z][a-z0-9_-]*)"
+    r"\s*\+\s*arbiter\((?P<arbiter_a>[a-z][a-z0-9_-]*)(?:\s*\+\s*(?P<arbiter_b>[a-z][a-z0-9_-]*))?\)"
+    r"\s+override-merge\s+@\s*(?P<sha>[0-9a-f]{7,40})(?:\s+.*)?$"
+)
 HUMAN_REVIEW = re.compile(r"^human(?:\s+\S.*)?$")
 EXEMPT_REVIEW = re.compile(r"^exempt\s*\((?P<reason>[^()]+)\)$")
 FRAGMENT_PATH = re.compile(r"(?:^|/)changelog\.d/[^/]+\.md$")
@@ -334,9 +339,22 @@ def validate_local_review(value: str | None) -> list[str]:
         if seat_a == seat_b:
             return [f"'Local-Review:' requires two distinct seats, got '{seat_a} + {seat_b}'"]
         return []
+    if match := ARBITER_OVERRIDE_REVIEW.match(stripped):
+        seat_a, seat_b = match.group("seat_a"), match.group("seat_b")
+        arbiter_a, arbiter_b = match.group("arbiter_a"), match.group("arbiter_b")
+        seats = [s for s in (seat_a, seat_b, arbiter_a, arbiter_b) if s is not None]
+        if any(s in PLACEHOLDER_VALUES for s in seats):
+            return [f"placeholder seat name in 'Local-Review: {stripped}'"]
+        if seat_a == seat_b:
+            return [f"'Local-Review:' requires two distinct seats, got '{seat_a} + {seat_b}'"]
+        if arbiter_b is not None and arbiter_a == arbiter_b:
+            return [f"'Local-Review:' arbiter seats must differ, got '{arbiter_a} + {arbiter_b}'"]
+        return []
     return [
         f"invalid 'Local-Review:' format {value!r}; expected "
-        "'<seat-a> + <seat-b> merge @ <sha>', 'human', or 'exempt (<reason>)'"
+        "'<seat-a> + <seat-b> merge @ <sha>', "
+        "'<seat-a> + <seat-b> + arbiter(<seat>) override-merge @ <sha>', "
+        "'human', or 'exempt (<reason>)'"
     ]
 
 

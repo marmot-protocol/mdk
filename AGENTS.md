@@ -103,13 +103,14 @@ no merge queue. The shipping flow is:
    `Required CI` already passed before the freeze are not retroactively invalidated by GitHub, so step 3 /
    `land-change` Step 7 also checks `origin/tree-state:state.json` before merging, and PRs blocked during a freeze
    need `Re-run all jobs` once `tree-state` returns to `"green"`).
-3. **Squash-merge (only when told to land):** `master` requires `Required CI`, signed commits, and a branch up to date
-   with `master` (`.github/CODEOWNERS` notifies owners only; wait only when `reviewDecision` is `REVIEW_REQUIRED` or
-   `CHANGES_REQUESTED`). A ready PR can merge a minute after it opens: finish step 1 before opening it.
-   Agents stop at a green PR unless the user told them to land it (`.agents/skills/land-change`). Unless labelled
-   `tree-fix` or `revert`, confirm `origin/tree-state:state.json` is `"green"` right before merging, confirm
-   `headRefOid` matches the reviewed head, and run `gh pr merge <pr> --squash --match-head-commit <sha>`; never
-   `--auto`, `--admin`, or a direct push.
+3. **Squash-merge (default in land mode; report mode when asked):** `master` requires `Required CI`, signed commits,
+   and conflict-free mergeability (`.github/CODEOWNERS` notifies owners only; wait only when `reviewDecision` is
+   `REVIEW_REQUIRED` or `CHANGES_REQUESTED`, or `latestReviews` contains `CHANGES_REQUESTED`). A ready PR can merge a
+   minute after it opens: finish step 1 before opening it. `land-change` defaults to land mode (squash-merging once
+   ready and green) unless asked to stop in report mode (`.agents/skills/land-change`). Unless labelled `tree-fix` or
+   `revert`, confirm `origin/tree-state:state.json` is `"green"` right before merging, confirm `headRefOid` matches the
+   reviewed head, and run `gh pr merge <pr> --squash --match-head-commit <sha>`; never `--auto`, `--admin`, or a direct
+   push.
 4. **Post-merge `Canary`, Bisect Agent & daily SemVer RCs:** Bare-metal Linux Canary on `mdk-ci-1` verifies `master`
    every 30 minutes (`fast-ci`, `cargo-audit`, `wasm-check`, `android-check`, `workspace-nextest`, `simulator-smoke`)
    and advances the protected `canary` branch; hourly `.github/workflows/canary.yml` runs the full cross-platform
@@ -219,17 +220,23 @@ cargo clippy -p <crate> --all-targets --all-features --locked -- -D warnings   #
 just dependents-nextest                                                        # changed crates and every crate depending on one
 ```
 
-- `just dependents-nextest` runs the full suites of every crate you changed and of every crate that depends on one,
-  with the Canary's test features, so a change to a lower crate cannot break `marmot-session` or `marmot-app` unseen.
-  When `wn-cli` is affected it also runs its CLI end-to-end suite. Run it
-  once per push, and record it in `Local-Checks:`: `Required CI` rejects a team PR that changes a crate without it.
-  `just dependents-nextest` and `just simulator-smoke` build their test
-  binaries first, then run the tests in one of a machine-wide pool of slots
+- `just dependents-nextest` runs fast local verification by default: full nextest suites on every crate you changed
+  (with Canary's test features) plus `cargo check --locked --all-targets` on every reverse-dependent crate, so
+  compile/signature breaks fail locally in seconds while post-merge Canary runs the full workspace suite. Pass `--full`
+  (`just dependents-nextest --full`) when changing a cross-crate `pub` item or core engine/storage invariants (shared
+  build inputs select the full workspace automatically). Pass an explicit base ref (for example `just dependents-nextest
+  origin/canary`) when branching from `origin/canary`. Record it in `Local-Checks:`: `Required CI` rejects a team PR
+  that changes a crate without it.
+  `just dependents-nextest` and `just simulator-smoke` build/check first, then run the tests in one of a machine-wide
+  pool of slots
   (one per 5 CPUs; `MDK_VERIFY_SLOTS=<n>` overrides it, `MDK_VERIFY_LOCK=0` disables it) at
   `${XDG_CACHE_HOME:-$HOME/.cache}/mdk-verify.lock*`, so a few suites run at once across worktrees and the rest queue.
   Run every other check (`cargo check`, `cargo clippy`, `cargo fmt`, `just fast-ci`, `just wasm-check`,
   `just android-check`, `just flake-stress`, targeted nextest filters, and `review-local`) unlocked — never wrap them in
   a manual `flock` or chain extra commands under the verify lock, or concurrent sessions on shared machines will stall.
+  On macOS dev hosts with Homebrew OpenSSL installed, exporting `OPENSSL_NO_VENDOR=1` and
+  `OPENSSL_DIR="$(brew --prefix openssl@3)"` skips the serial ~40s vendored `openssl-src` build in dev/test worktrees
+  (mirroring `flake.nix` on Linux while keeping CI and release builds vendored).
   Also run any feature-gated suite the nearest `AGENTS.md` Verification section names.
 - Stress every test you added or edited, alone and without retries: `just flake-stress <crate> 'test(=<name>)' 5`.
 - Run the `just` gates the nearest `AGENTS.md` names for the files you touched. Outside crates:
@@ -241,8 +248,9 @@ just dependents-nextest                                                        #
 Widen only for these changes:
 
 - A `pub` item other crates use (type, field, enum variant, trait, signature, feature): run CI's lint once,
-  `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`. It compiles every dependent and the
-  feature-gated test targets (`test-crash-hooks`, `test-policy-overrides`) that default builds skip.
+  `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, and `just dependents-nextest --full`.
+  It compiles every dependent and runs every reverse-dependent test suite including the feature-gated test targets
+  (`test-crash-hooks`, `test-policy-overrides`) that default builds skip.
 - Shared build inputs (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `Justfile`, `vendor/`) or
   `.github/workflows/`: `just fast-ci` once. After adding, removing, or changing the features of a dependency, run
   `just workspace-hack` first and commit what it changes (`crates/workspace-hack`, see `.config/hakari.toml`); a new

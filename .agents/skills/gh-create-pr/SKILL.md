@@ -72,10 +72,13 @@ When the change was verified and reviewed locally (for example through
 
 - Local: <each command run, one line each>
 - Review: <seat> and <seat> recommend merge at <short sha>
+<!-- mdk-metrics: {"tier":"0a","build_secs":0,"test_secs":0,"review_rounds":1,"review_secs":0,"total_secs":0} -->
 ```
 
-Keep review transcripts, finding lists and round-by-round history out of the
-PR.
+Include the single-line `<!-- mdk-metrics: ... -->` HTML comment when run
+through `land-change` so daily telemetry can aggregate local check and review
+timings without adding visual noise to the PR description. Keep review
+transcripts, finding lists and round-by-round history out of the PR.
 
 ## Before you publish
 

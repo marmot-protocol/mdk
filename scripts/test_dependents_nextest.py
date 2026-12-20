@@ -198,7 +198,10 @@ class DependentsNextestTests(unittest.TestCase):
                 events.append(f"exit:{label}")
 
         def fake_run_command(cmd, cwd=None, **_kwargs):
-            events.append(("build:" if "--no-run" in cmd else "run:") + cmd[cmd.index("nextest") + 2])
+            if "check" in cmd:
+                events.append("check:dependents")
+            else:
+                events.append(("build:" if "--no-run" in cmd else "run:") + cmd[cmd.index("nextest") + 2])
             return 0, None
 
         with (
@@ -214,7 +217,7 @@ class DependentsNextestTests(unittest.TestCase):
             mock.patch("sys.stdout", new_callable=io.StringIO),
         ):
             self.assertEqual(
-                dependents_nextest.main(["--base", "origin/master", "--features", ",".join(FEATURES)]),
+                dependents_nextest.main(["--base", "origin/master", "--features", ",".join(FEATURES), "--full"]),
                 0,
             )
 
@@ -229,6 +232,56 @@ class DependentsNextestTests(unittest.TestCase):
                 "exit:dependents-nextest",
             ],
         )
+
+        # Fast mode (default): checks reverse dependents before building & running only direct crate tests.
+        events.clear()
+        with (
+            mock.patch.dict(
+                sys.modules,
+                {"with_verify_lock": mock.Mock(acquire_verify_lock=fake_lock, run_command=fake_run_command)},
+            ),
+            mock.patch("dependents_nextest.git_changed_files", return_value=["crates/marmot-session/src/runtime.rs"]),
+            mock.patch(
+                "dependents_nextest.subprocess.run",
+                return_value=mock.Mock(stdout=json.dumps(WORKSPACE), returncode=0),
+            ),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            self.assertEqual(
+                dependents_nextest.main(["origin/canary", "--features", ",".join(FEATURES)]),
+                0,
+            )
+
+        self.assertEqual(
+            events,
+            [
+                "check:dependents",
+                "build:--no-run",
+                "enter:dependents-nextest",
+                "run:--locked",
+                "exit:dependents-nextest",
+            ],
+        )
+
+    def test_fast_mode_checks_dependents_and_tests_only_direct_crates(self):
+        checks = dependents_nextest.check_commands(
+            ["crates/transport-nostr/src/lib.rs"], WORKSPACE, FEATURES, full=False
+        )
+        self.assertEqual(len(checks), 1)
+        self.assertEqual(checks[0][:7], ["nice", "-n", "10", "cargo", "check", "--locked", "--all-targets"])
+        self.assertEqual(packages(checks[0]), ["marmot-app", "wn-cli"])
+        self.assertEqual(features(checks[0]), ["wn-cli/test-policy-overrides"])
+
+        commands = nextest_commands(["crates/transport-nostr/src/lib.rs"], WORKSPACE, FEATURES, full=False)
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(packages(commands[0]), ["transport-nostr"])
+        self.assertEqual(features(commands[0]), [])
+
+        # Shared build inputs select all workspace crates directly, so fast mode still tests the whole workspace.
+        self.assertEqual(dependents_nextest.check_commands(["Cargo.lock"], WORKSPACE, FEATURES, full=False), [])
+        shared_cmds = nextest_commands(["Cargo.lock"], WORKSPACE, FEATURES, full=False)
+        self.assertEqual(len(packages(shared_cmds[0])), 7)
+        self.assertEqual(len(shared_cmds), 2)
 
     def test_main_skips_the_run_of_a_command_whose_build_failed(self):
         events: list[str] = []
@@ -255,7 +308,7 @@ class DependentsNextestTests(unittest.TestCase):
             ),
             mock.patch("sys.stdout", new_callable=io.StringIO),
         ):
-            self.assertEqual(dependents_nextest.main(["--base", "origin/master"]), 1)
+            self.assertEqual(dependents_nextest.main(["--base", "origin/master", "--full"]), 1)
 
         self.assertEqual(events, ["build:suite", "build:cli", "enter", "run:cli"])
 
@@ -301,6 +354,7 @@ class DependentsNextestTests(unittest.TestCase):
                 "    mock.patch('dependents_nextest.subprocess.run', return_value=mock.Mock(stdout='{}', returncode=0)),\n"
                 "    mock.patch('dependents_nextest.git_changed_files', return_value=['crates/a/src/lib.rs']),\n"
                 "    mock.patch('dependents_nextest.nextest_commands', return_value=[cmd1, cmd2]),\n"
+                "    mock.patch('dependents_nextest.check_commands', return_value=[]),\n"
                 "    mock.patch('dependents_nextest.build_command', return_value=[sys.executable, '-c', '']),\n"
                 "):\n"
                 "    sys.exit(dependents_nextest.main(['--base', 'origin/master']))\n"

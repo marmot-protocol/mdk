@@ -170,6 +170,20 @@ class PrTrailerTests(unittest.TestCase):
                 "minor",
             ),
             (
+                "Staff Arbiter single-seat override merge\n\n"
+                "Local-Checks: just dependents-nextest\n"
+                "Local-Review: claude + codex + arbiter(antigravity) override-merge @ 37a9067\n"
+                "Release-Impact: patch\n",
+                "patch",
+            ),
+            (
+                "Staff Arbiter dual-seat override merge\n\n"
+                "Local-Checks: just dependents-nextest\n"
+                "Local-Review: claude + codex + arbiter(codex-max + gemini-carbon) override-merge @ 37a9067\n"
+                "Release-Impact: none\n",
+                "none",
+            ),
+            (
                 "Markdown horizontal rule before valid trailer block\n\n"
                 "Section 1\n\n"
                 "---\n\n"
@@ -212,6 +226,20 @@ class PrTrailerTests(unittest.TestCase):
                 "Placeholder seat name\n\n"
                 "Local-Checks: cargo fmt\n"
                 "Local-Review: tbd + codex merge @ 37a9067\n"
+                "Release-Impact: none\n",
+                ["placeholder seat name"],
+            ),
+            (
+                "Duplicate arbiter seat\n\n"
+                "Local-Checks: cargo fmt\n"
+                "Local-Review: claude + codex + arbiter(carbon + carbon) override-merge @ 37a9067\n"
+                "Release-Impact: none\n",
+                ["arbiter seats must differ"],
+            ),
+            (
+                "Placeholder arbiter seat\n\n"
+                "Local-Checks: cargo fmt\n"
+                "Local-Review: claude + codex + arbiter(tbd) override-merge @ 37a9067\n"
                 "Release-Impact: none\n",
                 ["placeholder seat name"],
             ),
