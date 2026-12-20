@@ -6435,6 +6435,7 @@ impl MarmotApp {
             .directory()
             .account_relay_list_status_for_account_id(&account.account_id_hex)?;
         let mut group_routes = Vec::new();
+        let mut pending_group_routes = HashMap::new();
         for group in &state.groups {
             let Ok(group_id_bytes) = hex::decode(&group.group_id_hex) else {
                 tracing::warn!(
@@ -6454,6 +6455,16 @@ impl MarmotApp {
             if group.reinitialized
                 || disbanded_group_ids.contains(&hex::encode(group_id.as_slice()))
             {
+                if group.departure_routes_only(self, &state.label)? {
+                    pending_group_routes.insert(group_id, Vec::new());
+                }
+                continue;
+            }
+            if group.departure_routes_only(self, &state.label)? {
+                pending_group_routes.insert(
+                    group_id.clone(),
+                    group.transport_subscriptions(&group_id).unwrap_or_default(),
+                );
                 continue;
             }
             match group.transport_subscriptions(&group_id) {
@@ -6472,6 +6483,7 @@ impl MarmotApp {
             key_package_endpoints: self.key_package_endpoints(&state.label, &relay_lists)?,
             inbox_routes,
             group_routes,
+            pending_group_routes: Arc::new(pending_group_routes),
             required_acks: 1,
         }))
     }
@@ -10175,6 +10187,7 @@ struct AppRoutingState {
     key_package_endpoints: Vec<TransportEndpoint>,
     inbox_routes: HashMap<MemberId, InboxRoute>,
     group_routes: Vec<TransportGroupSubscription>,
+    pending_group_routes: Arc<HashMap<GroupId, Vec<TransportGroupSubscription>>>,
     required_acks: usize,
 }
 
@@ -10325,7 +10338,30 @@ impl AppTransportRouting {
         group_id: &GroupId,
         routes: Vec<TransportGroupSubscription>,
     ) -> bool {
+        self.replace_group_route_plan(group_id, routes, false)
+    }
+
+    fn replace_group_route_plan(
+        &self,
+        group_id: &GroupId,
+        routes: Vec<TransportGroupSubscription>,
+        departure_only: bool,
+    ) -> bool {
         let mut state = self.write();
+        // Clearing subscriptions does not grant consent to retry saved targets.
+        let routes = if departure_only
+            || (routes.is_empty() && state.pending_group_routes.contains_key(group_id))
+        {
+            if state.pending_group_routes.get(group_id) != Some(&routes) {
+                Arc::make_mut(&mut state.pending_group_routes).insert(group_id.clone(), routes);
+            }
+            Vec::new()
+        } else {
+            if state.pending_group_routes.contains_key(group_id) {
+                Arc::make_mut(&mut state.pending_group_routes).remove(group_id);
+            }
+            routes
+        };
         let installed = ordered_group_subscriptions(
             state
                 .group_routes
@@ -10505,6 +10541,34 @@ impl TransportRoutingPolicy for AppTransportRouting {
                 })
             }
         }
+    }
+
+    fn departure_publish_target(
+        &self,
+        message: &TransportMessage,
+    ) -> Option<TransportPublishTarget> {
+        let TransportEnvelope::GroupMessage { transport_group_id } = &message.envelope else {
+            return None;
+        };
+        let state = self.read();
+        let mut routes = state
+            .pending_group_routes
+            .values()
+            .flatten()
+            .filter(|route| &route.transport_group_id == transport_group_id);
+        let route = routes.next()?;
+        if routes.any(|other| other.group_id != route.group_id) {
+            return None;
+        }
+        Some(TransportPublishTarget::Group {
+            group_id: route.group_id.clone(),
+            transport_group_id: route.transport_group_id.clone(),
+            endpoints: route.endpoints.clone(),
+        })
+    }
+
+    fn group_awaits_confirmation(&self, group_id: &GroupId) -> bool {
+        self.read().pending_group_routes.contains_key(group_id)
     }
 
     fn inbox_target(

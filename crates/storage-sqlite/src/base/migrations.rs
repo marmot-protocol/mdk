@@ -552,6 +552,8 @@ register_migrations! {
     mod migration_0265_reinit_dismissed_chat_list_scope;
     #[path = "migrations/0266_chat_list_write_epoch.rs"]
     mod migration_0266_chat_list_write_epoch;
+    #[path = "migrations/0267_declined_invitation_routes.rs"]
+    mod migration_0267_declined_invitation_routes;
 }
 
 /// Run migration 0204's deleted-failed-send settle and drop on an open database,

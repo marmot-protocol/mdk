@@ -1235,14 +1235,9 @@ async fn declined_invitation_rejoins_through_real_client_flow_and_restores_chats
     assert!(chats.snapshot.rows.is_empty());
     assert_eq!(ids(&left.snapshot), [id.as_str()]);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while !bob_client.runtime.group_record(&group).unwrap().removed {
+    while alice.members(&group).unwrap().len() != 1 {
         alice.sync().await.unwrap();
         alice.retry_group_convergence(&group).await.unwrap();
-        bob_client.sync().await.unwrap();
-        bob_client
-            .advance_convergence_after_runtime_sync(&group)
-            .await
-            .unwrap();
         assert!(tokio::time::Instant::now() < deadline, "leave must settle");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -1253,18 +1248,26 @@ async fn declined_invitation_rejoins_through_real_client_flow_and_restores_chats
         .unwrap()
         .operation
         .expect("eligible fixture members");
-    assert!(
-        bob_client
-            .sync()
-            .await
-            .unwrap()
-            .joined_groups
-            .contains(&group)
-    );
+    // The declined copy did not subscribe to the removal commit. A fresh
+    // inbox Welcome offers to replace it, without joining until Bob consents.
+    let sync = bob_client.sync().await.unwrap();
+    assert!(!sync.joined_groups.contains(&group));
+    let status = bob_client.group_recovery_status(&group).unwrap();
+    let [offer] = status.rejoin_invitations.as_slice() else {
+        panic!("expected a replacement Welcome for the declined copy");
+    };
+    bob_client
+        .confirm_group_rejoin(
+            &cgka_traits::MessageId::new(hex::decode(&offer.welcome_id_hex).unwrap()),
+            &hex::decode(&offer.local_state_token).unwrap(),
+        )
+        .await
+        .unwrap();
     let rejoined = app.group("bob", &id).unwrap().unwrap();
-    assert!(rejoined.pending_confirmation);
+    assert!(!rejoined.pending_confirmation);
     assert!(!rejoined.archived);
     assert_eq!(rejoined.self_membership, SelfMembership::Member);
+    assert!(rejoined.leave_requested_at_ms.is_none());
     assert_ne!(
         rejoined.via_welcome_message_id_hex,
         first.via_welcome_message_id_hex

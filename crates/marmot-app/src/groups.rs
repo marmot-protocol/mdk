@@ -1282,6 +1282,24 @@ impl AppGroupRecord {
         self.prior_nostr_routes.len() != before
     }
 
+    /// A voluntary departure can still owe an exact MLS proposal after the
+    /// invitation has been dismissed from presentation.
+    pub(crate) fn departure_routes_only(
+        &self,
+        app: &crate::MarmotApp,
+        label: &str,
+    ) -> Result<bool, AppError> {
+        Ok(self.pending_confirmation
+            || (self.self_membership == SelfMembership::Left
+                && app
+                    .account_storage(label)?
+                    .app_storage()
+                    .invitation_route_declined(
+                        &self.group_id_hex,
+                        self.via_welcome_message_id_hex.as_deref(),
+                    )?))
+    }
+
     pub(crate) fn transport_subscriptions(
         &self,
         group_id: &GroupId,

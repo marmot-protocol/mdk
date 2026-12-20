@@ -29,7 +29,7 @@ use cgka_traits::app_components::{
 };
 use cgka_traits::capabilities::GroupCapabilities;
 use cgka_traits::engine::{
-    CreateGroupRequest, KeyPackage, OutboundWelcome, SendResult, WelcomeMetadata,
+    CreateGroupRequest, KeyPackage, OutboundWelcome, SendIntent, SendResult, WelcomeMetadata,
 };
 use cgka_traits::error::EngineError;
 use cgka_traits::group::{
@@ -435,6 +435,74 @@ struct AuthorizedWelcomeRoute {
 }
 
 impl<S: StorageProvider> Engine<S> {
+    /// Whether the exact locally authored carrier removes this device or its
+    /// own account from the admin policy, without changing another admin.
+    #[doc(hidden)]
+    pub fn is_local_departure_publication(
+        &self,
+        group_id: &GroupId,
+        message: &TransportMessage,
+    ) -> Result<bool, EngineError> {
+        if self.ensure_group_live(group_id).is_err() {
+            return Ok(false);
+        }
+        if let Some(intent) = self.storage.own_commit_intent(&message.id)? {
+            let SendIntent::UpdateAppComponents { updates, .. } = &intent.intent else {
+                return Ok(false);
+            };
+            return Ok(intent.group_id == *group_id
+                && crate::own_commit_intent::is_pure_self_step_down(
+                    &crate::app_components::admin_pubkey_from_member_id(self.identity.self_id())?,
+                    updates,
+                    &intent.baseline,
+                ));
+        }
+        let record = match self.storage.get_message(&message.id) {
+            Ok(record) => record,
+            Err(StorageError::NotFound) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if record.group_id != *group_id
+            || record.state != MessageState::Sent
+            || !StoredMessagePayload::decode(&record.payload)
+                .is_ok_and(|stored| stored.as_exact_transport() == Some(message))
+        {
+            return Ok(false);
+        }
+        let Some(leave) = self.storage.leave_request(group_id)? else {
+            return Ok(false);
+        };
+        if leave.last_proposed_epoch != Some(record.epoch) || leave.blocked.is_some() {
+            return Ok(false);
+        }
+        let group = match self.live_group_record(group_id) {
+            Ok(group) => group,
+            Err(EngineError::UnknownGroup(_) | EngineError::Storage(StorageError::NotFound)) => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        if group.epoch != record.epoch || group.is_terminal() {
+            return Ok(false);
+        }
+        let mut mls_group = match self.load_mls_group(group_id) {
+            Ok(group) => group,
+            Err(EngineError::UnknownGroup(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let provider = crate::provider::EngineOpenMlsProvider::<S>::new(
+            &self.crypto,
+            self.storage.mls_storage(),
+        );
+        Ok(self.sent_self_remove_leaving_gate_should_restore(
+            group_id,
+            &mut mls_group,
+            &group,
+            &provider,
+            std::slice::from_ref(&record),
+        )?)
+    }
+
     /// A chosen group id must name no group this device holds in any state.
     /// OpenMLS refuses an id with live state on its own, but a removed,
     /// terminal (`Disbanded` / `Reinitialized`), or forgotten copy can keep a
@@ -4093,6 +4161,9 @@ impl<S: StorageProvider> Engine<S> {
             )?;
             let superseded = if local_state_is_stale {
                 if consent.is_some() {
+                    // This consent replaces the old copy, including its
+                    // outstanding departure, with the verified new admission.
+                    storage.clear_leave_request(&group_id)?;
                     for snapshot in storage.list_group_snapshots(&group_id)? {
                         storage.release_group_snapshot(&group_id, &snapshot)?;
                     }
@@ -4362,6 +4433,10 @@ impl<S: StorageProvider> Engine<S> {
         // halted Unrecoverable, exit through `repair_to_stable` rather than a
         // blind `set_stable` overwrite (mdk#971). The group record written
         // above already clears the durable `unrecoverable` marker.
+        if consent.is_some() {
+            self.leave_requests.remove(&group_id);
+            self.leaving_groups.remove(&group_id);
+        }
         let joined_epoch = EpochId(mls_group.epoch().as_u64());
         self.invalidate_deferred_peel_candidate_cache(&group_id);
         let join_reason = if repaired_unrecoverable {

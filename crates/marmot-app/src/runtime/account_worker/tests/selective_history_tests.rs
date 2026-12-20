@@ -281,6 +281,10 @@ async fn late_commit_recovery(timing: LateCommit) {
     })
     .await
     .expect("Alice joins the real MLS group");
+    runtime
+        .accept_group_invite(&alice.label, &group)
+        .await
+        .unwrap();
     // A recent announce keeps Bob's send from owing a push announce, so his
     // text is the group's last event.
     app.record_group_push_gossip_announce(

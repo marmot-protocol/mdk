@@ -2983,6 +2983,16 @@ async fn sibling_answer_while_deleted_then_recreated(declined: bool) {
             .expect("the recreated row remains archived after Leave handoff");
         assert!(recreated.archived);
         assert!(!recreated.pending_confirmation);
+        assert!(
+            devices
+                .phone
+                .routing
+                .group_subscriptions()
+                .iter()
+                .all(|route| route.group_id != chat),
+            "a sibling's decline must not activate this copy's group route"
+        );
+        assert!(devices.phone.routing.group_awaits_confirmation(&chat));
     } else {
         let recreated = devices
             .phone
