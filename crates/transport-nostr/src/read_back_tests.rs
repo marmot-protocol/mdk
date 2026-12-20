@@ -1,22 +1,22 @@
 //! Reading a pending commit back (mdk#2332): what a relay's answer proves,
 //! and what a read never does.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use cgka_traits::{
     MemberId, TransportAdapter, TransportEndpoint, TransportMessage, TransportReadBack,
 };
-use futures::{SinkExt, StreamExt};
-use nostr_sdk::prelude::{Event, EventBuilder, FinalizeEvent, Keys, Kind, Tag};
+use nostr_sdk::prelude::{Event, Keys};
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tokio_tungstenite::{accept_async, tungstenite::Message};
-use transport_nostr_peeler::NostrTransportEvent;
+use tokio_tungstenite::accept_async;
 
 use super::read_back::{READ_BACK_REQS_PER_RELAY_HOUR, READ_BACK_WAIT, ReadBackBudget, answer_of};
+use super::tests::{
+    frozen, loopback_listener, loopback_plane, next_text_frame, sdk_account_adapter, send_frames,
+    send_stored_events, signed_group_event,
+};
 use super::*;
 use transport_nostr_adapter::{FiniteEnd, FiniteReply};
 
@@ -36,8 +36,7 @@ enum Reply {
 /// A loopback relay that answers every REQ, on every connection, with
 /// `reply`, and reports each frame a client sends it.
 async fn scripted_relay(reply: Reply) -> (TransportEndpoint, mpsc::UnboundedReceiver<Value>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+    let (listener, endpoint) = loopback_listener().await;
     let (frames_tx, frames) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
@@ -47,36 +46,30 @@ async fn scripted_relay(reply: Reply) -> (TransportEndpoint, mpsc::UnboundedRece
                 let Ok(mut socket) = accept_async(stream).await else {
                     return;
                 };
-                while let Some(Ok(frame)) = socket.next().await {
-                    let Message::Text(text) = frame else {
-                        continue;
-                    };
-                    let frame: Value = serde_json::from_str(&text).unwrap();
+                while let Some(frame) = next_text_frame(&mut socket).await {
                     let subscription = (frame[0] == "REQ").then(|| frame[1].clone());
                     let _ = frames_tx.send(frame);
                     let Some(subscription) = subscription else {
                         continue;
                     };
-                    let answers = match &reply {
-                        Reply::Events(events) => events
-                            .iter()
-                            .map(|event| json!(["EVENT", subscription, event]))
-                            .chain([json!(["EOSE", subscription])])
-                            .collect(),
-                        Reply::Closed(reason) => vec![
-                            json!(["AUTH", "read-back-challenge"]),
-                            json!(["CLOSED", subscription, reason]),
-                        ],
-                        Reply::Silent => Vec::new(),
-                    };
-                    for answer in answers {
-                        if socket
-                            .send(Message::Text(answer.to_string().into()))
-                            .await
-                            .is_err()
-                        {
-                            return;
+                    let result = match &reply {
+                        Reply::Events(events) => {
+                            send_stored_events(&mut socket, &subscription, events).await
                         }
+                        Reply::Closed(reason) => {
+                            send_frames(
+                                &mut socket,
+                                [
+                                    json!(["AUTH", "read-back-challenge"]),
+                                    json!(["CLOSED", subscription, reason]),
+                                ],
+                            )
+                            .await
+                        }
+                        Reply::Silent => continue,
+                    };
+                    if result.is_err() {
+                        return;
                     }
                 }
             });
@@ -90,31 +83,7 @@ fn frames_sent(frames: &mut mpsc::UnboundedReceiver<Value>) -> Vec<Value> {
 }
 
 fn group_event(content: &str) -> Event {
-    EventBuilder::new(Kind::MlsGroupMessage, content)
-        .tags([Tag::custom("h", [hex::encode([0xD5; 32])])])
-        .finalize(&Keys::generate())
-        .unwrap()
-}
-
-fn frozen(event: &Event) -> TransportMessage {
-    NostrTransportEvent::from_nostr_event(event)
-        .unwrap()
-        .to_transport_message()
-        .unwrap()
-}
-
-fn account_adapter(
-    plane: &MarmotRelayPlane,
-    account_id: &MemberId,
-) -> MarmotRelayPlaneAccountAdapter {
-    let client = plane
-        .inner
-        .transport
-        .sdk_relay_client
-        .as_ref()
-        .unwrap()
-        .clone();
-    plane.account_adapter(account_id.clone(), Arc::new(client))
+    signed_group_event(content, &[0xD5; 32])
 }
 
 async fn read(
@@ -162,9 +131,9 @@ async fn only_the_exact_event_reads_back_found() {
     ] {
         relays.push(scripted_relay(reply).await);
     }
-    let plane = MarmotRelayPlane::runtime_default_with_loopback(Duration::from_secs(30), true);
+    let plane = loopback_plane();
     let account_id = account();
-    let adapter = account_adapter(&plane, &account_id);
+    let adapter = sdk_account_adapter(&plane, &account_id);
     let mut endpoints = relays
         .iter()
         .map(|(endpoint, _)| endpoint.clone())
@@ -172,12 +141,7 @@ async fn only_the_exact_event_reads_back_found() {
     endpoints.push(TransportEndpoint(format!("{}/", endpoints[0].0)));
     endpoints.push(TransportEndpoint("ws://10.20.30.40:7777".into()));
 
-    let answers = timeout(
-        Duration::from_secs(30),
-        adapter.read_back(&account_id, &frozen(&commit), &endpoints),
-    )
-    .await
-    .unwrap();
+    let answers = read(&adapter, &account_id, &frozen(&commit), &endpoints).await;
 
     assert_eq!(
         answers,
@@ -251,9 +215,9 @@ fn only_a_verified_copy_counts_as_found() {
 async fn a_silent_relay_answers_nothing() {
     let commit = group_event("unanswered commit");
     let (endpoint, mut frames) = scripted_relay(Reply::Silent).await;
-    let plane = MarmotRelayPlane::runtime_default_with_loopback(Duration::from_secs(30), true);
+    let plane = loopback_plane();
     let account_id = account();
-    let adapter = account_adapter(&plane, &account_id);
+    let adapter = sdk_account_adapter(&plane, &account_id);
     let message = frozen(&commit);
     let read =
         tokio::spawn(async move { adapter.read_back(&account_id, &message, &[endpoint]).await });
@@ -280,9 +244,9 @@ async fn read_backs_past_the_hourly_cap_are_not_sent() {
     let commit = group_event("capped commit");
     let (endpoint, mut frames) =
         scripted_relay(Reply::Events(vec![serde_json::to_value(&commit).unwrap()])).await;
-    let plane = MarmotRelayPlane::runtime_default_with_loopback(Duration::from_secs(30), true);
+    let plane = loopback_plane();
     let account_id = account();
-    let adapter = account_adapter(&plane, &account_id);
+    let adapter = sdk_account_adapter(&plane, &account_id);
     let message = frozen(&commit);
     let endpoints = [endpoint];
     for _ in 0..READ_BACK_REQS_PER_RELAY_HOUR {
@@ -295,7 +259,7 @@ async fn read_backs_past_the_hourly_cap_are_not_sent() {
         read(&adapter, &account_id, &message, &endpoints).await,
         [NoAnswer]
     );
-    let again = account_adapter(&plane, &account_id);
+    let again = sdk_account_adapter(&plane, &account_id);
     assert_eq!(
         read(&again, &account_id, &message, &endpoints).await,
         [NoAnswer]
@@ -307,7 +271,7 @@ async fn read_backs_past_the_hourly_cap_are_not_sent() {
     assert_eq!(requests, READ_BACK_REQS_PER_RELAY_HOUR);
 
     let other_id = account();
-    let other = account_adapter(&plane, &other_id);
+    let other = sdk_account_adapter(&plane, &other_id);
     assert_eq!(read(&other, &other_id, &message, &endpoints).await, [Found]);
     plane.shutdown().await;
 }
