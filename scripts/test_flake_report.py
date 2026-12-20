@@ -177,8 +177,33 @@ class BareMetalRunTests(unittest.TestCase):
         self.assertTrue(flake_report.bare_metal_run("r", "t", passed)["complete"])
         # A run stopped mid-step (its unit timed out) leaves a step without a result.
         stopped = passed + "=== [01:05:00Z] STEP: workspace-nextest ===\n"
-        self.assertFalse(flake_report.bare_metal_run("r", "t", stopped)["complete"])
+        stopped_run = flake_report.bare_metal_run("r", "t", stopped)
+        self.assertFalse(stopped_run["complete"])
+        self.assertIsNone(stopped_run["duration_secs"])
+        self.assertEqual(stopped_run["step_durations"], {"fast-ci": 240})
         self.assertFalse(flake_report.bare_metal_run("r", "t", "")["complete"])
+
+    def test_extracts_sha_step_durations_failed_step_and_midnight_rollover(self):
+        run = flake_report.bare_metal_run("canary-20261204T091735Z-1576b859e", "2026-12-04T09:17:35Z",
+                                          BARE_METAL_LOG)
+        self.assertEqual(run["sha"], "1576b859e")
+        self.assertEqual(run["duration_secs"], 553)
+        self.assertEqual(run["step_durations"], {"fast-ci": 243, "workspace-nextest": 282})
+        self.assertEqual(run["failed_step"], "workspace-nextest")
+
+        midnight_log = (
+            "=== [23:55:00Z] STEP: fast-ci ===\n"
+            "=== [00:01:30Z] PASS: fast-ci ===\n"
+            "=== [00:01:35Z] STEP: workspace-nextest ===\n"
+            "=== [00:05:00Z] PASS: workspace-nextest ===\n"
+        )
+        midnight = flake_report.bare_metal_run("canary-20261204T235500Z-abcdef123", "2026-12-04T23:55:00Z",
+                                               midnight_log)
+        self.assertTrue(midnight["complete"])
+        self.assertEqual(midnight["sha"], "abcdef123")
+        self.assertEqual(midnight["duration_secs"], 600)
+        self.assertEqual(midnight["step_durations"], {"fast-ci": 390, "workspace-nextest": 205})
+        self.assertIsNone(midnight["failed_step"])
 
 
 def feed_run(run_id, hours_ago, complete, **failed_attempts):
