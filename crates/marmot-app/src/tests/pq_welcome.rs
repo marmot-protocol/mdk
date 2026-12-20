@@ -13,26 +13,36 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::key_package_inventory::slot_publication;
+use crate::client::boxed;
 use cgka_engine::account_identity_proof::{
     AccountIdentityProofRequest, AccountIdentityProofSigner,
 };
 use cgka_engine::key_package::key_package_metadata;
 use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
 use cgka_engine::ratchet_tree_blob::{RatchetTreeBlobKey, encrypt_ratchet_tree_blob};
+use cgka_engine::reinit::{PreparedReInitPhase2, ReInitPhase2Output};
+use cgka_engine::{Engine, EngineBuilder, OsEntropy};
 use cgka_traits::app_components::{
-    BLOSSOM_LOCATOR_KIND_V1, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
-    PRIVATE_USE_APP_COMPONENT_ID_START,
+    AppComponentData, BLOSSOM_LOCATOR_KIND_V1, EncryptedMediaPolicyV2,
+    GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID,
+    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1, NostrWelcomeWrapKeyV1,
+    default_group_components, encode_encrypted_media_policy_v2, encode_nostr_routing_v1,
 };
+use cgka_traits::app_event::MarmotAppEvent;
+use cgka_traits::engine::{CreateGroupRequest, OutboundWelcome, SendResult};
+use cgka_traits::group::ProtocolProfile;
+use cgka_traits::ingest::IngestOutcome;
 use cgka_traits::ratchet_tree_reference::{
     RATCHET_TREE_REFERENCE_VERSION, RatchetTreeLocator, RatchetTreeReference,
 };
+use cgka_traits::{CgkaEngine as _, DEFAULT_CIPHERSUITE_ID, SystemWallClock, TransportMessage};
 use cgka_traits::{
     InboxSealer as _, KeyPackage, MemberId, StorageProvider as _, Timestamp, TransportDelivery,
     TransportDeliveryPlane, TransportDeliverySource, TransportEndpoint,
 };
 use nostr::prelude::{
-    Event as NostrEvent, EventBuilder, FinalizeEvent as _, Keys, Kind, PublicKey, Tag,
-    Timestamp as NostrTimestamp, UnsignedEvent,
+    Event as NostrEvent, FinalizeEvent as _, Keys, Kind, PublicKey, UnsignedEvent,
 };
 use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension, Extension};
 use openmls::group::MlsGroup;
@@ -48,7 +58,7 @@ use storage_sqlite::{
 use tls_codec::{Deserialize as _, Serialize as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use transport_nostr_adapter::NostrKeyPackagePublication;
+use transport_nostr_peeler::NostrMlsPeeler;
 use transport_nostr_peeler::{
     KIND_MARMOT_PQ_WELCOME_RUMOR, MarmotNostrSigner, MarmotSignerError, NostrInboxSealer,
     SignerFuture,
@@ -383,6 +393,31 @@ impl crate::AccountIdentityProofV3ClassicalSigner for CountingExternalSigner {
     }
 }
 
+fn local_account(label: &str) -> (tempfile::TempDir, AccountHome, AccountSummary) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let account = home.create_account(label).unwrap();
+    (dir, home, account)
+}
+
+async fn open_client(app: &MarmotApp, label: &str) -> AppClient {
+    boxed(|| app.client(label)).await.unwrap()
+}
+
+fn neutral_app(
+    dir: &tempfile::TempDir,
+    relay: &Arc<ScriptedPushRelayClient>,
+    fetcher: &Arc<MemberResolutionDirectoryFetcher>,
+) -> MarmotApp {
+    app_with_shared_plane(
+        dir,
+        relay.clone(),
+        fetcher.clone(),
+        MarmotDeployment::neutral(),
+        WelcomeReceivePolicy::Transitional,
+    )
+}
+
 fn app_with_shared_plane(
     dir: &tempfile::TempDir,
     relay: Arc<ScriptedPushRelayClient>,
@@ -441,61 +476,39 @@ fn sign_key_package_publication(
     slot_id: &str,
     kp: KeyPackage,
     created_at: u64,
-    inbox_relay: &str,
 ) -> NostrTransportEvent {
-    let metadata = key_package_metadata(&kp).unwrap();
-    let unsigned = NostrKeyPackagePublication {
-        client_name: None,
-        account_id: MemberId::new(hex::decode(account_id_hex).unwrap()),
-        key_package: kp,
-        key_package_slot_id: slot_id.to_owned(),
-        key_package_ref: metadata.key_package_ref_hex,
-        mls_ciphersuite: format!("0x{:04x}", metadata.ciphersuite),
-        mls_extensions: metadata
-            .mls_extensions
-            .iter()
-            .map(|id| format!("0x{id:04x}"))
-            .collect(),
-        mls_proposals: metadata
-            .mls_proposals
-            .iter()
-            .map(|id| format!("0x{id:04x}"))
-            .collect(),
-        app_components: metadata
-            .app_components
-            .iter()
-            .filter(|id| **id >= PRIVATE_USE_APP_COMPONENT_ID_START)
-            .map(|id| format!("0x{id:04x}"))
-            .collect(),
-        publish_endpoints: vec![TransportEndpoint(inbox_relay.to_owned())],
-    }
-    .to_event_at(created_at)
-    .unwrap();
-    let signed = EventBuilder::new(
-        Kind::from(KIND_MARMOT_KEY_PACKAGE as u16),
-        unsigned.content.clone(),
-    )
-    .tags(
-        unsigned
-            .tags
-            .into_iter()
-            .map(Tag::parse)
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap(),
-    )
-    .custom_created_at(NostrTimestamp::from_secs(created_at))
-    .finalize(keys)
-    .unwrap();
-    NostrTransportEvent::from_nostr_event(&signed).unwrap()
+    let publication = slot_publication(
+        account_id_hex,
+        kp,
+        slot_id.to_owned(),
+        "wss://relay.example",
+    );
+    sign_directory_fixture(keys, publication.to_event_at(created_at).unwrap())
 }
 
-fn key_package_ref_bytes(kp: &KeyPackage) -> Vec<u8> {
-    let crypto = new_crypto();
+fn published_kp_id(relay: &ScriptedPushRelayClient, account: &AccountSummary) -> MessageId {
+    let published = relay.published_events.lock().unwrap();
+    let event = published
+        .iter()
+        .find(|ev| ev.kind == KIND_MARMOT_KEY_PACKAGE && ev.pubkey == account.account_id_hex)
+        .expect("published KeyPackage");
+    MessageId::new(hex::decode(&event.id).unwrap())
+}
+
+fn validated_package(
+    kp: &KeyPackage,
+    crypto: &cgka_engine::provider::EngineCrypto,
+) -> MlsKeyPackage {
     let msg = MlsMessageIn::tls_deserialize_exact(kp.bytes()).unwrap();
     let MlsMessageBodyIn::KeyPackage(mls_kp) = msg.extract() else {
         panic!("expected MLS KeyPackage");
     };
-    let validated = mls_kp.validate(&crypto, ProtocolVersion::Mls10).unwrap();
+    mls_kp.validate(crypto, ProtocolVersion::Mls10).unwrap()
+}
+
+fn key_package_ref_bytes(kp: &KeyPackage) -> Vec<u8> {
+    let crypto = new_crypto();
+    let validated = validated_package(kp, &crypto);
     validated.hash_ref(&crypto).unwrap().as_slice().to_vec()
 }
 
@@ -511,11 +524,7 @@ async fn mint_live_single_use_pq_kp(
         .expect("rotated 0x8014 KeyPackage persists wrap_sk");
 
     let crypto = new_crypto();
-    let msg = MlsMessageIn::tls_deserialize_exact(template.bytes()).unwrap();
-    let MlsMessageBodyIn::KeyPackage(mls_kp) = msg.extract() else {
-        panic!("expected MLS KeyPackage");
-    };
-    let validated = mls_kp.validate(&crypto, ProtocolVersion::Mls10).unwrap();
+    let validated = validated_package(&template, &crypto);
     let provider = EngineOpenMlsProvider::<storage_sqlite::SqliteAccountStorage>::new(
         &crypto,
         storage.mls_storage(),
@@ -625,6 +634,16 @@ async fn deliver_event_at(
         .unwrap()
 }
 
+fn deliver_and_sync(
+    client: &mut AppClient,
+    event: &NostrTransportEvent,
+) -> impl Future<Output = ()> {
+    boxed(move || async move {
+        boxed(|| deliver_event_at(client, event, Timestamp(unix_now_seconds()))).await;
+        boxed(|| client.sync()).await.unwrap();
+    })
+}
+
 async fn deliver_new_events(
     client: &mut AppClient,
     relay: &ScriptedPushRelayClient,
@@ -690,13 +709,7 @@ fn commit_treeless_add_local(
     )
     .unwrap();
     let signer_ref = signer.signer(provider.crypto());
-    let msg = MlsMessageIn::tls_deserialize_exact(invitee_kp.bytes()).unwrap();
-    let MlsMessageBodyIn::KeyPackage(parsed) = msg.extract() else {
-        panic!("expected KeyPackage");
-    };
-    let validated = parsed
-        .validate(provider.crypto(), ProtocolVersion::Mls10)
-        .unwrap();
+    let validated = validated_package(invitee_kp, provider.crypto());
     let staged = mls_group
         .commit_builder()
         .propose_adds(vec![validated])
@@ -757,13 +770,7 @@ async fn pq_welcome_442_inline_and_external_tree_round_trip_zero_signer_calls_an
     let alice_home = AccountHome::open(alice_dir.path());
     let alice_acc = alice_home.add_external_signer_account(&alice_id).unwrap();
     let signer_counters = Arc::new(SignerCounters::default());
-    let alice_app = app_with_shared_plane(
-        &alice_dir,
-        relay.clone(),
-        fetcher.clone(),
-        MarmotDeployment::neutral(),
-        WelcomeReceivePolicy::Transitional,
-    );
+    let alice_app = neutral_app(&alice_dir, &relay, &fetcher);
     alice_app
         .register_external_signer(
             &alice_id,
@@ -775,9 +782,7 @@ async fn pq_welcome_442_inline_and_external_tree_round_trip_zero_signer_calls_an
         .await
         .unwrap();
 
-    let bob_dir = tempfile::tempdir().unwrap();
-    let bob_home = AccountHome::open(bob_dir.path());
-    let bob_acc = bob_home.create_account("bob").unwrap();
+    let (bob_dir, bob_home, bob_acc) = local_account("bob");
     let bob_id = bob_acc.account_id_hex.clone();
     let bob_keys = bob_home.load_signing_keys("bob").unwrap();
     let bob_app = app_with_shared_plane(
@@ -791,9 +796,7 @@ async fn pq_welcome_442_inline_and_external_tree_round_trip_zero_signer_calls_an
         WelcomeReceivePolicy::Transitional,
     );
 
-    let mut bob = crate::client::boxed(|| bob_app.client("bob"))
-        .await
-        .unwrap();
+    let mut bob = open_client(&bob_app, "bob").await;
     let bob_published_kp = bob.publish_key_package().await.unwrap();
     sync_directory_from_relay(&relay, &fetcher);
 
@@ -855,14 +858,11 @@ async fn pq_welcome_442_inline_and_external_tree_round_trip_zero_signer_calls_an
             &slot_id,
             bob_single_use_kp,
             now_secs + 10,
-            "wss://relay.example",
         ));
     remember_test_member_inbox(&alice_app, &bob_id, "wss://relay.example");
     remember_test_member_inbox(&bob_app, &alice_id, "wss://relay.example");
 
-    let mut alice = crate::client::boxed(|| alice_app.client(&alice_acc.label))
-        .await
-        .unwrap();
+    let mut alice = open_client(&alice_app, &alice_acc.label).await;
     alice.publish_key_package().await.unwrap();
     sync_directory_from_relay(&relay, &fetcher);
 
@@ -995,13 +995,7 @@ async fn pq_welcome_442_inline_and_external_tree_round_trip_zero_signer_calls_an
     // Create 50 lightweight directory members so inline Welcome > 64 KiB while external kind 442 stays well under 64 KiB.
     let synth_dir = tempfile::tempdir().unwrap();
     let synth_home = AccountHome::open(synth_dir.path());
-    let synth_app = app_with_shared_plane(
-        &synth_dir,
-        relay.clone(),
-        fetcher.clone(),
-        MarmotDeployment::neutral(),
-        WelcomeReceivePolicy::Transitional,
-    );
+    let synth_app = neutral_app(&synth_dir, &relay, &fetcher);
     let mut synth_ids = Vec::new();
     for i in 0..50 {
         let acc = synth_home.create_account(&format!("synth-{i}")).unwrap();
@@ -1013,7 +1007,6 @@ async fn pq_welcome_442_inline_and_external_tree_round_trip_zero_signer_calls_an
             &format!("{i:064x}"),
             kp,
             now_secs + 20,
-            "wss://relay.example",
         );
         fetcher.events.lock().unwrap().push(ev);
         remember_test_member_inbox(&ext_app, &acc.account_id_hex, "wss://relay.example");
@@ -1022,9 +1015,7 @@ async fn pq_welcome_442_inline_and_external_tree_round_trip_zero_signer_calls_an
     remember_test_member_inbox(&ext_app, &bob_id, "wss://relay.example");
     remember_test_member_inbox(&bob_app, &ext_id, "wss://relay.example");
 
-    let mut ext_alice = crate::client::boxed(|| ext_app.client(&ext_acc.label))
-        .await
-        .unwrap();
+    let mut ext_alice = open_client(&ext_app, &ext_acc.label).await;
     ext_alice.publish_key_package().await.unwrap();
     // Publish a fresh live 0x8014 KeyPackage for Bob's external-tree invite.
     let bob_ext_kp = bob.rotate_key_package().await.unwrap();
@@ -1038,7 +1029,6 @@ async fn pq_welcome_442_inline_and_external_tree_round_trip_zero_signer_calls_an
             &slot_id,
             bob_ext_kp.clone(),
             now_secs + 30,
-            "wss://relay.example",
         ));
     sync_directory_from_relay(&relay, &fetcher);
 
@@ -1090,89 +1080,73 @@ async fn pq_welcome_442_inline_and_external_tree_round_trip_zero_signer_calls_an
     );
 }
 
-async fn invite_wrap(
+fn invite_wrap(
     alice: &mut AppClient,
-    relay: &ScriptedPushRelayClient,
     name: &str,
-    recipient: &str,
-) -> (GroupId, NostrTransportEvent) {
-    let group = alice
-        .create_group(name, &[])
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
-    let cursor = relay.published_events.lock().unwrap().len();
-    alice
-        .invite_members(&group, &[recipient])
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
-    let pq_wrap_ev = relay.published_events.lock().unwrap()[cursor..]
-        .iter()
-        .find(|ev| ev.kind == 1059)
-        .cloned()
-        .expect("kind 442 gift wrap published for invitee");
-
-    (group, pq_wrap_ev)
-}
-
-fn published_kp_id(relay: &ScriptedPushRelayClient, account: &str) -> cgka_traits::MessageId {
-    relay
-        .published_events
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|ev| ev.kind == KIND_MARMOT_KEY_PACKAGE && ev.pubkey == account)
-        .map(|ev| cgka_traits::MessageId::new(hex::decode(&ev.id).unwrap()))
-        .expect("published key package event id")
-}
-
-async fn legacy_wrap(
-    app: &MarmotApp,
+    member: &AccountSummary,
     relay: &ScriptedPushRelayClient,
-    recipient: &AccountSummary,
-    event: &NostrTransportEvent,
-    sender: &NostrInboxSealer,
-    local_id: u8,
-) -> NostrTransportEvent {
-    let keys = app
-        .account_home()
-        .load_signing_keys(&recipient.label)
-        .unwrap();
-    let peeler = NostrInboxSealer::new(Arc::new(keys), Arc::new(cgka_traits::SystemWallClock))
-        .with_welcome_wrap_key_source(Arc::new(app.account_storage(&recipient.label).unwrap()));
-    let peeled = peeler
-        .unseal(&event.to_transport_message().unwrap())
-        .await
-        .unwrap();
-    let cgka_traits::ingest::PeeledContent::Welcome { bytes, .. } = peeled.content else {
-        panic!("expected Welcome");
-    };
-
-    let event_id = published_kp_id(relay, &recipient.account_id_hex);
-    let legacy = sender
-        .seal_welcome(&cgka_traits::OutboundWelcome {
-            local_id: cgka_traits::MessageId::new(vec![local_id; 32]),
-            recipient: MemberId::new(hex::decode(&recipient.account_id_hex).unwrap()),
-            payload: cgka_traits::EncryptedPayload {
-                ciphertext: bytes,
-                aad: Vec::new(),
-            },
-            metadata: Some(cgka_traits::engine::WelcomeMetadata::published(
-                event_id,
-                vec![TransportEndpoint("wss://relay.example".into())],
-            )),
-        })
-        .await
-        .unwrap();
-    NostrTransportEvent::from_transport_message(&legacy).unwrap()
+) -> impl Future<Output = (GroupId, NostrTransportEvent)> {
+    boxed(move || async move {
+        let group = boxed(|| alice.create_group(name, &[]))
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        let cursor = relay.published_events.lock().unwrap().len();
+        let members = [member.account_id_hex.as_str()];
+        boxed(|| alice.invite_members(&group, &members))
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        let wrap = relay.published_events.lock().unwrap()[cursor..]
+            .iter()
+            .find(|ev| ev.kind == 1059)
+            .cloned()
+            .expect("published Welcome gift wrap");
+        (group, wrap)
+    })
 }
 
-async fn deliver_and_sync(client: &mut AppClient, event: &NostrTransportEvent) {
-    deliver_event_at(client, event, Timestamp(unix_now_seconds())).await;
-    client.sync().await.unwrap();
+fn legacy_wrap(
+    sender: &NostrInboxSealer,
+    relay: &ScriptedPushRelayClient,
+    app: &MarmotApp,
+    account: &AccountSummary,
+    wrap: &NostrTransportEvent,
+    local_id: u8,
+) -> impl Future<Output = NostrTransportEvent> {
+    boxed(move || async move {
+        let keys = app
+            .account_home()
+            .load_signing_keys(&account.label)
+            .unwrap();
+        let peeler = NostrInboxSealer::new(Arc::new(keys), Arc::new(SystemWallClock))
+            .with_welcome_wrap_key_source(Arc::new(app.account_storage(&account.label).unwrap()));
+        let peeled = peeler
+            .unseal(&wrap.to_transport_message().unwrap())
+            .await
+            .unwrap();
+        let cgka_traits::ingest::PeeledContent::Welcome { bytes, .. } = peeled.content else {
+            panic!("expected Welcome");
+        };
+        let legacy = sender
+            .seal_welcome(&OutboundWelcome {
+                local_id: MessageId::new(vec![local_id; 32]),
+                recipient: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
+                payload: cgka_traits::EncryptedPayload {
+                    ciphertext: bytes,
+                    aad: Vec::new(),
+                },
+                metadata: Some(cgka_traits::engine::WelcomeMetadata::published(
+                    published_kp_id(relay, account),
+                    vec![TransportEndpoint("wss://relay.example".into())],
+                )),
+            })
+            .await
+            .unwrap();
+        NostrTransportEvent::from_transport_message(&legacy).unwrap()
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1180,21 +1154,11 @@ async fn pq_welcome_receive_policy_transitional_vs_strict_pq_only() {
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
 
-    let alice_dir = tempfile::tempdir().unwrap();
-    let alice_home = AccountHome::open(alice_dir.path());
-    let alice_acc = alice_home.create_account("alice").unwrap();
+    let (alice_dir, alice_home, alice_acc) = local_account("alice");
     let alice_keys = alice_home.load_signing_keys("alice").unwrap();
-    let alice_app = app_with_shared_plane(
-        &alice_dir,
-        relay.clone(),
-        fetcher.clone(),
-        MarmotDeployment::neutral(),
-        WelcomeReceivePolicy::Transitional,
-    );
+    let alice_app = neutral_app(&alice_dir, &relay, &fetcher);
 
-    let strict_dir = tempfile::tempdir().unwrap();
-    let strict_home = AccountHome::open(strict_dir.path());
-    let strict_acc = strict_home.create_account("bob").unwrap();
+    let (strict_dir, _strict_home, strict_acc) = local_account("bob");
     let strict_app = app_with_shared_plane(
         &strict_dir,
         relay.clone(),
@@ -1203,29 +1167,15 @@ async fn pq_welcome_receive_policy_transitional_vs_strict_pq_only() {
         WelcomeReceivePolicy::StrictPqOnly,
     );
 
-    let trans_dir = tempfile::tempdir().unwrap();
-    let trans_home = AccountHome::open(trans_dir.path());
-    let trans_acc = trans_home.create_account("carol").unwrap();
-    let trans_app = app_with_shared_plane(
-        &trans_dir,
-        relay.clone(),
-        fetcher.clone(),
-        MarmotDeployment::neutral(),
-        WelcomeReceivePolicy::Transitional,
-    );
+    let (trans_dir, _trans_home, trans_acc) = local_account("carol");
+    let trans_app = neutral_app(&trans_dir, &relay, &fetcher);
 
-    let mut alice = crate::client::boxed(|| alice_app.client("alice"))
-        .await
-        .unwrap();
+    let mut alice = open_client(&alice_app, "alice").await;
     alice.publish_key_package().await.unwrap();
-    let mut bob = crate::client::boxed(|| strict_app.client("bob"))
-        .await
-        .unwrap();
+    let mut bob = open_client(&strict_app, "bob").await;
     let bob_kp = bob.publish_key_package().await.unwrap();
     let bob_kp_ref = key_package_ref_bytes(&bob_kp);
-    let mut carol = crate::client::boxed(|| trans_app.client("carol"))
-        .await
-        .unwrap();
+    let mut carol = open_client(&trans_app, "carol").await;
     let _carol_kp = carol.publish_key_package().await.unwrap();
     sync_directory_from_relay(&relay, &fetcher);
 
@@ -1242,25 +1192,17 @@ async fn pq_welcome_receive_policy_transitional_vs_strict_pq_only() {
     );
     remember_test_member_inbox(&trans_app, &alice_acc.account_id_hex, "wss://relay.example");
 
-    let (g_strict, pq_wrap_ev) = invite_wrap(
-        &mut alice,
-        &relay,
-        "strict-policy",
-        &strict_acc.account_id_hex,
-    )
-    .await;
+    let (g_strict, pq_wrap_ev) =
+        invite_wrap(&mut alice, "strict-policy", &strict_acc, &relay).await;
 
     // Unseal Bob's real MLS Welcome bytes using a helper sealer to re-wrap as legacy kind 444.
-    let legacy_sealer = NostrInboxSealer::new(
-        Arc::new(alice_keys.clone()),
-        Arc::new(cgka_traits::SystemWallClock),
-    );
+    let legacy_sealer = NostrInboxSealer::new(Arc::new(alice_keys), Arc::new(SystemWallClock));
     let legacy_bob_ev = legacy_wrap(
-        &strict_app,
+        &legacy_sealer,
         &relay,
+        &strict_app,
         &strict_acc,
         &pq_wrap_ev,
-        &legacy_sealer,
         0x11,
     )
     .await;
@@ -1285,19 +1227,13 @@ async fn pq_welcome_receive_policy_transitional_vs_strict_pq_only() {
     assert_eq!(strict_app.groups("bob").unwrap().len(), 1);
 
     // 3. Default Transitional receiver accepts legacy kind 444 even for a 0x8014 KeyPackage.
-    let (g_trans, carol_442) = invite_wrap(
-        &mut alice,
-        &relay,
-        "trans-policy",
-        &trans_acc.account_id_hex,
-    )
-    .await;
+    let (g_trans, carol_442) = invite_wrap(&mut alice, "trans-policy", &trans_acc, &relay).await;
     let legacy_carol_ev = legacy_wrap(
-        &trans_app,
+        &legacy_sealer,
         &relay,
+        &trans_app,
         &trans_acc,
         &carol_442,
-        &legacy_sealer,
         0x22,
     )
     .await;
@@ -1311,35 +1247,15 @@ async fn pq_welcome_442_blocked_author_rejected_post_mls_preserving_key_package(
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
 
-    let alice_dir = tempfile::tempdir().unwrap();
-    let alice_home = AccountHome::open(alice_dir.path());
-    let alice_acc = alice_home.create_account("alice").unwrap();
-    let alice_app = app_with_shared_plane(
-        &alice_dir,
-        relay.clone(),
-        fetcher.clone(),
-        MarmotDeployment::neutral(),
-        WelcomeReceivePolicy::Transitional,
-    );
+    let (alice_dir, _alice_home, alice_acc) = local_account("alice");
+    let alice_app = neutral_app(&alice_dir, &relay, &fetcher);
 
-    let bob_dir = tempfile::tempdir().unwrap();
-    let bob_home = AccountHome::open(bob_dir.path());
-    let bob_acc = bob_home.create_account("bob").unwrap();
-    let bob_app = app_with_shared_plane(
-        &bob_dir,
-        relay.clone(),
-        fetcher.clone(),
-        MarmotDeployment::neutral(),
-        WelcomeReceivePolicy::Transitional,
-    );
+    let (bob_dir, _bob_home, bob_acc) = local_account("bob");
+    let bob_app = neutral_app(&bob_dir, &relay, &fetcher);
 
-    let mut alice = crate::client::boxed(|| alice_app.client("alice"))
-        .await
-        .unwrap();
+    let mut alice = open_client(&alice_app, "alice").await;
     alice.publish_key_package().await.unwrap();
-    let mut bob = crate::client::boxed(|| bob_app.client("bob"))
-        .await
-        .unwrap();
+    let mut bob = open_client(&bob_app, "bob").await;
     let bob_kp = bob.publish_key_package().await.unwrap();
     let bob_kp_ref = key_package_ref_bytes(&bob_kp);
     sync_directory_from_relay(&relay, &fetcher);
@@ -1352,8 +1268,7 @@ async fn pq_welcome_442_blocked_author_rejected_post_mls_preserving_key_package(
         .await
         .unwrap();
 
-    let (_, blocked_wrap) =
-        invite_wrap(&mut alice, &relay, "blocked-group", &bob_acc.account_id_hex).await;
+    let (_, blocked_wrap) = invite_wrap(&mut alice, "blocked-group", &bob_acc, &relay).await;
 
     deliver_and_sync(&mut bob, &blocked_wrap).await;
     assert!(bob_app.groups("bob").unwrap().is_empty());
@@ -1381,13 +1296,8 @@ async fn pq_welcome_442_blocked_author_rejected_post_mls_preserving_key_package(
     crate::client::boxed(|| bob_app.set_user_blocked("bob", &alice_acc.account_id_hex, false))
         .await
         .unwrap();
-    let (unblocked_group, unblocked_wrap) = invite_wrap(
-        &mut alice,
-        &relay,
-        "unblocked-group",
-        &bob_acc.account_id_hex,
-    )
-    .await;
+    let (unblocked_group, unblocked_wrap) =
+        invite_wrap(&mut alice, "unblocked-group", &bob_acc, &relay).await;
 
     deliver_and_sync(&mut bob, &unblocked_wrap).await;
     bob.accept_group_invite(&unblocked_group).unwrap();
@@ -1404,21 +1314,11 @@ async fn pq_welcome_442_identity_free_held_sub_bound_isolates_sender_identified_
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
 
-    let alice_dir = tempfile::tempdir().unwrap();
-    let alice_home = AccountHome::open(alice_dir.path());
-    let _ = alice_home.create_account("alice").unwrap();
+    let (alice_dir, alice_home, _) = local_account("alice");
     let alice_keys = alice_home.load_signing_keys("alice").unwrap();
-    let alice_app = app_with_shared_plane(
-        &alice_dir,
-        relay.clone(),
-        fetcher.clone(),
-        MarmotDeployment::neutral(),
-        WelcomeReceivePolicy::Transitional,
-    );
+    let alice_app = neutral_app(&alice_dir, &relay, &fetcher);
 
-    let bob_dir = tempfile::tempdir().unwrap();
-    let bob_home = AccountHome::open(bob_dir.path());
-    let bob_acc = bob_home.create_account("bob").unwrap();
+    let (bob_dir, _bob_home, bob_acc) = local_account("bob");
     let bob_app = app_with_shared_plane(
         &bob_dir,
         relay.clone(),
@@ -1430,15 +1330,11 @@ async fn pq_welcome_442_identity_free_held_sub_bound_isolates_sender_identified_
         WelcomeReceivePolicy::Transitional,
     );
 
-    let mut alice = crate::client::boxed(|| alice_app.client("alice"))
-        .await
-        .unwrap();
+    let mut alice = open_client(&alice_app, "alice").await;
     alice.publish_key_package().await.unwrap();
-    let mut bob = crate::client::boxed(|| bob_app.client("bob"))
-        .await
-        .unwrap();
+    let mut bob = open_client(&bob_app, "bob").await;
     let bob_kp_sender = bob.publish_key_package().await.unwrap();
-    let bob_sender_kp_event_id = published_kp_id(&relay, &bob_acc.account_id_hex);
+    let bob_sender_kp_event_id = published_kp_id(&relay, &bob_acc);
     sync_directory_from_relay(&relay, &fetcher);
 
     let bob_kp_a = bob.rotate_key_package().await.unwrap();
@@ -1448,10 +1344,10 @@ async fn pq_welcome_442_identity_free_held_sub_bound_isolates_sender_identified_
     let kp_b_ref = key_package_ref_bytes(&bob_kp_b);
     let kp_c_ref = key_package_ref_bytes(&bob_kp_c);
     let bob_live_storage = bob_app.account_storage("bob").unwrap();
-    for key_ref in [&kp_a_ref, &kp_b_ref, &kp_c_ref] {
+    for reference in [&kp_a_ref, &kp_b_ref, &kp_c_ref] {
         assert!(
             bob_live_storage
-                .welcome_wrap_key(key_ref)
+                .welcome_wrap_key(reference)
                 .unwrap()
                 .is_some()
         );
@@ -1476,14 +1372,14 @@ async fn pq_welcome_442_identity_free_held_sub_bound_isolates_sender_identified_
         &blossom,
         future_until,
     );
-    let blob_cap = u64::from(art_sender.reference.blob_size);
-    bob.set_ratchet_tree_fetch_budgets(RatchetTreeFetchBudgets {
+    let budgets = |cap| RatchetTreeFetchBudgets {
         max_held_identity_free_per_key_package: 2,
         max_held_identity_free_per_account: 3,
-        max_identity_free_download_bytes_window: blob_cap,
-        max_identity_free_key_package_download_bytes_window: blob_cap,
+        max_identity_free_download_bytes_window: cap,
+        max_identity_free_key_package_download_bytes_window: cap,
         ..RatchetTreeFetchBudgets::default()
-    });
+    };
+    bob.set_ratchet_tree_fetch_budgets(budgets(u64::from(art_sender.reference.blob_size)));
 
     let sender_sealer = NostrInboxSealer::new(
         Arc::new(alice_keys.clone()),
@@ -1525,6 +1421,33 @@ async fn pq_welcome_442_identity_free_held_sub_bound_isolates_sender_identified_
         Arc::new(Keys::generate()),
         Arc::new(cgka_traits::SystemWallClock),
     );
+    let seal_pq =
+        async |art: &TreelessAddArtifacts, kp_ref: &[u8], wrap: &NostrWelcomeWrapKeyV1, id: u8| {
+            let msg = pq_sealer
+                .seal_welcome(&cgka_traits::OutboundWelcome {
+                    local_id: cgka_traits::MessageId::new(vec![id; 32]),
+                    recipient: bob_member.clone(),
+                    payload: cgka_traits::EncryptedPayload {
+                        ciphertext: art.welcome_bytes.clone(),
+                        aad: Vec::new(),
+                    },
+                    metadata: Some(cgka_traits::engine::WelcomeMetadata {
+                        key_package_event_id: cgka_traits::MessageId::new(Vec::new()),
+                        key_package_ref: Some(kp_ref.to_vec()),
+                        relays: vec![TransportEndpoint("wss://relay.example".into())],
+                        ratchet_tree_reference: Some(art.reference.clone()),
+                        pq_wrap: Some(cgka_traits::peeler::PqWelcomeWrapTarget {
+                            kem_id: wrap.kem_id,
+                            wrap_pk: wrap.public_key.clone(),
+                            key_package_ref: kp_ref.to_vec(),
+                            delivery_kind: cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+                        }),
+                    }),
+                })
+                .await
+                .unwrap();
+            NostrTransportEvent::from_transport_message(&msg).unwrap()
+        };
     let mut held_flood_artifacts = Vec::new();
     for (idx, (kp, kp_ref, wrap)) in [
         (&bob_kp_a, &kp_a_ref, &kp_a_wrap),
@@ -1543,30 +1466,7 @@ async fn pq_welcome_442_identity_free_held_sub_bound_isolates_sender_identified_
             .operation
             .unwrap();
         let art = commit_treeless_add_local(&alice_app, "alice", &gid, kp, &blossom, future_until);
-        let msg = pq_sealer
-            .seal_welcome(&cgka_traits::OutboundWelcome {
-                local_id: cgka_traits::MessageId::new(vec![idx as u8 + 10; 32]),
-                recipient: bob_member.clone(),
-                payload: cgka_traits::EncryptedPayload {
-                    ciphertext: art.welcome_bytes.clone(),
-                    aad: Vec::new(),
-                },
-                metadata: Some(cgka_traits::engine::WelcomeMetadata {
-                    key_package_event_id: cgka_traits::MessageId::new(Vec::new()),
-                    key_package_ref: Some(kp_ref.clone()),
-                    relays: vec![TransportEndpoint("wss://relay.example".into())],
-                    ratchet_tree_reference: Some(art.reference.clone()),
-                    pq_wrap: Some(cgka_traits::peeler::PqWelcomeWrapTarget {
-                        kem_id: wrap.kem_id,
-                        wrap_pk: wrap.public_key.clone(),
-                        key_package_ref: kp_ref.to_vec(),
-                        delivery_kind: cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
-                    }),
-                }),
-            })
-            .await
-            .unwrap();
-        let ev = NostrTransportEvent::from_transport_message(&msg).unwrap();
+        let ev = seal_pq(&art, kp_ref, wrap, idx as u8 + 10).await;
         deliver_event_at(&mut bob, &ev, Timestamp(unix_now_seconds())).await;
         bob_store
             .execute_batch_for_test(&format!(
@@ -1615,25 +1515,10 @@ async fn pq_welcome_442_identity_free_held_sub_bound_isolates_sender_identified_
     // 3. Exhaust identity-free download budget on one kind 442 fetch (held_flood_artifacts[2]),
     // and verify the other kind 442 rows are deferred while ev_sender STILL downloads and joins.
     let exact_id_free_cap = u64::from(held_flood_artifacts[2].1.reference.blob_size);
-    bob.set_ratchet_tree_fetch_budgets(RatchetTreeFetchBudgets {
-        max_held_identity_free_per_key_package: 2,
-        max_held_identity_free_per_account: 3,
-        max_identity_free_download_bytes_window: exact_id_free_cap,
-        max_identity_free_key_package_download_bytes_window: exact_id_free_cap,
-        ..RatchetTreeFetchBudgets::default()
-    });
-    blossom.set_bytes(
-        &held_flood_artifacts[2].1.blob_sha256,
-        held_flood_artifacts[2].1.blob.clone(),
-    );
-    blossom.set_bytes(
-        &held_flood_artifacts[3].1.blob_sha256,
-        held_flood_artifacts[3].1.blob.clone(),
-    );
-    blossom.set_bytes(
-        &held_flood_artifacts[4].1.blob_sha256,
-        held_flood_artifacts[4].1.blob.clone(),
-    );
+    bob.set_ratchet_tree_fetch_budgets(budgets(exact_id_free_cap));
+    for (_, art, _) in &held_flood_artifacts[2..=4] {
+        blossom.set_bytes(&art.blob_sha256, art.blob.clone());
+    }
     blossom.set_bytes(&art_sender.blob_sha256, art_sender.blob.clone());
     let far_future = unix_now_seconds() + 7200;
     bob_store
@@ -1698,32 +1583,7 @@ async fn pq_welcome_442_identity_free_held_sub_bound_isolates_sender_identified_
     let art_expired = commit_treeless_add_local(
         &alice_app, "alice", &g_expired, &bob_kp_c, &blossom, past_until,
     );
-    let ev_expired = NostrTransportEvent::from_transport_message(
-        &pq_sealer
-            .seal_welcome(&cgka_traits::OutboundWelcome {
-                local_id: cgka_traits::MessageId::new(vec![0x99; 32]),
-                recipient: bob_member,
-                payload: cgka_traits::EncryptedPayload {
-                    ciphertext: art_expired.welcome_bytes.clone(),
-                    aad: Vec::new(),
-                },
-                metadata: Some(cgka_traits::engine::WelcomeMetadata {
-                    key_package_event_id: cgka_traits::MessageId::new(Vec::new()),
-                    key_package_ref: Some(kp_c_ref.clone()),
-                    relays: vec![TransportEndpoint("wss://relay.example".into())],
-                    ratchet_tree_reference: Some(art_expired.reference.clone()),
-                    pq_wrap: Some(cgka_traits::peeler::PqWelcomeWrapTarget {
-                        kem_id: kp_c_wrap.kem_id,
-                        wrap_pk: kp_c_wrap.public_key.clone(),
-                        key_package_ref: kp_c_ref,
-                        delivery_kind: cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
-                    }),
-                }),
-            })
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let ev_expired = seal_pq(&art_expired, &kp_c_ref, &kp_c_wrap, 0x99).await;
     deliver_event_at(&mut bob, &ev_expired, Timestamp(unix_now_seconds())).await;
     let _ = bob.drive_ratchet_tree_fetches_for_test().await.unwrap();
     let notices = bob_app.expired_ratchet_tree_invites("bob").unwrap();
@@ -1752,49 +1612,28 @@ async fn welcome_pair() -> WelcomePair {
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
 
-    let alice_dir = tempfile::tempdir().unwrap();
-    let alice_home = AccountHome::open(alice_dir.path());
-    let alice_acc = alice_home.create_account("alice").unwrap();
+    let (alice_dir, _alice_home, alice_acc) = local_account("alice");
     let alice_id = alice_acc.account_id_hex;
-    let alice_app = app_with_shared_plane(
-        &alice_dir,
-        relay.clone(),
-        fetcher.clone(),
-        MarmotDeployment::neutral(),
-        WelcomeReceivePolicy::Transitional,
-    );
+    let alice_app = neutral_app(&alice_dir, &relay, &fetcher);
 
-    let bob_dir = tempfile::tempdir().unwrap();
-    let bob_home = AccountHome::open(bob_dir.path());
-    let bob_acc = bob_home.create_account("bob").unwrap();
+    let (bob_dir, _bob_home, bob_acc) = local_account("bob");
     let bob_id = bob_acc.account_id_hex;
-    let bob_app = app_with_shared_plane(
-        &bob_dir,
-        relay.clone(),
-        fetcher.clone(),
-        MarmotDeployment::neutral(),
-        WelcomeReceivePolicy::Transitional,
-    );
+    let bob_app = neutral_app(&bob_dir, &relay, &fetcher);
 
     remember_test_member_inbox(&alice_app, &bob_id, "wss://relay.example");
     remember_test_member_inbox(&bob_app, &alice_id, "wss://relay.example");
 
-    let alice = crate::client::boxed(|| alice_app.client("alice"))
-        .await
-        .unwrap();
-    let bob = crate::client::boxed(|| bob_app.client("bob"))
-        .await
-        .unwrap();
-
+    let alice = open_client(&alice_app, "alice").await;
+    let bob = open_client(&bob_app, "bob").await;
     WelcomePair {
-        _alice_dir: alice_dir,
-        _bob_dir: bob_dir,
         relay,
         fetcher,
         alice,
         bob,
         bob_id,
         bob_app,
+        _bob_dir: bob_dir,
+        _alice_dir: alice_dir,
     }
 }
 
@@ -1805,6 +1644,29 @@ fn current_kp_ref(client: &AppClient, expected: &str) -> Vec<u8> {
         .and_then(|s| s.current_key_package)
         .expect(expected);
     key_package_ref_bytes(&kp)
+}
+
+fn reinvite(
+    alice: &mut AppClient,
+    bob: &mut AppClient,
+    bob_id: &str,
+    group: &GroupId,
+    relay: &ScriptedPushRelayClient,
+    cursor: &mut usize,
+) -> impl Future<Output = ()> {
+    boxed(move || async move {
+        let members = [bob_id];
+        boxed(|| alice.remove_members(group, &members))
+            .await
+            .unwrap();
+        boxed(|| alice.invite_members(group, &members))
+            .await
+            .unwrap()
+            .operation
+            .expect("alice re-invited bob");
+        boxed(|| deliver_new_events(bob, relay, cursor)).await;
+        bob.accept_group_invite(group).unwrap();
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1818,7 +1680,7 @@ async fn forget_group_local_rotates_0x8014_key_package_so_post_forget_kind_442_r
         bob_app,
         mut alice,
         mut bob,
-    } = crate::client::boxed(welcome_pair).await;
+    } = boxed(welcome_pair).await;
 
     let kp_initial = bob.publish_key_package().await.unwrap();
     sync_directory_from_relay(&relay, &fetcher);
@@ -1933,15 +1795,7 @@ async fn forget_group_local_rotates_0x8014_key_package_so_post_forget_kind_442_r
 
     // 3. Alice removes and re-invites Bob to G1 using the rotated directory KP (`kp_after`)
     //    within the same second (no sleep), and Bob joins cleanly via kind 442!
-    alice.remove_members(&g1, &[&bob_id]).await.unwrap();
-    alice
-        .invite_members(&g1, &[&bob_id])
-        .await
-        .unwrap()
-        .operation
-        .expect("alice re-invited bob with rotated 0x8014 KP");
-    deliver_new_events(&mut bob, &relay, &mut bob_cursor).await;
-    bob.accept_group_invite(&g1).unwrap();
+    reinvite(&mut alice, &mut bob, &bob_id, &g1, &relay, &mut bob_cursor).await;
     assert!(
         bob.state_group_record(&g1).is_some(),
         "bob must join post-forget kind 442 re-invite immediately via rotated KeyPackage"
@@ -1979,15 +1833,7 @@ async fn forget_group_local_rotates_0x8014_key_package_so_post_forget_kind_442_r
     assert_ne!(kp_ref_offline_after, kp_ref_post_rejoin);
 
     bob_cursor = relay.published_events.lock().unwrap().len();
-    alice.remove_members(&g1, &[&bob_id]).await.unwrap();
-    alice
-        .invite_members(&g1, &[&bob_id])
-        .await
-        .unwrap()
-        .operation
-        .expect("alice re-invited bob after offline-forget recovery");
-    deliver_new_events(&mut bob, &relay, &mut bob_cursor).await;
-    bob.accept_group_invite(&g1).unwrap();
+    reinvite(&mut alice, &mut bob, &bob_id, &g1, &relay, &mut bob_cursor).await;
     assert!(
         bob.state_group_record(&g1).is_some(),
         "bob must join kind 442 re-invite after offline forget_group_local maintenance catch-up"
@@ -2033,15 +1879,7 @@ async fn forget_group_local_rotates_0x8014_key_package_so_post_forget_kind_442_r
     assert!(wrap_post_pending.created_at > reset_cutoff_2);
 
     bob_cursor = relay.published_events.lock().unwrap().len();
-    alice.remove_members(&g1, &[&bob_id]).await.unwrap();
-    alice
-        .invite_members(&g1, &[&bob_id])
-        .await
-        .unwrap()
-        .operation
-        .expect("alice re-invited bob after pending replacement supersession");
-    deliver_new_events(&mut bob, &relay, &mut bob_cursor).await;
-    bob.accept_group_invite(&g1).unwrap();
+    reinvite(&mut alice, &mut bob, &bob_id, &g1, &relay, &mut bob_cursor).await;
     assert!(
         bob.state_group_record(&g1).is_some(),
         "bob must join kind 442 re-invite after superseding pre-forget backed-off pending_replacement"
@@ -2060,7 +1898,7 @@ async fn pq_welcome_readd_system_row_uses_join_time_while_preserving_lower_bound
         bob_app,
         mut alice,
         mut bob,
-    } = crate::client::boxed(welcome_pair).await;
+    } = boxed(welcome_pair).await;
 
     bob.publish_key_package().await.unwrap();
     sync_directory_from_relay(&relay, &fetcher);
@@ -2180,21 +2018,21 @@ async fn select_key_packages_fails_closed_on_mls_signed_0x8014_modulus_violation
         }
     }
 
-    let bob_dir = tempfile::tempdir().unwrap();
-    let bob_home = AccountHome::open(bob_dir.path());
-    let bob_acc = bob_home.create_account("bob").unwrap();
+    let (bob_dir, bob_home, bob_acc) = local_account("bob");
     let bob_id = bob_acc.account_id_hex.clone();
     let bob_keys = bob_home.load_signing_keys("bob").unwrap();
     let bob_app = MarmotApp::with_relay(bob_dir.path(), "wss://relay.example")
         .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut bob = crate::client::boxed(|| bob_app.client("bob"))
-        .await
-        .unwrap();
+    let mut bob = open_client(&bob_app, "bob").await;
 
     let kp_valid = bob.publish_key_package().await.unwrap();
-    let valid_meta = key_package_metadata(&kp_valid).unwrap();
+    let mut publication = slot_publication(
+        &bob_id,
+        kp_valid,
+        hex::encode([0x77_u8; 32]),
+        "wss://relay.example",
+    );
     let bob_storage = bob_app.account_storage("bob").unwrap();
-    let slot_hex = hex::encode([0x77_u8; 32]);
     let now = unix_now_seconds();
 
     // 1. Valid legacy KeyPackage (no 0x8014) in the slot at `now - 120`.
@@ -2217,10 +2055,9 @@ async fn select_key_packages_fails_closed_on_mls_signed_0x8014_modulus_violation
         event: sign_key_package_publication(
             &bob_id,
             &bob_keys,
-            &slot_hex,
+            &publication.key_package_slot_id,
             kp_legacy,
             now - 120,
-            "wss://relay.example",
         ),
     };
 
@@ -2228,11 +2065,7 @@ async fn select_key_packages_fails_closed_on_mls_signed_0x8014_modulus_violation
     //    `i` KeyPackageRef and valid Nostr signature whose `0x8014` payload
     //    violates the FIPS 203 ML-KEM-768 `< 3329` coefficient check.
     let crypto = new_crypto();
-    let msg = MlsMessageIn::tls_deserialize_exact(kp_valid.bytes()).unwrap();
-    let MlsMessageBodyIn::KeyPackage(mls_kp) = msg.extract() else {
-        panic!("expected MLS KeyPackage");
-    };
-    let validated = mls_kp.validate(&crypto, ProtocolVersion::Mls10).unwrap();
+    let validated = validated_package(&publication.key_package, &crypto);
     let provider = EngineOpenMlsProvider::<storage_sqlite::SqliteAccountStorage>::new(
         &crypto,
         bob_storage.mls_storage(),
@@ -2294,48 +2127,12 @@ async fn select_key_packages_fails_closed_on_mls_signed_0x8014_modulus_violation
         "0x8014 FIPS 203 modulus check must reject malformed wrap key"
     );
 
-    let unsigned = NostrKeyPackagePublication {
-        client_name: None,
-        account_id: MemberId::new(hex::decode(&bob_id).unwrap()),
-        key_package: bad_kp,
-        key_package_slot_id: slot_hex,
-        key_package_ref: bad_kp_ref_hex,
-        mls_ciphersuite: format!("0x{:04x}", valid_meta.ciphersuite),
-        mls_extensions: valid_meta
-            .mls_extensions
-            .iter()
-            .map(|id| format!("0x{id:04x}"))
-            .collect(),
-        mls_proposals: valid_meta
-            .mls_proposals
-            .iter()
-            .map(|id| format!("0x{id:04x}"))
-            .collect(),
-        app_components: valid_meta
-            .app_components
-            .iter()
-            .filter(|id| **id >= PRIVATE_USE_APP_COMPONENT_ID_START)
-            .map(|id| format!("0x{id:04x}"))
-            .collect(),
-        publish_endpoints: vec![TransportEndpoint("wss://relay.example".into())],
-    }
-    .to_event_at(now - 5)
-    .unwrap();
-    let signed = EventBuilder::new(Kind::from(KIND_MARMOT_KEY_PACKAGE as u16), unsigned.content)
-        .tags(
-            unsigned
-                .tags
-                .into_iter()
-                .map(Tag::parse)
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap(),
-        )
-        .custom_created_at(NostrTimestamp::from_secs(now - 5))
-        .finalize(&bob_keys)
-        .unwrap();
+    publication.key_package = bad_kp;
+    publication.key_package_ref = bad_kp_ref_hex;
+    let unsigned = publication.to_event_at(now - 5).unwrap();
     let malformed_signed_record = transport_nostr::DirectoryRelayEventRecord {
         endpoints: vec![TransportEndpoint("wss://relay.example".into())],
-        event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
+        event: sign_directory_fixture(&bob_keys, unsigned),
     };
 
     assert!(
@@ -2352,13 +2149,8 @@ async fn select_key_packages_fails_closed_on_mls_signed_0x8014_modulus_violation
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reinit_offer_forget_group_local_workerless_and_strict_pq_policy_for_delivery_kind_2() {
-    use cgka_engine::{EngineBuilder, OsEntropy};
-    use cgka_traits::CgkaEngine as _;
-    use cgka_traits::app_components::{
-        GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID, default_group_components,
-    };
-    use cgka_traits::engine::{CreateGroupRequest, OutboundWelcome, WelcomeMetadata};
-    use cgka_traits::group::ProtocolProfile;
+    use cgka_traits::EncryptedPayload;
+    use cgka_traits::engine::WelcomeMetadata;
     use cgka_traits::ingest::PqWelcomeProvenance;
     use cgka_traits::peeler::{
         LocalWelcomeWrapKey, PQ_WELCOME_DELIVERY_KIND_REINIT, PqWelcomeWrapTarget,
@@ -2367,17 +2159,11 @@ async fn reinit_offer_forget_group_local_workerless_and_strict_pq_policy_for_del
         GroupStorage as _, IssuedPrivateKeyPackage, PrivateKeyPackageKind,
         PrivateKeyPackageStorage as _,
     };
-    use cgka_traits::{EncryptedPayload, SystemWallClock};
-    use openmls::prelude::{KeyPackage as MlsKeyPackage, MlsMessageBodyIn, MlsMessageIn};
-    use tls_codec::Deserialize as _;
-    use transport_nostr_peeler::NostrMlsPeeler;
 
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
 
-    let alice_dir = tempfile::tempdir().unwrap();
-    let alice_home = AccountHome::open(alice_dir.path());
-    let alice_acc = alice_home.create_account("alice").unwrap();
+    let (_alice_dir, alice_home, _alice_acc) = local_account("alice");
     let alice_keys = alice_home.load_signing_keys("alice").unwrap();
     let alice_counters = Arc::new(SignerCounters::default());
     let alice_ext_signer = Arc::new(CountingExternalSigner {
@@ -2386,9 +2172,7 @@ async fn reinit_offer_forget_group_local_workerless_and_strict_pq_policy_for_del
     });
     let alice_sealer = NostrInboxSealer::new(alice_ext_signer, Arc::new(SystemWallClock));
 
-    let bob_dir = tempfile::tempdir().unwrap();
-    let bob_home = AccountHome::open(bob_dir.path());
-    let bob_acc = bob_home.create_account("bob").unwrap();
+    let (bob_dir, bob_home, bob_acc) = local_account("bob");
     let bob_keys = bob_home.load_signing_keys("bob").unwrap();
     let bob_strict_app = app_with_shared_plane(
         &bob_dir,
@@ -2398,9 +2182,7 @@ async fn reinit_offer_forget_group_local_workerless_and_strict_pq_policy_for_del
         WelcomeReceivePolicy::StrictPqOnly,
     );
 
-    let mut bob = crate::client::boxed(|| bob_strict_app.client("bob"))
-        .await
-        .unwrap();
+    let mut bob = open_client(&bob_strict_app, "bob").await;
     let bob_pub_kp = bob.publish_key_package().await.unwrap();
     let bob_pub_ref = key_package_ref_bytes(&bob_pub_kp);
     let bob_storage = bob_strict_app.account_storage("bob").unwrap();
@@ -2570,7 +2352,7 @@ async fn reinit_offer_forget_group_local_workerless_and_strict_pq_policy_for_del
         )))
         .build()
         .unwrap();
-    let [gid_a, gid_b] = ["wl-a", "wl-b"].map(|name| {
+    let mut create = |name: &str| {
         tmp_engine
             .create_group(CreateGroupRequest {
                 name: name.into(),
@@ -2582,21 +2364,20 @@ async fn reinit_offer_forget_group_local_workerless_and_strict_pq_policy_for_del
             })
             .unwrap()
             .0
-    });
+    };
+    let gid_a = create("wl-a");
+    let gid_b = create("wl-b");
     let kp_a = tmp_engine.fresh_key_package().unwrap();
     let kp_b = tmp_engine.fresh_key_package().unwrap();
     let kp_pub = tmp_engine.fresh_key_package().unwrap();
     drop(tmp_engine);
 
-    let decode_mls_ref = |wire: &KeyPackage| -> Vec<u8> {
-        let msg = MlsMessageIn::tls_deserialize_exact(wire.bytes()).unwrap();
-        let MlsMessageBodyIn::KeyPackage(kp_in) = msg.extract() else {
-            panic!("expected KeyPackage");
-        };
-        let kp: MlsKeyPackage = kp_in
-            .validate(&wl_crypto, openmls::prelude::ProtocolVersion::Mls10)
-            .unwrap();
-        kp.hash_ref(&wl_crypto).unwrap().as_slice().to_vec()
+    let decode_mls_ref = |wire: &KeyPackage| {
+        validated_package(wire, &wl_crypto)
+            .hash_ref(&wl_crypto)
+            .unwrap()
+            .as_slice()
+            .to_vec()
     };
     let ref_a = decode_mls_ref(&kp_a);
     let ref_b = decode_mls_ref(&kp_b);
@@ -2632,7 +2413,6 @@ async fn reinit_offer_forget_group_local_workerless_and_strict_pq_policy_for_del
             })
             .unwrap();
     }
-    let _ = alice_acc;
     assert_eq!(wl_storage.stored_key_package_bundles().unwrap().len(), 3);
 
     let runtime = wl_app.runtime();
@@ -2696,17 +2476,13 @@ async fn reinit_offer_forget_group_local_workerless_and_strict_pq_policy_for_del
 }
 
 const PQ_SUITE_ID: u16 = 0x0020;
-type TestEngine = cgka_engine::Engine<SqliteAccountStorage>;
 
 fn reinit_engine(
     storage: SqliteAccountStorage,
     identity: Vec<u8>,
     signer: Arc<CountingExternalSigner>,
     components: impl IntoIterator<Item = u16>,
-) -> TestEngine {
-    use cgka_engine::{EngineBuilder, OsEntropy};
-    use cgka_traits::{DEFAULT_CIPHERSUITE_ID, SystemWallClock, group::ProtocolProfile};
-    use transport_nostr_peeler::NostrMlsPeeler;
+) -> Engine<SqliteAccountStorage> {
     EngineBuilder::new(storage)
         .identity(identity)
         .account_identity_proof_signer(signer)
@@ -2722,23 +2498,143 @@ fn reinit_engine(
         .unwrap()
 }
 
-fn reinit_components() -> std::collections::BTreeSet<u16> {
-    use cgka_traits::app_components::{
-        GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID,
-        NOSTR_ROUTING_COMPONENT_ID, default_group_components,
+fn reinit_app(
+    dir: &tempfile::TempDir,
+    config: MarmotAppConfig,
+    relay: &Arc<ScriptedPushRelayClient>,
+    fetcher: &Arc<MemberResolutionDirectoryFetcher>,
+) -> MarmotApp {
+    let mut app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config)
+        .with_test_relay_client(relay.clone())
+        .with_extra_supported_app_components_for_test([GROUP_REINIT_COMPONENT_ID]);
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        None,
+        relay.clone(),
+        fetcher.clone(),
+        false,
+    );
+    app
+}
+
+fn found_predecessor(
+    alice: &mut Engine<SqliteAccountStorage>,
+    name: String,
+    members: Vec<KeyPackage>,
+    route: [u8; 32],
+    group_media_endpoints: Vec<String>,
+) -> (GroupId, Vec<OutboundWelcome>) {
+    let routing = encode_nostr_routing_v1(
+        &NostrRoutingV1::new(route, vec!["wss://relay.example".into()]).unwrap(),
+    )
+    .unwrap();
+    let mut app_components = vec![AppComponentData {
+        component_id: NOSTR_ROUTING_COMPONENT_ID,
+        data: routing,
+    }];
+    if !group_media_endpoints.is_empty() {
+        let media = encode_encrypted_media_policy_v2(
+            &EncryptedMediaPolicyV2::blossom_default(group_media_endpoints).unwrap(),
+        )
+        .unwrap();
+        app_components.push(AppComponentData {
+            component_id: GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+            data: media,
+        });
+    }
+    let (old_gid, created) = alice
+        .create_group(CreateGroupRequest {
+            name,
+            description: String::new(),
+            members,
+            required_features: vec![],
+            app_components,
+            initial_admins: vec![],
+        })
+        .unwrap();
+    let SendResult::FoundingGroupCreated { welcomes } = created else {
+        panic!("expected FoundingGroupCreated");
     };
+
+    (old_gid, welcomes)
+}
+
+fn reinit_offer(
+    engine: &mut Engine<SqliteAccountStorage>,
+    request: TransportMessage,
+    old_gid: &GroupId,
+    alice_leaf: u32,
+    alice_member: &MemberId,
+    request_event: &MarmotAppEvent,
+) -> TransportMessage {
+    assert_eq!(engine.ingest(request).unwrap(), IngestOutcome::Processed);
+    let Some(SendResult::ApplicationMessage { msg: offer, .. }) = engine
+        .respond_to_reinit_request(old_gid, alice_leaf, alice_member, request_event)
+        .unwrap()
+    else {
+        panic!("expected a kind 463 offer");
+    };
+    offer
+}
+
+fn settle_reinit(
+    alice: &mut Engine<SqliteAccountStorage>,
+    old_gid: &GroupId,
+    pq_suite: openmls::prelude::Ciphersuite,
+) -> TransportMessage {
+    let SendResult::GroupEvolution {
+        msg: phase1,
+        pending,
+        ..
+    } = alice
+        .prepare_reinit_commit(old_gid, pq_suite, None)
+        .unwrap()
+    else {
+        panic!("expected the Phase 1 ReInit Commit");
+    };
+    alice.confirm_published(pending).unwrap();
+    alice
+        .converge_stored_openmls_messages_at(old_gid, u64::MAX)
+        .unwrap();
+    phase1
+}
+
+fn commit_external_phase2(
+    alice: &mut Engine<SqliteAccountStorage>,
+    prepared: PreparedReInitPhase2<SqliteAccountStorage>,
+    locators: &[RatchetTreeLocator],
+) -> (ReInitPhase2Output, RatchetTreeReference) {
+    let sha256 = *prepared.blob_sha256();
+    alice
+        .attach_staged_ratchet_tree_locators(&sha256, locators)
+        .unwrap();
+    let mut phase2 = alice.commit_prepared_reinit_phase2(prepared, None).unwrap();
+    let reference = alice
+        .outbound_ratchet_tree_blob(&sha256)
+        .unwrap()
+        .unwrap()
+        .to_reference(unix_now_seconds() + 86_400)
+        .unwrap();
+    for w in &mut phase2.welcomes {
+        if let Some(meta) = &mut w.metadata {
+            meta.ratchet_tree_reference = Some(reference.clone());
+        }
+    }
+
+    (phase2, reference)
+}
+
+fn reinit_components() -> std::collections::BTreeSet<u16> {
     let mut components = default_group_components();
     components.extend([
         GROUP_REINIT_COMPONENT_ID,
         NOSTR_ROUTING_COMPONENT_ID,
         GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
     ]);
-
     components
 }
 
 struct ReinitPeers {
-    alice: TestEngine,
+    alice: Engine<SqliteAccountStorage>,
     alice_id: String,
     alice_member: MemberId,
     alice_storage: SqliteAccountStorage,
@@ -2752,42 +2648,31 @@ struct ReinitPeers {
 }
 
 fn reinit_peers(bob_config: MarmotAppConfig) -> ReinitPeers {
-    use cgka_traits::{
-        DEFAULT_CIPHERSUITE_ID, SystemWallClock, app_components::GROUP_REINIT_COMPONENT_ID,
-    };
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
 
     // Alice (creator/initiator with 0x8014 + 0x0020).
-    let alice_dir = tempfile::tempdir().unwrap();
-    let alice_home = AccountHome::open(alice_dir.path());
-    let alice_acc = alice_home.create_account("alice").unwrap();
+    let (_alice_dir, alice_home, alice_acc) = local_account("alice");
     let alice_keys = alice_home.load_signing_keys("alice").unwrap();
     let alice_id = alice_acc.account_id_hex;
     let alice_member = MemberId::new(hex::decode(&alice_id).unwrap());
     let alice_counters = Arc::new(SignerCounters::default());
-    let alice_signer = Arc::new(CountingExternalSigner {
+    let signer = Arc::new(CountingExternalSigner {
         keys: alice_keys,
-        counters: Arc::clone(&alice_counters),
+        counters: alice_counters.clone(),
     });
-    let alice_sealer = NostrInboxSealer::new(
-        Arc::clone(&alice_signer) as Arc<dyn MarmotNostrSigner>,
-        Arc::new(SystemWallClock),
-    );
-
+    let sealer = NostrInboxSealer::new(signer.clone(), Arc::new(SystemWallClock));
     let mut pq_components = reinit_components();
     pq_components.insert(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
-    let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let alice = reinit_engine(
-        alice_storage.clone(),
+        storage.clone(),
         alice_member.as_slice().to_vec(),
-        alice_signer,
+        signer,
         pq_components,
     );
     // Bob (MarmotApp client upgraded with StrictPqOnly, loopback Blossom, 0x0020 + 0x8014).
-    let bob_dir = tempfile::tempdir().unwrap();
-    let bob_home = AccountHome::open(bob_dir.path());
-    let bob_acc = bob_home.create_account("bob").unwrap();
+    let (bob_dir, bob_home, bob_acc) = local_account("bob");
     let bob_keys = bob_home.load_signing_keys("bob").unwrap();
     let bob_id = bob_acc.account_id_hex;
     let bob_member = MemberId::new(hex::decode(&bob_id).unwrap());
@@ -2796,138 +2681,94 @@ fn reinit_peers(bob_config: MarmotAppConfig) -> ReinitPeers {
         .with_allow_loopback_blob_endpoints(true)
         .with_welcome_receive_policy(WelcomeReceivePolicy::StrictPqOnly)
         .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID]);
-    let mut bob_app =
-        MarmotApp::with_relay_and_config(bob_dir.path(), "wss://relay.example", bob_cfg)
-            .with_test_relay_client(relay.clone())
-            .with_extra_supported_app_components_for_test([GROUP_REINIT_COMPONENT_ID]);
-    bob_app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-        None,
-        relay.clone(),
-        fetcher.clone(),
-        false,
-    );
+    let bob_app = reinit_app(&bob_dir, bob_cfg, &relay, &fetcher);
     remember_test_member_inbox(&bob_app, &alice_id, "wss://relay.example");
-
     ReinitPeers {
-        _alice_dir: alice_dir,
-        _bob_dir: bob_dir,
         alice,
         alice_id,
         alice_member,
-        alice_storage,
-        alice_sealer,
+        alice_storage: storage,
+        alice_sealer: sealer,
         alice_counters,
         bob_app,
         bob_keys,
         bob_member,
+        _bob_dir: bob_dir,
+        _alice_dir,
     }
 }
 
-fn prepare_reinit_request(
-    alice: &mut TestEngine,
+fn reopen_reinit_engine(
+    app: &MarmotApp,
     storage: &SqliteAccountStorage,
-    alice_id: &str,
-    group: &GroupId,
-    req_id: String,
-) -> (
-    cgka_traits::transport::TransportMessage,
-    u32,
-    cgka_traits::app_event::MarmotAppEvent,
-) {
-    use cgka_traits::{app_event::MarmotAppEvent, engine::SendResult};
-    let pq_suite = openmls::prelude::Ciphersuite::try_from(PQ_SUITE_ID).unwrap();
+    member: &MemberId,
+    keys: &Keys,
+) -> Engine<SqliteAccountStorage> {
+    let signer = Arc::new(CountingExternalSigner {
+        keys: keys.clone(),
+        counters: Arc::new(SignerCounters::default()),
+    });
+    let mut engine = reinit_engine(
+        storage.clone(),
+        member.as_slice().to_vec(),
+        signer,
+        app.supported_app_component_ids(),
+    );
+    engine.hydrate_all_stored_groups().unwrap();
+    engine
+}
 
-    let req_ts = unix_now_seconds();
-    let SendResult::ApplicationMessage { msg: req_msg, .. } = alice
-        .send_reinit_key_package_request(group, pq_suite, Some(req_id.clone()))
+fn send_reinit_request(
+    alice: &mut Engine<SqliteAccountStorage>,
+    storage: &SqliteAccountStorage,
+    old_gid: &GroupId,
+    pq_suite: openmls::prelude::Ciphersuite,
+    id: &str,
+) -> (TransportMessage, u32) {
+    let SendResult::ApplicationMessage { msg, .. } = alice
+        .send_reinit_key_package_request(old_gid, pq_suite, Some(id.into()))
         .unwrap()
     else {
         panic!("expected kind 462 ApplicationMessage");
     };
-
-    let alice_leaf_idx = MlsGroup::load(
+    let group = MlsGroup::load(
         storage.mls_storage(),
-        &openmls::group::GroupId::from_slice(group.as_slice()),
+        &openmls::group::GroupId::from_slice(old_gid.as_slice()),
     )
     .unwrap()
-    .unwrap()
-    .own_leaf_index()
-    .u32();
-    let req_app_ev = MarmotAppEvent::new(
-        alice_id.to_owned(),
-        req_ts,
+    .unwrap();
+    (msg, group.own_leaf_index().u32())
+}
+
+fn request_event(author: &str, timestamp: u64, request_id: String) -> MarmotAppEvent {
+    MarmotAppEvent::new(
+        author.to_owned(),
+        timestamp,
         cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST,
         Vec::new(),
-        cgka_engine::reinit::ReInitKeyPackageRequestV1::new(PQ_SUITE_ID, req_id)
+        cgka_engine::reinit::ReInitKeyPackageRequestV1::new(PQ_SUITE_ID, request_id)
             .unwrap()
             .encode()
             .unwrap(),
-    );
-
-    (req_msg, alice_leaf_idx, req_app_ev)
+    )
 }
 
-fn reinit_offer(
-    storage: SqliteAccountStorage,
-    components: Vec<u16>,
-    recipient: (&Keys, &MemberId),
-    old_gid: &GroupId,
-    request: cgka_traits::transport::TransportMessage,
-    sender: (u32, &MemberId),
-    event: &cgka_traits::app_event::MarmotAppEvent,
-) -> cgka_traits::transport::TransportMessage {
-    use cgka_traits::{CgkaEngine as _, engine::SendResult, ingest::IngestOutcome};
-    let signer = Arc::new(CountingExternalSigner {
-        keys: recipient.0.clone(),
-        counters: Arc::new(SignerCounters::default()),
-    });
-    let mut bob = reinit_engine(storage, recipient.1.as_slice().to_vec(), signer, components);
-    bob.hydrate_all_stored_groups().unwrap();
-    assert_eq!(bob.ingest(request).unwrap(), IngestOutcome::Processed);
-    let Some(SendResult::ApplicationMessage { msg, .. }) = bob
-        .respond_to_reinit_request(old_gid, sender.0, sender.1, event)
-        .unwrap()
-    else {
-        panic!("expected kind 463 ApplicationMessage from Bob")
-    };
-    msg
-}
-
-fn settle_reinit(
-    alice: &mut TestEngine,
+fn prepare_reinit_request(
+    alice: &mut Engine<SqliteAccountStorage>,
+    storage: &SqliteAccountStorage,
+    author: &str,
     group: &GroupId,
-) -> cgka_traits::transport::TransportMessage {
-    use cgka_traits::{CgkaEngine as _, engine::SendResult};
-    let pq_suite = openmls::prelude::Ciphersuite::try_from(PQ_SUITE_ID).unwrap();
-
-    let SendResult::GroupEvolution {
-        msg: p1_msg,
-        pending: p1_pending,
-        ..
-    } = alice.prepare_reinit_commit(group, pq_suite, None).unwrap()
-    else {
-        panic!("expected Phase 1 ReInit Commit");
-    };
-    alice.confirm_published(p1_pending).unwrap();
-    alice
-        .converge_stored_openmls_messages_at(group, u64::MAX)
-        .unwrap();
-
-    p1_msg
+    request_id: String,
+) -> (TransportMessage, u32, MarmotAppEvent) {
+    let suite = openmls::prelude::Ciphersuite::try_from(PQ_SUITE_ID).unwrap();
+    let timestamp = unix_now_seconds();
+    let (message, leaf) = send_reinit_request(alice, storage, group, suite, &request_id);
+    (message, leaf, request_event(author, timestamp, request_id))
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
-    use cgka_traits::app_components::{
-        AppComponentData, EncryptedMediaPolicyV2, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
-        NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, encode_encrypted_media_policy_v2,
-        encode_nostr_routing_v1,
-    };
-    use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
-    use cgka_traits::engine::{CreateGroupRequest, SendIntent, SendResult};
-    use cgka_traits::{CgkaEngine as _, SystemWallClock};
-
-    use cgka_traits::ingest::IngestOutcome;
+    use cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT;
+    use cgka_traits::engine::SendIntent;
     use cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_REINIT;
 
     // Bob's deployment does not list the test Blossom server, while the
@@ -2952,9 +2793,7 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
         } = reinit_peers(MarmotAppConfig::default());
 
         // Carol (pre-0x8014 legacy peer supporting 0x0020 ReInit without 0x8014 wrap key).
-        let carol_dir = tempfile::tempdir().unwrap();
-        let carol_home = AccountHome::open(carol_dir.path());
-        let carol_acc = carol_home.create_account("carol").unwrap();
+        let (_carol_dir, carol_home, carol_acc) = local_account("carol");
         let carol_keys = carol_home.load_signing_keys("carol").unwrap();
         let carol_id = carol_acc.account_id_hex.clone();
         let carol_member = MemberId::new(hex::decode(&carol_id).unwrap());
@@ -2970,56 +2809,26 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
         );
         let carol_sealer = NostrInboxSealer::new(Arc::new(carol_keys), Arc::new(SystemWallClock));
 
-        let mut bob = crate::client::boxed(|| bob_app.client("bob"))
-            .await
-            .unwrap();
+        let mut bob = open_client(&bob_app, "bob").await;
         let bob_kp = bob.publish_key_package().await.unwrap();
         let mut carol_kp = carol.fresh_key_package().unwrap();
         carol_kp.source = Some(cgka_traits::engine::KeyPackageSource {
             event_id: MessageId::new(vec![0xCC; 32]),
         });
 
-        let routing_data = encode_nostr_routing_v1(
-            &NostrRoutingV1::new([0x99; 32], vec!["wss://relay.example".into()]).unwrap(),
-        )
-        .unwrap();
-        let media_data = encode_encrypted_media_policy_v2(
-            &EncryptedMediaPolicyV2::blossom_default([blossom.base_url()]).unwrap(),
-        )
-        .unwrap();
-        let (old_gid, created) = alice
-            .create_group(CreateGroupRequest {
-                name: format!("app-pq-reinit-{inline_ratchet_tree}"),
-                description: String::new(),
-                members: vec![bob_kp, carol_kp],
-                required_features: vec![],
-                app_components: vec![
-                    AppComponentData {
-                        component_id: NOSTR_ROUTING_COMPONENT_ID,
-                        data: routing_data,
-                    },
-                    AppComponentData {
-                        component_id: GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
-                        data: media_data,
-                    },
-                ],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes } = created else {
-            panic!("expected FoundingGroupCreated");
-        };
-        let w_bob_founding = welcomes
-            .iter()
-            .find(|w| w.recipient == bob_member)
-            .unwrap()
-            .clone();
+        let (old_gid, welcomes) = found_predecessor(
+            &mut alice,
+            format!("app-pq-reinit-{inline_ratchet_tree}"),
+            vec![bob_kp, carol_kp],
+            [0x99; 32],
+            vec![blossom.base_url()],
+        );
+        let w_bob_founding = welcomes.iter().find(|w| w.recipient == bob_member).unwrap();
         let w_carol_founding = welcomes
             .iter()
             .find(|w| w.recipient == carol_member)
-            .unwrap()
-            .clone();
-        let bob_founding_msg = alice_sealer.seal_welcome(&w_bob_founding).await.unwrap();
+            .unwrap();
+        let bob_founding_msg = alice_sealer.seal_welcome(w_bob_founding).await.unwrap();
         let bob_founding_ev =
             NostrTransportEvent::from_transport_message(&bob_founding_msg).unwrap();
         deliver_and_sync(&mut bob, &bob_founding_ev).await;
@@ -3027,7 +2836,7 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
             bob.accept_group_invite(&old_gid).unwrap();
         }
 
-        let carol_founding_msg = alice_sealer.seal_welcome(&w_carol_founding).await.unwrap();
+        let carol_founding_msg = alice_sealer.seal_welcome(w_carol_founding).await.unwrap();
         let carol_founding_peeled = carol_sealer.unseal(&carol_founding_msg).await.unwrap();
         assert_eq!(
             carol
@@ -3038,6 +2847,7 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
         drop(bob);
 
         // Exchange kind 462 -> kind 463 (0x8014 for Bob, non-0x8014 for Carol).
+        let pq_suite = openmls::prelude::Ciphersuite::try_from(PQ_SUITE_ID).unwrap();
         let (req_msg, alice_leaf_idx, req_app_ev) = prepare_reinit_request(
             &mut alice,
             &alice_storage,
@@ -3045,27 +2855,27 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
             &old_gid,
             "ab".repeat(32),
         );
+
         let bob_storage = bob_app.account_storage("bob").unwrap();
+        let mut bob_tmp = reopen_reinit_engine(&bob_app, &bob_storage, &bob_member, &bob_keys);
         let bob_offer_msg = reinit_offer(
-            bob_storage.clone(),
-            bob_app.supported_app_component_ids(),
-            (&bob_keys, &bob_member),
-            &old_gid,
+            &mut bob_tmp,
             req_msg.clone(),
-            (alice_leaf_idx, &alice_member),
+            &old_gid,
+            alice_leaf_idx,
+            &alice_member,
             &req_app_ev,
         );
+        drop(bob_tmp);
 
-        assert_eq!(carol.ingest(req_msg).unwrap(), IngestOutcome::Processed);
-        let Some(SendResult::ApplicationMessage {
-            msg: carol_offer_msg,
-            ..
-        }) = carol
-            .respond_to_reinit_request(&old_gid, alice_leaf_idx, &alice_member, &req_app_ev)
-            .unwrap()
-        else {
-            panic!("expected kind 463 ApplicationMessage from Carol");
-        };
+        let carol_offer_msg = reinit_offer(
+            &mut carol,
+            req_msg,
+            &old_gid,
+            alice_leaf_idx,
+            &alice_member,
+            &req_app_ev,
+        );
 
         assert_eq!(
             alice.ingest(bob_offer_msg).unwrap(),
@@ -3075,22 +2885,20 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
             alice.ingest(carol_offer_msg).unwrap(),
             IngestOutcome::Processed
         );
-        assert_eq!(
+        let reinit_wrap_count = || {
             bob_storage
                 .list_welcome_wrap_keys()
                 .unwrap()
                 .into_iter()
                 .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT)
-                .count(),
-            1
-        );
+                .count()
+        };
+        assert_eq!(reinit_wrap_count(), 1);
 
-        let mut bob = crate::client::boxed(|| bob_app.client("bob"))
-            .await
-            .unwrap();
+        let mut bob = open_client(&bob_app, "bob").await;
 
         // Phase 1 & Phase 2 on Alice.
-        let p1_msg = settle_reinit(&mut alice, &old_gid);
+        let p1_msg = settle_reinit(&mut alice, &old_gid, pq_suite);
         let (phase2, ext_blob_sha256) = if inline_ratchet_tree {
             (alice.complete_reinit_phase2(&old_gid).unwrap(), None)
         } else {
@@ -3099,21 +2907,8 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
             let sha256 = *prepared.blob_sha256();
             let staged = alice.outbound_ratchet_tree_blob(&sha256).unwrap().unwrap();
             blossom.set_bytes(&sha256, staged.ciphertext.clone());
-            alice
-                .attach_staged_ratchet_tree_locators(&sha256, &[blossom.locator(&sha256)])
-                .unwrap();
-            let mut phase2 = alice.commit_prepared_reinit_phase2(prepared, None).unwrap();
-            let reference = alice
-                .outbound_ratchet_tree_blob(&sha256)
-                .unwrap()
-                .unwrap()
-                .to_reference(unix_now_seconds() + 86_400)
-                .unwrap();
-            for w in &mut phase2.welcomes {
-                if let Some(meta) = &mut w.metadata {
-                    meta.ratchet_tree_reference = Some(reference.clone());
-                }
-            }
+            let (phase2, _) =
+                commit_external_phase2(&mut alice, prepared, &[blossom.locator(&sha256)]);
             (phase2, Some(sha256))
         };
         assert_eq!(
@@ -3200,15 +2995,7 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
             assert_eq!(held.len(), 1);
             assert_eq!(held[0].attempts, 0);
         }
-        assert_eq!(
-            bob_storage
-                .list_welcome_wrap_keys()
-                .unwrap()
-                .into_iter()
-                .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT)
-                .count(),
-            1
-        );
+        assert_eq!(reinit_wrap_count(), 1);
 
         // Settle Phase-1 on Bob -> wakes external fetch (if any) & auto-accepts G_new.
         let p1_ev = NostrTransportEvent::from_transport_message(&p1_msg).unwrap();
@@ -3254,12 +3041,7 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
             "ReInit successor Welcome must auto-accept (pending_confirmation == false)"
         );
         assert_eq!(
-            bob_storage
-                .list_welcome_wrap_keys()
-                .unwrap()
-                .into_iter()
-                .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT)
-                .count(),
+            reinit_wrap_count(),
             0,
             "joining G_new must delete delivery_kind=2 wrap_sk"
         );
@@ -3366,20 +3148,6 @@ async fn owed_pq_reinit_phase2_unboxed(
     bob_deploy_endpoints: Vec<String>,
     group_media_endpoints: Vec<String>,
 ) -> OwedPqReInitPhase2 {
-    use cgka_traits::CgkaEngine as _;
-    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
-    use cgka_traits::SystemWallClock;
-    use cgka_traits::app_components::{
-        AppComponentData, EncryptedMediaPolicyV2, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
-        GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1,
-        encode_encrypted_media_policy_v2, encode_nostr_routing_v1,
-    };
-    use cgka_traits::app_event::MarmotAppEvent;
-    use cgka_traits::engine::{CreateGroupRequest, SendResult};
-    use cgka_traits::ingest::IngestOutcome;
-
-    let synthetic_members_count = synthetic_members;
-
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
     let open_app = |dir: &tempfile::TempDir, deploy_endpoints: Vec<String>| {
@@ -3391,58 +3159,40 @@ async fn owed_pq_reinit_phase2_unboxed(
             .with_dev_settlement_quiescence_ms(0)
             .with_allow_loopback_blob_endpoints(true)
             .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID]);
-        let mut app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config)
-            .with_test_relay_client(relay.clone())
-            .with_extra_supported_app_components_for_test([GROUP_REINIT_COMPONENT_ID]);
-        app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-            None,
-            relay.clone(),
-            fetcher.clone(),
-            false,
-        );
-        app
+        reinit_app(dir, config, &relay, &fetcher)
     };
-    let engine_on = |storage, keys: &Keys, components: Vec<u16>| {
-        let signer = Arc::new(CountingExternalSigner {
-            keys: keys.clone(),
-            counters: Arc::new(SignerCounters::default()),
-        });
+    let engine_on = |storage: SqliteAccountStorage, keys: &Keys, components: Vec<u16>| {
         reinit_engine(
             storage,
             keys.public_key().to_bytes().to_vec(),
-            signer,
+            Arc::new(CountingExternalSigner {
+                keys: keys.clone(),
+                counters: Arc::new(SignerCounters::default()),
+            }),
             components,
         )
     };
 
-    let alice_dir = tempfile::tempdir().unwrap();
-    let alice_home = AccountHome::open(alice_dir.path());
-    let alice_id = alice_home.create_account("alice").unwrap().account_id_hex;
+    let (alice_dir, alice_home, account) = local_account("alice");
+    let alice_id = account.account_id_hex;
     let alice_keys = alice_home.load_signing_keys("alice").unwrap();
     let alice_member = MemberId::new(hex::decode(&alice_id).unwrap());
     let alice_sealer =
         NostrInboxSealer::new(Arc::new(alice_keys.clone()), Arc::new(SystemWallClock));
     let alice_app = open_app(&alice_dir, alice_deploy_endpoints);
 
-    let bob_dir = tempfile::tempdir().unwrap();
-    let bob_home = AccountHome::open(bob_dir.path());
-    let bob_id = bob_home.create_account("bob").unwrap().account_id_hex;
+    let (bob_dir, bob_home, account) = local_account("bob");
+    let bob_id = account.account_id_hex;
     let bob_keys = bob_home.load_signing_keys("bob").unwrap();
     let bob_app = open_app(&bob_dir, bob_deploy_endpoints);
     remember_test_member_inbox(&bob_app, &alice_id, "wss://relay.example");
     remember_test_member_inbox(&alice_app, &bob_id, "wss://relay.example");
 
-    let mut bob = crate::client::boxed(|| bob_app.client("bob"))
-        .await
-        .unwrap();
+    let mut bob = open_client(&bob_app, "bob").await;
     let bob_kp = bob.publish_key_package().await.unwrap();
     // Open Alice's account once so her app owns its storage, then drive the
     // group up to Phase 2 with an engine on it.
-    drop(
-        crate::client::boxed(|| alice_app.client("alice"))
-            .await
-            .unwrap(),
-    );
+    drop(open_client(&alice_app, "alice").await);
     let alice_storage = alice_app.account_storage("alice").unwrap();
     let mut alice = engine_on(
         alice_storage.clone(),
@@ -3451,9 +3201,9 @@ async fn owed_pq_reinit_phase2_unboxed(
     );
 
     let member_components = reinit_components();
-    let mut members = Vec::with_capacity(synthetic_members_count);
+    let mut members = Vec::with_capacity(synthetic_members);
     let mut member_kps = vec![bob_kp];
-    for index in 0..synthetic_members_count {
+    for index in 0..synthetic_members {
         let keys = Keys::generate();
         let mut engine = engine_on(
             SqliteAccountStorage::in_memory_for_test().unwrap(),
@@ -3473,37 +3223,13 @@ async fn owed_pq_reinit_phase2_unboxed(
         members.push((keys, engine));
     }
 
-    let routing = encode_nostr_routing_v1(
-        &NostrRoutingV1::new([0x41; 32], vec!["wss://relay.example".into()]).unwrap(),
-    )
-    .unwrap();
-    let mut app_components = vec![AppComponentData {
-        component_id: NOSTR_ROUTING_COMPONENT_ID,
-        data: routing,
-    }];
-    if !group_media_endpoints.is_empty() {
-        let media = encode_encrypted_media_policy_v2(
-            &EncryptedMediaPolicyV2::blossom_default(group_media_endpoints).unwrap(),
-        )
-        .unwrap();
-        app_components.push(AppComponentData {
-            component_id: GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
-            data: media,
-        });
-    }
-    let (old_gid, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "pq phase 2 over 64 KiB".into(),
-            description: String::new(),
-            members: member_kps,
-            required_features: vec![],
-            app_components,
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("expected FoundingGroupCreated");
-    };
+    let (old_gid, welcomes) = found_predecessor(
+        &mut alice,
+        "pq phase 2 over 64 KiB".into(),
+        member_kps,
+        [0x41; 32],
+        group_media_endpoints,
+    );
     for welcome in &welcomes {
         let sealed = alice_sealer.seal_welcome(welcome).await.unwrap();
         if welcome.recipient.as_slice() == hex::decode(&bob_id).unwrap() {
@@ -3525,39 +3251,14 @@ async fn owed_pq_reinit_phase2_unboxed(
     bob.accept_group_invite(&old_gid).unwrap();
     drop(bob);
     // Alice's app projects the chat, as it would for a group it created.
-    drop(
-        crate::client::boxed(|| alice_app.client("alice"))
-            .await
-            .unwrap(),
-    );
+    drop(open_client(&alice_app, "alice").await);
 
     // Every member answers Alice's kind 462 with a 0x0020 offer.
     let pq_suite = openmls::prelude::Ciphersuite::try_from(PQ_SUITE_ID).unwrap();
     let request_id = "cd".repeat(32);
-    let SendResult::ApplicationMessage { msg: request, .. } = alice
-        .send_reinit_key_package_request(&old_gid, pq_suite, Some(request_id.clone()))
-        .unwrap()
-    else {
-        panic!("expected kind 462 ApplicationMessage");
-    };
-    let alice_leaf = openmls::group::MlsGroup::load(
-        alice_storage.mls_storage(),
-        &openmls::group::GroupId::from_slice(old_gid.as_slice()),
-    )
-    .unwrap()
-    .unwrap()
-    .own_leaf_index()
-    .u32();
-    let request_event = MarmotAppEvent::new(
-        alice_id.clone(),
-        unix_now_seconds(),
-        cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST,
-        Vec::new(),
-        cgka_engine::reinit::ReInitKeyPackageRequestV1::new(PQ_SUITE_ID, request_id)
-            .unwrap()
-            .encode()
-            .unwrap(),
-    );
+    let (request, alice_leaf) =
+        send_reinit_request(&mut alice, &alice_storage, &old_gid, pq_suite, &request_id);
+    let request_event = request_event(&alice_id, unix_now_seconds(), request_id);
     let mut bob_engine = engine_on(
         bob_app.account_storage("bob").unwrap(),
         &bob_keys,
@@ -3565,22 +3266,20 @@ async fn owed_pq_reinit_phase2_unboxed(
     );
     bob_engine.hydrate_all_stored_groups().unwrap();
     for engine in std::iter::once(&mut bob_engine).chain(members.iter_mut().map(|(_, e)| e)) {
-        assert_eq!(
-            engine.ingest(request.clone()).unwrap(),
-            IngestOutcome::Processed
+        let offer = reinit_offer(
+            engine,
+            request.clone(),
+            &old_gid,
+            alice_leaf,
+            &alice_member,
+            &request_event,
         );
-        let Some(SendResult::ApplicationMessage { msg: offer, .. }) = engine
-            .respond_to_reinit_request(&old_gid, alice_leaf, &alice_member, &request_event)
-            .unwrap()
-        else {
-            panic!("expected a kind 463 offer");
-        };
         assert_eq!(alice.ingest(offer).unwrap(), IngestOutcome::Processed);
     }
     drop(bob_engine);
 
     // Alice commits and settles Phase 1; her app now owes Phase 2.
-    let phase1 = settle_reinit(&mut alice, &old_gid);
+    let phase1 = settle_reinit(&mut alice, &old_gid, pq_suite);
     drop(alice);
     OwedPqReInitPhase2 {
         blossom,
@@ -3615,9 +3314,7 @@ async fn pq_reinit_phase2_over_the_unknown_relay_floor_uploads_the_tree_to_bloss
         phase1,
     } = owed_pq_reinit_phase2(24).await;
 
-    let mut alice = crate::client::boxed(|| alice_app.client("alice"))
-        .await
-        .unwrap();
+    let mut alice = open_client(&alice_app, "alice").await;
     let inline = alice
         .runtime
         .measure_reinit_phase2_inline_welcomes(&old_gid)
@@ -3659,9 +3356,7 @@ async fn pq_reinit_phase2_over_the_unknown_relay_floor_uploads_the_tree_to_bloss
     );
 
     // Bob settles Phase 1, then fetches the tree and joins G_new.
-    let mut bob = crate::client::boxed(|| bob_app.client("bob"))
-        .await
-        .unwrap();
+    let mut bob = open_client(&bob_app, "bob").await;
     let phase1 = NostrTransportEvent::from_transport_message(&phase1).unwrap();
     deliver_and_sync(&mut bob, &phase1).await;
     // Phase 1 settles on the engine's convergence clock, which `MarmotApp`
@@ -3696,9 +3391,7 @@ async fn a_failed_successor_projection_after_phase_2_is_retried_without_reopenin
     let owed = owed_pq_reinit_phase2(0).await;
     let alice_app = &owed.alice_app;
     let old_gid_hex = hex::encode(owed.old_gid.as_slice());
-    let mut alice = crate::client::boxed(|| alice_app.client("alice"))
-        .await
-        .unwrap();
+    let mut alice = open_client(alice_app, "alice").await;
     let path = alice_app.account_storage_path("alice");
     let keys = alice_app.account_home().load_signing_keys("alice").unwrap();
     let key = alice_app
@@ -3760,17 +3453,6 @@ async fn a_failed_successor_projection_after_phase_2_is_retried_without_reopenin
 #[cfg(feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reinit_external_tree_holds_untrusted_host_for_consent_and_auto_fetches_trusted_hosts() {
-    use cgka_traits::app_components::{
-        AppComponentData, EncryptedMediaPolicyV2, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
-        NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, encode_encrypted_media_policy_v2,
-        encode_nostr_routing_v1,
-    };
-    use cgka_traits::{
-        CgkaEngine as _,
-        engine::{CreateGroupRequest, SendResult},
-        ingest::IngestOutcome,
-    };
-
     #[derive(Clone, Copy, Debug)]
     enum ReInitHostCase {
         /// Accepted predecessor with `group_blossom`, Welcome arrives after
@@ -3823,51 +3505,26 @@ async fn reinit_external_tree_holds_untrusted_host_for_consent_and_auto_fetches_
             }),
         );
 
-        let mut bob = crate::client::boxed(|| bob_app.client("bob"))
-            .await
-            .unwrap();
+        let mut bob = open_client(&bob_app, "bob").await;
         let bob_kp = bob.publish_key_package().await.unwrap();
 
-        let routing_data = encode_nostr_routing_v1(
-            &NostrRoutingV1::new([0x77; 32], vec!["wss://relay.example".into()]).unwrap(),
-        )
-        .unwrap();
-        let mut app_components = vec![AppComponentData {
-            component_id: NOSTR_ROUTING_COMPONENT_ID,
-            data: routing_data,
-        }];
-        if !matches!(
+        let media = if matches!(
             case,
             ReInitHostCase::DeploymentEndpointTrustedWithoutPredecessorMedia
         ) {
-            let media_data = encode_encrypted_media_policy_v2(
-                &EncryptedMediaPolicyV2::blossom_default([group_blossom.base_url()]).unwrap(),
-            )
-            .unwrap();
-            app_components.push(AppComponentData {
-                component_id: GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
-                data: media_data,
-            });
-        }
-        let (old_gid, created) = alice
-            .create_group(CreateGroupRequest {
-                name: format!("reinit-host-policy-{case:?}"),
-                description: String::new(),
-                members: vec![bob_kp],
-                required_features: vec![],
-                app_components,
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes } = created else {
-            panic!("expected FoundingGroupCreated");
+            vec![]
+        } else {
+            vec![group_blossom.base_url()]
         };
-        let w_bob_founding = welcomes
-            .iter()
-            .find(|w| w.recipient == bob_member)
-            .unwrap()
-            .clone();
-        let bob_founding_msg = alice_sealer.seal_welcome(&w_bob_founding).await.unwrap();
+        let (old_gid, welcomes) = found_predecessor(
+            &mut alice,
+            format!("reinit-host-policy-{case:?}"),
+            vec![bob_kp],
+            [0x77; 32],
+            media,
+        );
+        let w_bob_founding = welcomes.iter().find(|w| w.recipient == bob_member).unwrap();
+        let bob_founding_msg = alice_sealer.seal_welcome(w_bob_founding).await.unwrap();
         let bob_founding_ev =
             NostrTransportEvent::from_transport_message(&bob_founding_msg).unwrap();
         deliver_and_sync(&mut bob, &bob_founding_ev).await;
@@ -3879,6 +3536,7 @@ async fn reinit_external_tree_holds_untrusted_host_for_consent_and_auto_fetches_
         }
         drop(bob);
 
+        let pq_suite = openmls::prelude::Ciphersuite::try_from(PQ_SUITE_ID).unwrap();
         let (req_msg, alice_leaf_idx, req_app_ev) = prepare_reinit_request(
             &mut alice,
             &alice_storage,
@@ -3886,21 +3544,23 @@ async fn reinit_external_tree_holds_untrusted_host_for_consent_and_auto_fetches_
             &old_gid,
             "ef".repeat(32),
         );
+        let bob_storage = bob_app.account_storage("bob").unwrap();
+        let mut bob_tmp = reopen_reinit_engine(&bob_app, &bob_storage, &bob_member, &bob_keys);
         let bob_offer_msg = reinit_offer(
-            bob_app.account_storage("bob").unwrap(),
-            bob_app.supported_app_component_ids(),
-            (&bob_keys, &bob_member),
-            &old_gid,
+            &mut bob_tmp,
             req_msg,
-            (alice_leaf_idx, &alice_member),
+            &old_gid,
+            alice_leaf_idx,
+            &alice_member,
             &req_app_ev,
         );
+        drop(bob_tmp);
         assert_eq!(
             alice.ingest(bob_offer_msg).unwrap(),
             IngestOutcome::Processed
         );
 
-        let p1_msg = settle_reinit(&mut alice, &old_gid);
+        let p1_msg = settle_reinit(&mut alice, &old_gid, pq_suite);
 
         let prepared = alice.prepare_reinit_phase2_reference(&old_gid).unwrap();
         let sha256 = *prepared.blob_sha256();
@@ -3925,21 +3585,7 @@ async fn reinit_external_tree_holds_untrusted_host_for_consent_and_auto_fetches_
                 deploy_blossom.locator(&sha256),
             ],
         };
-        alice
-            .attach_staged_ratchet_tree_locators(&sha256, &locators)
-            .unwrap();
-        let mut phase2 = alice.commit_prepared_reinit_phase2(prepared, None).unwrap();
-        let reference = alice
-            .outbound_ratchet_tree_blob(&sha256)
-            .unwrap()
-            .unwrap()
-            .to_reference(unix_now_seconds() + 86_400)
-            .unwrap();
-        for w in &mut phase2.welcomes {
-            if let Some(meta) = &mut w.metadata {
-                meta.ratchet_tree_reference = Some(reference.clone());
-            }
-        }
+        let (phase2, reference) = commit_external_phase2(&mut alice, prepared, &locators);
         let new_gid = phase2.new_group_id.clone();
         let new_gid_hex = hex::encode(new_gid.as_slice());
         let w_bob = phase2
@@ -3951,17 +3597,14 @@ async fn reinit_external_tree_holds_untrusted_host_for_consent_and_auto_fetches_
         let bob_wrap_ev = NostrTransportEvent::from_transport_message(&bob_welcome_msg).unwrap();
         let p1_ev = NostrTransportEvent::from_transport_message(&p1_msg).unwrap();
 
-        let mut bob = crate::client::boxed(|| bob_app.client("bob"))
-            .await
-            .unwrap();
+        let mut bob = open_client(&bob_app, "bob").await;
 
         async fn settle_phase1(
             bob: &mut AppClient,
             p1_ev: &NostrTransportEvent,
             old_gid: &GroupId,
         ) {
-            deliver_event_at(bob, p1_ev, Timestamp(unix_now_seconds())).await;
-            bob.sync().await.unwrap();
+            deliver_and_sync(bob, p1_ev).await;
             bob.retry_group_convergence(old_gid).await.unwrap();
         }
 
@@ -4104,9 +3747,7 @@ async fn pq_reinit_phase2_uploads_to_predecessor_group_endpoint_for_cross_deploy
         })
         .await;
 
-        let mut alice = crate::client::boxed(|| alice_app.client("alice"))
-            .await
-            .unwrap();
+        let mut alice = open_client(&alice_app, "alice").await;
         alice.run_due_maintenance().await.unwrap();
         assert_eq!(
             group_blossom.put_count(),
@@ -4135,9 +3776,7 @@ async fn pq_reinit_phase2_uploads_to_predecessor_group_endpoint_for_cross_deploy
             "Alice must create and project G_new (reject={group_server_rejects_puts})"
         );
 
-        let mut bob = crate::client::boxed(|| bob_app.client("bob"))
-            .await
-            .unwrap();
+        let mut bob = open_client(&bob_app, "bob").await;
         let phase1 = NostrTransportEvent::from_transport_message(&phase1).unwrap();
         deliver_and_sync(&mut bob, &phase1).await;
         bob.retry_group_convergence(&old_gid).await.unwrap();
