@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import re
 import sys
@@ -214,8 +215,26 @@ class MorningDigestTest(unittest.TestCase):
             "canary_telemetry": md.summarize_flake_feed({"runs": []}, self.now),
             "latest_rc": {"version": "0.24.0-rc.5", "date": "2026-12-17", "impact": "minor", "source_sha": "1a8faa788", "commits_on_canary_since_rc": 12},
         }
-        status, _ = md.compute_overall_status(base_git, None, [])
+        status, green_reasons = md.compute_overall_status(base_git, None, [])
         self.assertEqual(status, "GREEN")
+        self.assertTrue(any("GitHub checks skipped" in r for r in green_reasons))
+
+        # Non-test Canary step failure (empty outcomes) must report YELLOW, not GREEN.
+        step_fail_feed = {
+            "runs": [
+                {
+                    "run_id": "canary-step-fail",
+                    "created_at": "2026-12-20T12:00:00Z",
+                    "complete": False,
+                    "failed_step": "fast-ci",
+                    "outcomes": {},
+                }
+            ]
+        }
+        step_fail_git = dict(base_git, canary_telemetry=md.summarize_flake_feed(step_fail_feed, self.now))
+        st_step_fail, step_reasons = md.compute_overall_status(step_fail_git, None, [])
+        self.assertEqual(st_step_fail, "YELLOW")
+        self.assertTrue(any("fast-ci" in r for r in step_reasons))
 
         # Missing tree_state must never report GREEN.
         missing_tree = dict(base_git, tree_state=None)
@@ -237,9 +256,10 @@ class MorningDigestTest(unittest.TestCase):
         st_red, _ = md.compute_overall_status(red_git, None, ["some warning"])
         self.assertEqual(st_red, "RED")
 
-        # Offline regression: empty tempdir with no git repo emits warnings and UNKNOWN status.
+        # Offline regression: empty tempdir isolated via GIT_CEILING_DIRECTORIES emits warnings and UNKNOWN status.
         with tempfile.TemporaryDirectory() as tmp:
-            report = md.build_report(Path(tmp), fetch=False, skip_github=True, now=self.now)
+            with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(Path(tmp).resolve().parent)}):
+                report = md.build_report(Path(tmp), fetch=False, skip_github=True, now=self.now)
             rendered = md.render_markdown(report)
             self.assertIn("**Overall Status: `UNKNOWN`**", rendered)
             self.assertTrue(any("origin/master" in w for w in report["warnings"]))
@@ -298,13 +318,30 @@ class MorningDigestTest(unittest.TestCase):
             for i in range(35)
         ]
 
+        changes_req_prs = [
+            {
+                "number": 600 + i,
+                "title": f"Changes requested PR {i}",
+                "createdAt": "2026-12-20T10:00:00Z",
+                "updatedAt": "2026-12-20T12:00:00Z",
+                "url": f"https://example.invalid/pull/{600 + i}",
+                "reviewDecision": "CHANGES_REQUESTED",
+                "labels": {"nodes": []},
+            }
+            for i in range(50)
+        ]
+
         def fake_graphql(query: str, variables: dict[str, object] | None = None) -> dict[str, object]:
             q_var = str((variables or {}).get("q") or "")
             cursor = (variables or {}).get("cursor")
             if "r0_repo:" in query:
                 out: dict[str, object] = {"mdk_o24": {"issueCount": 1}, "mdk_c24": {"issueCount": 2}}
                 for idx in range(len(md.ECOSYSTEM_REPOS)):
-                    out[f"r{idx}_repo"] = {"openIssues": {"totalCount": 5}, "openPrs": {"totalCount": 1, "nodes": []}}
+                    out[f"r{idx}_repo"] = {
+                        "openIssues": {"totalCount": 5},
+                        # Downstream repo 1 has >50 open PRs -> informational note, not warning.
+                        "openPrs": {"totalCount": 55 if idx == 1 else 1, "nodes": []},
+                    }
                     out[f"r{idx}_m24"] = {"issueCount": 0}
                     out[f"r{idx}_m7d"] = {"issueCount": 0}
                     out[f"r{idx}_o7d"] = {"issueCount": 0}
@@ -338,21 +375,27 @@ class MorningDigestTest(unittest.TestCase):
                 }
             if "changesRequested:" in query:
                 return {
-                    "changesRequested": {"issueCount": 0, "nodes": []},
-                    "staleOpen": {"issueCount": 60, "nodes": stale_prs},
+                    "changesRequested": {"issueCount": 60, "nodes": changes_req_prs},
+                    "staleOpen": {"issueCount": 35, "nodes": stale_prs},
                 }
             raise AssertionError(f"unexpected query: {query[:80]}")
 
         warnings: list[str] = []
+        notes: list[str] = []
         with mock.patch.object(md, "_gh_graphql", side_effect=fake_graphql):
-            gh_data = md.collect_github_data(self.now, warnings)
+            gh_data = md.collect_github_data(self.now, warnings, notes=notes)
+
+        self.assertEqual(warnings, [])
+        self.assertTrue(any("sampled most recent 50 PRs" in n for n in notes))
 
         aq = gh_data["action_queue"]
         self.assertEqual(len(aq["active_tracking_issues"]), 10)
         self.assertEqual(len(aq["stale_tracking_issues"]), 25)
         self.assertEqual(len(aq["labeled_items"]), 40)
         self.assertTrue(aq["mdk_attention_truncated"])
-        self.assertEqual(aq["mdk_attention_total"], 60)
+        self.assertEqual(aq["mdk_attention_changes_requested_total"], 60)
+        self.assertEqual(aq["mdk_attention_stale_total"], 35)
+        self.assertEqual(aq["mdk_attention_total"], 85)
 
         rendered = md.render_markdown(
             {
@@ -364,13 +407,16 @@ class MorningDigestTest(unittest.TestCase):
                     "latest_rc": None,
                 },
                 "github": gh_data,
+                "notes": notes,
                 "warnings": warnings,
             }
         )
+        self.assertIn("**Overall Status: `GREEN`**", rendered)
         self.assertIn("showing 15 of 40 matching item(s)", rendered)
-        self.assertIn("showing 10 of 60 matching open PR(s)", rendered)
+        self.assertIn("showing 10 of at least 85 matching open PR(s) (60 changes-requested, 35 stale >48h)", rendered)
         self.assertIn("Untouched >14d (25):", rendered)
         self.assertIn("(+17 more)", rendered)
+        self.assertIn("## Collector Notes", rendered)
 
     def test_invalid_now_cli_exits_2(self) -> None:
         self.assertEqual(md.main(["--now", "not-a-timestamp", "--skip-github"]), 2)

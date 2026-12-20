@@ -553,7 +553,7 @@ def _paginate_search(
     return items, total_count, truncated
 
 
-def collect_github_data(now: datetime, warnings: list[str]) -> dict[str, Any]:
+def collect_github_data(now: datetime, warnings: list[str], notes: list[str] | None = None) -> dict[str, Any]:
     since_24h = (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
     since_7d = (now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
     stale_pr_cutoff_str = (now - timedelta(hours=STALE_PR_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -648,9 +648,11 @@ def collect_github_data(now: datetime, warnings: list[str]) -> dict[str, Any]:
             )
 
     if open_prs_truncated_repos:
-        warnings.append(
-            "downstream open-PR RC-bump scan sampled most recent 50 PRs in: " + ", ".join(open_prs_truncated_repos)
-        )
+        msg = "downstream open-PR RC-bump scan sampled most recent 50 PRs in: " + ", ".join(open_prs_truncated_repos)
+        if notes is not None:
+            notes.append(msg)
+        else:
+            warnings.append(msg)
 
     # Query 2: Paginated MDK merged PRs in last 7d (for tier/revert/LOC/mdk-metrics).
     merged_query = """
@@ -761,6 +763,8 @@ query {{
     attn_data = _gh_graphql(attention_pr_query)
     mdk_attention_prs: list[dict[str, Any]] = []
     mdk_attention_total = 0
+    mdk_attention_cr_total = 0
+    mdk_attention_stale_total = 0
     mdk_attention_truncated = False
     if attn_data is None:
         warnings.append("GitHub MDK attention-PR GraphQL query failed.")
@@ -769,9 +773,11 @@ query {{
         st_block = attn_data.get("staleOpen") or {}
         cr_nodes = [n for n in (cr_block.get("nodes") or []) if isinstance(n, dict) and n.get("number") is not None]
         st_nodes = [n for n in (st_block.get("nodes") or []) if isinstance(n, dict) and n.get("number") is not None]
-        if (isinstance(cr_block.get("issueCount"), int) and cr_block["issueCount"] > len(cr_nodes)) or (
-            isinstance(st_block.get("issueCount"), int) and st_block["issueCount"] > len(st_nodes)
-        ):
+        cr_total = cr_block.get("issueCount") if isinstance(cr_block.get("issueCount"), int) else len(cr_nodes)
+        st_total = st_block.get("issueCount") if isinstance(st_block.get("issueCount"), int) else len(st_nodes)
+        mdk_attention_cr_total = cr_total
+        mdk_attention_stale_total = st_total
+        if cr_total > len(cr_nodes) or st_total > len(st_nodes):
             mdk_attention_truncated = True
 
         seen_pr_nums: dict[int, dict[str, Any]] = {}
@@ -799,7 +805,7 @@ query {{
                     "url": pr.get("url"),
                 }
         mdk_attention_prs = list(seen_pr_nums.values())
-        mdk_attention_total = max(len(mdk_attention_prs), (st_block.get("issueCount") or 0))
+        mdk_attention_total = max(len(mdk_attention_prs), cr_total, st_total)
 
     active_tracking: list[dict[str, Any]] = []
     stale_tracking: list[dict[str, Any]] = []
@@ -826,6 +832,8 @@ query {{
             "labeled_items_truncated": action_items_truncated,
             "mdk_attention_prs": mdk_attention_prs,
             "mdk_attention_total": mdk_attention_total,
+            "mdk_attention_changes_requested_total": mdk_attention_cr_total,
+            "mdk_attention_stale_total": mdk_attention_stale_total,
             "mdk_attention_truncated": mdk_attention_truncated,
             "rc_bump_prs": rc_bump_prs,
             "active_tracking_issues": active_tracking,
@@ -861,11 +869,21 @@ def compute_overall_status(
         reasons.append(f"`origin/canary` is {lag} commit(s) behind `origin/master`")
 
     w24 = (git_meta.get("canary_telemetry") or {}).get("window_24h") or {}
+    total_24h = w24.get("total_runs") or 0
+    green_24h = w24.get("green_runs") or 0
+    failed_24h = max(0, total_24h - green_24h)
     if w24.get("failing_tests"):
         top_test, top_cnt = w24["failing_tests"][0]
         reasons.append(f"Canary 24h failure: `{top_test}` ({top_cnt} run(s))")
+    elif failed_24h > 0:
+        failed_steps = w24.get("failed_steps") or []
+        if failed_steps:
+            top_step, step_cnt = failed_steps[0]
+            reasons.append(f"Canary 24h failure: step `{top_step}` failed in {step_cnt}/{total_24h} run(s)")
+        else:
+            reasons.append(f"Canary 24h failure: {failed_24h}/{total_24h} non-green run(s)")
 
-    if gh_data:
+    if gh_data is not None:
         labeled = (gh_data.get("action_queue") or {}).get("labeled_items") or []
         urgent = [
             item
@@ -877,6 +895,8 @@ def compute_overall_status(
 
     if reasons:
         return "YELLOW", reasons
+    if gh_data is None:
+        return "GREEN", ["tree-state green, canary caught up, no 24h Canary failures (GitHub checks skipped)"]
     return "GREEN", ["tree-state green, canary caught up, no 24h Canary failures or urgent escalations"]
 
 
@@ -1061,7 +1081,14 @@ def render_markdown(report: dict[str, Any]) -> str:
             for pr in shown_p:
                 rs = ", ".join(pr["reasons"])
                 lines.append(f"- [#{pr['number']}]({pr['url']}) ({rs}): {pr['title']}")
-            if attn_total > len(shown_p) or aq.get("mdk_attention_truncated"):
+            if aq.get("mdk_attention_truncated"):
+                cr_tot = aq.get("mdk_attention_changes_requested_total", 0)
+                st_tot = aq.get("mdk_attention_stale_total", 0)
+                lines.append(
+                    f"- *… showing {len(shown_p)} of at least {attn_total} matching open PR(s) "
+                    f"({cr_tot} changes-requested, {st_tot} stale >{STALE_PR_HOURS}h).*"
+                )
+            elif attn_total > len(shown_p):
                 lines.append(f"- *… showing {len(shown_p)} of {attn_total} matching open PR(s).*")
         else:
             lines.append("- None.")
@@ -1085,6 +1112,12 @@ def render_markdown(report: dict[str, Any]) -> str:
                 f"{aq.get('tracking_total', 'many')} open tracking issues.*"
             )
 
+    notes = report.get("notes") or []
+    if notes:
+        lines.extend(["", "## Collector Notes", ""])
+        for n in notes:
+            lines.append(f"- {n}")
+
     if warnings:
         lines.extend(["", "## Collector Warnings", ""])
         for w in warnings:
@@ -1102,14 +1135,16 @@ def build_report(
 ) -> dict[str, Any]:
     now_dt = now.astimezone(timezone.utc) if now else datetime.now(timezone.utc)
     warnings: list[str] = []
+    notes: list[str] = []
     if fetch:
         fetch_git_refs(repo_dir, warnings)
     git_meta = collect_git_metadata(repo_dir, now_dt, warnings)
-    gh_data = None if skip_github else collect_github_data(now_dt, warnings)
+    gh_data = None if skip_github else collect_github_data(now_dt, warnings, notes=notes)
     return {
         "generated_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "git": git_meta,
         "github": gh_data,
+        "notes": notes,
         "warnings": warnings,
     }
 
