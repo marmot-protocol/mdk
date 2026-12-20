@@ -63,8 +63,22 @@ PANIC = re.compile(r"panicked at (\S+?:\d+:\d+):?\s*$")
 RATE_LIMITED = re.compile(r"rate limit|HTTP 429|abuse detection", re.IGNORECASE)
 SERVER_ERROR = re.compile(r"HTTP 5\d\d")
 # Bare-metal Canary logs hold nextest's human-readable output between the
-# canary script's `=== [time] STEP|PASS|FAIL: <step> ===` lines.
-CANARY_STEP = re.compile(r"^=== \[[^\]]*\] (STEP|PASS|FAIL): ")
+# canary script's `=== [time] STEP|PASS|FAIL: <step> ===` lines. Only known
+# bare-metal step names are accepted so arbitrary command output cannot spoof
+# headers or leak local paths into the public feed.
+KNOWN_BARE_METAL_STEPS = frozenset({
+    "fast-ci",
+    "cargo-audit",
+    "wasm-check",
+    "android-check",
+    "workspace-nextest",
+    "simulator-smoke",
+})
+CANARY_STEP = re.compile(r"^=== \[([^\]]*)\] (STEP|PASS|FAIL): (.+?)(?:\s*===)?\s*$")
+BARE_METAL_RUN_ID = re.compile(r"^canary-\d{8}T\d{6}Z-([0-9a-f]{7,40})$")
+STEP_TIME_ONLY = re.compile(r"^(\d{2}):(\d{2}):(\d{2})Z$")
+STEP_ISO_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+MIDNIGHT_ROLLOVER_SECS = 12 * 3600
 # A result line, in the grammar `bisect_agent/classifier.py` documents for the pinned
 # cargo-nextest: long or short status, optional stress counters and progress.
 NEXTEST_RESULT = re.compile(
@@ -181,6 +195,37 @@ def parse_report(data: bytes) -> tuple[list[str], dict[str, Outcome]]:
     return seen, outcomes
 
 
+def _step_timestamp_secs(
+    raw: str, *, anchor_secs: int | None, day_offset: int, format_kind: str | None
+) -> tuple[int | None, int, str | None]:
+    """Parse a bare-metal step timestamp into monotonic seconds, handling UTC midnight rollover."""
+    if STEP_ISO_TIME.fullmatch(raw):
+        if format_kind == "time":
+            return None, day_offset, format_kind
+        try:
+            total = int(parse_time(raw).timestamp())
+        except ValueError:
+            return None, day_offset, format_kind
+        if anchor_secs is not None and total < anchor_secs:
+            return None, day_offset, "iso"
+        return total, day_offset, "iso"
+    match = STEP_TIME_ONLY.fullmatch(raw)
+    if match is None or format_kind == "iso":
+        return None, day_offset, format_kind
+    hours, minutes, seconds = (int(part) for part in match.groups())
+    if hours > 23 or minutes > 59 or seconds > 59:
+        return None, day_offset, format_kind
+    total = day_offset + hours * 3600 + minutes * 60 + seconds
+    if anchor_secs is not None and total < anchor_secs:
+        if anchor_secs - total > MIDNIGHT_ROLLOVER_SECS:
+            day_offset += 86400
+            total += 86400
+        else:
+            # Small backward clock step (e.g. NTP slew): skip rather than adding 86,400s.
+            return None, day_offset, "time"
+    return total, day_offset, "time"
+
+
 def bare_metal_run(run_id: str, created_at: str, log: str) -> dict:
     """Summarize one bare-metal Canary log as the `flake-feed` branch keeps it.
 
@@ -188,17 +233,48 @@ def bare_metal_run(run_id: str, created_at: str, log: str) -> dict:
     flaked, one that never did failed every attempt. `complete` says every
     canary step passed, so the run ran every test; the leaderboard counts such a
     run as seen for every test, since the log keeps no per-test record it could
-    publish compactly.
+    publish compactly. Also extracts compact run health telemetry (`sha`,
+    `duration_secs`, `step_durations`, `failed_step`) from known Canary step
+    headers.
     """
     lines = log.splitlines()
     attempts: dict[str, list[list[str]]] = {}
     passed: set[str] = set()
     steps = {"STEP": 0, "PASS": 0, "FAIL": 0}
+    step_starts: dict[str, int] = {}
+    step_durations: dict[str, int] = {}
+    first_step_ts: int | None = None
+    last_terminal_ts: int | None = None
+    prev_ts: int | None = None
+    day_offset = 0
+    ts_format: str | None = None
+    failed_step: str | None = None
     in_recap = False
     for index, line in enumerate(lines):
         step = CANARY_STEP.match(line)
-        if step is not None:
-            steps[step.group(1)] += 1
+        if step is not None and step.group(3).strip() in KNOWN_BARE_METAL_STEPS:
+            raw_time, kind, step_name = step.group(1).strip(), step.group(2), step.group(3).strip()
+            steps[kind] += 1
+            ts, day_offset, ts_format = _step_timestamp_secs(
+                raw_time, anchor_secs=prev_ts, day_offset=day_offset, format_kind=ts_format
+            )
+            if ts is not None:
+                prev_ts = ts
+            if kind == "STEP":
+                if ts is not None:
+                    if first_step_ts is None:
+                        first_step_ts = ts
+                    step_starts[step_name] = ts
+            else:
+                if ts is not None:
+                    last_terminal_ts = ts
+                    started_at = step_starts.pop(step_name, None)
+                    if started_at is not None and ts >= started_at:
+                        step_durations[step_name] = ts - started_at
+                else:
+                    step_starts.pop(step_name, None)
+                if kind == "FAIL" and failed_step is None:
+                    failed_step = step_name
             in_recap = False
             continue
         if NEXTEST_START.match(line):
@@ -236,7 +312,22 @@ def bare_metal_run(run_id: str, created_at: str, log: str) -> dict:
         outcomes[test] = {"classname": outcome.classname, "name": outcome.name, "flaky": outcome.flaky,
                           "failed": outcome.failed, "samples": outcome.samples}
     complete = steps["STEP"] > 0 and steps["PASS"] == steps["STEP"] and not steps["FAIL"]
-    return {"run_id": run_id, "created_at": created_at, "complete": complete, "outcomes": outcomes}
+    sha_match = BARE_METAL_RUN_ID.fullmatch(run_id)
+    duration_secs = (
+        last_terminal_ts - first_step_ts
+        if not step_starts and first_step_ts is not None and last_terminal_ts is not None and last_terminal_ts >= first_step_ts
+        else None
+    )
+    return {
+        "run_id": run_id,
+        "created_at": created_at,
+        "sha": sha_match.group(1) if sha_match else None,
+        "complete": complete,
+        "duration_secs": duration_secs,
+        "step_durations": step_durations,
+        "failed_step": failed_step,
+        "outcomes": outcomes,
+    }
 
 
 class GitHub:

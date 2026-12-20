@@ -3219,6 +3219,35 @@ class FlakeFeedTests(unittest.TestCase):
                 publish_bare_metal_runs(repo, status, now=self.NOW + 9 * 86400, dry_run=False, sign_commits=False)
             )
 
+    def test_records_run_metrics_and_rust_lines_when_commit_is_present(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            repo, origin = _init_repo(tmp, with_bare_origin=True)
+            assert origin is not None
+            _commit_file(repo, "crates/demo/Cargo.toml", '[package]\nname = "demo"\n', "add crate manifest")
+            _commit_file(repo, "crates/demo/src/lib.rs", "pub fn f() -> u32 {\n    1\n}\n", "add lib")
+            sha = _commit_file(repo, "crates/demo/tests/smoke.rs", "#[test]\nfn ok() {}\n", "add test")
+            short_sha = sha[:9]
+            logs = tmp / "logs"
+            logs.mkdir()
+            log_path = logs / f"canary-20261205T100000Z-{short_sha}.log"
+            log_path.write_text(
+                "=== [10:00:00Z] STEP: fast-ci ===\n=== [10:02:00Z] PASS: fast-ci ===\n",
+                encoding="utf-8",
+            )
+            status = tmp / "canary-status.json"
+            status.write_text(json.dumps({"state": "green", "log": str(log_path)}))
+
+            published = publish_bare_metal_runs(repo, status, now=self.NOW, dry_run=False, sign_commits=False)
+            self.assertEqual(published, {"source": "flake_feed", "result": "published", "runs": 1})
+            run = self._feed(origin)["runs"][0]
+            self.assertEqual(run["sha"], short_sha)
+            self.assertTrue(run["complete"])
+            self.assertEqual(run["duration_secs"], 120)
+            self.assertEqual(run["step_durations"], {"fast-ci": 120})
+            self.assertIsNone(run["failed_step"])
+            self.assertEqual(run["rust_lines"], {"test": 2, "other": 3})
+
 
 if __name__ == "__main__":
     unittest.main()

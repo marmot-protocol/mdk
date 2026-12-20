@@ -16,9 +16,11 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import tarfile
 from typing import Any
 
 from scripts.flake_report import FEED_BRANCH, FEED_PATH, bare_metal_run
+from scripts.rust_line_counts import count_crates
 
 # One day past the leaderboard's seven-day window.
 FEED_DAYS = 8
@@ -89,6 +91,34 @@ def _fetch_feed(repo: Path) -> None:
         raise RuntimeError(f"fetch {FEED_BRANCH} failed")
 
 
+def _rust_lines_for_sha(repo: Path, sha: str | None) -> dict[str, int] | None:
+    """Count total test and non-test Rust lines for `sha` when available in `repo`."""
+    if not sha:
+        return None
+    rev = _git(repo, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}")
+    if rev.returncode != 0:
+        return None
+    commit = rev.stdout.strip()
+    try:
+        counts = count_crates(repo, commit)
+    except (OSError, subprocess.CalledProcessError, tarfile.TarError, ValueError):
+        return None
+    if not counts:
+        return None
+    return {
+        "test": sum(test_lines for test_lines, _ in counts.values()),
+        "other": sum(other_lines for _, other_lines in counts.values()),
+    }
+
+
+def _summarize_run(repo: Path, run_id: str, created_at: str, path: Path) -> dict[str, Any]:
+    summary = bare_metal_run(run_id, created_at, path.read_text(encoding="utf-8", errors="replace"))
+    rust_lines = _rust_lines_for_sha(repo, summary.get("sha"))
+    if rust_lines is not None:
+        summary["rust_lines"] = rust_lines
+    return summary
+
+
 def publish_bare_metal_runs(
     repo: Path,
     status_path: Path,
@@ -115,15 +145,12 @@ def publish_bare_metal_runs(
     _fetch_feed(repo)
     parent, runs = _read_feed(repo)
     known = {run.get("run_id") for run in runs}
-    new = [
-        bare_metal_run(run_id, created_at, path.read_text(encoding="utf-8", errors="replace"))
-        for run_id, created_at, path in logs
-        if run_id not in known
-    ]
-    if not new:
+    pending = [(run_id, created_at, path) for run_id, created_at, path in logs if run_id not in known]
+    if not pending:
         return None
     if dry_run:
-        return {"source": "flake_feed", "result": "dry_run", "runs": len(new)}
+        return {"source": "flake_feed", "result": "dry_run", "runs": len(pending)}
+    new = [_summarize_run(repo, run_id, created_at, path) for run_id, created_at, path in pending]
     kept = sorted((run for run in runs + new if recent(str(run.get("created_at")))), key=lambda run: run["created_at"])
     document = json.dumps({"schema_version": 1, "runs": kept}, separators=(",", ":"), sort_keys=True) + "\n"
     blob = _git(repo, "hash-object", "-w", "--stdin", stdin=document)
