@@ -486,7 +486,16 @@ Merge only in land mode, and only the head that was verified and reviewed.
    ```
 
    Proceed only when `"state"` is `"green"`.
-3. Re-read `gh pr view <pr> --json headRefOid,isDraft,mergeStateStatus,reviewDecision,latestReviews`.
+3. Fetch `origin/master` and repeat the conflict and overlap check right before
+   merging (`git fetch origin master && git merge-tree --write-tree
+   origin/master HEAD` and `git diff --stat "$(git merge-base HEAD
+   origin/master)" origin/master`). When strict up-to-date checks are off,
+   another PR can still touch an overlapping crate or shared build input while
+   this PR awaits CI: if `merge-tree` reports a conflict, or if `origin/master`
+   changed an overlapping crate or shared build input, rebase onto
+   `origin/master` and apply step 3's clean-rebase rule (or redo steps 2 and 3
+   on conflict) before merging.
+4. Re-read `gh pr view <pr> --json headRefOid,isDraft,mergeStateStatus,reviewDecision,latestReviews`.
    `headRefOid` must be the reviewed head, `isDraft` must be `false`, neither
    `reviewDecision` (`REVIEW_REQUIRED` / `CHANGES_REQUESTED`) nor `latestReviews`
    (`state == "CHANGES_REQUESTED"`) may indicate a blocking review, and
@@ -496,7 +505,7 @@ Merge only in land mode, and only the head that was verified and reviewed.
    `BLOCKED` after required checks are green and no `CHANGES_REQUESTED` review
    exists, follow the `BLOCKED` fallback in step 5 (inspect unresolved review
    threads, unsigned commits, or branch/repository rules and stop to report).
-4. Squash-merge right away, pinned to that head; any wait between green and
+5. Squash-merge right away, pinned to that head; any wait between green and
    the merge is time for another PR to land first:
 
    ```sh

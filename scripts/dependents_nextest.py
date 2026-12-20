@@ -29,6 +29,10 @@ ROOT = Path(__file__).resolve().parent.parent
 # Inputs every crate builds from: a change here selects the whole workspace.
 SHARED_INPUTS = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/", "vendor/", ".config/nextest.toml")
 EXCLUDED_PACKAGES = frozenset({"cgka-conformance-simulator"})
+# Crates with no tests of their own: a direct change promotes their immediate
+# reverse dependents into fast-mode nextest so `cargo nextest` runs real tests
+# instead of exiting nonzero with "no tests to run".
+TESTLESS_CRATES = frozenset({"marmot-ffi-runtime", "marmot-uniffi-macros", "workspace-hack"})
 TEST_FILTER = "not (package(wn-cli) & binary(cli))"
 
 
@@ -88,10 +92,13 @@ def _selected_packages(files: list[str], metadata: dict) -> tuple[list[str], lis
     if "marmot-c-bindgen" in rdeps and "marmot-c" in rdeps:
         rdeps["marmot-c-bindgen"].add("marmot-c")
     raw_changed = changed_packages(files, dirs)
-    direct = sorted(raw_changed - EXCLUDED_PACKAGES)
+    direct_set = set(raw_changed)
+    for crate in raw_changed & TESTLESS_CRATES:
+        direct_set |= rdeps.get(crate, set())
+    direct = sorted(direct_set - EXCLUDED_PACKAGES)
     all_affected = sorted(closure(raw_changed, rdeps) - EXCLUDED_PACKAGES)
-    direct_set = set(direct)
-    dependents_only = [name for name in all_affected if name not in direct_set]
+    direct_filtered = set(direct)
+    dependents_only = [name for name in all_affected if name not in direct_filtered]
     return direct, dependents_only, deps
 
 

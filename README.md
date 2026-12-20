@@ -248,7 +248,7 @@ just android-check                                                  # compile-ch
 just tamarin                                                        # formal models
 just flake-report                                                   # rank tests that failed an attempt in recent CI runs
 just flake-stress <package> '<filter>' [count]                      # rerun a filter with no retries to prove a flake fix
-just dependents-nextest [base]                                      # test changed crates and every crate depending on them
+just dependents-nextest [base] [--full]                             # fast: test changed crates + cargo-check dependents (--full tests all dependents)
 just scale-tier [--list | --lane <name> | --dry-run]                # run the bare-metal / weekly scale & process-kill tier
 just test-timing-ratchet                                            # fail when test files gain sleeps or sub-second timeouts
 just workspace-hack                                                 # regenerate the workspace-hack after a dependency or feature change

@@ -84,7 +84,7 @@ allow rules, so a launch does not stall on a prompt.
 | --- | --- |
 | `prepare-round.sh <seat-a> [<seat-b>] --round n [--user-approved \| --arbiter-approved] [--arbiter] [--context file] [--notes file] [--base ref]` | Fetches, finds the merge base, and gives each seat a checkout plus read-only copies of the diff, commit series, checklist, guidelines, context, notes, and prompt. Prints `REVIEW_DIR`, `OUT_DIR`, `BASE`, `HEAD_SHA`, `ROUND`. Refuses a round past 3 without `--arbiter-approved` (round 4 only) or `--user-approved`. Pass `--arbiter` to prepare a Staff Arbiter escalation round (`launch-review.sh` elevates reasoning effort; `check-seat.sh` validates `ARBITER_VERDICT:` lines) |
 | `launch-review.sh <seat> <review-dir> <out-dir>` | Runs one seat with its restriction flags. Review → `<out-dir>/<seat>.md`, stamped with the seat and model; log → `<out-dir>/<seat>.log` |
-| `check-seat.sh <seat> <review-dir> <out-dir> <exit-code>` | Decides one seat: exit 0, a final `VERDICT:` line, and a checkout with no writes |
+| `check-seat.sh <seat> <review-dir> <out-dir> <exit-code>` | Decides one seat: exit 0, a final `VERDICT:` line (or `ARBITER_VERDICT:` in `--arbiter` rounds), and a checkout with no writes |
 | `cleanup-round.sh <review-dir>` | Removes the round's checkouts and inputs |
 
 ## Prepare a round
@@ -228,10 +228,10 @@ Signs of a flawed design or request:
 Before interrupting the human on a non-converging review (when no `AGENTS.md`
 invariant would be weakened), invoke a **Staff Arbiter** through the same
 read-only scripts so every restriction and checkout-write tripwire is enforced.
-Pick 1–2 launchable seat(s) (`codex`, `claude`, `antigravity`, `cursor`, or
-`opencode`) distinct from the author (and, when a third seat is available,
-distinct from the prior reviewers). Put the grouped findings across all rounds
-and your responses in `--notes`, then run:
+Pick 1–2 high-reasoning Arbiter seat(s) (`codex`, `claude`, or `antigravity`)
+distinct from the author (and, when a third seat is available, distinct from
+the prior reviewers). Put the grouped findings across all rounds and your
+responses in `--notes`, then run:
 
 ```sh
 bash /abs/repo/.agents/skills/review-local/scripts/prepare-round.sh <arbiter-seat> [<arbiter-seat-2>] --round <n> --arbiter --context /abs/context.md --notes /abs/arbiter-notes.md

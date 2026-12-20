@@ -95,10 +95,17 @@ if [[ $arbiter_mode -eq 0 && $round -gt $round_limit && $user_approved -eq 0 ]];
 fi
 
 for seat in "${seats[@]}"; do
-  case "$seat" in
-    codex | claude | antigravity | cursor | opencode) ;;
-    *) echo "unknown seat: $seat (want codex, claude, antigravity, cursor or opencode)" >&2; exit 2 ;;
-  esac
+  if [[ $arbiter_mode -eq 1 ]]; then
+    case "$seat" in
+      codex | claude | antigravity) ;;
+      *) echo "unsupported --arbiter seat: $seat (want high-reasoning seat: codex, claude or antigravity)" >&2; exit 2 ;;
+    esac
+  else
+    case "$seat" in
+      codex | claude | antigravity | cursor | opencode) ;;
+      *) echo "unknown seat: $seat (want codex, claude, antigravity, cursor or opencode)" >&2; exit 2 ;;
+    esac
+  fi
 done
 if [[ ${#seats[@]} -eq 2 && "${seats[0]}" == "${seats[1]}" ]]; then
   echo "the two seats must differ" >&2

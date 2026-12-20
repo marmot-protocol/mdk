@@ -297,6 +297,22 @@ class DependentsNextestTests(unittest.TestCase):
         self.assertEqual(len(packages(shared_cmds[0])), 8)
         self.assertEqual(len(shared_cmds), 2)
 
+    def test_fast_mode_promotes_immediate_dependents_for_testless_crates(self):
+        graph = metadata({
+            "marmot-uniffi-macros": ("crates/marmot-uniffi-macros", []),
+            "marmot-ffi-runtime": ("crates/marmot-ffi-runtime", []),
+            "marmot-uniffi": ("crates/marmot-uniffi", ["marmot-uniffi-macros"]),
+            "marmot-c": ("crates/marmot-c", ["marmot-ffi-runtime", "marmot-uniffi"]),
+        })
+        macro_cmds = nextest_commands(["crates/marmot-uniffi-macros/src/lib.rs"], graph, FEATURES, full=False)
+        self.assertEqual(packages(macro_cmds[0]), ["marmot-uniffi", "marmot-uniffi-macros"])
+        macro_checks = dependents_nextest.check_commands(["crates/marmot-uniffi-macros/src/lib.rs"], graph, FEATURES, full=False)
+        self.assertEqual(packages(macro_checks[0]), ["marmot-c"])
+
+        ffi_cmds = nextest_commands(["crates/marmot-ffi-runtime/src/lib.rs"], graph, FEATURES, full=False)
+        self.assertEqual(packages(ffi_cmds[0]), ["marmot-c", "marmot-ffi-runtime"])
+        self.assertEqual(dependents_nextest.check_commands(["crates/marmot-ffi-runtime/src/lib.rs"], graph, FEATURES, full=False), [])
+
     def test_main_propagates_failed_reverse_dependent_check(self):
         events: list[str] = []
 
