@@ -8,11 +8,15 @@ use super::*;
 use cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID;
 
 fn app(dir: &tempfile::TempDir, config: MarmotAppConfig) -> MarmotApp {
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()))
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    MarmotApp::with_relays_and_account_home_and_config(
+        dir.path(),
+        vec!["wss://relay.example".to_owned()],
+        home,
+        config,
+    )
+    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()))
 }
 
 /// The default configuration operates `0x0020` (#3973), so a device
@@ -121,7 +125,9 @@ async fn a_deployment_blossom_endpoint_lets_phase_2_take_the_tree_by_reference()
         );
         let client = app.client("alice").await.unwrap();
         assert_eq!(
-            client.runtime.reinit_phase2_tree_by_reference(),
+            client
+                .runtime
+                .has_deployment_ratchet_tree_upload_endpoints(),
             by_reference,
             "{endpoints:?}, loopback allowed: {allow_loopback}"
         );

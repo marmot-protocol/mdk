@@ -282,6 +282,35 @@ impl<S: StorageProvider> Engine<S> {
         }
     }
 
+    /// Largest encoded `SiblingWelcome` payload staged for `commit_id` in
+    /// `group_id`, or `None` when no `StagedSiblingWelcome` rows exist for that
+    /// commit.
+    pub fn staged_sibling_welcome_max_bytes(
+        &self,
+        group_id: &GroupId,
+        commit_id: &MessageId,
+    ) -> Result<Option<usize>, EngineError> {
+        let mut max_bytes: Option<usize> = None;
+        for record in
+            self.storage
+                .list_messages_in_states(group_id, &[MessageState::Sent], EpochId(0))?
+        {
+            let Ok(payload) = StoredMessagePayload::decode(&record.payload) else {
+                continue;
+            };
+            if let StoredMessagePayload::StagedSiblingWelcome {
+                welcome,
+                origin_commit_id,
+                ..
+            } = payload
+                && &origin_commit_id == commit_id
+            {
+                max_bytes = Some(max_bytes.map_or(welcome.len(), |prev| prev.max(welcome.len())));
+            }
+        }
+        Ok(max_bytes)
+    }
+
     /// Refuse now a same-account Add whose siblings a direct send would
     /// refuse now. Run before it is queued, so the sender is answered at
     /// once with nothing written; the drain checks a queued one again when

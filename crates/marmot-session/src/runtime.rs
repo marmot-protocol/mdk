@@ -114,6 +114,8 @@ mod maintenance_due;
 pub use maintenance_due::MaintenanceDue;
 mod own_slot;
 pub use own_slot::{ForeignSlotOutcome, ForeignSlotPublication};
+mod ratchet_tree_delivery;
+pub use ratchet_tree_delivery::{InlineWelcomeDecision, QUEUED_RATCHET_TREE_UPLOAD_MAX_ATTEMPTS};
 mod reinit_auto_upgrade;
 pub use reinit_auto_upgrade::{ReInitAutoUpgradeTiers, reinit_upgrade_target};
 mod private_key_packages;
@@ -1080,14 +1082,20 @@ pub struct AccountDeviceRuntime<A, R = StaticTransportRouting, K = NoopKeyPackag
     /// from the engine's settled tombstones when the runtime is built, then
     /// set by a group settling `Reinitialized` or a Phase 2 or read failing.
     reinit_phase2_owed: bool,
-    /// Whether the host completes owed Phase 2s itself, choosing how each
-    /// delivers its ratchet tree (`set_reinit_phase2_by_host`), so
-    /// maintenance leaves them to it. Off by default.
-    reinit_phase2_by_host: bool,
-    /// Whether that host can put a Phase 2 ratchet tree on Blossom for every
-    /// group (`set_reinit_phase2_tree_by_reference`), which an automatic
-    /// `ReInit` counts on before it commits Phase 1. Off by default.
-    reinit_phase2_tree_by_reference: bool,
+    /// Optional host-supplied uploader for out-of-band encrypted ratchet-tree
+    /// blobs (`0xF2E1`). When present, all Welcome producers (founding create,
+    /// direct & engine-queued invites, `ReInit` Phase 2, and
+    /// `AddOwnAccountDevices`) share one Policy A tree-delivery coordinator.
+    ratchet_tree_uploader: Option<Arc<dyn cgka_traits::RatchetTreeBlobUploader>>,
+    /// Active inline-Welcome threshold in bytes (defaults to
+    /// [`cgka_traits::RATCHET_TREE_INLINE_THRESHOLD_BYTES`] = 64 KiB).
+    ratchet_tree_inline_threshold_bytes: usize,
+    /// In-memory (per-process) Blossom upload retry backoff & attempt count
+    /// for drained `Invite` / `AddOwnAccountDevices` commits whose upload
+    /// failed without explicit relay admission for inline fallback. Resets on
+    /// restart so a relaunched client recovers immediately if Blossom returns.
+    queued_ratchet_tree_upload_backoff:
+        HashMap<cgka_traits::MessageId, ratchet_tree_delivery::QueuedRatchetTreeUploadBackoff>,
     /// Secondary maintenance writes must not discard committed session effects.
     /// Keep their group-scoped reconciliation owned until a quiet retry succeeds.
     pending_leaf_reconciliations: HashMap<GroupId, Option<Timestamp>>,
@@ -1226,8 +1234,9 @@ where
             post_quantum_upgrade_hold: None,
             reinit_offers_owed: HashMap::new(),
             reinit_phase2_owed,
-            reinit_phase2_by_host: false,
-            reinit_phase2_tree_by_reference: false,
+            ratchet_tree_uploader: None,
+            ratchet_tree_inline_threshold_bytes: cgka_traits::RATCHET_TREE_INLINE_THRESHOLD_BYTES,
+            queued_ratchet_tree_upload_backoff: HashMap::new(),
             pending_leaf_reconciliations: HashMap::new(),
             detached_welcome_adapter: None,
             prepared_welcome_tasks: Vec::new(),
@@ -5840,7 +5849,22 @@ where
         let session_effects = self
             .send_session_intent(intent, context, origin, ratchet_tree_mode)
             .await?;
-        let reference_probe_welcomes = if let Some(group_id) = invite_group_id.as_ref()
+        // Register any newly staged ExternalReference commit in `sealing_commits`
+        // BEFORE awaiting probe Welcome sealing so dropping this future while
+        // the signer is pending still recovers cleanly via maintenance.
+        if session_effects.queued.is_empty()
+            && ratchet_tree_mode
+                == cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::ExternalReference
+            && let Some(pending) = session_effects.publish.iter().find_map(|work| match work {
+                PublishWork::GroupEvolution { pending, .. }
+                | PublishWork::GroupCreated { pending, .. } => Some(*pending),
+                _ => None,
+            })
+        {
+            self.note_sealing_commit(pending);
+        }
+        let reference_probe_welcomes = if session_effects.queued.is_empty()
+            && let Some(group_id) = invite_group_id.as_ref()
             && ratchet_tree_mode
                 == cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::ExternalReference
         {
@@ -6129,15 +6153,15 @@ where
         mut effects: SessionEffects,
         ratchet_tree_mode: OutboundRatchetTreeMode,
     ) -> AccountResult<PreparedSessionSend> {
+        if !effects.queued.is_empty() {
+            return Ok(PreparedSessionSend::Queued(effects));
+        }
         let pending = effects.publish.iter().find_map(|work| match work {
             PublishWork::GroupEvolution { pending, .. }
             | PublishWork::GroupCreated { pending, .. } => Some(*pending),
             _ => None,
         });
         let Some(pending) = pending else {
-            if !effects.queued.is_empty() {
-                return Ok(PreparedSessionSend::Queued(effects));
-            }
             return Err(cgka_traits::EngineError::Backend(
                 "prepared send contained neither a pending MLS evolution nor a queued intent"
                     .into(),
@@ -6147,6 +6171,7 @@ where
         let raw_welcomes = take_deferred_welcomes(&mut effects);
         let (welcomes, stored_raw_welcomes) =
             if ratchet_tree_mode == OutboundRatchetTreeMode::ExternalReference {
+                self.note_sealing_commit(pending);
                 (Vec::new(), raw_welcomes)
             } else {
                 let sealed = match self.seal_commit_welcomes(pending, &raw_welcomes).await {
@@ -6425,8 +6450,11 @@ where
         // MLS confirmation. Foreground sends already use that same boundary.
         // Inspect the remaining durable state, including newer fanouts skipped
         // behind the oldest retry, so an unresolved publication stays a barrier.
-        let queued_intents_blocked = blocked_groups.contains(group_id)
-            && self.queued_outbound_intents_blocked_by_fanouts(group_id)?;
+        let queued_intents_blocked = (blocked_groups.contains(group_id)
+            && self.queued_outbound_intents_blocked_by_fanouts(group_id)?)
+            || self
+                .queued_ratchet_tree_upload_retry_delay_ms(group_id)?
+                .is_some();
         // Required publication barriers must not prevent inbound convergence
         // from settling, even while the corresponding relay is unavailable.
         let effects = if queued_intents_blocked {
@@ -8518,6 +8546,20 @@ where
             return Ok(());
         }
 
+        let (commit, welcomes, pending) = match self
+            .maybe_upgrade_drained_queued_intent_to_external(
+                commit, welcomes, pending, output, queue,
+            )
+            .await?
+        {
+            ratchet_tree_delivery::DrainedQueuedInviteAction::Continue {
+                commit,
+                welcomes,
+                pending,
+            } => (commit, welcomes, pending),
+            ratchet_tree_delivery::DrainedQueuedInviteAction::Handled => return Ok(()),
+        };
+
         // External-reference Welcomes defer sealing until Commit confirmation
         // so `available_until` starts at Welcome release (`R8`).
         let is_external_ref = match self.session.pending_group_id(pending).and_then(|gid| {
@@ -9410,6 +9452,7 @@ where
         for pending in self.sealing_commits.clone() {
             match self.rollback_sealing_commit(pending).await {
                 Ok(effects) => {
+                    self.note_ratchet_tree_custody_changed();
                     batch
                         .output
                         .pending

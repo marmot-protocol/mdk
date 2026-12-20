@@ -1,0 +1,831 @@
+// Unified Policy A ratchet-tree delivery tests in `marmot-session`:
+// - Unsettled `ExternalReference` Invite queueing cleanly when a due
+//   `SelfRemove` auto-commit triggers during admission.
+// - Async cancellation recovery when a drained Invite's Blossom upload future
+//   is dropped mid-flight (`sealing_commits` -> `settle_dropped_seals`).
+// - Bounded exponential backoff and `ratchet_tree_blob_upload_failed`
+//   retirement when Blossom stays unreachable for a drained queued Invite.
+
+mod ratchet_tree_delivery_tests {
+    use super::*;
+    use cgka_traits::ratchet_tree_reference::{
+        OutboundRatchetTreeMode, RATCHET_TREE_REFERENCE_EXTENSION_TYPE, RatchetTreeBlobUploadError,
+        RatchetTreeBlobUploader, RatchetTreeLocator,
+    };
+    use marmot_session::{PreparedSessionSend, QUEUED_RATCHET_TREE_UPLOAD_MAX_ATTEMPTS};
+
+    const RTD_RELAY: &str = "wss://rtd.example";
+    const RTD_BLOSSOM: &str = "https://blossom.rtd.example";
+    const RTD_START_SECS: u64 = 1_700_000_000;
+
+    type RtdRuntime =
+        AccountDeviceRuntime<RecordingAdapter, StaticTransportRouting, RecordingKeyPackages>;
+
+    enum UploadBehavior {
+        Succeed,
+        Fail,
+        StallOnce {
+            started: Arc<tokio::sync::Notify>,
+            stalled: AtomicBool,
+        },
+    }
+
+    struct ScriptedRatchetTreeUploader {
+        endpoints: Vec<String>,
+        attempts: AtomicUsize,
+        custody_notes: AtomicUsize,
+        behavior: Mutex<UploadBehavior>,
+    }
+
+    impl ScriptedRatchetTreeUploader {
+        fn new(behavior: UploadBehavior) -> Arc<Self> {
+            Arc::new(Self {
+                endpoints: vec![RTD_BLOSSOM.to_owned()],
+                attempts: AtomicUsize::new(0),
+                custody_notes: AtomicUsize::new(0),
+                behavior: Mutex::new(behavior),
+            })
+        }
+
+        fn set_behavior(&self, behavior: UploadBehavior) {
+            *self.behavior.lock().unwrap() = behavior;
+        }
+
+        fn attempts(&self) -> usize {
+            self.attempts.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl RatchetTreeBlobUploader for ScriptedRatchetTreeUploader {
+        fn deployment_upload_endpoints(&self) -> Vec<String> {
+            self.endpoints.clone()
+        }
+
+        fn upload_endpoint_allowed(&self, _endpoint: &str) -> bool {
+            true
+        }
+
+        async fn upload_blob(
+            &self,
+            server: &str,
+            _payload: &[u8],
+            blob_sha256: &[u8; 32],
+            _upload_secret_key: &[u8; 32],
+        ) -> Result<RatchetTreeLocator, RatchetTreeBlobUploadError> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            let action = {
+                let guard = self.behavior.lock().unwrap();
+                match &*guard {
+                    UploadBehavior::Succeed => Ok(None),
+                    UploadBehavior::Fail => Err(RatchetTreeBlobUploadError::new("blossom down")),
+                    UploadBehavior::StallOnce { started, stalled } => {
+                        if !stalled.swap(true, Ordering::SeqCst) {
+                            Ok(Some(Arc::clone(started)))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                }
+            };
+            match action {
+                Ok(Some(started)) => {
+                    started.notify_one();
+                    std::future::pending::<()>().await;
+                    RatchetTreeLocator::canonical_blossom_v1(server, blob_sha256)
+                        .map_err(RatchetTreeBlobUploadError::new)
+                }
+                Ok(None) => RatchetTreeLocator::canonical_blossom_v1(server, blob_sha256)
+                    .map_err(RatchetTreeBlobUploadError::new),
+                Err(err) => Err(err),
+            }
+        }
+
+        fn note_custody_changed(&self) {
+            self.custody_notes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn rtd_session_config(
+        path: impl Into<std::path::PathBuf>,
+        key: &SqlCipherKey,
+        account: &[u8],
+        clock: Arc<cgka_engine::convergence_clock::ManualConvergenceClock>,
+    ) -> SessionConfig {
+        let mut registry = selfremove_registry();
+        registry.register(
+            Feature("ratchet-tree-reference"),
+            CapabilityRequirement {
+                requires: Capability::Extension(RATCHET_TREE_REFERENCE_EXTENSION_TYPE),
+                level: RequirementLevel::Optional,
+                description: "external ratchet tree reference",
+            },
+        );
+        SessionConfig::new(
+            path,
+            duplicate_test_key(key),
+            pad32(account),
+            Box::new(MockPeeler),
+            Arc::new(MockSealer),
+        )
+        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
+            keys: deterministic_nostr_keys(account),
+        }))
+        .protocol_profile(ProtocolProfile::Current)
+        .feature_registry(registry)
+        .convergence_clock_for_test(clock)
+    }
+
+    async fn deliver_group_msg(
+        runtime: &mut RtdRuntime,
+        group_id: &GroupId,
+        message: TransportMessage,
+    ) {
+        runtime
+            .ingest_delivery(&TransportDelivery {
+                account_id: runtime.session().self_id(),
+                group_id_hint: Some(group_id.clone()),
+                message,
+                received_at: Timestamp(unix_now()),
+                source: TransportDeliverySource {
+                    transport: TransportSource("rtd-test".into()),
+                    plane: TransportDeliveryPlane::Group,
+                    endpoint: Some(TransportEndpoint(RTD_RELAY.into())),
+                    subscription_id: None,
+                    wire: None,
+                },
+            })
+            .await
+            .unwrap();
+    }
+
+    struct RtdFixture {
+        _dir: tempfile::TempDir,
+        group_id: GroupId,
+        alice: RtdRuntime,
+        alice_adapter: RecordingAdapter,
+        alice_clock: Arc<cgka_engine::convergence_clock::ManualConvergenceClock>,
+        alice_wall: Arc<TestWallClock>,
+        bob: RtdRuntime,
+        bob_adapter: RecordingAdapter,
+        carol_kp: cgka_traits::engine::KeyPackage,
+        uploader: Arc<ScriptedRatchetTreeUploader>,
+    }
+
+    impl RtdFixture {
+        async fn setup(tag: &str, behavior: UploadBehavior) -> Self {
+            let dir = relaxed_storage_dir().unwrap();
+            let key = raw_test_key(tag);
+            let relay = TransportEndpoint(RTD_RELAY.into());
+
+            let make_clock = || {
+                Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
+                    0,
+                    unix_now() * 1_000,
+                ))
+            };
+            let alice_clock = make_clock();
+            let bob_clock = make_clock();
+            let carol_clock = make_clock();
+
+            let alice_wall = Arc::new(TestWallClock::new(RTD_START_SECS));
+            let bob_wall = Arc::new(TestWallClock::new(RTD_START_SECS));
+            let alice_mono = Arc::new(TestMonotonicClock::default());
+            let bob_mono = Arc::new(TestMonotonicClock::default());
+
+            let alice_name = format!("{tag}-alice");
+            let bob_name = format!("{tag}-bob");
+            let carol_name = format!("{tag}-carol");
+
+            let mut alice_session = AccountDeviceSession::open(rtd_session_config(
+                dir.path().join("alice.db"),
+                &key,
+                alice_name.as_bytes(),
+                Arc::clone(&alice_clock),
+            ))
+            .unwrap();
+            let mut bob_session = AccountDeviceSession::open(rtd_session_config(
+                dir.path().join("bob.db"),
+                &key,
+                bob_name.as_bytes(),
+                Arc::clone(&bob_clock),
+            ))
+            .unwrap();
+            let mut carol_session = AccountDeviceSession::open(rtd_session_config(
+                dir.path().join("carol.db"),
+                &key,
+                carol_name.as_bytes(),
+                Arc::clone(&carol_clock),
+            ))
+            .unwrap();
+
+            let bob_id = bob_session.self_id();
+            let carol_id = carol_session.self_id();
+            let bob_kp = bob_session.fresh_key_package().await.unwrap();
+            let carol_kp = carol_session.fresh_key_package().await.unwrap();
+
+            let welcome = welcome_for_key_package_with_admins(
+                &mut alice_session,
+                &bob_id,
+                bob_kp,
+                &format!("{tag}-group"),
+                Vec::new(),
+                Vec::new(),
+            )
+            .await;
+            let joined = bob_session.ingest(welcome).await.unwrap();
+            let group_id = joined_group(&joined);
+
+            let alice_adapter = RecordingAdapter::default();
+            let bob_adapter = RecordingAdapter::default();
+            let uploader = ScriptedRatchetTreeUploader::new(behavior);
+
+            let alice_routing = StaticTransportRouting::new(vec![relay.clone()])
+                .required_acks(1)
+                .with_group_route(
+                    group_id.clone(),
+                    group_id.as_slice().to_vec(),
+                    vec![relay.clone()],
+                )
+                .with_inbox_route(bob_id.clone(), vec![relay.clone()])
+                .with_inbox_route(carol_id.clone(), vec![relay.clone()]);
+            let mut alice = AccountDeviceRuntime::new(
+                alice_session,
+                alice_adapter.clone(),
+                alice_routing,
+                RecordingKeyPackages::default(),
+            )
+            .with_maintenance_sources(
+                alice_wall.clone(),
+                alice_mono.clone(),
+                Arc::new(cgka_engine::OsEntropy),
+            )
+            .with_ratchet_tree_uploader(Arc::clone(&uploader) as Arc<dyn RatchetTreeBlobUploader>);
+
+            let bob_routing = StaticTransportRouting::new(vec![relay.clone()])
+                .required_acks(1)
+                .with_group_route(
+                    group_id.clone(),
+                    group_id.as_slice().to_vec(),
+                    vec![relay.clone()],
+                );
+            let bob = AccountDeviceRuntime::new(
+                bob_session,
+                bob_adapter.clone(),
+                bob_routing,
+                RecordingKeyPackages::default(),
+            )
+            .with_maintenance_sources(bob_wall, bob_mono, Arc::new(cgka_engine::OsEntropy));
+
+            // Force every Welcome over the Policy A threshold (1 byte) so the
+            // session coordinator always routes through Blossom.
+            alice.set_ratchet_tree_inline_threshold_bytes(1);
+
+            Self {
+                _dir: dir,
+                group_id,
+                alice,
+                alice_adapter,
+                alice_clock,
+                alice_wall,
+                bob,
+                bob_adapter,
+                carol_kp,
+                uploader,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_external_invite_queues_cleanly_when_self_remove_auto_commit_is_due() {
+        let mut f = RtdFixture::setup("self-remove-due", UploadBehavior::Succeed).await;
+
+        // Bob (non-admin) leaves, producing a SelfRemove proposal.
+        f.bob
+            .send(SendIntent::Leave {
+                group_id: f.group_id.clone(),
+            })
+            .await
+            .unwrap();
+        let proposal = f
+            .bob_adapter
+            .publishes()
+            .into_iter()
+            .last()
+            .expect("Bob SelfRemove proposal")
+            .message;
+        deliver_group_msg(&mut f.alice, &f.group_id, proposal).await;
+
+        let delay_ms = f
+            .alice
+            .scheduled_self_remove_auto_commit_delay_ms(&f.group_id)
+            .unwrap()
+            .expect("SelfRemove auto-commit must be scheduled");
+        // Advance Alice's convergence clock so the SelfRemove auto-commit becomes
+        // due right when the Invite runs `admit_outbound_send`.
+        f.alice_clock.advance_ms(delay_ms.saturating_add(1_000));
+
+        let endpoints = f.alice.ratchet_tree_upload_endpoints(Some(&f.group_id));
+        let prepared = f
+            .alice
+            .confirm_host_change_without_publish_with_ratchet_tree_mode_and_audit_context(
+                SendIntent::Invite {
+                    group_id: f.group_id.clone(),
+                    key_packages: vec![f.carol_kp.clone()],
+                    initial_admins: vec![],
+                },
+                OutboundRatchetTreeMode::ExternalReference,
+                &endpoints,
+                marmot_forensics::AuditEventContext::default(),
+            )
+            .await
+            .expect("ExternalReference Invite must queue cleanly when SelfRemove is due");
+
+        let PreparedSessionSend::Queued(session_effects) = prepared else {
+            panic!("expected PreparedSessionSend::Queued while due SelfRemove auto-commit stages");
+        };
+        assert!(
+            f.alice.has_queued_outbound_intents(&f.group_id).unwrap(),
+            "Carol's Invite must be retained in queued_outbound_intents"
+        );
+        assert_eq!(
+            f.uploader.attempts(),
+            0,
+            "queued Invite must not upload to Blossom before drain"
+        );
+
+        // Publishing the returned effects publishes & confirms the due SelfRemove commit.
+        f.alice
+            .publish_prepared_session_effects_with_audit_context(
+                session_effects,
+                marmot_forensics::AuditEventContext::default(),
+            )
+            .await
+            .unwrap();
+
+        // Advance convergence so Carol's queued Invite drains and upgrades to Blossom.
+        f.alice_clock.advance_ms(60_000);
+        f.alice.advance_convergence(&f.group_id).await.unwrap();
+        assert!(
+            !f.alice.has_queued_outbound_intents(&f.group_id).unwrap(),
+            "queued Invite should drain and confirm after SelfRemove settles"
+        );
+        assert_eq!(
+            f.uploader.attempts(),
+            1,
+            "drained Invite must upload its ratchet tree to Blossom"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_drained_invite_upload_recovers_via_maintenance_and_retries() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let mut f = RtdFixture::setup(
+            "cancel-upload",
+            UploadBehavior::StallOnce {
+                started: Arc::clone(&started),
+                stalled: AtomicBool::new(false),
+            },
+        )
+        .await;
+
+        // Bob's SelfUpdate opens a convergence settlement window on Alice.
+        f.bob
+            .send(SendIntent::SelfUpdate {
+                group_id: f.group_id.clone(),
+            })
+            .await
+            .unwrap();
+        let update = f
+            .bob_adapter
+            .publishes()
+            .into_iter()
+            .last()
+            .expect("Bob SelfUpdate")
+            .message;
+        deliver_group_msg(&mut f.alice, &f.group_id, update).await;
+
+        // Queue Carol's Invite while unsettled.
+        let endpoints = f.alice.ratchet_tree_upload_endpoints(Some(&f.group_id));
+        let prepared = f
+            .alice
+            .confirm_host_change_without_publish_with_ratchet_tree_mode_and_audit_context(
+                SendIntent::Invite {
+                    group_id: f.group_id.clone(),
+                    key_packages: vec![f.carol_kp.clone()],
+                    initial_admins: vec![],
+                },
+                OutboundRatchetTreeMode::ExternalReference,
+                &endpoints,
+                marmot_forensics::AuditEventContext::default(),
+            )
+            .await
+            .unwrap();
+        let PreparedSessionSend::Queued(session_effects) = prepared else {
+            panic!("expected PreparedSessionSend::Queued");
+        };
+        f.alice
+            .publish_prepared_session_effects_with_audit_context(
+                session_effects,
+                marmot_forensics::AuditEventContext::default(),
+            )
+            .await
+            .unwrap();
+
+        // Advance past settlement quiescence and drop `advance_convergence`
+        // while the replacement ExternalReference commit is awaiting Blossom PUT.
+        f.alice_clock.advance_ms(60_000);
+        {
+            let drain = f.alice.advance_convergence(&f.group_id);
+            tokio::pin!(drain);
+            tokio::select! {
+                _ = &mut drain => panic!("stalled uploader should never resolve before cancellation"),
+                _ = started.notified() => {}
+            }
+        }
+
+        assert!(
+            matches!(
+                f.alice.epoch_state(&f.group_id),
+                Some(cgka_traits::EpochState::PendingPublish(_))
+            ),
+            "dropped upload future leaves replacement commit in PendingPublish"
+        );
+        assert!(
+            f.alice
+                .session()
+                .outbound_fanouts_for_group(&f.group_id)
+                .unwrap()
+                .is_empty(),
+            "cancelled upload must not have persisted an outbound fanout"
+        );
+        assert!(
+            f.alice.maintenance_due(&[]).unwrap().retry_while_owed,
+            "dropped upload commit must keep maintenance immediately due via sealing_commits"
+        );
+
+        // Maintenance rolls back the stranded PendingPublish and restores Stable.
+        let recovered = f.alice.run_due_maintenance().await.unwrap();
+        assert!(
+            recovered
+                .pending
+                .iter()
+                .any(|res| matches!(res, marmot_session::PendingResolution::RolledBack { .. })),
+            "maintenance must roll back the dropped upload commit"
+        );
+        assert!(
+            matches!(
+                f.alice.epoch_state(&f.group_id),
+                Some(cgka_traits::EpochState::Stable { .. })
+            ),
+            "group must return to Stable after maintenance rollback"
+        );
+        assert!(
+            f.alice.has_queued_outbound_intents(&f.group_id).unwrap(),
+            "queued Invite must remain retained for retry after cancellation rollback"
+        );
+
+        // Subsequent drain succeeds cleanly once Blossom responds.
+        f.uploader.set_behavior(UploadBehavior::Succeed);
+        f.alice.advance_convergence(&f.group_id).await.unwrap();
+        assert!(
+            !f.alice.has_queued_outbound_intents(&f.group_id).unwrap(),
+            "queued Invite must drain and confirm on retry"
+        );
+        assert_eq!(f.uploader.attempts(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_drained_invite_upload_backs_off_and_retires_after_max_attempts() {
+        let mut f = RtdFixture::setup("upload-backoff", UploadBehavior::Fail).await;
+
+        // Bob's SelfUpdate opens a settlement window on Alice.
+        f.bob
+            .send(SendIntent::SelfUpdate {
+                group_id: f.group_id.clone(),
+            })
+            .await
+            .unwrap();
+        let update = f
+            .bob_adapter
+            .publishes()
+            .into_iter()
+            .last()
+            .expect("Bob SelfUpdate")
+            .message;
+        deliver_group_msg(&mut f.alice, &f.group_id, update).await;
+
+        // Queue Carol's Invite and then queue an AppMessage behind it.
+        let endpoints = f.alice.ratchet_tree_upload_endpoints(Some(&f.group_id));
+        let prepared = f
+            .alice
+            .confirm_host_change_without_publish_with_ratchet_tree_mode_and_audit_context(
+                SendIntent::Invite {
+                    group_id: f.group_id.clone(),
+                    key_packages: vec![f.carol_kp.clone()],
+                    initial_admins: vec![],
+                },
+                OutboundRatchetTreeMode::ExternalReference,
+                &endpoints,
+                marmot_forensics::AuditEventContext::default(),
+            )
+            .await
+            .unwrap();
+        let PreparedSessionSend::Queued(session_effects) = prepared else {
+            panic!("expected queued Invite");
+        };
+        f.alice
+            .publish_prepared_session_effects_with_audit_context(
+                session_effects,
+                marmot_forensics::AuditEventContext::default(),
+            )
+            .await
+            .unwrap();
+
+        let app_payload = app_payload_for(
+            &hex::encode(f.alice.session().self_id().as_slice()),
+            b"queued behind invite",
+        );
+        f.alice
+            .send(SendIntent::AppMessage {
+                group_id: f.group_id.clone(),
+                payload: app_payload,
+                expected_epoch: None,
+                only_to_members: None,
+            })
+            .await
+            .unwrap();
+
+        // Settle convergence window.
+        f.alice_clock.advance_ms(60_000);
+
+        // Attempt 1 fails upload -> rolls back and arms >= 5s backoff.
+        let publishes_before = f.alice_adapter.publishes().len();
+        f.alice.advance_convergence(&f.group_id).await.unwrap();
+        assert_eq!(f.uploader.attempts(), 1);
+        assert_eq!(
+            f.alice_adapter.publishes().len(),
+            publishes_before,
+            "unknown-limit relay must not receive an inline fallback commit"
+        );
+        let delay_1 = f
+            .alice
+            .queued_ratchet_tree_upload_retry_delay_ms(&f.group_id)
+            .unwrap()
+            .expect("backoff delay must be armed after failed Blossom upload");
+        assert!(
+            delay_1 >= 5_000,
+            "first backoff delay should be >= 5000ms, got {delay_1}ms"
+        );
+
+        // Calling advance_convergence repeatedly inside the backoff window
+        // must send ZERO additional Blossom PUTs.
+        for _ in 0..3 {
+            f.alice.advance_convergence(&f.group_id).await.unwrap();
+        }
+        assert_eq!(
+            f.uploader.attempts(),
+            1,
+            "repeated drains inside backoff window must not spam Blossom PUTs"
+        );
+
+        // Advance wall clock past each backoff window through attempts 2..MAX.
+        let mut now_secs = RTD_START_SECS;
+        let mut retired_reason: Option<String> = None;
+        for expected_attempt in 2..=QUEUED_RATCHET_TREE_UPLOAD_MAX_ATTEMPTS {
+            let delay_ms = f
+                .alice
+                .queued_ratchet_tree_upload_retry_delay_ms(&f.group_id)
+                .unwrap()
+                .expect("backoff delay must stay armed before retirement");
+            now_secs = now_secs.saturating_add(delay_ms.div_ceil(1_000).saturating_add(1));
+            f.alice_wall.set(now_secs);
+            let effects = f.alice.advance_convergence(&f.group_id).await.unwrap();
+            assert_eq!(f.uploader.attempts(), expected_attempt as usize);
+            for event in &effects.events {
+                if let GroupEvent::QueuedIntentRefused { reason, .. } = event {
+                    retired_reason = Some(reason.clone());
+                }
+            }
+        }
+
+        assert_eq!(
+            retired_reason.as_deref(),
+            Some("ratchet_tree_blob_upload_failed"),
+            "exhausting upload retries must retire the queued Invite with ratchet_tree_blob_upload_failed"
+        );
+        assert_eq!(
+            f.alice
+                .queued_ratchet_tree_upload_retry_delay_ms(&f.group_id)
+                .unwrap(),
+            None,
+            "backoff entry must clear upon retirement"
+        );
+
+        // Follow-up AppMessage behind the retired Invite now drains and publishes!
+        f.alice.advance_convergence(&f.group_id).await.unwrap();
+        assert!(
+            !f.alice.has_queued_outbound_intents(&f.group_id).unwrap(),
+            "queued AppMessage behind retired Invite must drain cleanly"
+        );
+        assert!(
+            f.alice_adapter.publishes().len() > publishes_before,
+            "follow-up AppMessage must publish once the blocked Invite is retired"
+        );
+    }
+
+    struct StallOnceSealer {
+        started: Arc<tokio::sync::Notify>,
+        armed: AtomicBool,
+    }
+
+    #[async_trait]
+    impl InboxSealer for StallOnceSealer {
+        async fn unseal(&self, msg: &TransportMessage) -> Result<PeeledMessage, PeelerError> {
+            MockSealer.unseal(msg).await
+        }
+
+        async fn seal_welcome(
+            &self,
+            welcome: &OutboundWelcome,
+        ) -> Result<TransportMessage, PeelerError> {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.started.notify_one();
+                std::future::pending::<()>().await;
+            }
+            MockSealer.seal_welcome(welcome).await
+        }
+
+        async fn seal_welcome_with_pow(
+            &self,
+            welcome: &OutboundWelcome,
+            pow_difficulty: u8,
+        ) -> Result<TransportMessage, PeelerError> {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.started.notify_one();
+                std::future::pending::<()>().await;
+            }
+            MockSealer.seal_welcome_with_pow(welcome, pow_difficulty).await
+        }
+
+        async fn seal_group_recovery(
+            &self,
+            message: &cgka_traits::GroupRecoveryMessage,
+            recipient: &MemberId,
+        ) -> Result<TransportMessage, PeelerError> {
+            MockSealer.seal_group_recovery(message, recipient).await
+        }
+
+        fn sealed_welcome_len(&self, welcome: &OutboundWelcome) -> usize {
+            MockSealer.sealed_welcome_len(welcome)
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_direct_external_invite_probe_recovers_via_maintenance() {
+        let dir = relaxed_storage_dir().unwrap();
+        let key = raw_test_key("cancel-probe-seal");
+        let relay = TransportEndpoint(RTD_RELAY.into());
+        let make_clock = || {
+            Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
+                0,
+                unix_now() * 1_000,
+            ))
+        };
+        let alice_clock = make_clock();
+        let bob_clock = make_clock();
+        let carol_clock = make_clock();
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let sealer = Arc::new(StallOnceSealer {
+            started: Arc::clone(&started),
+            armed: AtomicBool::new(false),
+        });
+
+        let mut registry = selfremove_registry();
+        registry.register(
+            Feature("ratchet-tree-reference"),
+            CapabilityRequirement {
+                requires: Capability::Extension(RATCHET_TREE_REFERENCE_EXTENSION_TYPE),
+                level: RequirementLevel::Optional,
+                description: "external ratchet tree reference",
+            },
+        );
+        let alice_cfg = SessionConfig::new(
+            dir.path().join("alice.db"),
+            duplicate_test_key(&key),
+            pad32(b"cancel-probe-alice"),
+            Box::new(MockPeeler),
+            Arc::clone(&sealer) as Arc<dyn InboxSealer>,
+        )
+        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
+            keys: deterministic_nostr_keys(b"cancel-probe-alice"),
+        }))
+        .protocol_profile(ProtocolProfile::Current)
+        .feature_registry(registry)
+        .convergence_clock_for_test(alice_clock.clone());
+
+        let mut alice_session = AccountDeviceSession::open(alice_cfg).unwrap();
+        let mut bob_session = AccountDeviceSession::open(rtd_session_config(
+            dir.path().join("bob.db"),
+            &key,
+            b"cancel-probe-bob",
+            bob_clock,
+        ))
+        .unwrap();
+        let mut carol_session = AccountDeviceSession::open(rtd_session_config(
+            dir.path().join("carol.db"),
+            &key,
+            b"cancel-probe-carol",
+            carol_clock,
+        ))
+        .unwrap();
+
+        let bob_id = bob_session.self_id();
+        let carol_id = carol_session.self_id();
+        let bob_kp = bob_session.fresh_key_package().await.unwrap();
+        let carol_kp = carol_session.fresh_key_package().await.unwrap();
+
+        let welcome = welcome_for_key_package_with_admins(
+            &mut alice_session,
+            &bob_id,
+            bob_kp,
+            "cancel-probe-group",
+            Vec::new(),
+            Vec::new(),
+        )
+        .await;
+        let joined = bob_session.ingest(welcome).await.unwrap();
+        let group_id = joined_group(&joined);
+
+        let uploader = ScriptedRatchetTreeUploader::new(UploadBehavior::Succeed);
+        let alice_routing = StaticTransportRouting::new(vec![relay.clone()])
+            .required_acks(1)
+            .with_group_route(
+                group_id.clone(),
+                group_id.as_slice().to_vec(),
+                vec![relay.clone()],
+            )
+            .with_inbox_route(bob_id, vec![relay.clone()])
+            .with_inbox_route(carol_id, vec![relay.clone()]);
+        let mut alice = AccountDeviceRuntime::new(
+            alice_session,
+            RecordingAdapter::default(),
+            alice_routing,
+            RecordingKeyPackages::default(),
+        )
+        .with_ratchet_tree_uploader(uploader as Arc<dyn RatchetTreeBlobUploader>);
+        alice.set_ratchet_tree_inline_threshold_bytes(1);
+
+        // Arm the sealer so `seal_reference_invite_size_probes` stalls right
+        // after `send_session_intent` stages the ExternalReference commit.
+        sealer.armed.store(true, Ordering::SeqCst);
+        let endpoints = alice.ratchet_tree_upload_endpoints(Some(&group_id));
+        {
+            let prepare = alice
+                .confirm_host_change_without_publish_with_ratchet_tree_mode_and_audit_context(
+                    SendIntent::Invite {
+                        group_id: group_id.clone(),
+                        key_packages: vec![carol_kp],
+                        initial_admins: vec![],
+                    },
+                    OutboundRatchetTreeMode::ExternalReference,
+                    &endpoints,
+                    marmot_forensics::AuditEventContext::default(),
+                );
+            tokio::pin!(prepare);
+            tokio::select! {
+                _ = &mut prepare => panic!("stalled probe sealer should not resolve before drop"),
+                _ = started.notified() => {}
+            }
+        }
+
+        assert!(
+            matches!(
+                alice.epoch_state(&group_id),
+                Some(cgka_traits::EpochState::PendingPublish(_))
+            ),
+            "dropped probe future leaves ExternalReference commit in PendingPublish"
+        );
+        assert!(
+            alice.maintenance_due(&[]).unwrap().retry_while_owed,
+            "sealing_commits registration before probe await must keep maintenance due"
+        );
+
+        let recovered = alice.run_due_maintenance().await.unwrap();
+        assert!(
+            recovered
+                .pending
+                .iter()
+                .any(|res| matches!(res, marmot_session::PendingResolution::RolledBack { .. })),
+            "maintenance must roll back the dropped probe commit"
+        );
+        assert!(
+            matches!(
+                alice.epoch_state(&group_id),
+                Some(cgka_traits::EpochState::Stable { .. })
+            ),
+            "group must return to Stable after maintenance rollback"
+        );
+    }
+}

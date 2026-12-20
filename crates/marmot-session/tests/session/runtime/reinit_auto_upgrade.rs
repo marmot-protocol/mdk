@@ -744,14 +744,13 @@ mod reinit_auto_upgrade {
         }
     }
 
-    /// A host that completes Phase 2 itself (mdk#4191) takes none while
-    /// maintenance is paused, and the Phase 2 stays owed for resume.
+    /// Maintenance does not take owed Phase 2s while paused, and the Phase 2
+    /// stays owed for resume.
     #[tokio::test]
     async fn a_host_takes_no_owed_phase2_while_maintenance_is_paused() {
         let (mut fixture, _, _) = settled_direct_message().await;
         let group_id = fixture.group_id.clone();
         let runtime = &mut fixture.alice.runtime;
-        runtime.set_reinit_phase2_by_host(true);
         runtime.pause_maintenance();
         assert!(runtime.take_owed_reinit_phase2().is_empty());
         runtime.resume_maintenance();
@@ -1382,16 +1381,43 @@ mod reinit_auto_upgrade {
             let commit_due = commit_countdown(&mut fixture).await.due_at;
 
             // Every Welcome is over Bob's inbox relay's limit.
+            struct TestUploader {
+                endpoints: Vec<String>,
+            }
+            #[async_trait::async_trait]
+            impl cgka_traits::RatchetTreeBlobUploader for TestUploader {
+                fn deployment_upload_endpoints(&self) -> Vec<String> {
+                    self.endpoints.clone()
+                }
+                fn upload_endpoint_allowed(&self, _raw_endpoint: &str) -> bool {
+                    true
+                }
+                async fn upload_blob(
+                    &self,
+                    server: &str,
+                    _payload: &[u8],
+                    blob_sha256: &[u8; 32],
+                    _upload_secret_key: &[u8; 32],
+                ) -> Result<
+                    cgka_traits::RatchetTreeLocator,
+                    cgka_traits::RatchetTreeBlobUploadError,
+                > {
+                    cgka_traits::RatchetTreeLocator::canonical_blossom_v1(server, blob_sha256)
+                        .map_err(|_| cgka_traits::RatchetTreeBlobUploadError::new("invalid_url"))
+                }
+            }
             let relay = TransportEndpoint(REINIT_RELAY.into());
             fixture
                 .alice
                 .adapter
                 .refuse_welcomes_as_too_large(vec![relay.clone()]);
-            fixture.alice.runtime.set_reinit_phase2_by_host(true);
-            fixture
-                .alice
-                .runtime
-                .set_reinit_phase2_tree_by_reference(tree_by_reference);
+            fixture.alice.runtime.set_ratchet_tree_uploader(
+                tree_by_reference.then(|| {
+                    Arc::new(TestUploader {
+                        endpoints: vec!["https://blossom.example".to_owned()],
+                    }) as Arc<dyn cgka_traits::RatchetTreeBlobUploader>
+                }),
+            );
             fixture.run_at(commit_due.0).await;
             let maintenance = fixture
                 .alice
@@ -1441,10 +1467,11 @@ mod reinit_auto_upgrade {
                 let inline = largest(&measured.inline.welcomes);
                 let referenced = largest(&measured.by_reference.expect("Bob takes references"));
                 assert!(referenced < inline, "{referenced} < {inline}");
-                fixture
-                    .alice
-                    .runtime
-                    .set_reinit_phase2_tree_by_reference(true);
+                fixture.alice.runtime.set_ratchet_tree_uploader(Some(Arc::new(
+                    TestUploader {
+                        endpoints: vec!["https://blossom.example".to_owned()],
+                    },
+                )));
                 fixture
                     .alice
                     .adapter

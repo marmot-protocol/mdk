@@ -1827,6 +1827,7 @@ async fn inline_join(
 async fn external_tree_rejoin_confirm_and_trusted_removal_retry() {
     let blossom = TestBlossomServer::start();
     let (_dir, relay, app, [alice_acc, bob_acc]) = loopback_accounts(&[&blossom], ["alice", "bob"]);
+    let app = app.with_ratchet_tree_inline_threshold_for_test(usize::MAX);
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let bob_kp1 = published_key_package(&mut bob, &relay).await;
@@ -2011,6 +2012,7 @@ async fn trusted_removal_commit_retries_rejoin_via_blossom() {
     // claim (mdk#4224).
     let inviters_host = TestBlossomServer::start();
     let (_dir, relay, app, [_, bob_acc]) = loopback_accounts(&[&blossom], ["alice", "bob"]);
+    let app = app.with_ratchet_tree_inline_threshold_for_test(usize::MAX);
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let _bob_kp1 = published_key_package(&mut bob, &relay).await;

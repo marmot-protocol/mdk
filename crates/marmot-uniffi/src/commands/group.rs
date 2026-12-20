@@ -2651,13 +2651,14 @@ mod tests {
             )
             .await
             .expect_err("legacy invite_members must refuse mixed-limit invite atomically");
-        // The inline Welcome does not fit Tiny's inbox, so the invite tries
-        // a referenced tree; that smaller Welcome does not fit either.
+        // The inline Welcome does not fit Tiny's inbox; without an external
+        // Blossom server in this offline fixture, the oversized inline Welcome
+        // is refused atomically.
         assert!(matches!(
             legacy_err,
             MarmotKitError::EventTooLarge {
                 artifact: OversizedArtifactFfi::Welcome,
-                size_class: EventSizeClassFfi::Under64Kib,
+                ..
             }
         ));
         assert!(
@@ -2674,7 +2675,7 @@ mod tests {
 
         // 2. Durable plan binding `invite_members_with_plan` returns the plan,
         // adds bob and carol (with carol as admin), and records tiny's typed
-        // `EventTooLarge { Welcome, Under64Kib }` refusal.
+        // `EventTooLarge { Welcome, From64To128Kib }` refusal.
         let with_plan = kit
             .invite_members_with_plan(
                 alice_hex.clone(),
@@ -2699,7 +2700,7 @@ mod tests {
             AppInvitePlanMemberStatusFfi::Failed {
                 failure: AppInvitePlanMemberFailureFfi::EventTooLarge {
                     artifact: OversizedArtifactFfi::Welcome,
-                    size_class: EventSizeClassFfi::Under64Kib,
+                    size_class: EventSizeClassFfi::From64To128Kib,
                 },
             }
         );

@@ -900,6 +900,10 @@ mod pq_suite_selection {
             "a new PQ chat requires Encrypted Media v2"
         );
         deliver_to(&mut bob_c, &relay).await;
+        assert_eq!(
+            bob_c.drive_ratchet_tree_fetches_for_test().await.unwrap(),
+            1
+        );
         bob_c.accept_group_invite(&gid).unwrap();
         assert_suite(&bob_c, &gid, PQ_128_ID);
 

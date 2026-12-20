@@ -2708,6 +2708,62 @@ impl dyn EventSizeLimits + '_ {
         });
         (!fits_one).then(|| EventSizeClass::of_bytes(event_len))
     }
+
+    /// Whether every eligible (non-`welcome_ineligible`) reachable endpoint of
+    /// `target` explicitly advertises room for `(event_len, content_len)`.
+    ///
+    /// Returns `false` when no eligible endpoint exists or when any eligible
+    /// endpoint has an unknown `max_event_bytes` limit (`None`), or rejects
+    /// `event_len` or `content_len`. Used to gate inline fallback after a
+    /// transient Blossom upload failure so oversized Welcomes never fall back
+    /// silently onto unknown-limit relays.
+    pub fn welcome_inline_explicitly_admitted(
+        &self,
+        event_len: usize,
+        content_len: usize,
+        target: &TransportPublishTarget,
+    ) -> bool {
+        let endpoints = self.publish_endpoints(target);
+        let mut saw_eligible = false;
+        for endpoint in &endpoints {
+            if self.welcome_ineligible(endpoint) {
+                continue;
+            }
+            saw_eligible = true;
+            let fits_event = self
+                .max_event_bytes(endpoint)
+                .is_some_and(|limit| event_len <= limit);
+            let fits_content = self
+                .max_content_bytes(endpoint)
+                .is_none_or(|limit| content_len <= limit);
+            if !fits_event || !fits_content {
+                return false;
+            }
+        }
+        saw_eligible
+    }
+
+    /// Whether every reachable endpoint of a group `target` explicitly
+    /// advertises room for `(event_len, content_len)` (used for sibling
+    /// Welcomes delivered as group messages on the device group).
+    pub fn group_inline_explicitly_admitted(
+        &self,
+        event_len: usize,
+        content_len: usize,
+        target: &TransportPublishTarget,
+    ) -> bool {
+        let endpoints = self.publish_endpoints(target);
+        if endpoints.is_empty() {
+            return false;
+        }
+        endpoints.iter().all(|endpoint| {
+            self.max_event_bytes(endpoint)
+                .is_some_and(|limit| event_len <= limit)
+                && self
+                    .max_content_bytes(endpoint)
+                    .is_none_or(|limit| content_len <= limit)
+        })
+    }
 }
 
 /// [`EventSizeLimits`] that knows no limit.
@@ -5075,5 +5131,50 @@ mod tests {
             ),
             None
         );
+
+        // Explicit inline admission requires every eligible relay to explicitly
+        // advertise room (unknown relays and tight content caps return false;
+        // auth-required ineligible relays do not block or satisfy admission).
+        let big_explicit = MapLimits {
+            limits: [
+                ("wss://big.example".to_owned(), Some(2_097_152)),
+                ("wss://content-capped.example".to_owned(), Some(2_097_152)),
+                ("wss://unknown.example".to_owned(), None),
+                ("wss://auth-big.example".to_owned(), Some(2_097_152)),
+            ]
+            .into_iter()
+            .collect(),
+            content_limits: [("wss://content-capped.example".to_owned(), Some(65_536))]
+                .into_iter()
+                .collect(),
+            ineligible: ["wss://auth-big.example".to_owned()].into_iter().collect(),
+        };
+        let dyn_big: &dyn EventSizeLimits = &big_explicit;
+        assert!(dyn_big.welcome_inline_explicitly_admitted(
+            100_000,
+            99_000,
+            &target(&["wss://big.example"]),
+        ));
+        assert!(dyn_big.welcome_inline_explicitly_admitted(
+            100_000,
+            99_000,
+            &target(&["wss://big.example", "wss://auth-big.example"]),
+        ));
+        assert!(!dyn_big.welcome_inline_explicitly_admitted(
+            100_000,
+            99_000,
+            &target(&["wss://big.example", "wss://unknown.example"]),
+        ));
+        assert!(!dyn_big.welcome_inline_explicitly_admitted(
+            100_000,
+            99_000,
+            &target(&["wss://big.example", "wss://content-capped.example"]),
+        ));
+        assert!(!dyn_big.welcome_inline_explicitly_admitted(
+            100_000,
+            99_000,
+            &target(&["wss://auth-big.example"]),
+        ));
+        assert!(!dyn_big.welcome_inline_explicitly_admitted(100_000, 99_000, &target(&[])));
     }
 }

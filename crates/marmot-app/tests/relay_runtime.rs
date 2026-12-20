@@ -1413,7 +1413,7 @@ async fn mock_blossom() -> MockBlossom {
                             .await
                             .insert(encrypted_hash.clone(), body.clone());
                         let descriptor = serde_json::json!({
-                            "url": format!("{server_url}/{encrypted_hash}.bin"),
+                            "url": format!("{server_url}/{encrypted_hash}"),
                             "sha256": encrypted_hash,
                             "size": body.len(),
                             "type": "application/octet-stream",
@@ -9004,7 +9004,9 @@ async fn relay_app_runtime_projects_typed_reactions_and_deletes() {
 
     let mut alice = app.client("alice").await.unwrap();
     let group_id = create_client_group(&mut alice, "updates", &["bob"]).await;
-    bob.sync().await.unwrap();
+    drop(bob);
+    app.sync_account("bob").await.unwrap().unwrap();
+    let mut bob = app.client("bob").await.unwrap();
 
     let sent = alice
         .send(&group_id, b"message with lifecycle")
@@ -9620,7 +9622,9 @@ async fn encrypted_media_upload_sends_ciphertext_and_download_decrypts_plaintext
 
     let mut alice = app.client("alice").await.unwrap();
     let group_id = create_client_group(&mut alice, "media", &["bob"]).await;
-    bob.sync().await.unwrap();
+    drop(bob);
+    app.sync_account("bob").await.unwrap().unwrap();
+    let mut bob = app.client("bob").await.unwrap();
     let group_state = alice.group_mls_state(&group_id).unwrap();
     assert!(
         group_state
@@ -9875,7 +9879,9 @@ async fn retained_media_rehydrates_a_retired_current_epoch_before_the_group_adva
     let mut alice = app.client("alice").await.unwrap();
     let group_id = create_client_group(&mut alice, "retired media epoch", &["bob"]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
-    bob.sync().await.unwrap();
+    drop(bob);
+    app.sync_account("bob").await.unwrap().unwrap();
+    let mut bob = app.client("bob").await.unwrap();
     // Keep automatic wall-clock pruning out of this regression: relay sync
     // may take longer than a short retention window, including for the later
     // message that must remain retained across the commit.
@@ -10441,7 +10447,9 @@ async fn upload_media_errors_when_policy_has_no_blossom_endpoint() {
 
     let mut alice = app.client("alice").await.unwrap();
     let group_id = create_client_group(&mut alice, "non-blossom media", &["bob"]).await;
-    bob.sync().await.unwrap();
+    drop(bob);
+    app.sync_account("bob").await.unwrap().unwrap();
+    let _bob = app.client("bob").await.unwrap();
 
     // Replace the default Blossom policy with one that serves only a non-Blossom
     // locator kind. `replace_encrypted_media_blob_endpoints` derives

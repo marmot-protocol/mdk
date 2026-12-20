@@ -643,7 +643,9 @@ impl From<TransportAdapterError> for AppError {
 
 impl From<AccountError> for AppError {
     fn from(error: AccountError) -> Self {
-        if is_external_signer_rejection(&error) {
+        if matches!(error, AccountError::RatchetTreeBlobUploadFailed) {
+            Self::RatchetTreeBlobUploadFailed
+        } else if is_external_signer_rejection(&error) {
             Self::ExternalSignerRejected
         } else {
             let wrapped = Self::Account(error);
