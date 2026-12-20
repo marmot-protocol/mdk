@@ -31,6 +31,7 @@ use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, Requ
 use cgka_traits::engine::{
     CgkaEngine, CreateGroupRequest, OutboundWelcome, SealedWelcome, SendIntent, SendResult,
 };
+use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::error::PeelerError;
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::group_context::GroupContextSnapshot;
@@ -496,18 +497,28 @@ impl TransportPeeler for MockPeeler {
     }
 }
 
+fn client_builder(
+    identity: &[u8],
+    storage: SqliteAccountStorage,
+) -> EngineBuilder<SqliteAccountStorage> {
+    EngineBuilder::new(storage)
+        .identity(pad32(identity))
+        .account_identity_proof_signer(proof_signer(identity))
+        .peeler(Box::new(MockPeeler))
+}
+
 fn build_client_with_components(
     identity: &[u8],
     components: impl IntoIterator<Item = u16>,
 ) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .legacy_compatibility_profile()
-        .identity(pad32(identity))
-        .account_identity_proof_signer(proof_signer(identity))
-        .supported_app_components(components)
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .expect("build engine")
+    client_builder(
+        identity,
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+    )
+    .legacy_compatibility_profile()
+    .supported_app_components(components)
+    .build()
+    .expect("build engine")
 }
 
 fn selfremove_registry() -> FeatureRegistry {
@@ -524,24 +535,19 @@ fn selfremove_registry() -> FeatureRegistry {
 }
 
 fn build_client(identity: &[u8], registry: FeatureRegistry) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .legacy_compatibility_profile()
-        .identity(pad32(identity))
-        .account_identity_proof_signer(proof_signer(identity))
-        .feature_registry(registry)
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .expect("build engine")
+    build_client_on_storage(
+        identity,
+        registry,
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+    )
 }
 
 fn build_current_client(identity: &[u8]) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(pad32(identity))
-        .account_identity_proof_signer(proof_signer(identity))
-        .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .expect("build current-profile engine")
+    build_profile_client_on_storage(
+        identity,
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+        ProtocolProfile::Current,
+    )
 }
 
 fn build_profile_client_on_storage(
@@ -549,17 +555,22 @@ fn build_profile_client_on_storage(
     storage: SqliteAccountStorage,
     profile: ProtocolProfile,
 ) -> Engine<SqliteAccountStorage> {
-    let builder = EngineBuilder::new(storage)
-        .identity(pad32(identity))
-        .account_identity_proof_signer(proof_signer(identity))
-        .protocol_profile(profile)
-        .peeler(Box::new(MockPeeler));
-    let builder = if profile == ProtocolProfile::Legacy {
+    profile_builder(identity, storage, profile)
+        .build()
+        .expect("build profile engine")
+}
+
+fn profile_builder(
+    identity: &[u8],
+    storage: SqliteAccountStorage,
+    profile: ProtocolProfile,
+) -> EngineBuilder<SqliteAccountStorage> {
+    let builder = client_builder(identity, storage).protocol_profile(profile);
+    if profile == ProtocolProfile::Legacy {
         builder.legacy_compatibility_profile()
     } else {
         builder
-    };
-    builder.build().expect("build profile engine")
+    }
 }
 
 fn build_client_on_storage(
@@ -567,12 +578,9 @@ fn build_client_on_storage(
     registry: FeatureRegistry,
     storage: SqliteAccountStorage,
 ) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
+    client_builder(identity, storage)
         .legacy_compatibility_profile()
-        .identity(pad32(identity))
-        .account_identity_proof_signer(proof_signer(identity))
         .feature_registry(registry)
-        .peeler(Box::new(MockPeeler))
         .build()
         .expect("build engine")
 }
@@ -590,6 +598,85 @@ fn app_payload_for(engine: &Engine<SqliteAccountStorage>, payload: impl AsRef<[u
     .expect("test app event encodes")
 }
 
+pub(super) fn group_request(
+    name: &str,
+    members: Vec<cgka_traits::engine::KeyPackage>,
+) -> CreateGroupRequest {
+    CreateGroupRequest {
+        name: name.into(),
+        description: String::new(),
+        members,
+        required_features: vec![],
+        app_components: vec![],
+        initial_admins: vec![],
+    }
+}
+
+pub(super) fn stage_legacy_group(
+    creator: &mut Engine<SqliteAccountStorage>,
+    request: CreateGroupRequest,
+) -> (GroupId, PendingStateRef, Vec<OutboundWelcome>) {
+    let (id, result) = creator.create_group(request).unwrap();
+    let SendResult::GroupCreated { pending, welcomes } = result else {
+        panic!("expected GroupCreated, got {result:?}");
+    };
+    (id, pending, welcomes)
+}
+
+pub(super) fn publish_legacy_group(
+    creator: &mut Engine<SqliteAccountStorage>,
+    request: CreateGroupRequest,
+) -> (GroupId, Vec<TransportMessage>) {
+    let (id, pending, welcomes) = stage_legacy_group(creator, request);
+    let sealed = seal_and_bind(creator, &welcomes);
+    creator.confirm_published(pending).unwrap();
+    (id, sealed)
+}
+
+pub(super) fn found_group(
+    creator: &mut Engine<SqliteAccountStorage>,
+    request: CreateGroupRequest,
+) -> (GroupId, Vec<TransportMessage>) {
+    let (id, result) = creator.create_group(request).unwrap();
+    let SendResult::FoundingGroupCreated { welcomes } = result else {
+        panic!("expected FoundingGroupCreated, got {result:?}");
+    };
+    (id, seal_and_bind(creator, &welcomes))
+}
+
+fn stage_invite(
+    creator: &mut Engine<SqliteAccountStorage>,
+    group_id: GroupId,
+    key_packages: Vec<cgka_traits::engine::KeyPackage>,
+) -> (TransportMessage, PendingStateRef, Vec<TransportMessage>) {
+    let result = creator
+        .send(SendIntent::Invite {
+            group_id,
+            key_packages,
+            initial_admins: vec![],
+        })
+        .unwrap();
+    let SendResult::GroupEvolution {
+        msg,
+        pending,
+        welcomes,
+    } = result
+    else {
+        panic!("expected invite commit, got {result:?}");
+    };
+    (msg, pending, seal_and_bind(creator, &welcomes))
+}
+
+pub(super) fn publish_invite(
+    creator: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    key_packages: Vec<cgka_traits::engine::KeyPackage>,
+) -> (TransportMessage, Vec<TransportMessage>) {
+    let (commit, pending, welcomes) = stage_invite(creator, group_id.clone(), key_packages);
+    creator.confirm_published(pending).unwrap();
+    (commit, welcomes)
+}
+
 #[test]
 fn create_group_rejects_invitee_keypackage_with_non_secp256k1_identity() {
     // A peer with a non-conformant client sends a KeyPackage whose credential
@@ -601,14 +688,7 @@ fn create_group_rejects_invitee_keypackage_with_non_secp256k1_identity() {
     let bad_kp = key_package_with_raw_identity(&bad_identity);
 
     let err = alice
-        .create_group(CreateGroupRequest {
-            name: "bad-invitee".into(),
-            description: "".into(),
-            members: vec![bad_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("bad-invitee", vec![bad_kp]))
         .expect_err("create_group must reject the malformed invitee");
     assert!(
         matches!(err, EngineError::InvalidCredentialIdentity(_)),
@@ -623,14 +703,7 @@ fn create_group_rejects_invitee_keypackage_with_short_identity() {
     let bad_kp = key_package_with_raw_identity(b"bob");
 
     let err = alice
-        .create_group(CreateGroupRequest {
-            name: "short-invitee".into(),
-            description: "".into(),
-            members: vec![bad_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("short-invitee", vec![bad_kp]))
         .expect_err("create_group must reject the short invitee identity");
     assert!(
         matches!(err, EngineError::InvalidCredentialIdentity(_)),
@@ -647,27 +720,15 @@ fn create_group_with_three_members_happy_path() {
     let bob_kp = bob.fresh_key_package().expect("bob kp");
     let carol_kp = carol.fresh_key_package().expect("carol kp");
 
-    let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "test".into(),
+    let (group_id, _, welcomes) = stage_legacy_group(
+        &mut alice,
+        CreateGroupRequest {
             description: "integration smoke".into(),
-            members: vec![bob_kp, carol_kp],
             required_features: vec![Feature("self-remove")],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .expect("create_group");
-
-    // Sanity on SendResult shape.
-    match &result {
-        SendResult::GroupCreated {
-            welcomes,
-            pending: _,
-        } => {
-            assert_eq!(welcomes.len(), 2, "one welcome per invitee");
-        }
-        _ => panic!("expected GroupEvolution"),
-    }
+            ..group_request("test", vec![bob_kp, carol_kp])
+        },
+    );
+    assert_eq!(welcomes.len(), 2, "one welcome per invitee");
 
     // Alice is at epoch 1 and sees 3 members.
     assert_eq!(alice.epoch(&group_id).unwrap().0, 1);
@@ -675,12 +736,10 @@ fn create_group_with_three_members_happy_path() {
     assert_eq!(members.len(), 3);
 
     // Every welcome is addressed (envelope discriminator populated).
-    if let SendResult::GroupCreated { welcomes, .. } = result {
-        for w in seal_and_bind(&mut alice, &welcomes) {
-            match w.envelope {
-                TransportEnvelope::Welcome { .. } => {}
-                _ => panic!("welcome envelope"),
-            }
+    for w in seal_and_bind(&mut alice, &welcomes) {
+        match w.envelope {
+            TransportEnvelope::Welcome { .. } => {}
+            _ => panic!("welcome envelope"),
         }
     }
 }
@@ -699,12 +758,8 @@ fn create_group_rejects_uninvited_initial_admin() {
 
     let err = alice
         .create_group(CreateGroupRequest {
-            name: "phantom-admin".into(),
-            description: "".into(),
-            members: vec![bob_kp], // bob invited; mallory NOT a member
-            required_features: vec![],
-            app_components: vec![],
             initial_admins: vec![mallory.self_id()],
+            ..group_request("phantom-admin", vec![bob_kp])
         })
         .expect_err("an uninvited initial admin must be rejected");
     // The refusal names the phantom admin rather than landing in
@@ -729,12 +784,8 @@ fn create_group_rejects_off_curve_initial_admin() {
 
     let err = alice
         .create_group(CreateGroupRequest {
-            name: "off-curve-admin".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
             initial_admins: vec![MemberId::new(vec![0xFF; 32])],
+            ..group_request("off-curve-admin", vec![bob_kp])
         })
         .expect_err("an off-curve 32-byte admin identity must be rejected");
     assert!(
@@ -752,12 +803,8 @@ fn create_group_accepts_invited_initial_admin() {
 
     let (group_id, _result) = alice
         .create_group(CreateGroupRequest {
-            name: "co-admin".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
             initial_admins: vec![bob.self_id()],
+            ..group_request("co-admin", vec![bob_kp])
         })
         .expect("an invited co-admin is accepted");
     assert_eq!(alice.members(&group_id).unwrap().len(), 2);
@@ -781,14 +828,7 @@ fn create_group_rejects_invitee_missing_mandatory_component() {
     let bob_kp = bob.fresh_key_package().unwrap();
 
     let err = alice
-        .create_group(CreateGroupRequest {
-            name: "missing-mandatory".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("missing-mandatory", vec![bob_kp]))
         .expect_err("an invitee missing a mandatory component must be rejected");
     assert!(
         matches!(err, EngineError::MissingRequiredCapabilities { ref required, .. }
@@ -831,14 +871,7 @@ fn invite_path_validates_proof_against_key_package_ciphersuite() {
         key_package_with_account_identity_proof_for_ciphersuite(b"bob-own-suite", alternate_suite);
 
     let error = alice
-        .create_group(CreateGroupRequest {
-            name: "own-suite-proof".into(),
-            description: "".into(),
-            members: vec![kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("own-suite-proof", vec![kp]))
         .expect_err("the alternate-suite KeyPackage must be rejected at ciphersuite admission");
 
     assert!(
@@ -952,31 +985,26 @@ fn current_group_persists_profile_and_rejects_legacy_key_packages() {
         .into_iter()
         .chain([GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID])
         .collect::<Vec<_>>();
-    let mut alice = EngineBuilder::new(storage.clone())
-        .identity(pad32(b"alice-current-group"))
-        .account_identity_proof_signer(proof_signer(b"alice-current-group"))
+    let mut alice = client_builder(b"alice-current-group", storage.clone())
         .supported_app_components(current_components.clone())
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
         .build()
         .unwrap();
-    let mut bob = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(pad32(b"bob-current-group"))
-        .account_identity_proof_signer(proof_signer(b"bob-current-group"))
-        .supported_app_components(current_components)
-        .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let mut bob = client_builder(
+        b"bob-current-group",
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+    )
+    .supported_app_components(current_components)
+    .protocol_profile(ProtocolProfile::Current)
+    .build()
+    .unwrap();
     let mut legacy_carol = build_client(b"carol-legacy-group", FeatureRegistry::new());
     let bob_kp = bob.fresh_key_package().unwrap();
 
-    let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "current".into(),
+    let (group_id, mut welcomes) = found_group(
+        &mut alice,
+        CreateGroupRequest {
             description: "strict profile".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
             app_components: vec![AppComponentData {
                 component_id: GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
                 data: encode_encrypted_media_policy_v2(
@@ -987,15 +1015,10 @@ fn current_group_persists_profile_and_rejects_legacy_key_packages() {
                 )
                 .unwrap(),
             }],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome = match result {
-        SendResult::FoundingGroupCreated { welcomes } => {
-            seal_and_bind(&mut alice, &welcomes).remove(0)
-        }
-        other => panic!("expected FoundingGroupCreated, got {other:?}"),
-    };
+            ..group_request("current", vec![bob_kp])
+        },
+    );
+    let welcome = welcomes.remove(0);
     let welcome_id = welcome.id.clone();
     let stored = storage.get_message(&welcome_id).unwrap();
     assert!(
@@ -1082,11 +1105,8 @@ fn current_group_persists_profile_and_rejects_legacy_key_packages() {
         .unwrap();
     storage.put_message(&historical).unwrap();
 
-    let mut reopened = EngineBuilder::new(storage)
-        .identity(pad32(b"alice-current-group"))
-        .account_identity_proof_signer(proof_signer(b"alice-current-group"))
+    let mut reopened = client_builder(b"alice-current-group", storage)
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
         .build()
         .unwrap();
     reopened.hydrate_all_stored_groups().unwrap();
@@ -1149,34 +1169,20 @@ fn welcome_scan_filters_rows() {
     );
     let mut bob = build_current_client(b"bob-welcome-scan");
     let mut carol = build_current_client(b"carol-welcome-scan");
-    let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "welcome scan history".into(),
-            description: String::new(),
-            members: vec![
+    let (group_id, welcomes) = found_group(
+        &mut alice,
+        group_request(
+            "welcome scan history",
+            vec![
                 bob.fresh_key_package().unwrap(),
                 carol.fresh_key_package().unwrap(),
             ],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcomes = match result {
-        SendResult::FoundingGroupCreated { welcomes } => seal_and_bind(&mut alice, &welcomes),
-        other => panic!("expected founding Welcomes, got {other:?}"),
-    };
+        ),
+    );
     assert_eq!(welcomes.len(), 2);
     // An empty live group still needs one message scan in the combined index.
     alice
-        .create_group(CreateGroupRequest {
-            name: "empty welcome scan".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("empty welcome scan", vec![]))
         .unwrap();
 
     let application = match alice
@@ -1282,41 +1288,26 @@ fn welcome_index_keeps_lifecycle() {
     );
     let mut bob = build_current_client(b"bob-welcome-lifecycle");
     let mut carol = build_current_client(b"carol-welcome-lifecycle");
-    let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "welcome delivery lifecycle".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let completed = match result {
-        SendResult::FoundingGroupCreated { welcomes } => {
-            seal_and_bind(&mut alice, &welcomes).remove(0)
-        }
-        other => panic!("expected founding Welcome, got {other:?}"),
-    };
+    let (group_id, mut welcomes) = found_group(
+        &mut alice,
+        group_request(
+            "welcome delivery lifecycle",
+            vec![bob.fresh_key_package().unwrap()],
+        ),
+    );
+    let completed = welcomes.remove(0);
     alice.mark_sent_welcome_delivered(&completed.id).unwrap();
     assert_eq!(
         storage.get_message(&completed.id).unwrap().state,
         MessageState::Processed
     );
 
-    let (pending, staged) = match alice
-        .send(SendIntent::Invite {
-            group_id,
-            key_packages: vec![carol.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution {
-            pending, welcomes, ..
-        } => (pending, seal_and_bind(&mut alice, &welcomes).remove(0)),
-        other => panic!("expected staged invite, got {other:?}"),
-    };
+    let (_, pending, mut welcomes) = stage_invite(
+        &mut alice,
+        group_id,
+        vec![carol.fresh_key_package().unwrap()],
+    );
+    let staged = welcomes.remove(0);
     assert_eq!(
         storage.get_message(&staged.id).unwrap().state,
         MessageState::Sent
@@ -1384,43 +1375,32 @@ fn current_group_initial_retention_is_canonical_for_creator_invitee_and_restart(
         .into_iter()
         .chain([GROUP_MESSAGE_RETENTION_COMPONENT_ID])
         .collect::<Vec<_>>();
-    let mut alice = EngineBuilder::new(storage)
-        .identity(pad32(b"alice-founding-retention"))
-        .account_identity_proof_signer(proof_signer(b"alice-founding-retention"))
+    let mut alice = client_builder(b"alice-founding-retention", storage)
         .supported_app_components(supported.clone())
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
         .build()
         .unwrap();
-    let mut bob = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(pad32(b"bob-founding-retention"))
-        .account_identity_proof_signer(proof_signer(b"bob-founding-retention"))
-        .supported_app_components(supported.clone())
-        .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let mut bob = client_builder(
+        b"bob-founding-retention",
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+    )
+    .supported_app_components(supported.clone())
+    .protocol_profile(ProtocolProfile::Current)
+    .build()
+    .unwrap();
     let bob_kp = bob.fresh_key_package().unwrap();
 
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "founding retention".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
+    let (group_id, mut welcomes) = found_group(
+        &mut alice,
+        CreateGroupRequest {
             app_components: vec![AppComponentData {
                 component_id: GROUP_MESSAGE_RETENTION_COMPONENT_ID,
                 data: 300u64.to_be_bytes().to_vec(),
             }],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome = match created {
-        SendResult::FoundingGroupCreated { welcomes } => {
-            seal_and_bind(&mut alice, &welcomes).remove(0)
-        }
-        other => panic!("expected one canonical founding result, got {other:?}"),
-    };
+            ..group_request("founding retention", vec![bob_kp])
+        },
+    );
+    let welcome = welcomes.remove(0);
 
     assert_eq!(
         alice
@@ -1439,12 +1419,9 @@ fn current_group_initial_retention_is_canonical_for_creator_invitee_and_restart(
 
     drop(alice);
     let reopened_storage = SqliteAccountStorage::open_encrypted(&database, &database_key).unwrap();
-    let mut reopened = EngineBuilder::new(reopened_storage)
-        .identity(pad32(b"alice-founding-retention"))
-        .account_identity_proof_signer(proof_signer(b"alice-founding-retention"))
+    let mut reopened = client_builder(b"alice-founding-retention", reopened_storage)
         .supported_app_components(supported)
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
         .build()
         .unwrap();
     reopened.hydrate_all_stored_groups().unwrap();
@@ -1463,12 +1440,9 @@ fn current_group_initial_retention_rejects_unsupported_invitee_before_state() {
         .into_iter()
         .chain([GROUP_MESSAGE_RETENTION_COMPONENT_ID])
         .collect::<Vec<_>>();
-    let mut alice = EngineBuilder::new(storage)
-        .identity(pad32(b"alice-unsupported-retention"))
-        .account_identity_proof_signer(proof_signer(b"alice-unsupported-retention"))
+    let mut alice = client_builder(b"alice-unsupported-retention", storage)
         .supported_app_components(supported)
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
         .build()
         .unwrap();
     let mut bob = build_current_client(b"bob-unsupported-retention");
@@ -1476,15 +1450,11 @@ fn current_group_initial_retention_rejects_unsupported_invitee_before_state() {
 
     let error = alice
         .create_group(CreateGroupRequest {
-            name: "unsupported retention".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
             app_components: vec![AppComponentData {
                 component_id: GROUP_MESSAGE_RETENTION_COMPONENT_ID,
                 data: 300u64.to_be_bytes().to_vec(),
             }],
-            initial_admins: vec![],
+            ..group_request("unsupported retention", vec![bob_kp])
         })
         .expect_err("retention must be supported by every founding member");
 
@@ -1513,17 +1483,10 @@ fn late_founding_welcome_write_failure_restores_state_and_allows_retry() {
             .chain([NOSTR_ROUTING_COMPONENT_ID])
             .collect::<Vec<_>>();
         let build = |identity: &[u8], storage| {
-            let builder = EngineBuilder::new(storage)
-                .identity(pad32(identity))
-                .account_identity_proof_signer(proof_signer(identity))
+            profile_builder(identity, storage, profile)
                 .supported_app_components(supported.clone())
-                .protocol_profile(profile)
-                .peeler(Box::new(MockPeeler));
-            if profile == ProtocolProfile::Legacy {
-                builder.legacy_compatibility_profile().build().unwrap()
-            } else {
-                builder.build().unwrap()
-            }
+                .build()
+                .unwrap()
         };
         let mut alice = build(b"late-founding-alice", storage.clone());
         let mut bob = build(
@@ -1535,13 +1498,6 @@ fn late_founding_welcome_write_failure_restores_state_and_allows_retry() {
             SqliteAccountStorage::in_memory_for_test().unwrap(),
         );
         let request = CreateGroupRequest {
-            name: "late founding Welcome".into(),
-            description: String::new(),
-            members: vec![
-                bob.fresh_key_package().unwrap(),
-                carol.fresh_key_package().unwrap(),
-            ],
-            required_features: vec![],
             app_components: vec![AppComponentData {
                 component_id: NOSTR_ROUTING_COMPONENT_ID,
                 data: encode_nostr_routing_v1(
@@ -1549,7 +1505,13 @@ fn late_founding_welcome_write_failure_restores_state_and_allows_retry() {
                 )
                 .unwrap(),
             }],
-            initial_admins: vec![],
+            ..group_request(
+                "late founding Welcome",
+                vec![
+                    bob.fresh_key_package().unwrap(),
+                    carol.fresh_key_package().unwrap(),
+                ],
+            )
         };
         let mls_before = encrypted_openmls_rows(&database, &key);
         let observer = rusqlite::Connection::open(&database).unwrap();
@@ -1676,17 +1638,13 @@ fn current_group_rejects_colliding_founding_welcome_delivery_ids_atomically() {
     let mut bob = build_current_client(b"bob-colliding-welcomes");
     let mut carol = build_current_client(b"carol-colliding-welcomes");
     let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "colliding founding welcomes".into(),
-            description: String::new(),
-            members: vec![
+        .create_group(group_request(
+            "colliding founding welcomes",
+            vec![
                 bob.fresh_key_package().unwrap(),
                 carol.fresh_key_package().unwrap(),
             ],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        ))
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = result else {
         panic!("expected a current-profile founding create");
@@ -1736,12 +1694,8 @@ fn current_solo_group_is_canonical_at_epoch_zero_without_confirmation() {
 
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
-            name: "solo".into(),
             description: "canonical immediately".into(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
+            ..group_request("solo", vec![])
         })
         .unwrap();
 
@@ -1790,23 +1744,13 @@ fn solo_disband_is_durable_convergent_terminal_and_restart_safe() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let identity = b"alice-current-solo-disband";
     let clock = ManualConvergenceClock::new(0, 10_000);
-    let mut alice = EngineBuilder::new(storage.clone())
-        .identity(pad32(identity))
-        .account_identity_proof_signer(proof_signer(identity))
+    let mut alice = client_builder(identity, storage.clone())
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
         .convergence_clock(Arc::new(clock.clone()))
         .build()
         .expect("build current-profile engine");
     let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "terminal solo".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("terminal solo", vec![]))
         .unwrap();
     assert!(matches!(
         created,
@@ -1982,39 +1926,23 @@ fn reinit_terminal_wipe_retains_guard_and_rejects_old_branch_welcome_default() {
     let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
 
-    let mut alice = EngineBuilder::new(alice_storage)
-        .identity(pad32(b"reinit-wipe-default-alice"))
-        .account_identity_proof_signer(proof_signer(b"reinit-wipe-default-alice"))
+    let mut alice = client_builder(b"reinit-wipe-default-alice", alice_storage)
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
         .convergence_clock(Arc::new(clock.clone()))
         .build()
         .expect("build alice");
-    let mut bob = EngineBuilder::new(bob_storage.clone())
-        .identity(pad32(b"reinit-wipe-default-bob"))
-        .account_identity_proof_signer(proof_signer(b"reinit-wipe-default-bob"))
+    let mut bob = client_builder(b"reinit-wipe-default-bob", bob_storage.clone())
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
         .convergence_clock(Arc::new(clock.clone()))
         .build()
         .expect("build bob");
 
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (old_gid, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "reinit default wipe guard".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("expected FoundingGroupCreated");
-    };
-    let wires = seal_and_bind(&mut alice, &welcomes);
-    assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), old_gid);
+    let (old_gid, mut wires) = found_group(
+        &mut alice,
+        group_request("reinit default wipe guard", vec![bob_kp]),
+    );
+    assert_eq!(join_raw(&mut bob, wires.remove(0)).unwrap(), old_gid);
 
     // Record authenticated ReInit lineage edge G_old -> G_new on Bob, wipe local
     // history for G_old, and reopen Bob.
@@ -2140,23 +2068,13 @@ fn own_sends_survive_the_pass_that_settles_their_senders_disband() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let identity = b"alice-own-sends-before-disband";
     let clock = ManualConvergenceClock::new(0, 10_000);
-    let mut alice = EngineBuilder::new(storage.clone())
-        .identity(pad32(identity))
-        .account_identity_proof_signer(proof_signer(identity))
+    let mut alice = client_builder(identity, storage.clone())
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
         .convergence_clock(Arc::new(clock.clone()))
         .build()
         .expect("build current-profile engine");
     let (group_id, _) = alice
-        .create_group(CreateGroupRequest {
-            name: "own sends then disband".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("own sends then disband", vec![]))
         .unwrap();
     let mut own_sends = Vec::new();
     for body in ["first", "second", "third"] {
@@ -2219,23 +2137,13 @@ fn own_sends_survive_the_pass_that_settles_their_senders_disband() {
 fn settle_solo_disband(identity: &[u8]) -> (SqliteAccountStorage, cgka_traits::GroupId) {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let clock = ManualConvergenceClock::new(0, 10_000);
-    let mut alice = EngineBuilder::new(storage.clone())
-        .identity(pad32(identity))
-        .account_identity_proof_signer(proof_signer(identity))
+    let mut alice = client_builder(identity, storage.clone())
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
         .convergence_clock(Arc::new(clock.clone()))
         .build()
         .expect("build current-profile engine");
     let (group_id, _) = alice
-        .create_group(CreateGroupRequest {
-            name: "announce once".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("announce once", vec![]))
         .unwrap();
     alice.drain_events();
 
@@ -2386,35 +2294,22 @@ fn a_tombstone_only_group_announces_itself_once_across_repeated_opens() {
 #[test]
 fn current_configured_engine_reopens_and_uses_a_legacy_group() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut legacy = EngineBuilder::new(storage.clone())
+    let mut legacy = client_builder(b"legacy-reopen", storage.clone())
         .legacy_compatibility_profile()
-        .identity(pad32(b"legacy-reopen"))
-        .account_identity_proof_signer(proof_signer(b"legacy-reopen"))
-        .peeler(Box::new(MockPeeler))
         .build()
         .unwrap();
-    let (group_id, result) = legacy
-        .create_group(CreateGroupRequest {
-            name: "legacy".into(),
+    let (group_id, pending, _) = stage_legacy_group(
+        &mut legacy,
+        CreateGroupRequest {
             description: "survives cutover".into(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match result {
-        SendResult::GroupCreated { pending, .. } => pending,
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
+            ..group_request("legacy", vec![])
+        },
+    );
     legacy.confirm_published(pending).unwrap();
     drop(legacy);
 
-    let mut current = EngineBuilder::new(storage)
-        .identity(pad32(b"legacy-reopen"))
-        .account_identity_proof_signer(proof_signer(b"legacy-reopen"))
+    let mut current = client_builder(b"legacy-reopen", storage)
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
         .build()
         .unwrap();
     current.hydrate_all_stored_groups().unwrap();
@@ -2472,14 +2367,7 @@ fn current_configured_engine_reopens_and_uses_a_legacy_group() {
 fn group_commit_cannot_change_or_mix_the_protocol_profile() {
     let mut current = build_current_client(b"current-profile-lock");
     let (current_group, result) = current
-        .create_group(CreateGroupRequest {
-            name: "current".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("current", vec![]))
         .unwrap();
     assert!(matches!(
         result,
@@ -2499,20 +2387,8 @@ fn group_commit_cannot_change_or_mix_the_protocol_profile() {
 
     let mut legacy =
         build_client_with_components(b"legacy-profile-lock", default_group_components());
-    let (legacy_group, result) = legacy
-        .create_group(CreateGroupRequest {
-            name: "legacy".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match result {
-        SendResult::GroupCreated { pending, .. } => pending,
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
+    let (legacy_group, pending, _) =
+        stage_legacy_group(&mut legacy, group_request("legacy", vec![]));
     legacy.confirm_published(pending).unwrap();
     let mut hybrid_requirements = default_group_components();
     hybrid_requirements.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
@@ -2546,23 +2422,17 @@ fn nostr_routing_component_drives_group_message_route() {
     .unwrap();
     let routing_bytes = encode_nostr_routing_v1(&routing).unwrap();
 
-    let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "nostr".into(),
+    let (group_id, pending, _) = stage_legacy_group(
+        &mut alice,
+        CreateGroupRequest {
             description: "routing component".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
             app_components: vec![AppComponentData {
                 component_id: NOSTR_ROUTING_COMPONENT_ID,
                 data: routing_bytes.clone(),
             }],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match result {
-        SendResult::GroupCreated { pending, .. } => pending,
-        other => panic!("expected group created, got {other:?}"),
-    };
+            ..group_request("nostr", vec![bob_kp])
+        },
+    );
     alice.confirm_published(pending).unwrap();
 
     let group = alice.group_record(&group_id).unwrap();
@@ -2622,12 +2492,8 @@ fn create_group_rejects_invitee_missing_required_capability() {
     let kp = stripped_bob.fresh_key_package().unwrap();
     let err = alice
         .create_group(CreateGroupRequest {
-            name: "x".into(),
-            description: "".into(),
-            members: vec![kp],
             required_features: vec![Feature("self-remove")],
-            app_components: vec![],
-            initial_admins: vec![],
+            ..group_request("x", vec![kp])
         })
         .expect_err("should reject");
 
@@ -2663,14 +2529,7 @@ fn create_group_rejects_invitee_keypackage_without_account_identity_proof() {
     let bad_kp = key_package_with_raw_identity(&pad32(b"bob-no-proof"));
 
     let err = alice
-        .create_group(CreateGroupRequest {
-            name: "bad".into(),
-            description: "".into(),
-            members: vec![bad_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("bad", vec![bad_kp]))
         .unwrap_err();
 
     assert!(matches!(err, EngineError::InvalidAccountIdentityProof(_)));
@@ -2685,14 +2544,7 @@ fn create_group_rejects_invitee_keypackage_with_mismatched_account_identity_proo
     );
 
     let err = alice
-        .create_group(CreateGroupRequest {
-            name: "bad".into(),
-            description: "".into(),
-            members: vec![bad_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("bad", vec![bad_kp]))
         .unwrap_err();
 
     assert!(matches!(err, EngineError::InvalidAccountIdentityProof(_)));
@@ -2711,14 +2563,7 @@ fn create_group_rejects_expired_invitee_keypackage() {
     );
 
     let err = alice
-        .create_group(CreateGroupRequest {
-            name: "expired-invitee".into(),
-            description: "".into(),
-            members: vec![expired_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("expired-invitee", vec![expired_kp]))
         .expect_err("create_group must reject an expired invitee KeyPackage");
     assert_eq!(err.to_string(), "invalid KeyPackage lifetime");
     assert!(
@@ -2768,14 +2613,7 @@ fn create_group_rejects_invitee_keypackage_with_excessive_lifetime_range() {
     );
 
     let err = alice
-        .create_group(CreateGroupRequest {
-            name: "long-lived-invitee".into(),
-            description: "".into(),
-            members: vec![excessive_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("long-lived-invitee", vec![excessive_kp]))
         .expect_err("create_group must reject an over-long invitee KeyPackage");
     assert_eq!(err.to_string(), "invalid KeyPackage lifetime");
     assert!(
@@ -2893,14 +2731,7 @@ fn welcome_joins_a_group_whose_dormant_member_key_package_lifetime_ended() {
         Lifetime::init(not_after - 3_600, not_after),
     );
     let (group_id, _) = alice
-        .create_group(CreateGroupRequest {
-            name: "dormant member".into(),
-            description: "".into(),
-            members: vec![dormant_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("dormant member", vec![dormant_kp]))
         .unwrap();
 
     // OpenMLS judges lifetimes on the system clock.
@@ -2908,20 +2739,12 @@ fn welcome_joins_a_group_whose_dormant_member_key_package_lifetime_ended() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 
-    let SendResult::GroupEvolution {
-        welcomes, pending, ..
-    } = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![carol.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    else {
-        panic!("expected GroupEvolution");
-    };
-    let carol_welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-    alice.confirm_published(pending).unwrap();
+    let (_, mut welcomes) = publish_invite(
+        &mut alice,
+        &group_id,
+        vec![carol.fresh_key_package().unwrap()],
+    );
+    let carol_welcome = welcomes.remove(0);
 
     join_raw(&mut carol, carol_welcome).unwrap();
     assert_eq!(
@@ -3043,14 +2866,7 @@ fn a_legacy_engine_refuses_a_chosen_group_id() {
         build_profile_client_on_storage(b"legacy-chosen", storage.clone(), ProtocolProfile::Legacy);
     let chosen = GroupId::new(vec![0x42; 16]);
     let refused = legacy.create_group_with_chosen_id_and_audit_context(
-        CreateGroupRequest {
-            name: String::new(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        },
+        group_request("", vec![]),
         chosen.clone(),
         None,
         Timestamp(u64::MAX),
@@ -3075,20 +2891,13 @@ fn missing_welcome_key_package() {
 
     let mut alice = build_current_client(b"alice");
     let mut bob = build_current_client(b"bob");
-    let (_, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "missing key package".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("expected founding welcome");
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
+    let (_, mut welcomes) = found_group(
+        &mut alice,
+        group_request(
+            "missing key package",
+            vec![bob.fresh_key_package().unwrap()],
+        ),
+    );
     let welcome = welcomes.remove(0);
 
     // The account identity matches, but these fresh stores lack Bob's bundle.
@@ -3098,10 +2907,7 @@ fn missing_welcome_key_package() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("audit.jsonl");
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut missing = EngineBuilder::new(storage.clone())
-        .identity(pad32(b"bob"))
-        .account_identity_proof_signer(proof_signer(b"bob"))
-        .peeler(Box::new(MockPeeler))
+    let mut missing = client_builder(b"bob", storage.clone())
         .recorder(Box::new(crate::support::open_test_audit_recorder(
             &path,
             "missing-kp",
@@ -3152,24 +2958,11 @@ fn strict_cutover_rejects_new_and_replayed_legacy_welcomes_without_group_state()
         SqliteAccountStorage::in_memory_for_test().unwrap(),
         ProtocolProfile::Legacy,
     );
-    let (group_id, created) = legacy_alice
-        .create_group(CreateGroupRequest {
-            name: "legacy welcome".into(),
-            description: String::new(),
-            members: vec![bob_key_package],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (welcome, pending) = match created {
-        SendResult::GroupCreated { welcomes, pending } => (
-            seal_and_bind(&mut legacy_alice, &welcomes).remove(0),
-            pending,
-        ),
-        other => panic!("expected legacy GroupCreated, got {other:?}"),
-    };
-    legacy_alice.confirm_published(pending).unwrap();
+    let (group_id, mut welcomes) = publish_legacy_group(
+        &mut legacy_alice,
+        group_request("legacy welcome", vec![bob_key_package]),
+    );
+    let welcome = welcomes.remove(0);
 
     let mut current_bob = build_profile_client_on_storage(
         b"legacy-welcome-bob",
@@ -3210,14 +3003,10 @@ fn create_group_rejects_relabelled_legacy_key_package_profile() {
         .with_protocol_profile(ProtocolProfile::Current);
 
     let err = alice
-        .create_group(CreateGroupRequest {
-            name: "profile-mismatch".into(),
-            description: "".into(),
-            members: vec![relabelled_key_package],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request(
+            "profile-mismatch",
+            vec![relabelled_key_package],
+        ))
         .expect_err("legacy proof bytes must not be accepted as a Current-profile KeyPackage");
 
     assert!(
@@ -3331,14 +3120,10 @@ fn create_and_invite_reject_explicit_default_key_package_capabilities() {
             let kp = key_package_with_advertised_capabilities(profile, &extensions, &proposals);
             key_package_metadata(&kp).expect("valid signatures, identity, and lifetime");
             let error = alice
-                .create_group(CreateGroupRequest {
-                    name: "invalid-capabilities".into(),
-                    description: String::new(),
-                    members: vec![valid_first.clone(), kp],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                })
+                .create_group(group_request(
+                    "invalid-capabilities",
+                    vec![valid_first.clone(), kp],
+                ))
                 .expect_err("forbidden advertisement must fail before group creation");
             assert!(
                 matches!(error, EngineError::InvalidKeyPackageCapabilities { ref member }
@@ -3348,14 +3133,7 @@ fn create_and_invite_reject_explicit_default_key_package_capabilities() {
             assert!(storage.list_groups().unwrap().is_empty());
         }
         let (group_id, result) = alice
-            .create_group(CreateGroupRequest {
-                name: "existing".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
+            .create_group(group_request("existing", vec![]))
             .unwrap();
         if let SendResult::GroupCreated { pending, .. } = result {
             alice.confirm_published(pending).unwrap();
@@ -3489,18 +3267,10 @@ fn registry_defaults_are_implicit_for_key_packages_and_group_membership() {
             );
         }
         let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-        let builder = EngineBuilder::new(storage.clone())
-            .identity(pad32(b"alice"))
-            .account_identity_proof_signer(proof_signer(b"alice"))
-            .protocol_profile(profile)
+        let mut alice = profile_builder(b"alice", storage.clone(), profile)
             .feature_registry(registry)
-            .peeler(Box::new(MockPeeler));
-        let builder = if profile == ProtocolProfile::Legacy {
-            builder.legacy_compatibility_profile()
-        } else {
-            builder
-        };
-        let mut alice = builder.build().unwrap();
+            .build()
+            .unwrap();
         let kp = alice.fresh_key_package().unwrap();
         let metadata = key_package_metadata(&kp).unwrap();
         assert!(
@@ -3543,14 +3313,7 @@ fn registry_defaults_are_implicit_for_key_packages_and_group_membership() {
         assert!((1..=5).all(|id| constructable.extensions.contains(&id)));
         assert!((1..=7).all(|id| constructable.proposals.contains(&id)));
         let (group_id, result) = alice
-            .create_group(CreateGroupRequest {
-                name: "explicit default requirements".into(),
-                description: String::new(),
-                members: vec![bob_kp],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
+            .create_group(group_request("explicit default requirements", vec![bob_kp]))
             .unwrap();
         let welcomes = match result {
             SendResult::FoundingGroupCreated { welcomes } => seal_and_bind(&mut alice, &welcomes),
@@ -3585,22 +3348,12 @@ fn registry_defaults_are_implicit_for_key_packages_and_group_membership() {
             SqliteAccountStorage::in_memory_for_test().unwrap(),
             profile,
         );
-        let result = alice
-            .send(SendIntent::Invite {
-                group_id: group_id.clone(),
-                key_packages: vec![carol.fresh_key_package().unwrap()],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::GroupEvolution {
-            welcomes, pending, ..
-        } = result
-        else {
-            panic!("expected invite")
-        };
-        let welcomes = seal_and_bind(&mut alice, &welcomes);
-        alice.confirm_published(pending).unwrap();
-        join_raw(&mut carol, welcomes.into_iter().next().unwrap()).unwrap();
+        let (_, mut welcomes) = publish_invite(
+            &mut alice,
+            &group_id,
+            vec![carol.fresh_key_package().unwrap()],
+        );
+        join_raw(&mut carol, welcomes.remove(0)).unwrap();
         assert_eq!(carol.members(&group_id).unwrap().len(), 3);
     }
 }
@@ -3611,14 +3364,7 @@ fn founding_leaves_omit_default_mls_capabilities() {
         let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
         let mut alice = build_profile_client_on_storage(b"alice", storage.clone(), profile);
         let (group_id, _) = alice
-            .create_group(CreateGroupRequest {
-                name: "capability advertisement".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
+            .create_group(group_request("capability advertisement", vec![]))
             .unwrap();
         let group = openmls::group::MlsGroup::load(
             storage.mls_storage(),
@@ -3734,14 +3480,7 @@ fn create_group_rejects_malformed_last_resort_component() {
     let mut alice = build_client(b"alice", selfremove_registry());
     let key_package = key_package_with_malformed_last_resort_component(b"malformed-last-resort");
     let error = alice
-        .create_group(CreateGroupRequest {
-            name: "malformed-last-resort".into(),
-            description: String::new(),
-            members: vec![key_package],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("malformed-last-resort", vec![key_package]))
         .expect_err("create_group must reject non-empty last-resort component data");
     assert!(
         matches!(&error, EngineError::Backend(message) if message.contains("MalformedLastResortComponent")),
@@ -3790,24 +3529,8 @@ fn delete_key_package_removes_bundle_so_welcome_cannot_be_joined() {
     // Bob prunes the just-generated bundle (as the orphan-cleanup path does).
     bob.delete_key_package(&bob_kp).unwrap();
 
-    let (_gid, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome = match result {
-        SendResult::GroupCreated { welcomes, pending } => {
-            let welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.into_iter().next().unwrap()
-        }
-        _ => unreachable!(),
-    };
+    let (_, mut welcomes) = publish_legacy_group(&mut alice, group_request("g", vec![bob_kp]));
+    let welcome = welcomes.remove(0);
 
     // The private bundle was deleted, so Bob cannot join: OpenMLS finds no
     // matching KeyPackage in storage for the Welcome's referenced hash.
@@ -3825,24 +3548,8 @@ fn join_welcome_called_twice_for_same_welcome_errors_on_second_call() {
     let mut bob = build_client(b"bob", selfremove_registry());
     let bob_kp = bob.fresh_key_package().unwrap();
 
-    let (_gid, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome = match result {
-        SendResult::GroupCreated { welcomes, pending } => {
-            let welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.into_iter().next().unwrap()
-        }
-        _ => unreachable!(),
-    };
+    let (_, mut welcomes) = publish_legacy_group(&mut alice, group_request("g", vec![bob_kp]));
+    let welcome = welcomes.remove(0);
 
     join_raw(&mut bob, welcome.clone()).unwrap();
     let err = join_raw(&mut bob, welcome).expect_err("second join_welcome must error");
@@ -3859,24 +3566,8 @@ fn join_welcome_dedup_survives_engine_rebuild_on_same_storage() {
     let mut bob = build_client_on_storage(b"bob", selfremove_registry(), bob_storage.clone());
     let bob_kp = bob.fresh_key_package().unwrap();
 
-    let (_gid, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome = match result {
-        SendResult::GroupCreated { welcomes, pending } => {
-            let welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.into_iter().next().unwrap()
-        }
-        _ => unreachable!(),
-    };
+    let (_, mut welcomes) = publish_legacy_group(&mut alice, group_request("g", vec![bob_kp]));
+    let welcome = welcomes.remove(0);
 
     join_raw(&mut bob, welcome.clone()).unwrap();
     drop(bob);
@@ -3913,24 +3604,14 @@ fn assert_required_capability_welcome_refusal(through_ingest: bool) {
         build_client_on_storage(b"carol", selfremove_registry(), carol_storage.clone());
     let carol_kp = capable_carol.fresh_key_package().unwrap();
 
-    let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "requires-self-remove".into(),
-            description: "".into(),
-            members: vec![carol_kp],
+    let (group_id, mut welcomes) = publish_legacy_group(
+        &mut alice,
+        CreateGroupRequest {
             required_features: vec![Feature("self-remove")],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome = match result {
-        SendResult::GroupCreated { welcomes, pending } => {
-            let welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.into_iter().next().unwrap()
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
+            ..group_request("requires-self-remove", vec![carol_kp])
+        },
+    );
+    let welcome = welcomes.remove(0);
     let resend = TransportMessage {
         id: MessageId::new(b"alice-resends-the-same-welcome".to_vec()),
         ..welcome.clone()
@@ -4022,46 +3703,30 @@ fn join_welcome_rejected_when_client_lacks_required_app_component() {
         .collect();
     let mut alice = build_client_with_components(b"alice", components.clone());
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let capable_carol = EngineBuilder::new(carol_storage.clone())
+    let capable_carol = client_builder(b"carol", carol_storage.clone())
         .legacy_compatibility_profile()
-        .identity(pad32(b"carol"))
-        .account_identity_proof_signer(proof_signer(b"carol"))
         .supported_app_components(components)
-        .peeler(Box::new(MockPeeler))
         .build()
         .expect("build capable carol");
     let mut capable_carol = capable_carol;
     let carol_kp = capable_carol.fresh_key_package().unwrap();
 
-    let (_gid, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "requires-component".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
+    let (_, mut welcomes) = publish_legacy_group(
+        &mut alice,
+        CreateGroupRequest {
             app_components: vec![AppComponentData {
                 component_id: CUSTOM_COMPONENT,
                 data: vec![1, 2, 3],
             }],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome = match result {
-        SendResult::GroupCreated { welcomes, pending } => {
-            let welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.into_iter().next().unwrap()
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
+            ..group_request("requires-component", vec![carol_kp])
+        },
+    );
+    let welcome = welcomes.remove(0);
     drop(capable_carol);
 
     // Downgraded carol supports no app components.
-    let mut downgraded_carol = EngineBuilder::new(carol_storage)
+    let mut downgraded_carol = client_builder(b"carol", carol_storage)
         .legacy_compatibility_profile()
-        .identity(pad32(b"carol"))
-        .account_identity_proof_signer(proof_signer(b"carol"))
-        .peeler(Box::new(MockPeeler))
         .build()
         .expect("build downgraded carol");
     let err = join_raw(&mut downgraded_carol, welcome)
@@ -4082,24 +3747,9 @@ fn two_engine_happy_path_create_and_join() {
 
     let bob_kp = bob.fresh_key_package().unwrap();
 
-    let (alice_gid, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "cross".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-
-    // Alice confirms publish → Stable.
-    let (pending, mut welcomes) = match &result {
-        SendResult::GroupCreated { pending, welcomes } => {
-            (*pending, seal_and_bind(&mut alice, welcomes))
-        }
-        _ => unreachable!(),
-    };
+    let (alice_gid, pending, welcomes) =
+        stage_legacy_group(&mut alice, group_request("cross", vec![bob_kp]));
+    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
     let event = alice.confirm_published(pending).unwrap();
     assert!(matches!(
         event,
@@ -4146,24 +3796,8 @@ fn join_welcome_rejects_wrong_recipient() {
     let mut eve = build_client(b"eve-id", selfremove_registry());
 
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (_gid, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-
-    let bob_welcome = match result {
-        SendResult::GroupCreated { welcomes, .. } => seal_and_bind(&mut alice, &welcomes)
-            .into_iter()
-            .next()
-            .unwrap(),
-        _ => unreachable!(),
-    };
+    let (_, _, welcomes) = stage_legacy_group(&mut alice, group_request("", vec![bob_kp]));
+    let bob_welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
 
     // Eve should not be able to consume bob's welcome.
     let err = join_raw(&mut eve, bob_welcome).err().unwrap();
@@ -4183,29 +3817,19 @@ fn audit_log_records_welcome_recipient_expectation() {
     let path = dir.path().join("audit.jsonl");
     let recorder = crate::support::open_test_audit_recorder(&path, "test-engine-recip");
 
-    let mut alice = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .legacy_compatibility_profile()
-        .identity(pad32(b"alice"))
-        .account_identity_proof_signer(proof_signer(b"alice"))
-        .peeler(Box::new(MockPeeler))
-        .recorder(Box::new(recorder))
-        .build()
-        .expect("build alice with recorder");
+    let mut alice = client_builder(
+        b"alice",
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+    )
+    .legacy_compatibility_profile()
+    .recorder(Box::new(recorder))
+    .build()
+    .expect("build alice with recorder");
     let mut bob = build_client(b"bob", FeatureRegistry::new());
     let bob_kp = bob.fresh_key_package().unwrap();
 
     let (gid, result) = alice
-        .create_group_with_audit_context(
-            CreateGroupRequest {
-                name: "g".into(),
-                description: String::new(),
-                members: vec![bob_kp],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            },
-            None,
-        )
+        .create_group_with_audit_context(group_request("g", vec![bob_kp]), None)
         .expect("create group with bob");
     match result {
         SendResult::GroupCreated { pending, .. } => {
@@ -4292,29 +3916,25 @@ fn audit_log_recipient_expectation_counts_each_account_once() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("audit.jsonl");
     let recorder = crate::support::open_test_audit_recorder(&path, "test-engine-devices");
-    let mut alice = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .legacy_compatibility_profile()
-        .identity(pad32(b"alice"))
-        .account_identity_proof_signer(proof_signer(b"alice"))
-        .peeler(Box::new(MockPeeler))
-        .recorder(Box::new(recorder))
-        .build()
-        .expect("build alice with recorder");
+    let mut alice = client_builder(
+        b"alice",
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+    )
+    .legacy_compatibility_profile()
+    .recorder(Box::new(recorder))
+    .build()
+    .expect("build alice with recorder");
     let mut bob_phone = build_client(b"bob", FeatureRegistry::new());
     let mut bob_laptop = build_client(b"bob", FeatureRegistry::new());
     let (gid, result) = alice
         .create_group_with_audit_context(
-            CreateGroupRequest {
-                name: "g".into(),
-                description: String::new(),
-                members: vec![
+            group_request(
+                "g",
+                vec![
                     bob_phone.fresh_key_package().unwrap(),
                     bob_laptop.fresh_key_package().unwrap(),
                 ],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            },
+            ),
             None,
         )
         .expect("create group with both of bob's devices");
@@ -4402,34 +4022,20 @@ fn one_convergence_pass_preserves_rename_before_disband() {
     use sha2::{Digest, Sha256};
 
     let clock = ManualConvergenceClock::new(0, 10_000);
-    let build = |seed: &[u8]| {
-        EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-            .identity(pad32(seed))
-            .account_identity_proof_signer(proof_signer(seed))
-            .protocol_profile(ProtocolProfile::Current)
-            .peeler(Box::new(MockPeeler))
-    };
-    let mut alice = build(b"alice-one-pass-disband")
-        .convergence_clock(Arc::new(clock.clone()))
-        .build()
-        .unwrap();
-    let mut bob = build(b"bob-one-pass-disband").build().unwrap();
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "before rename".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome = match created {
-        SendResult::FoundingGroupCreated { welcomes } => {
-            seal_and_bind(&mut alice, &welcomes).remove(0)
-        }
-        other => panic!("expected founding Welcome, got {other:?}"),
-    };
+    let mut alice = client_builder(
+        b"alice-one-pass-disband",
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+    )
+    .protocol_profile(ProtocolProfile::Current)
+    .convergence_clock(Arc::new(clock.clone()))
+    .build()
+    .unwrap();
+    let mut bob = build_current_client(b"bob-one-pass-disband");
+    let (group_id, mut welcomes) = found_group(
+        &mut alice,
+        group_request("before rename", vec![bob.fresh_key_package().unwrap()]),
+    );
+    let welcome = welcomes.remove(0);
     assert_eq!(join_raw(&mut bob, welcome).unwrap(), group_id);
     alice.drain_events();
     bob.drain_events();
@@ -4578,19 +4184,7 @@ fn snapshot_names_do_not_embed_plaintext_group_id() {
     let mut alice = build_client_on_storage(b"alice", FeatureRegistry::new(), storage.clone());
     let mut bob = build_client(b"bob", FeatureRegistry::new());
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (gid, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, .. } = created else {
-        panic!("expected a legacy creation");
-    };
+    let (gid, pending, _) = stage_legacy_group(&mut alice, group_request("g", vec![bob_kp]));
     alice.confirm_published(pending).unwrap();
 
     // Exercise snapshot creation on founding, invitation and profile update.
@@ -4693,22 +4287,16 @@ fn group_context_exports_the_staged_source_then_confirmation_or_rollback() {
             .into_iter()
             .chain([NOSTR_ROUTING_COMPONENT_ID])
             .collect::<Vec<_>>();
-        let mut alice = EngineBuilder::new(storage.clone())
+        let mut alice = client_builder(b"context-source-alice", storage.clone())
             .legacy_compatibility_profile()
-            .identity(pad32(b"context-source-alice"))
-            .account_identity_proof_signer(proof_signer(b"context-source-alice"))
             .supported_app_components(components.clone())
-            .peeler(Box::new(MockPeeler))
             .build()
             .unwrap();
         let mut bob = build_client_with_components(b"context-source-bob", components);
         let route = [0x5a; 32];
-        let (group_id, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "context sources".into(),
-                description: String::new(),
-                members: vec![bob.fresh_key_package().unwrap()],
-                required_features: vec![],
+        let (group_id, mut welcomes) = publish_legacy_group(
+            &mut alice,
+            CreateGroupRequest {
                 app_components: vec![AppComponentData {
                     component_id: NOSTR_ROUTING_COMPONENT_ID,
                     data: encode_nostr_routing_v1(
@@ -4716,14 +4304,9 @@ fn group_context_exports_the_staged_source_then_confirmation_or_rollback() {
                     )
                     .unwrap(),
                 }],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::GroupCreated { pending, welcomes } = created else {
-            panic!("expected a legacy founding publication");
-        };
-        let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-        alice.confirm_published(pending).unwrap();
+                ..group_request("context sources", vec![bob.fresh_key_package().unwrap()])
+            },
+        );
         assert_eq!(join_raw(&mut bob, welcomes.remove(0)).unwrap(), group_id);
         assert_ne!(group_id.as_slice(), route);
         let before = checked_context(&alice, &storage, &group_id, 1, false, &route);
@@ -4780,16 +4363,12 @@ fn creator_refuses_unsupported_required_and_optional_components_before_state() {
             data: vec![1],
         };
         let request = CreateGroupRequest {
-            name: "refused".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
             app_components: if optional {
                 vec![]
             } else {
                 vec![component.clone()]
             },
-            initial_admins: vec![],
+            ..group_request("refused", vec![])
         };
         let result = alice.create_group_with_optional_app_components(
             request,
@@ -4814,14 +4393,7 @@ fn creator_refuses_unsupported_required_and_optional_components_before_state() {
     let chosen = GroupId::new(vec![0x61, 0x62, 0x63]);
     let (group_id, result) = alice
         .create_group_with_chosen_id_and_audit_context(
-            CreateGroupRequest {
-                name: "valid retry".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            },
+            group_request("valid retry", vec![]),
             chosen.clone(),
             None,
             Timestamp(u64::MAX),
@@ -4936,13 +4508,8 @@ fn failed_legacy_founding_preserves_an_existing_live_route() {
         .chain([NOSTR_ROUTING_COMPONENT_ID])
         .collect::<Vec<_>>();
     let build = |identity: &[u8], storage| {
-        EngineBuilder::new(storage)
-            .identity(pad32(identity))
-            .account_identity_proof_signer(proof_signer(identity))
+        profile_builder(identity, storage, ProtocolProfile::Legacy)
             .supported_app_components(supported.clone())
-            .protocol_profile(ProtocolProfile::Legacy)
-            .legacy_compatibility_profile()
-            .peeler(Box::new(MockPeeler))
             .build()
             .unwrap()
     };
@@ -4967,21 +4534,16 @@ fn failed_legacy_founding_preserves_an_existing_live_route() {
         )
         .unwrap(),
     };
-    let (existing_group, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "existing routed group".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
+    let (existing_group, mut welcomes) = publish_legacy_group(
+        &mut alice,
+        CreateGroupRequest {
             app_components: vec![component.clone()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = created else {
-        panic!("expected legacy group")
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
+            ..group_request(
+                "existing routed group",
+                vec![bob.fresh_key_package().unwrap()],
+            )
+        },
+    );
     assert_eq!(
         join_raw(&mut bob, welcomes.remove(0)).unwrap(),
         existing_group
@@ -5014,15 +4576,14 @@ fn failed_legacy_founding_preserves_an_existing_live_route() {
         ))
         .unwrap();
     let failed = alice.create_group(CreateGroupRequest {
-        name: "failed routed group".into(),
-        description: String::new(),
-        members: vec![
-            carol.fresh_key_package().unwrap(),
-            dave.fresh_key_package().unwrap(),
-        ],
-        required_features: vec![],
         app_components: vec![component],
-        initial_admins: vec![],
+        ..group_request(
+            "failed routed group",
+            vec![
+                carol.fresh_key_package().unwrap(),
+                dave.fresh_key_package().unwrap(),
+            ],
+        )
     });
     assert!(
         matches!(&failed, Err(EngineError::Storage(cgka_traits::storage::StorageError::Backend(detail)))
@@ -5122,14 +4683,7 @@ fn create_whose_welcome_fails_the_size_check_writes_no_group() {
         bob.fresh_key_package().unwrap(),
         carol.fresh_key_package().unwrap(),
     ];
-    let request = || CreateGroupRequest {
-        name: "oversized welcome".into(),
-        description: String::new(),
-        members: founders.clone(),
-        required_features: vec![],
-        app_components: vec![],
-        initial_admins: vec![],
-    };
+    let request = || group_request("oversized welcome", founders.clone());
     let before = encrypted_openmls_rows(&database, &database_key);
 
     let too_large = Sizes {
@@ -5204,33 +4758,9 @@ fn founding_and_invite_welcomes(
     bob: &cgka_traits::engine::KeyPackage,
     carol: &cgka_traits::engine::KeyPackage,
 ) -> [MessageId; 2] {
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "welcome deadline".into(),
-            description: String::new(),
-            members: vec![bob.clone()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes: founding } = created else {
-        panic!("a current-profile founding create")
-    };
-    let founding = seal_and_bind(alice, &founding);
-    let SendResult::GroupEvolution {
-        welcomes: invited, ..
-    } = alice
-        .send(SendIntent::Invite {
-            group_id,
-            key_packages: vec![carol.clone()],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    else {
-        panic!("an invite commit")
-    };
-    let invited = seal_and_bind(alice, &invited);
+    let (group_id, founding) =
+        found_group(alice, group_request("welcome deadline", vec![bob.clone()]));
+    let (_, _, invited) = stage_invite(alice, group_id, vec![carol.clone()]);
     [founding[0].id.clone(), invited[0].id.clone()]
 }
 
@@ -5282,14 +4812,14 @@ fn invite_and_founding_welcomes_are_deliverable_for_the_window_or_their_key_pack
     // Staged a day before each KeyPackage ends, inside the window.
     let ends = key_package_metadata(&carol).unwrap().not_after;
     let clock = Arc::new(AtTime(ends - 24 * 60 * 60));
-    let mut late = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(pad32(b"alice-late"))
-        .account_identity_proof_signer(proof_signer(b"alice-late"))
-        .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
-        .maintenance_sources(clock.clone(), clock)
-        .build()
-        .unwrap();
+    let mut late = client_builder(
+        b"alice-late",
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+    )
+    .protocol_profile(ProtocolProfile::Current)
+    .maintenance_sources(clock.clone(), clock)
+    .build()
+    .unwrap();
     let ids = founding_and_invite_welcomes(&mut late, &bob, &carol);
     for (id, key_package) in ids.iter().zip([&bob, &carol]) {
         assert_eq!(
@@ -5318,35 +4848,8 @@ fn an_owed_welcome_marked_expired_stays_expired_and_a_staged_one_is_not_marked()
         .fresh_key_package()
         .unwrap();
     let mut alice = build_current_client(b"alice-expiry");
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "welcome expiry".into(),
-            description: String::new(),
-            members: vec![bob],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes: founding } = created else {
-        panic!("a current-profile founding create")
-    };
-    let founding = seal_and_bind(&mut alice, &founding);
-    let SendResult::GroupEvolution {
-        welcomes: invited,
-        pending,
-        ..
-    } = alice
-        .send(SendIntent::Invite {
-            group_id,
-            key_packages: vec![carol],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    else {
-        panic!("an invite commit")
-    };
-    let invited = seal_and_bind(&mut alice, &invited);
+    let (group_id, founding) = found_group(&mut alice, group_request("welcome expiry", vec![bob]));
+    let (_, pending, invited) = stage_invite(&mut alice, group_id, vec![carol]);
     let expired = Some(OutboundWelcomeStatus::Settled(WelcomeSettlement::Expired));
     // Staged with its unconfirmed commit, the invite's Welcome is never
     // marked: it reads past its deadline by the clock, and its commit can
@@ -5411,12 +4914,8 @@ fn create_group_rejects_lifecycle_override_in_required_and_optional_inputs() {
         let mut alice = build_current_client(b"alice-create-lifecycle-req");
         let req_err = alice
             .create_group(CreateGroupRequest {
-                name: "override-required".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
                 app_components: vec![lifecycle_override.clone()],
-                initial_admins: vec![],
+                ..group_request("override-required", vec![])
             })
             .expect_err("required initial app_components must reject lifecycle override");
         assert!(
@@ -5427,14 +4926,7 @@ fn create_group_rejects_lifecycle_override_in_required_and_optional_inputs() {
 
         let opt_err = alice
             .create_group_with_optional_app_components(
-                CreateGroupRequest {
-                    name: "override-optional".into(),
-                    description: String::new(),
-                    members: vec![],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                },
+                group_request("override-optional", vec![]),
                 vec![lifecycle_override],
             )
             .expect_err("optional initial app_components must reject lifecycle override");
@@ -5477,14 +4969,7 @@ fn join_welcome_rejects_disbanded_lifecycle_in_current_and_legacy_profiles() {
             );
             let bob_kp = bob.fresh_key_package().unwrap();
             let (gid, created) = alice
-                .create_group(CreateGroupRequest {
-                    name: "welcome-lifecycle".into(),
-                    description: String::new(),
-                    members: vec![],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                })
+                .create_group(group_request("welcome-lifecycle", vec![]))
                 .unwrap();
             if let SendResult::GroupCreated { pending, .. } = created {
                 alice.confirm_published(pending).unwrap();
@@ -5633,14 +5118,7 @@ fn multi_invitee_welcomes_carry_one_recipient_secret_and_join_cleanly() {
     };
     let (group_id, created) = alice
         .create_group_with_optional_app_components_and_audit_context(
-            CreateGroupRequest {
-                name: "r11 founding".into(),
-                description: String::new(),
-                members: founder_kps.clone(),
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            },
+            group_request("r11 founding", founder_kps.clone()),
             Vec::new(),
             Some(&size_check),
             None,
