@@ -4,7 +4,7 @@
 )]
 
 use cgka_engine::{Engine, EngineBuilder, RollbackPass};
-use cgka_traits::capabilities::{CapabilityRequirement, Feature, GroupCapabilities};
+use cgka_traits::capabilities::{Feature, GroupCapabilities};
 use cgka_traits::engine::{
     CgkaEngine, CreateGroupRequest, GroupEvent, GroupHydrationQuarantineReason, SendIntent,
     SendResult,
@@ -12,26 +12,21 @@ use cgka_traits::engine::{
 use cgka_traits::error::{EngineError, PeelerError};
 use cgka_traits::group::Group;
 use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{PeeledContent, PeeledMessage};
+use cgka_traits::ingest::PeeledMessage;
 use cgka_traits::message::{MessageRecord, MessageState};
 use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::{
-    AccountDeviceHistoryKey, AccountDeviceHistoryKeyStorage, AccountDeviceSignerBinding,
-    AccountDeviceSignerStorage, CapabilityStorage, CommittedMembers, CommittedRoster,
-    CommittedRosterStorage, CommittedRosterWrite, ConvergencePassStorage, ConvergencePolicyStorage,
-    DeviceGroupWelcomeExpectation, DeviceGroupWelcomeStorage, DisbandCandidate,
-    DisbandCandidateStorage, DisbandRequest, DisbandRequestStorage, DisbandTombstoneStorage,
-    GroupStateCheckpointRef, GroupStorage, KeyPackageBundleStorage, LeaveRequest,
-    LeaveRequestStorage, MaintenanceStorage, MemberValidationCacheStorage, MessageStorage,
-    OutboundFanoutStorage, OutboundIntentStorage, PrivateKeyPackageStorage, QueuedOutboundIntent,
-    RosterRevision, StorageError, StorageProvider, StorageResult, StoredKeyPackageBundle,
-    WelcomeStorage,
+    CommittedMembers, DisbandCandidate, DisbandCandidateStorage, DisbandRequest,
+    DisbandRequestStorage, DisbandTombstoneStorage, GroupStateCheckpointRef, GroupStorage,
+    KeyPackageBundleStorage, LeaveRequest, LeaveRequestStorage, MaintenanceStorage,
+    MemberValidationCacheStorage, MessageStorage, OutboundFanoutStorage, OutboundIntentStorage,
+    PrivateKeyPackageStorage, QueuedOutboundIntent, StorageError, StorageProvider, StorageResult,
+    StoredKeyPackageBundle, WelcomeStorage,
 };
 use cgka_traits::transport::{
     EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
 };
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
-use cgka_traits::welcome::PendingWelcome;
 use cgka_traits::{
     Backend, OutboundFanout, TransportEndpoint, TransportPublishRequest, TransportPublishTarget,
 };
@@ -43,27 +38,8 @@ use storage_sqlite::SqliteAccountStorage;
 #[path = "hydration_quarantine/rewind_restore_fault.rs"]
 mod rewind_restore_fault;
 use crate::support;
-use support::proof_signer;
 use support::raw_inbox::{join_raw, seal_and_bind};
-
-fn pad32(name: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
+use support::{MockPeeler, pad32, proof_signer, signed_builder};
 
 fn group_digest(group_id: &GroupId) -> String {
     use sha2::{Digest, Sha256};
@@ -74,57 +50,9 @@ fn group_digest(group_id: &GroupId) -> String {
     hex::encode(hasher.finalize())
 }
 
-struct MockPeeler;
-
-fn hash_id(bytes: &[u8]) -> MessageId {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let mut h = DefaultHasher::new();
-    bytes.hash(&mut h);
-    MessageId::new(h.finish().to_be_bytes().to_vec())
-}
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: hash_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
-    }
-}
-
 fn build_engine(storage: SqliteAccountStorage) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
+    signed_builder(storage, b"alice-hydration")
         .legacy_compatibility_profile()
-        .identity(pad32(b"alice-hydration"))
-        .account_identity_proof_signer(proof_signer(b"alice-hydration"))
         .peeler(Box::new(MockPeeler))
         .build()
         .expect("build engine")
@@ -481,10 +409,8 @@ fn hydration_quarantines_bad_group_and_keeps_healthy_groups_available() {
     let dir = tempfile::TempDir::new().unwrap();
     let audit_path = dir.path().join("audit.jsonl");
     let recorder = crate::support::open_test_audit_recorder(&audit_path, "hydration-test-engine");
-    let mut reopened = EngineBuilder::new(storage.clone())
+    let mut reopened = signed_builder(storage.clone(), b"alice-hydration")
         .legacy_compatibility_profile()
-        .identity(pad32(b"alice-hydration"))
-        .account_identity_proof_signer(proof_signer(b"alice-hydration"))
         .peeler(Box::new(MockPeeler))
         .recorder(Box::new(recorder))
         .build()
@@ -648,6 +574,10 @@ struct FlakyGroupRecordStorage {
 type ForeignWrite = Box<dyn FnOnce() + Send>;
 
 impl FlakyGroupRecordStorage {
+    fn in_memory() -> Self {
+        Self::new(SqliteAccountStorage::in_memory_for_test().expect("storage"))
+    }
+
     fn new(inner: SqliteAccountStorage) -> Self {
         Self {
             inner,
@@ -754,6 +684,19 @@ impl FlakyGroupRecordStorage {
             .is_some_and(|refusal| refusal.observed)
     }
 
+    fn check_restore(&self, name: &str) -> StorageResult<()> {
+        let crash = self
+            .crash_at_restore
+            .lock()
+            .unwrap()
+            .take_if(|prefix| name.starts_with(*prefix));
+        if crash.is_some() {
+            self.inner.close()?;
+            return Err(StorageError::Backend("the test process died here".into()));
+        }
+        self.check_snapshot_operation(SnapshotOperation::Restore, name)
+    }
+
     fn check_snapshot_operation(
         &self,
         operation: SnapshotOperation,
@@ -777,19 +720,20 @@ impl FlakyGroupRecordStorage {
     }
 }
 
-impl PrivateKeyPackageStorage for FlakyGroupRecordStorage {
-    fn put_issued_private_key_package(
-        &self,
-        record: &cgka_traits::storage::IssuedPrivateKeyPackage,
-    ) -> StorageResult<()> {
-        self.inner.put_issued_private_key_package(record)
-    }
+use FlakyGroupRecordStorage as FaultStorage;
+include!("../support/sqlite_forward.rs");
 
-    fn issued_private_key_package(
-        &self,
-        key_package_ref: &[u8],
-    ) -> StorageResult<Option<cgka_traits::storage::IssuedPrivateKeyPackage>> {
-        self.inner.issued_private_key_package(key_package_ref)
+impl PrivateKeyPackageStorage for FlakyGroupRecordStorage {
+    forward_sqlite! {
+        fn put_issued_private_key_package(
+            &self,
+            record: &cgka_traits::storage::IssuedPrivateKeyPackage,
+        ) -> StorageResult<()>;
+        fn issued_private_key_package(
+            &self,
+            key_package_ref: &[u8],
+        ) -> StorageResult<Option<cgka_traits::storage::IssuedPrivateKeyPackage>>;
+        fn delete_issued_private_key_package(&self, key_package_ref: &[u8]) -> StorageResult<()>;
     }
 
     fn list_issued_private_key_packages(
@@ -800,71 +744,31 @@ impl PrivateKeyPackageStorage for FlakyGroupRecordStorage {
         }
         self.inner.list_issued_private_key_packages()
     }
-
-    fn delete_issued_private_key_package(&self, key_package_ref: &[u8]) -> StorageResult<()> {
-        self.inner
-            .delete_issued_private_key_package(key_package_ref)
-    }
-}
-
-impl CommittedRosterStorage for FlakyGroupRecordStorage {
-    fn committed_roster(&self, group_id: &GroupId) -> StorageResult<Option<CommittedRoster>> {
-        self.inner.committed_roster(group_id)
-    }
-    fn committed_roster_revision(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Option<RosterRevision>> {
-        self.inner.committed_roster_revision(group_id)
-    }
-    fn put_committed_roster(
-        &self,
-        group_id: &GroupId,
-        members: &CommittedMembers,
-    ) -> StorageResult<CommittedRosterWrite> {
-        self.inner.put_committed_roster(group_id, members)
-    }
 }
 
 impl GroupStorage for FlakyGroupRecordStorage {
-    fn forget_group_local(&self, id: &GroupId, at: cgka_traits::Timestamp) -> StorageResult<bool> {
-        self.inner.forget_group_local(id, at)
+    forward_group_records!();
+    forward_sqlite! {
+        fn forget_group_local(
+            &self,
+            id: &GroupId,
+            at: cgka_traits::Timestamp,
+        ) -> StorageResult<bool>;
+        fn put_group_with_roster(
+            &self,
+            group: &Group,
+            committed: &CommittedMembers,
+        ) -> StorageResult<()>;
+        fn put_group_keeping_roster(&self, group: &Group) -> StorageResult<()>;
     }
-    fn invitation_admission(
-        &self,
-        id: &GroupId,
-    ) -> StorageResult<Option<cgka_traits::group::InvitationAdmission>> {
-        self.inner.invitation_admission(id)
-    }
-    fn put_invitation_admission(
-        &self,
-        id: &GroupId,
-        admission: Option<&cgka_traits::group::InvitationAdmission>,
-    ) -> StorageResult<()> {
-        self.inner.put_invitation_admission(id, admission)
-    }
-    fn put_group_with_roster(
-        &self,
-        group: &Group,
-        committed: &CommittedMembers,
-    ) -> StorageResult<()> {
-        self.inner.put_group_with_roster(group, committed)
-    }
-    fn put_group_keeping_roster(&self, group: &Group) -> StorageResult<()> {
-        self.inner.put_group_keeping_roster(group)
-    }
+
     fn get_group(&self, id: &GroupId) -> StorageResult<Group> {
         if self.fail_get_group.load(Ordering::SeqCst) {
             return Err(StorageError::Backend("injected get_group failure".into()));
         }
         self.inner.get_group(id)
     }
-    fn delete_group(&self, id: &GroupId) -> StorageResult<()> {
-        self.inner.delete_group(id)
-    }
-    fn list_groups(&self) -> StorageResult<Vec<GroupId>> {
-        self.inner.list_groups()
-    }
+
     // Forwarded, not inherited — but under the same fault as `get_group`. The
     // inherited default builds records one `get_group` at a time, so the bulk
     // read has to fail wherever the per-group read would; hydration falls back
@@ -877,38 +781,22 @@ impl GroupStorage for FlakyGroupRecordStorage {
         }
         self.inner.list_group_records()
     }
-    fn record_group_reinit_lineage(
-        &self,
-        edge: &cgka_traits::group::GroupReInitLineageEdge,
-    ) -> StorageResult<()> {
-        self.inner.record_group_reinit_lineage(edge)
-    }
-    fn reinit_successor(
-        &self,
-        predecessor_group_id: &GroupId,
-    ) -> StorageResult<Option<cgka_traits::group::GroupReInitLineageEdge>> {
-        self.inner.reinit_successor(predecessor_group_id)
-    }
-    fn list_group_reinit_lineage(
-        &self,
-    ) -> StorageResult<Vec<cgka_traits::group::GroupReInitLineageEdge>> {
-        self.inner.list_group_reinit_lineage()
-    }
 }
 
 impl MessageStorage for FlakyGroupRecordStorage {
-    fn put_message(&self, record: &MessageRecord) -> StorageResult<()> {
-        self.inner.put_message(record)
+    forward_message_records!();
+    forward_sqlite! {
+        fn put_message(&self, record: &MessageRecord) -> StorageResult<()>;
+        fn delete_message(&self, id: &MessageId) -> StorageResult<()>;
+        fn update_message_state(
+            &self,
+            id: &MessageId,
+            new_state: MessageState,
+        ) -> StorageResult<()>;
+        fn create_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
+        fn create_group_state_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
     }
-    fn get_message(&self, id: &MessageId) -> StorageResult<MessageRecord> {
-        self.inner.get_message(id)
-    }
-    fn delete_message(&self, id: &MessageId) -> StorageResult<()> {
-        self.inner.delete_message(id)
-    }
-    fn update_message_state(&self, id: &MessageId, new_state: MessageState) -> StorageResult<()> {
-        self.inner.update_message_state(id, new_state)
-    }
+
     fn list_messages(
         &self,
         group_id: &GroupId,
@@ -937,118 +825,31 @@ impl MessageStorage for FlakyGroupRecordStorage {
     ) -> StorageResult<()> {
         self.inner.put_pending_application_event(event)
     }
-    fn list_pending_application_events(
-        &self,
-    ) -> StorageResult<Vec<cgka_traits::engine::GroupEvent>> {
-        self.inner.list_pending_application_events()
-    }
-    fn pending_application_authority_batch(
-        &self,
-        after: Option<&MessageId>,
-        limit: usize,
-    ) -> StorageResult<Vec<cgka_traits::app_event::PendingAppMessageAuthority>> {
-        self.inner.pending_application_authority_batch(after, limit)
-    }
 
-    fn delete_pending_application_events(&self, ids: &[MessageId]) -> StorageResult<()> {
-        self.inner.delete_pending_application_events(ids)
-    }
-    fn put_ingress_dedup_marker(&self, id: &MessageId) -> StorageResult<()> {
-        self.inner.put_ingress_dedup_marker(id)
-    }
-    fn has_ingress_dedup_marker(&self, id: &MessageId) -> StorageResult<bool> {
-        self.inner.has_ingress_dedup_marker(id)
-    }
-    fn put_processed_transport_id(
-        &self,
-        group_id: &GroupId,
-        transport_id: &MessageId,
-    ) -> StorageResult<()> {
-        self.inner
-            .put_processed_transport_id(group_id, transport_id)
-    }
-    fn has_processed_transport_id(&self, transport_id: &MessageId) -> StorageResult<bool> {
-        self.inner.has_processed_transport_id(transport_id)
-    }
-    fn create_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
-        self.inner.create_group_snapshot(group_id, name)
-    }
-    fn create_group_state_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
-        self.inner.create_group_state_snapshot(group_id, name)
-    }
-    fn list_group_snapshots(&self, group_id: &GroupId) -> StorageResult<Vec<String>> {
-        self.inner.list_group_snapshots(group_id)
-    }
     fn rollback_group_to_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
-        let crash = self
-            .crash_at_restore
-            .lock()
-            .unwrap()
-            .take_if(|prefix| name.starts_with(*prefix));
-        if crash.is_some() {
-            self.inner.close()?;
-            return Err(StorageError::Backend("the test process died here".into()));
-        }
-        self.check_snapshot_operation(SnapshotOperation::Restore, name)?;
+        self.check_restore(name)?;
         self.inner.rollback_group_to_snapshot(group_id, name)
     }
+
     fn rollback_group_state_to_snapshot(
         &self,
         group_id: &GroupId,
         name: &str,
     ) -> StorageResult<()> {
-        let crash = self
-            .crash_at_restore
-            .lock()
-            .unwrap()
-            .take_if(|prefix| name.starts_with(*prefix));
-        if crash.is_some() {
-            self.inner.close()?;
-            return Err(StorageError::Backend("the test process died here".into()));
-        }
-        self.check_snapshot_operation(SnapshotOperation::Restore, name)?;
+        self.check_restore(name)?;
         self.inner.rollback_group_state_to_snapshot(group_id, name)
     }
+
     fn release_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
         self.check_snapshot_operation(SnapshotOperation::Release, name)?;
         self.inner.release_group_snapshot(group_id, name)
     }
-    fn create_group_state_checkpoint(
-        &self,
-        group_id: &GroupId,
-        checkpoint: &GroupStateCheckpointRef,
-    ) -> StorageResult<()> {
-        self.inner
-            .create_group_state_checkpoint(group_id, checkpoint)
-    }
-    fn restore_group_state_checkpoint(
-        &self,
-        group_id: &GroupId,
-        checkpoint_id: &str,
-    ) -> StorageResult<()> {
-        self.inner
-            .restore_group_state_checkpoint(group_id, checkpoint_id)
-    }
-    fn list_group_state_checkpoints(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Vec<GroupStateCheckpointRef>> {
-        self.inner.list_group_state_checkpoints(group_id)
-    }
-    fn release_group_state_checkpoint(
-        &self,
-        group_id: &GroupId,
-        checkpoint_id: &str,
-    ) -> StorageResult<()> {
-        self.inner
-            .release_group_state_checkpoint(group_id, checkpoint_id)
-    }
 }
 
 impl OutboundIntentStorage for FlakyGroupRecordStorage {
-    fn put_queued_outbound_intent(&self, record: &QueuedOutboundIntent) -> StorageResult<()> {
-        self.inner.put_queued_outbound_intent(record)
-    }
+    forward_intent_records!();
+    forward_intent_records!(writes);
+
     fn list_queued_outbound_intents(
         &self,
         group_id: &GroupId,
@@ -1063,88 +864,22 @@ impl OutboundIntentStorage for FlakyGroupRecordStorage {
         }
         self.inner.list_queued_outbound_intents(group_id)
     }
-    fn delete_queued_outbound_intent(&self, id: &MessageId) -> StorageResult<()> {
-        self.inner.delete_queued_outbound_intent(id)
-    }
-    fn put_own_commit_intent(
-        &self,
-        record: &cgka_traits::storage::OwnCommitIntent,
-    ) -> StorageResult<()> {
-        self.inner.put_own_commit_intent(record)
-    }
-    fn own_commit_intent(
-        &self,
-        commit_id: &MessageId,
-    ) -> StorageResult<Option<cgka_traits::storage::OwnCommitIntent>> {
-        self.inner.own_commit_intent(commit_id)
-    }
-    fn list_own_commit_intents(
-        &self,
-        group_id: Option<&GroupId>,
-    ) -> StorageResult<Vec<cgka_traits::storage::OwnCommitIntent>> {
-        self.inner.list_own_commit_intents(group_id)
-    }
-    fn delete_own_commit_intent(&self, commit_id: &MessageId) -> StorageResult<()> {
-        self.inner.delete_own_commit_intent(commit_id)
-    }
-    fn put_change_not_delivered(
-        &self,
-        record: &cgka_traits::storage::ChangeNotDelivered,
-    ) -> StorageResult<()> {
-        self.inner.put_change_not_delivered(record)
-    }
-    fn changes_not_delivered(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Vec<cgka_traits::storage::ChangeNotDelivered>> {
-        self.inner.changes_not_delivered(group_id)
-    }
-    fn delete_change_not_delivered(
-        &self,
-        group_id: &GroupId,
-        commit_id: &MessageId,
-    ) -> StorageResult<bool> {
-        self.inner.delete_change_not_delivered(group_id, commit_id)
-    }
-}
-
-impl OutboundFanoutStorage for FlakyGroupRecordStorage {
-    fn put_outbound_fanout(&self, fanout: &OutboundFanout) -> StorageResult<()> {
-        self.inner.put_outbound_fanout(fanout)
-    }
-    fn outbound_fanout(&self, id: &MessageId) -> StorageResult<Option<OutboundFanout>> {
-        self.inner.outbound_fanout(id)
-    }
-    fn list_outbound_fanouts(&self) -> StorageResult<Vec<OutboundFanout>> {
-        self.inner.list_outbound_fanouts()
-    }
-    fn list_outbound_fanouts_for_group(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Vec<OutboundFanout>> {
-        self.inner.list_outbound_fanouts_for_group(group_id)
-    }
-    fn delete_outbound_fanout(&self, id: &MessageId) -> StorageResult<()> {
-        self.inner.delete_outbound_fanout(id)
-    }
 }
 
 impl LeaveRequestStorage for FlakyGroupRecordStorage {
-    fn put_leave_request(&self, request: &LeaveRequest) -> StorageResult<()> {
-        self.inner.put_leave_request(request)
-    }
-    fn leave_request(&self, group_id: &GroupId) -> StorageResult<Option<LeaveRequest>> {
-        self.inner.leave_request(group_id)
-    }
-    fn clear_leave_request(&self, group_id: &GroupId) -> StorageResult<()> {
-        self.inner.clear_leave_request(group_id)
+    forward_sqlite! {
+        fn put_leave_request(&self, request: &LeaveRequest) -> StorageResult<()>;
+        fn leave_request(&self, group_id: &GroupId) -> StorageResult<Option<LeaveRequest>>;
+        fn clear_leave_request(&self, group_id: &GroupId) -> StorageResult<()>;
     }
 }
 
 impl DisbandRequestStorage for FlakyGroupRecordStorage {
-    fn put_disband_request(&self, request: &DisbandRequest) -> StorageResult<()> {
-        self.inner.put_disband_request(request)
+    forward_sqlite! {
+        fn put_disband_request(&self, request: &DisbandRequest) -> StorageResult<()>;
+        fn clear_disband_request(&self, group_id: &GroupId) -> StorageResult<()>;
     }
+
     fn disband_request(&self, group_id: &GroupId) -> StorageResult<Option<DisbandRequest>> {
         if self.fail_disband_request.load(Ordering::SeqCst) {
             return Err(StorageError::Backend(
@@ -1153,38 +888,21 @@ impl DisbandRequestStorage for FlakyGroupRecordStorage {
         }
         self.inner.disband_request(group_id)
     }
-    fn clear_disband_request(&self, group_id: &GroupId) -> StorageResult<()> {
-        self.inner.clear_disband_request(group_id)
-    }
 }
 
 impl DisbandCandidateStorage for FlakyGroupRecordStorage {
-    fn put_disband_candidate(&self, candidate: &DisbandCandidate) -> StorageResult<()> {
-        self.inner.put_disband_candidate(candidate)
-    }
-    fn disband_candidate(
-        &self,
-        group_id: &GroupId,
-        commit_id: &MessageId,
-    ) -> StorageResult<Option<DisbandCandidate>> {
-        self.inner.disband_candidate(group_id, commit_id)
-    }
-    fn list_disband_candidates(&self, group_id: &GroupId) -> StorageResult<Vec<DisbandCandidate>> {
-        self.inner.list_disband_candidates(group_id)
-    }
-    fn clear_disband_candidates(&self, group_id: &GroupId) -> StorageResult<()> {
-        self.inner.clear_disband_candidates(group_id)
+    forward_disband_candidates!();
+    forward_sqlite! {
+        fn list_disband_candidates(
+            &self,
+            group_id: &GroupId,
+        ) -> StorageResult<Vec<DisbandCandidate>>;
     }
 }
 
 impl DisbandTombstoneStorage for FlakyGroupRecordStorage {
-    fn put_disband_tombstone(
-        &self,
-        group_id: &GroupId,
-        tombstone: &cgka_traits::DisbandTombstone,
-    ) -> StorageResult<()> {
-        self.inner.put_disband_tombstone(group_id, tombstone)
-    }
+    forward_disband_tombstones!();
+
     fn disband_tombstone(
         &self,
         group_id: &GroupId,
@@ -1196,11 +914,7 @@ impl DisbandTombstoneStorage for FlakyGroupRecordStorage {
         }
         self.inner.disband_tombstone(group_id)
     }
-    fn list_disband_tombstones(
-        &self,
-    ) -> StorageResult<Vec<(GroupId, cgka_traits::DisbandTombstone)>> {
-        self.inner.list_disband_tombstones()
-    }
+
     fn mark_disband_tombstone_announced(&self, group_id: &GroupId) -> StorageResult<()> {
         if self
             .fail_mark_disband_tombstone_announced
@@ -1214,101 +928,9 @@ impl DisbandTombstoneStorage for FlakyGroupRecordStorage {
     }
 }
 
-impl WelcomeStorage for FlakyGroupRecordStorage {
-    fn put_welcome(&self, welcome: &PendingWelcome) -> StorageResult<()> {
-        self.inner.put_welcome(welcome)
-    }
-    fn take_welcome(&self, id: &MessageId) -> StorageResult<PendingWelcome> {
-        self.inner.take_welcome(id)
-    }
-    fn list_welcomes(&self) -> StorageResult<Vec<PendingWelcome>> {
-        self.inner.list_welcomes()
-    }
-}
-
-impl CapabilityStorage for FlakyGroupRecordStorage {
-    fn register_feature(&self, feature: Feature, req: CapabilityRequirement) -> StorageResult<()> {
-        self.inner.register_feature(feature, req)
-    }
-    fn feature_requirement(
-        &self,
-        feature: &Feature,
-    ) -> StorageResult<Option<CapabilityRequirement>> {
-        self.inner.feature_requirement(feature)
-    }
-}
-
-impl ConvergencePolicyStorage for FlakyGroupRecordStorage {
-    fn put_convergence_policy(&self, group_id: &GroupId, policy: &[u8]) -> StorageResult<()> {
-        self.inner.put_convergence_policy(group_id, policy)
-    }
-    fn convergence_policy(&self, group_id: &GroupId) -> StorageResult<Option<Vec<u8>>> {
-        self.inner.convergence_policy(group_id)
-    }
-}
-
-impl MemberValidationCacheStorage for FlakyGroupRecordStorage {
-    fn put_validated_tree_marker(&self, group_id: &GroupId, marker: &[u8]) -> StorageResult<()> {
-        self.inner.put_validated_tree_marker(group_id, marker)
-    }
-    fn validated_tree_marker(&self, group_id: &GroupId) -> StorageResult<Option<Vec<u8>>> {
-        self.inner.validated_tree_marker(group_id)
-    }
-}
-
-impl AccountDeviceSignerStorage for FlakyGroupRecordStorage {
-    fn put_account_device_signer(&self, binding: &AccountDeviceSignerBinding) -> StorageResult<()> {
-        self.inner.put_account_device_signer(binding)
-    }
-    fn account_device_signer(
-        &self,
-        marmot_identity: &MemberId,
-    ) -> StorageResult<Option<AccountDeviceSignerBinding>> {
-        self.inner.account_device_signer(marmot_identity)
-    }
-}
-
-impl AccountDeviceHistoryKeyStorage for FlakyGroupRecordStorage {
-    fn put_account_device_history_key_if_absent(
-        &self,
-        key: &AccountDeviceHistoryKey,
-    ) -> StorageResult<AccountDeviceHistoryKey> {
-        self.inner.put_account_device_history_key_if_absent(key)
-    }
-    fn account_device_history_key(
-        &self,
-        marmot_identity: &MemberId,
-        ciphersuite: u16,
-    ) -> StorageResult<Option<AccountDeviceHistoryKey>> {
-        self.inner
-            .account_device_history_key(marmot_identity, ciphersuite)
-    }
-}
-
-impl DeviceGroupWelcomeStorage for FlakyGroupRecordStorage {
-    fn put_device_group_welcome_expectation(
-        &self,
-        expectation: &DeviceGroupWelcomeExpectation,
-    ) -> StorageResult<()> {
-        self.inner.put_device_group_welcome_expectation(expectation)
-    }
-    fn device_group_welcome_expectation(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Option<DeviceGroupWelcomeExpectation>> {
-        self.inner.device_group_welcome_expectation(group_id)
-    }
-    fn device_group_welcome_expectations(
-        &self,
-    ) -> StorageResult<Vec<DeviceGroupWelcomeExpectation>> {
-        self.inner.device_group_welcome_expectations()
-    }
-    fn delete_device_group_welcome_expectation(&self, group_id: &GroupId) -> StorageResult<bool> {
-        self.inner.delete_device_group_welcome_expectation(group_id)
-    }
-}
-
 impl KeyPackageBundleStorage for FlakyGroupRecordStorage {
+    forward_key_package_keys!();
+
     fn stored_key_package_bundles(&self) -> StorageResult<Vec<StoredKeyPackageBundle>> {
         let write = self.before_key_package_scan.lock().unwrap().take();
         if let Some(write) = write {
@@ -1323,246 +945,12 @@ impl KeyPackageBundleStorage for FlakyGroupRecordStorage {
         }
         Ok(bundles)
     }
-
-    fn delete_stored_key_package_bundle(&self, storage_key: &[u8]) -> StorageResult<()> {
-        self.inner.delete_stored_key_package_bundle(storage_key)
-    }
-
-    fn put_welcome_wrap_key(
-        &self,
-        key: &cgka_traits::peeler::LocalWelcomeWrapKey,
-    ) -> StorageResult<()> {
-        self.inner.put_welcome_wrap_key(key)
-    }
-
-    fn welcome_wrap_key(
-        &self,
-        key_package_ref: &[u8],
-    ) -> StorageResult<Option<cgka_traits::peeler::LocalWelcomeWrapKey>> {
-        self.inner.welcome_wrap_key(key_package_ref)
-    }
-
-    fn list_welcome_wrap_keys(
-        &self,
-    ) -> StorageResult<Vec<cgka_traits::peeler::LocalWelcomeWrapKey>> {
-        self.inner.list_welcome_wrap_keys()
-    }
-
-    fn delete_welcome_wrap_key(&self, key_package_ref: &[u8]) -> StorageResult<()> {
-        self.inner.delete_welcome_wrap_key(key_package_ref)
-    }
-}
-
-impl ConvergencePassStorage for FlakyGroupRecordStorage {
-    fn convergence_pass(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Option<cgka_traits::DurableConvergencePass>> {
-        self.inner.convergence_pass(group_id)
-    }
-
-    fn put_convergence_pass(
-        &self,
-        pass: &cgka_traits::DurableConvergencePass,
-    ) -> StorageResult<()> {
-        self.inner.put_convergence_pass(pass)
-    }
-
-    fn list_convergence_passes(&self) -> StorageResult<Vec<cgka_traits::DurableConvergencePass>> {
-        self.inner.list_convergence_passes()
-    }
-
-    fn delete_convergence_pass(&self, group_id: &GroupId) -> StorageResult<()> {
-        self.inner.delete_convergence_pass(group_id)
-    }
-}
-
-impl cgka_traits::storage::DeferredPeelGenerationStorage for FlakyGroupRecordStorage {
-    fn deferred_peel_generation(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Option<cgka_traits::storage::DeferredPeelGeneration>> {
-        self.inner.deferred_peel_generation(group_id)
-    }
-
-    fn put_deferred_peel_generation(
-        &self,
-        generation: &cgka_traits::storage::DeferredPeelGeneration,
-    ) -> StorageResult<()> {
-        self.inner.put_deferred_peel_generation(generation)
-    }
-
-    fn delete_deferred_peel_generation(&self, group_id: &GroupId) -> StorageResult<()> {
-        self.inner.delete_deferred_peel_generation(group_id)
-    }
-}
-
-impl cgka_traits::storage::RatchetTreeCustodyStorage for FlakyGroupRecordStorage {
-    fn put_outbound_ratchet_tree_blob(
-        &self,
-        blob: &cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob,
-    ) -> StorageResult<()> {
-        self.inner.put_outbound_ratchet_tree_blob(blob)
-    }
-    fn get_outbound_ratchet_tree_blob(
-        &self,
-        blob_sha256: &[u8; 32],
-    ) -> StorageResult<Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob>> {
-        self.inner.get_outbound_ratchet_tree_blob(blob_sha256)
-    }
-    fn find_outbound_ratchet_tree_blob_by_commit(
-        &self,
-        group_id: &GroupId,
-        commit_id: &MessageId,
-    ) -> StorageResult<Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob>> {
-        self.inner
-            .find_outbound_ratchet_tree_blob_by_commit(group_id, commit_id)
-    }
-    fn list_outbound_ratchet_tree_blobs(
-        &self,
-        group_id: Option<&GroupId>,
-        state: Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState>,
-    ) -> StorageResult<Vec<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob>> {
-        self.inner.list_outbound_ratchet_tree_blobs(group_id, state)
-    }
-    fn list_outbound_ratchet_tree_blob_metadata(
-        &self,
-        group_id: Option<&GroupId>,
-        state: Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState>,
-    ) -> StorageResult<Vec<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobMetadata>>
-    {
-        self.inner
-            .list_outbound_ratchet_tree_blob_metadata(group_id, state)
-    }
-    fn record_ratchet_tree_blob_attempted_locators(
-        &self,
-        blob_sha256: &[u8; 32],
-        attempted_locators: &[cgka_traits::ratchet_tree_reference::RatchetTreeLocator],
-    ) -> StorageResult<()> {
-        self.inner
-            .record_ratchet_tree_blob_attempted_locators(blob_sha256, attempted_locators)
-    }
-    fn attach_ratchet_tree_blob_locators(
-        &self,
-        blob_sha256: &[u8; 32],
-        locators: &[cgka_traits::ratchet_tree_reference::RatchetTreeLocator],
-        uploaded_at: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .attach_ratchet_tree_blob_locators(blob_sha256, locators, uploaded_at)
-    }
-    fn release_ratchet_tree_blob(
-        &self,
-        blob_sha256: &[u8; 32],
-        released_at: u64,
-        available_until: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .release_ratchet_tree_blob(blob_sha256, released_at, available_until)
-    }
-    fn record_ratchet_tree_blob_verification(
-        &self,
-        blob_sha256: &[u8; 32],
-        verified_at: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .record_ratchet_tree_blob_verification(blob_sha256, verified_at)
-    }
-    fn schedule_ratchet_tree_blob_retry(
-        &self,
-        blob_sha256: &[u8; 32],
-        repair_attempts: u32,
-        next_retry_at: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .schedule_ratchet_tree_blob_retry(blob_sha256, repair_attempts, next_retry_at)
-    }
-    fn condemn_ratchet_tree_blob(
-        &self,
-        blob_sha256: &[u8; 32],
-        reason: &str,
-        cancel_active_custody: bool,
-        now: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .condemn_ratchet_tree_blob(blob_sha256, reason, cancel_active_custody, now)
-    }
-    fn update_ratchet_tree_blob_delete_progress(
-        &self,
-        blob_sha256: &[u8; 32],
-        remaining_locators: &[cgka_traits::ratchet_tree_reference::RatchetTreeLocator],
-        delete_attempts: u32,
-        next_retry_at: Option<u64>,
-    ) -> StorageResult<()> {
-        self.inner.update_ratchet_tree_blob_delete_progress(
-            blob_sha256,
-            remaining_locators,
-            delete_attempts,
-            next_retry_at,
-        )
-    }
-    fn delete_outbound_ratchet_tree_blob(&self, blob_sha256: &[u8; 32]) -> StorageResult<()> {
-        self.inner.delete_outbound_ratchet_tree_blob(blob_sha256)
-    }
-    fn put_ratchet_tree_invite_custody(
-        &self,
-        records: &[cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyRecord],
-    ) -> StorageResult<()> {
-        self.inner.put_ratchet_tree_invite_custody(records)
-    }
-    fn get_ratchet_tree_invite_custody(
-        &self,
-        custody_id: &str,
-    ) -> StorageResult<Option<cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyRecord>>
-    {
-        self.inner.get_ratchet_tree_invite_custody(custody_id)
-    }
-    fn list_ratchet_tree_invite_custody(
-        &self,
-        group_id: Option<&GroupId>,
-        state: Option<cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyState>,
-    ) -> StorageResult<Vec<cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyRecord>>
-    {
-        self.inner.list_ratchet_tree_invite_custody(group_id, state)
-    }
-    fn update_ratchet_tree_invite_custody_state(
-        &self,
-        custody_id: &str,
-        state: cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyState,
-        observed_at: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .update_ratchet_tree_invite_custody_state(custody_id, state, observed_at)
-    }
-    fn dismiss_expired_ratchet_tree_invite_custody(
-        &self,
-        custody_id: &str,
-        observed_at: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .dismiss_expired_ratchet_tree_invite_custody(custody_id, observed_at)
-    }
-    fn condemn_group_ratchet_tree_blobs(
-        &self,
-        group_id: &GroupId,
-        reason: &str,
-        now: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .condemn_group_ratchet_tree_blobs(group_id, reason, now)
-    }
 }
 
 impl StorageProvider for FlakyGroupRecordStorage {
     type Mls = <SqliteAccountStorage as StorageProvider>::Mls;
 
-    fn pending_ref_high_water(&self) -> StorageResult<u64> {
-        self.inner.pending_ref_high_water()
-    }
-
-    fn mls_storage(&self) -> &Self::Mls {
-        self.inner.mls_storage()
-    }
+    forward_provider!();
 
     fn mls_storage_failure(
         &self,
@@ -1597,20 +985,30 @@ impl StorageProvider for FlakyGroupRecordStorage {
             None
         }
     }
-
-    fn backend(&self) -> Backend {
-        self.inner.backend()
-    }
 }
 
 fn build_flaky_engine(storage: FlakyGroupRecordStorage) -> Engine<FlakyGroupRecordStorage> {
-    EngineBuilder::new(storage)
+    signed_builder(storage, b"alice-hydration")
         .legacy_compatibility_profile()
-        .identity(pad32(b"alice-hydration"))
-        .account_identity_proof_signer(proof_signer(b"alice-hydration"))
         .peeler(Box::new(MockPeeler))
         .build()
         .expect("build flaky engine")
+}
+
+fn disband_replays(engine: &mut Engine<FlakyGroupRecordStorage>) -> usize {
+    engine
+        .drain_events()
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                GroupEvent::GroupStateChanged {
+                    change: cgka_traits::engine::GroupStateChange::GroupDisbanded,
+                    ..
+                }
+            )
+        })
+        .count()
 }
 
 #[derive(PartialEq, Eq)]
@@ -1784,27 +1182,12 @@ fn assert_reader_recovers_after_refusal(operation: SnapshotOperation) {
     }));
 }
 
-fn build_current_flaky_engine(
-    storage: FlakyGroupRecordStorage,
-    name: &[u8],
-) -> Engine<FlakyGroupRecordStorage> {
-    EngineBuilder::new(storage)
-        .identity(pad32(name))
-        .account_identity_proof_signer(proof_signer(name))
+fn build_current_engine<S: StorageProvider + 'static>(storage: S, name: &[u8]) -> Engine<S> {
+    signed_builder(storage, name)
         .protocol_profile(cgka_traits::group::ProtocolProfile::Current)
         .peeler(Box::new(MockPeeler))
         .build()
-        .expect("build current-profile flaky engine")
-}
-
-fn build_current_named_client(name: &[u8]) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().expect("storage"))
-        .identity(pad32(name))
-        .account_identity_proof_signer(proof_signer(name))
-        .protocol_profile(cgka_traits::group::ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .expect("build current-profile client")
+        .expect("build current-profile engine")
 }
 
 /// The ownership read proves each stored bundle by looking it up by its
@@ -1814,9 +1197,8 @@ fn build_current_named_client(name: &[u8]) -> Engine<SqliteAccountStorage> {
 /// as not owned (mdk#3273).
 #[test]
 fn a_failed_key_package_lookup_fails_the_ownership_read() {
-    let storage =
-        FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory_for_test().expect("storage"));
-    let mut engine = build_current_flaky_engine(storage.clone(), b"alice-owned-key-packages");
+    let storage = FlakyGroupRecordStorage::in_memory();
+    let mut engine = build_current_engine(storage.clone(), b"alice-owned-key-packages");
     engine.fresh_key_package().expect("key package");
     assert_eq!(engine.durably_owned_key_packages().unwrap().len(), 1);
 
@@ -1840,17 +1222,11 @@ fn a_private_key_package_issued_during_the_ownership_read_is_never_listed() {
     let open = || SqliteAccountStorage::open_encrypted(&path, &key).expect("storage");
     let storage = FlakyGroupRecordStorage::new(open()).with_sqlite_reads();
     let name = b"alice-owned-snapshot";
-    let mut engine = build_current_flaky_engine(storage.clone(), name);
+    let mut engine = build_current_engine(storage.clone(), name);
     engine.fresh_key_package().expect("key package");
     let owned = engine.durably_owned_key_packages().unwrap();
     assert_eq!(owned.len(), 1);
-    let mut issuer = EngineBuilder::new(open())
-        .identity(pad32(name))
-        .account_identity_proof_signer(proof_signer(name))
-        .protocol_profile(cgka_traits::group::ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .expect("build the issuing engine");
+    let mut issuer = build_current_engine(open(), name);
 
     storage.before_next_key_package_scan(move || {
         let issued = issuer.issue_private_key_packages(&[7; 32], 1, None, 1_000);
@@ -1867,10 +1243,8 @@ fn a_private_key_package_issued_during_the_ownership_read_is_never_listed() {
 /// (the group is gone) instead of an error for a wipe already on disk.
 #[test]
 fn a_forget_whose_offer_sweep_fails_still_reports_the_wipe() {
-    let storage =
-        FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory_for_test().expect("storage"))
-            .with_sqlite_reads();
-    let mut alice = build_current_flaky_engine(storage.clone(), b"alice-forget-sweep");
+    let storage = FlakyGroupRecordStorage::in_memory().with_sqlite_reads();
+    let mut alice = build_current_engine(storage.clone(), b"alice-forget-sweep");
     let (group_id, _) = alice
         .create_group(CreateGroupRequest {
             name: "forget sweep".into(),
@@ -1896,10 +1270,12 @@ fn a_forget_whose_offer_sweep_fails_still_reports_the_wipe() {
 
 #[test]
 fn welcome_delivery_accessors_hide_quarantined_groups() {
-    let storage =
-        FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory_for_test().expect("storage"));
-    let mut alice = build_current_flaky_engine(storage.clone(), b"alice-quarantined-welcome");
-    let mut bob = build_current_named_client(b"bob-quarantined-welcome");
+    let storage = FlakyGroupRecordStorage::in_memory();
+    let mut alice = build_current_engine(storage.clone(), b"alice-quarantined-welcome");
+    let mut bob = build_current_engine(
+        SqliteAccountStorage::in_memory_for_test().expect("storage"),
+        b"bob-quarantined-welcome",
+    );
     let bob_key_package = bob.fresh_key_package().expect("bob key package");
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
@@ -1925,7 +1301,7 @@ fn welcome_delivery_accessors_hide_quarantined_groups() {
     drop(alice);
 
     storage.set_fail_get_group(true);
-    let mut engine = build_current_flaky_engine(storage.clone(), b"alice-quarantined-welcome");
+    let mut engine = build_current_engine(storage.clone(), b"alice-quarantined-welcome");
     engine
         .hydrate_all_stored_groups()
         .expect("unreadable group is quarantined");
@@ -1982,8 +1358,7 @@ fn create_confirmed_group_flaky(engine: &mut Engine<FlakyGroupRecordStorage>) ->
 
 #[test]
 fn retry_recovers_a_transiently_quarantined_group() {
-    let storage =
-        FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory_for_test().expect("storage"));
+    let storage = FlakyGroupRecordStorage::in_memory();
     let mut initial = build_flaky_engine(storage.clone());
     let group_id = create_confirmed_group_flaky(&mut initial);
     let group_epoch = initial.group_record(&group_id).unwrap().epoch;
@@ -2037,8 +1412,7 @@ fn retry_recovers_a_transiently_quarantined_group() {
 
 #[test]
 fn tombstone_read_failure_quarantines_instead_of_hydrating_live_state() {
-    let storage =
-        FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory_for_test().expect("storage"));
+    let storage = FlakyGroupRecordStorage::in_memory();
     let mut initial = build_flaky_engine(storage.clone());
     let group_id = create_confirmed_group_flaky(&mut initial);
     drop(initial);
@@ -2073,8 +1447,7 @@ fn tombstone_read_failure_quarantines_instead_of_hydrating_live_state() {
 /// replay is lost) is the one the design forbids.
 #[test]
 fn a_failed_announce_mark_replays_again_instead_of_quarantining() {
-    let storage =
-        FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory_for_test().expect("storage"));
+    let storage = FlakyGroupRecordStorage::in_memory();
     let mut initial = build_flaky_engine(storage.clone());
     let group_id = create_confirmed_group_flaky(&mut initial);
     let epoch = initial.group_record(&group_id).unwrap().epoch;
@@ -2094,22 +1467,6 @@ fn a_failed_announce_mark_replays_again_instead_of_quarantining() {
         )
         .expect("write terminal guard");
     drop(initial);
-
-    let disband_replays = |engine: &mut Engine<FlakyGroupRecordStorage>| {
-        engine
-            .drain_events()
-            .into_iter()
-            .filter(|event| {
-                matches!(
-                    event,
-                    GroupEvent::GroupStateChanged {
-                        change: cgka_traits::engine::GroupStateChange::GroupDisbanded,
-                        ..
-                    }
-                )
-            })
-            .count()
-    };
 
     storage.set_fail_mark_disband_tombstone_announced(true);
     for open in 1..=2 {
@@ -2155,8 +1512,7 @@ fn a_failed_announce_mark_replays_again_instead_of_quarantining() {
 /// though the mirror still says otherwise.
 #[test]
 fn retrying_a_quarantined_terminal_group_announces_once_despite_a_stale_mirror() {
-    let storage =
-        FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory_for_test().expect("storage"));
+    let storage = FlakyGroupRecordStorage::in_memory();
     let mut initial = build_flaky_engine(storage.clone());
     let group_id = create_confirmed_group_flaky(&mut initial);
     let mut record = initial.group_record(&group_id).unwrap();
@@ -2179,22 +1535,6 @@ fn retrying_a_quarantined_terminal_group_announces_once_despite_a_stale_mirror()
         .put_group_with_roster(&record, &CommittedMembers::of_members(&record.members))
         .expect("write mirror");
     drop(initial);
-
-    let disband_replays = |engine: &mut Engine<FlakyGroupRecordStorage>| {
-        engine
-            .drain_events()
-            .into_iter()
-            .filter(|event| {
-                matches!(
-                    event,
-                    GroupEvent::GroupStateChanged {
-                        change: cgka_traits::engine::GroupStateChange::GroupDisbanded,
-                        ..
-                    }
-                )
-            })
-            .count()
-    };
 
     let mut replays_per_retry = Vec::new();
     for _ in 0..2 {
@@ -2236,8 +1576,7 @@ fn retrying_a_quarantined_terminal_group_announces_once_despite_a_stale_mirror()
 
 #[test]
 fn pending_fanout_is_not_exposed_until_hydration_fully_succeeds() {
-    let storage =
-        FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory_for_test().expect("storage"));
+    let storage = FlakyGroupRecordStorage::in_memory();
     let mut initial = build_flaky_engine(storage.clone());
     let group_id = create_confirmed_group_flaky(&mut initial);
     let baseline_epoch = initial.epoch(&group_id).unwrap();
@@ -2370,8 +1709,7 @@ fn pending_fanout_is_not_exposed_until_hydration_fully_succeeds() {
 
 #[test]
 fn retry_keeps_group_quarantined_when_still_unhealthy() {
-    let storage =
-        FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory_for_test().expect("storage"));
+    let storage = FlakyGroupRecordStorage::in_memory();
     let mut initial = build_flaky_engine(storage.clone());
     let group_id = create_confirmed_group_flaky(&mut initial);
     drop(initial);
@@ -2411,8 +1749,7 @@ fn retry_keeps_group_quarantined_when_still_unhealthy() {
 /// because it deliberately skips that path's quarantine event.
 #[test]
 fn failed_retry_clears_the_epoch_entry_hydration_already_wrote() {
-    let storage =
-        FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory_for_test().expect("storage"));
+    let storage = FlakyGroupRecordStorage::in_memory();
     let mut initial = build_flaky_engine(storage.clone());
     let group_id = create_confirmed_group_flaky(&mut initial);
     drop(initial);
@@ -2445,8 +1782,7 @@ fn failed_retry_clears_the_epoch_entry_hydration_already_wrote() {
 
 #[test]
 fn a_failed_retry_republishes_a_restored_evolution_exactly_once() {
-    let storage =
-        FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory_for_test().expect("storage"));
+    let storage = FlakyGroupRecordStorage::in_memory();
     let mut initial = build_flaky_engine(storage.clone());
     let group_id = create_confirmed_group_flaky(&mut initial);
     // Stage a self-update and lose the process before resolving it: the
@@ -2533,8 +1869,7 @@ fn a_failed_retry_republishes_a_restored_evolution_exactly_once() {
 /// more, and the drain would pass the intent over.
 #[test]
 fn a_discarded_hydration_drops_the_queued_intent_link_it_restored() {
-    let storage =
-        FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory_for_test().expect("storage"));
+    let storage = FlakyGroupRecordStorage::in_memory();
     let mut initial = build_flaky_engine(storage.clone());
     let group_id = create_confirmed_group_flaky(&mut initial);
     let (message, pending) = match initial
@@ -2612,8 +1947,7 @@ fn a_discarded_hydration_drops_the_queued_intent_link_it_restored() {
 
 #[test]
 fn retry_for_unknown_group_errors() {
-    let storage =
-        FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory_for_test().expect("storage"));
+    let storage = FlakyGroupRecordStorage::in_memory();
     let mut engine = build_flaky_engine(storage);
     let unknown = GroupId::new(b"never-quarantined".to_vec());
     assert!(matches!(
@@ -2626,10 +1960,8 @@ fn retry_for_unknown_group_errors() {
 
 fn build_named_client(name: &[u8]) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
     let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
-    let engine = EngineBuilder::new(storage.clone())
+    let engine = signed_builder(storage.clone(), name)
         .legacy_compatibility_profile()
-        .identity(pad32(name))
-        .account_identity_proof_signer(proof_signer(name))
         .peeler(Box::new(MockPeeler))
         .build()
         .expect("build client");
@@ -2678,8 +2010,7 @@ fn quarantined_alice_with_live_bob() -> (
     Engine<SqliteAccountStorage>,
     GroupId,
 ) {
-    let storage =
-        FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory_for_test().expect("storage"));
+    let storage = FlakyGroupRecordStorage::in_memory();
     let mut alice = build_flaky_engine(storage.clone());
     let (mut bob, _bob_storage) = build_named_client(b"bob-quarantine");
 
@@ -3018,10 +2349,8 @@ fn rejoin_welcome_clears_quarantine() {
     bob.confirm_published(pending).expect("bob confirms");
 
     let alice_storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
-    let mut alice = EngineBuilder::new(alice_storage.clone())
+    let mut alice = signed_builder(alice_storage.clone(), b"alice-rejoin")
         .legacy_compatibility_profile()
-        .identity(pad32(b"alice-rejoin"))
-        .account_identity_proof_signer(proof_signer(b"alice-rejoin"))
         .peeler(Box::new(MockPeeler))
         .build()
         .expect("build alice");
@@ -3097,10 +2426,8 @@ fn rejoin_welcome_replays_and_retires_quarantine_retained_input() {
     bob.confirm_published(pending).expect("bob confirms");
 
     let alice_storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
-    let mut alice = EngineBuilder::new(alice_storage.clone())
+    let mut alice = signed_builder(alice_storage.clone(), b"alice-replay")
         .legacy_compatibility_profile()
-        .identity(pad32(b"alice-replay"))
-        .account_identity_proof_signer(proof_signer(b"alice-replay"))
         .peeler(Box::new(MockPeeler))
         .build()
         .expect("build alice");
@@ -3744,6 +3071,7 @@ fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() 
     // applications and `PeelDeferred` rows.
     use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
     use cgka_traits::message::StoredMessagePayload;
+    use cgka_traits::storage::{ConvergencePassStorage, ConvergencePolicyStorage};
 
     let storage = FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory().unwrap());
     let mut initial = build_flaky_engine(storage.clone());
@@ -3836,10 +3164,8 @@ fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() 
     drop(initial);
 
     let build_sqlite_engine = || {
-        EngineBuilder::new(storage.inner.clone())
+        signed_builder(storage.inner.clone(), b"alice-hydration")
             .legacy_compatibility_profile()
-            .identity(pad32(b"alice-hydration"))
-            .account_identity_proof_signer(proof_signer(b"alice-hydration"))
             .peeler(Box::new(MockPeeler))
             .build()
             .expect("build sqlite engine")
