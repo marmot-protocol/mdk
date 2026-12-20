@@ -218,7 +218,7 @@ While iterating, run only the test you are working on. Before each push, run onc
 cargo fmt --all
 cargo clippy -p <crate> --all-targets --locked -- -D warnings                  # each crate you changed, default features
 cargo clippy -p <crate> --all-targets --all-features --locked -- -D warnings   # each crate you changed, all features
-just dependents-nextest                                                        # changed crates and every crate depending on one
+just dependents-nextest                                                        # fast mode: changed crates' nextest + cargo check on all reverse dependents
 ```
 
 - `just dependents-nextest` runs fast local verification by default: full nextest suites on every crate you changed

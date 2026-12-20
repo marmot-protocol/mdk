@@ -494,7 +494,8 @@ Merge only in land mode, and only the head that was verified and reviewed.
    this PR awaits CI: if `merge-tree` reports a conflict, or if `origin/master`
    changed an overlapping crate or shared build input, rebase onto
    `origin/master` and apply step 3's clean-rebase rule (or redo steps 2 and 3
-   on conflict) before merging.
+   on conflict), then push the rebased head, return to step 5 until
+   `Required CI` is green on it, and start this list again.
 4. Re-read `gh pr view <pr> --json headRefOid,isDraft,mergeStateStatus,reviewDecision,latestReviews`.
    `headRefOid` must be the reviewed head, `isDraft` must be `false`, neither
    `reviewDecision` (`REVIEW_REQUIRED` / `CHANGES_REQUESTED`) nor `latestReviews`

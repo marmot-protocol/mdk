@@ -110,8 +110,9 @@ review, and each round after you answer findings adds one. A seat rerun after
 a failure, or a fallback replacing a seat, keeps the round's number. Once both
 seats have said merge on some head, the count is over: a later round (after a
 rebase that had to resolve a conflict, say) starts again at 1. A clean rebase
-needs no new round; see land-change step 3. The script refuses a round past 3 unless you
-pass `--user-approved` (see [When review does not
+needs no new round; see land-change step 3. The script refuses a round past 3
+unless you pass `--user-approved`, or `--arbiter-approved` for round 4 only
+after a Staff Arbiter `one-more-round` (see [When review does not
 converge](#when-review-does-not-converge)).
 
 Both seats follow [the code review checklist](review-checks.md), including
@@ -161,9 +162,9 @@ away: the seat, the reason, the log excerpt and any paths it wrote. Then
 check that seat's launch flags.
 
 If a seat fails, rerun it once in a freshly prepared round with the same
-`--round`, `--notes` and `--user-approved` (one that is out of usage goes to
-its fallback instead). If it fails again, stop and tell the user; one review
-is not enough.
+`--round`, `--notes`, and any `--user-approved`, `--arbiter-approved`, or
+`--arbiter` flag (one that is out of usage goes to its fallback instead). If it
+fails again, stop and tell the user; one review is not enough.
 
 When both seats are decided, clean up the round's checkouts and inputs, then keep
 `OUT_DIR` until you have answered the findings:

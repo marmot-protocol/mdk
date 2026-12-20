@@ -313,6 +313,19 @@ class DependentsNextestTests(unittest.TestCase):
         self.assertEqual(packages(ffi_cmds[0]), ["marmot-c", "marmot-ffi-runtime"])
         self.assertEqual(dependents_nextest.check_commands(["crates/marmot-ffi-runtime/src/lib.rs"], graph, FEATURES, full=False), [])
 
+    def test_justfile_test_features_preserve_policy_overrides_in_fast_mode(self):
+        justfile = (SCRIPT_DIR.parent / "Justfile").read_text(encoding="utf-8")
+        line = next(l for l in justfile.splitlines() if l.startswith("test-features :="))
+        justfile_features = line.split('"', 2)[1].split(",")
+        for path, expected_feature in (
+            ("crates/marmot-app/src/lib.rs", "marmot-app/test-policy-overrides"),
+            ("crates/marmot-session/src/lib.rs", "marmot-session/test-policy-overrides"),
+            ("crates/marmot-app/tests/relay_runtime.rs", "marmot-app-tests/test-policy-overrides"),
+        ):
+            with self.subTest(path=path):
+                cmd = nextest_commands([path], WORKSPACE, justfile_features, full=False)[0]
+                self.assertIn(expected_feature, features(cmd))
+
     def test_main_propagates_failed_reverse_dependent_check(self):
         events: list[str] = []
 
