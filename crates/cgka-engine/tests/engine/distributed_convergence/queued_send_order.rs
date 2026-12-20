@@ -648,7 +648,7 @@ fn an_invite_behind_a_queued_message_never_shows_it_to_the_invitee() {
     let epoch = alice.epoch(&group_id).unwrap().0;
     queue_message(&mut alice, &group_id, "sent before the invite");
 
-    let invite = invite(&mut alice, &group_id, dave.fresh_key_package().unwrap());
+    let invite = send_invite(&mut alice, &group_id, dave.fresh_key_package().unwrap());
     let invite_queued = matches!(invite, SendResult::Queued { .. });
     let mut published = Published::default();
     published.take(&mut alice, &group_id, invite);
@@ -830,7 +830,7 @@ fn assert_requeue_in_same_ms_is_collision_free(use_zero_entropy: bool) {
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let mut builder = client_builder(b"carol", carol_storage.clone())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .convergence_clock(Arc::new(clock));
     if use_zero_entropy {
         builder = builder.maintenance_sources(

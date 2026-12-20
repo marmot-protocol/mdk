@@ -5,6 +5,7 @@
     reason = "tests read stored records and OpenMLS state directly to assert what the engine persisted"
 )]
 
+use crate::support::selfremove_registry;
 use cgka_engine::Engine;
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_traits::EngineError;
@@ -23,108 +24,33 @@ use storage_sqlite::SqliteAccountStorage;
 
 #[path = "capabilities/leaf_advertisement.rs"]
 mod leaf_advertisement;
-
 use crate::support::raw_inbox::join_raw;
 use fixtures::{
     apply, builder, confirm_legacy_group, create_legacy_group, group_request, memory, mock_peeler,
-    publish, publish_invite, routed, self_remove_registry,
+    publish, publish_invite, routed,
 };
 
 pub(super) mod fixtures {
-    use crate::support::{proof_signer, raw_inbox::seal_and_bind};
+    use crate::support::{
+        MockPeeler, hash_id, pad32, proof_signer, raw_inbox::seal_and_bind, selfremove_registry,
+    };
     use cgka_engine::canonicalization::ConvergenceStatus;
     use cgka_engine::feature_registry::FeatureRegistry;
     use cgka_engine::{DEFAULT_CIPHERSUITE, Engine, EngineBuilder};
-    use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
     use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, KeyPackage, SendIntent, SendResult};
     use cgka_traits::engine_state::PendingStateRef;
-    use cgka_traits::error::PeelerError;
     use cgka_traits::group::ProtocolProfile;
-    use cgka_traits::group_context::GroupContextSnapshot;
-    use cgka_traits::ingest::{PeeledContent, PeeledMessage};
-    use cgka_traits::peeler::{PreparedGroupMessage, TransportPeeler};
+
+    use cgka_traits::peeler::TransportPeeler;
     use cgka_traits::storage::{AccountDeviceSignerStorage, StorageProvider};
-    use cgka_traits::transport::{
-        EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-    };
-    use cgka_traits::types::{GroupId, MemberId, MessageId};
+    use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
+    use cgka_traits::types::{GroupId, MemberId};
     use openmls::group::MlsGroup;
     use openmls_basic_credential::SignatureKeyPair;
     use storage_sqlite::SqliteAccountStorage;
 
-    pub fn pad32(name: &[u8]) -> Vec<u8> {
-        // Marmot credential identities MUST be a valid 32-byte x-only secp256k1
-        // public key (spec/foundation/identity.md). Derive one deterministically
-        // from the ergonomic label so admin/member tracking stays stable across a
-        // run while the engine accepts the identity.
-        use k256::schnorr::SigningKey;
-        use sha2::{Digest, Sha256};
-        let mut counter = 0u64;
-        loop {
-            let mut material = [0u8; 32];
-            let mut hasher = Sha256::new();
-            hasher.update(b"cgka-engine-test-identity-v1");
-            hasher.update(name);
-            hasher.update(counter.to_be_bytes());
-            material.copy_from_slice(&hasher.finalize());
-            if let Ok(sk) = SigningKey::from_slice(&material) {
-                return sk.verifying_key().to_bytes().to_vec();
-            }
-            counter += 1;
-        }
-    }
-
-    pub fn hash_id(bytes: &[u8]) -> MessageId {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut h = DefaultHasher::new();
-        bytes.hash(&mut h);
-        MessageId::new(h.finish().to_be_bytes().to_vec())
-    }
-
-    pub fn peel(msg: &TransportMessage) -> PeeledMessage {
-        PeeledMessage {
-            id: msg.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.payload.clone(),
-            },
-            origin: msg.clone(),
-        }
-    }
-
-    pub struct MockPeeler<F>(pub F);
-
-    impl<F: Fn(&[u8]) -> MessageId + Send + Sync> TransportPeeler for MockPeeler<F> {
-        fn peel_group_message(
-            &self,
-            prepared: &PreparedGroupMessage<'_>,
-            _ctx: &GroupContextSnapshot,
-        ) -> Result<PeeledMessage, PeelerError> {
-            Ok(peel(prepared.message))
-        }
-
-        fn wrap_group_message(
-            &self,
-            payload: &EncryptedPayload,
-            _ctx: &GroupContextSnapshot,
-        ) -> Result<TransportMessage, PeelerError> {
-            Ok(TransportMessage {
-                id: (self.0)(&payload.ciphertext),
-                payload: payload.ciphertext.clone(),
-                timestamp: Timestamp(0),
-                causal_deps: vec![],
-                source: TransportSource("mock".into()),
-                envelope: TransportEnvelope::GroupMessage {
-                    transport_group_id: vec![],
-                },
-            })
-        }
-    }
-
     pub fn mock_peeler() -> Box<dyn TransportPeeler> {
-        Box::new(MockPeeler(hash_id))
+        Box::new(MockPeeler::DEFAULT)
     }
 
     pub fn raw_message(payload: Vec<u8>, group_id: &GroupId, source: &str) -> TransportMessage {
@@ -149,19 +75,6 @@ pub(super) mod fixtures {
         }
     }
 
-    pub fn self_remove_registry() -> FeatureRegistry {
-        let mut r = FeatureRegistry::new();
-        r.register(
-            Feature("self-remove"),
-            CapabilityRequirement {
-                requires: Capability::Proposal(10),
-                level: RequirementLevel::Required,
-                description: "MIP-03",
-            },
-        );
-        r
-    }
-
     pub fn memory() -> SqliteAccountStorage {
         SqliteAccountStorage::in_memory_for_test().unwrap()
     }
@@ -183,14 +96,14 @@ pub(super) mod fixtures {
         id: &[u8],
         storage: SqliteAccountStorage,
     ) -> EngineBuilder<SqliteAccountStorage> {
-        builder(id, storage, self_remove_registry(), mock_peeler()).legacy_compatibility_profile()
+        builder(id, storage, selfremove_registry(), mock_peeler()).legacy_compatibility_profile()
     }
 
     pub fn current_builder(
         id: &[u8],
         storage: SqliteAccountStorage,
     ) -> EngineBuilder<SqliteAccountStorage> {
-        builder(id, storage, self_remove_registry(), mock_peeler())
+        builder(id, storage, selfremove_registry(), mock_peeler())
             .protocol_profile(ProtocolProfile::Current)
     }
 
@@ -350,7 +263,7 @@ const REACTIONS_PROPOSAL: u16 = 0xFF01;
 const TEST_APP_COMPONENT: u16 = 0x8101;
 
 fn reactions_registry() -> FeatureRegistry {
-    let mut r = self_remove_registry();
+    let mut r = selfremove_registry();
     r.register(
         Feature("reactions"),
         CapabilityRequirement {
@@ -363,7 +276,7 @@ fn reactions_registry() -> FeatureRegistry {
 }
 
 fn component_registry() -> FeatureRegistry {
-    let mut r = self_remove_registry();
+    let mut r = selfremove_registry();
     r.register(
         Feature("test-app-component"),
         CapabilityRequirement {
@@ -712,7 +625,7 @@ fn create_group_requested_optional_feature_becomes_required() {
 #[test]
 fn create_group_rejects_invitee_missing_requested_optional_feature() {
     let mut alice = build_client(b"alice", reactions_registry());
-    let mut bob = build_client(b"bob", self_remove_registry());
+    let mut bob = build_client(b"bob", selfremove_registry());
     let bob_kp = bob.fresh_key_package().unwrap();
 
     let err = alice
@@ -832,7 +745,7 @@ const FEATURE_UNDER_TEST: Feature = Feature("matrix-feat");
 const FEATURE_CAP_PROPOSAL: u16 = 0xF301;
 
 fn registry_for(level: Level, supports_feat: bool) -> FeatureRegistry {
-    let mut r = self_remove_registry();
+    let mut r = selfremove_registry();
     if supports_feat {
         r.register(
             FEATURE_UNDER_TEST,
@@ -1136,7 +1049,7 @@ use cgka_traits::agent_text_stream::{
 /// a KeyPackage minted with it carries the `receive`/`send`/`fanout` backing
 /// extension types.
 fn registry_with_agent_stream_roles() -> FeatureRegistry {
-    let mut r = self_remove_registry();
+    let mut r = selfremove_registry();
     for (feature, capability) in [
         (
             AGENT_TEXT_STREAM_QUIC_RECEIVE_FEATURE,
@@ -1204,7 +1117,7 @@ fn create_group_rejects_invitee_missing_required_role_capability() {
     let mut alice = stream_client(b"alice", registry_with_agent_stream_roles());
     // Bob supports the component but does NOT advertise any role capability
     // (registry without the role features), so his KeyPackage lacks `receive`.
-    let mut bob = stream_client(b"bob", self_remove_registry());
+    let mut bob = stream_client(b"bob", selfremove_registry());
     let bob_kp = bob.fresh_key_package().unwrap();
 
     let request = stream_request(bob_kp.clone());
@@ -1256,7 +1169,7 @@ fn invite_rejects_member_missing_required_role_capability() {
     }
 
     // Bob supports the component but advertises no role capability.
-    let mut bob = stream_client(b"bob", self_remove_registry());
+    let mut bob = stream_client(b"bob", selfremove_registry());
     let bob_kp = bob.fresh_key_package().unwrap();
 
     let requirements = alice.invite_key_package_requirements(&group_id).unwrap();
@@ -1307,7 +1220,7 @@ fn join_welcome_self_check_rejects_local_member_missing_required_role() {
     // Rebuild bob on the same storage (same identity + KeyPackage key material)
     // but with a registry that no longer advertises any agent-stream role, so
     // his runtime support lacks the receive role the group requires.
-    let mut downgraded_bob = stream_client_on(b"bob", bob_storage, self_remove_registry());
+    let mut downgraded_bob = stream_client_on(b"bob", bob_storage, selfremove_registry());
     let err = join_raw(&mut downgraded_bob, welcome)
         .expect_err("downgraded bob no longer advertises the required receive role");
     assert!(
@@ -1721,7 +1634,7 @@ fn account_devices_becomes_eligible_only_for_explicit_activation() {
 /// default advertisements, and retains the requirement owner's profile/suite.
 #[test]
 fn key_package_metadata_filter_keeps_implicit_defaults_profile_and_suite() {
-    let mut registry = self_remove_registry();
+    let mut registry = selfremove_registry();
     for (feature, requires) in [
         (Feature("implicit-extension"), Capability::Extension(1)),
         (Feature("implicit-proposal"), Capability::Proposal(1)),

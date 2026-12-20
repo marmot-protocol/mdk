@@ -18,94 +18,28 @@
     reason = "tests read stored records and OpenMLS state directly to assert what the engine persisted"
 )]
 
+use crate::support::{MockPeeler, pad32, selfremove_registry};
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::{ConvergenceClock, Engine, EngineBuilder};
 use cgka_traits::engine::{
     CgkaEngine, CreateGroupRequest, GroupEvent, KeyPackage, OutboundWelcome, SendIntent, SendResult,
 };
 use cgka_traits::engine_state::PendingStateRef;
-use cgka_traits::error::PeelerError;
-use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{PeeledContent, PeeledMessage};
-use cgka_traits::message::{MessageState, StoredMessagePayload};
-use cgka_traits::peeler::TransportPeeler;
-use cgka_traits::storage::{CommittedRosterStorage, GroupStorage, MessageStorage};
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
-use cgka_traits::types::{EpochId, GroupId, MessageId};
-use storage_sqlite::{SqlCipherKey, SqliteAccountStorage};
 
 use crate::support;
+use cgka_traits::message::{MessageState, StoredMessagePayload};
+use cgka_traits::storage::{CommittedRosterStorage, GroupStorage, MessageStorage};
+use cgka_traits::transport::{TransportEnvelope, TransportMessage};
+use cgka_traits::types::{EpochId, GroupId, MessageId};
+use storage_sqlite::{SqlCipherKey, SqliteAccountStorage};
 use support::committed_roster::checked_committed_roster;
 use support::proof_signer;
 use support::raw_inbox::{join_raw, seal_and_bind};
 
+const PEELER: MockPeeler = MockPeeler::with_source("pending-commit-recovery");
+
 #[path = "pending_commit_recovery/recovery_mirror.rs"]
 mod recovery_mirror;
-
-fn pad32(name: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-fn hash_id(bytes: &[u8]) -> MessageId {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    bytes.hash(&mut h);
-    MessageId::new(h.finish().to_be_bytes().to_vec())
-}
-
-struct MockPeeler;
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: hash_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("pending-commit-recovery".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
-    }
-}
 
 fn client_builder(
     storage: SqliteAccountStorage,
@@ -115,7 +49,7 @@ fn client_builder(
         .legacy_compatibility_profile()
         .identity(pad32(identity))
         .account_identity_proof_signer(proof_signer(identity))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
 }
 
 fn build_client(storage: SqliteAccountStorage, identity: &[u8]) -> Engine<SqliteAccountStorage> {
@@ -123,22 +57,6 @@ fn build_client(storage: SqliteAccountStorage, identity: &[u8]) -> Engine<Sqlite
         .feature_registry(FeatureRegistry::new())
         .build()
         .expect("build engine")
-}
-
-/// Feature registry that advertises MIP-03 SelfRemove support so the
-/// auto-committer fires on a peer's leave proposal.
-fn selfremove_registry() -> FeatureRegistry {
-    use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    r
 }
 
 fn stage_group(

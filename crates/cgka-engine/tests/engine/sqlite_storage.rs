@@ -18,90 +18,19 @@ use cgka_engine::wire_format::{
 };
 use cgka_engine::{Engine, EngineBuilder};
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendResult};
-use cgka_traits::error::PeelerError;
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{PeeledContent, PeeledMessage};
-use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::{GroupStorage, StorageProvider};
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
-use cgka_traits::types::{EpochId, MemberId, MessageId};
+use cgka_traits::transport::Timestamp;
+use cgka_traits::types::{EpochId, MemberId};
 use openmls::group::{MlsGroup, MlsGroupJoinConfig};
 use openmls::prelude::SenderRatchetConfiguration;
 use storage_sqlite::{SqlCipherKey, SqliteAccountStorage};
 
 use crate::support;
-use support::proof_signer;
+use support::{MockPeeler, hash_id, pad32, proof_signer};
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    // Marmot credential identities MUST be a valid 32-byte x-only secp256k1
-    // public key (spec/foundation/identity.md). Derive one deterministically
-    // from the ergonomic label so admin/member tracking stays stable across a
-    // run while the engine accepts the identity.
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-fn hash_id(bytes: &[u8]) -> MessageId {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let mut h = DefaultHasher::new();
-    bytes.hash(&mut h);
-    MessageId::new(h.finish().to_be_bytes().to_vec())
-}
-
-struct MockPeeler;
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: hash_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("sqlite-smoke".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
-    }
-}
+const PEELER: MockPeeler = MockPeeler::with_source("sqlite-smoke");
 
 fn build_client(storage: SqliteAccountStorage, identity: &[u8]) -> Engine<SqliteAccountStorage> {
     EngineBuilder::new(storage)
@@ -109,7 +38,7 @@ fn build_client(storage: SqliteAccountStorage, identity: &[u8]) -> Engine<Sqlite
         .identity(pad32(identity))
         .account_identity_proof_signer(proof_signer(identity))
         .feature_registry(FeatureRegistry::new())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .expect("build engine")
 }
@@ -376,7 +305,7 @@ fn safe_exports_keep_their_source_and_puncturing_across_reopen() {
         EngineBuilder::new(storage)
             .identity(pad32(b"safe-export-source"))
             .account_identity_proof_signer(proof_signer(b"safe-export-source"))
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(PEELER))
             .build()
             .unwrap()
     }
@@ -582,7 +511,7 @@ fn local_forget_commits_before_dropping_pending_work_and_survives_reopen() {
                     .chain([NOSTR_ROUTING_COMPONENT_ID])
                     .collect::<Vec<_>>(),
             )
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(PEELER))
             .build()
             .unwrap()
     }

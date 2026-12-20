@@ -261,7 +261,7 @@ fn an_invite_with_a_bad_key_package_signature_is_refused_before_it_is_queued() {
             .is_empty(),
         "nothing was queued"
     );
-    let valid = invite(&mut carol, &group_id, valid_key_package);
+    let valid = send_invite(&mut carol, &group_id, valid_key_package);
     assert!(matches!(valid, SendResult::Queued { .. }), "{valid:?}");
     assert_eq!(
         carol_storage

@@ -6,9 +6,9 @@
     reason = "tests read the stored group record and OpenMLS state the engine persisted"
 )]
 
-use std::sync::{Arc, Mutex};
-
+use crate::support;
 use crate::support::raw_inbox::{join_raw, seal_and_bind};
+use crate::support::{FixedClock, MockPeeler, pad32, sha256_id};
 use cgka_engine::account_identity_proof::{
     AccountIdentityProofRequest, AccountIdentityProofSigner,
 };
@@ -24,58 +24,33 @@ use cgka_traits::app_components::{
 use cgka_traits::engine::{
     CgkaEngine as _, CreateGroupRequest, KeyPackage, SendIntent, SendResult,
 };
+use cgka_traits::error::EngineError;
 use cgka_traits::ingest::IngestOutcome;
+use cgka_traits::ingest::PeeledContent;
 use cgka_traits::maintenance::{GroupMaintenanceState, ReInitCandidate, WallClock};
+use cgka_traits::storage::AccountDeviceSignerStorage as _;
 use cgka_traits::storage::{DeviceGroupWelcomeExpectation, StorageProvider as _};
+use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
+use cgka_traits::types::MessageId;
 use cgka_traits::types::{EpochId, GroupId};
 use openmls::group::MlsGroup;
 use openmls::prelude::{
     KeyPackage as MlsKeyPackage, MlsMessageBodyIn, MlsMessageIn, ProtocolVersion,
     hash_ref::KeyPackageRef,
 };
+use openmls_traits::types::SignatureScheme;
+use std::sync::{Arc, Mutex};
+use storage_sqlite::SqliteAccountStorage;
 use tls_codec::Deserialize as _;
 
-use cgka_traits::error::{EngineError, PeelerError};
-use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{PeeledContent, PeeledMessage};
-use cgka_traits::peeler::TransportPeeler;
-use cgka_traits::storage::AccountDeviceSignerStorage as _;
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
-use cgka_traits::types::MessageId;
-use openmls_traits::types::SignatureScheme;
-use sha2::{Digest, Sha256};
-use storage_sqlite::SqliteAccountStorage;
-
-use crate::support;
+const PEELER: MockPeeler = MockPeeler::with_source("multi-suite-mock")
+    .routed()
+    .with_id(sha256_id);
 
 pub(super) const PQ_SUITE: Ciphersuite =
     Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 const UNSUPPORTED_CLASSICAL_SUITE: Ciphersuite =
     Ciphersuite::MLS_256_DHKEMX448_AES256GCM_SHA512_Ed448;
-
-pub(super) fn valid_identity(seed: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(seed);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-pub(super) fn sha256_id(bytes: &[u8]) -> MessageId {
-    MessageId::new(Sha256::digest(bytes).to_vec())
-}
 
 struct RecordingProofSigner {
     inner: Arc<dyn AccountIdentityProofSigner>,
@@ -103,68 +78,6 @@ impl AccountIdentityProofSigner for RecordingProofSigner {
             .expect("recording mutex")
             .push(request.ciphersuite);
         self.inner.sign_account_identity_proof(request)
-    }
-}
-
-struct MockPeeler(&'static str);
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: sha256_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: Vec::new(),
-            source: TransportSource(self.0.into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: ctx.transport_group_id().unwrap_or_default().to_vec(),
-            },
-        })
-    }
-}
-
-#[derive(Clone)]
-struct FixedWallClock(Arc<std::sync::atomic::AtomicU64>);
-
-impl FixedWallClock {
-    fn at(ts: u64) -> Self {
-        Self(Arc::new(std::sync::atomic::AtomicU64::new(ts)))
-    }
-
-    fn set(&self, ts: u64) {
-        self.0.store(ts, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-impl WallClock for FixedWallClock {
-    fn now(&self) -> Timestamp {
-        Timestamp(self.0.load(std::sync::atomic::Ordering::SeqCst))
-    }
-
-    fn now_ms(&self) -> u64 {
-        self.0
-            .load(std::sync::atomic::Ordering::SeqCst)
-            .saturating_mul(1_000)
     }
 }
 
@@ -218,9 +131,9 @@ fn stored_private_packages(
 
 fn signed_builder(seed: &[u8]) -> EngineBuilder<SqliteAccountStorage> {
     EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(valid_identity(seed))
+        .identity(pad32(seed))
         .account_identity_proof_signer(support::proof_signer(seed))
-        .peeler(Box::new(MockPeeler("multi-suite-mock")))
+        .peeler(Box::new(PEELER))
 }
 
 pub(super) fn group_request(
@@ -452,9 +365,9 @@ fn default_engine_stays_strictly_lazy_on_0x0001() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let (proof_signer, requested_suites) = RecordingProofSigner::new(b"lazy-default-suite");
     let engine = EngineBuilder::new(storage.clone())
-        .identity(valid_identity(b"lazy-default-suite"))
+        .identity(pad32(b"lazy-default-suite"))
         .account_identity_proof_signer(proof_signer)
-        .peeler(Box::new(MockPeeler("multi-suite-mock")))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
 
@@ -560,10 +473,10 @@ fn multi_suite_hooks_list_lifecycles_retire_with_known_ref_and_read_leaf_ciphers
         )
         .unwrap();
         let engine = EngineBuilder::new(storage.clone())
-            .identity(valid_identity(b"shared-default-hooks"))
+            .identity(pad32(b"shared-default-hooks"))
             .account_identity_proof_signer(support::proof_signer(b"shared-default-hooks"))
             .supported_app_components(supported_app_components.clone())
-            .peeler(Box::new(MockPeeler("multi-suite-mock")))
+            .peeler(Box::new(PEELER))
             .build()
             .unwrap();
         (engine, storage)
@@ -692,8 +605,7 @@ fn multi_suite_hooks_list_lifecycles_retire_with_known_ref_and_read_leaf_ciphers
 
 mod pq {
     use super::*;
-    use std::path::Path;
-
+    use crate::support::raw_inbox::{ingest_raw, raw_seal, raw_unseal, raw_welcome_message};
     use cgka_engine::device_tag::{
         DeviceTagClaim, device_tag_claim, device_tag_claim_for_ciphersuite,
     };
@@ -709,7 +621,6 @@ mod pq {
     };
     use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
     use cgka_traits::engine::{GroupEvent, GroupHydrationQuarantineReason, SiblingKeyPackage};
-
     use cgka_traits::ingest::{InboundResourceLimit, IngestOutcome, InputRejectionCategory};
     use cgka_traits::maintenance::{
         KeyPackageLifecycleState, MaintenancePhase, SystemWallClock, WallClock,
@@ -720,10 +631,9 @@ mod pq {
     use openmls_basic_credential::SignatureKeyPair;
     use openmls_traits::OpenMlsProvider as _;
     use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
+    use std::path::Path;
     use storage_sqlite::SqlCipherKey;
     use tls_codec::Serialize as _;
-
-    use crate::support::raw_inbox::{ingest_raw, raw_seal, raw_unseal, raw_welcome_message};
 
     fn db_key() -> SqlCipherKey {
         SqlCipherKey::raw([0x5a; 32])
@@ -746,10 +656,10 @@ mod pq {
             .chain(extra_app_components.iter().copied())
             .collect();
         let engine = EngineBuilder::new(storage.clone())
-            .identity(valid_identity(seed))
+            .identity(pad32(seed))
             .account_identity_proof_signer(proof_signer)
             .supported_app_components(supported_app_components)
-            .peeler(Box::new(MockPeeler("multi-suite-mock")))
+            .peeler(Box::new(PEELER))
             .supported_ciphersuites(suites.iter().copied())
             .build()
             .unwrap();
@@ -784,7 +694,7 @@ mod pq {
         registry: cgka_engine::feature_registry::FeatureRegistry,
     ) -> Engine<SqliteAccountStorage> {
         EngineBuilder::new(storage)
-            .identity(valid_identity(seed))
+            .identity(pad32(seed))
             .account_identity_proof_signer(support::proof_signer(seed))
             .account_identity_proof_v3_signer(support::v3_proof_signer(seed))
             .feature_registry(registry)
@@ -793,7 +703,7 @@ mod pq {
                     .into_iter()
                     .chain(extra_app_components.iter().copied()),
             )
-            .peeler(Box::new(MockPeeler("multi-suite-mock")))
+            .peeler(Box::new(PEELER))
             .supported_ciphersuites(suites.iter().copied())
             .build()
             .unwrap()
@@ -3134,7 +3044,7 @@ mod pq {
     fn open_reinit_client(
         path: Option<&Path>,
         seed: &[u8],
-        clock: &FixedWallClock,
+        clock: &FixedClock,
     ) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
         open_reinit_client_with_components(path, seed, clock, &[])
     }
@@ -3142,7 +3052,7 @@ mod pq {
     fn open_reinit_client_with_components(
         path: Option<&Path>,
         seed: &[u8],
-        clock: &FixedWallClock,
+        clock: &FixedClock,
         extra: &[u16],
     ) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
         let (builder, storage) = reinit_builder(path, seed, clock, extra);
@@ -3158,7 +3068,7 @@ mod pq {
     fn reinit_builder(
         path: Option<&Path>,
         seed: &[u8],
-        clock: &FixedWallClock,
+        clock: &FixedClock,
         extra: &[u16],
     ) -> (EngineBuilder<SqliteAccountStorage>, SqliteAccountStorage) {
         let storage = match path {
@@ -3169,7 +3079,7 @@ mod pq {
         components.extend(extra.iter().copied());
         let (proof_signer, _) = RecordingProofSigner::new(seed);
         let builder = EngineBuilder::new(storage.clone())
-            .identity(valid_identity(seed))
+            .identity(pad32(seed))
             .account_identity_proof_signer(proof_signer)
             .protocol_profile(cgka_traits::group::ProtocolProfile::Current)
             .supported_app_components(components)
@@ -3177,7 +3087,7 @@ mod pq {
                 Arc::new(clock.clone()),
                 Arc::new(cgka_traits::maintenance::OsEntropy),
             )
-            .peeler(Box::new(MockPeeler("multi-suite-mock")));
+            .peeler(Box::new(PEELER));
         (builder, storage)
     }
 
@@ -3394,7 +3304,7 @@ mod pq {
         };
 
         let now_secs = SystemWallClock.now().0;
-        let clock = FixedWallClock::at(now_secs);
+        let clock = FixedClock::at(now_secs);
         let (mut alice, _) = open_reinit_client(None, b"reinit-reuse-alice", &clock);
         let (mut bob, _) = open_reinit_client(None, b"reinit-reuse-bob", &clock);
         let bob_kp = bob.fresh_key_package().unwrap();
@@ -3474,12 +3384,11 @@ mod pq {
         use cgka_traits::engine::GroupStateChange;
 
         let now_secs = SystemWallClock.now().0;
-        let clock = FixedWallClock::at(now_secs);
+        let clock = FixedClock::at(now_secs);
         let dir = tempfile::tempdir().unwrap();
         let alice_db = dir.path().join("alice.sqlite3");
         let bob_db = dir.path().join("bob.sqlite3");
         let carol_db = dir.path().join("carol.sqlite3");
-
         use cgka_traits::storage::GroupStorage as _;
 
         let (mut alice, alice_storage) = open_reinit_client(Some(&alice_db), b"e2e-alice", &clock);
@@ -3911,7 +3820,7 @@ mod pq {
         // but Epoch >= 2 WelcomeRoute::Delivery must NOT forge local lineage edges.
         if inline_ratchet_tree {
             let (mut dave, dave_storage) =
-                open_reinit_client(None, b"e2e-dave-ext", &FixedWallClock::at(now_secs + 10));
+                open_reinit_client(None, b"e2e-dave-ext", &FixedClock::at(now_secs + 10));
             let dave_kp = dave.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
             let SendResult::GroupEvolution {
                 msg: add_dave,
@@ -3952,7 +3861,7 @@ mod pq {
     #[test]
     fn reinit_concurrent_co_admin_race_and_remove_unblock() {
         let now_secs = SystemWallClock.now().0;
-        let clock = FixedWallClock::at(now_secs);
+        let clock = FixedClock::at(now_secs);
         let (mut alice, _) = open_reinit_client(None, b"race-alice", &clock);
         let (mut bob, _) = open_reinit_client(None, b"race-bob", &clock);
         let (mut carol, _) = open_reinit_client(None, b"race-carol", &clock);
@@ -4100,7 +4009,7 @@ mod pq {
         use cgka_traits::GroupStorage as _;
 
         let now_secs = SystemWallClock.now().0;
-        let clock = FixedWallClock::at(now_secs);
+        let clock = FixedClock::at(now_secs);
         let (mut alice, _) = open_reinit_client(None, b"neg-alice", &clock);
         let (mut bob, bob_storage) = open_reinit_client(None, b"neg-bob", &clock);
         let bob_kp = bob.fresh_key_package().unwrap();
@@ -4567,7 +4476,7 @@ mod pq {
         use cgka_traits::storage::{PrivateKeyPackageKind, WelcomeStorage as _};
 
         let now_secs = SystemWallClock.now().0;
-        let clock = FixedWallClock::at(now_secs);
+        let clock = FixedClock::at(now_secs);
         let dir = tempfile::tempdir().unwrap();
         let bob_db = dir.path().join("bob.sqlite");
         let carol_db = dir.path().join("carol.sqlite");
@@ -4928,7 +4837,7 @@ mod pq {
         let bob_db = dir.path().join("renew-bob.sqlite");
         let carol_db = dir.path().join("renew-carol.sqlite");
         let real_now = SystemWallClock.now().0;
-        let clock = FixedWallClock::at(real_now);
+        let clock = FixedClock::at(real_now);
 
         let (mut alice, _) = open_reinit_client(Some(&alice_db), b"renew-alice", &clock);
         let (mut bob, bob_storage) = open_reinit_client(Some(&bob_db), b"renew-bob", &clock);
@@ -5058,7 +4967,7 @@ mod pq {
         let alice_db = dir.path().join("tree-rec-alice.sqlite");
         let bob_db = dir.path().join("tree-rec-bob.sqlite");
         let now_secs = SystemWallClock.now().0;
-        let clock = FixedWallClock::at(now_secs);
+        let clock = FixedClock::at(now_secs);
 
         let (mut alice, _) = open_reinit_client(Some(&alice_db), b"tree-rec-alice", &clock);
         let (mut bob, bob_storage) = open_reinit_client(Some(&bob_db), b"tree-rec-bob", &clock);
@@ -5257,10 +5166,9 @@ mod pq {
             let dir = tempfile::tempdir().unwrap();
             let alice_db = dir.path().join("abandon-alice.sqlite");
             let now_secs = SystemWallClock.now().0;
-            let clock = FixedWallClock::at(now_secs);
-            let open_alice = |clock: &FixedWallClock| {
-                open_reinit_client(Some(&alice_db), b"abandon-alice", clock)
-            };
+            let clock = FixedClock::at(now_secs);
+            let open_alice =
+                |clock: &FixedClock| open_reinit_client(Some(&alice_db), b"abandon-alice", clock);
             let (mut alice, _) = open_alice(&clock);
             let (mut bob, _) = open_reinit_client(None, b"abandon-bob", &clock);
             let bob_kp = bob.fresh_key_package().unwrap();
@@ -5296,7 +5204,7 @@ mod pq {
                 .is_some()
             };
 
-            let past_deadline = FixedWallClock::at(tombstone.abandonment_deadline + 1);
+            let past_deadline = FixedClock::at(tombstone.abandonment_deadline + 1);
             let (alice, alice_storage) = match abandon {
                 Abandon::Dismiss => {
                     let (mut alice, storage) = open_alice(&clock);
@@ -5359,7 +5267,7 @@ mod pq {
     #[test]
     fn pq_reinit_measurement_writes_nothing_inside_a_committed_transaction() {
         use cgka_traits::storage::StorageProvider as _;
-        let clock = FixedWallClock::at(SystemWallClock.now().0);
+        let clock = FixedClock::at(SystemWallClock.now().0);
         let (mut alice, alice_storage) = open_reinit_client(None, b"measure-alice", &clock);
         let (mut bob, _) = open_reinit_client(None, b"measure-bob", &clock);
         let bob_kp = bob.fresh_key_package().unwrap();
@@ -5412,7 +5320,7 @@ mod pq {
         let alice_db = dir.path().join("ckpt-alice.sqlite");
         let bob_db = dir.path().join("ckpt-bob.sqlite");
         let real_now = SystemWallClock.now().0;
-        let clock = FixedWallClock::at(real_now);
+        let clock = FixedClock::at(real_now);
 
         let (mut alice, alice_storage) = open_reinit_client(Some(&alice_db), b"ckpt-alice", &clock);
         let (mut bob, _) = open_reinit_client(Some(&bob_db), b"ckpt-bob", &clock);
@@ -5705,7 +5613,7 @@ mod pq {
         let dir = tempfile::tempdir().unwrap();
         let carol_db = dir.path().join("defer-open-carol.sqlite");
         let real_now = SystemWallClock.now().0;
-        let clock = FixedWallClock::at(real_now);
+        let clock = FixedClock::at(real_now);
 
         let (mut alice, _) = open_reinit_client(None, b"defer-open-alice", &clock);
         let (mut bob, _) = open_reinit_client(None, b"defer-open-bob", &clock);
@@ -5816,7 +5724,7 @@ mod pq {
         let dir = tempfile::tempdir().unwrap();
         let bob_db = dir.path().join("respond-retry-bob.sqlite");
         let real_now = SystemWallClock.now().0;
-        let clock = FixedWallClock::at(real_now);
+        let clock = FixedClock::at(real_now);
 
         let (mut alice, _) = open_reinit_client(None, b"respond-retry-alice", &clock);
         let (mut bob, bob_storage) =
@@ -5966,7 +5874,7 @@ mod pq {
         use cgka_traits::storage::{GroupStorage as _, StorageError};
 
         let now_secs = SystemWallClock.now().0;
-        let clock = FixedWallClock::at(now_secs);
+        let clock = FixedClock::at(now_secs);
         let dir = tempfile::tempdir().unwrap();
         let bob_db = dir.path().join("bob-wipe.sqlite3");
 
@@ -6186,7 +6094,7 @@ mod pq {
     fn push_reinit_builder(
         path: &Path,
         seed: &[u8],
-        clock: &FixedWallClock,
+        clock: &FixedClock,
     ) -> (EngineBuilder<SqliteAccountStorage>, SqliteAccountStorage) {
         let mut reg = cgka_engine::feature_registry::FeatureRegistry::new();
         register_push(&mut reg);
@@ -6234,12 +6142,12 @@ mod pq {
             comps.push(NOSTR_ROUTING_COMPONENT_ID);
             comps.push(LEAF_INSTANCE_COMPONENT_ID);
             let engine = EngineBuilder::new(storage.clone())
-                .identity(valid_identity(seed))
+                .identity(pad32(seed))
                 .account_identity_proof_signer(proof_signer)
                 .protocol_profile(cgka_traits::group::ProtocolProfile::Current)
                 .feature_registry(reg.clone())
                 .supported_app_components(comps)
-                .peeler(Box::new(MockPeeler("multi-suite-mock")))
+                .peeler(Box::new(PEELER))
                 .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
                 .build()
                 .unwrap();
@@ -6394,7 +6302,7 @@ mod pq {
         };
 
         let now_secs = SystemWallClock.now().0;
-        let clock = FixedWallClock::at(now_secs);
+        let clock = FixedClock::at(now_secs);
         let dir = tempfile::tempdir().unwrap();
 
         let open_push_reinit_client =
@@ -6615,7 +6523,7 @@ mod pq {
         use openmls_basic_credential::SignatureKeyPair;
         use openmls_traits::OpenMlsProvider as _;
 
-        let clock = FixedWallClock::at(SystemWallClock.now().0);
+        let clock = FixedClock::at(SystemWallClock.now().0);
         let dir = tempfile::tempdir().unwrap();
         let open_client = |path: &Path, seed: &[u8]| {
             let (builder, storage) = push_reinit_builder(path, seed, &clock);
@@ -6880,7 +6788,7 @@ mod pq {
         use tls_codec::{Deserialize as _, Serialize as _};
 
         let now_secs = SystemWallClock.now().0;
-        let clock = FixedWallClock::at(now_secs);
+        let clock = FixedClock::at(now_secs);
         let dir = tempfile::tempdir().unwrap();
         let bob_db = dir.path().join("bob-upgrade.sqlite3");
 
@@ -7370,7 +7278,7 @@ mod pq {
 
         for inline_ratchet_tree in [true, false] {
             let now_secs = SystemWallClock.now().0;
-            let clock = FixedWallClock::at(now_secs);
+            let clock = FixedClock::at(now_secs);
             let dir = tempfile::tempdir().unwrap();
             let alice_db = dir.path().join("mixed-alice.sqlite3");
             let bob_db = dir.path().join("mixed-bob.sqlite3");
@@ -7559,10 +7467,9 @@ mod pq {
 
     #[test]
     fn reinit_kind_442_welcome_from_blocked_creator_is_refused_preserving_offer_and_wrap_key() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         use cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID;
         use cgka_traits::peeler::{PQ_WELCOME_DELIVERY_KIND_REINIT, WelcomeAuthorBlockChecker};
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         struct ToggleBlock(AtomicBool);
         impl WelcomeAuthorBlockChecker for ToggleBlock {
@@ -7575,7 +7482,7 @@ mod pq {
         }
 
         let now_secs = SystemWallClock.now().0;
-        let clock = FixedWallClock::at(now_secs);
+        let clock = FixedClock::at(now_secs);
         let (mut alice, _) = open_reinit_client_with_components(
             None,
             b"blocked-reinit-alice",
@@ -7669,7 +7576,7 @@ mod pq {
         };
 
         let now_secs = SystemWallClock.now().0;
-        let clock = FixedWallClock::at(now_secs);
+        let clock = FixedClock::at(now_secs);
 
         // Path A: Local removal from G_old deletes local 0x8014 ReInit offer + wrap_sk atomically.
         {
@@ -7728,7 +7635,7 @@ mod pq {
 
         // Paths B & C: Phase-2 lapse, sweep, explicit dismiss, and forget_group_local all clean wrap_sk.
         for cleanup_mode in ["sweep_lapse", "dismiss", "forget_local"] {
-            let clock_case = FixedWallClock::at(now_secs);
+            let clock_case = FixedClock::at(now_secs);
             let (mut alice, _) = open_reinit_client_with_components(
                 None,
                 b"clean-alice",

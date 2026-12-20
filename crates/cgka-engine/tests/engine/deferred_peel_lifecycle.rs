@@ -8,9 +8,13 @@
     reason = "tests read stored records directly to assert what the engine persisted"
 )]
 
+use crate::support;
+use crate::support::{
+    EpochGatePeeler, app_payload_for, commit_and_confirm, evolution, hash_id, pad32, route,
+    welcome_for,
+};
 use cgka_engine::canonicalization::CanonicalizationPolicy;
 use cgka_engine::message_processor::MAX_PEEL_DEFERRED_ROWS_PER_GROUP;
-use cgka_engine::openmls_projection::project_mls_message;
 use cgka_engine::{Engine, EngineBuilder, ManualConvergenceClock, SystemMonotonicClock};
 use cgka_traits::app_components::{
     AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, default_group_components,
@@ -24,7 +28,7 @@ use cgka_traits::engine::{
 use cgka_traits::error::PeelerError;
 use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::{
-    DeferralLineage, InboundResourceLimit, IngestOutcome, PeeledContent, PeeledMessage, StaleReason,
+    DeferralLineage, InboundResourceLimit, IngestOutcome, PeeledMessage, StaleReason,
 };
 use cgka_traits::maintenance::MonotonicClock;
 use cgka_traits::message::{MessageRecord, MessageState};
@@ -34,9 +38,7 @@ use cgka_traits::storage::{
     ConvergencePassStorage, DeferredPeelGeneration, DeferredPeelGenerationStorage, MessageStorage,
     OutboundIntentStorage, StorageError,
 };
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
+use cgka_traits::transport::{EncryptedPayload, TransportEnvelope, TransportMessage};
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -44,80 +46,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use storage_sqlite::SqliteAccountStorage;
-
-use crate::support;
 use support::epoch_sealed_peeler::EpochSealedPeeler;
 use support::proof_signer;
 use support::raw_inbox::{join_raw, seal_and_bind};
-
-fn pad32(name: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-fn hash_id(bytes: &[u8]) -> MessageId {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let mut h = DefaultHasher::new();
-    bytes.hash(&mut h);
-    MessageId::new(h.finish().to_be_bytes().to_vec())
-}
 
 fn content_id(msg: &TransportMessage) -> MessageId {
     MessageId::new(Sha256::digest(&msg.payload).to_vec())
 }
 
-fn epoch_gated_group_message(
-    msg: &TransportMessage,
-    ctx: &GroupContextSnapshot,
-) -> Result<PeeledMessage, PeelerError> {
-    if let Ok(projection) = project_mls_message(&msg.payload)
-        && let Some(source_epoch) = projection.source_epoch
-        && ctx.epoch().0 < source_epoch
-    {
-        return Err(PeelerError::DecryptFailed);
-    }
-    Ok(PeeledMessage {
-        id: msg.id.clone(),
-        group_id: None,
-        sender: None,
-        content: PeeledContent::MlsMessage {
-            bytes: msg.payload.clone(),
-        },
-        origin: msg.clone(),
-    })
-}
-
-fn wrapped_group_message(payload: &EncryptedPayload) -> Result<TransportMessage, PeelerError> {
-    Ok(TransportMessage {
-        id: hash_id(&payload.ciphertext),
-        payload: payload.ciphertext.clone(),
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("mock".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: vec![],
-        },
-    })
-}
-
 /// Pass-through peeler that fails `DecryptFailed` for messages wrapped at an
 /// epoch beyond the receiver's context — the same gate as the
-/// `EpochGatePeeler` in `distributed_convergence.rs` — while counting every
+/// shared `EpochGatePeeler` — while counting every
 /// peel attempt per raw transport message id, so tests can assert exactly
 /// when the engine re-peels a deferred row.
 #[derive(Clone, Default)]
@@ -148,15 +87,15 @@ impl TransportPeeler for CountingEpochGatePeeler {
             .unwrap()
             .entry(msg.message.id.clone())
             .or_insert(0) += 1;
-        epoch_gated_group_message(msg.message, ctx)
+        EpochGatePeeler.peel_group_message(msg, ctx)
     }
 
     fn wrap_group_message(
         &self,
         payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
+        ctx: &GroupContextSnapshot,
     ) -> Result<TransportMessage, PeelerError> {
-        wrapped_group_message(payload)
+        EpochGatePeeler.wrap_group_message(payload, ctx)
     }
 }
 
@@ -176,15 +115,15 @@ impl TransportPeeler for UnavailableEpochGatePeeler {
         if self.unavailable.load(Ordering::SeqCst) {
             return Err(PeelerError::Backend("injected peeler unavailable".into()));
         }
-        epoch_gated_group_message(msg.message, ctx)
+        EpochGatePeeler.peel_group_message(msg, ctx)
     }
 
     fn wrap_group_message(
         &self,
         payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
+        ctx: &GroupContextSnapshot,
     ) -> Result<TransportMessage, PeelerError> {
-        wrapped_group_message(payload)
+        EpochGatePeeler.wrap_group_message(payload, ctx)
     }
 }
 
@@ -296,15 +235,15 @@ impl TransportPeeler for BudgetedEpochGatePeeler {
                 self.clock.advance_ms(25);
             }
         }
-        epoch_gated_group_message(msg.message, ctx)
+        EpochGatePeeler.peel_group_message(msg, ctx)
     }
 
     fn wrap_group_message(
         &self,
         payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
+        ctx: &GroupContextSnapshot,
     ) -> Result<TransportMessage, PeelerError> {
-        wrapped_group_message(payload)
+        EpochGatePeeler.wrap_group_message(payload, ctx)
     }
 }
 
@@ -448,29 +387,6 @@ fn clocked_sealed_carol(
     (engine, storage, clock)
 }
 
-fn route(msg: TransportMessage, group_id: &GroupId) -> TransportMessage {
-    match msg.envelope {
-        TransportEnvelope::Welcome { .. } => msg,
-        TransportEnvelope::GroupMessage { .. } => TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        },
-    }
-}
-
-fn welcome_for(welcomes: &[TransportMessage], name: &[u8]) -> TransportMessage {
-    let recipient = MemberId::new(pad32(name));
-    welcomes
-        .iter()
-        .find(|welcome| {
-            matches!(&welcome.envelope, TransportEnvelope::Welcome { recipient: r } if *r == recipient)
-        })
-        .cloned()
-        .expect("welcome for recipient")
-}
-
 fn create_legacy_group(
     creator: &mut Engine<SqliteAccountStorage>,
     name: &str,
@@ -532,14 +448,8 @@ fn invite_with_welcomes(
     }
 }
 
-fn evolve(engine: &mut Engine<SqliteAccountStorage>, intent: SendIntent) -> TransportMessage {
-    let (msg, pending) = evolution(engine.send(intent).unwrap());
-    engine.confirm_published(pending).unwrap();
-    msg
-}
-
 fn self_update(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId) -> TransportMessage {
-    evolve(
+    commit_and_confirm(
         engine,
         SendIntent::SelfUpdate {
             group_id: group_id.clone(),
@@ -552,7 +462,7 @@ fn remove_member(
     group_id: &GroupId,
     member: MemberId,
 ) -> TransportMessage {
-    evolve(
+    commit_and_confirm(
         engine,
         SendIntent::RemoveMembers {
             group_id: group_id.clone(),
@@ -566,7 +476,7 @@ fn rename(
     group_id: &GroupId,
     name: impl Into<String>,
 ) -> TransportMessage {
-    evolve(
+    commit_and_confirm(
         engine,
         SendIntent::UpdateGroupData {
             group_id: group_id.clone(),
@@ -574,25 +484,6 @@ fn rename(
             description: None,
         },
     )
-}
-
-fn evolution(result: SendResult) -> (TransportMessage, cgka_traits::engine_state::PendingStateRef) {
-    match result {
-        SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
-        other => panic!("expected group evolution, got {other:?}"),
-    }
-}
-
-fn app_payload_for(engine: &Engine<SqliteAccountStorage>, content: &str) -> Vec<u8> {
-    MarmotAppEvent::new(
-        hex::encode(engine.self_id().as_slice()),
-        1_700_000_000,
-        MARMOT_APP_EVENT_KIND_CHAT,
-        vec![],
-        content,
-    )
-    .encode()
-    .expect("test app event encodes")
 }
 
 fn app_intent(
@@ -752,7 +643,7 @@ fn add_group_two_epochs_ahead(
         david.fresh_key_package().unwrap(),
         eve.fresh_key_package().unwrap(),
     ] {
-        evolve(alice, invite(&group_id, key_package));
+        commit_and_confirm(alice, invite(&group_id, key_package));
     }
 
     group_id
@@ -826,7 +717,7 @@ where
     .unwrap();
 
     let eve_kp = eve.fresh_key_package().unwrap();
-    let rival_root = evolve(&mut rival, invite(&group_id, eve_kp));
+    let rival_root = commit_and_confirm(&mut rival, invite(&group_id, eve_kp));
 
     // The own commit is already durably stamped by confirm. Retain its wire
     // value too so the setup is explicit about both sides of the contested
@@ -4355,7 +4246,7 @@ fn advancing_live_epoch_spends_the_retry_budget_once_per_epoch() {
     // epoch carol reaches.
     let mut frank = build_client(b"frank-beyond-every-epoch");
     let frank_kp = frank.fresh_key_package().unwrap();
-    let _withheld = evolve(&mut alice, invite(&group_id, frank_kp));
+    let _withheld = commit_and_confirm(&mut alice, invite(&group_id, frank_kp));
 
     carol.set_deferred_peel_retry_budget(2);
     let stuck_app = send_app(&mut alice, &group_id, "ahead of every epoch carol reaches");
@@ -4453,7 +4344,7 @@ fn deferred_peel_residence_expiry_tries_new_context_before_releasing() {
     // Advance Alice to epoch 4 so `stuck_app` remains unreadable at epoch 3.
     let mut frank = build_client(b"frank-res-cutoff");
     let frank_kp = frank.fresh_key_package().unwrap();
-    let _withheld = evolve(&mut alice, invite(&group_id, frank_kp));
+    let _withheld = commit_and_confirm(&mut alice, invite(&group_id, frank_kp));
     let stuck_app = send_app(&mut alice, &group_id, "still-unreadable-at-residence");
 
     carol.set_deferred_peel_residence_ms(1_000);
@@ -5390,7 +5281,7 @@ fn deferred_peel_expired_after_epoch_advance_evicts_and_clears_readiness() {
     // Advance Alice to epoch 4 so `stuck_app` stays unreadable at epochs 1 and 2.
     let mut frank = build_client(b"frank-expired-later-epoch");
     let frank_kp = frank.fresh_key_package().unwrap();
-    let _withheld = evolve(&mut alice, invite(&group_id, frank_kp));
+    let _withheld = commit_and_confirm(&mut alice, invite(&group_id, frank_kp));
     let stuck_app = send_app(&mut alice, &group_id, "stuck-across-epoch-advance");
 
     carol.set_deferred_peel_residence_ms(1_000);

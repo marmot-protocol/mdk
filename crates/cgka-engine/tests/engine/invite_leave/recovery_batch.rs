@@ -12,7 +12,7 @@ fn current_client(seed: &[u8], storage: SqliteAccountStorage) -> Engine<SqliteAc
         .identity(pad32(seed))
         .account_identity_proof_signer(proof_signer(seed))
         .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .unwrap()
 }

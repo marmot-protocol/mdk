@@ -11,6 +11,8 @@
     reason = "tests load OpenMLS state directly to assert what the engine persisted"
 )]
 
+use crate::support::{pad32, selfremove_registry};
+
 use cgka_engine::canonicalization::DroppedMessageReason;
 use cgka_engine::commit_class::classify_staged_commit;
 use cgka_engine::provider::{EngineCrypto, EngineOpenMlsProvider, new_crypto};
@@ -44,8 +46,7 @@ use tls_codec::{Deserialize as _, Serialize as _};
 use crate::capabilities::fixtures::{
     builder, confirm_legacy_group, create_legacy_group, current, current_builder,
     current_with_storage, found_group, group_request, legacy, legacy_builder, legacy_with_storage,
-    load_group_and_signer, memory, mock_peeler, pad32, publish, publish_invite, routed,
-    self_remove_registry,
+    load_group_and_signer, memory, mock_peeler, publish, publish_invite, routed,
 };
 use crate::support::raw_inbox::join_raw;
 
@@ -490,7 +491,7 @@ fn inbound_by_reference_update_rejects_account_identity_spoofing() {
     let mut reopened = builder(
         b"carol",
         carol_storage.clone(),
-        self_remove_registry(),
+        selfremove_registry(),
         mock_peeler(),
     )
     .build()

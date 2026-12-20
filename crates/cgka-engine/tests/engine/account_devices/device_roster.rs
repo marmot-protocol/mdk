@@ -36,7 +36,7 @@ pub(super) fn roster_device(account: &[u8]) -> Device {
 /// [`roster_device`] over `storage`, as a reopened session builds it. The
 /// caller hydrates its groups.
 pub(super) fn roster_device_on(storage: SqliteAccountStorage, account: &[u8]) -> Device {
-    build_roster_device(storage, account, None, Box::new(MockPeeler), None)
+    build_roster_device(storage, account, None, Box::new(PEELER), None)
 }
 
 /// [`roster_device_on`] with its forensic rows going to `recorder`.
@@ -45,7 +45,7 @@ pub(super) fn recorded_roster_device_on(
     account: &[u8],
     recorder: Box<dyn marmot_forensics::ForensicRecorder>,
 ) -> Device {
-    build_roster_device(storage, account, None, Box::new(MockPeeler), Some(recorder))
+    build_roster_device(storage, account, None, Box::new(PEELER), Some(recorder))
 }
 
 /// [`roster_device`] on a manual convergence clock.
@@ -54,7 +54,7 @@ pub(super) fn clocked_roster_device(account: &[u8], clock: &ManualConvergenceClo
         SqliteAccountStorage::in_memory_for_test().unwrap(),
         account,
         Some(clock),
-        Box::new(MockPeeler),
+        Box::new(PEELER),
         None,
     )
 }
@@ -1034,35 +1034,7 @@ fn rotated_leaf(
 ) -> (SignatureKeyPair, Extensions<LeafNode>) {
     let group = load_group(sender, gid);
     let leaf = group.own_leaf_node().unwrap();
-    let scheme = DEFAULT_CIPHERSUITE.signature_algorithm();
-    let signer = SignatureKeyPair::new(scheme).unwrap();
-    let mut dictionary = leaf
-        .extensions()
-        .app_data_dictionary()
-        .unwrap()
-        .dictionary()
-        .clone();
-    let current = dictionary
-        .get(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
-        .unwrap();
-    let created_at = u64::from_be_bytes(current[32..40].try_into().unwrap());
-    let proof = account_identity_proof_component(
-        &pad32(account),
-        signer.public(),
-        DEFAULT_CIPHERSUITE,
-        scheme,
-        created_at,
-        proof_signer(account).as_ref(),
-    )
-    .unwrap();
-    dictionary.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, proof);
-    let mut extensions = leaf.extensions().clone();
-    extensions
-        .add_or_replace(Extension::AppDataDictionary(
-            AppDataDictionaryExtension::new(dictionary),
-        ))
-        .unwrap();
-    (signer, extensions)
+    fresh_leaf_signer(leaf, account)
 }
 
 /// A standalone Update proposal from `sender` whose leaf, with `extensions`,

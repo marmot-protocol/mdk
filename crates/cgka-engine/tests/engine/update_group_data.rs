@@ -14,6 +14,8 @@
     reason = "tests read stored records and OpenMLS state directly to assert what the engine persisted"
 )]
 
+use crate::support::{MockPeeler, hash_id, pad32, selfremove_registry};
+
 use cgka_engine::DEFAULT_CIPHERSUITE;
 use cgka_engine::Engine;
 use cgka_engine::canonicalization::{
@@ -51,10 +53,10 @@ use storage_sqlite::SqliteAccountStorage;
 use tls_codec::Serialize as _;
 
 use crate::capabilities::fixtures::{
-    MockPeeler, account_signer, apply, builder, confirm_legacy_group, create_legacy_group, current,
-    current_builder, current_with_storage, found_group, group_request, hash_id, legacy,
-    legacy_builder, legacy_with_storage, load_group_and_signer, memory, mock_peeler, pad32,
-    publish, publish_invite, raw_message, routed, self_remove_registry, stage,
+    account_signer, apply, builder, confirm_legacy_group, create_legacy_group, current,
+    current_builder, current_with_storage, found_group, group_request, legacy, legacy_builder,
+    legacy_with_storage, load_group_and_signer, memory, mock_peeler, publish, publish_invite,
+    raw_message, routed, stage,
 };
 use crate::support::{
     proof_signer,
@@ -115,7 +117,7 @@ fn retention(group_id: &GroupId, seconds: u64) -> SendIntent {
 /// bug between `confirm_published`-stamped rows and rollback events.
 fn ephemeral_peeler() -> Box<dyn TransportPeeler> {
     let counter = std::sync::atomic::AtomicU64::new(0);
-    Box::new(MockPeeler(move |payload: &[u8]| {
+    Box::new(MockPeeler::DEFAULT.with_id(move |payload: &[u8]| {
         let seq = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut hasher = Sha256::new();
         hasher.update(b"ephemeral-transport-id/v1");
@@ -370,7 +372,7 @@ fn build_with_storage_and_peeler(
     storage: SqliteAccountStorage,
     peeler: Box<dyn TransportPeeler>,
 ) -> Engine<SqliteAccountStorage> {
-    builder(id, storage, self_remove_registry(), peeler)
+    builder(id, storage, selfremove_registry(), peeler)
         .legacy_compatibility_profile()
         .build()
         .unwrap()

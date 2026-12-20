@@ -16,57 +16,14 @@ use cgka_engine::canonicalization::CanonicalizationPolicy;
 use cgka_engine::openmls_projection::OpenMlsProjectionError;
 #[cfg(not(feature = "test-policy-overrides"))]
 use cgka_traits::error::EngineError;
-use cgka_traits::error::PeelerError;
-use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::PeeledMessage;
-use cgka_traits::peeler::TransportPeeler;
-use cgka_traits::transport::{EncryptedPayload, TransportMessage};
 use storage_sqlite::SqliteAccountStorage;
 
 mod support;
-use support::proof_signer;
-
-fn valid_identity(seed: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(seed);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-struct StubPeeler;
-
-impl TransportPeeler for StubPeeler {
-    fn peel_group_message(
-        &self,
-        _msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Err(PeelerError::Backend("test peeler".into()))
-    }
-
-    fn wrap_group_message(
-        &self,
-        _payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Err(PeelerError::Backend("test peeler".into()))
-    }
-}
+use support::{StubPeeler, pad32, proof_signer};
 
 fn build_engine() -> cgka_engine::Engine<SqliteAccountStorage> {
     EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(valid_identity(b"pin-policy"))
+        .identity(pad32(b"pin-policy"))
         .account_identity_proof_signer(proof_signer(b"pin-policy"))
         .peeler(Box::new(StubPeeler))
         .build()
@@ -114,7 +71,7 @@ fn default_build_rejects_non_pinned_absolute_pass_cap() {
 #[test]
 fn default_build_builder_rejects_non_default_max_past_epochs() {
     let result = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(valid_identity(b"pin-policy-epochs"))
+        .identity(pad32(b"pin-policy-epochs"))
         .account_identity_proof_signer(proof_signer(b"pin-policy-epochs"))
         .peeler(Box::new(StubPeeler))
         .max_past_epochs(1)

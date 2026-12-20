@@ -40,6 +40,7 @@ use openmls_traits::crypto::OpenMlsCrypto as _;
 use openmls_traits::types::{Ciphersuite, HpkeKemType, SignatureScheme, VerifiableCiphersuite};
 use sha2::{Digest, Sha256};
 use storage_sqlite::SqliteAccountStorage;
+use support::pad32;
 use tls_codec::{Deserialize as _, Serialize as _};
 
 const PQ_CIPHERSUITES: [Ciphersuite; 3] = [
@@ -454,23 +455,6 @@ fn pq_mls_group_welcome_commit_message_round_trip_across_providers() {
     }
 }
 
-fn valid_identity(seed: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(seed);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
 #[test]
 fn classical_only_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
     assert_eq!(
@@ -480,7 +464,7 @@ fn classical_only_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
 
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut engine: Engine<SqliteAccountStorage> = EngineBuilder::new(storage.clone())
-        .identity(valid_identity(b"pq-gate-check"))
+        .identity(pad32(b"pq-gate-check"))
         .account_identity_proof_signer(support::proof_signer(b"pq-gate-check"))
         .peeler(Box::new(support::epoch_sealed_peeler::EpochSealedPeeler))
         .build()
@@ -549,7 +533,7 @@ fn classical_only_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
     // the ciphersuite and corresponding ML-DSA signature scheme.
     let peer_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut peer_engine: Engine<SqliteAccountStorage> = EngineBuilder::new(peer_storage)
-        .identity(valid_identity(b"pq-gate-peer-0x0001"))
+        .identity(pad32(b"pq-gate-peer-0x0001"))
         .account_identity_proof_signer(support::proof_signer(b"pq-gate-peer-0x0001"))
         .peeler(Box::new(support::epoch_sealed_peeler::EpochSealedPeeler))
         .build()
@@ -610,7 +594,7 @@ fn classical_only_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
         SignatureKeyPair::generate(pq_bob.crypto(), pq_suite.signature_algorithm()).unwrap();
     let pq_alice_signer = pq_alice_sig.signer(pq_alice.crypto());
     let pq_bob_signer = pq_bob_sig.signer(pq_bob.crypto());
-    let pq_bob_id = valid_identity(b"pq-peer-bob");
+    let pq_bob_id = pad32(b"pq-peer-bob");
     let pq_bob_proof = account_identity_proof_component(
         &pq_bob_id,
         pq_bob_sig.public(),
@@ -677,7 +661,7 @@ fn classical_only_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
     assert_eq!(storage.list_groups().unwrap(), vec![group_id.clone()]);
 
     let pq_alice_cred = CredentialWithKey {
-        credential: BasicCredential::new(valid_identity(b"pq-peer-alice")).into(),
+        credential: BasicCredential::new(pad32(b"pq-peer-alice")).into(),
         signature_key: pq_alice_sig.public().into(),
     };
     let mut pq_group = MlsGroup::new(

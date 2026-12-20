@@ -23,39 +23,22 @@ const ALWAYS: usize = 1_000;
 /// Past the pinned pass cutoff (quiescence 1 s, absolute 5 s).
 const PAST_CUTOFF_MS: u64 = 10_000;
 
-impl PutGroupFault {
-    fn remaining(&self) -> usize {
-        self.0.load(Ordering::SeqCst)
-    }
-}
-
 fn retry_storage(
     inner: SqliteAccountStorage,
-    fault: PutGroupFault,
+    fault: FailNext,
     preparation_delay: PreparationDelay,
 ) -> FaultStorage {
     FaultStorage {
-        inner,
         fault,
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
         preparation_delay,
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: LeaveWriteFault::default(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
+        ..FaultStorage::new(inner)
     }
 }
 
 fn build_carol(
     label: &str,
     inner: SqliteAccountStorage,
-    fault: PutGroupFault,
+    fault: FailNext,
     preparation: PreparationDelay,
     clock: ManualConvergenceClock,
     audit_path: &Path,
@@ -66,7 +49,7 @@ fn build_carol(
         .identity(pad32(id.as_bytes()))
         .account_identity_proof_signer(proof_signer(id.as_bytes()))
         .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(RECORD_PEELER))
         .convergence_clock(Arc::new(clock))
         .recorder(Box::new(crate::support::open_test_audit_recorder(
             audit_path, &id,
@@ -150,7 +133,7 @@ struct FailingCatchUp {
     label: String,
     carol: cgka_engine::Engine<FaultStorage>,
     handle: SqliteAccountStorage,
-    fault: PutGroupFault,
+    fault: FailNext,
     /// Counts Carol's reseeds and her full graph listings.
     preparation: PreparationDelay,
     clock: ManualConvergenceClock,
@@ -184,7 +167,7 @@ fn failing_catch_up_on_storage(
 ) -> FailingCatchUp {
     let audit_dir = tempfile::tempdir().unwrap();
     let audit_path = audit_dir.path().join("carol.jsonl");
-    let fault = PutGroupFault::default();
+    let fault = FailNext::default();
     let preparation = PreparationDelay::default();
     let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
     let mut carol = build_carol(
@@ -933,7 +916,7 @@ fn structural_progress_waits_out_a_failed_pass_and_idles_a_parked_one() {
 /// together, and leave the same batch retryable (mdk#3068).
 #[test]
 fn late_completed_pass_write_failure_restores_canonical_rows_and_retries() {
-    use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
+    use storage_sqlite::SqlCipherKey;
 
     fn canonical_rows(connection: &rusqlite::Connection) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
         [
@@ -946,40 +929,23 @@ fn late_completed_pass_write_failure_restores_canonical_rows_and_retries() {
             "cgka_group_state_checkpoints",
         ]
         .into_iter()
-        .map(|table| {
-            let mut query = connection
-                .prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2"))
-                .unwrap();
-            let columns = query.column_count();
-            query
-                .query_map([], |row| {
-                    (0..columns).map(|column| row.get(column)).collect()
-                })
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap()
-        })
+        .map(|table| query_rows(connection, &format!("SELECT * FROM {table} ORDER BY 1, 2")))
         .collect()
     }
 
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("late-completion.sqlite");
     let key = SqlCipherKey::raw([0x68; 32]);
-    let open_observer = || {
-        let connection = rusqlite::Connection::open(&database).unwrap();
-        open_hardened_sqlcipher(&connection, &key, SqlCipherHardening::live_cache()).unwrap();
-        connection
-    };
     let mut case = failing_catch_up_on_storage(
         "late-completion",
         None,
         SqliteAccountStorage::open_encrypted(&database, &key).unwrap(),
     );
-    let observer = open_observer();
+    let observer = open_observer(&database, &key);
     let before = canonical_rows(&observer);
     let record_before = case.handle.get_group(&case.group_id).unwrap();
     assert_eq!(record_before.epoch, EpochId(1));
-    let input_id = MessageId::new(hex::decode(content_hex(&case.invite_david)).unwrap());
+    let input_id = sha256_id(&case.invite_david.payload);
     let input_before = case.handle.get_message(&input_id).unwrap();
     case.carol.drain_events();
     observer
@@ -1041,7 +1007,7 @@ fn late_completed_pass_write_failure_restores_canonical_rows_and_retries() {
     drop(observer);
     handle.close().unwrap();
     drop(handle);
-    let observer = open_observer();
+    let observer = open_observer(&database, &key);
     assert!(canonical_rows(&observer) == before);
     observer
         .execute_batch("DROP TRIGGER fail_completed_pass")

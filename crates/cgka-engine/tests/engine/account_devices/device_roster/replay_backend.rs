@@ -57,14 +57,14 @@ fn roster_departure_backend_read_failure_retains_public_apply_for_retry() {
         phone_storage.clone(),
         account,
         Some(&clock),
-        Box::new(MockPeeler),
+        Box::new(PEELER),
         None,
     );
     let mut laptop = build_roster_device(
         laptop_storage.clone(),
         account,
         Some(&clock),
-        Box::new(MockPeeler),
+        Box::new(PEELER),
         None,
     );
     let gid = found_device_group(
@@ -101,7 +101,7 @@ fn roster_departure_backend_read_failure_retains_public_apply_for_retry() {
         IngestOutcome::Buffered { .. }
     ));
     assert_eq!(laptop.engine.epoch(&gid).unwrap(), source_epoch);
-    let content_id = hash_id(&commit.payload);
+    let content_id = sha256_id(&commit.payload);
     let retained = laptop_storage.get_message(&content_id).unwrap();
     let collecting = laptop_storage.convergence_pass(&gid).unwrap().unwrap();
     assert_eq!(collecting.phase, ConvergencePassPhase::Collecting);
@@ -153,7 +153,7 @@ fn roster_departure_backend_read_failure_retains_public_apply_for_retry() {
         storage.clone(),
         account,
         Some(&clock),
-        Box::new(MockPeeler),
+        Box::new(PEELER),
         None,
     );
     laptop.engine.hydrate_all_stored_groups().unwrap();
