@@ -8682,6 +8682,7 @@ pub(crate) fn account_database_from_an_older_build(app: &MarmotApp, label: &str)
     let key = app
         .sqlcipher_key(label, &keys, &path, SqlcipherDatabaseKind::Session)
         .unwrap();
+    storage_sqlite::expect_uncounted_writes_for_test(&path);
     let connection = rusqlite::Connection::open(path).unwrap();
     storage_sqlite::open_hardened_sqlcipher(
         &connection,
