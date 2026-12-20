@@ -319,11 +319,7 @@ struct SharedGroupGuard {
 impl Drop for SharedGroupGuard {
     fn drop(&mut self) {
         let released = {
-            let mut state = self
-                .shared
-                .permit_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut state = self.shared.permits();
             state.active = state.active.saturating_sub(1);
             if state.active == 0 {
                 state.permit.take()
@@ -351,6 +347,10 @@ impl SharedBudget {
         }
     }
 
+    fn permits(&self) -> MutexGuard<'_, SharedPermitState> {
+        self.permit_state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn try_reserve_queue_bytes(&self, delta: usize) -> bool {
         self.queue_used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
@@ -366,25 +366,14 @@ impl SharedBudget {
 
     async fn admit(
         self: &Arc<Self>,
-        budget: &Arc<QueueBudget>,
         deadline: Instant,
         cancel: &CancellationToken,
         registry: &Registry,
     ) -> Result<RequestPermit, FiniteEnd> {
-        loop {
-            if cancel.is_cancelled() {
-                return Err(FiniteEnd::Cancelled);
-            }
-            if registry.is_shutting_down() || registry.is_single_disconnected() {
-                return Err(FiniteEnd::Disconnected);
-            }
-            let has_group_permit = self
-                .permit_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .permit
-                .is_some();
-            if has_group_permit {
+        let budget = &registry.queue_budget;
+        let relay_permit = loop {
+            registry.check_admission(cancel)?;
+            if self.permits().permit.is_some() {
                 // Never hold `active` while waiting in the FIFO queue: if the
                 // group's last active request exits before we are admitted, it
                 // must release `group_permit` rather than deadlocking against a
@@ -392,16 +381,10 @@ impl SharedBudget {
                 let relay_permit = budget
                     .admit(MAX_FRAME_BYTES, deadline, cancel, registry)
                     .await?;
-                let mut state = self.permit_state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.permits();
                 if state.permit.is_some() {
                     state.active += 1;
-                    drop(state);
-                    return Ok(RequestPermit {
-                        _relay_permit: relay_permit,
-                        _group_guard: Some(SharedGroupGuard {
-                            shared: self.clone(),
-                        }),
-                    });
+                    break relay_permit;
                 }
                 drop(state);
                 // The group permit dropped while we waited; release our frame
@@ -420,30 +403,23 @@ impl SharedBudget {
                 () = &mut deadline_sleep => return Err(FiniteEnd::Busy),
                 guard = self.init_lock.lock() => guard,
             };
-            if self
-                .permit_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .permit
-                .is_some()
-            {
+            if self.permits().permit.is_some() {
                 continue;
             }
             let total = self.max_kept_event_bytes.saturating_add(MAX_FRAME_BYTES);
             let combined = budget.admit(total, deadline, cancel, registry).await?;
-            let relay_bytes = MAX_FRAME_BYTES.min(combined.reserved);
-            let (relay_permit, group_permit) = combined.split(relay_bytes);
-            let mut state = self.permit_state.lock().unwrap_or_else(|e| e.into_inner());
+            let (relay_permit, group_permit) = combined.split(MAX_FRAME_BYTES);
+            let mut state = self.permits();
             state.permit = Some(group_permit);
             state.active = 1;
-            drop(state);
-            return Ok(RequestPermit {
-                _relay_permit: relay_permit,
-                _group_guard: Some(SharedGroupGuard {
-                    shared: self.clone(),
-                }),
-            });
-        }
+            break relay_permit;
+        };
+        Ok(RequestPermit {
+            _relay_permit: relay_permit,
+            _group_guard: Some(SharedGroupGuard {
+                shared: self.clone(),
+            }),
+        })
     }
 }
 
@@ -527,12 +503,7 @@ impl QueueBudget {
         cancel: &CancellationToken,
         registry: &Registry,
     ) -> Result<QueuePermit, FiniteEnd> {
-        if cancel.is_cancelled() {
-            return Err(FiniteEnd::Cancelled);
-        }
-        if registry.is_shutting_down() || registry.is_single_disconnected() {
-            return Err(FiniteEnd::Disconnected);
-        }
+        registry.check_admission(cancel)?;
         // Clamp an individual oversized request to `self.capacity` so it runs
         // exclusively when `reserved == 0` instead of deadlocking forever.
         let reservation = requested_bytes.min(self.capacity);
@@ -562,12 +533,7 @@ impl QueueBudget {
             let budget_notified = self.notify.notified();
             tokio::pin!(budget_notified);
             budget_notified.as_mut().enable();
-            if cancel.is_cancelled() {
-                return Err(FiniteEnd::Cancelled);
-            }
-            if registry.is_shutting_down() || registry.is_single_disconnected() {
-                return Err(FiniteEnd::Disconnected);
-            }
+            registry.check_admission(cancel)?;
             {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.waiters.front() == Some(&waiter.ticket)
@@ -630,8 +596,6 @@ struct Slot {
     max_items: usize,
     max_frame: usize,
     queue_bytes: usize,
-    /// Bytes this slot may buffer privately before drawing from `shared_queue`.
-    private_queue_bytes: usize,
     shared_queue: Option<Arc<SharedBudget>>,
     state: Mutex<SlotState>,
     ready: Notify,
@@ -642,8 +606,6 @@ struct SlotState {
     binding: Binding,
     frames: VecDeque<String>,
     queued_bytes: usize,
-    /// Bytes currently borrowed from `Slot::shared_queue`.
-    shared_queued_bytes: usize,
     /// EVENT frames queued, at most one past the item budget.
     event_frames: usize,
     /// EVENT frames dropped at the wrapper, unread.
@@ -689,31 +651,11 @@ impl Slot {
             // The collector stops at the first frame over the budget.
             state.dropped_event_bytes += bytes as u64;
             return;
-        } else if state.queued_bytes + bytes > self.queue_bytes {
+        } else if !self.reserve_queue_bytes(&mut state, bytes) {
             state.end = Some(FiniteEnd::ByteLimit);
         } else {
-            let next_queued = state.queued_bytes + bytes;
-            let mut next_shared = state.shared_queued_bytes;
-            let mut shared_overflow = false;
-            if let Some(shared) = &self.shared_queue {
-                let needed_shared = next_queued.saturating_sub(self.private_queue_bytes);
-                let delta = needed_shared.saturating_sub(state.shared_queued_bytes);
-                if delta > 0 {
-                    if shared.try_reserve_queue_bytes(delta) {
-                        next_shared = needed_shared;
-                    } else {
-                        shared_overflow = true;
-                    }
-                }
-            }
-            if shared_overflow {
-                state.end = Some(FiniteEnd::ByteLimit);
-            } else {
-                state.event_frames += usize::from(event);
-                state.queued_bytes = next_queued;
-                state.shared_queued_bytes = next_shared;
-                state.frames.push_back(text);
-            }
+            state.event_frames += usize::from(event);
+            state.frames.push_back(text);
         }
         if state.end.is_some() && event {
             state.dropped_event_bytes += bytes as u64;
@@ -722,27 +664,44 @@ impl Slot {
         self.ready.notify_one();
     }
 
-    fn release_shared_bytes(&self, state: &mut SlotState) {
-        if state.shared_queued_bytes > 0 {
-            if let Some(shared) = &self.shared_queue {
-                shared.release_queue_bytes(state.shared_queued_bytes);
-            }
-            state.shared_queued_bytes = 0;
+    fn reserve_queue_bytes(&self, state: &mut SlotState, bytes: usize) -> bool {
+        let next = state.queued_bytes + bytes;
+        if next > self.queue_bytes {
+            return false;
+        }
+        // Only the part of this frame above the private allowance is shared.
+        if let Some(shared) = &self.shared_queue
+            && next > MAX_FRAME_BYTES
+            && !shared.try_reserve_queue_bytes(bytes.min(next - MAX_FRAME_BYTES))
+        {
+            return false;
+        }
+        state.queued_bytes = next;
+        true
+    }
+
+    fn release_queue_bytes(&self, state: &mut SlotState) {
+        let bytes = std::mem::take(&mut state.queued_bytes);
+        if let Some(shared) = &self.shared_queue
+            && bytes > MAX_FRAME_BYTES
+        {
+            shared.release_queue_bytes(bytes - MAX_FRAME_BYTES);
         }
     }
 
     fn end_from_wire(&self, connection: u64, end: FiniteEnd, fail_unsent: bool) {
         let mut state = self.lock();
-        if state.binding == Binding::Sent(connection) && state.end.is_none() {
-            state.end = Some(end);
-            drop(state);
-            self.ready.notify_one();
-        } else if fail_unsent && state.binding == Binding::Unsent && state.end.is_none() {
-            state.binding = Binding::Retired;
-            state.end = Some(end);
-            drop(state);
-            self.ready.notify_one();
+        if state.end.is_some() {
+            return;
         }
+        match state.binding {
+            Binding::Sent(id) if id == connection => {}
+            Binding::Unsent if fail_unsent => state.binding = Binding::Retired,
+            _ => return,
+        }
+        state.end = Some(end);
+        drop(state);
+        self.ready.notify_one();
     }
 
     /// Atomically retire an unsent slot so a late `DivertTransport::sending`
@@ -770,15 +729,9 @@ impl Slot {
         let mut state = self.lock();
         let was_sent = matches!(state.binding, Binding::Sent(_));
         state.binding = Binding::Retired;
-        let mut dropped = 0u64;
-        for frame in state.frames.drain(..) {
-            if head_verb(&frame).as_deref() == Some("EVENT") {
-                dropped += frame.len() as u64;
-            }
-        }
+        let dropped = unread_event_bytes(state.frames.drain(..));
         state.dropped_event_bytes += dropped;
-        state.queued_bytes = 0;
-        self.release_shared_bytes(&mut state);
+        self.release_queue_bytes(&mut state);
         drop(state);
         self.ready.notify_one();
         was_sent
@@ -790,8 +743,7 @@ impl Slot {
         if state.frames.is_empty() {
             return Err(state.end.clone());
         }
-        state.queued_bytes = 0;
-        self.release_shared_bytes(&mut state);
+        self.release_queue_bytes(&mut state);
         Ok(std::mem::take(&mut state.frames))
     }
 }
@@ -1000,11 +952,9 @@ impl FiniteRequests {
         limits: FiniteLimits,
         cancel: &CancellationToken,
     ) -> FiniteReply {
-        // Subscribed before the REQ, so an authentication the SDK finishes
-        // while the relay answers is still in the stream.
-        let mut auth = self.watch_auth(relay);
-        self.fetch_watching(relay, filters, limits, cancel, &mut auth)
+        self.fetch_outcome(relay, filters, limits, cancel)
             .await
+            .reply
     }
 
     /// Like [`Self::fetch`], but cannot spend time beyond an outer deadline
@@ -1071,19 +1021,20 @@ impl FiniteRequests {
         deadline: Instant,
     ) -> FiniteFetchOutcome {
         // Admission, wire execution and any NIP-42 retry share this deadline.
-        let first = self
-            .request(relay, &filters, limits, deadline, cancel)
-            .await;
+        let mut outcome = FiniteFetchOutcome {
+            reply: self
+                .request(relay, &filters, limits, deadline, cancel)
+                .await,
+            merged_pre_auth_page: false,
+        };
+        let first = &outcome.reply;
         let auth_required = match &first.end {
             FiniteEnd::Closed(reason) => is_auth_required(reason),
             FiniteEnd::Eose => first.auth,
             _ => false,
         };
         let Some(mut watch) = auth.take_if(|_| auth_required && self.0.can_authenticate) else {
-            return FiniteFetchOutcome {
-                reply: first,
-                merged_pre_auth_page: false,
-            };
+            return outcome;
         };
         match authenticated(
             &mut watch.notifications,
@@ -1094,35 +1045,22 @@ impl FiniteRequests {
         )
         .await
         {
-            Ok(()) => {}
-            // The refusal stands.
-            Err(None) => {
-                return FiniteFetchOutcome {
-                    reply: first,
-                    merged_pre_auth_page: false,
+            Ok(()) => {
+                // The retry spends what the refused attempt left of the budget.
+                let left = FiniteLimits {
+                    max_items: limits.max_items.saturating_sub(first.raw_items),
+                    max_event_bytes: limits.max_event_bytes.saturating_sub(first.event_bytes),
+                    ..limits
                 };
+                let retry = self.request(relay, &filters, left, deadline, cancel).await;
+                outcome.merged_pre_auth_page = first.raw_items > 0;
+                outcome.reply = outcome.reply.then(retry);
             }
-            // Authentication was still under way: the request is undecided,
-            // not refused.
-            Err(Some(end)) => {
-                return FiniteFetchOutcome {
-                    reply: FiniteReply { end, ..first },
-                    merged_pre_auth_page: false,
-                };
-            }
+            // The refusal stands unless the wait was cut while undecided.
+            Err(None) => {}
+            Err(Some(end)) => outcome.reply.end = end,
         }
-        // The retry spends what the refused attempt left of the budget.
-        let left = FiniteLimits {
-            max_items: limits.max_items.saturating_sub(first.raw_items),
-            max_event_bytes: limits.max_event_bytes.saturating_sub(first.event_bytes),
-            ..limits
-        };
-        let retry = self.request(relay, &filters, left, deadline, cancel).await;
-        let merged_pre_auth_page = first.raw_items > 0;
-        FiniteFetchOutcome {
-            reply: first.then(retry),
-            merged_pre_auth_page,
-        }
+        outcome
     }
 
     async fn request(
@@ -1133,42 +1071,31 @@ impl FiniteRequests {
         request_deadline: Instant,
         cancel: &CancellationToken,
     ) -> FiniteReply {
-        if cancel.is_cancelled() {
-            return FiniteReply::ended(FiniteEnd::Cancelled);
-        }
-        if self.0.is_shutting_down() || self.0.is_single_disconnected() {
-            return FiniteReply::ended(FiniteEnd::Disconnected);
+        if let Err(end) = self.0.check_admission(cancel) {
+            return FiniteReply::ended(end);
         }
         // Expiry before local queue admission reports `FiniteEnd::Busy` (never
         // a relay timeout); expiry after admission reports `FiniteEnd::TimedOut`.
         if Instant::now() >= request_deadline {
             return FiniteReply::ended(FiniteEnd::Busy);
         }
-        let permit = match &self.1 {
-            Some(shared) => {
-                match shared
-                    .admit(&self.0.queue_budget, request_deadline, cancel, &self.0)
-                    .await
-                {
-                    Ok(permit) => permit,
-                    Err(end) => return FiniteReply::ended(end),
-                }
-            }
+        let admission = match &self.1 {
+            Some(shared) => shared.admit(request_deadline, cancel, &self.0).await,
             None => {
                 let queue_bytes = limits.max_event_bytes.saturating_add(MAX_FRAME_BYTES);
-                match self
-                    .0
+                self.0
                     .queue_budget
                     .admit(queue_bytes, request_deadline, cancel, &self.0)
                     .await
-                {
-                    Ok(relay_permit) => RequestPermit {
-                        _relay_permit: relay_permit,
+                    .map(|permit| RequestPermit {
+                        _relay_permit: permit,
                         _group_guard: None,
-                    },
-                    Err(end) => return FiniteReply::ended(end),
-                }
+                    })
             }
+        };
+        let permit = match admission {
+            Ok(permit) => permit,
+            Err(end) => return FiniteReply::ended(end),
         };
         if Instant::now() >= request_deadline {
             return FiniteReply::ended(FiniteEnd::TimedOut);
@@ -1183,12 +1110,11 @@ impl FiniteRequests {
             limits,
             self.1.clone(),
         );
-        let Some(registered) =
-            Registered::new(&self.0, id.clone(), slot.clone(), relay.clone(), permit)
-        else {
+        let Some(registered) = Registered::new(&self.0, id, slot, relay.clone(), permit) else {
             return FiniteReply::ended(FiniteEnd::Disconnected);
         };
-        let subscription_id = SubscriptionId::new(&id);
+        let slot = &registered.slot;
+        let subscription_id = SubscriptionId::new(&registered.id);
         let req = ClientMessage::req(subscription_id.clone(), filters.to_vec());
         let mut collector = Collector::new(filters, limits, self, relay.url(), &subscription_id);
         // Queued on its own task and registered atomically with `cleanup` at
@@ -1213,25 +1139,22 @@ impl FiniteRequests {
         let queued = if !spawned {
             Err(FiniteEnd::Disconnected)
         } else {
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => Err(FiniteEnd::Cancelled),
-                () = &mut deadline => Err(FiniteEnd::TimedOut),
-                () = self.0.shutdown.cancelled() => Err(FiniteEnd::Disconnected),
-                () = self.0.single_disconnected.cancelled(), if self.0.single_connection => {
-                    if slot.cancel_if_unsent() {
-                        Err(FiniteEnd::Disconnected)
-                    } else {
-                        tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => Err(FiniteEnd::Cancelled),
-                            () = &mut deadline => Err(FiniteEnd::TimedOut),
-                            () = self.0.shutdown.cancelled() => Err(FiniteEnd::Disconnected),
-                            queued = &mut send_rx => queued.unwrap_or(Err(FiniteEnd::SetupFailed)),
+            let mut watch_disconnect = self.0.single_connection;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break Err(FiniteEnd::Cancelled),
+                    () = &mut deadline => break Err(FiniteEnd::TimedOut),
+                    () = self.0.shutdown.cancelled() => break Err(FiniteEnd::Disconnected),
+                    () = self.0.single_disconnected.cancelled(), if watch_disconnect => {
+                        if slot.cancel_if_unsent() {
+                            break Err(FiniteEnd::Disconnected);
                         }
+                        // A sent REQ still owns its buffered frames.
+                        watch_disconnect = false;
                     }
+                    queued = &mut send_rx => break queued.unwrap_or(Err(FiniteEnd::SetupFailed)),
                 }
-                queued = &mut send_rx => queued.unwrap_or(Err(FiniteEnd::SetupFailed)),
             }
         };
         // Whether the collector read the frame that ended the request. What
@@ -1242,46 +1165,43 @@ impl FiniteRequests {
         // reading and the rest of its batch included. Each frame races the
         // cancellation and the deadline, so neither waits on a slow admission
         // check or a long page.
-        let (end, read_to_end, rest) = match queued {
-            Err(end) => (end, false, VecDeque::new()),
-            Ok(()) => 'collect: loop {
-                match slot.take() {
-                    Ok(mut frames) => {
-                        while let Some(frame) = frames.pop_front() {
-                            let read = tokio::select! {
-                                biased;
-                                () = cancel.cancelled() => Err(FiniteEnd::Cancelled),
-                                () = &mut deadline => Err(FiniteEnd::TimedOut),
-                                () = self.0.shutdown.cancelled() => Err(FiniteEnd::Disconnected),
-                                end = collector.frame(&frame) => Ok(end),
-                            };
-                            match read {
-                                Ok(Some(end)) => break 'collect (end, true, frames),
-                                Ok(None) => tokio::task::coop::consume_budget().await,
-                                Err(end) => {
-                                    frames.push_front(frame);
-                                    break 'collect (end, false, frames);
-                                }
+        let mut rest = VecDeque::<String>::new();
+        let (end, read_to_end) = match queued {
+            Err(end) => (end, false),
+            Ok(()) => loop {
+                if let Some(frame) = rest.front() {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => break (FiniteEnd::Cancelled, false),
+                        () = &mut deadline => break (FiniteEnd::TimedOut, false),
+                        () = self.0.shutdown.cancelled() => break (FiniteEnd::Disconnected, false),
+                        end = collector.frame(frame) => {
+                            rest.pop_front();
+                            if let Some(end) = end {
+                                break (end, true);
                             }
+                            tokio::task::coop::consume_budget().await;
                         }
                     }
-                    Err(Some(end)) => break (end, false, VecDeque::new()),
-                    Err(None) => {
-                        tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => break (FiniteEnd::Cancelled, false, VecDeque::new()),
-                            () = &mut deadline => break (FiniteEnd::TimedOut, false, VecDeque::new()),
-                            () = self.0.shutdown.cancelled() => break (FiniteEnd::Disconnected, false, VecDeque::new()),
-                            () = slot.ready.notified() => {}
-                        }
-                    }
+                    continue;
+                }
+                match slot.take() {
+                    Ok(frames) => rest = frames,
+                    Err(Some(end)) => break (end, false),
+                    Err(None) => tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => break (FiniteEnd::Cancelled, false),
+                        () = &mut deadline => break (FiniteEnd::TimedOut, false),
+                        () = self.0.shutdown.cancelled() => break (FiniteEnd::Disconnected, false),
+                        () = slot.ready.notified() => {}
+                    },
                 }
             },
         };
         let (req_sent, unread) = registered.retire().await;
         if !read_to_end {
-            collector.charge_unread(rest);
-            collector.charge_unread(unread.frames);
+            collector.fetched_bytes += unread_event_bytes(rest);
+            collector.fetched_bytes += unread_event_bytes(unread.frames);
             collector.fetched_bytes += unread.dropped_event_bytes;
         }
         collector.reply(end, req_sent)
@@ -1393,6 +1313,14 @@ struct Unread {
     dropped_event_bytes: u64,
 }
 
+fn unread_event_bytes(frames: impl IntoIterator<Item = String>) -> u64 {
+    frames
+        .into_iter()
+        .filter(|frame| head_verb(frame).as_deref() == Some("EVENT"))
+        .map(|frame| frame.len() as u64)
+        .sum()
+}
+
 impl Registered {
     fn new(
         registry: &Arc<Registry>,
@@ -1445,8 +1373,7 @@ impl Registered {
         let mut state = self.slot.lock();
         let sent = matches!(state.binding, Binding::Sent(_));
         state.binding = Binding::Retired;
-        state.queued_bytes = 0;
-        self.slot.release_shared_bytes(&mut state);
+        self.slot.release_queue_bytes(&mut state);
         let unread = Unread {
             frames: std::mem::take(&mut state.frames),
             dropped_event_bytes: state.dropped_event_bytes,
@@ -1644,15 +1571,6 @@ impl<'a> Collector<'a> {
         )
     }
 
-    /// Charge EVENT frames taken off the wire for the request and never read.
-    fn charge_unread(&mut self, frames: impl IntoIterator<Item = String>) {
-        for frame in frames {
-            if head_verb(&frame).as_deref() == Some("EVENT") {
-                self.fetched_bytes += frame.len() as u64;
-            }
-        }
-    }
-
     fn reply(self, end: FiniteEnd, req_sent: bool) -> FiniteReply {
         FiniteReply {
             events: self.events,
@@ -1714,6 +1632,16 @@ impl Registry {
         self.single_connection && self.single_disconnected.is_cancelled()
     }
 
+    fn check_admission(&self, cancel: &CancellationToken) -> Result<(), FiniteEnd> {
+        if cancel.is_cancelled() {
+            Err(FiniteEnd::Cancelled)
+        } else if self.is_shutting_down() || self.is_single_disconnected() {
+            Err(FiniteEnd::Disconnected)
+        } else {
+            Ok(())
+        }
+    }
+
     fn spawn_cleanup(
         &self,
         runtime: &tokio::runtime::Handle,
@@ -1736,17 +1664,11 @@ impl Registry {
         shared_queue: Option<Arc<SharedBudget>>,
     ) -> Arc<Slot> {
         let queue_bytes = limits.max_event_bytes.saturating_add(MAX_FRAME_BYTES);
-        let private_queue_bytes = if shared_queue.is_some() {
-            MAX_FRAME_BYTES
-        } else {
-            queue_bytes
-        };
         Arc::new(Slot {
             relay,
             max_items: limits.max_items,
             max_frame: self.max_frame,
             queue_bytes,
-            private_queue_bytes,
             shared_queue,
             state: Mutex::default(),
             ready: Notify::new(),
