@@ -257,6 +257,17 @@ async fn welcome_redelivery_records_confirmed_or_failure() {
     app.close_storage().unwrap();
     drop(app);
     let app = observed_app(&dir, relay.clone());
+    // The earlier `TooLarge` refusal on the ~77 KiB PQ Welcome persisted a
+    // learned upper bound for `wss://relay.example` in `shared.sqlite3`
+    // (mdk#4637). Age it out before opening the client so the final retry
+    // exercises a relay that now accepts the Welcome.
+    assert_eq!(
+        app.shared_storage()
+            .unwrap()
+            .prune_expired_relay_nip11(u64::MAX)
+            .unwrap(),
+        1
+    );
     let mut alice = app.client("alice").await.unwrap();
     assert_eq!(alice.pending_welcome_deliveries().unwrap(), [latest]);
     relay.allow_all_publish_kinds();
