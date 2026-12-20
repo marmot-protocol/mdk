@@ -21,6 +21,35 @@ fn staged(store: &SqliteAppStorage, message: &str) -> Vec<u8> {
     token
 }
 
+fn stage_pair(app: &SqliteAppStorage, epoch: u64) -> Vec<Vec<u8>> {
+    app.stage_attachment_uploads(GROUP, epoch, &[BODY, BODY], 11, 10000)
+        .unwrap()
+}
+
+fn stage_duplicate_slots(store: &SqliteAccountStorage, message: &str) -> Vec<u8> {
+    sent(store, message);
+    let app = store.app_storage();
+    let mut event = sent_source(message);
+    event.tags.push(event.tags[0].clone());
+    app.record_app_event(&event).unwrap();
+    staged(&app, message)
+}
+
+fn bind_distinct_upload(app: &SqliteAppStorage, message: &str) -> StoredAppEvent {
+    let mut event = sent_source(message);
+    event.tags[0].push("filename distinct".into());
+    app.record_app_event(&event).unwrap();
+    let tokens = app
+        .stage_attachment_uploads(GROUP, 3, &[BODY], 11, 10000)
+        .unwrap();
+    app.bind_attachment_uploads(
+        &tokens,
+        &[(serde_json::to_value(&event.tags[0]).unwrap(), digest())],
+    )
+    .unwrap();
+    event
+}
+
 /// mdk#4181: an upload binds its staging to the chat's head, and the host may
 /// abandon it under a predecessor id of that chat. Abandoning releases staging
 /// bound to any hop of the named chat's `ReInit` chain.
@@ -45,9 +74,7 @@ fn outgoing_owner_batch_rolls_back_late_insert_failure() {
     let first = source("owner-batch").tags[0].clone();
     let mut second = first.clone();
     second.push("filename distinct".into());
-    let tokens = app
-        .stage_attachment_uploads(GROUP, 3, &[BODY, BODY], 11, 10000)
-        .unwrap();
+    let tokens = stage_pair(&app, 3);
     app.bind_attachment_uploads(
         &tokens,
         &[
@@ -99,9 +126,7 @@ fn outgoing_staging_survives_restart_and_pending_send_outlives_orphan_ttl() {
         [GROUP],
     );
     let app = store.app_storage();
-    let mut pending = sent_source("pending");
-    pending.source_message_id_hex = None;
-    pending.source_epoch = None;
+    let pending = pending_event("pending");
     app.record_app_event(&pending).unwrap();
     staged(&app, "pending");
     app.protect_attachment_uploads(GROUP, "pending", &pending.tags)
@@ -127,11 +152,7 @@ fn outgoing_staging_survives_restart_and_pending_send_outlives_orphan_ttl() {
 #[test]
 fn outgoing_batch_promotion_respects_exact_capacity_and_repeated_slots() {
     let (store, app) = memory();
-    sent(&store, "two");
-    let mut event = sent_source("two");
-    event.tags.push(event.tags[0].clone());
-    app.record_app_event(&event).unwrap();
-    let token = staged(&app, "two");
+    let token = stage_duplicate_slots(&store, "two");
     app.set_attachment_download_policy(
         &AttachmentDownloadPolicy {
             retained_bytes: 2 * BODY.len() as u64,
@@ -149,12 +170,7 @@ fn outgoing_batch_promotion_respects_exact_capacity_and_repeated_slots() {
             .unwrap();
         assert_read(&app, &asset.reference);
     }
-    let count: i64 = scalar(
-        &store,
-        "SELECT count(*) FROM outgoing_attachment_uploads WHERE token=?1",
-        [token],
-    );
-    assert_eq!(count, 0);
+    assert_eq!(upload_count(&store, &token), 0);
 }
 
 /// Optional staging refusal cannot evict existing retained content.
@@ -302,8 +318,7 @@ fn outgoing_promotion_respects_expiry_invalidation_epoch_and_account_isolation()
 fn outgoing_orphan_cleanup_and_group_deletion_release_quota() {
     let (store, app) = memory();
     sent(&store, "orphan");
-    app.stage_attachment_uploads(GROUP, 3, &[BODY, BODY], 11, 10000)
-        .unwrap();
+    stage_pair(&app, 3);
     assert_eq!(
         app.prune_attachment_uploads(11 + 8 * 24 * 3600, 1).unwrap(),
         1
@@ -330,14 +345,7 @@ fn shared_upload_survives_first_confirmation_and_configured_quota_is_enforced() 
         promote_upload(&app, "shared-a", 12, 2 * BODY.len() as u64),
         1
     );
-    assert_eq!(
-        scalar::<i64>(
-            &store,
-            "SELECT count(*) FROM outgoing_attachment_uploads WHERE token=?1",
-            [&token]
-        ),
-        1
-    );
+    assert_eq!(upload_count(&store, &token), 1);
     assert_eq!(
         promote_upload(&app, "shared-b", 12, 2 * BODY.len() as u64),
         1
@@ -352,9 +360,7 @@ fn shared_upload_survives_first_confirmation_and_configured_quota_is_enforced() 
 fn failed_upload_cleanup_is_immediate_but_never_discards_pending_owner() {
     let (store, app) = memory();
     sent(&store, "owner");
-    let unowned = app
-        .stage_attachment_uploads(GROUP, 3, &[BODY, BODY], 11, 10000)
-        .unwrap();
+    let unowned = stage_pair(&app, 3);
     app.abandon_attachment_uploads(&unowned).unwrap();
     assert_eq!(usage(&store), 0);
     let owned = vec![staged(&app, "owner")];
@@ -410,11 +416,7 @@ fn shared_upload_releases_retired_owner_reservations() {
 #[test]
 fn duplicate_outgoing_slots_recover_after_quota_increase() {
     let (store, app) = memory();
-    sent(&store, "duplicate");
-    let mut event = sent_source("duplicate");
-    event.tags.push(event.tags[0].clone());
-    app.record_app_event(&event).unwrap();
-    staged(&app, "duplicate");
+    stage_duplicate_slots(&store, "duplicate");
     assert_eq!(promote_upload(&app, "duplicate", 12, BODY.len() as u64), 0);
     assert_eq!(usage(&store), BODY.len() as u64);
     assert_eq!(
@@ -464,17 +466,7 @@ fn outgoing_recovery_page_rotates_past_blocked_owner() {
     staged(&app, "a-blocked");
     app.protect_attachment_uploads(GROUP, "b-shared", &source("b-shared").tags)
         .unwrap();
-    let mut event = sent_source("z-affordable");
-    event.tags[0].push("filename distinct".into());
-    app.record_app_event(&event).unwrap();
-    let token = app
-        .stage_attachment_uploads(GROUP, 3, &[BODY], 11, 10000)
-        .unwrap();
-    app.bind_attachment_uploads(
-        &token,
-        &[(serde_json::to_value(&event.tags[0]).unwrap(), digest())],
-    )
-    .unwrap();
+    let event = bind_distinct_upload(&app, "z-affordable");
     app.protect_attachment_uploads(GROUP, "z-affordable", &event.tags)
         .unwrap();
     let mut recovered = 0;
@@ -503,9 +495,7 @@ fn rejected_pending_submission_releases_outgoing_staging() {
         &store,
         "DELETE FROM app_events WHERE message_id_hex='rejected'",
     );
-    let mut event = sent_source("rejected");
-    event.source_message_id_hex = None;
-    event.source_epoch = None;
+    let event = pending_event("rejected");
     store.app_storage().record_app_event(&event).unwrap();
     staged(&store.app_storage(), "rejected");
     store
@@ -637,11 +627,11 @@ fn ownerless_pending_and_confirmed_uploads_survive_ttl_and_recover() {
         let path = dir.path().join("account.sqlite");
         let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         seed(&store, "seed");
-        let mut event = sent_source("crash-gap");
-        if pending {
-            event.source_message_id_hex = None;
-            event.source_epoch = None;
-        }
+        let event = if pending {
+            pending_event("crash-gap")
+        } else {
+            sent_source("crash-gap")
+        };
         store.app_storage().record_app_event(&event).unwrap();
         bound(&store.app_storage(), "crash-gap");
         store.close().unwrap();
@@ -669,17 +659,7 @@ fn corrupt_shared_upload_is_quarantined_without_reacquisition() {
     app.protect_attachment_uploads(GROUP, "b-poison", &source("b-poison").tags)
         .unwrap();
     sql(&store, "UPDATE outgoing_attachment_uploads SET bytes=x'00'");
-    let mut valid = sent_source("z-valid");
-    valid.tags[0].push("filename distinct".into());
-    app.record_app_event(&valid).unwrap();
-    let tokens = app
-        .stage_attachment_uploads(GROUP, 3, &[BODY], 11, 10000)
-        .unwrap();
-    app.bind_attachment_uploads(
-        &tokens,
-        &[(serde_json::to_value(&valid.tags[0]).unwrap(), digest())],
-    )
-    .unwrap();
+    bind_distinct_upload(&app, "z-valid");
     assert_eq!(app.recover_attachment_uploads(12, 64, 10000).unwrap(), 1);
     for message in ["a-poison", "b-poison"] {
         assert_eq!(
@@ -767,9 +747,7 @@ fn outgoing_recovery_preserves_interleaved_descriptor_fairness() {
             }
         }
     }
-    let tokens = app
-        .stage_attachment_uploads(GROUP, 3, &[BODY, BODY], 11, 10000)
-        .unwrap();
+    let tokens = stage_pair(&app, 3);
     app.bind_attachment_uploads(&tokens, &slots).unwrap();
     for now in 12..28 {
         assert_eq!(
@@ -891,9 +869,7 @@ fn outgoing_rebind_moves_the_epoch_with_the_descriptor() {
     let slot = selected("rebound").slot;
     // Staged at epoch 2, the upload a commit overtook: the message sent at
     // epoch 3 does not match it.
-    let tokens = app
-        .stage_attachment_uploads(GROUP, 2, &[BODY, BODY], 11, 10000)
-        .unwrap();
+    let tokens = stage_pair(&app, 2);
     let slots = [(slot.clone(), digest()), (slot.clone(), digest())];
     app.bind_attachment_uploads(&tokens, &slots).unwrap();
     assert!(!has_rebound_upload(&app));
@@ -939,9 +915,7 @@ fn a_failed_rebind_inside_a_committed_transaction_moves_no_row() {
     sent(&store, "rebound");
     let app = store.app_storage();
     let slot = selected("rebound").slot;
-    let tokens = app
-        .stage_attachment_uploads(GROUP, 2, &[BODY, BODY], 11, 10000)
-        .unwrap();
+    let tokens = stage_pair(&app, 2);
     let slots = [(slot.clone(), digest()), (slot.clone(), digest())];
     app.bind_attachment_uploads(&tokens, &slots).unwrap();
     let committed: StorageResult<()> = app.connection.with_transaction(|| {

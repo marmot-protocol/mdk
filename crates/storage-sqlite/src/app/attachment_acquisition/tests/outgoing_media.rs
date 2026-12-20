@@ -15,6 +15,18 @@ fn media(
     )
 }
 
+fn media_store(
+    dir: &tempfile::TempDir,
+) -> (
+    SqliteAccountStorage,
+    SqliteAppStorage,
+    MediaStore<crate::SqliteMediaCatalog>,
+) {
+    let (store, app) = memory();
+    let files = media(dir, &app);
+    (store, app, files)
+}
+
 fn stage_body(
     app: &SqliteAppStorage,
     media: &MediaStore<crate::SqliteMediaCatalog>,
@@ -79,8 +91,7 @@ fn file_refs(store: &SqliteAccountStorage, id: &media_store::FileId) -> i64 {
 #[test]
 fn a_promoted_upload_is_consumed_and_its_file_retained() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, app) = memory();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     let (token, id) = staged_send(&store, &media, "sent");
     assert_eq!(app.attachment_upload_file(&token).unwrap(), Some(id));
     assert_eq!(
@@ -105,8 +116,7 @@ fn a_promoted_upload_is_consumed_and_its_file_retained() {
 #[test]
 fn a_removed_slot_refuses_promotion() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, app) = memory();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     let (token, id) = staged_send(&store, &media, "removed");
     app.remove_local_attachment(GROUP, "removed", 0).unwrap();
     assert_eq!(
@@ -121,8 +131,7 @@ fn a_removed_slot_refuses_promotion() {
 #[test]
 fn an_expired_upload_releases_its_staged_file() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, app) = memory();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     seed(&store, "orphan");
     let (_, id) = stage_body(&app, &media);
     assert_eq!(
@@ -139,9 +148,7 @@ fn an_expired_upload_releases_its_staged_file() {
 #[test]
 fn legacy_promotion_skips_file_backed_uploads() {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let media = media(&dir, &store.app_storage());
-    let app = store.app_storage();
+    let (store, app, media) = media_store(&dir);
     let (token, id) = staged_send(&store, &media, "legacy");
     assert_eq!(promote_upload(&app, "legacy", 12, u64::MAX), 0);
     assert_eq!(media.file_state(&id).unwrap(), Some(FileState::Staged));
@@ -188,8 +195,7 @@ fn a_store_reset_clears_staged_files_and_their_upload_references() {
 #[test]
 fn releasing_a_staged_upload_keeps_the_upload_row() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, app) = memory();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     let (token, id) = staged_send(&store, &media, "release");
     assert!(
         media
@@ -199,12 +205,11 @@ fn releasing_a_staged_upload_keeps_the_upload_row() {
     assert_eq!(media.file_state(&id).unwrap(), None);
     assert_eq!(app.attachment_upload_file(&token).unwrap(), None);
     assert!(!media.path(&id).exists());
-    let uploads: i64 = scalar(
-        &store,
-        "SELECT count(*) FROM outgoing_attachment_uploads WHERE token=?1",
-        [&token],
+    assert_eq!(
+        upload_count(&store, &token),
+        1,
+        "the send path still settles the upload"
     );
-    assert_eq!(uploads, 1, "the send path still settles the upload");
 }
 
 /// Stage `BODY` into a fresh upload bound to `message`'s slot.
@@ -230,8 +235,7 @@ fn stage_upload(
 #[test]
 fn a_shared_upload_keeps_its_file_for_the_message_still_waiting() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, app) = memory();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     let (token, id) = staged_send(&store, &media, "first");
     app.record_app_event(&sent_source("second")).unwrap();
 
@@ -270,8 +274,7 @@ fn a_shared_upload_keeps_its_file_for_the_message_still_waiting() {
 #[test]
 fn an_upload_whose_slots_are_already_filled_is_released() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, app) = memory();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     let (first, first_id) = staged_send(&store, &media, "filled");
     assert_eq!(
         promote(&app, &media, "filled", &first, first_id),
@@ -302,8 +305,7 @@ fn protect(store: &SqliteAppStorage, message: &str) {
 #[test]
 fn owned_file_backed_uploads_are_paged_for_promotion() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, app) = memory();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     seed(&store, "unbound");
     let _ = stage_body(&app, &media);
     assert!(
@@ -348,8 +350,7 @@ fn owned_file_backed_uploads_are_paged_for_promotion() {
 #[test]
 fn an_upload_with_a_lost_file_is_dropped() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, app) = memory();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     let (token, id) = staged_send(&store, &media, "lost");
     protect(&app, "lost");
     assert!(!app.drop_lost_attachment_upload(&token, id).unwrap());
@@ -440,8 +441,7 @@ fn ownerless_file_backed_uploads_survive_abandonment_and_promote() {
 #[test]
 fn promotion_attaches_only_files_that_are_present() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, app) = memory();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     let (first, twin) = staged_send(&store, &media, "first");
     assert_eq!(
         promote(&app, &media, "first", &first, twin),
@@ -509,8 +509,7 @@ fn an_upload_abandoned_during_staging_keeps_nothing() {
         }
     }
     let dir = tempfile::tempdir().unwrap();
-    let (store, app) = memory();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     seed(&store, "abandoned");
     let token = app
         .reserve_attachment_upload(GROUP, 3, 11)

@@ -2,15 +2,16 @@
 //! move through protected chunks and share the retention quota.
 use super::*;
 use std::io::{Cursor, Read};
+use std::sync::mpsc::{self, Receiver, Sender};
 
-struct HeldReader {
-    reader: Cursor<Vec<u8>>,
-    entered: Option<std::sync::mpsc::Sender<()>>,
-    release: std::sync::mpsc::Receiver<()>,
+struct HeldReader<B> {
+    reader: Cursor<B>,
+    entered: Option<Sender<()>>,
+    release: Receiver<()>,
     hold_at: u64,
 }
 
-impl Read for HeldReader {
+impl<B: AsRef<[u8]>> Read for HeldReader<B> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         if self.reader.position() >= self.hold_at
             && let Some(entered) = self.entered.take()
@@ -24,13 +25,13 @@ impl Read for HeldReader {
     }
 }
 
-fn held_import<T: Send + 'static>(
-    body: Vec<u8>,
+fn held_reader<B: AsRef<[u8]> + Send + 'static, T: Send + 'static>(
+    body: B,
     hold_at: u64,
-    import: impl FnOnce(&mut HeldReader) -> T + Send + 'static,
-) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<T>) {
-    let (entered, waiting) = std::sync::mpsc::channel();
-    let (release, resume) = std::sync::mpsc::channel();
+    import: impl FnOnce(&mut HeldReader<B>) -> T + Send + 'static,
+) -> (Sender<()>, std::thread::JoinHandle<T>) {
+    let (entered, waiting) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
     let worker = std::thread::spawn(move || {
         import(&mut HeldReader {
             reader: Cursor::new(body),
@@ -45,21 +46,24 @@ fn held_import<T: Send + 'static>(
     (release, worker)
 }
 
-fn import_body(
+fn held_import(
     store: &SqliteAccountStorage,
-    job: &AttachmentAcquisition,
-    reader: &mut HeldReader,
-) -> StorageResult<AttachmentPublishResult> {
-    store
-        .app_storage()
-        .complete_attachment_acquisition_from_reader(
-            job,
+    job: AttachmentAcquisition,
+) -> (
+    Sender<()>,
+    std::thread::JoinHandle<StorageResult<AttachmentPublishResult>>,
+) {
+    let app = store.app_storage();
+    held_reader(BODY, 0, move |reader| {
+        app.complete_attachment_acquisition_from_reader(
+            &job,
             reader,
             BODY.len() as u64,
             12,
             10000,
             &|| false,
         )
+    })
 }
 
 #[track_caller]
@@ -75,15 +79,15 @@ fn assert_no_import(store: &SqliteAccountStorage, asset: &AttachmentAssetRef, no
 fn held_file_import_rejects_lease_elapsed_during_reader_io() {
     let (store, app, asset) = requested("elapsed-import");
     let job = claim(&app, &asset, 12, 13);
-    let worker_store = store.clone();
-    let (release, import) = held_import(BODY.to_vec(), 0, move |reader| {
-        import_body(&worker_store, &job, reader).unwrap()
-    });
+    let (release, import) = held_import(&store, job);
     // Exercise the existing timestamp API: caller I/O, not maintenance or a
     // replacement attempt, carries the import across its one-second lease.
     std::thread::sleep(std::time::Duration::from_millis(1100));
     release.send(()).unwrap();
-    assert_eq!(import.join().unwrap(), AttachmentPublishResult::Superseded);
+    assert_eq!(
+        import.join().unwrap().unwrap(),
+        AttachmentPublishResult::Superseded
+    );
     assert_no_import(&store, &asset, 13);
 }
 
@@ -97,7 +101,7 @@ fn held_file_import_deadline_control(source_expiry: bool, hold_at: u64, finish_t
     let clock = std::sync::Arc::new(AtomicU64::new(12));
     let worker_clock = clock.clone();
     let worker_store = store.clone();
-    let (release, import) = held_import(BODY.to_vec(), hold_at, move |reader| {
+    let (release, import) = held_reader(BODY, hold_at, move |reader| {
         worker_store
             .app_storage()
             .complete_attachment_acquisition_from_reader_with_clock(
@@ -156,13 +160,10 @@ fn held_file_import_publishes_with_valid_clock() {
 fn held_file_import_allows_account_read_and_removal_without_publishing_bytes() {
     let (store, app, asset) = requested("held-import");
     let job = claim(&app, &asset, 12, 100);
-    let worker_store = store.clone();
-    let (release, import) = held_import(BODY.to_vec(), 0, move |reader| {
-        import_body(&worker_store, &job, reader)
-    });
+    let (release, import) = held_import(&store, job);
     let probe_store = store.clone();
     let probe_asset = asset.clone();
-    let (finished, done) = std::sync::mpsc::channel();
+    let (finished, done) = mpsc::channel();
     let probe = std::thread::spawn(move || {
         assert!(count(&probe_store, "account_groups") > 0);
         assert_eq!(
@@ -205,13 +206,10 @@ fn held_file_import_allows_account_read_and_removal_without_publishing_bytes() {
 fn replacement_attempt_preserves_its_bytes_when_old_import_resumes() {
     let (store, app, asset) = requested("replace-import");
     let old = claim(&app, &asset, 12, 13);
-    let old_store = store.clone();
-    let (release, import) = held_import(BODY.to_vec(), 0, move |reader| {
-        import_body(&old_store, &old, reader)
-    });
+    let (release, import) = held_import(&store, old);
     let replacement_store = store.app_storage();
     let replacement_asset = asset.clone();
-    let (finished, done) = std::sync::mpsc::channel();
+    let (finished, done) = mpsc::channel();
     let replacement = std::thread::spawn(move || {
         let new = claim(&replacement_store, &replacement_asset, 14, 100);
         assert_eq!(
@@ -249,13 +247,13 @@ fn cancelled_staging_releases_committed_chunks_without_blocking_account_commands
     let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = cancelled.clone();
     let worker_store = store.clone();
-    let (release, staging) = held_import(body, 1024 * 1024, move |reader| {
+    let (release, staging) = held_reader(body, 1024 * 1024, move |reader| {
         stage(&worker_store, reader, len, digest, len, &|| {
             stop.load(std::sync::atomic::Ordering::Acquire)
         })
     });
     let probe_store = store.clone();
-    let (finished, done) = std::sync::mpsc::channel();
+    let (finished, done) = mpsc::channel();
     let probe = std::thread::spawn(move || {
         assert_eq!(count(&probe_store, "retained_attachment_chunks"), 16);
         assert_eq!(usage(&probe_store), len);
@@ -411,7 +409,7 @@ fn promotion_snapshot_control(interleave: PromotionInterleave) {
         sql(&store, "UPDATE app_events SET retention_expires_at=13");
     }
     let writer = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
-    let (snapshot_taken, waiting) = std::sync::mpsc::channel();
+    let (snapshot_taken, waiting) = mpsc::channel();
     let reads = AtomicUsize::new(0);
     store.set_timing_observer(Some(std::sync::Arc::new(move |operation, _, _| {
         // The second acquisition reads the first body chunk: the candidate
@@ -666,7 +664,7 @@ fn generated_758_mb_reader_retention_is_available_above_legacy_array_limit() {
     struct Generated {
         remaining: u64,
         largest: usize,
-        started: Option<std::sync::mpsc::Sender<()>>,
+        started: Option<mpsc::Sender<()>>,
     }
     impl Read for Generated {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -680,7 +678,7 @@ fn generated_758_mb_reader_retention_is_available_above_legacy_array_limit() {
             Ok(take)
         }
     }
-    let (started, importing) = std::sync::mpsc::channel();
+    let (started, importing) = mpsc::channel();
     let probe = store.clone();
     let account_read = std::thread::spawn(move || {
         importing
