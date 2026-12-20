@@ -1265,19 +1265,20 @@ pub(crate) fn account_relay_health_with_dismissals(
     }
     // Prune stored dismissals whose warning resolved or whose affected relay
     // set changed once the relevant relay list(s) — and for NIP-11 warnings,
-    // fresh NIP-11 documents — are known, so removing and later restoring a
-    // configuration never resurrects an old snooze while cold-start expired
-    // NIP-11 caches never prematurely wipe a user's 14-day snooze.
+    // fresh NIP-11 fetch outcomes (`!= Unknown`) — are known, so removing and
+    // later restoring a configuration never resurrects an old snooze while
+    // cold-start expired (`Unknown`) NIP-11 caches never prematurely wipe a
+    // user's 14-day snooze.
     let inbox_known = inbox_list == RelayListPresence::Published;
     let nip65_known = lists.nip65.created_at > 0 || !lists.nip65.relays.is_empty();
-    let all_allowed_inbox_nip11_available = inbox
+    let all_allowed_inbox_nip11_known = inbox
         .iter()
         .filter(|row| row.state != RelayHealthState::NotAllowed)
-        .all(|row| row.capabilities.nip11_status == RelayNip11Status::Available);
-    let all_allowed_nip11_available = rows
+        .all(|row| row.capabilities.nip11_status != RelayNip11Status::Unknown);
+    let all_allowed_nip11_known = rows
         .iter()
         .filter(|row| row.state != RelayHealthState::NotAllowed)
-        .all(|row| row.capabilities.nip11_status == RelayNip11Status::Available);
+        .all(|row| row.capabilities.nip11_status != RelayNip11Status::Unknown);
     for (&key, &dismissal) in &active_dismissals {
         if matched_keys.contains(&key) {
             continue;
@@ -1293,14 +1294,14 @@ pub(crate) fn account_relay_health_with_dismissals(
             | RelayWarningKind::InboxRelayUnreachable
             | RelayWarningKind::AllInboxRelaysUnreachable => inbox_known,
             RelayWarningKind::InboxRelayRestrictsSenders => {
-                inbox_known && all_allowed_inbox_nip11_available
+                inbox_known && all_allowed_inbox_nip11_known
             }
             RelayWarningKind::Nip65RelayUnreachable | RelayWarningKind::Nip65RelaysNotAllowed => {
                 nip65_known
             }
             RelayWarningKind::TooManyRelays => inbox_known && nip65_known,
             RelayWarningKind::RelayEventLimitTooSmall | RelayWarningKind::RelayRequiresHighPow => {
-                inbox_known && nip65_known && all_allowed_nip11_available
+                inbox_known && nip65_known && all_allowed_nip11_known
             }
         };
         if relevant_state_known {
@@ -3910,17 +3911,24 @@ mod tests {
             "expired/unwarmed NIP-11 cache must not wipe stored snoozes: {stale:?}"
         );
 
-        // Once fresh `Available` NIP-11 proves all relays clean, stale snoozes prune.
+        // Once fresh NIP-11 outcomes (`Available`, or `Unavailable`/`Malformed`
+        // for relays that don't serve NIP-11) settle cleanly, stale snoozes prune.
         let (cleared, stale) = account_relay_health_with_dismissals(
             &status,
             |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
             &CheckSnapshot::default(),
             |url| {
-                let _ = url == w;
-                RelayCapabilitiesSummary {
-                    nip11_status: RelayNip11Status::Available,
-                    effective_max_event_bytes: Some(1024 * 1024),
-                    ..RelayCapabilitiesSummary::default()
+                if url == w {
+                    RelayCapabilitiesSummary {
+                        nip11_status: RelayNip11Status::Unavailable,
+                        ..RelayCapabilitiesSummary::default()
+                    }
+                } else {
+                    RelayCapabilitiesSummary {
+                        nip11_status: RelayNip11Status::Available,
+                        effective_max_event_bytes: Some(1024 * 1024),
+                        ..RelayCapabilitiesSummary::default()
+                    }
                 }
             },
             &[dismiss_limit_warning.clone(), dismiss_restricts.clone()],
@@ -3930,5 +3938,141 @@ mod tests {
         assert_eq!(stale.len(), 2);
         assert!(stale.contains(&dismiss_limit_warning));
         assert!(stale.contains(&dismiss_restricts));
+    }
+
+    /// Dismissing a `Warning` bucket must not wipe an active sibling dismissal
+    /// whose warning downgraded from `Warning` to `Notice` (retaining its
+    /// originally stored `Warning` severity in `app-cache.sqlite3`).
+    #[test]
+    fn dismissing_warning_bucket_preserves_downgraded_sibling_notice_dismissal() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let relay_a = "wss://a.example".to_owned();
+        let relay_b = "wss://b.example".to_owned();
+
+        let make_app = |limit_a: u64, limit_b: u64| {
+            let mut deployment = crate::MarmotDeployment::neutral();
+            deployment.relay_event_limits = vec![
+                crate::RelayEventLimit {
+                    relay: relay_a.clone(),
+                    max_event_bytes: limit_a,
+                },
+                crate::RelayEventLimit {
+                    relay: relay_b.clone(),
+                    max_event_bytes: limit_b,
+                },
+            ];
+            crate::MarmotApp::with_relays_and_config(
+                dir.path(),
+                vec![relay_a.clone(), relay_b.clone()],
+                crate::MarmotAppConfig::default().with_deployment(deployment),
+            )
+        };
+
+        let app1 = make_app(64 * 1024, 1024 * 1024);
+        let mut lists = crate::AccountRelayListStatus::empty();
+        lists.inbox.created_at = crate::unix_now_seconds();
+        lists.inbox.relays = vec![relay_a.clone(), relay_b.clone()];
+        lists.nip65.created_at = lists.inbox.created_at;
+        lists.nip65.relays = vec![relay_a.clone(), relay_b.clone()];
+        lists.nip65.write_relays = lists.nip65.relays.clone();
+        lists.nip65.read_relays = lists.nip65.relays.clone();
+        lists.refresh();
+        app1.directory()
+            .remember_directory_relay_lists(&account.account_id_hex, &lists)
+            .unwrap();
+
+        let before = app1
+            .account_relay_health(&account.label, &CheckSnapshot::default())
+            .unwrap();
+        let warn_a = before
+            .warnings
+            .iter()
+            .find(|w| {
+                w.kind == RelayWarningKind::RelayEventLimitTooSmall
+                    && w.severity == Warning
+                    && w.relays == vec![relay_a.clone()]
+            })
+            .expect("relay A starts in Warning tier");
+        assert!(
+            app1.dismiss_relay_warning(
+                &account.label,
+                RelayWarningKind::RelayEventLimitTooSmall,
+                &warn_a.affected_relays_fingerprint,
+                &CheckSnapshot::default(),
+            )
+            .unwrap()
+        );
+        drop(app1);
+
+        // Relay A improves into Notice tier (< 512 KiB) while Relay B drops into
+        // Warning tier (< 128 KiB). Relay A remains dismissed via stored Warning >= Notice.
+        let app2 = make_app(256 * 1024, 64 * 1024);
+        let mid = app2
+            .account_relay_health(&account.label, &CheckSnapshot::default())
+            .unwrap();
+        let notice_a = mid
+            .warnings
+            .iter()
+            .find(|w| {
+                w.kind == RelayWarningKind::RelayEventLimitTooSmall
+                    && w.severity == Notice
+                    && w.relays == vec![relay_a.clone()]
+            })
+            .expect("relay A moved to Notice tier");
+        assert!(
+            notice_a.dismissed,
+            "downgraded Warning -> Notice on relay A must remain dismissed"
+        );
+        let warn_b = mid
+            .warnings
+            .iter()
+            .find(|w| {
+                w.kind == RelayWarningKind::RelayEventLimitTooSmall
+                    && w.severity == Warning
+                    && w.relays == vec![relay_b.clone()]
+            })
+            .expect("relay B entered Warning tier");
+        assert!(!warn_b.dismissed);
+
+        // Dismissing relay B's Warning must NOT delete relay A's active dismissal.
+        assert!(
+            app2.dismiss_relay_warning(
+                &account.label,
+                RelayWarningKind::RelayEventLimitTooSmall,
+                &warn_b.affected_relays_fingerprint,
+                &CheckSnapshot::default(),
+            )
+            .unwrap()
+        );
+        let after = app2
+            .account_relay_health(&account.label, &CheckSnapshot::default())
+            .unwrap();
+        let after_a = after
+            .warnings
+            .iter()
+            .find(|w| {
+                w.kind == RelayWarningKind::RelayEventLimitTooSmall
+                    && w.severity == Notice
+                    && w.relays == vec![relay_a.clone()]
+            })
+            .expect("relay A Notice warning still present");
+        let after_b = after
+            .warnings
+            .iter()
+            .find(|w| {
+                w.kind == RelayWarningKind::RelayEventLimitTooSmall
+                    && w.severity == Warning
+                    && w.relays == vec![relay_b.clone()]
+            })
+            .expect("relay B Warning still present");
+        assert!(
+            after_a.dismissed,
+            "dismissing sibling Warning on relay B must preserve downgraded dismissal on relay A"
+        );
+        assert!(after_b.dismissed);
+        assert_eq!(after.active_highest_severity, None);
     }
 }

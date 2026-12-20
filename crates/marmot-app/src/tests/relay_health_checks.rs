@@ -3337,3 +3337,104 @@ async fn offline_test_mode_disables_proactive_nip11_warming() {
     runtime.shutdown().await;
     relay.server.abort();
 }
+
+/// Runtime-learned `TooLarge` and `pow:` refusals recorded via
+/// `EventSizeLimits` after startup warming has settled must immediately wake
+/// affected account workers and emit `RelayHealthChanged` without waiting for
+/// a manual check, relay-list edit, or the 6-hour periodic check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_learned_too_large_and_pow_refusals_emit_relay_health_changed_without_manual_check()
+{
+    use transport_nostr::RelayEventLimits as _;
+
+    let healthy_doc = Arc::new(std::sync::Mutex::new(
+        serde_json::json!({
+            "name": "Clean Relay",
+            "limitation": { "max_message_length": 1_048_576 }
+        })
+        .to_string(),
+    ));
+    let relay_a = nip11_and_ws_relay(healthy_doc.clone()).await;
+    let relay_b = nip11_and_ws_relay(healthy_doc).await;
+    let dir = tempfile::tempdir().unwrap();
+    let account = marmot_account::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = crate::MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![relay_a.url.clone(), relay_b.url.clone()],
+        crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
+    );
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.inbox.created_at = crate::unix_now_seconds();
+    lists.inbox.relays = vec![relay_a.url.clone(), relay_b.url.clone()];
+    lists.nip65.created_at = lists.inbox.created_at;
+    lists.nip65.relays = vec![relay_a.url.clone(), relay_b.url.clone()];
+    lists.nip65.write_relays = lists.nip65.relays.clone();
+    lists.nip65.read_relays = lists.nip65.relays.clone();
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let mut events = runtime.subscribe();
+    runtime.reconcile_accounts().await.unwrap();
+
+    // Wait for both startup checks and startup NIP-11 warming to settle cleanly.
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let h = runtime.account_relay_health(&account.label).await.unwrap();
+            if h.rows.len() == 2
+                && h.rows.iter().all(|r| {
+                    r.state == RelayHealthState::Healthy
+                        && !r.checking
+                        && r.capabilities.nip11_status == crate::RelayNip11Status::Available
+                })
+            {
+                return;
+            }
+            next_health_change(&mut events, &account.account_id_hex).await;
+        }
+    })
+    .await
+    .expect("startup health and NIP-11 warming settle");
+    while events.try_recv().is_ok() {}
+
+    let limits = crate::relay_event_limits::AppRelayEventLimits::new(
+        &app.inner.config.deployment.relay_event_limits,
+        app.inner.relay_caps.clone(),
+        app.inner.config.relay_safety_policy(),
+    );
+    let ep = cgka_traits::TransportEndpoint(relay_a.url.clone());
+
+    // 1. Record a learned 64 KiB TooLarge refusal (below 128 KiB Warning floor).
+    limits.note_max_event_bytes(&ep, 65_536);
+    next_health_change(&mut events, &account.account_id_hex).await;
+    let after_too_large = runtime.account_relay_health(&account.label).await.unwrap();
+    let size_warn = after_too_large
+        .warnings
+        .iter()
+        .find(|w| w.kind == crate::RelayWarningKind::RelayEventLimitTooSmall)
+        .expect("learned TooLarge refusal raises RelayEventLimitTooSmall");
+    assert_eq!(size_warn.severity, crate::RelayWarningSeverity::Warning);
+    assert_eq!(size_warn.observed_value, Some(65_536));
+    assert_eq!(size_warn.relays, vec![relay_a.url.clone()]);
+
+    // 2. Record a learned 24-bit PoW refusal (above 22-bit Warning threshold).
+    limits.note_min_pow_difficulty(&ep, 24);
+    next_health_change(&mut events, &account.account_id_hex).await;
+    let after_pow = runtime.account_relay_health(&account.label).await.unwrap();
+    let pow_warn = after_pow
+        .warnings
+        .iter()
+        .find(|w| w.kind == crate::RelayWarningKind::RelayRequiresHighPow)
+        .expect("learned pow: refusal raises RelayRequiresHighPow");
+    assert_eq!(pow_warn.severity, crate::RelayWarningSeverity::Warning);
+    assert_eq!(pow_warn.observed_value, Some(24));
+    assert_eq!(pow_warn.relays, vec![relay_a.url.clone()]);
+
+    runtime.shutdown().await;
+    relay_a.server.abort();
+    relay_b.server.abort();
+}

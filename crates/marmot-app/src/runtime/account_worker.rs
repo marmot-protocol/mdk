@@ -1432,6 +1432,7 @@ async fn run_app_runtime_account_worker(
     let publish = WorkerEvents::new(&events, &account_id_hex, &account_label);
     let mut lifecycle_shutdown = lifecycle.subscribe_shutdown();
     let mut relay_config_updates = app.inner.presentation_signals.profile_updates.subscribe();
+    let mut relay_caps_learned_updates = app.inner.relay_caps.subscribe_learned_limit_changes();
     let mut device_group_wakes = app.inner.device_group_wakes.subscribe();
     let startup = Box::new(
         shared
@@ -2635,8 +2636,24 @@ async fn run_app_runtime_account_worker(
                         if !health_read {
                             relay_config_work = RelayConfigWork::Ready;
                         }
-                        relay_checks.finish_warm(&client);
+                        relay_checks.finish_warm(&client, &account_label);
                     }
+                }
+            }
+            Ok(()) = relay_caps_learned_updates.changed() => {
+                let _ = relay_caps_learned_updates.borrow_and_update();
+                client.open_read_state_unit();
+                let health_read = publish_relay_health_change(
+                    &mut client,
+                    &events,
+                    &account_id_hex,
+                    &account_label,
+                    &relay_check_state,
+                    &mut relay_checks,
+                    &mut announced_relay_health,
+                );
+                if !health_read {
+                    relay_config_work = RelayConfigWork::Ready;
                 }
             }
             result = relay_config_updates.recv() => {

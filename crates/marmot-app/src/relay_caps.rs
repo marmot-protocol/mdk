@@ -685,14 +685,30 @@ impl Drop for InFlightGuard {
 /// Each relay's NIP-11 caps, capabilities, and runtime-learned limits, cached
 /// in memory and optionally backed by `shared.sqlite3` (`relay_nip11_cache`).
 /// Concurrent callers for one relay share one fetch.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct RelayCapsCache {
     entries: Arc<Mutex<HashMap<String, CacheEntry>>>,
     in_flight: InFlightMap,
     storage: Option<SharedStorageOpener>,
     fetch: Nip11Fetch,
+    learned_limit_changes: Arc<tokio::sync::watch::Sender<u64>>,
     #[cfg(feature = "test-support")]
     offline_disabled: bool,
+}
+
+impl Default for RelayCapsCache {
+    fn default() -> Self {
+        let (learned_limit_changes, _) = tokio::sync::watch::channel(0u64);
+        Self {
+            entries: Arc::default(),
+            in_flight: InFlightMap::default(),
+            storage: None,
+            fetch: Nip11Fetch::default(),
+            learned_limit_changes: Arc::new(learned_limit_changes),
+            #[cfg(feature = "test-support")]
+            offline_disabled: false,
+        }
+    }
 }
 
 impl RelayCapsCache {
@@ -733,6 +749,13 @@ impl RelayCapsCache {
         {
             false
         }
+    }
+
+    /// Subscribe to notifications fired whenever a runtime-learned `TooLarge`
+    /// or `pow:` refusal changes an endpoint's effective cached limits so
+    /// active account workers can re-evaluate and announce `RelayHealthChanged`.
+    pub(crate) fn subscribe_learned_limit_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.learned_limit_changes.subscribe()
     }
 
     /// The relay's caps, from cache or a fresh fetch under `policy`.
@@ -871,11 +894,17 @@ impl RelayCapsCache {
         let now_unix = now_unix_secs();
         let fresh_until = now_instant + DOCUMENT_FRESH_FOR;
         let fresh_until_unix = now_unix.saturating_add(DOCUMENT_FRESH_FOR.as_secs());
-        {
+        let changed = {
             let mut entries = self
                 .entries
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = effective_limits_from_entry(
+                entries.get(&target.canonical_relay),
+                now_instant,
+                None,
+            )
+            .min_pow_difficulty;
             let entry = entry_for_insert(&mut entries, &target.canonical_relay);
             match &mut entry.learned_min_pow_difficulty {
                 Some(existing) if now_instant < existing.fresh_until => {
@@ -891,7 +920,10 @@ impl RelayCapsCache {
                     });
                 }
             }
-        }
+            let after =
+                effective_limits_from_entry(Some(entry), now_instant, None).min_pow_difficulty;
+            after != before
+        };
         if target.persistable_in_shared_store {
             self.persist_learned_limits(
                 &target.canonical_relay,
@@ -904,6 +936,10 @@ impl RelayCapsCache {
                     }),
                 },
             );
+        }
+        if changed {
+            self.learned_limit_changes
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
         }
     }
 
@@ -927,11 +963,17 @@ impl RelayCapsCache {
         let now_unix = now_unix_secs();
         let fresh_until = now_instant + DOCUMENT_FRESH_FOR;
         let fresh_until_unix = now_unix.saturating_add(DOCUMENT_FRESH_FOR.as_secs());
-        {
+        let changed = {
             let mut entries = self
                 .entries
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = effective_limits_from_entry(
+                entries.get(&target.canonical_relay),
+                now_instant,
+                None,
+            )
+            .max_event_bytes;
             let entry = entry_for_insert(&mut entries, &target.canonical_relay);
             match &mut entry.learned_max_event_bytes {
                 Some(existing) if now_instant < existing.fresh_until => {
@@ -947,7 +989,9 @@ impl RelayCapsCache {
                     });
                 }
             }
-        }
+            let after = effective_limits_from_entry(Some(entry), now_instant, None).max_event_bytes;
+            after != before
+        };
         if target.persistable_in_shared_store {
             self.persist_learned_limits(
                 &target.canonical_relay,
@@ -960,6 +1004,10 @@ impl RelayCapsCache {
                     min_pow_difficulty: None,
                 },
             );
+        }
+        if changed {
+            self.learned_limit_changes
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
         }
     }
 

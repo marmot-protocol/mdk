@@ -90,9 +90,10 @@ pub(super) struct RelayChecks {
     retired: Vec<RunningInboxCheck>,
     /// Bounded background NIP-11 warming task for the current client.
     warming: Option<RunningCapsWarm>,
-    /// Coalesced target list for one follow-up warm pass if relay lists or a
-    /// check request arrived while a warm pass was already in flight.
-    pending_warm: Option<Vec<String>>,
+    /// Coalesced flag requesting one follow-up warm pass if relay lists or a
+    /// check request arrived while a warm pass was already in flight; targets
+    /// are recomputed fresh when the queued pass launches.
+    pending_warm: bool,
     /// Warming tasks of a replaced client, drained on worker shutdown.
     retired_warms: Vec<RunningCapsWarm>,
     /// Periodic reachability check timer (6h + jitter, or test override).
@@ -115,7 +116,7 @@ impl RelayChecks {
             cancel: CancellationToken::new(),
             retired: Vec::new(),
             warming: None,
-            pending_warm: None,
+            pending_warm: false,
             retired_warms: Vec::new(),
             periodic_sleep: Box::pin(tokio::time::sleep_until(Instant::now() + initial_delay)),
             periodic_account_seed: account_id_hex.to_owned(),
@@ -276,28 +277,26 @@ impl RelayChecks {
         if !client.app.relay_caps_warming_enabled() {
             return;
         }
+        if self.warming.is_some() {
+            self.pending_warm = true;
+            return;
+        }
         let Ok(targets) = client.app.relay_caps_warm_targets(label) else {
             return;
         };
         if targets.is_empty() {
             return;
         }
-        if self.warming.is_some() {
-            self.pending_warm = Some(targets);
-            return;
-        }
         self.spawn_warm(client, targets);
     }
 
     /// Launch any coalesced follow-up NIP-11 warming pass queued while the
-    /// previous pass was in flight.
-    pub(super) fn finish_warm(&mut self, client: &AppClient) {
-        if let Some(targets) = self.pending_warm.take()
-            && client.app.relay_caps_warming_enabled()
-            && !targets.is_empty()
-        {
-            self.spawn_warm(client, targets);
+    /// previous pass was in flight, recomputing fresh targets for `label`.
+    pub(super) fn finish_warm(&mut self, client: &AppClient, label: &str) {
+        if !std::mem::take(&mut self.pending_warm) {
+            return;
         }
+        self.start_warm(client, label);
     }
 
     fn spawn_warm(&mut self, client: &AppClient, targets: Vec<String>) {
@@ -404,7 +403,7 @@ impl RelayChecks {
         self.arm_periodic();
         self.local_wakeup_sleep = None;
         self.local_wakeup_unix = None;
-        self.pending_warm = None;
+        self.pending_warm = false;
         self.retired
             .extend(self.running.take().map(|running| running.check));
         self.retired_warms.extend(self.warming.take());
@@ -414,7 +413,7 @@ impl RelayChecks {
     /// for them to finish.
     pub(super) async fn end(&mut self) {
         self.cancel.cancel();
-        self.pending_warm = None;
+        self.pending_warm = false;
         let running = self.running.take().map(|running| running.check);
         for check in running.into_iter().chain(self.retired.drain(..)) {
             check.end().await;
