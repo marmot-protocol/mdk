@@ -18,12 +18,16 @@ async fn maintenance_retry_that_lands_settles_the_welcome() {
         TransportEndpoint("wss://group.example".into()),
         TransportEndpoint("wss://carol-inbox.example".into()),
     ]);
-    let tried = welcome_publishes(&adapter).len();
+    let tried = staged_welcome_publishes(&adapter).len();
 
     wall.set(300_100);
     runtime.run_due_maintenance().await.unwrap();
 
-    assert_eq!(welcome_publishes(&adapter).len(), tried + 1, "the retry ran");
+    assert_eq!(
+        staged_welcome_publishes(&adapter).len(),
+        tried + 1,
+        "the retry ran"
+    );
     assert!(
         runtime.outstanding_welcome_deliveries().unwrap().is_empty(),
         "the retry that met the policy settled the Welcome"
@@ -217,11 +221,15 @@ async fn welcome_refused_before_sending_is_not_a_possible_exposure() {
     };
     assert!(!exposed(&runtime), "the first attempt reached no relay");
 
-    let tried = welcome_publishes(&adapter).len();
+    let tried = staged_welcome_publishes(&adapter).len();
     let recorded = welcome_rows(dir.path(), &welcome, &group_id).len();
     wall.set(300_100);
     let effects = runtime.run_due_maintenance().await.unwrap();
-    assert_eq!(welcome_publishes(&adapter).len(), tried + 1, "the retry ran");
+    assert_eq!(
+        staged_welcome_publishes(&adapter).len(),
+        tried + 1,
+        "the retry ran"
+    );
     assert!(!exposed(&runtime), "the retry reached no relay either");
     // The retry's audit row names the refusal, not an unknown result.
     let finished = welcome_rows(dir.path(), &welcome, &group_id)
@@ -245,8 +253,15 @@ async fn welcome_refused_before_sending_is_not_a_possible_exposure() {
     adapter.error_for_endpoints(vec![inbox]);
     wall.set(300_200);
     let effects = runtime.run_due_maintenance().await.unwrap();
-    assert_eq!(welcome_publishes(&adapter).len(), tried + 2, "the retry ran");
-    assert!(exposed(&runtime), "an ambiguous failure may have reached it");
+    assert_eq!(
+        staged_welcome_publishes(&adapter).len(),
+        tried + 2,
+        "the retry ran"
+    );
+    assert!(
+        exposed(&runtime),
+        "an ambiguous failure may have reached it"
+    );
     assert_eq!(
         runtime
             .maintenance_run_summary(&effects)
@@ -276,44 +291,21 @@ async fn invite_refused_for_commit_size(host_accepts_first: bool) {
     let mut alice = nostr_welcome_session(dir.path().join("alice.sqlite"), &key, b"alice-refused");
     let mut bob = nostr_welcome_session(dir.path().join("bob.sqlite"), &key, b"bob-refused");
     let mut carol = nostr_welcome_session(dir.path().join("carol.sqlite"), &key, b"carol-refused");
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "refused invite".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let PublishWork::GroupCreated { pending, .. } = &created.effects.publish[0] else {
-        panic!("expected GroupCreated publish work");
-    };
-    alice.confirm_published(*pending).await.unwrap();
-    let group_id = created.group_id;
+    let group_id = confirmed_fanout_group(
+        &mut alice,
+        "refused invite",
+        vec![bob.fresh_key_package().await.unwrap()],
+    )
+    .await;
     let group_relay = TransportEndpoint("wss://group.example".into());
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_group_route(
-                group_id.clone(),
-                group_id.as_slice().to_vec(),
-                vec![group_relay.clone()],
-            )
-            .with_inbox_route(
-                carol.self_id(),
-                vec![TransportEndpoint("wss://carol-inbox.example".into())],
-            );
+    let policy = staged_invite_routing(&group_id, &group_relay).with_inbox_route(
+        carol.self_id(),
+        vec![TransportEndpoint("wss://carol-inbox.example".into())],
+    );
     let adapter = RecordingAdapter::default();
     adapter.refuse_commits_as_too_large(vec![group_relay]);
     let wall = Arc::new(TestWallClock::new(300_000));
-    let mut runtime =
-        AccountDeviceRuntime::new(alice, adapter.clone(), policy, RecordingKeyPackages::default())
-            .with_maintenance_sources(
-                wall.clone(),
-                Arc::new(TestMonotonicClock::default()),
-                Arc::new(TestRandom::new(0)),
-            );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), policy, wall.clone());
     let audit_path = dir.path().join("refused-audit-v5.jsonl");
     runtime
         .audit_recorder()
@@ -384,44 +376,27 @@ async fn a_too_large_welcome_is_named_and_its_sibling_invitee_is_withdrawn() {
     let mut bob = nostr_welcome_session(dir.path().join("bob.sqlite"), &key, b"bob-two");
     let mut carol = nostr_welcome_session(dir.path().join("carol.sqlite"), &key, b"carol-two");
     let mut dave = nostr_welcome_session(dir.path().join("dave.sqlite"), &key, b"dave-two");
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "two welcome refusal".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let PublishWork::GroupCreated { pending, .. } = &created.effects.publish[0] else {
-        panic!("expected GroupCreated publish work");
-    };
-    alice.confirm_published(*pending).await.unwrap();
-    let group_id = created.group_id;
+    let group_id = confirmed_fanout_group(
+        &mut alice,
+        "two welcome refusal",
+        vec![bob.fresh_key_package().await.unwrap()],
+    )
+    .await;
     let small_inbox = TransportEndpoint("wss://dave-small-inbox.example".into());
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_group_route(
-                group_id.clone(),
-                group_id.as_slice().to_vec(),
-                vec![TransportEndpoint("wss://group.example".into())],
-            )
-            .with_inbox_route(
-                carol.self_id(),
-                vec![TransportEndpoint("wss://carol-inbox.example".into())],
-            )
-            .with_inbox_route(dave.self_id(), vec![small_inbox.clone()]);
+    let policy = welcome_group_route(&group_id)
+        .with_inbox_route(
+            carol.self_id(),
+            vec![TransportEndpoint("wss://carol-inbox.example".into())],
+        )
+        .with_inbox_route(dave.self_id(), vec![small_inbox.clone()]);
     let adapter = RecordingAdapter::default();
     adapter.refuse_welcomes_as_too_large(vec![small_inbox]);
-    let mut runtime =
-        AccountDeviceRuntime::new(alice, adapter.clone(), policy, RecordingKeyPackages::default())
-            .with_maintenance_sources(
-                Arc::new(TestWallClock::new(300_000)),
-                Arc::new(TestMonotonicClock::default()),
-                Arc::new(TestRandom::new(0)),
-            );
+    let mut runtime = fanout_runtime(
+        alice,
+        adapter.clone(),
+        policy,
+        Arc::new(TestWallClock::new(300_000)),
+    );
     let audit_path = dir.path().join("two-welcome-audit-v5.jsonl");
     runtime
         .audit_recorder()
@@ -521,17 +496,9 @@ async fn a_saved_acceptance_whose_mark_was_interrupted_settles_the_welcome() {
             ..
         } = owed_invite_welcome(dir.path()).await;
         // The relay's acceptance reached storage; the mark after it did not.
-        let mut fanout = runtime
-            .session()
-            .transport_fanout(&welcome.id)
-            .unwrap()
-            .unwrap();
-        for target in &mut fanout.targets {
-            target.state = cgka_traits::TransportFanoutAttemptState::Accepted;
-        }
-        runtime.session().put_transport_fanout(&fanout).unwrap();
+        save_welcome_acceptance(&runtime, &welcome);
         assert_eq!(runtime.outstanding_welcome_deliveries().unwrap().len(), 1);
-        let sent = welcome_publishes(&adapter).len();
+        let sent = staged_welcome_publishes(&adapter).len();
 
         wall.set(at);
         runtime.run_due_maintenance().await.unwrap();
@@ -544,7 +511,7 @@ async fn a_saved_acceptance_whose_mark_was_interrupted_settles_the_welcome() {
             runtime.withdraw_welcome(&welcome.id).unwrap(),
             WelcomeWithdrawal::AlreadyDelivered
         );
-        assert_eq!(welcome_publishes(&adapter).len(), sent, "at {at}");
+        assert_eq!(staged_welcome_publishes(&adapter).len(), sent, "at {at}");
     }
 }
 
@@ -563,15 +530,7 @@ async fn a_superseded_welcomes_saved_acceptance_goes_with_its_retention() {
         welcome,
     } = owed_invite_welcome(dir.path()).await;
     let recorded = welcome_rows(dir.path(), &welcome, &group_id).len();
-    let mut fanout = runtime
-        .session()
-        .transport_fanout(&welcome.id)
-        .unwrap()
-        .unwrap();
-    for target in &mut fanout.targets {
-        target.state = cgka_traits::TransportFanoutAttemptState::Accepted;
-    }
-    runtime.session().put_transport_fanout(&fanout).unwrap();
+    save_welcome_acceptance(&runtime, &welcome);
     // What convergence writes when the commit loses terminally, before it
     // retires the Welcome's row.
     use cgka_traits::storage::MessageStorage as _;
@@ -589,7 +548,7 @@ async fn a_superseded_welcomes_saved_acceptance_goes_with_its_retention() {
     .unwrap()
     .update_message_state(&origin, cgka_traits::MessageState::EpochInvalidated)
     .unwrap();
-    let sent = welcome_publishes(&adapter).len();
+    let sent = staged_welcome_publishes(&adapter).len();
 
     wall.set(300_000 + 24 * 60 * 60 + 600);
     runtime.run_due_maintenance().await.unwrap();
@@ -601,7 +560,7 @@ async fn a_superseded_welcomes_saved_acceptance_goes_with_its_retention() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(welcome_publishes(&adapter).len(), sent);
+    assert_eq!(staged_welcome_publishes(&adapter).len(), sent);
     let rows = welcome_rows(dir.path(), &welcome, &group_id);
     assert_eq!(kinds(&rows[recorded..]), ["welcome_withdrawn"]);
     assert_eq!(rows[recorded]["event"]["reason"], "commit_superseded");
@@ -720,11 +679,11 @@ async fn undelivered_welcome_keeps_attempt_count_and_hourly_backoff_past_24h() {
         "crossing 24h must preserve monotonic attempt_count"
     );
     // 30 minutes later is still inside the 1h cap (proving backoff did not reset).
-    let publishes_after_24h = welcome_publishes(&adapter).len();
+    let publishes_after_24h = staged_welcome_publishes(&adapter).len();
     wall.set(now + 1_800);
     runtime.run_due_maintenance().await.unwrap();
     assert_eq!(
-        welcome_publishes(&adapter).len(),
+        staged_welcome_publishes(&adapter).len(),
         publishes_after_24h,
         "backoff must stay at 1h past 24h instead of resetting to 30s"
     );
@@ -755,7 +714,7 @@ async fn undelivered_welcome_keeps_attempt_count_and_hourly_backoff_past_24h() {
 
     // Once 24h elapses after meeting policy, maintenance drops the dead
     // secondary catch-up record without another send.
-    let publishes_when_met = welcome_publishes(&adapter).len();
+    let publishes_when_met = staged_welcome_publishes(&adapter).len();
     wall.set(met_at + 24 * 60 * 60);
     runtime.run_due_maintenance().await.unwrap();
     assert!(
@@ -766,7 +725,7 @@ async fn undelivered_welcome_keeps_attempt_count_and_hourly_backoff_past_24h() {
             .is_none(),
         "dead secondary inbox catch-up must retire after 24h"
     );
-    assert_eq!(welcome_publishes(&adapter).len(), publishes_when_met);
+    assert_eq!(staged_welcome_publishes(&adapter).len(), publishes_when_met);
 }
 
 /// With `set_detached_welcome_waves(true)`, maintenance retries of stored
@@ -790,12 +749,12 @@ async fn maintenance_welcome_retry_detaches_when_detached_welcome_waves_enabled(
         TransportEndpoint("wss://group.example".into()),
         TransportEndpoint("wss://carol-inbox.example".into()),
     ]);
-    let publishes_before = welcome_publishes(&adapter).len();
+    let publishes_before = staged_welcome_publishes(&adapter).len();
 
     wall.set(300_100);
     runtime.run_due_maintenance().await.unwrap();
     assert_eq!(
-        welcome_publishes(&adapter).len(),
+        staged_welcome_publishes(&adapter).len(),
         publishes_before,
         "maintenance must not run inline relay I/O when detached Welcome waves are enabled"
     );
@@ -809,7 +768,10 @@ async fn maintenance_welcome_retry_detaches_when_detached_welcome_waves_enabled(
     let completed = task.run().await;
     runtime.finish_welcome_publish_task(completed).await.unwrap();
 
-    assert_eq!(welcome_publishes(&adapter).len(), publishes_before + 1);
+    assert_eq!(
+        staged_welcome_publishes(&adapter).len(),
+        publishes_before + 1
+    );
     assert!(
         runtime.outstanding_welcome_deliveries().unwrap().is_empty(),
         "finishing the detached maintenance Welcome wave settles the Welcome"
