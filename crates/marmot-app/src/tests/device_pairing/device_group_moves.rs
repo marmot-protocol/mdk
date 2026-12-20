@@ -59,13 +59,7 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
         moving = reopen(moving).await;
         original = reopen(original).await;
         // A real old-chat gap Add (not a founding sibling) owes D76 history.
-        let chat = moving
-            .client
-            .create_group("Keep this chat", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let chat = create_chat(&mut moving.client, "Keep this chat", &[]).await;
         let blossom = local_blossom();
         use_blossom(
             &mut moving.client,
@@ -78,13 +72,7 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
         for index in 0..=crate::history_delivery::MAX_INLINE_BUNDLES {
             send_text(&mut moving.client, &chat, &format!("{index}{long}")).await;
         }
-        let received_chat = original
-            .client
-            .create_group("Receive old history", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let received_chat = create_chat(&mut original.client, "Receive old history", &[]).await;
         use_blossom(
             &mut original.client,
             &received_chat,
@@ -216,8 +204,8 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
             destination.roster(&target).rejected_slots[&destination_rejected_slot],
             destination_rejection
         );
-        let slot: [u8; 32] = moving.slot();
-        let original_slot: [u8; 32] = original.slot();
+        let slot = moving.slot();
+        let original_slot = original.slot();
         let old_entry = moving.roster(&old).devices[&slot].clone();
         moving.client.sibling_key_package_upkeep(&[]).await;
         let issued = moving.client.runtime.issued_private_key_packages().unwrap();
@@ -308,10 +296,7 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
                     == cgka_traits::app_components::DeviceTagClaim::Device(slot))
         );
         published_key_package(&mut moving.client, &relay).await;
-        choose_link(&relay, &mut destination, &mut moving).await;
-        moving.op(DeviceLinkOp::ConfirmMatch).await;
-        moving.step(&relay).await;
-        destination.step(&relay).await;
+        found_before_welcome(&relay, &mut destination, &mut moving).await;
         // Use the same actual App ingress as step, without driving pairing:
         // the validated Welcome must record Joined while old trust remains.
         deliver_new(&mut moving.client, &relay, &mut moving.cursor).await;
