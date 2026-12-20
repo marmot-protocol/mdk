@@ -47,6 +47,7 @@ DEFAULT_MAX_MERGED_PRS = 500
 DEFAULT_MAX_LIST_ITEMS = 200
 STALE_PR_HOURS = 48
 STALE_TRACKING_DAYS = 14
+DEFAULT_PROPOSALS_PATH = Path.home() / ".local" / "share" / "mdk-swarm" / "tier0b-proposals.jsonl"
 
 
 @dataclass(frozen=True)
@@ -861,6 +862,73 @@ query {{
     }
 
 
+def load_tier0b_proposals(path: Path, notes: list[str] | None = None) -> list[dict[str, Any]]:
+    """Read append-only local Tier 0b architectural proposals JSONL.
+
+    Latest record per normalized title wins, so a proposal can be resolved by
+    appending a line with status 'approved', 'deferred', or 'rejected'. Missing
+    files return [] without warnings.
+    """
+    if not path.exists():
+        return []
+    try:
+        raw_lines = path.read_bytes().splitlines()
+    except OSError as exc:
+        if notes is not None:
+            notes.append(f"could not read Tier 0b proposals file {path}: {exc}")
+        return []
+
+    latest_by_key: dict[str, dict[str, Any]] = {}
+    malformed = 0
+    for raw_line in raw_lines:
+        try:
+            stripped = raw_line.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            malformed += 1
+            continue
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            malformed += 1
+            continue
+        if not isinstance(obj, dict):
+            malformed += 1
+            continue
+        title = obj.get("title")
+        if not isinstance(title, str) or not title.strip():
+            malformed += 1
+            continue
+        key = title.strip().lower()
+        score_raw = obj.get("score")
+        score = (
+            float(score_raw)
+            if isinstance(score_raw, (int, float)) and not isinstance(score_raw, bool) and math.isfinite(score_raw)
+            else 0.0
+        )
+        crates_raw = obj.get("crates")
+        crates = [str(c).strip() for c in crates_raw if isinstance(c, str) and c.strip()] if isinstance(crates_raw, list) else []
+        status_raw = obj.get("status")
+        status = status_raw.strip().lower() if isinstance(status_raw, str) and status_raw.strip() else "proposed"
+        latest_by_key[key] = {
+            "created_at": str(obj.get("created_at") or "").strip(),
+            "title": title.strip(),
+            "lens": str(obj.get("lens") or "").strip(),
+            "score": score,
+            "crates": crates,
+            "summary": str(obj.get("summary") or "").strip(),
+            "status": status,
+        }
+
+    if malformed and notes is not None:
+        notes.append(f"skipped {malformed} malformed line(s) in Tier 0b proposals file.")
+
+    proposed = [item for item in latest_by_key.values() if item["status"] == "proposed"]
+    proposed.sort(key=lambda item: (item["score"], item["created_at"]), reverse=True)
+    return proposed
+
+
 def compute_overall_status(
     git_meta: dict[str, Any],
     gh_data: dict[str, Any] | None,
@@ -921,6 +989,20 @@ def compute_overall_status(
     if gh_data is None:
         return "GREEN", ["tree-state green, canary caught up, no 24h Canary failures (GitHub checks skipped)"]
     return "GREEN", ["tree-state green, canary caught up, no 24h Canary failures or urgent escalations"]
+
+
+def _render_tier0b_lines(tier0b: list[dict[str, Any]]) -> list[str]:
+    out: list[str] = []
+    shown = tier0b[:10]
+    for prop in shown:
+        score_txt = f"score {prop['score']:g}" if prop.get("score") else "unscored"
+        crates_txt = f", crates: {', '.join(prop['crates'])}" if prop.get("crates") else ""
+        lens_txt = f", lens: {prop['lens']}" if prop.get("lens") else ""
+        summary_txt = f" — {prop['summary']}" if prop.get("summary") else ""
+        out.append(f"- **{prop['title']}** ({score_txt}{lens_txt}{crates_txt}){summary_txt}")
+    if len(tier0b) > len(shown):
+        out.append(f"- *… showing {len(shown)} of {len(tier0b)} proposed item(s).*")
+    return out
 
 
 def render_markdown(report: dict[str, Any]) -> str:
@@ -1073,6 +1155,12 @@ def render_markdown(report: dict[str, Any]) -> str:
         aq = gh_data.get("action_queue") or {}
         lines.extend(["", "## 4. Today's Action Queue", ""])
 
+        tier0b = report.get("tier0b_proposals") or []
+        if tier0b:
+            lines.append("### Tier 0b Architectural Proposals (Private Queue)")
+            lines.extend(_render_tier0b_lines(tier0b))
+            lines.append("")
+
         labeled = aq.get("labeled_items") or []
         labeled_total = aq.get("labeled_items_total", len(labeled))
         lines.append("### Proposals, Decisions & Escalations")
@@ -1144,6 +1232,12 @@ def render_markdown(report: dict[str, Any]) -> str:
                     f"{aq.get('tracking_total', 'many')} open tracking issues.*"
                 )
 
+    else:
+        tier0b = report.get("tier0b_proposals") or []
+        if tier0b:
+            lines.extend(["", "## Tier 0b Architectural Proposals (Private Queue)", ""])
+            lines.extend(_render_tier0b_lines(tier0b))
+
     notes = report.get("notes") or []
     if notes:
         lines.extend(["", "## Collector Notes", ""])
@@ -1164,6 +1258,7 @@ def build_report(
     fetch: bool = False,
     skip_github: bool = False,
     now: datetime | None = None,
+    proposals_file: Path | None = None,
 ) -> dict[str, Any]:
     now_dt = now.astimezone(timezone.utc) if now else datetime.now(timezone.utc)
     warnings: list[str] = []
@@ -1172,10 +1267,13 @@ def build_report(
         fetch_git_refs(repo_dir, warnings)
     git_meta = collect_git_metadata(repo_dir, now_dt, warnings)
     gh_data = None if skip_github else collect_github_data(now_dt, warnings, notes=notes)
+    prop_path = proposals_file if proposals_file is not None else DEFAULT_PROPOSALS_PATH
+    tier0b_proposals = load_tier0b_proposals(prop_path, notes=notes)
     return {
         "generated_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "git": git_meta,
         "github": gh_data,
+        "tier0b_proposals": tier0b_proposals,
         "notes": notes,
         "warnings": warnings,
     }
@@ -1188,6 +1286,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-github", action="store_true", help="Skip GitHub GraphQL queries (git refs only).")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown", help="Output format.")
     parser.add_argument("--now", type=str, default=None, help="Override current UTC timestamp (ISO-8601).")
+    parser.add_argument(
+        "--proposals-file",
+        type=Path,
+        default=None,
+        help=f"Optional local Tier 0b proposals JSONL path (default: {DEFAULT_PROPOSALS_PATH}).",
+    )
     args = parser.parse_args(argv)
 
     now_dt: datetime | None = None
@@ -1197,7 +1301,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: invalid --now timestamp: {args.now!r}", file=sys.stderr)
             return 2
 
-    report = build_report(args.repo_dir, fetch=args.fetch, skip_github=args.skip_github, now=now_dt)
+    report = build_report(
+        args.repo_dir,
+        fetch=args.fetch,
+        skip_github=args.skip_github,
+        now=now_dt,
+        proposals_file=args.proposals_file,
+    )
     if args.format == "json":
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
