@@ -2,9 +2,9 @@
 """Collect a lightweight, read-only Morning Digest for MDK and the Marmot ecosystem.
 
 Reads local git metadata refs (`origin/tree-state`, `origin/canary`, `origin/master`,
-`origin/flake-feed`, `origin/rc-meta`) and runs a small number of batched GitHub
-GraphQL queries via `gh` across the ecosystem repositories listed in
-`docs/product-constitution.md`. Emits concise Markdown (default) or JSON (`--format json`).
+`origin/flake-feed`, `origin/rc-meta`) and runs batched GitHub GraphQL queries via
+`gh` across the ecosystem repositories listed in `docs/product-constitution.md`.
+Emits concise Markdown (default) or JSON (`--format json`).
 """
 
 from __future__ import annotations
@@ -26,8 +26,8 @@ MDK_REPO = "marmot-protocol/mdk"
 
 METRICS_RE = re.compile(r"<!--\s*mdk-metrics:\s*(\{.*?\})\s*-->", re.DOTALL)
 RC_BUMP_RE = re.compile(
-    r"\b(?:mdk|marmotkit|marmot[-_ ]?c)\b.*\b(?:\d+\.\d+\.\d+(?:-rc\.\d+)?|rc\.\d+|bump|upgrade|update)\b"
-    r"|\bbump\b.*\b(?:mdk|marmotkit|marmot[-_ ]?c)\b"
+    r"\b(?:mdk|marmotkit|marmot[-_ ]?c)\b.*\b(?:v?\d+\.\d+(?:\.\d+)?(?:-rc\.\d+)?|rc\.\d+)\b"
+    r"|\b(?:v?\d+\.\d+(?:\.\d+)?(?:-rc\.\d+)?|rc\.\d+)\b.*\b(?:mdk|marmotkit|marmot[-_ ]?c)\b"
     r"|\b0\.\d+\.\d+-rc\.\d+\b",
     re.IGNORECASE,
 )
@@ -44,6 +44,7 @@ ACTION_LABELS = (
 
 KNOWN_TIERS = ("0a", "0b", "1")
 DEFAULT_MAX_MERGED_PRS = 500
+DEFAULT_MAX_LIST_ITEMS = 200
 STALE_PR_HOURS = 48
 STALE_TRACKING_DAYS = 14
 
@@ -196,7 +197,7 @@ def _summarize_canary_window(runs: list[dict[str, Any]], cutoff: datetime) -> di
                 if not isinstance(info, dict):
                     continue
                 failed_cnt = info.get("failed", 0)
-                if isinstance(failed_cnt, int) and failed_cnt > 0:
+                if isinstance(failed_cnt, int) and not isinstance(failed_cnt, bool) and failed_cnt > 0:
                     cls = str(info.get("classname") or "").strip()
                     name = str(info.get("name") or key).strip()
                     label = f"{cls}::{name}" if cls and not name.startswith(f"{cls}::") else name
@@ -209,30 +210,50 @@ def _summarize_canary_window(runs: list[dict[str, Any]], cutoff: datetime) -> di
         "p50_duration_secs": median_or_none(durations),
         "step_p50_secs": {k: median_or_none(v) for k, v in sorted(step_samples.items())},
         "failed_steps": failed_steps.most_common(5),
-        "recurring_failures": failing_tests.most_common(5),
+        "failing_tests": failing_tests.most_common(5),
     }
 
 
-def summarize_flake_feed(feed_doc: dict[str, Any] | None, now: datetime) -> dict[str, Any]:
-    runs = feed_doc.get("runs", []) if isinstance(feed_doc, dict) else []
-    if not isinstance(runs, list):
-        runs = []
+def summarize_flake_feed(
+    feed_doc: dict[str, Any] | None,
+    now: datetime,
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    raw_runs = feed_doc.get("runs", []) if isinstance(feed_doc, dict) else []
+    valid_runs: list[dict[str, Any]] = []
+    malformed = 0
+    if not isinstance(raw_runs, list):
+        if feed_doc is not None and warnings is not None:
+            warnings.append("flake-feed `runs` field is not a list; ignoring malformed feed.")
+    else:
+        for entry in raw_runs:
+            if isinstance(entry, dict):
+                valid_runs.append(entry)
+            else:
+                malformed += 1
+        if malformed and warnings is not None:
+            warnings.append(f"skipped {malformed} malformed non-object entry/entries in flake-feed.")
 
     cutoff_24h = now - timedelta(hours=24)
     cutoff_7d = now - timedelta(days=7)
 
-    win_24h = _summarize_canary_window(runs, cutoff_24h)
-    win_7d = _summarize_canary_window(runs, cutoff_7d)
+    win_24h = _summarize_canary_window(valid_runs, cutoff_24h)
+    win_7d = _summarize_canary_window(valid_runs, cutoff_7d)
 
     loc_points: list[tuple[datetime, int, int]] = []
-    for run in runs:
+    for run in valid_runs:
         ts = parse_iso_utc(run.get("created_at"))
         rl = run.get("rust_lines")
         if ts is None or not isinstance(rl, dict):
             continue
         other = rl.get("other")
         test = rl.get("test")
-        if isinstance(other, int) and isinstance(test, int):
+        if (
+            isinstance(other, int)
+            and not isinstance(other, bool)
+            and isinstance(test, int)
+            and not isinstance(test, bool)
+        ):
             loc_points.append((ts, other, test))
     loc_points.sort(key=lambda item: item[0])
 
@@ -259,7 +280,8 @@ def summarize_flake_feed(feed_doc: dict[str, Any] | None, now: datetime) -> dict
         }
 
     return {
-        "total_recorded_runs": len(runs),
+        "total_recorded_runs": len(valid_runs),
+        "malformed_entries": malformed,
         "window_24h": win_24h,
         "window_7d": win_7d,
         "rust_loc": rust_loc,
@@ -284,6 +306,8 @@ def summarize_mdk_merged_prs(prs: list[dict[str, Any]], now: datetime) -> dict[s
         total = 0
 
         for pr in prs:
+            if not isinstance(pr, dict):
+                continue
             merged_at = parse_iso_utc(pr.get("mergedAt"))
             if merged_at is None or merged_at < cutoff:
                 continue
@@ -293,9 +317,9 @@ def summarize_mdk_merged_prs(prs: list[dict[str, Any]], now: datetime) -> dict[s
                 reverts += 1
             add = pr.get("additions")
             dele = pr.get("deletions")
-            if isinstance(add, int):
+            if isinstance(add, int) and not isinstance(add, bool):
                 additions += add
-            if isinstance(dele, int):
+            if isinstance(dele, int) and not isinstance(dele, bool):
                 deletions += dele
 
             metrics = parse_mdk_metrics(pr.get("body"))
@@ -402,7 +426,10 @@ def _git_show_json(repo_dir: Path, spec: str, warnings: list[str]) -> dict[str, 
     except json.JSONDecodeError as exc:
         warnings.append(f"invalid JSON in {spec}: {exc}")
         return None
-    return parsed if isinstance(parsed, dict) else None
+    if not isinstance(parsed, dict):
+        warnings.append(f"expected JSON object in {spec}")
+        return None
+    return parsed
 
 
 def collect_git_metadata(repo_dir: Path, now: datetime, warnings: list[str]) -> dict[str, Any]:
@@ -417,16 +444,24 @@ def collect_git_metadata(repo_dir: Path, now: datetime, warnings: list[str]) -> 
         "canary_commit_at": None,
         "canary_age_hours": None,
     }
-    rc_m, m_sha, _ = _run_cmd(["git", "-C", str(repo_dir), "rev-parse", "--short=9", "origin/master"])
-    rc_c, c_sha, _ = _run_cmd(["git", "-C", str(repo_dir), "rev-parse", "--short=9", "origin/canary"])
+    rc_m, m_sha, err_m = _run_cmd(["git", "-C", str(repo_dir), "rev-parse", "--short=9", "origin/master"])
+    rc_c, c_sha, err_c = _run_cmd(["git", "-C", str(repo_dir), "rev-parse", "--short=9", "origin/canary"])
     if rc_m == 0:
         canary_info["master_sha"] = m_sha.strip()
+    else:
+        warnings.append(f"origin/master unavailable: {err_m.strip() or f'exit {rc_m}'}")
     if rc_c == 0:
         canary_info["canary_sha"] = c_sha.strip()
+    else:
+        warnings.append(f"origin/canary unavailable: {err_c.strip() or f'exit {rc_c}'}")
     if rc_m == 0 and rc_c == 0:
-        rc_l, lag, _ = _run_cmd(["git", "-C", str(repo_dir), "rev-list", "--count", "origin/canary..origin/master"])
+        rc_l, lag, err_l = _run_cmd(
+            ["git", "-C", str(repo_dir), "rev-list", "--count", "origin/canary..origin/master"]
+        )
         if rc_l == 0 and lag.strip().isdigit():
             canary_info["lag_commits"] = int(lag.strip())
+        else:
+            warnings.append(f"failed to compute origin/canary..origin/master lag: {err_l.strip() or f'exit {rc_l}'}")
         rc_t, ct, _ = _run_cmd(["git", "-C", str(repo_dir), "show", "-s", "--format=%cI", "origin/canary"])
         if rc_t == 0:
             c_dt = parse_iso_utc(ct.strip())
@@ -455,7 +490,7 @@ def collect_git_metadata(repo_dir: Path, now: datetime, warnings: list[str]) -> 
     return {
         "tree_state": tree_state,
         "canary_branch": canary_info,
-        "canary_telemetry": summarize_flake_feed(flake_feed_raw, now),
+        "canary_telemetry": summarize_flake_feed(flake_feed_raw, now, warnings=warnings),
         "latest_rc": rc_summary,
     }
 
@@ -477,9 +512,51 @@ def _gh_graphql(query: str, variables: dict[str, Any] | None = None) -> dict[str
     return payload.get("data") if isinstance(payload, dict) else None
 
 
+def _paginate_search(
+    query_str: str,
+    graphql_template: str,
+    *,
+    max_items: int,
+    warnings: list[str],
+    label: str,
+) -> tuple[list[dict[str, Any]], int | None, bool]:
+    items: list[dict[str, Any]] = []
+    total_count: int | None = None
+    truncated = False
+    cursor: str | None = None
+
+    while len(items) < max_items:
+        data = _gh_graphql(graphql_template, {"q": query_str, "cursor": cursor})
+        if data is None:
+            warnings.append(f"GitHub {label} GraphQL query failed.")
+            break
+        block = data.get("search") or {}
+        if isinstance(block.get("issueCount"), int):
+            total_count = block["issueCount"]
+        nodes = block.get("nodes") or []
+        for node in nodes:
+            if isinstance(node, dict) and node.get("number") is not None:
+                items.append(node)
+                if len(items) >= max_items:
+                    break
+        page_info = block.get("pageInfo") or {}
+        if page_info.get("hasNextPage") and page_info.get("endCursor"):
+            if len(items) >= max_items:
+                truncated = True
+                break
+            cursor = str(page_info["endCursor"])
+        else:
+            break
+
+    if total_count is not None and total_count > len(items):
+        truncated = True
+    return items, total_count, truncated
+
+
 def collect_github_data(now: datetime, warnings: list[str]) -> dict[str, Any]:
     since_24h = (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
     since_7d = (now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_pr_cutoff_str = (now - timedelta(hours=STALE_PR_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     # Query 1: Ecosystem pulse across all 9 repos in one batched GraphQL request.
     parts: list[str] = []
@@ -488,7 +565,7 @@ def collect_github_data(now: datetime, warnings: list[str]) -> dict[str, Any]:
             f"""
   r{idx}_repo: repository(owner: "{spec.owner}", name: "{spec.name}") {{
     openIssues: issues(states: OPEN) {{ totalCount }}
-    openPrs: pullRequests(states: OPEN, first: 30, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+    openPrs: pullRequests(states: OPEN, first: 50, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
       totalCount
       nodes {{
         number title isDraft reviewDecision createdAt updatedAt url
@@ -511,8 +588,8 @@ def collect_github_data(now: datetime, warnings: list[str]) -> dict[str, Any]:
 
     pulse_data = _gh_graphql("query {" + "".join(parts) + "\n}")
     ecosystem: list[dict[str, Any]] = []
-    mdk_open_prs: list[dict[str, Any]] = []
     rc_bump_prs: list[dict[str, Any]] = []
+    open_prs_truncated_repos: list[str] = []
     mdk_issue_burn = {"opened_24h": None, "closed_24h": None, "opened_7d": None, "closed_7d": None, "open_total": None}
 
     if pulse_data is None:
@@ -526,6 +603,8 @@ def collect_github_data(now: datetime, warnings: list[str]) -> dict[str, Any]:
             open_prs_block = repo_node.get("openPrs") or {}
             open_prs_total = open_prs_block.get("totalCount")
             open_pr_nodes = open_prs_block.get("nodes") or []
+            if isinstance(open_prs_total, int) and open_prs_total > len(open_pr_nodes) and spec.slug != MDK_REPO:
+                open_prs_truncated_repos.append(f"{spec.slug} ({len(open_pr_nodes)}/{open_prs_total})")
             merged_24h = (pulse_data.get(f"r{idx}_m24") or {}).get("issueCount")
             merged_7d = (pulse_data.get(f"r{idx}_m7d") or {}).get("issueCount")
             opened_7d = (pulse_data.get(f"r{idx}_o7d") or {}).get("issueCount")
@@ -535,9 +614,7 @@ def collect_github_data(now: datetime, warnings: list[str]) -> dict[str, Any]:
             for pr in open_pr_nodes:
                 if not isinstance(pr, dict):
                     continue
-                if spec.slug == MDK_REPO:
-                    mdk_open_prs.append(pr)
-                elif not spec.informational and is_rc_bump_pr(pr.get("title")):
+                if spec.slug != MDK_REPO and not spec.informational and is_rc_bump_pr(pr.get("title")):
                     entry = {
                         "repo": spec.slug,
                         "number": pr.get("number"),
@@ -570,10 +647,12 @@ def collect_github_data(now: datetime, warnings: list[str]) -> dict[str, Any]:
                 }
             )
 
+    if open_prs_truncated_repos:
+        warnings.append(
+            "downstream open-PR RC-bump scan sampled most recent 50 PRs in: " + ", ".join(open_prs_truncated_repos)
+        )
+
     # Query 2: Paginated MDK merged PRs in last 7d (for tier/revert/LOC/mdk-metrics).
-    mdk_merged_prs: list[dict[str, Any]] = []
-    truncated = False
-    cursor: str | None = None
     merged_query = """
 query($q: String!, $cursor: String) {
   search(type: ISSUE, query: $q, first: 100, after: $cursor) {
@@ -588,105 +667,139 @@ query($q: String!, $cursor: String) {
   }
 }
 """
-    search_q = f"repo:{MDK_REPO} is:pr is:merged merged:>={since_7d}"
-    while len(mdk_merged_prs) < DEFAULT_MAX_MERGED_PRS:
-        data = _gh_graphql(merged_query, {"q": search_q, "cursor": cursor})
-        if data is None:
-            warnings.append("GitHub MDK merged-PR GraphQL query failed.")
-            break
-        block = data.get("search") or {}
-        nodes = block.get("nodes") or []
-        for node in nodes:
-            if isinstance(node, dict) and node.get("number") is not None:
-                mdk_merged_prs.append(node)
-        page_info = block.get("pageInfo") or {}
-        if page_info.get("hasNextPage") and page_info.get("endCursor"):
-            cursor = str(page_info["endCursor"])
-            if len(mdk_merged_prs) >= DEFAULT_MAX_MERGED_PRS:
-                truncated = True
-                break
-        else:
-            break
+    mdk_merged_prs, _, mdk_merged_truncated = _paginate_search(
+        f"repo:{MDK_REPO} is:pr is:merged merged:>={since_7d}",
+        merged_query,
+        max_items=DEFAULT_MAX_MERGED_PRS,
+        warnings=warnings,
+        label="MDK merged-PR",
+    )
 
-    # Query 3: Action queue (decision/escalation items across org + MDK tracking issues).
+    # Query 3: Paginated org-wide action-labeled items.
     label_terms = ",".join(ACTION_LABELS)
-    action_query = f"""
+    action_search_query = """
+query($q: String!, $cursor: String) {
+  search(type: ISSUE, query: $q, first: 100, after: $cursor) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      ... on Issue {
+        number title updatedAt url
+        repository { nameWithOwner }
+        labels(first: 10) { nodes { name } }
+      }
+      ... on PullRequest {
+        number title isDraft updatedAt url
+        repository { nameWithOwner }
+        labels(first: 10) { nodes { name } }
+      }
+    }
+  }
+}
+"""
+    raw_action_nodes, action_items_total, action_items_truncated = _paginate_search(
+        f"org:marmot-protocol is:open label:{label_terms}",
+        action_search_query,
+        max_items=DEFAULT_MAX_LIST_ITEMS,
+        warnings=warnings,
+        label="action-queue",
+    )
+    action_items: list[dict[str, Any]] = []
+    for node in raw_action_nodes:
+        repo_name = (node.get("repository") or {}).get("nameWithOwner") or ""
+        action_items.append(
+            {
+                "repo": repo_name,
+                "number": node["number"],
+                "title": node.get("title", ""),
+                "labels": _extract_labels(node),
+                "updatedAt": node.get("updatedAt"),
+                "url": node.get("url"),
+                "is_pr": "isDraft" in node,
+            }
+        )
+
+    # Query 4: Paginated MDK open tracking issues (all open, so stalest never drop off).
+    tracking_query = """
+query($q: String!, $cursor: String) {
+  search(type: ISSUE, query: $q, first: 100, after: $cursor) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      ... on Issue {
+        number title updatedAt url
+      }
+    }
+  }
+}
+"""
+    tracking_issues, tracking_total, tracking_truncated = _paginate_search(
+        f"repo:{MDK_REPO} is:issue is:open label:tracking-issue",
+        tracking_query,
+        max_items=DEFAULT_MAX_LIST_ITEMS,
+        warnings=warnings,
+        label="MDK tracking-issues",
+    )
+
+    # Query 5: Dedicated MDK open non-draft PR attention queries (changes requested + stale >48h).
+    attention_pr_query = f"""
 query {{
-  actionItems: search(type: ISSUE, query: "org:marmot-protocol is:open label:{label_terms}", first: 30) {{
+  changesRequested: search(type: ISSUE, query: "repo:{MDK_REPO} is:pr is:open -is:draft review:changes_requested", first: 50) {{
     issueCount
     nodes {{
-      ... on Issue {{
-        number title updatedAt url
-        repository {{ nameWithOwner }}
-        labels(first: 10) {{ nodes {{ name }} }}
-      }}
-      ... on PullRequest {{
-        number title isDraft updatedAt url
-        repository {{ nameWithOwner }}
-        labels(first: 10) {{ nodes {{ name }} }}
-      }}
+      ... on PullRequest {{ number title createdAt updatedAt url reviewDecision labels(first: 10) {{ nodes {{ name }} }} }}
     }}
   }}
-  trackingIssues: repository(owner: "marmot-protocol", name: "mdk") {{
-    issues(states: OPEN, labels: ["tracking-issue"], first: 30, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
-      totalCount
-      nodes {{ number title updatedAt url }}
+  staleOpen: search(type: ISSUE, query: "repo:{MDK_REPO} is:pr is:open -is:draft created:<={stale_pr_cutoff_str} sort:created-asc", first: 50) {{
+    issueCount
+    nodes {{
+      ... on PullRequest {{ number title createdAt updatedAt url reviewDecision labels(first: 10) {{ nodes {{ name }} }} }}
     }}
   }}
 }}
 """
-    action_data = _gh_graphql(action_query)
-    action_items: list[dict[str, Any]] = []
-    tracking_issues: list[dict[str, Any]] = []
-    if action_data is None:
-        warnings.append("GitHub action-queue GraphQL query failed.")
-    else:
-        for node in (action_data.get("actionItems") or {}).get("nodes") or []:
-            if not isinstance(node, dict) or node.get("number") is None:
-                continue
-            repo_name = (node.get("repository") or {}).get("nameWithOwner") or ""
-            action_items.append(
-                {
-                    "repo": repo_name,
-                    "number": node["number"],
-                    "title": node.get("title", ""),
-                    "labels": _extract_labels(node),
-                    "updatedAt": node.get("updatedAt"),
-                    "url": node.get("url"),
-                    "is_pr": "isDraft" in node,
-                }
-            )
-        t_block = (action_data.get("trackingIssues") or {}).get("issues") or {}
-        for node in t_block.get("nodes") or []:
-            if isinstance(node, dict) and node.get("number") is not None:
-                tracking_issues.append(node)
-
-    # Identify MDK open PRs needing review / stuck >48h.
-    stale_cutoff = now - timedelta(hours=STALE_PR_HOURS)
+    attn_data = _gh_graphql(attention_pr_query)
     mdk_attention_prs: list[dict[str, Any]] = []
-    for pr in mdk_open_prs:
-        if pr.get("isDraft"):
-            continue
-        labels = _extract_labels(pr)
-        decision = pr.get("reviewDecision")
-        created_at = parse_iso_utc(pr.get("createdAt"))
-        reasons: list[str] = []
-        if decision == "CHANGES_REQUESTED":
-            reasons.append("changes_requested")
-        if any(lbl.lower() in ACTION_LABELS for lbl in labels):
-            reasons.append("action_label")
-        if created_at is not None and created_at < stale_cutoff:
-            age_h = int((now - created_at).total_seconds() // 3600)
-            reasons.append(f"open_{age_h}h")
-        if reasons:
-            mdk_attention_prs.append(
-                {
-                    "number": pr.get("number"),
+    mdk_attention_total = 0
+    mdk_attention_truncated = False
+    if attn_data is None:
+        warnings.append("GitHub MDK attention-PR GraphQL query failed.")
+    else:
+        cr_block = attn_data.get("changesRequested") or {}
+        st_block = attn_data.get("staleOpen") or {}
+        cr_nodes = [n for n in (cr_block.get("nodes") or []) if isinstance(n, dict) and n.get("number") is not None]
+        st_nodes = [n for n in (st_block.get("nodes") or []) if isinstance(n, dict) and n.get("number") is not None]
+        if (isinstance(cr_block.get("issueCount"), int) and cr_block["issueCount"] > len(cr_nodes)) or (
+            isinstance(st_block.get("issueCount"), int) and st_block["issueCount"] > len(st_nodes)
+        ):
+            mdk_attention_truncated = True
+
+        seen_pr_nums: dict[int, dict[str, Any]] = {}
+        stale_cutoff = now - timedelta(hours=STALE_PR_HOURS)
+        for pr in cr_nodes + st_nodes:
+            num = int(pr["number"])
+            if num in seen_pr_nums:
+                continue
+            labels = _extract_labels(pr)
+            decision = pr.get("reviewDecision")
+            created_at = parse_iso_utc(pr.get("createdAt"))
+            reasons: list[str] = []
+            if decision == "CHANGES_REQUESTED":
+                reasons.append("changes_requested")
+            if any(lbl.lower() in ACTION_LABELS for lbl in labels):
+                reasons.append("action_label")
+            if created_at is not None and created_at <= stale_cutoff:
+                age_h = int((now - created_at).total_seconds() // 3600)
+                reasons.append(f"open_{age_h}h")
+            if reasons:
+                seen_pr_nums[num] = {
+                    "number": num,
                     "title": pr.get("title", ""),
                     "reasons": reasons,
                     "url": pr.get("url"),
                 }
-            )
+        mdk_attention_prs = list(seen_pr_nums.values())
+        mdk_attention_total = max(len(mdk_attention_prs), (st_block.get("issueCount") or 0))
 
     active_tracking: list[dict[str, Any]] = []
     stale_tracking: list[dict[str, Any]] = []
@@ -699,35 +812,57 @@ query {{
         elif upd is not None and upd < stale_track_cutoff:
             stale_tracking.append(issue)
 
+    active_tracking.sort(key=lambda x: str(x.get("updatedAt") or ""), reverse=True)
+    stale_tracking.sort(key=lambda x: str(x.get("updatedAt") or ""))
+
     return {
         "mdk_velocity": summarize_mdk_merged_prs(mdk_merged_prs, now),
-        "mdk_merged_truncated": truncated,
+        "mdk_merged_truncated": mdk_merged_truncated,
         "mdk_issue_burn": mdk_issue_burn,
         "ecosystem": ecosystem,
         "action_queue": {
             "labeled_items": action_items,
-            "mdk_attention_prs": mdk_attention_prs[:10],
+            "labeled_items_total": action_items_total if action_items_total is not None else len(action_items),
+            "labeled_items_truncated": action_items_truncated,
+            "mdk_attention_prs": mdk_attention_prs,
+            "mdk_attention_total": mdk_attention_total,
+            "mdk_attention_truncated": mdk_attention_truncated,
             "rc_bump_prs": rc_bump_prs,
             "active_tracking_issues": active_tracking,
             "stale_tracking_issues": stale_tracking,
+            "tracking_total": tracking_total if tracking_total is not None else len(tracking_issues),
+            "tracking_truncated": tracking_truncated,
         },
     }
 
 
-def compute_overall_status(git_meta: dict[str, Any], gh_data: dict[str, Any] | None) -> tuple[str, list[str]]:
-    reasons: list[str] = []
+def compute_overall_status(
+    git_meta: dict[str, Any],
+    gh_data: dict[str, Any] | None,
+    warnings: list[str] | None = None,
+) -> tuple[str, list[str]]:
     tree = git_meta.get("tree_state")
-    if isinstance(tree, dict) and tree.get("state") != "green":
-        reasons.append(f"tree-state is `{tree.get('state')}` ({tree.get('reason') or 'no reason'})")
-        return "RED", reasons
+    if isinstance(tree, dict) and isinstance(tree.get("state"), str) and tree["state"] != "green":
+        return "RED", [f"tree-state is `{tree['state']}` ({tree.get('reason') or 'no reason'})"]
 
+    missing: list[str] = []
+    if not isinstance(tree, dict) or not isinstance(tree.get("state"), str):
+        missing.append("`origin/tree-state` unavailable")
     lag = (git_meta.get("canary_branch") or {}).get("lag_commits")
-    if isinstance(lag, int) and lag > 0:
+    if not isinstance(lag, int):
+        missing.append("`origin/canary` lag unavailable")
+    if warnings:
+        missing.append(f"{len(warnings)} collector warning(s)")
+    if missing:
+        return "UNKNOWN", ["incomplete telemetry: " + ", ".join(missing)]
+
+    reasons: list[str] = []
+    if lag > 0:
         reasons.append(f"`origin/canary` is {lag} commit(s) behind `origin/master`")
 
     w24 = (git_meta.get("canary_telemetry") or {}).get("window_24h") or {}
-    if w24.get("recurring_failures"):
-        top_test, top_cnt = w24["recurring_failures"][0]
+    if w24.get("failing_tests"):
+        top_test, top_cnt = w24["failing_tests"][0]
         reasons.append(f"Canary 24h failure: `{top_test}` ({top_cnt} run(s))")
 
     if gh_data:
@@ -742,7 +877,7 @@ def compute_overall_status(git_meta: dict[str, Any], gh_data: dict[str, Any] | N
 
     if reasons:
         return "YELLOW", reasons
-    return "GREEN", ["tree-state green, canary caught up, no recurring failures or urgent escalations"]
+    return "GREEN", ["tree-state green, canary caught up, no 24h Canary failures or urgent escalations"]
 
 
 def render_markdown(report: dict[str, Any]) -> str:
@@ -750,7 +885,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     git_meta = report["git"]
     gh_data = report.get("github")
     warnings = report.get("warnings") or []
-    status, status_reasons = compute_overall_status(git_meta, gh_data)
+    status, status_reasons = compute_overall_status(git_meta, gh_data, warnings)
 
     lines: list[str] = [
         f"# MDK Morning Digest — {now_str[:10]}",
@@ -817,10 +952,11 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"({rust_loc['other']:,} prod / {rust_loc['test']:,} test){delta_txt}"
         )
 
-    if w24.get("recurring_failures"):
-        lines.append("- **Recurring Canary failures (24h):**")
-        for test_name, count in w24["recurring_failures"]:
-            lines.append(f"  - `{test_name}` — failed in {count} run(s) (see `#3351`)")
+    if w24.get("failing_tests"):
+        lines.append("- **Canary failures (24h; run `just flake-report` for full ranking):**")
+        for test_name, count in w24["failing_tests"]:
+            tag = " [recurring]" if count >= 2 else ""
+            lines.append(f"  - `{test_name}` — failed in {count} run(s){tag}")
 
     if gh_data:
         vel = gh_data.get("mdk_velocity") or {}
@@ -834,7 +970,10 @@ def render_markdown(report: dict[str, Any]) -> str:
 
         def _tier_str(v: dict[str, Any]) -> str:
             t = v.get("by_tier") or {}
-            return f"{v.get('merged_count', 0)} (0a:{t.get('0a',0)} / 0b:{t.get('0b',0)} / 1:{t.get('1',0)} / untagged:{t.get('untagged',0)})"
+            return (
+                f"{v.get('merged_count', 0)} (0a:{t.get('0a', 0)} / 0b:{t.get('0b', 0)} / "
+                f"1:{t.get('1', 0)} / untagged:{t.get('untagged', 0)})"
+            )
 
         def _loc_str(v: dict[str, Any]) -> str:
             net = v.get("net_loc", 0)
@@ -892,12 +1031,16 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.extend(["", "## 4. Today's Action Queue", ""])
 
         labeled = aq.get("labeled_items") or []
+        labeled_total = aq.get("labeled_items_total", len(labeled))
         lines.append("### Proposals, Decisions & Escalations")
         if labeled:
-            for item in labeled[:15]:
+            shown_l = labeled[:15]
+            for item in shown_l:
                 lbls = ", ".join(f"`{l}`" for l in item["labels"])
                 kind = "PR" if item.get("is_pr") else "Issue"
                 lines.append(f"- [{item['repo']}#{item['number']}]({item['url']}) ({kind}, {lbls}): {item['title']}")
+            if labeled_total > len(shown_l) or aq.get("labeled_items_truncated"):
+                lines.append(f"- *… showing {len(shown_l)} of {labeled_total} matching item(s).*")
         else:
             lines.append("- None open.")
 
@@ -911,11 +1054,15 @@ def render_markdown(report: dict[str, Any]) -> str:
             lines.append("- None open.")
 
         attn_prs = aq.get("mdk_attention_prs") or []
-        lines.extend(["", "### MDK Open PRs Needing Attention (recent non-draft PRs: changes requested or >48h)"])
+        attn_total = aq.get("mdk_attention_total", len(attn_prs))
+        lines.extend(["", "### MDK Open PRs Needing Attention (non-draft: changes requested or >48h)"])
         if attn_prs:
-            for pr in attn_prs:
+            shown_p = attn_prs[:10]
+            for pr in shown_p:
                 rs = ", ".join(pr["reasons"])
                 lines.append(f"- [#{pr['number']}]({pr['url']}) ({rs}): {pr['title']}")
+            if attn_total > len(shown_p) or aq.get("mdk_attention_truncated"):
+                lines.append(f"- *… showing {len(shown_p)} of {attn_total} matching open PR(s).*")
         else:
             lines.append("- None.")
 
@@ -925,11 +1072,18 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append(f"- **Active (updated <=7d):** {len(active_tr)}")
         for iss in active_tr[:8]:
             lines.append(f"  - [#{iss['number']}]({iss['url']}): {iss['title']}")
+        if len(active_tr) > 8:
+            lines.append(f"  - *… (+{len(active_tr) - 8} more)*")
         if stale_tr:
-            shown = stale_tr[:8]
-            stale_refs = ", ".join(f"[#{iss['number']}]({iss['url']})" for iss in shown)
-            extra = f" … (+{len(stale_tr) - len(shown)} more)" if len(stale_tr) > len(shown) else ""
+            shown_s = stale_tr[:8]
+            stale_refs = ", ".join(f"[#{iss['number']}]({iss['url']})" for iss in shown_s)
+            extra = f" … (+{len(stale_tr) - len(shown_s)} more)" if len(stale_tr) > len(shown_s) else ""
             lines.append(f"- **Untouched >{STALE_TRACKING_DAYS}d ({len(stale_tr)}):** {stale_refs}{extra}")
+        if aq.get("tracking_truncated"):
+            lines.append(
+                f"- *Note: tracking-issue sample capped at {DEFAULT_MAX_LIST_ITEMS} of "
+                f"{aq.get('tracking_total', 'many')} open tracking issues.*"
+            )
 
     if warnings:
         lines.extend(["", "## Collector Warnings", ""])

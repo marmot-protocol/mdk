@@ -5,8 +5,11 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -19,16 +22,20 @@ class MorningDigestTest(unittest.TestCase):
     def setUp(self) -> None:
         self.now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
 
-    def test_ecosystem_repos_match_product_constitution(self) -> None:
+    def test_ecosystem_repos_match_product_constitution_bidirectionally(self) -> None:
         constitution = (REPO_ROOT / "docs" / "product-constitution.md").read_text(encoding="utf-8")
-        for spec in md.ECOSYSTEM_REPOS:
-            self.assertIn(
-                spec.slug,
-                constitution,
-                f"ECOSYSTEM_REPOS entry {spec.slug!r} missing from docs/product-constitution.md",
-            )
+        section_match = re.search(r"^## 5\. Ecosystem Repo Map\b(.*?)(?:^## |\Z)", constitution, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(section_match, "Section 5 Ecosystem Repo Map missing from docs/product-constitution.md")
+        assert section_match is not None
+        section_slugs = set(re.findall(r"`(marmot-protocol/[a-zA-Z0-9_.-]+)`", section_match.group(1)))
+        configured_slugs = {spec.slug for spec in md.ECOSYSTEM_REPOS}
+        self.assertEqual(
+            configured_slugs,
+            section_slugs,
+            "ECOSYSTEM_REPOS in scripts/morning_digest.py drifted from docs/product-constitution.md §5",
+        )
 
-    def test_parse_mdk_metrics_valid_and_malformed(self) -> None:
+    def test_parse_mdk_metrics_valid_skill_example_and_malformed(self) -> None:
         body = (
             "## Summary\nFixes flake.\n\n"
             '<!-- mdk-metrics: {"tier":"0a","build_secs":42,"test_secs":88,"review_rounds":2,"review_secs":65,"total_secs":240} -->\n'
@@ -46,12 +53,14 @@ class MorningDigestTest(unittest.TestCase):
             },
         )
 
-        # Canonical template in gh-create-pr/SKILL.md must parse cleanly.
+        # Canonical template in gh-create-pr/SKILL.md must parse cleanly with a valid tier.
         skill_text = (REPO_ROOT / ".agents" / "skills" / "gh-create-pr" / "SKILL.md").read_text(encoding="utf-8")
         from_skill = md.parse_mdk_metrics(skill_text)
-        self.assertEqual(from_skill, {"tier": "0a", "review_rounds": 1})
+        self.assertIsNotNone(from_skill)
+        assert from_skill is not None
+        self.assertIn(from_skill.get("tier"), md.KNOWN_TIERS)
 
-        # Malformed JSON or unknown/negative fields should degrade cleanly.
+        # Malformed JSON or invalid/negative/boolean fields degrade cleanly.
         self.assertIsNone(md.parse_mdk_metrics("<!-- mdk-metrics: {not json} -->"))
         self.assertIsNone(md.parse_mdk_metrics("no metrics here"))
         partial = md.parse_mdk_metrics(
@@ -67,13 +76,17 @@ class MorningDigestTest(unittest.TestCase):
 
         self.assertTrue(md.is_rc_bump_pr("chore: bump MDK to 0.25.0-rc.1"))
         self.assertTrue(md.is_rc_bump_pr("Update MarmotKit 0.24.0-rc.5"))
-        self.assertTrue(md.is_rc_bump_pr("marmot-c upgrade to 0.24.0"))
+        self.assertTrue(md.is_rc_bump_pr("marmot-c upgrade to v0.24.0"))
+        self.assertFalse(md.is_rc_bump_pr("fix: update chat list after mdk sync"))
         self.assertFalse(md.is_rc_bump_pr("fix: show unread badge on archive"))
 
-    def test_summarize_flake_feed_windows_and_loc_delta(self) -> None:
+    def test_summarize_flake_feed_windows_loc_and_malformed_entries(self) -> None:
         feed = {
             "schema_version": 1,
             "runs": [
+                None,
+                "corrupted-entry",
+                42,
                 {
                     "run_id": "old-run",
                     "created_at": "2026-12-10T10:00:00Z",  # >7d ago
@@ -115,8 +128,11 @@ class MorningDigestTest(unittest.TestCase):
                 },
             ],
         }
-        summary = md.summarize_flake_feed(feed, self.now)
+        warnings: list[str] = []
+        summary = md.summarize_flake_feed(feed, self.now, warnings=warnings)
         self.assertEqual(summary["total_recorded_runs"], 4)
+        self.assertEqual(summary["malformed_entries"], 3)
+        self.assertTrue(any("3 malformed" in w for w in warnings))
 
         w24 = summary["window_24h"]
         self.assertEqual(w24["total_runs"], 2)
@@ -125,7 +141,7 @@ class MorningDigestTest(unittest.TestCase):
         self.assertEqual(w24["p50_duration_secs"], 1050.0)
         self.assertEqual(w24["step_p50_secs"]["fast-ci"], 370.0)
         self.assertEqual(w24["failed_steps"], [("workspace-nextest", 1)])
-        self.assertEqual(w24["recurring_failures"], [("marmot-app::tests::foo", 1)])
+        self.assertEqual(w24["failing_tests"], [("marmot-app::tests::foo", 1)])
 
         w7 = summary["window_7d"]
         self.assertEqual(w7["total_runs"], 3)
@@ -191,31 +207,170 @@ class MorningDigestTest(unittest.TestCase):
         self.assertEqual(v7["p50_review_rounds"], 2.0)
         self.assertEqual(v7["measured_counts"]["review_secs"], 1)
 
-    def test_overall_status_and_render_markdown(self) -> None:
-        git_meta = {
+    def test_overall_status_fails_closed_when_inputs_missing_or_warned(self) -> None:
+        base_git = {
             "tree_state": {"state": "green", "reason": "ok", "updated_at": "2026-12-20T10:00:00Z"},
             "canary_branch": {"master_sha": "abc123456", "canary_sha": "abc123456", "lag_commits": 0, "canary_age_hours": 0.5},
             "canary_telemetry": md.summarize_flake_feed({"runs": []}, self.now),
             "latest_rc": {"version": "0.24.0-rc.5", "date": "2026-12-17", "impact": "minor", "source_sha": "1a8faa788", "commits_on_canary_since_rc": 12},
         }
-        status, _ = md.compute_overall_status(git_meta, None)
+        status, _ = md.compute_overall_status(base_git, None, [])
         self.assertEqual(status, "GREEN")
 
-        git_meta_red = dict(git_meta, tree_state={"state": "red", "reason": "meltdown", "updated_at": "2026-12-20T11:00:00Z"})
-        status_red, _ = md.compute_overall_status(git_meta_red, None)
-        self.assertEqual(status_red, "RED")
+        # Missing tree_state must never report GREEN.
+        missing_tree = dict(base_git, tree_state=None)
+        st_missing_tree, reasons_tree = md.compute_overall_status(missing_tree, None, [])
+        self.assertEqual(st_missing_tree, "UNKNOWN")
+        self.assertTrue(any("tree-state" in r for r in reasons_tree))
+
+        # Missing canary lag must never report GREEN.
+        missing_lag = dict(base_git, canary_branch={"master_sha": None, "canary_sha": None, "lag_commits": None})
+        st_missing_lag, _ = md.compute_overall_status(missing_lag, None, [])
+        self.assertEqual(st_missing_lag, "UNKNOWN")
+
+        # Collector warnings (e.g., failed gh auth) must never report GREEN.
+        st_warn, _ = md.compute_overall_status(base_git, None, ["GitHub query failed"])
+        self.assertEqual(st_warn, "UNKNOWN")
+
+        # Red tree-state takes precedence over warnings.
+        red_git = dict(base_git, tree_state={"state": "red", "reason": "meltdown", "updated_at": "2026-12-20T11:00:00Z"})
+        st_red, _ = md.compute_overall_status(red_git, None, ["some warning"])
+        self.assertEqual(st_red, "RED")
+
+        # Offline regression: empty tempdir with no git repo emits warnings and UNKNOWN status.
+        with tempfile.TemporaryDirectory() as tmp:
+            report = md.build_report(Path(tmp), fetch=False, skip_github=True, now=self.now)
+            rendered = md.render_markdown(report)
+            self.assertIn("**Overall Status: `UNKNOWN`**", rendered)
+            self.assertTrue(any("origin/master" in w for w in report["warnings"]))
+            self.assertTrue(any("origin/canary" in w for w in report["warnings"]))
+
+    def test_pagination_and_truncation_disclosure_for_over_30_items(self) -> None:
+        # Simulate 35 tracking issues (10 active + 25 stale) across 2 GraphQL pages,
+        # plus 40 action items and 35 stale open PRs so >30 items are never silently dropped.
+        tracking_page_1 = [
+            {
+                "number": 100 + i,
+                "title": f"Active tracking {i}",
+                "updatedAt": "2026-12-19T12:00:00Z",
+                "url": f"https://example.invalid/issues/{100 + i}",
+            }
+            for i in range(10)
+        ] + [
+            {
+                "number": 200 + i,
+                "title": f"Stale tracking {i}",
+                "updatedAt": "2026-11-01T12:00:00Z",
+                "url": f"https://example.invalid/issues/{200 + i}",
+            }
+            for i in range(15)
+        ]
+        tracking_page_2 = [
+            {
+                "number": 300 + i,
+                "title": f"Older stale tracking {i}",
+                "updatedAt": "2026-10-01T12:00:00Z",
+                "url": f"https://example.invalid/issues/{300 + i}",
+            }
+            for i in range(10)
+        ]
+        action_nodes = [
+            {
+                "number": 400 + i,
+                "title": f"Proposal {i}",
+                "updatedAt": "2026-12-19T10:00:00Z",
+                "url": f"https://example.invalid/issues/{400 + i}",
+                "repository": {"nameWithOwner": "marmot-protocol/mdk"},
+                "labels": {"nodes": [{"name": "tier-0b"}]},
+            }
+            for i in range(40)
+        ]
+        stale_prs = [
+            {
+                "number": 500 + i,
+                "title": f"Old PR {i}",
+                "createdAt": "2026-12-10T10:00:00Z",
+                "updatedAt": "2026-12-15T10:00:00Z",
+                "url": f"https://example.invalid/pull/{500 + i}",
+                "reviewDecision": None,
+                "labels": {"nodes": []},
+            }
+            for i in range(35)
+        ]
+
+        def fake_graphql(query: str, variables: dict[str, object] | None = None) -> dict[str, object]:
+            q_var = str((variables or {}).get("q") or "")
+            cursor = (variables or {}).get("cursor")
+            if "r0_repo:" in query:
+                out: dict[str, object] = {"mdk_o24": {"issueCount": 1}, "mdk_c24": {"issueCount": 2}}
+                for idx in range(len(md.ECOSYSTEM_REPOS)):
+                    out[f"r{idx}_repo"] = {"openIssues": {"totalCount": 5}, "openPrs": {"totalCount": 1, "nodes": []}}
+                    out[f"r{idx}_m24"] = {"issueCount": 0}
+                    out[f"r{idx}_m7d"] = {"issueCount": 0}
+                    out[f"r{idx}_o7d"] = {"issueCount": 0}
+                    out[f"r{idx}_c7d"] = {"issueCount": 0}
+                return out
+            if "is:pr is:merged" in q_var:
+                return {"search": {"issueCount": 0, "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}
+            if "org:marmot-protocol is:open" in q_var:
+                return {
+                    "search": {
+                        "issueCount": 40,
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": action_nodes,
+                    }
+                }
+            if "label:tracking-issue" in q_var:
+                if cursor is None:
+                    return {
+                        "search": {
+                            "issueCount": 35,
+                            "pageInfo": {"hasNextPage": True, "endCursor": "page2"},
+                            "nodes": tracking_page_1,
+                        }
+                    }
+                return {
+                    "search": {
+                        "issueCount": 35,
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": tracking_page_2,
+                    }
+                }
+            if "changesRequested:" in query:
+                return {
+                    "changesRequested": {"issueCount": 0, "nodes": []},
+                    "staleOpen": {"issueCount": 60, "nodes": stale_prs},
+                }
+            raise AssertionError(f"unexpected query: {query[:80]}")
+
+        warnings: list[str] = []
+        with mock.patch.object(md, "_gh_graphql", side_effect=fake_graphql):
+            gh_data = md.collect_github_data(self.now, warnings)
+
+        aq = gh_data["action_queue"]
+        self.assertEqual(len(aq["active_tracking_issues"]), 10)
+        self.assertEqual(len(aq["stale_tracking_issues"]), 25)
+        self.assertEqual(len(aq["labeled_items"]), 40)
+        self.assertTrue(aq["mdk_attention_truncated"])
+        self.assertEqual(aq["mdk_attention_total"], 60)
 
         rendered = md.render_markdown(
             {
                 "generated_at": "2026-12-20T14:00:00Z",
-                "git": git_meta,
-                "github": None,
-                "warnings": [],
+                "git": {
+                    "tree_state": {"state": "green", "reason": "ok", "updated_at": "2026-12-20T10:00:00Z"},
+                    "canary_branch": {"master_sha": "abc123456", "canary_sha": "abc123456", "lag_commits": 0},
+                    "canary_telemetry": md.summarize_flake_feed({"runs": []}, self.now),
+                    "latest_rc": None,
+                },
+                "github": gh_data,
+                "warnings": warnings,
             }
         )
-        self.assertIn("# MDK Morning Digest — 2026-12-20", rendered)
-        self.assertIn("**Overall Status: `GREEN`**", rendered)
-        self.assertIn("0.24.0-rc.5", rendered)
+        self.assertIn("showing 15 of 40 matching item(s)", rendered)
+        self.assertIn("showing 10 of 60 matching open PR(s)", rendered)
+        self.assertIn("Untouched >14d (25):", rendered)
+        self.assertIn("(+17 more)", rendered)
 
     def test_invalid_now_cli_exits_2(self) -> None:
         self.assertEqual(md.main(["--now", "not-a-timestamp", "--skip-github"]), 2)
