@@ -13,6 +13,63 @@ use transport_nostr::{DirectoryFetchRequest, DirectoryRelayFetcher};
 use transport_nostr_adapter::{NostrPublishOutcome, NostrRelayClient, NostrSubscription};
 
 impl AccountSetup<'_> {
+    fn persisted_checkpoint(&self, id: &str) -> OnboardingCheckpoint {
+        self.records().onboarding_checkpoint(id).unwrap().unwrap()
+    }
+
+    fn begin_with_keys(
+        &self,
+        keys: &nostr::prelude::Keys,
+        options: OnboardingOptions,
+    ) -> impl Future<Output = Result<OnboardingSnapshot, AppError>> {
+        crate::client::boxed(|| {
+            self.begin_onboarding(
+                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
+                options,
+            )
+        })
+    }
+
+    fn skip_profile_and_follows(&self, id: &str) -> impl Future<Output = OnboardingSnapshot> {
+        crate::client::boxed(|| async move {
+            crate::client::boxed(|| self.continue_onboarding_without(id, OnboardingStep::Profile))
+                .await
+                .unwrap();
+            crate::client::boxed(|| self.continue_onboarding_without(id, OnboardingStep::Follows))
+                .await
+                .unwrap()
+        })
+    }
+
+    fn save_missing_inbox(&self, id: &str) {
+        let mut c = self.persisted_checkpoint(id);
+        c.set(OnboardingStep::Relays, OnboardingStatus::Passed, vec![]);
+        c.set(
+            OnboardingStep::InboxRelays,
+            OnboardingStatus::NeedsInput,
+            vec![finding(OnboardingIssue::Missing)],
+        );
+        self.save_onboarding(&mut c).unwrap();
+    }
+
+    fn save_relay_for_edit(&self, id: &str, step: OnboardingStep, source: NostrTransportEvent) {
+        let mut c = self.persisted_checkpoint(id);
+        c.set(step, OnboardingStatus::NeedsInput, vec![]);
+        c.records[step.index()] = Some(source);
+        self.save_onboarding(&mut c).unwrap();
+    }
+
+    fn save_key_package_check(&self, id: &str) -> OnboardingCheckpoint {
+        let mut c = self.persisted_checkpoint(id);
+        c.set(
+            OnboardingStep::KeyPackage,
+            OnboardingStatus::Checking,
+            vec![],
+        );
+        self.save_onboarding(&mut c).unwrap();
+        c
+    }
+
     async fn check_onboarding_step(
         &self,
         c: &OnboardingCheckpoint,
@@ -214,11 +271,7 @@ impl DirectoryRelayFetcher for Network {
 async fn onboarding_older_checkpoint_restores_retry_hints_and_conservative_package_validity() {
     let (directory, first, network, _keys, id) = fixture().await;
     let manager = first.accounts();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut c = manager.account_setup().persisted_checkpoint(&id);
     let legacy_finding: OnboardingFinding = serde_json::from_value(serde_json::json!({
         "issue": "TimedOut", "endpoint": "wss://index.example"
     }))
@@ -382,6 +435,7 @@ async fn onboarding_older_checkpoint_restores_retry_hints_and_conservative_packa
 async fn single_device_ignores_unusable_owned_slots_but_preserves_foreign_evidence() {
     let (_directory, runtime, network, keys, id) = fixture().await;
     let manager = runtime.accounts();
+    let setup = manager.account_setup();
     manager
         .app
         .account_storage(&id)
@@ -391,11 +445,7 @@ async fn single_device_ignores_unusable_owned_slots_but_preserves_foreign_eviden
             &cgka_traits::KeyPackageLifecycleState::slot_only("owned-slot".into()),
         )
         .unwrap();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut c = setup.persisted_checkpoint(&id);
     for published_at in [
         unix_now_seconds(),
         unix_now_seconds() + FUTURE_CLOCK_SKEW + 1,
@@ -407,11 +457,7 @@ async fn single_device_ignores_unusable_owned_slots_but_preserves_foreign_eviden
             "malformed",
             published_at,
         )];
-        manager
-            .account_setup()
-            .check_onboarding_single_device(&mut c)
-            .await
-            .unwrap();
+        setup.check_onboarding_single_device(&mut c).await.unwrap();
         let notice = c.snapshot.single_device_notice.as_ref().unwrap();
         assert_eq!(notice.discovery, OnboardingDeviceDiscovery::NoneFound);
         assert!(notice.discovery_complete && notice.other_packages.is_empty());
@@ -431,11 +477,7 @@ async fn single_device_ignores_unusable_owned_slots_but_preserves_foreign_eviden
             "malformed",
             published_at,
         ));
-        manager
-            .account_setup()
-            .check_onboarding_single_device(&mut c)
-            .await
-            .unwrap();
+        setup.check_onboarding_single_device(&mut c).await.unwrap();
         let notice = c.snapshot.single_device_notice.as_ref().unwrap();
         assert_eq!(
             notice.discovery,
@@ -622,11 +664,7 @@ async fn an_unlinked_account_is_refused_every_way_back_in() {
     assert_eq!(home.account_onboarding(&id).unwrap(), checkpoint);
 
     let manager = runtime.accounts();
-    let mut finished = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut finished = manager.account_setup().persisted_checkpoint(&id);
     finished.snapshot.ready = true;
     manager
         .account_setup()
@@ -657,11 +695,8 @@ async fn an_unlinked_account_is_refused_every_way_back_in() {
 async fn onboarding_retry_preserves_declined_steps_and_invalidates_device_evidence() {
     let (_directory, runtime, _network, _keys, id) = fixture().await;
     let manager = runtime.accounts();
-    let pending = manager
-        .account_setup()
-        .onboarding_snapshot(&id)
-        .unwrap()
-        .unwrap();
+    let setup = manager.account_setup();
+    let pending = setup.onboarding_snapshot(&id).unwrap().unwrap();
     let now = tokio::time::Instant::now();
     manager
         .startup_retries
@@ -669,26 +704,14 @@ async fn onboarding_retry_preserves_declined_steps_and_invalidates_device_eviden
         .unwrap()
         .fail(id.clone(), now);
     assert!(
-        manager
-            .account_setup()
+        setup
             .retry_onboarding_step(&id, OnboardingStep::Follows)
             .await
             .is_err()
     );
-    assert_eq!(
-        manager
-            .account_setup()
-            .onboarding_snapshot(&id)
-            .unwrap()
-            .unwrap(),
-        pending
-    );
+    assert_eq!(setup.onboarding_snapshot(&id).unwrap().unwrap(), pending);
     assert!(!manager.startup_retries.lock().unwrap().allows(&id, now));
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut c = setup.persisted_checkpoint(&id);
     c.set(OnboardingStep::Profile, OnboardingStatus::Passed, vec![]);
     c.set(OnboardingStep::Follows, OnboardingStatus::Skipped, vec![]);
     c.set(
@@ -703,9 +726,8 @@ async fn onboarding_retry_preserves_declined_steps_and_invalidates_device_eviden
         discovery_complete: false,
         acknowledged_at: Some(1),
     });
-    manager.account_setup().save_onboarding(&mut c).unwrap();
-    let retried = manager
-        .account_setup()
+    setup.save_onboarding(&mut c).unwrap();
+    let retried = setup
         .retry_onboarding_step(&id, OnboardingStep::Profile)
         .await
         .unwrap();
@@ -719,23 +741,15 @@ async fn onboarding_retry_preserves_declined_steps_and_invalidates_device_eviden
         OnboardingStatus::Pending
     );
     assert!(retried.single_device_notice.is_none());
-    assert!(
-        !manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap()
-            .single_device_acknowledged
-    );
+    assert!(!setup.persisted_checkpoint(&id).single_device_acknowledged);
     // Changing sources invalidates even an already acknowledged notice.
-    manager.account_setup().save_onboarding(&mut c).unwrap();
+    setup.save_onboarding(&mut c).unwrap();
     manager
         .startup_retries
         .lock()
         .unwrap()
         .fail(id.clone(), now);
-    let changed = manager
-        .account_setup()
+    let changed = setup
         .set_onboarding_discovery_relays(&id, vec!["wss://alternate.example".into()])
         .await
         .unwrap();
@@ -751,12 +765,8 @@ async fn onboarding_retry_preserves_declined_steps_and_invalidates_device_eviden
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn onboarding_partial_discovery_and_off_filter_noise_have_distinct_results() {
     let (_directory, runtime, network, keys, id) = fixture().await;
-    let manager = runtime.accounts();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let setup = runtime.account_setup();
+    let mut c = setup.persisted_checkpoint(&id);
     c.options
         .discovery_relays
         .push("wss://healthy.example".into());
@@ -765,8 +775,7 @@ async fn onboarding_partial_discovery_and_off_filter_noise_have_distinct_results
         .lock()
         .push(signed(&keys, 0, vec![], "{}", unix_now_seconds()));
     network.fail_index_only.store(true, Ordering::SeqCst);
-    let (status, findings, _) = manager
-        .account_setup()
+    let (status, findings, _) = setup
         .check_onboarding_step(&c, OnboardingStep::Profile)
         .await;
     assert_eq!(status, OnboardingStatus::Passed);
@@ -787,11 +796,7 @@ async fn onboarding_partial_discovery_and_off_filter_noise_have_distinct_results
     network
         .return_off_filter_events
         .store(true, Ordering::SeqCst);
-    manager
-        .account_setup()
-        .check_onboarding_single_device(&mut c)
-        .await
-        .unwrap();
+    setup.check_onboarding_single_device(&mut c).await.unwrap();
     assert_eq!(
         c.snapshot.single_device_notice.unwrap().discovery,
         OnboardingDeviceDiscovery::NoneFound
@@ -802,12 +807,8 @@ async fn onboarding_partial_discovery_and_off_filter_noise_have_distinct_results
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mixed_health_relay_declarations_pass_without_rewriting_signed_metadata() {
     let (_directory, runtime, network, keys, id) = fixture().await;
-    let manager = runtime.accounts();
-    let c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let setup = runtime.account_setup();
+    let c = setup.persisted_checkpoint(&id);
     for (step, kind, tags, expected_issue) in [
         (
             OnboardingStep::Relays,
@@ -839,10 +840,7 @@ async fn mixed_health_relay_declarations_pass_without_rewriting_signed_metadata(
     ] {
         let declaration = signed(&keys, kind, tags, "unchanged", unix_now_seconds());
         *network.events.lock() = vec![declaration.clone()];
-        let (status, findings, observed) = manager
-            .account_setup()
-            .check_onboarding_step(&c, step)
-            .await;
+        let (status, findings, observed) = setup.check_onboarding_step(&c, step).await;
         assert_eq!(status, OnboardingStatus::Passed, "step {step:?}");
         assert!(findings.iter().any(|finding| {
             finding.issue == expected_issue
@@ -871,15 +869,11 @@ async fn mixed_health_relay_declarations_pass_without_rewriting_signed_metadata(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mixed_health_relay_steps_advance_the_checkpoint_without_publication() {
     let (_directory, runtime, network, keys, id) = fixture().await;
-    let manager = runtime.accounts();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let setup = runtime.account_setup();
+    let mut c = setup.persisted_checkpoint(&id);
     c.set(OnboardingStep::Profile, OnboardingStatus::Passed, vec![]);
     c.set(OnboardingStep::Follows, OnboardingStatus::Passed, vec![]);
-    manager.account_setup().save_onboarding(&mut c).unwrap();
+    setup.save_onboarding(&mut c).unwrap();
     *network.events.lock() = vec![
         signed(
             &keys,
@@ -902,7 +896,7 @@ async fn mixed_health_relay_steps_advance_the_checkpoint_without_publication() {
             unix_now_seconds(),
         ),
     ];
-    let snapshot = manager.account_setup().run_onboarding(&id).await.unwrap();
+    let snapshot = setup.run_onboarding(&id).await.unwrap();
     for step in [OnboardingStep::Relays, OnboardingStep::InboxRelays] {
         let state = &snapshot.steps[step.index()];
         assert_eq!(state.status, OnboardingStatus::Passed);
@@ -933,12 +927,8 @@ async fn transient_endpoint_failures_are_warnings_when_another_declared_route_co
     use transport_nostr::DirectoryInspectionError;
 
     let (_directory, runtime, network, keys, id) = fixture().await;
-    let manager = runtime.accounts();
-    let c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let setup = runtime.account_setup();
+    let c = setup.persisted_checkpoint(&id);
     *network.events.lock() = vec![signed(
         &keys,
         10002,
@@ -975,8 +965,7 @@ async fn transient_endpoint_failures_are_warnings_when_another_declared_route_co
             .inspection_errors
             .lock()
             .insert("degraded.example".into(), error.clone());
-        let (status, findings, _) = manager
-            .account_setup()
+        let (status, findings, _) = setup
             .check_onboarding_step(&c, OnboardingStep::Relays)
             .await;
         assert_eq!(status, OnboardingStatus::Passed, "error {error:?}");
@@ -991,12 +980,8 @@ async fn a_completed_read_route_can_prove_inspection_when_the_declared_write_rou
     use transport_nostr::DirectoryInspectionError;
 
     let (_directory, runtime, network, keys, id) = fixture().await;
-    let manager = runtime.accounts();
-    let c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let setup = runtime.account_setup();
+    let c = setup.persisted_checkpoint(&id);
     let declaration = signed(
         &keys,
         10002,
@@ -1013,8 +998,7 @@ async fn a_completed_read_route_can_prove_inspection_when_the_declared_write_rou
         .lock()
         .insert("write.example".into(), DirectoryInspectionError::TimedOut);
 
-    let (status, findings, observed) = manager
-        .account_setup()
+    let (status, findings, observed) = setup
         .check_onboarding_step(&c, OnboardingStep::Relays)
         .await;
     assert_eq!(status, OnboardingStatus::Passed);
@@ -1049,8 +1033,7 @@ async fn a_completed_read_route_can_prove_inspection_when_the_declared_write_rou
     assert_eq!(observed, Some(declaration));
     assert!(network.attempts.lock().is_empty());
     network.inspection_errors.lock().remove("write.example");
-    let (status, recovered, _) = manager
-        .account_setup()
+    let (status, recovered, _) = setup
         .check_onboarding_step(&c, OnboardingStep::Relays)
         .await;
     assert_eq!(status, OnboardingStatus::Passed);
@@ -1079,18 +1062,11 @@ async fn contextual_timeout_roles() {
         ("wss://index.example", "index.example", true, true),
     ] {
         let (_directory, runtime, network, keys, id) = fixture().await;
-        let manager = runtime.accounts();
-        let mut checkpoint = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let setup = runtime.account_setup();
+        let mut checkpoint = setup.persisted_checkpoint(&id);
         checkpoint.set(OnboardingStep::Profile, OnboardingStatus::Skipped, vec![]);
         checkpoint.set(OnboardingStep::Follows, OnboardingStatus::Skipped, vec![]);
-        manager
-            .account_setup()
-            .save_onboarding(&mut checkpoint)
-            .unwrap();
+        setup.save_onboarding(&mut checkpoint).unwrap();
         *network.events.lock() = vec![signed(
             &keys,
             10002,
@@ -1105,7 +1081,7 @@ async fn contextual_timeout_roles() {
             .inspection_errors
             .lock()
             .insert(failed.into(), DirectoryInspectionError::TimedOut);
-        let snapshot = manager.account_setup().run_onboarding(&id).await.unwrap();
+        let snapshot = setup.run_onboarding(&id).await.unwrap();
         let state = &snapshot.steps[OnboardingStep::Relays.index()];
         assert_eq!(state.status, OnboardingStatus::Passed);
         assert!(!snapshot.ready);
@@ -1168,8 +1144,7 @@ async fn contextual_timeout_roles() {
             finding.purpose == OnboardingCheckPurpose::EventPublication
                 && finding.outcome == OnboardingCheckOutcome::Success
         }));
-        let retried = manager
-            .account_setup()
+        let retried = setup
             .retry_onboarding_step(&id, OnboardingStep::Relays)
             .await
             .unwrap();
@@ -1187,18 +1162,11 @@ async fn contextual_timeout_roles() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observations_survive_resume() {
     let (directory, first, network, keys, id) = fixture().await;
-    let manager = first.accounts();
-    let mut checkpoint = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let setup = first.account_setup();
+    let mut checkpoint = setup.persisted_checkpoint(&id);
     checkpoint.set(OnboardingStep::Profile, OnboardingStatus::Skipped, vec![]);
     checkpoint.set(OnboardingStep::Follows, OnboardingStatus::Skipped, vec![]);
-    manager
-        .account_setup()
-        .save_onboarding(&mut checkpoint)
-        .unwrap();
+    setup.save_onboarding(&mut checkpoint).unwrap();
     *network.events.lock() = vec![signed(
         &keys,
         10002,
@@ -1206,7 +1174,7 @@ async fn observations_survive_resume() {
         "",
         unix_now_seconds(),
     )];
-    let initial = manager.account_setup().run_onboarding(&id).await.unwrap();
+    let initial = setup.run_onboarding(&id).await.unwrap();
     let evidence = initial.steps[OnboardingStep::Relays.index()].clone();
     assert!(!evidence.findings.is_empty());
     for finding in &evidence.findings {
@@ -1216,8 +1184,7 @@ async fn observations_survive_resume() {
                 .is_some_and(|revision| revision <= initial.revision)
         );
     }
-    let retried = manager
-        .account_setup()
+    let retried = setup
         .retry_onboarding_step(&id, OnboardingStep::InboxRelays)
         .await
         .unwrap();
@@ -1226,15 +1193,10 @@ async fn observations_survive_resume() {
     assert!(!retried.ready);
     first.shutdown_and_close().await.unwrap();
     let reopened = runtime(directory.path(), network.clone());
-    let manager = reopened.accounts();
-    let restored = manager
-        .account_setup()
-        .onboarding_snapshot(&id)
-        .unwrap()
-        .unwrap();
+    let setup = reopened.account_setup();
+    let restored = setup.onboarding_snapshot(&id).unwrap().unwrap();
     assert_eq!(restored.steps[OnboardingStep::Relays.index()], evidence);
-    let rechecked = manager
-        .account_setup()
+    let rechecked = setup
         .retry_onboarding_step(&id, OnboardingStep::Relays)
         .await
         .unwrap();
@@ -1255,12 +1217,8 @@ async fn relay_directionality_and_inconclusive_checks_never_produce_false_readin
     use transport_nostr::DirectoryInspectionError;
 
     let (_directory, runtime, network, keys, id) = fixture().await;
-    let manager = runtime.accounts();
-    let c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let setup = runtime.account_setup();
+    let c = setup.persisted_checkpoint(&id);
     for (step, kind, tags, expected) in [
         (
             OnboardingStep::Relays,
@@ -1318,10 +1276,7 @@ async fn relay_directionality_and_inconclusive_checks_never_produce_false_readin
         ),
     ] {
         *network.events.lock() = vec![signed(&keys, kind, tags, "", unix_now_seconds())];
-        let (status, _, _) = manager
-            .account_setup()
-            .check_onboarding_step(&c, step)
-            .await;
+        let (status, _, _) = setup.check_onboarding_step(&c, step).await;
         assert_eq!(status, expected);
     }
     *network.events.lock() = vec![signed(
@@ -1335,8 +1290,7 @@ async fn relay_directionality_and_inconclusive_checks_never_produce_false_readin
         "healthy.example".into(),
         DirectoryInspectionError::Unreachable,
     );
-    let (status, findings, _) = manager
-        .account_setup()
+    let (status, findings, _) = setup
         .check_onboarding_step(&c, OnboardingStep::Relays)
         .await;
     assert_eq!(status, OnboardingStatus::RetryableFailure);
@@ -1353,8 +1307,7 @@ async fn relay_directionality_and_inconclusive_checks_never_produce_false_readin
         "",
         unix_now_seconds(),
     )];
-    let (status, _, _) = manager
-        .account_setup()
+    let (status, _, _) = setup
         .check_onboarding_step(&c, OnboardingStep::InboxRelays)
         .await;
     assert_eq!(status, OnboardingStatus::RetryableFailure);
@@ -1397,33 +1350,16 @@ fn relay_status_keeps_the_inspection_cap_advisory_only_after_a_completed_check()
 async fn onboarding_cancellation_retries_local_intent_and_allows_explicit_restart() {
     let (directory, runtime, network, keys, id) = fixture().await;
     let manager = runtime.accounts();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let setup = manager.account_setup();
+    let mut c = setup.persisted_checkpoint(&id);
     // Simulate interruption after the cancellation intent, before sign-out.
     c.snapshot.cancellation_pending = true;
-    manager.account_setup().save_onboarding(&mut c).unwrap();
-    assert!(manager.account_setup().run_onboarding(&id).await.is_err());
-    manager
-        .account_setup()
-        .cancel_onboarding(&id)
-        .await
-        .unwrap();
-    manager
-        .account_setup()
-        .cancel_onboarding(&id)
-        .await
-        .unwrap();
+    setup.save_onboarding(&mut c).unwrap();
+    assert!(setup.run_onboarding(&id).await.is_err());
+    setup.cancel_onboarding(&id).await.unwrap();
+    setup.cancel_onboarding(&id).await.unwrap();
     assert!(manager.resolve(&id).unwrap().signed_out);
-    assert!(
-        manager
-            .account_setup()
-            .onboarding_snapshot(&id)
-            .unwrap()
-            .is_none()
-    );
+    assert!(setup.onboarding_snapshot(&id).unwrap().is_none());
     assert!(
         manager
             .setup_records()
@@ -1443,10 +1379,7 @@ async fn onboarding_cancellation_retries_local_intent_and_allows_explicit_restar
     let reopened = super::tests::runtime(directory.path(), network);
     let resumed = reopened
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            options(),
-        )
+        .begin_with_keys(&keys, options())
         .await
         .unwrap();
     assert!(!resumed.cancellation_pending && !resumed.ready);
@@ -1458,15 +1391,10 @@ async fn onboarding_cancellation_retries_local_intent_and_allows_explicit_restar
 async fn onboarding_completed_checkpoint_does_not_hide_or_clear_later_setup() {
     let (_dir, runtime, _network, keys, id) = fixture().await;
     let manager = runtime.accounts();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    for step in c.snapshot.steps.clone() {
-        c.set(step.step, OnboardingStatus::Passed, vec![]);
-    }
-    manager.account_setup().save_onboarding(&mut c).unwrap();
+    let setup = manager.account_setup();
+    let mut c = setup.persisted_checkpoint(&id);
+    mark_ready(&mut c);
+    setup.save_onboarding(&mut c).unwrap();
     let account = manager.resolve(&id).unwrap();
     manager
         .app
@@ -1484,25 +1412,9 @@ async fn onboarding_completed_checkpoint_does_not_hide_or_clear_later_setup() {
     );
     for cleanup_pending in [false, true] {
         c.setup_cleanup_pending = cleanup_pending;
-        manager.account_setup().save_onboarding(&mut c).unwrap();
-        assert!(
-            manager
-                .account_setup()
-                .begin_onboarding(
-                    Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                    options(),
-                )
-                .await
-                .is_err()
-        );
-        assert!(
-            manager
-                .account_setup()
-                .run_onboarding(&id)
-                .await
-                .unwrap()
-                .ready
-        );
+        setup.save_onboarding(&mut c).unwrap();
+        assert!(setup.begin_with_keys(&keys, options()).await.is_err());
+        assert!(setup.run_onboarding(&id).await.unwrap().ready);
         assert_eq!(
             runtime.account_setup_readiness(&id).unwrap(),
             AccountSetupReadiness::Publishing
@@ -1926,7 +1838,7 @@ async fn minimal_relay_repair_falls_back_to_unapprovable_manual_review() {
         "opaque",
         unix_now_seconds() + FUTURE_CLOCK_SKEW + 60,
     );
-    let (repair, _, _) = runtime.accounts().account_setup().minimal_relay_repair(
+    let (repair, _, _) = runtime.account_setup().minimal_relay_repair(
         OnboardingStep::Relays,
         Some(&future_dated),
         &["wss://default.example".into()],
@@ -1941,17 +1853,11 @@ async fn minimal_relay_repair_falls_back_to_unapprovable_manual_review() {
             .iter()
             .all(|change| change.disposition == OnboardingRelayTagDisposition::Retained)
     );
-    let mut checkpoint = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut checkpoint = runtime.account_setup().persisted_checkpoint(&id);
     checkpoint.set(OnboardingStep::Relays, OnboardingStatus::NeedsInput, vec![]);
     checkpoint.records[OnboardingStep::Relays.index()] = Some(future_dated);
     checkpoint.append_relays = true;
     runtime
-        .accounts()
         .account_setup()
         .save_onboarding(&mut checkpoint)
         .unwrap();
@@ -1983,22 +1889,11 @@ async fn minimal_relay_repair_falls_back_to_unapprovable_manual_review() {
             .await
             .is_err()
     );
+    assert!(!runtime.account_setup().persisted_checkpoint(&id).approved);
     assert!(
         !runtime
-            .accounts()
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap()
-            .approved
-    );
-    assert!(
-        !runtime
-            .accounts()
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap()
+            .account_setup()
+            .persisted_checkpoint(&id)
             .append_relays
     );
     runtime.shutdown_and_close().await.unwrap();
@@ -2014,12 +1909,7 @@ async fn inspection_failures_never_select_allowed_endpoints_for_removal() {
         "",
         unix_now_seconds() - 1,
     );
-    let mut checkpoint = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut checkpoint = runtime.account_setup().persisted_checkpoint(&id);
     checkpoint.set(
         OnboardingStep::Relays,
         OnboardingStatus::NeedsInput,
@@ -2033,7 +1923,6 @@ async fn inspection_failures_never_select_allowed_endpoints_for_removal() {
     );
     checkpoint.records[OnboardingStep::Relays.index()] = Some(source.clone());
     runtime
-        .accounts()
         .account_setup()
         .save_onboarding(&mut checkpoint)
         .unwrap();
@@ -2059,7 +1948,7 @@ async fn inspection_failures_never_select_allowed_endpoints_for_removal() {
 async fn mixed_case_additive_repair() {
     for marker in ["READ", "rEaD"] {
         let (_dir, runtime, network, keys, id) = fixture().await;
-        let manager = runtime.accounts();
+        let setup = runtime.account_setup();
         let source = signed(
             &keys,
             10002,
@@ -2076,25 +1965,16 @@ async fn mixed_case_additive_repair() {
             unix_now_seconds() - 1,
         );
         *network.events.lock() = vec![source.clone()];
-        let mut checkpoint = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
-        let (status, findings, record) = manager
-            .account_setup()
+        let mut checkpoint = setup.persisted_checkpoint(&id);
+        let (status, findings, record) = setup
             .check_onboarding_step(&checkpoint, OnboardingStep::Relays)
             .await;
         assert_eq!(status, OnboardingStatus::NeedsInput);
         checkpoint.set(OnboardingStep::Relays, status, findings);
         checkpoint.records[OnboardingStep::Relays.index()] = record;
-        manager
-            .account_setup()
-            .save_onboarding(&mut checkpoint)
-            .unwrap();
+        setup.save_onboarding(&mut checkpoint).unwrap();
 
-        let preview = manager
-            .account_setup()
+        let preview = setup
             .propose_onboarding_relay_repair(&id, OnboardingStep::Relays)
             .await
             .unwrap();
@@ -2129,8 +2009,7 @@ async fn mixed_case_additive_repair() {
         assert!(network.attempts.lock().is_empty());
 
         network.zero_acks.store(true, Ordering::SeqCst);
-        manager
-            .account_setup()
+        setup
             .approve_onboarding_repair(&id, preview.revision)
             .await
             .unwrap();
@@ -2145,6 +2024,7 @@ async fn mixed_case_additive_repair() {
 async fn passed_relay_step_with_retired_finding_offers_consent_gated_removal_only_repair() {
     let (_dir, runtime, network, keys, id) = fixture().await;
     let manager = runtime.accounts();
+    let setup = manager.account_setup();
     let source = signed(
         &keys,
         10002,
@@ -2158,13 +2038,8 @@ async fn passed_relay_step_with_retired_finding_offers_consent_gated_removal_onl
         unix_now_seconds() - 1,
     );
     *network.events.lock() = vec![source.clone()];
-    let mut checkpoint = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    let (status, findings, record) = manager
-        .account_setup()
+    let mut checkpoint = setup.persisted_checkpoint(&id);
+    let (status, findings, record) = setup
         .check_onboarding_step(&checkpoint, OnboardingStep::Relays)
         .await;
     assert_eq!(status, OnboardingStatus::Passed);
@@ -2175,15 +2050,8 @@ async fn passed_relay_step_with_retired_finding_offers_consent_gated_removal_onl
     );
     checkpoint.set(OnboardingStep::Relays, status, findings);
     checkpoint.records[OnboardingStep::Relays.index()] = record;
-    manager
-        .account_setup()
-        .save_onboarding(&mut checkpoint)
-        .unwrap();
-    let saved = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    setup.save_onboarding(&mut checkpoint).unwrap();
+    let saved = setup.persisted_checkpoint(&id);
     assert!(!saved.approved);
     assert_eq!(
         saved.snapshot.steps[OnboardingStep::Relays.index()].status,
@@ -2196,8 +2064,7 @@ async fn passed_relay_step_with_retired_finding_offers_consent_gated_removal_onl
             .any(|f| f.issue == OnboardingIssue::RetiredRelay)
     );
 
-    let preview = manager
-        .account_setup()
+    let preview = setup
         .propose_onboarding_relay_repair(&id, OnboardingStep::Relays)
         .await
         .unwrap();
@@ -2230,14 +2097,7 @@ async fn passed_relay_step_with_retired_finding_offers_consent_gated_removal_onl
     );
     // A preview saved before removal reasons existed still approves after
     // an upgrade (mdk#3449).
-    let mut legacy = serde_json::to_value(
-        manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
+    let mut legacy = serde_json::to_value(setup.persisted_checkpoint(&id)).unwrap();
     for change in legacy["snapshot"]["proposal"]["relay_repair"]["changes"]
         .as_array_mut()
         .unwrap()
@@ -2262,16 +2122,14 @@ async fn passed_relay_step_with_retired_finding_offers_consent_gated_removal_onl
     );
     assert!(network.attempts.lock().is_empty());
     assert!(
-        manager
-            .account_setup()
+        setup
             .approve_onboarding_repair(&id, preview.revision - 1)
             .await
             .is_err()
     );
     assert!(network.attempts.lock().is_empty());
     network.zero_acks.store(true, Ordering::SeqCst);
-    let failed_publication = manager
-        .account_setup()
+    let failed_publication = setup
         .approve_onboarding_repair(&id, preview.revision)
         .await
         .unwrap();
@@ -2299,48 +2157,28 @@ async fn cancel_removal_only_cleanup_preserves_readiness() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn typed_relay_preview_preserves_another_steps_pending_proposal() {
     let (_directory, runtime, network, _keys, id) = fixture().await;
-    let manager = runtime.accounts();
-    let mut checkpoint = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let setup = runtime.account_setup();
+    let mut checkpoint = setup.persisted_checkpoint(&id);
     checkpoint.set(
         OnboardingStep::Follows,
         OnboardingStatus::NeedsInput,
         vec![],
     );
     checkpoint.set(OnboardingStep::Relays, OnboardingStatus::NeedsInput, vec![]);
-    manager
-        .account_setup()
-        .save_onboarding(&mut checkpoint)
-        .unwrap();
-    let original = manager
-        .account_setup()
-        .propose_onboarding_follows(&id, vec![])
-        .await
-        .unwrap();
+    setup.save_onboarding(&mut checkpoint).unwrap();
+    let original = setup.propose_onboarding_follows(&id, vec![]).await.unwrap();
     assert!(
-        manager
-            .account_setup()
+        setup
             .propose_onboarding_relay_repair(&id, OnboardingStep::Relays)
             .await
             .is_err()
     );
-    let after = manager
-        .account_setup()
-        .onboarding_snapshot(&id)
-        .unwrap()
-        .unwrap();
+    let after = setup.onboarding_snapshot(&id).unwrap().unwrap();
     assert_eq!(after.proposal, original.proposal);
     assert_eq!(after.revision, original.revision);
     assert_eq!(after.steps, original.steps);
     assert!(network.attempts.lock().is_empty());
-    let canceled = manager
-        .account_setup()
-        .cancel_onboarding_repair(&id)
-        .await
-        .unwrap();
+    let canceled = setup.cancel_onboarding_repair(&id).await.unwrap();
     assert_eq!(
         canceled.steps[OnboardingStep::Follows.index()].status,
         OnboardingStatus::NeedsInput
@@ -2390,27 +2228,28 @@ async fn cancel_required_relay_repair_remains_pending() {
     runtime.shutdown_and_close().await.unwrap();
 }
 
+fn relay_list_with_retired_route(keys: &nostr::prelude::Keys) -> NostrTransportEvent {
+    signed(
+        keys,
+        10002,
+        vec![
+            vec!["r".into(), "wss://custom.example".into()],
+            vec!["r".into(), retired_relay_fixture_endpoint()],
+        ],
+        "opaque content",
+        unix_now_seconds() - 1,
+    )
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unsigned_cleanup_is_cleared_on_signed_out_reimport() {
     for restart in [false, true] {
         let (directory, first, network, keys, id) = fixture().await;
-        let source = signed(
-            &keys,
-            10002,
-            vec![
-                vec!["r".into(), "wss://custom.example".into()],
-                vec!["r".into(), retired_relay_fixture_endpoint()],
-            ],
-            "opaque content",
-            unix_now_seconds() - 1,
-        );
+        let source = relay_list_with_retired_route(&keys);
         *network.events.lock() = vec![source.clone()];
         let manager = first.accounts();
-        let mut checkpoint = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let setup = manager.account_setup();
+        let mut checkpoint = setup.persisted_checkpoint(&id);
         for step in &mut checkpoint.snapshot.steps {
             step.status = OnboardingStatus::Passed;
         }
@@ -2420,12 +2259,8 @@ async fn unsigned_cleanup_is_cleared_on_signed_out_reimport() {
             vec![finding(OnboardingIssue::RetiredRelay)],
         );
         checkpoint.records[OnboardingStep::Relays.index()] = Some(source);
-        manager
-            .account_setup()
-            .save_onboarding(&mut checkpoint)
-            .unwrap();
-        let preview = manager
-            .account_setup()
+        setup.save_onboarding(&mut checkpoint).unwrap();
+        let preview = setup
             .propose_onboarding_relay_repair(&id, OnboardingStep::Relays)
             .await
             .unwrap();
@@ -2444,10 +2279,7 @@ async fn unsigned_cleanup_is_cleared_on_signed_out_reimport() {
         };
         let reset = active
             .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                options(),
-            )
+            .begin_with_keys(&keys, options())
             .await
             .unwrap();
         assert!(reset.proposal.is_none());
@@ -2478,25 +2310,11 @@ async fn cancel_removal_only_cleanup_after_restart_preserves_readiness() {
 
 async fn cancel_removal_only_cleanup(restart: bool) {
     let (directory, first, network, keys, id) = fixture().await;
-    let source = signed(
-        &keys,
-        10002,
-        vec![
-            vec!["r".into(), "wss://custom.example".into()],
-            vec!["r".into(), retired_relay_fixture_endpoint()],
-        ],
-        "opaque content",
-        unix_now_seconds() - 1,
-    );
+    let source = relay_list_with_retired_route(&keys);
     *network.events.lock() = vec![source.clone()];
-    let manager = first.accounts();
-    let mut checkpoint = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    let (status, findings, record) = manager
-        .account_setup()
+    let setup = first.account_setup();
+    let mut checkpoint = setup.persisted_checkpoint(&id);
+    let (status, findings, record) = setup
         .check_onboarding_step(&checkpoint, OnboardingStep::Relays)
         .await;
     assert_eq!(status, OnboardingStatus::Passed);
@@ -2510,13 +2328,9 @@ async fn cancel_removal_only_cleanup(restart: bool) {
     }
     checkpoint.set(OnboardingStep::Relays, status, findings);
     checkpoint.records[OnboardingStep::Relays.index()] = record;
-    manager
-        .account_setup()
-        .save_onboarding(&mut checkpoint)
-        .unwrap();
+    setup.save_onboarding(&mut checkpoint).unwrap();
     let evidence = checkpoint.snapshot.steps[OnboardingStep::Relays.index()].clone();
-    let preview = manager
-        .account_setup()
+    let preview = setup
         .propose_onboarding_relay_repair(&id, OnboardingStep::Relays)
         .await
         .unwrap();
@@ -2565,16 +2379,10 @@ async fn cancel_removal_only_cleanup(restart: bool) {
             .is_ok()
     );
     assert_eq!(
-        active
-            .accounts()
-            .setup_records()
-            .onboarding_checkpoint(&id)
+        active.account_setup().persisted_checkpoint(&id).records[OnboardingStep::Relays.index()]
+            .as_ref()
             .unwrap()
-            .unwrap()
-            .records[OnboardingStep::Relays.index()]
-        .as_ref()
-        .unwrap()
-        .id,
+            .id,
         source.id
     );
     active.shutdown_and_close().await.unwrap();
@@ -2604,12 +2412,7 @@ async fn removal_only_preview_is_unapprovable_when_no_route_completed_inspection
         "",
         unix_now_seconds() - 1,
     );
-    let mut checkpoint = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut checkpoint = runtime.account_setup().persisted_checkpoint(&id);
     checkpoint.set(
         OnboardingStep::Relays,
         OnboardingStatus::NeedsInput,
@@ -2620,7 +2423,6 @@ async fn removal_only_preview_is_unapprovable_when_no_route_completed_inspection
     );
     checkpoint.records[OnboardingStep::Relays.index()] = Some(source.clone());
     runtime
-        .accounts()
         .account_setup()
         .save_onboarding(&mut checkpoint)
         .unwrap();
@@ -2653,31 +2455,21 @@ async fn removal_only_preview_is_unapprovable_when_no_route_completed_inspection
     );
     // A removal-only preview saved by an older build must not bypass the
     // no-usable-route gate when the account resumes on this build.
-    let (old_repair, read_relays, write_relays) =
-        runtime.accounts().account_setup().minimal_relay_repair(
-            OnboardingStep::Relays,
-            Some(&source),
-            &checkpoint.options.default_relays,
-            &BTreeMap::new(),
-            false,
-        );
+    let (old_repair, read_relays, write_relays) = runtime.account_setup().minimal_relay_repair(
+        OnboardingStep::Relays,
+        Some(&source),
+        &checkpoint.options.default_relays,
+        &BTreeMap::new(),
+        false,
+    );
     assert_eq!(old_repair.mode, OnboardingRelayRepairMode::RemovalOnly);
-    let mut stale = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut stale = runtime.account_setup().persisted_checkpoint(&id);
     let proposal = stale.snapshot.proposal.as_mut().unwrap();
     proposal.relay_repair = Some(old_repair);
     proposal.read_relays = read_relays;
     proposal.write_relays = write_relays;
     proposal.revision = stale.snapshot.revision + 1;
-    runtime
-        .accounts()
-        .account_setup()
-        .save_onboarding(&mut stale)
-        .unwrap();
+    runtime.account_setup().save_onboarding(&mut stale).unwrap();
     assert!(
         runtime
             .account_setup()
@@ -2693,11 +2485,8 @@ async fn removal_only_preview_is_unapprovable_when_no_route_completed_inspection
 async fn typed_relay_repair_checkpoint_fences_pre_preview_readers() {
     let (_dir, runtime, _network, keys, id) = fixture().await;
     let manager = runtime.accounts();
-    let mut checkpoint = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let setup = manager.account_setup();
+    let mut checkpoint = setup.persisted_checkpoint(&id);
     checkpoint.records[OnboardingStep::Relays.index()] = Some(signed(
         &keys,
         10002,
@@ -2710,12 +2499,8 @@ async fn typed_relay_repair_checkpoint_fences_pre_preview_readers() {
         OnboardingStatus::NeedsInput,
         Vec::new(),
     );
-    manager
-        .account_setup()
-        .save_onboarding(&mut checkpoint)
-        .unwrap();
-    manager
-        .account_setup()
+    setup.save_onboarding(&mut checkpoint).unwrap();
+    setup
         .propose_onboarding_relay_repair(&id, OnboardingStep::Relays)
         .await
         .unwrap();
@@ -2877,41 +2662,17 @@ async fn minimal_relay_repair_restart_preserves_preview_and_retries_exact_signed
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn minimal_relay_repair_rejects_modified_preview_without_publication() {
     let (_directory, runtime, network, keys, id) = fixture().await;
-    let source = signed(
-        &keys,
-        10002,
-        vec![
-            vec!["r".into(), "wss://custom.example".into()],
-            vec!["r".into(), retired_relay_fixture_endpoint()],
-        ],
-        "opaque content",
-        unix_now_seconds() - 1,
-    );
+    let source = relay_list_with_retired_route(&keys);
     *network.events.lock() = vec![source.clone()];
-    let mut checkpoint = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    checkpoint.set(OnboardingStep::Relays, OnboardingStatus::NeedsInput, vec![]);
-    checkpoint.records[OnboardingStep::Relays.index()] = Some(source);
     runtime
-        .accounts()
         .account_setup()
-        .save_onboarding(&mut checkpoint)
-        .unwrap();
+        .save_relay_for_edit(&id, OnboardingStep::Relays, source);
     let preview = runtime
         .account_setup()
         .propose_onboarding_relay_repair(&id, OnboardingStep::Relays)
         .await
         .unwrap();
-    let original = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let original = runtime.account_setup().persisted_checkpoint(&id);
 
     for variant in 0..3 {
         let mut changed = original.clone();
@@ -2948,41 +2709,17 @@ async fn minimal_relay_repair_rejects_modified_preview_without_publication() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approved_unsigned_relay_repair_rejects_modified_checkpoint_before_signing() {
     let (_directory, runtime, network, keys, id) = fixture().await;
-    let source = signed(
-        &keys,
-        10002,
-        vec![
-            vec!["r".into(), "wss://custom.example".into()],
-            vec!["r".into(), retired_relay_fixture_endpoint()],
-        ],
-        "opaque content",
-        unix_now_seconds() - 1,
-    );
+    let source = relay_list_with_retired_route(&keys);
     *network.events.lock() = vec![source.clone()];
-    let mut checkpoint = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    checkpoint.set(OnboardingStep::Relays, OnboardingStatus::NeedsInput, vec![]);
-    checkpoint.records[OnboardingStep::Relays.index()] = Some(source);
     runtime
-        .accounts()
         .account_setup()
-        .save_onboarding(&mut checkpoint)
-        .unwrap();
+        .save_relay_for_edit(&id, OnboardingStep::Relays, source);
     runtime
         .account_setup()
         .propose_onboarding_relay_repair(&id, OnboardingStep::Relays)
         .await
         .unwrap();
-    let original = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let original = runtime.account_setup().persisted_checkpoint(&id);
 
     for variant in 0..4 {
         let mut changed = original.clone();
@@ -3011,12 +2748,7 @@ async fn approved_unsigned_relay_repair_rejects_modified_checkpoint_before_signi
             .unwrap();
         let snapshot = runtime.account_setup().run_onboarding(&id).await.unwrap();
         assert!(network.attempts.lock().is_empty());
-        let rejected = runtime
-            .accounts()
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let rejected = runtime.account_setup().persisted_checkpoint(&id);
         assert_eq!(snapshot, rejected.snapshot);
         assert!(rejected.signed_repair.is_none());
         assert!(!rejected.approved);
@@ -3059,8 +2791,8 @@ async fn minimal_inbox_relay_repair_uses_separate_defaults_through_approval_and_
             .unwrap_or_else(|| "wss://default.example".into());
         first
             .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
+            .begin_with_keys(
+                &keys,
                 OnboardingOptions {
                     inbox_relays,
                     ..options()
@@ -3079,12 +2811,8 @@ async fn minimal_inbox_relay_repair_uses_separate_defaults_through_approval_and_
             unix_now_seconds() - 1,
         );
         *network.events.lock() = vec![source.clone()];
-        let manager = first.accounts();
-        let mut checkpoint = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let setup = first.account_setup();
+        let mut checkpoint = setup.persisted_checkpoint(&id);
         checkpoint.set(OnboardingStep::Relays, OnboardingStatus::Passed, vec![]);
         checkpoint.set(
             OnboardingStep::InboxRelays,
@@ -3092,12 +2820,8 @@ async fn minimal_inbox_relay_repair_uses_separate_defaults_through_approval_and_
             vec![],
         );
         checkpoint.records[OnboardingStep::InboxRelays.index()] = Some(source.clone());
-        manager
-            .account_setup()
-            .save_onboarding(&mut checkpoint)
-            .unwrap();
-        let preview = manager
-            .account_setup()
+        setup.save_onboarding(&mut checkpoint).unwrap();
+        let preview = setup
             .propose_onboarding_relay_repair(&id, OnboardingStep::InboxRelays)
             .await
             .unwrap();
@@ -3127,8 +2851,7 @@ async fn minimal_inbox_relay_repair_uses_separate_defaults_through_approval_and_
         );
         assert!(network.attempts.lock().is_empty());
         network.zero_acks.store(true, Ordering::SeqCst);
-        manager
-            .account_setup()
+        setup
             .approve_onboarding_repair(&id, preview.revision)
             .await
             .unwrap();
@@ -3136,12 +2859,7 @@ async fn minimal_inbox_relay_repair_uses_separate_defaults_through_approval_and_
         assert_eq!(published.tags, expected_tags);
         assert_eq!(published.content, source.content);
         assert_eq!(
-            manager
-                .setup_records()
-                .onboarding_checkpoint(&id)
-                .unwrap()
-                .unwrap()
-                .version,
+            setup.persisted_checkpoint(&id).version,
             LOSSLESS_RELAY_REPAIR_ONBOARDING_VERSION
         );
         first.shutdown_and_close().await.unwrap();
@@ -3157,13 +2875,7 @@ async fn minimal_inbox_relay_repair_uses_separate_defaults_through_approval_and_
             assert!(attempts.len() >= 2 && attempts.iter().all(|event| event == &published));
         }
         assert_eq!(
-            second
-                .accounts()
-                .setup_records()
-                .onboarding_checkpoint(&id)
-                .unwrap()
-                .unwrap()
-                .version,
+            second.account_setup().persisted_checkpoint(&id).version,
             LOSSLESS_RELAY_REPAIR_ONBOARDING_VERSION
         );
         second.shutdown_and_close().await.unwrap();
@@ -3188,23 +2900,9 @@ async fn minimal_relay_repair_rejects_changed_source_without_publication() {
         unix_now_seconds() - 1,
     );
     *network.events.lock() = vec![source.clone()];
-    let mut checkpoint = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    checkpoint.set(
-        OnboardingStep::InboxRelays,
-        OnboardingStatus::NeedsInput,
-        vec![],
-    );
-    checkpoint.records[OnboardingStep::InboxRelays.index()] = Some(source);
     runtime
-        .accounts()
         .account_setup()
-        .save_onboarding(&mut checkpoint)
-        .unwrap();
+        .save_relay_for_edit(&id, OnboardingStep::InboxRelays, source);
     let preview = runtime
         .account_setup()
         .propose_onboarding_relay_repair(&id, OnboardingStep::InboxRelays)
@@ -3248,21 +2946,31 @@ async fn minimal_relay_repair_rejects_changed_source_without_publication() {
     assert!(network.attempts.lock().is_empty());
     runtime.shutdown_and_close().await.unwrap();
 }
-async fn missing_relays(runtime: &MarmotAppRuntime, id: &str) {
-    let manager = runtime.accounts();
-    manager.account_setup().run_onboarding(id).await.unwrap();
-    manager
-        .account_setup()
-        .continue_onboarding_without(id, OnboardingStep::Profile)
-        .await
-        .unwrap();
-    let snapshot = manager
-        .account_setup()
-        .continue_onboarding_without(id, OnboardingStep::Follows)
-        .await
-        .unwrap();
-    assert_eq!(snapshot.steps[2].status, OnboardingStatus::NeedsInput);
+
+fn missing_relays(runtime: &MarmotAppRuntime, id: &str) -> impl Future<Output = ()> {
+    crate::client::boxed(|| async move {
+        let setup = runtime.account_setup();
+        crate::client::boxed(|| setup.run_onboarding(id))
+            .await
+            .unwrap();
+        let snapshot = setup.skip_profile_and_follows(id).await;
+        assert_eq!(snapshot.steps[2].status, OnboardingStatus::NeedsInput);
+    })
 }
+
+fn propose_missing_relays(
+    runtime: &MarmotAppRuntime,
+    id: &str,
+) -> impl Future<Output = OnboardingSnapshot> {
+    crate::client::boxed(|| async move {
+        missing_relays(runtime, id).await;
+        let setup = runtime.account_setup();
+        crate::client::boxed(|| setup.propose_onboarding_relays(id, OnboardingStep::Relays, None))
+            .await
+            .unwrap()
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn defaults_append_relay_roles() {
     let (_dir, runtime, _network, keys, id) = fixture().await;
@@ -3288,12 +2996,8 @@ async fn defaults_append_relay_roles() {
             ]
         };
         let event = signed(&keys, step.kind() as u16, tags, "", unix_now_seconds());
-        let manager = runtime.accounts();
-        let mut checkpoint = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let setup = runtime.account_setup();
+        let mut checkpoint = setup.persisted_checkpoint(&id);
         checkpoint.snapshot.proposal = None;
         checkpoint.records[step.index()] = Some(event.clone());
         if step == OnboardingStep::Relays {
@@ -3307,12 +3011,8 @@ async fn defaults_append_relay_roles() {
             .default_relays
             .push("wss://new.example".into());
         checkpoint.set(step, OnboardingStatus::NeedsInput, Vec::new());
-        manager
-            .account_setup()
-            .save_onboarding(&mut checkpoint)
-            .unwrap();
-        let snapshot = manager
-            .account_setup()
+        setup.save_onboarding(&mut checkpoint).unwrap();
+        let snapshot = setup
             .propose_onboarding_relays(&id, step, None)
             .await
             .unwrap();
@@ -3348,11 +3048,7 @@ async fn defaults_append_relay_roles() {
             );
             assert!(proposal.write_relays.is_empty());
         }
-        let checkpoint = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let checkpoint = setup.persisted_checkpoint(&id);
         let (tags, _, _) = relay_repair_event(&checkpoint, &proposal);
         assert!(tags.starts_with(&event.tags));
         assert_eq!(
@@ -3360,8 +3056,7 @@ async fn defaults_append_relay_roles() {
             if step == OnboardingStep::Relays { 8 } else { 5 }
         );
         // Explicit edits replace known endpoint roles but retain opaque tags.
-        let replaced = manager
-            .account_setup()
+        let replaced = setup
             .propose_onboarding_relays(
                 &id,
                 step,
@@ -3380,11 +3075,7 @@ async fn defaults_append_relay_roles() {
             replaced.proposal.unwrap().read_relays,
             ["wss://edit.example"]
         );
-        let checkpoint = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let checkpoint = setup.persisted_checkpoint(&id);
         let (tags, _, _) =
             relay_repair_event(&checkpoint, checkpoint.snapshot.proposal.as_ref().unwrap());
         let mut expected = if step == OnboardingStep::Relays {
@@ -3413,11 +3104,10 @@ async fn recommended_inbox_relays_use_the_separate_inbox_defaults() {
     let runtime = runtime(dir.path(), network.clone());
     let keys = nostr::prelude::Keys::generate();
     let id = keys.public_key().to_hex();
-    let manager = runtime.accounts();
-    manager
-        .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
+    let setup = runtime.account_setup();
+    setup
+        .begin_with_keys(
+            &keys,
             OnboardingOptions {
                 inbox_relays: vec!["wss://inbox-default.example".into()],
                 ..options()
@@ -3425,36 +3115,16 @@ async fn recommended_inbox_relays_use_the_separate_inbox_defaults() {
         )
         .await
         .unwrap();
-    missing_relays(&runtime, &id).await;
-    let nip65 = manager
-        .account_setup()
-        .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
+    let nip65 = propose_missing_relays(&runtime, &id)
         .await
-        .unwrap()
         .proposal
         .unwrap();
     assert_eq!(nip65.read_relays, ["wss://default.example"]);
     assert_eq!(nip65.write_relays, ["wss://default.example"]);
-    manager
-        .account_setup()
-        .cancel_onboarding_repair(&id)
-        .await
-        .unwrap();
+    setup.cancel_onboarding_repair(&id).await.unwrap();
 
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    c.set(OnboardingStep::Relays, OnboardingStatus::Passed, vec![]);
-    c.set(
-        OnboardingStep::InboxRelays,
-        OnboardingStatus::NeedsInput,
-        vec![finding(OnboardingIssue::Missing)],
-    );
-    manager.account_setup().save_onboarding(&mut c).unwrap();
-    let inbox = manager
-        .account_setup()
+    setup.save_missing_inbox(&id);
+    let inbox = setup
         .propose_onboarding_relays(&id, OnboardingStep::InboxRelays, None)
         .await
         .unwrap()
@@ -3473,8 +3143,8 @@ async fn onboarding_rejects_unsafe_inbox_defaults() {
     let keys = nostr::prelude::Keys::generate();
     let result = runtime
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
+        .begin_with_keys(
+            &keys,
             OnboardingOptions {
                 inbox_relays: vec!["wss://relay.nostr.band".into()],
                 ..options()
@@ -3489,7 +3159,7 @@ async fn onboarding_rejects_unsafe_inbox_defaults() {
 async fn defaults_preserve_relay_tags() {
     for step in [OnboardingStep::Relays, OnboardingStep::InboxRelays] {
         let (dir, runtime, network, keys, id) = fixture().await;
-        let manager = runtime.accounts();
+        let setup = runtime.account_setup();
         let mut tags = if step == OnboardingStep::Relays {
             vec![
                 vec!["r".into(), "ws://read.onion".into(), "read".into()],
@@ -3537,18 +3207,11 @@ async fn defaults_preserve_relay_tags() {
             unix_now_seconds(),
         );
         network.events.lock().push(event.clone());
-        let mut c = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let mut c = setup.persisted_checkpoint(&id);
         c.records[step.index()] = Some(event);
         c.set(step, OnboardingStatus::NeedsInput, Vec::new());
-        manager.account_setup().save_onboarding(&mut c).unwrap();
-        let (status, findings, _) = manager
-            .account_setup()
-            .check_onboarding_step(&c, step)
-            .await;
+        setup.save_onboarding(&mut c).unwrap();
+        let (status, findings, _) = setup.check_onboarding_step(&c, step).await;
         assert_eq!(status, OnboardingStatus::RetryableFailure);
         assert!(
             findings
@@ -3556,23 +3219,16 @@ async fn defaults_preserve_relay_tags() {
                 .any(|f| f.issue == OnboardingIssue::NoUsableRoute)
         );
 
-        manager
-            .account_setup()
+        setup
             .propose_onboarding_relays(&id, step, None)
             .await
             .unwrap();
-        let revision = manager
-            .account_setup()
-            .onboarding_snapshot(&id)
-            .unwrap()
-            .unwrap()
-            .revision;
+        let revision = setup.onboarding_snapshot(&id).unwrap().unwrap().revision;
         assert!(network.attempts.lock().is_empty());
         runtime.shutdown_and_close().await.unwrap();
         let runtime = super::tests::runtime(dir.path(), network.clone());
-        let manager = runtime.accounts();
-        let result = manager
-            .account_setup()
+        let setup = runtime.account_setup();
+        let result = setup
             .approve_onboarding_repair(&id, revision)
             .await
             .unwrap();
@@ -3590,11 +3246,7 @@ async fn defaults_preserve_relay_tags() {
             assert!(renewed.inconclusive);
             assert!(renewed.revision > revision);
             assert!(network.attempts.lock().is_empty());
-            let c = manager
-                .setup_records()
-                .onboarding_checkpoint(&id)
-                .unwrap()
-                .unwrap();
+            let c = setup.persisted_checkpoint(&id);
             assert_eq!(c.records[step.index()].as_ref().unwrap().tags, tags);
             runtime.shutdown_and_close().await.unwrap();
             continue;
@@ -3602,15 +3254,8 @@ async fn defaults_preserve_relay_tags() {
         let published = network.attempts.lock().last().unwrap().clone();
         assert!(published.tags.starts_with(&tags));
         assert_eq!(published.tags.len(), tags.len() + 1);
-        let c = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
-        let (status, findings, _) = manager
-            .account_setup()
-            .check_onboarding_step(&c, step)
-            .await;
+        let c = setup.persisted_checkpoint(&id);
+        let (status, findings, _) = setup.check_onboarding_step(&c, step).await;
         // A completed recommended route permits continuation without rewriting
         // the existing declaration; the local dial cap remains visible.
         assert_eq!(status, OnboardingStatus::Passed, "{findings:?}");
@@ -3637,16 +3282,13 @@ async fn append_checkpoint_fences_old() {
     for epoch in [None, Some("ab".repeat(32))] {
         let (dir, runtime, network, keys, id) = fixture().await;
         let manager = runtime.accounts();
+        let setup = manager.account_setup();
         let tags = vec![vec![
             "r".into(),
             "ws://private.onion".into(),
             "future-role".into(),
         ]];
-        let mut c = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let mut c = setup.persisted_checkpoint(&id);
         c.version = if epoch.is_some() {
             RECOVERED_ONBOARDING_VERSION
         } else {
@@ -3665,19 +3307,14 @@ async fn append_checkpoint_fences_old() {
             .account_home()
             .set_account_onboarding(&id, &serde_json::to_vec(&c).unwrap())
             .unwrap();
-        manager
-            .account_setup()
+        setup
             .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
             .await
             .unwrap();
-        let mut c = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let mut c = setup.persisted_checkpoint(&id);
         // The crash boundary after approval but before signing must also be fenced.
         c.approved = true;
-        manager.account_setup().save_onboarding(&mut c).unwrap();
+        setup.save_onboarding(&mut c).unwrap();
         let bytes = manager
             .app
             .account_home()
@@ -3730,12 +3367,8 @@ async fn inherited_roles_offer_edit() {
             unix_now_seconds(),
         ));
         missing_relays(&runtime, &id).await;
-        let manager = runtime.accounts();
-        let snapshot = manager
-            .account_setup()
-            .onboarding_snapshot(&id)
-            .unwrap()
-            .unwrap();
+        let setup = runtime.account_setup();
+        let snapshot = setup.onboarding_snapshot(&id).unwrap().unwrap();
         let step = &snapshot.steps[OnboardingStep::Relays.index()];
         assert!(
             step.findings
@@ -3749,37 +3382,24 @@ async fn inherited_roles_offer_edit() {
         );
         assert!(step.actions.contains(&OnboardingAction::EditRelays));
         assert!(
-            manager
-                .account_setup()
+            setup
                 .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
                 .await
                 .is_err()
         );
         // Older checkpoints may still advertise the impossible append action.
-        let mut checkpoint = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let mut checkpoint = setup.persisted_checkpoint(&id);
         checkpoint.snapshot.steps[OnboardingStep::Relays.index()]
             .actions
             .push(OnboardingAction::UseRecommendedRelays);
-        manager
-            .account_setup()
-            .save_onboarding(&mut checkpoint)
-            .unwrap();
-        let restored = manager
-            .account_setup()
-            .onboarding_snapshot(&id)
-            .unwrap()
-            .unwrap();
+        setup.save_onboarding(&mut checkpoint).unwrap();
+        let restored = setup.onboarding_snapshot(&id).unwrap().unwrap();
         assert!(
             !restored.steps[OnboardingStep::Relays.index()]
                 .actions
                 .contains(&OnboardingAction::UseRecommendedRelays)
         );
-        manager
-            .account_setup()
+        setup
             .propose_onboarding_relays(
                 &id,
                 OnboardingStep::Relays,
@@ -3798,7 +3418,7 @@ async fn inherited_roles_offer_edit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proposal_requires_route() {
     let (_dir, runtime, network, keys, id) = fixture().await;
-    let manager = runtime.accounts();
+    let setup = runtime.account_setup();
     network.events.lock().push(signed(
         &keys,
         10002,
@@ -3809,13 +3429,8 @@ async fn proposal_requires_route() {
         "",
         unix_now_seconds(),
     ));
-    let c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    let (status, findings, _) = manager
-        .account_setup()
+    let c = setup.persisted_checkpoint(&id);
+    let (status, findings, _) = setup
         .check_onboarding_step(&c, OnboardingStep::Relays)
         .await;
     assert_eq!(status, OnboardingStatus::NeedsInput);
@@ -3825,13 +3440,9 @@ async fn proposal_requires_route() {
             .any(|f| f.issue == OnboardingIssue::NoUsableRoute)
     );
     for step in [OnboardingStep::Relays, OnboardingStep::InboxRelays] {
-        let mut c = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let mut c = setup.persisted_checkpoint(&id);
         c.set(step, OnboardingStatus::NeedsInput, Vec::new());
-        manager.account_setup().save_onboarding(&mut c).unwrap();
+        setup.save_onboarding(&mut c).unwrap();
         for unsupported in [
             "ws://relay.onion",
             "wss://relay.onion",
@@ -3844,8 +3455,7 @@ async fn proposal_requires_route() {
                 (vec![unsupported.into()], Vec::new())
             };
             assert!(
-                manager
-                    .account_setup()
+                setup
                     .propose_onboarding_relays(&id, step, Some((reads, writes)))
                     .await
                     .is_err()
@@ -3866,16 +3476,14 @@ async fn proposal_requires_route() {
                 )]
             } {
                 assert!(
-                    manager
-                        .account_setup()
+                    setup
                         .propose_onboarding_relays(&id, step, Some((reads, writes)))
                         .await
                         .is_err()
                 );
             }
             assert!(
-                manager
-                    .account_setup()
+                setup
                     .onboarding_snapshot(&id)
                     .unwrap()
                     .unwrap()
@@ -3892,7 +3500,7 @@ async fn proposal_requires_route() {
 async fn partial_lookup_is_not_fresh() {
     for step in [OnboardingStep::Relays, OnboardingStep::InboxRelays] {
         let (_dir, runtime, network, keys, id) = fixture().await;
-        let manager = runtime.accounts();
+        let setup = runtime.account_setup();
         let old = signed(&keys, step.kind() as u16, vec![], "", unix_now_seconds());
         let newer = signed(
             &keys,
@@ -3903,26 +3511,20 @@ async fn partial_lookup_is_not_fresh() {
         );
         network.events.lock().push(old.clone());
         network.index_events.lock().push(newer.clone());
-        let mut c = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let mut c = setup.persisted_checkpoint(&id);
         c.options
             .discovery_relays
             .push("wss://healthy.example".into());
         c.records[step.index()] = Some(old);
         for fail_index in [true, false] {
             c.set(step, OnboardingStatus::NeedsInput, vec![]);
-            manager.account_setup().save_onboarding(&mut c).unwrap();
-            let proposal = manager
-                .account_setup()
+            setup.save_onboarding(&mut c).unwrap();
+            let proposal = setup
                 .propose_onboarding_relays(&id, step, None)
                 .await
                 .unwrap();
             network.fail_index_only.store(fail_index, Ordering::SeqCst);
-            let result = manager
-                .account_setup()
+            let result = setup
                 .approve_onboarding_repair(&id, proposal.revision)
                 .await
                 .unwrap();
@@ -3979,11 +3581,7 @@ async fn partial_lookup_is_not_fresh() {
                     .contains(&OnboardingAction::ApproveRepair)
             );
             if !fail_index {
-                let current = manager
-                    .setup_records()
-                    .onboarding_checkpoint(&id)
-                    .unwrap()
-                    .unwrap();
+                let current = setup.persisted_checkpoint(&id);
                 assert_eq!(current.records[step.index()].as_ref().unwrap().id, newer.id);
             }
         }
@@ -3995,7 +3593,7 @@ async fn partial_lookup_is_not_fresh() {
 async fn declared_lookup_is_not_fresh() {
     for step in [OnboardingStep::Relays, OnboardingStep::InboxRelays] {
         let (_dir, runtime, network, keys, id) = fixture().await;
-        let manager = runtime.accounts();
+        let setup = runtime.account_setup();
         let declaration = signed(
             &keys,
             10002,
@@ -4023,24 +3621,19 @@ async fn declared_lookup_is_not_fresh() {
         );
         network.events.lock().push(old.clone());
         network.index_events.lock().push(newer.clone());
-        let mut c = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let mut c = setup.persisted_checkpoint(&id);
         c.options.discovery_relays = vec!["wss://healthy.example".into()];
         c.records[OnboardingStep::Relays.index()] = Some(declaration);
         c.records[step.index()] = Some(old);
         for fail_index in [true, false] {
             c.set(step, OnboardingStatus::NeedsInput, vec![]);
-            manager.account_setup().save_onboarding(&mut c).unwrap();
+            setup.save_onboarding(&mut c).unwrap();
             let writes = if step == OnboardingStep::Relays {
                 vec!["wss://default.example".into()]
             } else {
                 Vec::new()
             };
-            let proposal = manager
-                .account_setup()
+            let proposal = setup
                 .propose_onboarding_relays(
                     &id,
                     step,
@@ -4049,8 +3642,7 @@ async fn declared_lookup_is_not_fresh() {
                 .await
                 .unwrap();
             network.fail_index_only.store(fail_index, Ordering::SeqCst);
-            let result = manager
-                .account_setup()
+            let result = setup
                 .approve_onboarding_repair(&id, proposal.revision)
                 .await
                 .unwrap();
@@ -4076,11 +3668,7 @@ async fn declared_lookup_is_not_fresh() {
                 OnboardingIssue::RecordChanged
             };
             assert!(state.findings.iter().any(|f| f.issue == issue));
-            let current = manager
-                .setup_records()
-                .onboarding_checkpoint(&id)
-                .unwrap()
-                .unwrap();
+            let current = setup.persisted_checkpoint(&id);
             let diagnostic = state
                 .findings
                 .iter()
@@ -4125,24 +3713,18 @@ async fn declared_lookup_is_not_fresh() {
 async fn partial_lookup_is_not_absence() {
     let (_dir, runtime, network, _keys, id) = fixture().await;
     missing_relays(&runtime, &id).await;
-    let manager = runtime.accounts();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let setup = runtime.account_setup();
+    let mut c = setup.persisted_checkpoint(&id);
     c.options
         .discovery_relays
         .push("wss://healthy.example".into());
-    manager.account_setup().save_onboarding(&mut c).unwrap();
-    let proposal = manager
-        .account_setup()
+    setup.save_onboarding(&mut c).unwrap();
+    let proposal = setup
         .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
         .await
         .unwrap();
     network.fail_index_only.store(true, Ordering::SeqCst);
-    let result = manager
-        .account_setup()
+    let result = setup
         .approve_onboarding_repair(&id, proposal.revision)
         .await
         .unwrap();
@@ -4175,18 +3757,9 @@ async fn relay_lists_published_only_on_public_indexers_are_not_missing() {
         unix_now_seconds(),
     );
     *network.public_indexer_events.lock() = vec![nip65.clone(), inbox.clone()];
-    let manager = runtime.accounts();
-    manager.account_setup().run_onboarding(&id).await.unwrap();
-    manager
-        .account_setup()
-        .continue_onboarding_without(&id, OnboardingStep::Profile)
-        .await
-        .unwrap();
-    let snapshot = manager
-        .account_setup()
-        .continue_onboarding_without(&id, OnboardingStep::Follows)
-        .await
-        .unwrap();
+    let setup = runtime.account_setup();
+    setup.run_onboarding(&id).await.unwrap();
+    let snapshot = setup.skip_profile_and_follows(&id).await;
     for (step, declaration) in [
         (OnboardingStep::Relays, nip65),
         (OnboardingStep::InboxRelays, inbox),
@@ -4199,11 +3772,7 @@ async fn relay_lists_published_only_on_public_indexers_are_not_missing() {
                 .iter()
                 .any(|finding| finding.issue == OnboardingIssue::Missing)
         );
-        let checkpoint = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let checkpoint = setup.persisted_checkpoint(&id);
         assert_eq!(checkpoint.records[step.index()], Some(declaration));
     }
     assert!(network.attempts.lock().is_empty());
@@ -4223,18 +3792,14 @@ fn fail_public_indexers(network: &Network) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_indexers_are_dialed_outside_the_inspection_cap() {
     let (_dir, runtime, network, keys, id) = fixture().await;
-    let manager = runtime.accounts();
+    let setup = runtime.account_setup();
     let indexers = crate::MarmotDeployment::white_noise().discovery_indexer_endpoints();
     // The profile exists only on the indexers.
     network
         .public_indexer_events
         .lock()
         .push(signed(&keys, 0, vec![], "{}", unix_now_seconds()));
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut c = setup.persisted_checkpoint(&id);
     for (host, declared) in [(15, 1), (2, 10), (16, 1)] {
         c.options.discovery_relays = (0..host)
             .map(|n| format!("wss://host{n}.example"))
@@ -4252,10 +3817,7 @@ async fn public_indexers_are_dialed_outside_the_inspection_cap() {
             "",
             unix_now_seconds(),
         ));
-        let sources = manager
-            .account_setup()
-            .onboarding_sources(&c, OnboardingStep::Profile)
-            .await;
+        let sources = setup.onboarding_sources(&c, OnboardingStep::Profile).await;
         assert_eq!(sources[..host], c.options.discovery_relays[..]);
         assert_eq!(sources[host..host + declared], declared_relays[..]);
         assert!(
@@ -4265,8 +3827,7 @@ async fn public_indexers_are_dialed_outside_the_inspection_cap() {
                 .eq(indexers.iter().map(|indexer| indexer.0.as_str()))
         );
         network.inspected_endpoints.lock().clear();
-        let (status, findings, observed) = manager
-            .account_setup()
+        let (status, findings, observed) = setup
             .check_onboarding_step(&c, OnboardingStep::Profile)
             .await;
         assert_eq!(status, OnboardingStatus::Passed, "{host}+{declared}");
@@ -4297,7 +3858,7 @@ async fn public_indexers_are_dialed_outside_the_inspection_cap() {
 async fn unanswered_public_indexer_blocks_repair_approval() {
     for step in [OnboardingStep::Relays, OnboardingStep::InboxRelays] {
         let (_dir, runtime, network, keys, id) = fixture().await;
-        let manager = runtime.accounts();
+        let setup = runtime.account_setup();
         let old = signed(&keys, step.kind() as u16, vec![], "", unix_now_seconds());
         let newer = signed(
             &keys,
@@ -4308,24 +3869,18 @@ async fn unanswered_public_indexer_blocks_repair_approval() {
         );
         network.events.lock().push(old.clone());
         network.public_indexer_events.lock().push(newer);
-        let mut c = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let mut c = setup.persisted_checkpoint(&id);
         c.records[step.index()] = Some(old);
         c.set(step, OnboardingStatus::NeedsInput, vec![]);
-        manager.account_setup().save_onboarding(&mut c).unwrap();
-        let proposal = manager
-            .account_setup()
+        setup.save_onboarding(&mut c).unwrap();
+        let proposal = setup
             .propose_onboarding_relays(&id, step, None)
             .await
             .unwrap();
         // The host's relays answer with the proposal's record while every
         // indexer, which holds a newer one, times out.
         fail_public_indexers(&network);
-        let result = manager
-            .account_setup()
+        let result = setup
             .approve_onboarding_repair(&id, proposal.revision)
             .await
             .unwrap();
@@ -4347,24 +3902,14 @@ async fn unanswered_public_indexer_blocks_repair_approval() {
 async fn explicit_discovery_relays_bypass_unreachable_public_indexers() {
     let (_dir, runtime, network, _keys, id) = fixture().await;
     fail_public_indexers(&network);
-    let manager = runtime.accounts();
-    manager.account_setup().run_onboarding(&id).await.unwrap();
-    manager
-        .account_setup()
-        .continue_onboarding_without(&id, OnboardingStep::Profile)
-        .await
-        .unwrap();
-    let blocked = manager
-        .account_setup()
-        .continue_onboarding_without(&id, OnboardingStep::Follows)
-        .await
-        .unwrap();
+    let setup = runtime.account_setup();
+    setup.run_onboarding(&id).await.unwrap();
+    let blocked = setup.skip_profile_and_follows(&id).await;
     assert_eq!(
         blocked.steps[OnboardingStep::Relays.index()].status,
         OnboardingStatus::RetryableFailure
     );
-    let snapshot = manager
-        .account_setup()
+    let snapshot = setup
         .set_onboarding_discovery_relays(&id, vec!["wss://index.example".into()])
         .await
         .unwrap();
@@ -4497,14 +4042,7 @@ async fn inbox_step(
     *network.events.lock() = events;
     let setup = runtime.account_setup();
     setup.run_onboarding(id).await.unwrap();
-    setup
-        .continue_onboarding_without(id, OnboardingStep::Profile)
-        .await
-        .unwrap();
-    let snapshot = setup
-        .continue_onboarding_without(id, OnboardingStep::Follows)
-        .await
-        .unwrap();
+    let snapshot = setup.skip_profile_and_follows(id).await;
     assert_eq!(
         snapshot.steps[OnboardingStep::Relays.index()].status,
         OnboardingStatus::Passed
@@ -4801,12 +4339,7 @@ async fn an_older_copy_never_displaces_an_inconclusive_proposals_record() {
             .iter()
             .any(|f| f.issue == OnboardingIssue::RecordChanged)
     );
-    let checkpoint = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let checkpoint = runtime.account_setup().persisted_checkpoint(&id);
     assert_eq!(
         checkpoint.records[OnboardingStep::InboxRelays.index()]
             .as_ref()
@@ -4871,14 +4404,7 @@ async fn an_unanswered_lookup_offers_no_relay_edit() {
         }
         let setup = runtime.account_setup();
         setup.run_onboarding(&id).await.unwrap();
-        setup
-            .continue_onboarding_without(&id, OnboardingStep::Profile)
-            .await
-            .unwrap();
-        let snapshot = setup
-            .continue_onboarding_without(&id, OnboardingStep::Follows)
-            .await
-            .unwrap();
+        let snapshot = setup.skip_profile_and_follows(&id).await;
         let state = &snapshot.steps[OnboardingStep::Relays.index()];
         assert_eq!(state.status, OnboardingStatus::RetryableFailure);
         assert!(
@@ -4908,12 +4434,7 @@ async fn an_unanswered_lookup_offers_no_relay_edit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repairs_publish_to_host_and_declared_relays_never_to_indexers() {
     let (dir, first, network, _keys, id) = fixture().await;
-    missing_relays(&first, &id).await;
-    let proposal = first
-        .account_setup()
-        .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
-        .await
-        .unwrap();
+    let proposal = propose_missing_relays(&first, &id).await;
     // The approval searches the indexers; the repair is not sent to them.
     network.zero_acks.store(true, Ordering::SeqCst);
     first
@@ -4924,16 +4445,10 @@ async fn repairs_publish_to_host_and_declared_relays_never_to_indexers() {
     first.shutdown_and_close().await.unwrap();
     // A retry of the signed repair after restart publishes the same way.
     let second = runtime(dir.path(), network.clone());
-    let mut c = second
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut c = second.account_setup().persisted_checkpoint(&id);
     network.zero_acks.store(false, Ordering::SeqCst);
     assert!(
         second
-            .accounts()
             .account_setup()
             .publish_onboarding_repair(&mut c)
             .await
@@ -5007,16 +4522,7 @@ async fn failed_discovery_never_authorizes_default_replacement() {
     network.fail_reads.store(true, Ordering::SeqCst);
     let result = runtime.account_setup().run_onboarding(&id).await.unwrap();
     assert_eq!(result.steps[0].status, OnboardingStatus::RetryableFailure);
-    runtime
-        .account_setup()
-        .continue_onboarding_without(&id, OnboardingStep::Profile)
-        .await
-        .unwrap();
-    let result = runtime
-        .account_setup()
-        .continue_onboarding_without(&id, OnboardingStep::Follows)
-        .await
-        .unwrap();
+    let result = runtime.account_setup().skip_profile_and_follows(&id).await;
     assert_eq!(result.steps[2].status, OnboardingStatus::RetryableFailure);
     assert!(
         runtime
@@ -5092,12 +4598,7 @@ async fn future_dated_record_is_inconclusive_and_cannot_be_repaired_automaticall
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zero_ack_repair_survives_restart_and_retries_exact_signed_bytes() {
     let (dir, first, network, _keys, id) = fixture().await;
-    missing_relays(&first, &id).await;
-    let proposal = first
-        .account_setup()
-        .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
-        .await
-        .unwrap();
+    let proposal = propose_missing_relays(&first, &id).await;
     network.zero_acks.store(true, Ordering::SeqCst);
     let result = first
         .account_setup()
@@ -5116,18 +4617,12 @@ async fn zero_ack_repair_survives_restart_and_retries_exact_signed_bytes() {
     assert!(expected.sig.is_some());
     first.shutdown_and_close().await.unwrap();
     let second = runtime(dir.path(), network.clone());
-    let mut c = second
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut c = second.account_setup().persisted_checkpoint(&id);
     assert!(c.approved);
     assert_eq!(c.signed_repair, Some(expected.clone()));
     network.zero_acks.store(false, Ordering::SeqCst);
     assert!(
         second
-            .accounts()
             .account_setup()
             .publish_onboarding_repair(&mut c)
             .await
@@ -5143,12 +4638,7 @@ async fn zero_ack_repair_survives_restart_and_retries_exact_signed_bytes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_publication_retains_approval_and_signed_bytes() {
     let (_dir, runtime, network, _keys, id) = fixture().await;
-    missing_relays(&runtime, &id).await;
-    let proposal = runtime
-        .account_setup()
-        .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
-        .await
-        .unwrap();
+    let proposal = propose_missing_relays(&runtime, &id).await;
     network.block_publish.store(true, Ordering::SeqCst);
     let manager = runtime.accounts();
     let account = id.clone();
@@ -5161,12 +4651,7 @@ async fn cancelled_publication_retains_approval_and_signed_bytes() {
     network.publishing.notified().await;
     task.abort();
     let _ = task.await;
-    let c = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let c = runtime.account_setup().persisted_checkpoint(&id);
     assert!(c.approved);
     assert_eq!(c.signed_repair, Some(network.attempts.lock()[0].clone()));
     assert!(
@@ -5181,12 +4666,7 @@ async fn cancelled_publication_retains_approval_and_signed_bytes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn optional_repairs_preserve_unknown_profile_fields_and_follow_tag_metadata() {
     let (_dir, runtime, _network, keys, id) = fixture().await;
-    let mut c = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut c = runtime.account_setup().persisted_checkpoint(&id);
     c.records[0] = Some(signed(
         &keys,
         0,
@@ -5245,11 +4725,7 @@ async fn optional_repairs_preserve_unknown_profile_fields_and_follow_tag_metadat
 async fn corrupt_or_future_checkpoint_fails_closed() {
     let (_dir, runtime, _network, _keys, id) = fixture().await;
     let manager = runtime.accounts();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut c = manager.account_setup().persisted_checkpoint(&id);
     c.version += 1;
     manager
         .app
@@ -5308,11 +4784,7 @@ async fn interactive_import_without_detailed_checkpoint_remains_gated() {
 async fn completed_checkpoint_resumes_interrupted_journal_cleanup() {
     let (_directory, runtime, _network, _keys, id) = fixture().await;
     let manager = runtime.accounts();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut c = manager.account_setup().persisted_checkpoint(&id);
     for step in [
         OnboardingStep::Profile,
         OnboardingStep::Follows,
@@ -5364,12 +4836,7 @@ async fn completed_checkpoint_resumes_interrupted_journal_cleanup() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn profile_url_validation_and_explicit_clear_preserve_unrelated_fields() {
     let (_directory, runtime, _network, keys, id) = fixture().await;
-    let mut c = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut c = runtime.account_setup().persisted_checkpoint(&id);
     let record = signed(
         &keys,
         0,
@@ -5450,12 +4917,8 @@ async fn profile_url_validation_and_explicit_clear_preserve_unrelated_fields() {
 async fn single_device_notice_distinguishes_empty_failed_and_invalid_discovery_without_publishing()
 {
     let (_directory, runtime, network, keys, id) = fixture().await;
-    let manager = runtime.accounts();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let setup = runtime.account_setup();
+    let mut c = setup.persisted_checkpoint(&id);
     let assert_no_capability_claim = |checkpoint: &OnboardingCheckpoint| {
         assert!(
             checkpoint.snapshot.steps[OnboardingStep::SingleDevice.index()]
@@ -5464,11 +4927,7 @@ async fn single_device_notice_distinguishes_empty_failed_and_invalid_discovery_w
                 .all(|finding| finding.issue != OnboardingIssue::MultiDeviceUnsupported)
         );
     };
-    manager
-        .account_setup()
-        .check_onboarding_single_device(&mut c)
-        .await
-        .unwrap();
+    setup.check_onboarding_single_device(&mut c).await.unwrap();
     let notice = c.snapshot.single_device_notice.as_ref().unwrap();
     assert_eq!(notice.discovery, OnboardingDeviceDiscovery::NoneFound);
     assert!(notice.discovery_complete);
@@ -5483,11 +4942,7 @@ async fn single_device_notice_distinguishes_empty_failed_and_invalid_discovery_w
             .contains(&OnboardingAction::CancelOnboarding)
     );
     network.fail_reads.store(true, Ordering::SeqCst);
-    manager
-        .account_setup()
-        .check_onboarding_single_device(&mut c)
-        .await
-        .unwrap();
+    setup.check_onboarding_single_device(&mut c).await.unwrap();
     let notice = c.snapshot.single_device_notice.as_ref().unwrap();
     assert_eq!(notice.discovery, OnboardingDeviceDiscovery::Unknown);
     assert!(!notice.discovery_complete);
@@ -5500,11 +4955,7 @@ async fn single_device_notice_distinguishes_empty_failed_and_invalid_discovery_w
         "malformed",
         unix_now_seconds(),
     ));
-    manager
-        .account_setup()
-        .check_onboarding_single_device(&mut c)
-        .await
-        .unwrap();
+    setup.check_onboarding_single_device(&mut c).await.unwrap();
     assert_eq!(
         c.snapshot.single_device_notice.as_ref().unwrap().discovery,
         OnboardingDeviceDiscovery::OtherInstallationPossible
@@ -5516,7 +4967,7 @@ async fn single_device_notice_distinguishes_empty_failed_and_invalid_discovery_w
             .any(|f| f.issue == OnboardingIssue::Malformed)
     );
     assert_no_capability_claim(&c);
-    manager.account_setup().save_onboarding(&mut c).unwrap();
+    setup.save_onboarding(&mut c).unwrap();
     for finding in &c.snapshot.steps[OnboardingStep::SingleDevice.index()].findings {
         assert_eq!(finding.observed_revision, Some(c.snapshot.revision));
     }
@@ -5528,11 +4979,7 @@ async fn single_device_notice_distinguishes_empty_failed_and_invalid_discovery_w
         "ignored",
         unix_now_seconds() + 600,
     ));
-    manager
-        .account_setup()
-        .check_onboarding_single_device(&mut c)
-        .await
-        .unwrap();
+    setup.check_onboarding_single_device(&mut c).await.unwrap();
     assert_eq!(
         c.snapshot.single_device_notice.as_ref().unwrap().discovery,
         OnboardingDeviceDiscovery::OtherInstallationPossible
@@ -5553,11 +5000,7 @@ async fn pre_notice_checkpoint_upgrade_gates_incomplete_publication_and_preserve
  {
     let (_directory, runtime, _network, _keys, id) = fixture().await;
     let manager = runtime.accounts();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut c = manager.account_setup().persisted_checkpoint(&id);
     c.version = 1;
     c.snapshot.steps.remove(4);
     c.records.remove(4);
@@ -5570,11 +5013,7 @@ async fn pre_notice_checkpoint_upgrade_gates_incomplete_publication_and_preserve
         .account_home()
         .set_account_onboarding(&id, &serde_json::to_vec(&c).unwrap())
         .unwrap();
-    let upgraded = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let upgraded = manager.account_setup().persisted_checkpoint(&id);
     assert_eq!(upgraded.version, ONBOARDING_VERSION);
     assert_eq!(
         upgraded.snapshot.steps[4].step,
@@ -5624,12 +5063,7 @@ fn repair_archive_bytes(root: &std::path::Path, id: &str) -> Vec<Vec<u8>> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approved_repair_cancellation_preserves_evidence_and_requires_fresh_approval() {
     let (dir, first, network, keys, id) = fixture().await;
-    missing_relays(&first, &id).await;
-    let proposal = first
-        .account_setup()
-        .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
-        .await
-        .unwrap();
+    let proposal = propose_missing_relays(&first, &id).await;
     network.zero_acks.store(true, Ordering::SeqCst);
     first
         .account_setup()
@@ -5660,10 +5094,7 @@ async fn approved_repair_cancellation_preserves_evidence_and_requires_fresh_appr
     let reopened = runtime(dir.path(), network.clone());
     let resumed = reopened
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            options(),
-        )
+        .begin_with_keys(&keys, options())
         .await
         .unwrap();
     assert!(!resumed.ready && !resumed.cancellation_pending);
@@ -5673,11 +5104,8 @@ async fn approved_repair_cancellation_preserves_evidence_and_requires_fresh_appr
     assert_eq!(network.attempts.lock().len(), 1);
     assert!(
         reopened
-            .accounts()
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap()
+            .account_setup()
+            .persisted_checkpoint(&id)
             .signed_repair
             .is_none()
     );
@@ -5688,41 +5116,15 @@ async fn approved_repair_cancellation_preserves_evidence_and_requires_fresh_appr
 async fn ready_onboarding_can_be_cancelled_before_open_chats() {
     let (_dir, runtime, _network, _keys, id) = fixture().await;
     let manager = runtime.accounts();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    for step in c.snapshot.steps.clone() {
-        c.set(step.step, OnboardingStatus::Passed, vec![]);
-    }
-    manager.account_setup().save_onboarding(&mut c).unwrap();
-    assert!(
-        manager
-            .account_setup()
-            .onboarding_snapshot(&id)
-            .unwrap()
-            .unwrap()
-            .ready
-    );
-    manager
-        .account_setup()
-        .cancel_onboarding(&id)
-        .await
-        .unwrap();
-    manager
-        .account_setup()
-        .cancel_onboarding(&id)
-        .await
-        .unwrap();
+    let setup = manager.account_setup();
+    let mut c = setup.persisted_checkpoint(&id);
+    mark_ready(&mut c);
+    setup.save_onboarding(&mut c).unwrap();
+    assert!(setup.onboarding_snapshot(&id).unwrap().unwrap().ready);
+    setup.cancel_onboarding(&id).await.unwrap();
+    setup.cancel_onboarding(&id).await.unwrap();
     assert!(manager.resolve(&id).unwrap().signed_out);
-    assert!(
-        manager
-            .account_setup()
-            .onboarding_snapshot(&id)
-            .unwrap()
-            .is_none()
-    );
+    assert!(setup.onboarding_snapshot(&id).unwrap().is_none());
     assert!(!manager.managed_accounts().unwrap()[0].running);
     runtime.shutdown_and_close().await.unwrap();
 }
@@ -5752,11 +5154,7 @@ async fn committed_removal_drops_the_update_channel_and_a_failed_one_keeps_it() 
     assert!(manager.remove_account(&id).await.is_err());
     assert!(manager.resolve(&id).is_ok());
     assert!(has_channel());
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut c = manager.account_setup().persisted_checkpoint(&id);
     manager.account_setup().save_onboarding(&mut c).unwrap();
     assert_eq!(
         subscription.recv().await.unwrap().revision,
@@ -5772,12 +5170,7 @@ async fn committed_removal_drops_the_update_channel_and_a_failed_one_keeps_it() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn successive_cancellations_replace_latest_even_if_publication_is_uncertain() {
     let (dir, runtime, network, keys, id) = fixture().await;
-    missing_relays(&runtime, &id).await;
-    let first = runtime
-        .account_setup()
-        .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
-        .await
-        .unwrap();
+    let first = propose_missing_relays(&runtime, &id).await;
     network.zero_acks.store(true, Ordering::SeqCst);
     runtime
         .account_setup()
@@ -5793,18 +5186,10 @@ async fn successive_cancellations_replace_latest_even_if_publication_is_uncertai
     assert_eq!(after_first.len(), 1);
     runtime
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            options(),
-        )
+        .begin_with_keys(&keys, options())
         .await
         .unwrap();
-    missing_relays(&runtime, &id).await;
-    let second = runtime
-        .account_setup()
-        .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
-        .await
-        .unwrap();
+    let second = propose_missing_relays(&runtime, &id).await;
     runtime
         .account_setup()
         .approve_onboarding_repair(&id, second.revision)
@@ -5820,10 +5205,7 @@ async fn successive_cancellations_replace_latest_even_if_publication_is_uncertai
     assert_ne!(latest, after_first);
     runtime
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            options(),
-        )
+        .begin_with_keys(&keys, options())
         .await
         .unwrap();
     runtime
@@ -5840,12 +5222,7 @@ async fn successive_cancellations_replace_latest_even_if_publication_is_uncertai
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_during_blocked_publish_does_not_start_another_send() {
     let (_dir, runtime, network, _keys, id) = fixture().await;
-    missing_relays(&runtime, &id).await;
-    let proposal = runtime
-        .account_setup()
-        .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
-        .await
-        .unwrap();
+    let proposal = propose_missing_relays(&runtime, &id).await;
     network.block_publish.store(true, Ordering::SeqCst);
     let manager = runtime.accounts();
     let account = id.clone();
@@ -5882,39 +5259,13 @@ async fn cancel_during_blocked_publish_does_not_start_another_send() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_cancellation_blocks_begin_until_cleanup_finishes() {
     let (_dir, runtime, _network, keys, id) = fixture().await;
-    let manager = runtime.accounts();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let setup = runtime.account_setup();
+    let mut c = setup.persisted_checkpoint(&id);
     c.snapshot.cancellation_pending = true;
-    manager.account_setup().save_onboarding(&mut c).unwrap();
-    assert!(
-        manager
-            .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                options(),
-            )
-            .await
-            .is_err()
-    );
-    manager
-        .account_setup()
-        .cancel_onboarding(&id)
-        .await
-        .unwrap();
-    assert!(
-        manager
-            .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                options(),
-            )
-            .await
-            .is_ok()
-    );
+    setup.save_onboarding(&mut c).unwrap();
+    assert!(setup.begin_with_keys(&keys, options()).await.is_err());
+    setup.cancel_onboarding(&id).await.unwrap();
+    assert!(setup.begin_with_keys(&keys, options()).await.is_ok());
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -5972,31 +5323,10 @@ async fn approve_blocked_repair(
                 .await
                 .unwrap()
         }
-        OnboardingStep::Relays => {
-            missing_relays(runtime, id).await;
-            manager
-                .account_setup()
-                .propose_onboarding_relays(id, OnboardingStep::Relays, None)
-                .await
-                .unwrap()
-        }
+        OnboardingStep::Relays => propose_missing_relays(runtime, id).await,
         OnboardingStep::InboxRelays => {
             missing_relays(runtime, id).await;
-            let mut checkpoint = manager
-                .setup_records()
-                .onboarding_checkpoint(id)
-                .unwrap()
-                .unwrap();
-            checkpoint.set(OnboardingStep::Relays, OnboardingStatus::Passed, vec![]);
-            checkpoint.set(
-                OnboardingStep::InboxRelays,
-                OnboardingStatus::NeedsInput,
-                vec![finding(OnboardingIssue::Missing)],
-            );
-            manager
-                .account_setup()
-                .save_onboarding(&mut checkpoint)
-                .unwrap();
+            manager.account_setup().save_missing_inbox(id);
             manager
                 .account_setup()
                 .propose_onboarding_relays(id, OnboardingStep::InboxRelays, None)
@@ -6041,10 +5371,7 @@ async fn assert_cancelled_and_fresh(
     assert_eq!(network.attempts.lock().len(), previous_sends);
     let resumed = manager
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            options(),
-        )
+        .begin_with_keys(keys, options())
         .await
         .unwrap();
     assert!(!resumed.ready && !resumed.cancellation_pending && resumed.proposal.is_none());
@@ -6097,28 +5424,15 @@ async fn late_publish_does_not_overwrite_a_newer_attempt() {
     let first: OnboardingCheckpoint = serde_json::from_slice(&first_attempt).unwrap();
     runtime
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            options(),
-        )
+        .begin_with_keys(&keys, options())
         .await
         .unwrap();
-    let newer = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let newer = runtime.account_setup().persisted_checkpoint(&id);
     assert_ne!(newer.attempt_start_revision, first.attempt_start_revision);
     network.block_publish.store(false, Ordering::SeqCst);
     network.release_publish.notify_waiters();
     let _ = task.await.unwrap();
-    let after = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let after = runtime.account_setup().persisted_checkpoint(&id);
     assert_eq!(after.attempt_start_revision, newer.attempt_start_revision);
     assert!(!after.approved && after.signed_repair.is_none());
     runtime.shutdown_and_close().await.unwrap();
@@ -6137,10 +5451,7 @@ async fn cancel_during_blocked_publish_releases_begin_without_aborting_caller() 
     let signed = network.attempts.lock()[0].clone();
     tokio::time::timeout(
         Duration::from_secs(2),
-        runtime.account_setup().begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            options(),
-        ),
+        runtime.account_setup().begin_with_keys(&keys, options()),
     )
     .await
     .unwrap()
@@ -6297,11 +5608,7 @@ async fn repair_signature_timeout_preserves_approval_for_retry_after_reconnect()
         .begin_external_signer_onboarding(id.clone(), signer.clone(), options())
         .await
         .unwrap();
-    missing_relays(&runtime, &id).await;
-    let preview = setup
-        .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
-        .await
-        .unwrap();
+    let preview = propose_missing_relays(&runtime, &id).await;
     let snapshot = timeout(
         REPAIR_SIGN_WAIT + Duration::from_secs(1),
         setup.approve_onboarding_repair(&id, preview.revision),
@@ -6319,12 +5626,7 @@ async fn repair_signature_timeout_preserves_approval_for_retry_after_reconnect()
     assert!(finding.actions.contains(&OnboardingAction::ReconnectSigner));
     assert!(finding.actions.contains(&OnboardingAction::Retry));
     assert_eq!(finding.observed_revision, Some(snapshot.revision));
-    let checkpoint = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let checkpoint = runtime.account_setup().persisted_checkpoint(&id);
     assert!(checkpoint.approved);
     assert!(checkpoint.signed_repair.is_none());
     assert!(network.attempts.lock().is_empty());
@@ -6637,12 +5939,7 @@ async fn cancel_during_blocked_signer_allows_fresh_external_begin() {
         )
         .await
         .unwrap();
-    missing_relays(&runtime, &id).await;
-    let proposal = runtime
-        .account_setup()
-        .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
-        .await
-        .unwrap();
+    let proposal = propose_missing_relays(&runtime, &id).await;
     block.store(true, Ordering::SeqCst);
     let task = tokio::spawn({
         let manager = runtime.accounts();
@@ -6684,21 +5981,7 @@ async fn cancel_during_blocked_signer_allows_fresh_external_begin() {
 async fn cancel_between_liveness_and_activation_keeps_account_signed_out() {
     let (_dir, runtime, network, _keys, id) = fixture().await;
     let manager = runtime.accounts();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    for step in [
-        OnboardingStep::Profile,
-        OnboardingStep::Follows,
-        OnboardingStep::Relays,
-        OnboardingStep::InboxRelays,
-        OnboardingStep::SingleDevice,
-    ] {
-        c.set(step, OnboardingStatus::Passed, vec![]);
-    }
-    manager.account_setup().save_onboarding(&mut c).unwrap();
+    save_key_package_prerequisites(manager.account_setup(), &id);
     let hold = manager.account_setup().install_onboarding_activation_hold();
     let task = tokio::spawn({
         let manager = manager.clone();
@@ -6731,12 +6014,7 @@ async fn cancel_between_liveness_and_activation_keeps_account_signed_out() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_between_liveness_and_publish_admission_does_not_send() {
     let (_dir, runtime, network, _keys, id) = fixture().await;
-    missing_relays(&runtime, &id).await;
-    let proposal = runtime
-        .account_setup()
-        .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
-        .await
-        .unwrap();
+    let proposal = propose_missing_relays(&runtime, &id).await;
     let hold = runtime
         .accounts()
         .account_setup()
@@ -6873,6 +6151,32 @@ fn omit_attempt_generation(mut value: serde_json::Value) -> serde_json::Value {
     value
 }
 
+fn save_key_package_prerequisites(setup: AccountSetup<'_>, id: &str) {
+    let mut c = setup.persisted_checkpoint(id);
+    for step in [
+        OnboardingStep::Profile,
+        OnboardingStep::Follows,
+        OnboardingStep::Relays,
+        OnboardingStep::InboxRelays,
+        OnboardingStep::SingleDevice,
+    ] {
+        c.set(step, OnboardingStatus::Passed, vec![]);
+    }
+    setup.save_onboarding(&mut c).unwrap();
+}
+
+fn save_ready_for_cleanup(manager: &AccountManager, id: &str, context: &[u8]) {
+    let setup = manager.account_setup();
+    let mut c = setup.persisted_checkpoint(id);
+    mark_ready(&mut c);
+    c.setup_cleanup_pending = true;
+    let home = manager.app.account_home();
+    home.set_account_setup_phase(id, AccountSetupPhase::KeyPackagePublicationConfirmed)
+        .unwrap();
+    home.set_account_setup_context(id, context).unwrap();
+    setup.save_onboarding(&mut c).unwrap();
+}
+
 fn mark_ready(c: &mut OnboardingCheckpoint) {
     for step in c.snapshot.steps.clone() {
         c.set(step.step, OnboardingStatus::Passed, vec![]);
@@ -6883,29 +6187,8 @@ fn mark_ready(c: &mut OnboardingCheckpoint) {
 async fn stale_ready_cleanup_after_cancel_retains_setup_journal() {
     let (_dir, runtime, _network, _keys, id) = fixture().await;
     let manager = runtime.accounts();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    mark_ready(&mut c);
-    c.setup_cleanup_pending = true;
-    manager
-        .app
-        .account_home()
-        .set_account_setup_phase(&id, AccountSetupPhase::KeyPackagePublicationConfirmed)
-        .unwrap();
-    manager
-        .app
-        .account_home()
-        .set_account_setup_context(&id, b"retained-setup")
-        .unwrap();
-    manager.account_setup().save_onboarding(&mut c).unwrap();
-    let stale = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    save_ready_for_cleanup(&manager, &id, b"retained-setup");
+    let stale = manager.account_setup().persisted_checkpoint(&id);
     manager
         .account_setup()
         .cancel_onboarding(&id)
@@ -6984,24 +6267,7 @@ async fn stale_ready_cleanup_after_cancel_retains_setup_journal() {
 async fn cancel_during_ready_cleanup_hold_retains_setup() {
     let (_dir, runtime, _network, _keys, id) = fixture().await;
     let manager = runtime.accounts();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    mark_ready(&mut c);
-    c.setup_cleanup_pending = true;
-    manager
-        .app
-        .account_home()
-        .set_account_setup_phase(&id, AccountSetupPhase::KeyPackagePublicationConfirmed)
-        .unwrap();
-    manager
-        .app
-        .account_home()
-        .set_account_setup_context(&id, b"cleanup-hold")
-        .unwrap();
-    manager.account_setup().save_onboarding(&mut c).unwrap();
+    save_ready_for_cleanup(&manager, &id, b"cleanup-hold");
     let hold = manager
         .account_setup()
         .install_onboarding_setup_cleanup_hold();
@@ -7040,44 +6306,17 @@ async fn cancel_during_ready_cleanup_hold_retains_setup() {
 async fn stale_key_package_setup_after_cancel_does_not_mutate_setup() {
     let (_dir, runtime, _network, _keys, id) = fixture().await;
     let manager = runtime.accounts();
+    let setup = manager.account_setup();
     let before = manager
         .app
         .account_home()
         .account_setup_state(&id)
         .unwrap()
         .unwrap();
-    let mut stale = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    for step in [
-        OnboardingStep::Profile,
-        OnboardingStep::Follows,
-        OnboardingStep::Relays,
-        OnboardingStep::InboxRelays,
-        OnboardingStep::SingleDevice,
-    ] {
-        stale.set(step, OnboardingStatus::Passed, vec![]);
-    }
-    manager.account_setup().save_onboarding(&mut stale).unwrap();
-    let mut stale = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    manager
-        .account_setup()
-        .cancel_onboarding(&id)
-        .await
-        .unwrap();
-    assert!(
-        manager
-            .account_setup()
-            .run_captured_onboarding(&mut stale)
-            .await
-            .is_err()
-    );
+    save_key_package_prerequisites(setup, &id);
+    let mut stale = setup.persisted_checkpoint(&id);
+    setup.cancel_onboarding(&id).await.unwrap();
+    assert!(setup.run_captured_onboarding(&mut stale).await.is_err());
     let after = manager
         .app
         .account_home()
@@ -7107,11 +6346,7 @@ fn write_legacy_checkpoint(
 async fn pre_generation_checkpoints_resume_retry_and_cancel_without_replay() {
     let (dir, runtime, network, keys, id) = fixture().await;
     let manager = runtime.accounts();
-    let pending = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let pending = manager.account_setup().persisted_checkpoint(&id);
     write_legacy_checkpoint(dir.path(), &id, serde_json::to_value(&pending).unwrap(), 2);
     let discovered = manager.account_setup().run_onboarding(&id).await.unwrap();
     assert_ne!(
@@ -7129,12 +6364,7 @@ async fn pre_generation_checkpoints_resume_retry_and_cancel_without_replay() {
             .status,
         OnboardingStatus::Pending
     );
-    missing_relays(&runtime, &id).await;
-    let proposal = manager
-        .account_setup()
-        .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
-        .await
-        .unwrap();
+    let proposal = propose_missing_relays(&runtime, &id).await;
     network.zero_acks.store(true, Ordering::SeqCst);
     manager
         .account_setup()
@@ -7142,11 +6372,7 @@ async fn pre_generation_checkpoints_resume_retry_and_cancel_without_replay() {
         .await
         .unwrap();
     let signed = network.attempts.lock()[0].clone();
-    let approved = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let approved = manager.account_setup().persisted_checkpoint(&id);
     assert!(approved.approved && approved.signed_repair == Some(signed.clone()));
     for version in [2_u32, 1] {
         write_legacy_checkpoint(
@@ -7155,11 +6381,7 @@ async fn pre_generation_checkpoints_resume_retry_and_cancel_without_replay() {
             serde_json::to_value(&approved).unwrap(),
             version,
         );
-        let loaded = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let loaded = manager.account_setup().persisted_checkpoint(&id);
         assert_eq!(loaded.attempt_start_revision, 0);
         let retried = manager
             .account_setup()
@@ -7177,10 +6399,8 @@ async fn pre_generation_checkpoints_resume_retry_and_cancel_without_replay() {
     write_legacy_checkpoint(dir.path(), &id, serde_json::to_value(&approved).unwrap(), 2);
     assert_eq!(
         manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap()
+            .account_setup()
+            .persisted_checkpoint(&id)
             .attempt_start_revision,
         0
     );
@@ -7206,17 +6426,10 @@ async fn pre_generation_checkpoints_resume_retry_and_cancel_without_replay() {
     .unwrap();
     let restarted = manager
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            options(),
-        )
+        .begin_with_keys(&keys, options())
         .await
         .unwrap();
-    let fresh = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let fresh = manager.account_setup().persisted_checkpoint(&id);
     assert_ne!(fresh.attempt_start_revision, 0);
     assert_ne!(
         fresh.attempt_start_revision,
@@ -7291,10 +6504,7 @@ async fn dropped_cancel_after_reaper_finishes_still_cleans_up_and_restarts() {
     assert!(manager.resolve(&id).unwrap().signed_out);
     let restarted = manager
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            options(),
-        )
+        .begin_with_keys(&keys, options())
         .await
         .unwrap();
     assert!(!restarted.ready && !restarted.cancellation_pending);
@@ -7397,10 +6607,7 @@ async fn dropped_reconcile_reap_completes_with_zero_receivers_then_restarts() {
     assert!(manager.resolve(&id).unwrap().signed_out);
     let restarted = manager
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            options(),
-        )
+        .begin_with_keys(&keys, options())
         .await
         .unwrap();
     assert!(!restarted.ready && !restarted.cancellation_pending);
@@ -7445,20 +6652,7 @@ async fn timed_out_reap_waiter_retains_completion_through_shutdown() {
 async fn shutdown_reaps_late_onboarding_worker_after_reconcile_is_dropped() {
     let (_dir, runtime, _network, _keys, id) = fixture().await;
     let manager = runtime.accounts();
-    let mut checkpoint = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    checkpoint.set(
-        OnboardingStep::KeyPackage,
-        OnboardingStatus::Checking,
-        vec![],
-    );
-    manager
-        .account_setup()
-        .save_onboarding(&mut checkpoint)
-        .unwrap();
+    let mut checkpoint = manager.account_setup().save_key_package_check(&id);
     manager.reconcile().await.unwrap();
     assert!(manager.onboarding_worker_tracked(&id).await);
     checkpoint.snapshot.cancellation_pending = true;
@@ -7543,68 +6737,37 @@ fn write_cancelled_checkpoint(dir: &std::path::Path, id: &str, value: serde_json
     std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
 }
 
+fn archive_cancelled_checkpoint(manager: &AccountManager, id: &str) -> OnboardingCheckpoint {
+    let setup = manager.account_setup();
+    let mut c = setup.persisted_checkpoint(id);
+    c.snapshot.cancellation_pending = true;
+    setup.save_onboarding(&mut c).unwrap();
+    let home = manager.app.account_home();
+    home.set_account_signed_out(id, true).unwrap();
+    home.archive_account_onboarding(id).unwrap();
+    c
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_checkpoint_validation_rejects_malformed_archives() {
     let (dir, runtime, _network, keys, id) = fixture().await;
     let manager = runtime.accounts();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    c.snapshot.cancellation_pending = true;
-    manager.account_setup().save_onboarding(&mut c).unwrap();
-    manager
-        .app
-        .account_home()
-        .set_account_signed_out(&id, true)
-        .unwrap();
-    manager
-        .app
-        .account_home()
-        .archive_account_onboarding(&id)
-        .unwrap();
+    let setup = manager.account_setup();
+    let c = archive_cancelled_checkpoint(&manager, &id);
     let mut unsupported = serde_json::to_value(&c).unwrap();
     unsupported["version"] = serde_json::json!(999);
     write_cancelled_checkpoint(dir.path(), &id, unsupported);
-    assert!(
-        manager
-            .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                options(),
-            )
-            .await
-            .is_err()
-    );
+    assert!(setup.begin_with_keys(&keys, options()).await.is_err());
     assert!(manager.resolve(&id).unwrap().signed_out);
     let mut empty = serde_json::to_value(&c).unwrap();
     empty["snapshot"]["steps"] = serde_json::json!([]);
     empty["records"] = serde_json::json!([]);
     write_cancelled_checkpoint(dir.path(), &id, empty);
-    assert!(
-        manager
-            .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                options(),
-            )
-            .await
-            .is_err()
-    );
+    assert!(setup.begin_with_keys(&keys, options()).await.is_err());
     let mut order = serde_json::to_value(&c).unwrap();
     order["snapshot"]["steps"][0]["step"] = serde_json::json!("Follows");
     write_cancelled_checkpoint(dir.path(), &id, order);
-    assert!(
-        manager
-            .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                options(),
-            )
-            .await
-            .is_err()
-    );
+    assert!(setup.begin_with_keys(&keys, options()).await.is_err());
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -7612,76 +6775,26 @@ async fn cancelled_checkpoint_validation_rejects_malformed_archives() {
 async fn cancelled_v1_and_v2_archives_migrate_and_overflow_fails_closed() {
     let (dir, runtime, _network, keys, id) = fixture().await;
     let manager = runtime.accounts();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    c.snapshot.cancellation_pending = true;
-    manager.account_setup().save_onboarding(&mut c).unwrap();
-    manager
-        .app
-        .account_home()
-        .set_account_signed_out(&id, true)
-        .unwrap();
-    manager
-        .app
-        .account_home()
-        .archive_account_onboarding(&id)
-        .unwrap();
+    let setup = manager.account_setup();
+    let c = archive_cancelled_checkpoint(&manager, &id);
     let mut v2 = serde_json::to_value(&c).unwrap();
     v2["version"] = serde_json::json!(2);
     write_cancelled_checkpoint(dir.path(), &id, v2);
-    assert!(
-        manager
-            .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                options(),
-            )
-            .await
-            .is_ok()
-    );
-    manager
-        .account_setup()
-        .cancel_onboarding(&id)
-        .await
-        .unwrap();
+    assert!(setup.begin_with_keys(&keys, options()).await.is_ok());
+    setup.cancel_onboarding(&id).await.unwrap();
     let mut v1 = serde_json::to_value(&c).unwrap();
     v1["version"] = serde_json::json!(1);
     v1["snapshot"]["steps"].as_array_mut().unwrap().remove(4);
     v1["records"].as_array_mut().unwrap().remove(4);
     write_cancelled_checkpoint(dir.path(), &id, v1);
-    assert!(
-        manager
-            .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                options(),
-            )
-            .await
-            .is_ok()
-    );
-    manager
-        .account_setup()
-        .cancel_onboarding(&id)
-        .await
-        .unwrap();
+    assert!(setup.begin_with_keys(&keys, options()).await.is_ok());
+    setup.cancel_onboarding(&id).await.unwrap();
     let mut overflow = serde_json::to_value(&c).unwrap();
     overflow["snapshot"]["revision"] = serde_json::json!(u64::MAX);
     overflow["attempt_start_revision"] = serde_json::json!(u64::MAX);
     overflow["snapshot"]["cancellation_pending"] = serde_json::json!(true);
     write_cancelled_checkpoint(dir.path(), &id, overflow);
-    assert!(
-        manager
-            .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                options(),
-            )
-            .await
-            .is_err()
-    );
+    assert!(setup.begin_with_keys(&keys, options()).await.is_err());
     assert!(manager.resolve(&id).unwrap().signed_out);
     runtime.shutdown_and_close().await.unwrap();
 }
@@ -7690,11 +6803,7 @@ async fn cancelled_v1_and_v2_archives_migrate_and_overflow_fails_closed() {
 async fn pending_checkpoint_updates_fail_without_replacing_input_or_stored_bytes() {
     let (_dir, runtime, _, _, id) = fixture().await;
     let manager = runtime.accounts();
-    let mut checkpoint = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut checkpoint = manager.account_setup().persisted_checkpoint(&id);
     checkpoint.snapshot.cancellation_pending = true;
     manager
         .account_setup()
@@ -7852,20 +6961,7 @@ async fn duplicate_reapers_own_pending_and_completed_workers_until_destruction()
 async fn shutdown_joins_late_reaper_after_owned_cancellation_times_out() {
     let (_dir, runtime, _, _, id) = fixture().await;
     let manager = runtime.accounts();
-    let mut checkpoint = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    checkpoint.set(
-        OnboardingStep::KeyPackage,
-        OnboardingStatus::Checking,
-        vec![],
-    );
-    manager
-        .account_setup()
-        .save_onboarding(&mut checkpoint)
-        .unwrap();
+    manager.account_setup().save_key_package_check(&id);
     manager.reconcile().await.unwrap();
     let hold = manager
         .account_setup()
@@ -7912,12 +7008,7 @@ async fn explicit_recovery_preserves_opaque_evidence_and_rejects_stale_approval_
         let (dir, runtime, network, keys, id) = fixture().await;
         let manager = runtime.accounts();
         let home = manager.app.account_home();
-        missing_relays(&runtime, &id).await;
-        let old_proposal = manager
-            .account_setup()
-            .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
-            .await
-            .unwrap();
+        let old_proposal = propose_missing_relays(&runtime, &id).await;
         network.zero_acks.store(true, Ordering::SeqCst);
         manager
             .account_setup()
@@ -7925,11 +7016,7 @@ async fn explicit_recovery_preserves_opaque_evidence_and_rejects_stale_approval_
             .await
             .unwrap();
         let signed_active = home.account_onboarding(&id).unwrap().unwrap();
-        let mut old = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let mut old = manager.account_setup().persisted_checkpoint(&id);
         old.snapshot.cancellation_pending = true;
         old.approved = true;
         let bytes = match fault {
@@ -8000,10 +7087,7 @@ async fn explicit_recovery_preserves_opaque_evidence_and_rejects_stale_approval_
         );
         let fresh = manager
             .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                options(),
-            )
+            .begin_with_keys(&keys, options())
             .await
             .unwrap();
         assert_eq!(fresh.recovery_epoch.as_deref(), Some(epoch.as_str()));
@@ -8011,19 +7095,12 @@ async fn explicit_recovery_preserves_opaque_evidence_and_rejects_stale_approval_
         // A stale captured checkpoint cannot write even if its number matches.
         old.version = ONBOARDING_VERSION;
         old.attempt_start_revision = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap()
+            .account_setup()
+            .persisted_checkpoint(&id)
             .attempt_start_revision;
         assert!(manager.account_setup().save_onboarding(&mut old).is_err());
         manager.account_setup().run_onboarding(&id).await.unwrap();
-        missing_relays(&runtime, &id).await;
-        let proposal = manager
-            .account_setup()
-            .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
-            .await
-            .unwrap();
+        let proposal = propose_missing_relays(&runtime, &id).await;
         assert!(
             manager
                 .account_setup()
@@ -8054,10 +7131,7 @@ async fn explicit_recovery_preserves_opaque_evidence_and_rejects_stale_approval_
         let reopened = super::tests::runtime(dir.path(), network.clone());
         let restarted = reopened
             .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                options(),
-            )
+            .begin_with_keys(&keys, options())
             .await
             .unwrap();
         assert_eq!(restarted.recovery_epoch.as_deref(), Some(epoch.as_str()));
@@ -8144,10 +7218,7 @@ async fn pending_recovery_resumes_after_intent_or_tombstone_write_on_reopen() {
         assert!(
             second
                 .account_setup()
-                .begin_onboarding(
-                    Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                    options()
-                )
+                .begin_with_keys(&keys, options())
                 .await
                 .is_err()
         );
@@ -8160,10 +7231,7 @@ async fn pending_recovery_resumes_after_intent_or_tombstone_write_on_reopen() {
         );
         let fresh = second
             .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                options(),
-            )
+            .begin_with_keys(&keys, options())
             .await
             .unwrap();
         assert_eq!(fresh.recovery_epoch.as_deref(), Some(epoch.as_str()));
@@ -8208,10 +7276,7 @@ async fn recovery_of_unreadable_recovery_journal_preserves_its_bytes() {
     );
     let fresh = manager
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            options(),
-        )
+        .begin_with_keys(&keys, options())
         .await
         .unwrap();
     assert_eq!(fresh.recovery_epoch.as_deref(), Some(epoch.as_str()));
@@ -8241,12 +7306,7 @@ async fn recovery_retires_blocked_external_signer_and_survives_dropped_caller() 
         .begin_external_signer_onboarding(id.clone(), signer.clone(), options())
         .await
         .unwrap();
-    missing_relays(&runtime, &id).await;
-    let proposal = manager
-        .account_setup()
-        .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
-        .await
-        .unwrap();
+    let proposal = propose_missing_relays(&runtime, &id).await;
     signer.block.store(true, Ordering::SeqCst);
     let approval = tokio::spawn({
         let manager = manager.clone();
@@ -8299,12 +7359,7 @@ async fn recovery_retires_blocked_external_signer_and_survives_dropped_caller() 
     .unwrap();
     let epoch = fresh.recovery_epoch.unwrap();
     manager.account_setup().run_onboarding(&id).await.unwrap();
-    missing_relays(&runtime, &id).await;
-    let proposal = manager
-        .account_setup()
-        .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
-        .await
-        .unwrap();
+    let proposal = propose_missing_relays(&runtime, &id).await;
     network.zero_acks.store(true, Ordering::SeqCst);
     manager
         .account_setup()
@@ -8356,7 +7411,7 @@ async fn reap_waiter_captured_before_duplicate_registration_waits_for_both_worke
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_device_acknowledgment_requires_the_displayed_epoch() {
     let (dir, runtime, _, keys, id) = fixture().await;
-    let manager = runtime.accounts();
+    let setup = runtime.account_setup();
     std::fs::write(
         dir.path()
             .join("accounts")
@@ -8365,24 +7420,9 @@ async fn recovery_device_acknowledgment_requires_the_displayed_epoch() {
         b"unreadable",
     )
     .unwrap();
-    let epoch = manager
-        .account_setup()
-        .recover_onboarding(&id, true)
-        .await
-        .unwrap();
-    manager
-        .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            options(),
-        )
-        .await
-        .unwrap();
-    let mut checkpoint = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let epoch = setup.recover_onboarding(&id, true).await.unwrap();
+    setup.begin_with_keys(&keys, options()).await.unwrap();
+    let mut checkpoint = setup.persisted_checkpoint(&id);
     for step in [
         OnboardingStep::Profile,
         OnboardingStep::Follows,
@@ -8391,8 +7431,7 @@ async fn recovery_device_acknowledgment_requires_the_displayed_epoch() {
     ] {
         checkpoint.set(step, OnboardingStatus::Passed, vec![]);
     }
-    manager
-        .account_setup()
+    setup
         .check_onboarding_single_device(&mut checkpoint)
         .await
         .unwrap();
@@ -8402,51 +7441,27 @@ async fn recovery_device_acknowledgment_requires_the_displayed_epoch() {
         OnboardingStatus::RetryableFailure,
         vec![],
     );
-    manager
-        .account_setup()
-        .save_onboarding(&mut checkpoint)
-        .unwrap();
+    setup.save_onboarding(&mut checkpoint).unwrap();
     let revision = checkpoint.snapshot.revision;
     assert!(
-        manager
-            .account_setup()
+        setup
             .acknowledge_onboarding_single_device(&id, revision)
             .await
             .is_err()
     );
     assert!(
-        manager
-            .account_setup()
+        setup
             .acknowledge_onboarding_single_device_in_epoch(&id, revision, "stale")
             .await
             .is_err()
     );
-    assert!(
-        !manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap()
-            .single_device_acknowledged
-    );
-    manager
-        .account_setup()
+    assert!(!setup.persisted_checkpoint(&id).single_device_acknowledged);
+    setup
         .acknowledge_onboarding_single_device_in_epoch(&id, revision, &epoch)
         .await
         .unwrap();
-    assert!(
-        manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap()
-            .single_device_acknowledged
-    );
-    manager
-        .account_setup()
-        .cancel_onboarding(&id)
-        .await
-        .unwrap();
+    assert!(setup.persisted_checkpoint(&id).single_device_acknowledged);
+    setup.cancel_onboarding(&id).await.unwrap();
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -8473,11 +7488,7 @@ async fn device_acknowledgment_survives_a_staleness_recheck_that_finds_nothing_n
         signed(keys, 0, vec![], "{}", now),
         usable("other-installation", now).await,
     ];
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut c = setup.persisted_checkpoint(&id);
     for step in [
         OnboardingStep::Profile,
         OnboardingStep::Relays,
@@ -8501,11 +7512,7 @@ async fn device_acknowledgment_survives_a_staleness_recheck_that_finds_nothing_n
     // Age only the profile check past CHECK_MAX_AGE, as a backgrounded app
     // would, then press Continue on the displayed notice.
     let continue_after_pause = || async {
-        let mut c = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let mut c = setup.persisted_checkpoint(&id);
         let stale = unix_now_seconds() - CHECK_MAX_AGE - 1;
         c.snapshot.steps[OnboardingStep::Profile.index()].checked_at = Some(stale);
         setup.save_onboarding(&mut c).unwrap();
@@ -8571,86 +7578,33 @@ async fn device_acknowledgment_survives_a_staleness_recheck_that_finds_nothing_n
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_recovery_changes_epoch_even_when_attempt_numbers_repeat() {
     let (dir, runtime, _, keys, id) = fixture().await;
-    let manager = runtime.accounts();
+    let setup = runtime.account_setup();
     let cancelled_path = dir
         .path()
         .join("accounts")
         .join(&id)
         .join("onboarding-cancelled.json");
     std::fs::write(&cancelled_path, b"broken").unwrap();
-    let first_epoch = manager
-        .account_setup()
-        .recover_onboarding(&id, true)
-        .await
-        .unwrap();
-    manager
-        .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            options(),
-        )
-        .await
-        .unwrap();
-    let mut old = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    manager
-        .account_setup()
-        .cancel_onboarding(&id)
-        .await
-        .unwrap();
+    let first_epoch = setup.recover_onboarding(&id, true).await.unwrap();
+    setup.begin_with_keys(&keys, options()).await.unwrap();
+    let mut old = setup.persisted_checkpoint(&id);
+    setup.cancel_onboarding(&id).await.unwrap();
     // Losing the tombstone must not silently restart this epoch at one.
     std::fs::remove_file(&cancelled_path).unwrap();
-    assert!(
-        manager
-            .account_setup()
-            .onboarding_recovery_required(&id)
-            .unwrap()
-    );
-    assert!(
-        manager
-            .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                options()
-            )
-            .await
-            .is_err()
-    );
-    let second_epoch = manager
-        .account_setup()
-        .recover_onboarding(&id, true)
-        .await
-        .unwrap();
+    assert!(setup.onboarding_recovery_required(&id).unwrap());
+    assert!(setup.begin_with_keys(&keys, options()).await.is_err());
+    let second_epoch = setup.recover_onboarding(&id, true).await.unwrap();
     assert_ne!(first_epoch, second_epoch);
-    manager
-        .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            options(),
-        )
-        .await
-        .unwrap();
-    let fresh = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    setup.begin_with_keys(&keys, options()).await.unwrap();
+    let fresh = setup.persisted_checkpoint(&id);
     assert_eq!(fresh.attempt_start_revision, old.attempt_start_revision);
-    assert!(manager.account_setup().save_onboarding(&mut old).is_err());
+    assert!(setup.save_onboarding(&mut old).is_err());
     assert!(
-        manager
-            .account_setup()
+        setup
             .require_captured_attempt(&fresh, old.attempt())
             .is_err()
     );
-    manager
-        .account_setup()
-        .cancel_onboarding(&id)
-        .await
-        .unwrap();
+    setup.cancel_onboarding(&id).await.unwrap();
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -8658,11 +7612,8 @@ async fn repeated_recovery_changes_epoch_even_when_attempt_numbers_repeat() {
 async fn exhausted_active_proposals_fail_closed_and_can_be_explicitly_recovered() {
     let (dir, runtime, _, keys, id) = fixture().await;
     let manager = runtime.accounts();
-    let mut checkpoint = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let setup = manager.account_setup();
+    let mut checkpoint = setup.persisted_checkpoint(&id);
     checkpoint.set(OnboardingStep::Relays, OnboardingStatus::NeedsInput, vec![]);
     checkpoint.set(
         OnboardingStep::Follows,
@@ -8678,19 +7629,12 @@ async fn exhausted_active_proposals_fail_closed_and_can_be_explicitly_recovered(
         .unwrap()
         .unwrap();
     assert!(
-        manager
-            .account_setup()
+        setup
             .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
             .await
             .is_err()
     );
-    assert!(
-        manager
-            .account_setup()
-            .propose_onboarding_follows(&id, vec![])
-            .await
-            .is_err()
-    );
+    assert!(setup.propose_onboarding_follows(&id, vec![]).await.is_err());
     assert_eq!(
         manager
             .app
@@ -8700,32 +7644,12 @@ async fn exhausted_active_proposals_fail_closed_and_can_be_explicitly_recovered(
             .unwrap(),
         bytes
     );
-    assert!(
-        manager
-            .account_setup()
-            .onboarding_recovery_required(&id)
-            .unwrap()
-    );
-    let epoch = manager
-        .account_setup()
-        .recover_onboarding(&id, true)
-        .await
-        .unwrap();
-    let fresh = manager
-        .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            options(),
-        )
-        .await
-        .unwrap();
+    assert!(setup.onboarding_recovery_required(&id).unwrap());
+    let epoch = setup.recover_onboarding(&id, true).await.unwrap();
+    let fresh = setup.begin_with_keys(&keys, options()).await.unwrap();
     assert_eq!(fresh.recovery_epoch.as_deref(), Some(epoch.as_str()));
-    manager.account_setup().run_onboarding(&id).await.unwrap();
-    manager
-        .account_setup()
-        .cancel_onboarding(&id)
-        .await
-        .unwrap();
+    setup.run_onboarding(&id).await.unwrap();
+    setup.cancel_onboarding(&id).await.unwrap();
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -8733,20 +7657,7 @@ async fn exhausted_active_proposals_fail_closed_and_can_be_explicitly_recovered(
 async fn shutdown_during_recovery_reap_leaves_intent_for_the_next_runtime() {
     let (dir, first, network, keys, id) = fixture().await;
     let manager = first.accounts();
-    let mut checkpoint = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    checkpoint.set(
-        OnboardingStep::KeyPackage,
-        OnboardingStatus::Checking,
-        vec![],
-    );
-    manager
-        .account_setup()
-        .save_onboarding(&mut checkpoint)
-        .unwrap();
+    manager.account_setup().save_key_package_check(&id);
     manager.reconcile().await.unwrap();
     assert!(manager.onboarding_worker_tracked(&id).await);
     std::fs::write(
@@ -8785,10 +7696,7 @@ async fn shutdown_during_recovery_reap_leaves_intent_for_the_next_runtime() {
     second.accounts().reconcile().await.unwrap();
     let fresh = second
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            options(),
-        )
+        .begin_with_keys(&keys, options())
         .await
         .unwrap();
     assert!(fresh.recovery_epoch.is_some());
@@ -8801,20 +7709,7 @@ async fn shutdown_during_recovery_reap_leaves_intent_for_the_next_runtime() {
 async fn recovery_sign_out_refreshes_attention_before_worker_reap_finishes() {
     let (dir, runtime, _network, _keys, id) = fixture().await;
     let manager = runtime.accounts();
-    let mut checkpoint = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    checkpoint.set(
-        OnboardingStep::KeyPackage,
-        OnboardingStatus::Checking,
-        vec![],
-    );
-    manager
-        .account_setup()
-        .save_onboarding(&mut checkpoint)
-        .unwrap();
+    manager.account_setup().save_key_package_check(&id);
     manager.reconcile().await.unwrap();
     assert!(manager.onboarding_worker_tracked(&id).await);
     let mut attention = runtime.subscribe_account_attention().await.unwrap();
@@ -9025,12 +7920,7 @@ async fn manual_relay_edit_inbox_preview_preserves_extensions_and_rejects_tamper
         unix_now_seconds() - 1,
     );
     *network.events.lock() = vec![source.clone()];
-    let mut checkpoint = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut checkpoint = runtime.account_setup().persisted_checkpoint(&id);
     checkpoint.records[OnboardingStep::InboxRelays.index()] = Some(source.clone());
     checkpoint.set(
         OnboardingStep::InboxRelays,
@@ -9038,7 +7928,6 @@ async fn manual_relay_edit_inbox_preview_preserves_extensions_and_rejects_tamper
         vec![],
     );
     runtime
-        .accounts()
         .account_setup()
         .save_onboarding(&mut checkpoint)
         .unwrap();
@@ -9066,12 +7955,7 @@ async fn manual_relay_edit_inbox_preview_preserves_extensions_and_rejects_tamper
             .collect::<Vec<_>>(),
         source.tags[..3]
     );
-    let original = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let original = runtime.account_setup().persisted_checkpoint(&id);
     for variant in 0..4 {
         let mut changed = original.clone();
         let proposal = changed.snapshot.proposal.as_mut().unwrap();
@@ -9122,16 +8006,10 @@ async fn manual_relay_edit_unchanged_selection_cannot_publish() {
         "",
         unix_now_seconds() - 1,
     );
-    let mut checkpoint = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut checkpoint = runtime.account_setup().persisted_checkpoint(&id);
     checkpoint.records[OnboardingStep::Relays.index()] = Some(source);
     checkpoint.set(OnboardingStep::Relays, OnboardingStatus::NeedsInput, vec![]);
     runtime
-        .accounts()
         .account_setup()
         .save_onboarding(&mut checkpoint)
         .unwrap();
@@ -10678,30 +9556,16 @@ async fn checked_relay_step(
     id: &str,
     step: OnboardingStep,
 ) -> OnboardingSnapshot {
-    let manager = runtime.accounts();
-    let mut checkpoint = manager
-        .setup_records()
-        .onboarding_checkpoint(id)
-        .unwrap()
-        .unwrap();
+    let setup = runtime.account_setup();
+    let mut checkpoint = setup.persisted_checkpoint(id);
     for state in &mut checkpoint.snapshot.steps {
         state.status = OnboardingStatus::Passed;
     }
-    let (status, findings, record) = manager
-        .account_setup()
-        .check_onboarding_step(&checkpoint, step)
-        .await;
+    let (status, findings, record) = setup.check_onboarding_step(&checkpoint, step).await;
     checkpoint.set(step, status, findings);
     checkpoint.records[step.index()] = record;
-    manager
-        .account_setup()
-        .save_onboarding(&mut checkpoint)
-        .unwrap();
-    manager
-        .account_setup()
-        .onboarding_snapshot(id)
-        .unwrap()
-        .unwrap()
+    setup.save_onboarding(&mut checkpoint).unwrap();
+    setup.onboarding_snapshot(id).unwrap().unwrap()
 }
 
 fn offers_cleanup(snapshot: &OnboardingSnapshot, step: OnboardingStep) -> bool {
@@ -11056,8 +9920,7 @@ async fn a_removal_only_cleanup_keeps_the_last_route_of_each_role() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn minimal_relay_repair_preserves_invalid_unknown_long_nip65_and_r_tag_inbox() {
     let (_dir, runtime, _network, keys, id) = fixture().await;
-    let manager = runtime.accounts();
-    let setup = manager.account_setup();
+    let setup = runtime.account_setup();
     let defaults = vec!["wss://default.example".to_owned()];
 
     // 1. Unknown marker on kind 10002 with write-only relays: Additive, preserves unknown tag.
@@ -11163,15 +10026,7 @@ async fn minimal_relay_repair_preserves_invalid_unknown_long_nip65_and_r_tag_inb
     assert_eq!(repair.after_tags.len(), 21);
     assert_eq!(write, vec!["wss://default.example"]);
 
-    let mut c = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    c.set(OnboardingStep::Relays, OnboardingStatus::NeedsInput, vec![]);
-    c.records[OnboardingStep::Relays.index()] = Some(long_nip65);
-    setup.save_onboarding(&mut c).unwrap();
+    setup.save_relay_for_edit(&id, OnboardingStep::Relays, long_nip65);
     let proposed = setup
         .propose_onboarding_relay_repair(&id, OnboardingStep::Relays)
         .await
@@ -11278,15 +10133,9 @@ async fn relays_step_reuses_discovery_eose_without_redialing() {
         unix_now_seconds(),
     );
     network.events.lock().push(declaration);
-    let c = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let c = runtime.account_setup().persisted_checkpoint(&id);
     network.inspected_endpoints.lock().clear();
     let (status, findings, _) = runtime
-        .accounts()
         .account_setup()
         .check_onboarding_step(&c, OnboardingStep::Relays)
         .await;
@@ -11328,20 +10177,11 @@ async fn incomplete_lookup_preserves_newer_checkpointed_relay_list() {
         "",
         unix_now_seconds() - 10,
     );
-    let mut c = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let mut c = runtime.account_setup().persisted_checkpoint(&id);
     c.set(OnboardingStep::Profile, OnboardingStatus::Passed, vec![]);
     c.set(OnboardingStep::Follows, OnboardingStatus::Passed, vec![]);
     c.records[OnboardingStep::Relays.index()] = Some(newer.clone());
-    runtime
-        .accounts()
-        .account_setup()
-        .save_onboarding(&mut c)
-        .unwrap();
+    runtime.account_setup().save_onboarding(&mut c).unwrap();
 
     // Source holding `newer` fails; indexer only holds `older`.
     network.public_indexer_events.lock().push(older);
@@ -11350,12 +10190,7 @@ async fn incomplete_lookup_preserves_newer_checkpointed_relay_list() {
         DirectoryInspectionError::Unreachable,
     );
     let _ = runtime.account_setup().run_onboarding(&id).await.unwrap();
-    let after = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let after = runtime.account_setup().persisted_checkpoint(&id);
     assert_eq!(
         after.records[OnboardingStep::Relays.index()]
             .as_ref()
@@ -11444,12 +10279,7 @@ async fn transient_relay_list_lookup_failure_retries_once_and_preserves_partial_
             && f.context == OnboardingFindingContext::RecordDiscovery
             && f.endpoint.as_deref() == Some("wss://index.example")
     }));
-    let checkpoint = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let checkpoint = runtime.account_setup().persisted_checkpoint(&id);
     assert_eq!(
         checkpoint.records[OnboardingStep::InboxRelays.index()]
             .as_ref()
@@ -11467,12 +10297,8 @@ async fn definitive_repair_refusal_surfaces_findings_and_offers_escape_hatch() {
     };
 
     let (_dir, runtime, network, _keys, id) = fixture().await;
-    missing_relays(&runtime, &id).await;
     let setup = runtime.account_setup();
-    let proposed = setup
-        .propose_onboarding_relays(&id, OnboardingStep::Relays, None)
-        .await
-        .unwrap();
+    let proposed = propose_missing_relays(&runtime, &id).await;
 
     // Every targeted relay definitively refuses (blocked + rate-limited).
     network.publish_failures.lock().insert(
@@ -11758,16 +10584,9 @@ async fn write_refused_key_package_surfaces_findings_and_recovers_after_relay_ed
     runtime.shutdown_and_close().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn interrupted_repair_publish_stays_exposed_even_if_retry_is_blocked() {
-    use cgka_traits::{
-        TransportEndpointFailure, TransportEndpointFailureKind as Kind,
-        TransportEndpointRejectionCategory as Cat,
-    };
-
-    let (dir, runtime, network, keys, id) = fixture().await;
+fn seed_read_only_relays(network: &Network, keys: &nostr::prelude::Keys) {
     let relays = signed(
-        &keys,
+        keys,
         10002,
         vec![vec![
             "r".into(),
@@ -11779,15 +10598,36 @@ async fn interrupted_repair_publish_stays_exposed_even_if_retry_is_blocked() {
     );
     *network.events.lock() = vec![
         signed(
-            &keys,
+            keys,
             0,
             Vec::new(),
             r#"{"name":"alice"}"#,
             unix_now_seconds() - 10,
         ),
-        signed(&keys, 3, Vec::new(), "", unix_now_seconds() - 10),
+        signed(keys, 3, Vec::new(), "", unix_now_seconds() - 10),
         relays,
     ];
+}
+
+fn block_all_publications(network: &Network, endpoint: &str, reason: &str) {
+    network.publish_failures.lock().insert(
+        "wss://".into(),
+        cgka_traits::TransportEndpointFailure {
+            endpoint: TransportEndpoint(endpoint.into()),
+            kind: cgka_traits::TransportEndpointFailureKind::TerminalRejected,
+            rejection_category: Some(cgka_traits::TransportEndpointRejectionCategory::Blocked),
+            reason: reason.into(),
+            size_class: None,
+            required_pow_difficulty: None,
+            pre_send: false,
+        },
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_repair_publish_stays_exposed_even_if_retry_is_blocked() {
+    let (dir, runtime, network, keys, id) = fixture().await;
+    seed_read_only_relays(&network, &keys);
 
     let paused = runtime.account_setup().run_onboarding(&id).await.unwrap();
     assert_eq!(
@@ -11820,18 +10660,7 @@ async fn interrupted_repair_publish_stays_exposed_even_if_retry_is_blocked() {
     runtime.shutdown_and_close().await.unwrap();
 
     // Restart: every target now definitively blocks the retry.
-    network.publish_failures.lock().insert(
-        "wss://".into(),
-        TransportEndpointFailure {
-            endpoint: TransportEndpoint("wss://blocked.example".into()),
-            kind: Kind::TerminalRejected,
-            rejection_category: Some(Cat::Blocked),
-            reason: "blocked: no".into(),
-            size_class: None,
-            required_pow_difficulty: None,
-            pre_send: false,
-        },
-    );
+    block_all_publications(&network, "wss://blocked.example", "blocked: no");
     let runtime = super::tests::runtime(dir.path(), network.clone());
     let resumed = runtime.account_setup().run_onboarding(&id).await.unwrap();
     let step = &resumed.steps[OnboardingStep::Relays.index()];
@@ -11993,34 +10822,8 @@ async fn approval_does_not_combine_partial_basis_with_empty_authoritative_eose()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_signed_checking_repair_stays_exposed_on_blocked_retry() {
-    use cgka_traits::{
-        TransportEndpointFailure, TransportEndpointFailureKind as Kind,
-        TransportEndpointRejectionCategory as Cat,
-    };
-
     let (dir, runtime, network, keys, id) = fixture().await;
-    let relays = signed(
-        &keys,
-        10002,
-        vec![vec![
-            "r".into(),
-            "wss://read-only.example".into(),
-            "read".into(),
-        ]],
-        "",
-        unix_now_seconds() - 10,
-    );
-    *network.events.lock() = vec![
-        signed(
-            &keys,
-            0,
-            Vec::new(),
-            r#"{"name":"alice"}"#,
-            unix_now_seconds() - 10,
-        ),
-        signed(&keys, 3, Vec::new(), "", unix_now_seconds() - 10),
-        relays,
-    ];
+    seed_read_only_relays(&network, &keys);
 
     let paused = runtime.account_setup().run_onboarding(&id).await.unwrap();
     assert_eq!(
@@ -12037,12 +10840,8 @@ async fn legacy_signed_checking_repair_stays_exposed_on_blocked_retry() {
     // publish settled: `approved = true`, `signed_repair = Some(...)`,
     // `status = Checking`, and `repair_may_have_published = None` (absent field).
     {
-        let manager = runtime.accounts();
-        let mut c = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let setup = runtime.account_setup();
+        let mut c = setup.persisted_checkpoint(&id);
         let signed_repair = signed(
             &keys,
             10002,
@@ -12061,23 +10860,12 @@ async fn legacy_signed_checking_repair_stays_exposed_on_blocked_retry() {
             OnboardingStatus::Checking,
             Vec::new(),
         );
-        manager.account_setup().save_onboarding(&mut c).unwrap();
+        setup.save_onboarding(&mut c).unwrap();
     }
     runtime.shutdown_and_close().await.unwrap();
 
     // Restart on the upgraded build while every target definitively blocks writes.
-    network.publish_failures.lock().insert(
-        "wss://".into(),
-        TransportEndpointFailure {
-            endpoint: TransportEndpoint("wss://blocked.example".into()),
-            kind: Kind::TerminalRejected,
-            rejection_category: Some(Cat::Blocked),
-            reason: "blocked: no".into(),
-            size_class: None,
-            required_pow_difficulty: None,
-            pre_send: false,
-        },
-    );
+    block_all_publications(&network, "wss://blocked.example", "blocked: no");
     let runtime = super::tests::runtime(dir.path(), network.clone());
     let resumed = runtime.account_setup().run_onboarding(&id).await.unwrap();
     let step = &resumed.steps[OnboardingStep::Relays.index()];
@@ -12126,8 +10914,8 @@ async fn pass_device_notice_when_none_found_passes_only_complete_empty_discovery
     ];
     runtime
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
+        .begin_with_keys(
+            &keys,
             OnboardingOptions {
                 pass_device_notice_when_none_found: true,
                 ..options()
@@ -12150,18 +10938,10 @@ async fn pass_device_notice_when_none_found_passes_only_complete_empty_discovery
     assert_eq!(notice.acknowledged_at, None);
 
     // Incomplete discovery, malformed packages (with or without d tag), and foreign slots still pause.
-    let manager = runtime.accounts();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let setup = runtime.account_setup();
+    let mut c = setup.persisted_checkpoint(&id);
     network.fail_reads.store(true, Ordering::SeqCst);
-    manager
-        .account_setup()
-        .check_onboarding_single_device(&mut c)
-        .await
-        .unwrap();
+    setup.check_onboarding_single_device(&mut c).await.unwrap();
     assert_eq!(
         c.snapshot.steps[OnboardingStep::SingleDevice.index()].status,
         OnboardingStatus::NeedsInput
@@ -12177,11 +10957,7 @@ async fn pass_device_notice_when_none_found_passes_only_complete_empty_discovery
         .events
         .lock()
         .push(signed(&keys, 30443, vec![], "missing-d", now));
-    manager
-        .account_setup()
-        .check_onboarding_single_device(&mut c)
-        .await
-        .unwrap();
+    setup.check_onboarding_single_device(&mut c).await.unwrap();
     assert_eq!(
         c.snapshot.steps[OnboardingStep::SingleDevice.index()].status,
         OnboardingStatus::NeedsInput
@@ -12200,11 +10976,7 @@ async fn pass_device_notice_when_none_found_passes_only_complete_empty_discovery
         "malformed",
         now,
     ));
-    manager
-        .account_setup()
-        .check_onboarding_single_device(&mut c)
-        .await
-        .unwrap();
+    setup.check_onboarding_single_device(&mut c).await.unwrap();
     assert_eq!(
         c.snapshot.steps[OnboardingStep::SingleDevice.index()].status,
         OnboardingStatus::NeedsInput
@@ -12221,11 +10993,7 @@ async fn pass_device_notice_when_none_found_passes_only_complete_empty_discovery
         .await
         .unwrap();
     let _ = updated;
-    let reloaded = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let reloaded = setup.persisted_checkpoint(&id);
     assert!(reloaded.options.pass_device_notice_when_none_found);
     runtime.shutdown_and_close().await.unwrap();
 }
@@ -12238,30 +11006,17 @@ async fn auto_create_missing_inbox_list_publishes_once_and_advances_smoothly() {
     let keys = nostr::prelude::Keys::generate();
     let id = keys.public_key().to_hex();
     let now = unix_now_seconds();
-    *network.events.lock() = vec![
-        signed(&keys, 0, vec![], "{}", now),
-        signed(&keys, 3, vec![], "", now),
-        signed(
-            &keys,
-            10002,
-            vec![vec!["r".into(), "wss://declared.example".into()]],
-            "",
-            now,
-        ),
-    ];
+    *network.events.lock() = auto_inbox_base_events(&keys, now);
     runtime
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
+        .begin_with_keys(
+            &keys,
             OnboardingOptions {
-                default_relays: vec!["wss://default.example".into()],
-                discovery_relays: vec!["wss://index.example".into()],
                 inbox_relays: vec![
                     "wss://inbox-primary.example".into(),
                     "wss://inbox-secondary.example".into(),
                 ],
-                create_missing_inbox_list: true,
-                pass_device_notice_when_none_found: true,
+                ..auto_inbox_with_device_pass()
             },
         )
         .await
@@ -12345,20 +11100,6 @@ async fn auto_create_missing_inbox_list_publishes_once_and_advances_smoothly() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_create_missing_inbox_list_respects_existing_incomplete_and_future_records() {
     let now = unix_now_seconds();
-    let base_events = |keys: &nostr::prelude::Keys| {
-        vec![
-            signed(keys, 0, vec![], "{}", now),
-            signed(keys, 3, vec![], "", now),
-            signed(
-                keys,
-                10002,
-                vec![vec!["r".into(), "wss://declared.example".into()]],
-                "",
-                now,
-            ),
-        ]
-    };
-
     // 1. Existing kind-10050 sitting ONLY on the recommended inbox relay is discovered and never overwritten.
     {
         let dir = tempfile::tempdir().unwrap();
@@ -12366,7 +11107,7 @@ async fn auto_create_missing_inbox_list_respects_existing_incomplete_and_future_
         let runtime = self::runtime(dir.path(), network.clone());
         let keys = nostr::prelude::Keys::generate();
         let id = keys.public_key().to_hex();
-        *network.events.lock() = base_events(&keys);
+        *network.events.lock() = auto_inbox_base_events(&keys, now);
         network.endpoint_events.lock().insert(
             "inbox-primary.example".into(),
             vec![signed(
@@ -12379,14 +11120,11 @@ async fn auto_create_missing_inbox_list_respects_existing_incomplete_and_future_
         );
         runtime
             .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
+            .begin_with_keys(
+                &keys,
                 OnboardingOptions {
-                    default_relays: vec!["wss://default.example".into()],
-                    discovery_relays: vec!["wss://index.example".into()],
                     inbox_relays: vec!["wss://inbox-primary.example".into()],
-                    create_missing_inbox_list: true,
-                    pass_device_notice_when_none_found: false,
+                    ..auto_inbox_options()
                 },
             )
             .await
@@ -12408,18 +11146,12 @@ async fn auto_create_missing_inbox_list_respects_existing_incomplete_and_future_
         let runtime = self::runtime(dir.path(), network.clone());
         let keys = nostr::prelude::Keys::generate();
         let id = keys.public_key().to_hex();
-        let mut events = base_events(&keys);
+        let mut events = auto_inbox_base_events(&keys, now);
         events.push(signed(&keys, 10050, vec![], "", now));
         *network.events.lock() = events;
         runtime
             .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                OnboardingOptions {
-                    create_missing_inbox_list: true,
-                    ..options()
-                },
-            )
+            .begin_with_keys(&keys, auto_inbox_options())
             .await
             .unwrap();
         let snapshot = runtime.account_setup().run_onboarding(&id).await.unwrap();
@@ -12439,7 +11171,7 @@ async fn auto_create_missing_inbox_list_respects_existing_incomplete_and_future_
         let runtime = self::runtime(dir.path(), network.clone());
         let keys = nostr::prelude::Keys::generate();
         let id = keys.public_key().to_hex();
-        let mut events = base_events(&keys);
+        let mut events = auto_inbox_base_events(&keys, now);
         events.push(signed(
             &keys,
             10050,
@@ -12450,13 +11182,7 @@ async fn auto_create_missing_inbox_list_respects_existing_incomplete_and_future_
         *network.events.lock() = events;
         runtime
             .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                OnboardingOptions {
-                    create_missing_inbox_list: true,
-                    ..options()
-                },
-            )
+            .begin_with_keys(&keys, auto_inbox_options())
             .await
             .unwrap();
         let snapshot = runtime.account_setup().run_onboarding(&id).await.unwrap();
@@ -12476,21 +11202,18 @@ async fn auto_create_missing_inbox_list_respects_existing_incomplete_and_future_
         let runtime = self::runtime(dir.path(), network.clone());
         let keys = nostr::prelude::Keys::generate();
         let id = keys.public_key().to_hex();
-        *network.events.lock() = base_events(&keys);
+        *network.events.lock() = auto_inbox_base_events(&keys, now);
         network.inspection_errors.lock().insert(
             "inbox-primary.example".into(),
             transport_nostr::DirectoryInspectionError::TimedOut,
         );
         runtime
             .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
+            .begin_with_keys(
+                &keys,
                 OnboardingOptions {
-                    default_relays: vec!["wss://default.example".into()],
-                    discovery_relays: vec!["wss://index.example".into()],
                     inbox_relays: vec!["wss://inbox-primary.example".into()],
-                    create_missing_inbox_list: true,
-                    pass_device_notice_when_none_found: false,
+                    ..auto_inbox_options()
                 },
             )
             .await
@@ -12627,17 +11350,7 @@ async fn auto_create_missing_inbox_list_rechecks_after_delayed_external_signer_a
         let runtime = self::runtime(dir.path(), network.clone());
         let keys = nostr::prelude::Keys::generate();
         let id = keys.public_key().to_hex();
-        *network.events.lock() = vec![
-            signed(&keys, 0, vec![], "{}", now),
-            signed(&keys, 3, vec![], "", now),
-            signed(
-                &keys,
-                10002,
-                vec![vec!["r".into(), "wss://declared.example".into()]],
-                "",
-                now,
-            ),
-        ];
+        *network.events.lock() = auto_inbox_base_events(&keys, now);
         let started = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         runtime
@@ -12649,10 +11362,7 @@ async fn auto_create_missing_inbox_list_rechecks_after_delayed_external_signer_a
                     started: started.clone(),
                     release: release.clone(),
                 },
-                OnboardingOptions {
-                    create_missing_inbox_list: true,
-                    ..options()
-                },
+                auto_inbox_options(),
             )
             .await
             .unwrap();
@@ -12705,27 +11415,11 @@ async fn auto_create_missing_inbox_list_rechecks_after_delayed_external_signer_a
         let first = self::runtime(dir.path(), network.clone());
         let keys = nostr::prelude::Keys::generate();
         let id = keys.public_key().to_hex();
-        *network.events.lock() = vec![
-            signed(&keys, 0, vec![], "{}", now),
-            signed(&keys, 3, vec![], "", now),
-            signed(
-                &keys,
-                10002,
-                vec![vec!["r".into(), "wss://declared.example".into()]],
-                "",
-                now,
-            ),
-        ];
+        *network.events.lock() = auto_inbox_base_events(&keys, now);
         network.zero_acks.store(true, Ordering::SeqCst);
         first
             .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                OnboardingOptions {
-                    create_missing_inbox_list: true,
-                    ..options()
-                },
-            )
+            .begin_with_keys(&keys, auto_inbox_options())
             .await
             .unwrap();
         let failed = first.account_setup().run_onboarding(&id).await.unwrap();
@@ -12780,20 +11474,6 @@ async fn auto_create_missing_inbox_list_rechecks_after_delayed_external_signer_a
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_create_missing_inbox_list_restart_before_send_and_previously_seen_guards() {
     let now = unix_now_seconds();
-    let base_events = |keys: &nostr::prelude::Keys| {
-        vec![
-            signed(keys, 0, vec![], "{}", now),
-            signed(keys, 3, vec![], "", now),
-            signed(
-                keys,
-                10002,
-                vec![vec!["r".into(), "wss://declared.example".into()]],
-                "",
-                now,
-            ),
-        ]
-    };
-
     // 1. Resuming from a checkpointed `Signed` phase (crash before send started) runs a
     //    freshness check: if a future-dated 10050 appeared while offline, it aborts without
     //    sending; if empty and complete, it publishes the exact pre-signed bytes.
@@ -12803,16 +11483,10 @@ async fn auto_create_missing_inbox_list_restart_before_send_and_previously_seen_
         let first = self::runtime(dir.path(), network.clone());
         let keys = nostr::prelude::Keys::generate();
         let id = keys.public_key().to_hex();
-        *network.events.lock() = base_events(&keys);
+        *network.events.lock() = auto_inbox_base_events(&keys, now);
         first
             .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                OnboardingOptions {
-                    create_missing_inbox_list: true,
-                    ..options()
-                },
-            )
+            .begin_with_keys(&keys, auto_inbox_options())
             .await
             .unwrap();
         let presigned = signed(
@@ -12823,38 +11497,18 @@ async fn auto_create_missing_inbox_list_restart_before_send_and_previously_seen_
             now,
         );
         {
-            let manager = first.accounts();
-            let mut c = manager
-                .setup_records()
-                .onboarding_checkpoint(&id)
-                .unwrap()
-                .unwrap();
-            for step in [
-                OnboardingStep::Profile,
-                OnboardingStep::Follows,
-                OnboardingStep::Relays,
-            ] {
-                c.set(step, OnboardingStatus::Passed, Vec::new());
-            }
-            c.records[OnboardingStep::Relays.index()] = Some(base_events(&keys)[2].clone());
-            c.auto_inbox = Some(auto_inbox::PendingAutoInbox {
-                relays: vec!["wss://default.example".into()],
-                targets: vec![
+            let setup = first.account_setup();
+            let mut c = setup.auto_inbox_checkpoint(&id, &keys, now);
+            setup.save_signed_inbox(
+                &mut c,
+                presigned.clone(),
+                vec![
                     "wss://index.example".into(),
                     "wss://declared.example".into(),
                     "wss://default.example".into(),
                 ],
-                phase: auto_inbox::PendingAutoInboxPhase::Signed {
-                    event: presigned.clone(),
-                },
-                may_have_published: Some(false),
-            });
-            c.set(
-                OnboardingStep::InboxRelays,
-                OnboardingStatus::Checking,
-                Vec::new(),
             );
-            manager.account_setup().save_onboarding(&mut c).unwrap();
+
             assert_eq!(c.version, AUTO_INBOX_ONBOARDING_VERSION);
         }
         first.shutdown_and_close().await.unwrap();
@@ -12906,18 +11560,12 @@ async fn auto_create_missing_inbox_list_restart_before_send_and_previously_seen_
         let runtime = self::runtime(dir.path(), network.clone());
         let keys = nostr::prelude::Keys::generate();
         let id = keys.public_key().to_hex();
-        let mut events = base_events(&keys);
+        let mut events = auto_inbox_base_events(&keys, now);
         events.push(signed(&keys, 10050, vec![], "", now));
         *network.events.lock() = events;
         runtime
             .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                OnboardingOptions {
-                    create_missing_inbox_list: true,
-                    ..options()
-                },
-            )
+            .begin_with_keys(&keys, auto_inbox_options())
             .await
             .unwrap();
         let first_run = runtime.account_setup().run_onboarding(&id).await.unwrap();
@@ -12951,21 +11599,14 @@ async fn auto_create_missing_inbox_list_restart_before_send_and_previously_seen_
         let runtime = self::runtime(dir.path(), network.clone());
         let keys = nostr::prelude::Keys::generate();
         let id = keys.public_key().to_hex();
-        *network.events.lock() = base_events(&keys);
+        *network.events.lock() = auto_inbox_base_events(&keys, now);
         network.inspection_errors.lock().insert(
             "index.example".into(),
             transport_nostr::DirectoryInspectionError::TimedOut,
         );
         runtime
             .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                OnboardingOptions {
-                    create_missing_inbox_list: true,
-                    pass_device_notice_when_none_found: true,
-                    ..options()
-                },
-            )
+            .begin_with_keys(&keys, auto_inbox_with_device_pass())
             .await
             .unwrap();
         let paused = runtime.account_setup().run_onboarding(&id).await.unwrap();
@@ -12979,30 +11620,108 @@ async fn auto_create_missing_inbox_list_restart_before_send_and_previously_seen_
             .unwrap();
         assert!(switched.ready);
         assert!(switched.created_inbox_list.is_some());
-        let reloaded = runtime
-            .accounts()
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let reloaded = runtime.account_setup().persisted_checkpoint(&id);
         assert!(reloaded.options.create_missing_inbox_list);
         assert!(reloaded.options.pass_device_notice_when_none_found);
         runtime.shutdown_and_close().await.unwrap();
     }
 }
 
+fn auto_inbox_options() -> OnboardingOptions {
+    OnboardingOptions {
+        create_missing_inbox_list: true,
+        ..options()
+    }
+}
+
+fn auto_inbox_with_device_pass() -> OnboardingOptions {
+    OnboardingOptions {
+        pass_device_notice_when_none_found: true,
+        ..auto_inbox_options()
+    }
+}
+
+fn auto_inbox_relay_list(keys: &nostr::prelude::Keys, now: u64) -> NostrTransportEvent {
+    signed(
+        keys,
+        10002,
+        vec![vec!["r".into(), "wss://declared.example".into()]],
+        "",
+        now,
+    )
+}
+
 fn auto_inbox_base_events(keys: &nostr::prelude::Keys, now: u64) -> Vec<NostrTransportEvent> {
     vec![
         signed(keys, 0, vec![], "{}", now),
         signed(keys, 3, vec![], "", now),
-        signed(
-            keys,
-            10002,
-            vec![vec!["r".into(), "wss://declared.example".into()]],
-            "",
-            now,
-        ),
+        auto_inbox_relay_list(keys, now),
     ]
+}
+
+impl AccountSetup<'_> {
+    fn auto_inbox_checkpoint(
+        &self,
+        id: &str,
+        keys: &nostr::prelude::Keys,
+        now: u64,
+    ) -> OnboardingCheckpoint {
+        let mut c = self.persisted_checkpoint(id);
+        for step in [
+            OnboardingStep::Profile,
+            OnboardingStep::Follows,
+            OnboardingStep::Relays,
+        ] {
+            c.set(step, OnboardingStatus::Passed, Vec::new());
+        }
+        c.records[OnboardingStep::Relays.index()] = Some(auto_inbox_relay_list(keys, now));
+        c
+    }
+
+    fn save_signed_inbox(
+        &self,
+        c: &mut OnboardingCheckpoint,
+        event: NostrTransportEvent,
+        targets: Vec<String>,
+    ) {
+        c.auto_inbox = Some(auto_inbox::PendingAutoInbox {
+            relays: vec!["wss://default.example".into()],
+            targets,
+            phase: auto_inbox::PendingAutoInboxPhase::Signed { event },
+            may_have_published: Some(false),
+        });
+        c.set(
+            OnboardingStep::InboxRelays,
+            OnboardingStatus::Checking,
+            Vec::new(),
+        );
+        self.save_onboarding(c).unwrap();
+    }
+
+    fn save_verifying_inbox(&self, c: &mut OnboardingCheckpoint, event: NostrTransportEvent) {
+        c.records[OnboardingStep::InboxRelays.index()] = Some(event.clone());
+        c.seen_signed_inbox_list = true;
+        c.snapshot.created_inbox_list = Some(OnboardingCreatedInboxList {
+            relays: vec!["wss://default.example".into()],
+            event_id: event.id.clone(),
+            published_at: event.created_at,
+        });
+        c.auto_inbox = Some(auto_inbox::PendingAutoInbox {
+            relays: vec!["wss://default.example".into()],
+            targets: vec!["wss://default.example".into()],
+            phase: auto_inbox::PendingAutoInboxPhase::Verifying {
+                event,
+                accepted_endpoints: vec!["wss://default.example".into()],
+            },
+            may_have_published: Some(true),
+        });
+        c.set(
+            OnboardingStep::InboxRelays,
+            OnboardingStatus::Checking,
+            Vec::new(),
+        );
+        self.save_onboarding(c).unwrap();
+    }
 }
 
 #[derive(Clone)]
@@ -13139,14 +11858,11 @@ async fn auto_inbox_unusable_newly_created_inbox_pauses_instead_of_passing() {
     );
     runtime
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
+        .begin_with_keys(
+            &keys,
             OnboardingOptions {
-                default_relays: vec!["wss://default.example".into()],
-                discovery_relays: vec!["wss://index.example".into()],
                 inbox_relays: vec!["wss://inbox-primary.example".into()],
-                create_missing_inbox_list: true,
-                pass_device_notice_when_none_found: true,
+                ..auto_inbox_with_device_pass()
             },
         )
         .await
@@ -13189,10 +11905,7 @@ async fn auto_inbox_signed_resume_without_signer_keeps_freshness_check() {
                 block: Arc::new(AtomicBool::new(false)),
                 started: Arc::new(Notify::new()),
             },
-            OnboardingOptions {
-                create_missing_inbox_list: true,
-                ..options()
-            },
+            auto_inbox_options(),
         )
         .await
         .unwrap();
@@ -13204,33 +11917,9 @@ async fn auto_inbox_signed_resume_without_signer_keeps_freshness_check() {
         now,
     );
     {
-        let manager = first.accounts();
-        let mut c = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
-        for step in [
-            OnboardingStep::Profile,
-            OnboardingStep::Follows,
-            OnboardingStep::Relays,
-        ] {
-            c.set(step, OnboardingStatus::Passed, Vec::new());
-        }
-        c.records[OnboardingStep::Relays.index()] =
-            Some(auto_inbox_base_events(&keys, now)[2].clone());
-        c.auto_inbox = Some(auto_inbox::PendingAutoInbox {
-            relays: vec!["wss://default.example".into()],
-            targets: vec!["wss://default.example".into()],
-            phase: auto_inbox::PendingAutoInboxPhase::Signed { event: presigned },
-            may_have_published: Some(false),
-        });
-        c.set(
-            OnboardingStep::InboxRelays,
-            OnboardingStatus::Checking,
-            Vec::new(),
-        );
-        manager.account_setup().save_onboarding(&mut c).unwrap();
+        let setup = first.account_setup();
+        let mut c = setup.auto_inbox_checkpoint(&id, &keys, now);
+        setup.save_signed_inbox(&mut c, presigned, vec!["wss://default.example".into()]);
     }
     first.shutdown_and_close().await.unwrap();
 
@@ -13241,12 +11930,7 @@ async fn auto_inbox_signed_resume_without_signer_keeps_freshness_check() {
         waiting.steps[OnboardingStep::InboxRelays.index()].status,
         OnboardingStatus::WaitingForSigner
     );
-    let reloaded = reopened
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let reloaded = reopened.account_setup().persisted_checkpoint(&id);
     assert!(
         matches!(
             reloaded.auto_inbox.as_ref().map(|p| &p.phase),
@@ -13307,13 +11991,7 @@ async fn auto_inbox_future_dated_record_survives_two_empty_retries() {
     *network.events.lock() = events;
     runtime
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            OnboardingOptions {
-                create_missing_inbox_list: true,
-                ..options()
-            },
-        )
+        .begin_with_keys(&keys, auto_inbox_options())
         .await
         .unwrap();
     let first_run = runtime.account_setup().run_onboarding(&id).await.unwrap();
@@ -13350,14 +12028,7 @@ async fn auto_inbox_refreshes_stale_prerequisites_and_locks_actions_while_sendin
     network.zero_acks.store(true, Ordering::SeqCst);
     runtime
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            OnboardingOptions {
-                create_missing_inbox_list: true,
-                pass_device_notice_when_none_found: true,
-                ..options()
-            },
-        )
+        .begin_with_keys(&keys, auto_inbox_with_device_pass())
         .await
         .unwrap();
     let paused = runtime.account_setup().run_onboarding(&id).await.unwrap();
@@ -13431,14 +12102,10 @@ async fn auto_inbox_refreshes_stale_prerequisites_and_locks_actions_while_sendin
     // Age Relays past CHECK_MAX_AGE and change kind-10002 on relays before retrying.
     let stale = unix_now_seconds() - CHECK_MAX_AGE - 10;
     {
-        let manager = runtime.accounts();
-        let mut c = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let setup = runtime.account_setup();
+        let mut c = setup.persisted_checkpoint(&id);
         c.snapshot.steps[OnboardingStep::Relays.index()].checked_at = Some(stale);
-        manager.account_setup().save_onboarding(&mut c).unwrap();
+        setup.save_onboarding(&mut c).unwrap();
     }
     network.events.lock().push(signed(
         &keys,
@@ -13498,10 +12165,7 @@ async fn auto_inbox_external_signer_rejection_falls_back_to_manual_selection() {
                 sign_calls: calls.clone(),
                 fail_discovery_on_sign: None,
             },
-            OnboardingOptions {
-                create_missing_inbox_list: true,
-                ..options()
-            },
+            auto_inbox_options(),
         )
         .await
         .unwrap();
@@ -13560,10 +12224,7 @@ async fn auto_inbox_external_signer_incomplete_freshness_retries_exact_bytes() {
                 sign_calls: calls.clone(),
                 fail_discovery_on_sign: Some(network.clone()),
             },
-            OnboardingOptions {
-                create_missing_inbox_list: true,
-                ..options()
-            },
+            auto_inbox_options(),
         )
         .await
         .unwrap();
@@ -13614,13 +12275,7 @@ async fn auto_inbox_interrupted_route_check_persists_seen_list_and_retires_signe
         *network.events.lock() = events;
         first
             .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                OnboardingOptions {
-                    create_missing_inbox_list: true,
-                    ..options()
-                },
-            )
+            .begin_with_keys(&keys, auto_inbox_options())
             .await
             .unwrap();
         if with_signed_candidate {
@@ -13631,33 +12286,9 @@ async fn auto_inbox_interrupted_route_check_persists_seen_list_and_retires_signe
                 "",
                 now - 1,
             );
-            let manager = first.accounts();
-            let mut c = manager
-                .setup_records()
-                .onboarding_checkpoint(&id)
-                .unwrap()
-                .unwrap();
-            for step in [
-                OnboardingStep::Profile,
-                OnboardingStep::Follows,
-                OnboardingStep::Relays,
-            ] {
-                c.set(step, OnboardingStatus::Passed, Vec::new());
-            }
-            c.records[OnboardingStep::Relays.index()] =
-                Some(auto_inbox_base_events(&keys, now)[2].clone());
-            c.auto_inbox = Some(auto_inbox::PendingAutoInbox {
-                relays: vec!["wss://default.example".into()],
-                targets: vec!["wss://default.example".into()],
-                phase: auto_inbox::PendingAutoInboxPhase::Signed { event: presigned },
-                may_have_published: Some(false),
-            });
-            c.set(
-                OnboardingStep::InboxRelays,
-                OnboardingStatus::Checking,
-                Vec::new(),
-            );
-            manager.account_setup().save_onboarding(&mut c).unwrap();
+            let setup = first.account_setup();
+            let mut c = setup.auto_inbox_checkpoint(&id, &keys, now);
+            setup.save_signed_inbox(&mut c, presigned, vec!["wss://default.example".into()]);
         }
         network
             .block_inbox_route_check
@@ -13682,12 +12313,7 @@ async fn auto_inbox_interrupted_route_check_persists_seen_list_and_retires_signe
             .store(false, Ordering::SeqCst);
         network.events.lock().retain(|e| e.kind != 10050);
         let reopened = self::runtime(dir.path(), network.clone());
-        let checkpoint_before = reopened
-            .accounts()
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let checkpoint_before = reopened.account_setup().persisted_checkpoint(&id);
         assert!(checkpoint_before.seen_signed_inbox_list);
         assert!(checkpoint_before.auto_inbox.is_none());
 
@@ -13764,12 +12390,7 @@ async fn signed_out_reimport_applies_incoming_opt_in_flags_and_unfinished_preser
         .await
         .unwrap();
     assert!(!reset_off.ready);
-    let checkpoint_off = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let checkpoint_off = runtime.account_setup().persisted_checkpoint(&id);
     assert!(!checkpoint_off.options.create_missing_inbox_list);
     assert!(!checkpoint_off.options.pass_device_notice_when_none_found);
 
@@ -13787,12 +12408,7 @@ async fn signed_out_reimport_applies_incoming_opt_in_flags_and_unfinished_preser
         )
         .await
         .unwrap();
-    let checkpoint_unfinished = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let checkpoint_unfinished = runtime.account_setup().persisted_checkpoint(&id);
     assert!(!checkpoint_unfinished.options.create_missing_inbox_list);
     assert!(
         !checkpoint_unfinished
@@ -13853,12 +12469,7 @@ async fn signed_out_reimport_applies_incoming_opt_in_flags_and_unfinished_preser
         )
         .await
         .unwrap();
-    let checkpoint_on = runtime
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
+    let checkpoint_on = runtime.account_setup().persisted_checkpoint(&id);
     assert!(checkpoint_on.options.create_missing_inbox_list);
     assert!(checkpoint_on.options.pass_device_notice_when_none_found);
     let auto_done = runtime.account_setup().run_onboarding(&id).await.unwrap();
@@ -13884,14 +12495,7 @@ async fn auto_inbox_resumes_route_check_from_accepted_event_without_republishing
     *network.events.lock() = auto_inbox_base_events(&keys, now);
     first
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            OnboardingOptions {
-                create_missing_inbox_list: true,
-                pass_device_notice_when_none_found: true,
-                ..options()
-            },
-        )
+        .begin_with_keys(&keys, auto_inbox_with_device_pass())
         .await
         .unwrap();
 
@@ -13987,13 +12591,7 @@ async fn auto_inbox_does_not_overwrite_legacy_cached_inbox_routes() {
     *network.events.lock() = auto_inbox_base_events(&keys, now);
     runtime
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            OnboardingOptions {
-                create_missing_inbox_list: true,
-                ..options()
-            },
-        )
+        .begin_with_keys(&keys, auto_inbox_options())
         .await
         .unwrap();
 
@@ -14030,10 +12628,6 @@ async fn auto_inbox_does_not_overwrite_legacy_cached_inbox_routes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_inbox_definitive_publish_refusal_unlocks_relay_edit_while_uncertain_send_keeps_sending()
  {
-    use cgka_traits::{
-        TransportEndpointFailure, TransportEndpointFailureKind as Kind,
-        TransportEndpointRejectionCategory as Cat,
-    };
     let now = unix_now_seconds();
 
     // 1. Definitive refusal on every target with no prior exposure retains the
@@ -14048,18 +12642,7 @@ async fn auto_inbox_definitive_publish_refusal_unlocks_relay_edit_while_uncertai
         let keys = nostr::prelude::Keys::generate();
         let id = keys.public_key().to_hex();
         *network.events.lock() = auto_inbox_base_events(&keys, now);
-        network.publish_failures.lock().insert(
-            "wss://".into(),
-            TransportEndpointFailure {
-                endpoint: TransportEndpoint("wss://default.example".into()),
-                kind: Kind::TerminalRejected,
-                rejection_category: Some(Cat::Blocked),
-                reason: "blocked: policy".into(),
-                size_class: None,
-                required_pow_difficulty: None,
-                pre_send: false,
-            },
-        );
+        block_all_publications(&network, "wss://default.example", "blocked: policy");
         let sign_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         first
             .account_setup()
@@ -14071,10 +12654,7 @@ async fn auto_inbox_definitive_publish_refusal_unlocks_relay_edit_while_uncertai
                     sign_calls: sign_calls.clone(),
                     fail_discovery_on_sign: None,
                 },
-                OnboardingOptions {
-                    create_missing_inbox_list: true,
-                    ..options()
-                },
+                auto_inbox_options(),
             )
             .await
             .unwrap();
@@ -14098,12 +12678,7 @@ async fn auto_inbox_definitive_publish_refusal_unlocks_relay_edit_while_uncertai
         );
         assert_eq!(sign_calls.load(Ordering::SeqCst), 1);
 
-        let checkpoint = first
-            .accounts()
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let checkpoint = first.account_setup().persisted_checkpoint(&id);
         let original_event = match checkpoint.auto_inbox.as_ref() {
             Some(auto_inbox::PendingAutoInbox {
                 phase: auto_inbox::PendingAutoInboxPhase::Sending { event },
@@ -14211,27 +12786,10 @@ async fn auto_inbox_definitive_publish_refusal_unlocks_relay_edit_while_uncertai
         let keys = nostr::prelude::Keys::generate();
         let id = keys.public_key().to_hex();
         *network.events.lock() = auto_inbox_base_events(&keys, now);
-        network.publish_failures.lock().insert(
-            "wss://".into(),
-            TransportEndpointFailure {
-                endpoint: TransportEndpoint("wss://default.example".into()),
-                kind: Kind::TerminalRejected,
-                rejection_category: Some(Cat::Blocked),
-                reason: "blocked: policy".into(),
-                size_class: None,
-                required_pow_difficulty: None,
-                pre_send: false,
-            },
-        );
+        block_all_publications(&network, "wss://default.example", "blocked: policy");
         runtime
             .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                OnboardingOptions {
-                    create_missing_inbox_list: true,
-                    ..options()
-                },
-            )
+            .begin_with_keys(&keys, auto_inbox_options())
             .await
             .unwrap();
 
@@ -14251,12 +12809,7 @@ async fn auto_inbox_definitive_publish_refusal_unlocks_relay_edit_while_uncertai
                     .actions
                     .contains(&OnboardingAction::EditRelays)
             );
-            let checkpoint = runtime
-                .accounts()
-                .setup_records()
-                .onboarding_checkpoint(&id)
-                .unwrap()
-                .unwrap();
+            let checkpoint = runtime.account_setup().persisted_checkpoint(&id);
             assert!(checkpoint.auto_inbox.is_none());
             assert!(checkpoint.auto_inbox_declined);
         }
@@ -14270,12 +12823,7 @@ async fn auto_inbox_definitive_publish_refusal_unlocks_relay_edit_while_uncertai
             .await
             .unwrap();
         assert!(proposed.proposal.is_some());
-        let checkpoint = runtime
-            .accounts()
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
+        let checkpoint = runtime.account_setup().persisted_checkpoint(&id);
         assert!(checkpoint.auto_inbox.is_none());
         assert!(checkpoint.auto_inbox_declined);
         runtime.shutdown_and_close().await.unwrap();
@@ -14293,20 +12841,11 @@ async fn auto_inbox_definitive_publish_refusal_unlocks_relay_edit_while_uncertai
         *network.events.lock() = auto_inbox_base_events(&keys, now);
         first
             .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                OnboardingOptions {
-                    create_missing_inbox_list: true,
-                    ..options()
-                },
-            )
+            .begin_with_keys(&keys, auto_inbox_options())
             .await
             .unwrap();
 
-        let hold = first
-            .accounts()
-            .account_setup()
-            .install_onboarding_publication_hold();
+        let hold = first.account_setup().install_onboarding_publication_hold();
         let run_first = first.clone();
         let run_id = id.clone();
         let task =
@@ -14319,18 +12858,7 @@ async fn auto_inbox_definitive_publish_refusal_unlocks_relay_edit_while_uncertai
             .expect("only test holds runtime");
         first.shutdown_and_close().await.unwrap();
 
-        network.publish_failures.lock().insert(
-            "wss://".into(),
-            TransportEndpointFailure {
-                endpoint: TransportEndpoint("wss://default.example".into()),
-                kind: Kind::TerminalRejected,
-                rejection_category: Some(Cat::Blocked),
-                reason: "blocked: policy".into(),
-                size_class: None,
-                required_pow_difficulty: None,
-                pre_send: false,
-            },
-        );
+        block_all_publications(&network, "wss://default.example", "blocked: policy");
         let reopened = self::runtime(dir.path(), network.clone());
         let resumed = reopened.account_setup().run_onboarding(&id).await.unwrap();
         let step = &resumed.steps[OnboardingStep::InboxRelays.index()];
@@ -14381,27 +12909,10 @@ async fn auto_inbox_definitive_publish_refusal_unlocks_relay_edit_while_uncertai
         let keys = nostr::prelude::Keys::generate();
         let id = keys.public_key().to_hex();
         *network.events.lock() = auto_inbox_base_events(&keys, now);
-        network.publish_failures.lock().insert(
-            "wss://".into(),
-            TransportEndpointFailure {
-                endpoint: TransportEndpoint("wss://default.example".into()),
-                kind: Kind::TerminalRejected,
-                rejection_category: Some(Cat::Blocked),
-                reason: "blocked: policy".into(),
-                size_class: None,
-                required_pow_difficulty: None,
-                pre_send: false,
-            },
-        );
+        block_all_publications(&network, "wss://default.example", "blocked: policy");
         runtime
             .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                OnboardingOptions {
-                    create_missing_inbox_list: true,
-                    ..options()
-                },
-            )
+            .begin_with_keys(&keys, auto_inbox_options())
             .await
             .unwrap();
         let refused = runtime.account_setup().run_onboarding(&id).await.unwrap();
@@ -14447,14 +12958,7 @@ async fn auto_inbox_verifying_resume_ingests_into_directory_without_republishing
     *network.events.lock() = auto_inbox_base_events(&keys, now);
     first
         .account_setup()
-        .begin_onboarding(
-            Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            OnboardingOptions {
-                create_missing_inbox_list: true,
-                pass_device_notice_when_none_found: true,
-                ..options()
-            },
-        )
+        .begin_with_keys(&keys, auto_inbox_with_device_pass())
         .await
         .unwrap();
 
@@ -14468,43 +12972,9 @@ async fn auto_inbox_verifying_resume_ingests_into_directory_without_republishing
         now,
     );
     {
-        let manager = first.accounts();
-        let mut c = manager
-            .setup_records()
-            .onboarding_checkpoint(&id)
-            .unwrap()
-            .unwrap();
-        for step in [
-            OnboardingStep::Profile,
-            OnboardingStep::Follows,
-            OnboardingStep::Relays,
-        ] {
-            c.set(step, OnboardingStatus::Passed, Vec::new());
-        }
-        c.records[OnboardingStep::Relays.index()] =
-            Some(auto_inbox_base_events(&keys, now)[2].clone());
-        c.records[OnboardingStep::InboxRelays.index()] = Some(accepted_event.clone());
-        c.seen_signed_inbox_list = true;
-        c.snapshot.created_inbox_list = Some(OnboardingCreatedInboxList {
-            relays: vec!["wss://default.example".into()],
-            event_id: accepted_event.id.clone(),
-            published_at: accepted_event.created_at,
-        });
-        c.auto_inbox = Some(auto_inbox::PendingAutoInbox {
-            relays: vec!["wss://default.example".into()],
-            targets: vec!["wss://default.example".into()],
-            phase: auto_inbox::PendingAutoInboxPhase::Verifying {
-                event: accepted_event.clone(),
-                accepted_endpoints: vec!["wss://default.example".into()],
-            },
-            may_have_published: Some(true),
-        });
-        c.set(
-            OnboardingStep::InboxRelays,
-            OnboardingStatus::Checking,
-            Vec::new(),
-        );
-        manager.account_setup().save_onboarding(&mut c).unwrap();
+        let setup = first.account_setup();
+        let mut c = setup.auto_inbox_checkpoint(&id, &keys, now);
+        setup.save_verifying_inbox(&mut c, accepted_event.clone());
     }
     assert!(first.account_inbox_relays(&id).unwrap().is_empty());
     first.shutdown_and_close().await.unwrap();
@@ -14578,14 +13048,7 @@ async fn auto_inbox_superseded_by_newer_directory_declaration_verifies_effective
         );
         runtime
             .account_setup()
-            .begin_onboarding(
-                Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-                OnboardingOptions {
-                    create_missing_inbox_list: true,
-                    pass_device_notice_when_none_found: true,
-                    ..options()
-                },
-            )
+            .begin_with_keys(&keys, auto_inbox_with_device_pass())
             .await
             .unwrap();
 
@@ -14601,43 +13064,9 @@ async fn auto_inbox_superseded_by_newer_directory_declaration_verifies_effective
             })
             .unwrap();
         {
-            let manager = runtime.accounts();
-            let mut c = manager
-                .setup_records()
-                .onboarding_checkpoint(&id)
-                .unwrap()
-                .unwrap();
-            for step in [
-                OnboardingStep::Profile,
-                OnboardingStep::Follows,
-                OnboardingStep::Relays,
-            ] {
-                c.set(step, OnboardingStatus::Passed, Vec::new());
-            }
-            c.records[OnboardingStep::Relays.index()] =
-                Some(auto_inbox_base_events(&keys, now)[2].clone());
-            c.records[OnboardingStep::InboxRelays.index()] = Some(older_accepted.clone());
-            c.seen_signed_inbox_list = true;
-            c.snapshot.created_inbox_list = Some(OnboardingCreatedInboxList {
-                relays: vec!["wss://default.example".into()],
-                event_id: older_accepted.id.clone(),
-                published_at: older_accepted.created_at,
-            });
-            c.auto_inbox = Some(auto_inbox::PendingAutoInbox {
-                relays: vec!["wss://default.example".into()],
-                targets: vec!["wss://default.example".into()],
-                phase: auto_inbox::PendingAutoInboxPhase::Verifying {
-                    event: older_accepted,
-                    accepted_endpoints: vec!["wss://default.example".into()],
-                },
-                may_have_published: Some(true),
-            });
-            c.set(
-                OnboardingStep::InboxRelays,
-                OnboardingStatus::Checking,
-                Vec::new(),
-            );
-            manager.account_setup().save_onboarding(&mut c).unwrap();
+            let setup = runtime.account_setup();
+            let mut c = setup.auto_inbox_checkpoint(&id, &keys, now);
+            setup.save_verifying_inbox(&mut c, older_accepted);
         }
 
         let snapshot = runtime.account_setup().run_onboarding(&id).await.unwrap();
