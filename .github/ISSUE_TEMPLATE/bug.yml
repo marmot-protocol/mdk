@@ -1,0 +1,89 @@
+name: Bug report
+description: Report reproducible incorrect behavior, crash, or performance regression in MDK
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Issues in this repository are public.** If you are reporting a suspected security vulnerability, use [GitHub private vulnerability reporting](https://github.com/marmot-protocol/mdk/security/advisories/new) instead. Keep personal forensic audit logs, private keys (`nsec`), relay secrets, and private message contents out of public issues; ordinary privacy bugs are welcome below.
+  - type: markdown
+    attributes:
+      value: |
+        <details>
+        <summary>Agent filing guidance</summary>
+
+        Before filing an agent-researched issue, read [AGENTS.md](https://github.com/marmot-protocol/mdk/blob/master/AGENTS.md) and [docs/product-constitution.md](https://github.com/marmot-protocol/mdk/blob/master/docs/product-constitution.md). Put a concise investigation in **Evidence** below; this guidance is not included in the submitted issue body.
+
+        - [ ] Check current `origin/master` or `origin/canary` source. Separate observed behavior, reproduced behavior, source findings, and hypotheses; never invent reproductions or test results.
+        - [ ] Search open and closed issues and PRs by symptom and root cause. Link canonical tracking issues instead of opening duplicates.
+        - [ ] Trace the owning crate (`cgka-engine`, `marmot-session`, `marmot-app`, `storage-sqlite`, `transport-nostr*`, bindings, or CLI) and check restart, offline, and multi-device recovery boundaries.
+        - [ ] Verify MDK vs. host-app vs. protocol spec ownership (`marmot-protocol/marmot` for wire rules; MDK for shared product rules/state; host apps for UI/platform integration).
+        - [ ] Propose the smallest sufficient regression test or invariant check. Separate checks actually run from checks proposed.
+        - [ ] Never claim or overwrite an issue already assigned to a teammate or linked to an open PR. Sanitize all pubkeys, group ids, relay URLs, and key material before submitting.
+
+        Ordinary reporters can submit their observations without completing this investigation.
+
+        </details>
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What happened, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction
+      description: Give the smallest reliable sequence, test command, or fixture that triggers the bug.
+      placeholder: |
+        1. Set up …
+        2. Run …
+        3. Observe …
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: MDK version, tag, or commit
+      placeholder: e.g. v0.24.0, 0.25.0-dev @ abc1234, or MarmotKit / wn version
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Platform and host environment
+      placeholder: e.g. Rust 1.100.1 on macOS arm64, iOS 18 (MarmotKit), Android API 35, Linux x86_64
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area / crate
+      options:
+        - cgka-engine / MLS / convergence
+        - marmot-app / marmot-session / marmot-account
+        - storage-sqlite / media-store / migrations
+        - transport-nostr / relay plane / nostr-directory
+        - marmot-uniffi (Swift / Kotlin bindings)
+        - marmot-c (C ABI bindings)
+        - wn CLI / daemon
+        - Observability / forensics / diagnostics
+        - CI / build / tooling
+        - Unsure
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: Paste sanitized failing test output, stack traces, or minimal repro snippets. Never include private keys or private conversation data.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched open and closed issues for this problem.
+          required: true
+        - label: I removed secrets, private keys, and private conversation data from the report.
+          required: true
