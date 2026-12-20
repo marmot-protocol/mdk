@@ -2625,6 +2625,18 @@ fn restage_drained_queued_intent_rejects_non_invite_intents() {
     );
     alice.confirm_published(pending).unwrap();
 
+    // Once `pending` is already gone from the epoch manager, both methods must
+    // report `UnknownPending` (not `InvalidTransition`) so dropped-seal
+    // maintenance cleanup can clear a retry after a post-commit failure.
+    assert!(matches!(
+        alice.restage_drained_queued_intent(pending, OutboundRatchetTreeMode::ExternalReference),
+        Err(EngineError::UnknownPending)
+    ));
+    assert!(matches!(
+        alice.publish_failed_ratchet_tree_upload_refused(pending),
+        Err(EngineError::UnknownPending)
+    ));
+
     // Direct (non-queued) Invite commit must also be rejected by both methods.
     let (mut carol, _carol_storage) = build_client_with_clock(b"restage-kind-carol", clock.clone());
     let carol_kp = carol.fresh_key_package().unwrap();

@@ -2373,6 +2373,9 @@ impl<S: StorageProvider> Engine<S> {
         pending: PendingStateRef,
         to: &'static str,
     ) -> Result<(GroupId, cgka_traits::storage::QueuedOutboundIntent), EngineError> {
+        let Some(pending_kind) = self.epoch_manager.kind_for_pending(pending) else {
+            return Err(EngineError::UnknownPending);
+        };
         let Some((group_id, intent_id)) = self.queued_intent_by_pending.get(&pending).cloned()
         else {
             return Err(EngineError::InvalidTransition(
@@ -2383,9 +2386,7 @@ impl<S: StorageProvider> Engine<S> {
                 },
             ));
         };
-        if self.epoch_manager.kind_for_pending(pending)
-            != Some(crate::epoch_manager::PendingKind::GroupEvolution)
-        {
+        if pending_kind != crate::epoch_manager::PendingKind::GroupEvolution {
             return Err(EngineError::InvalidTransition(
                 cgka_traits::InvalidTransition {
                     from: "PendingPublish",
