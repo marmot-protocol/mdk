@@ -44,7 +44,7 @@ impl Marmot {
                     },
                 )
                 .await?;
-            Ok(ConversationWindowSubscription::new(inner))
+            ConversationWindowSubscription::open(inner).await
         })
         .await
     }

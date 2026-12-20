@@ -841,6 +841,8 @@ pub(crate) struct MarmotAppInner {
     pub(crate) welcome_waves_in_flight: client::welcome_waves::WelcomeWavesInFlight,
     #[cfg(test)]
     pub(crate) notification_dispatches: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    pub(crate) recovery_runner_paused_idle: tokio::sync::watch::Sender<u64>,
     pub(crate) root: PathBuf,
     /// Present for exclusive-root entry points. Every clone shares this cell,
     /// so the root remains exclusively owned until all database-capable app and
@@ -2473,6 +2475,8 @@ impl MarmotApp {
             inner: Arc::new(MarmotAppInner {
                 #[cfg(test)]
                 notification_dispatches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                #[cfg(test)]
+                recovery_runner_paused_idle: tokio::sync::watch::channel(0).0,
                 root: root_path,
                 root_runtime_lease: Arc::new(Mutex::new(None)),
                 onboarding_transactions: Arc::default(),
@@ -10782,6 +10786,12 @@ struct SharedAppRouting {
     /// across relays without weakening flap resistance between unrelated
     /// disconnects.
     recovery_runner_connectivity_restored: Arc<std::sync::atomic::AtomicU64>,
+    /// Units whose standing live tail ended (on disconnect or post-EOSE
+    /// `CLOSED`), queued for the account's recovery runner so coalesced
+    /// EOSE+`CLOSED` sequences between two surveys still invalidate the unit's
+    /// settled tail-less cutoff and trigger a paused status refresh.
+    recovery_runner_ended_live_tails:
+        Arc<Mutex<crate::client::history_recovery::recovery_runner::EndedLiveTails>>,
     /// What replacements changed that the account's recovery runner has not
     /// settled yet. `None` until a runner tracks them, so nothing is kept
     /// while none runs.
@@ -10789,7 +10799,7 @@ struct SharedAppRouting {
     /// The routes the account's recovery runner last found catching up;
     /// `None` until one has surveyed.
     recovery_runner_catching_up: tokio::sync::watch::Sender<
-        Option<std::collections::BTreeSet<storage_sqlite::TransportReconciliationRoute>>,
+        Option<Arc<std::collections::BTreeSet<storage_sqlite::TransportReconciliationRoute>>>,
     >,
 }
 
@@ -10916,6 +10926,7 @@ impl AppTransportRouting {
                 recovery_runner_connectivity_restored: Arc::new(std::sync::atomic::AtomicU64::new(
                     0,
                 )),
+                recovery_runner_ended_live_tails: Arc::default(),
                 route_changes: Mutex::default(),
                 recovery_runner_catching_up: tokio::sync::watch::channel(None).0,
             }),
@@ -10967,6 +10978,39 @@ impl AppTransportRouting {
         self.inner.recovery_runner_connectivity_restored.clone()
     }
 
+    /// Pending ended live-tail units queued for the recovery runner.
+    fn recovery_runner_ended_live_tails(
+        &self,
+    ) -> Arc<Mutex<crate::client::history_recovery::recovery_runner::EndedLiveTails>> {
+        self.inner.recovery_runner_ended_live_tails.clone()
+    }
+
+    /// Record specific `(route, relay)` units whose standing live tail ended
+    /// and wake the recovery runner.
+    fn note_ended_live_tails(
+        &self,
+        units: impl IntoIterator<Item = crate::client::history_recovery::recovery_runner::UnitKey>,
+    ) {
+        self.inner
+            .recovery_runner_ended_live_tails
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(units);
+        self.wake_recovery_runner();
+    }
+
+    /// Record that ended live-tail tracking overflowed or reset, so the
+    /// recovery runner must renew all windows and refresh status across
+    /// current routes.
+    fn note_ended_live_tails_all(&self) {
+        self.inner
+            .recovery_runner_ended_live_tails
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_all();
+        self.wake_recovery_runner();
+    }
+
     /// Signal a genuine `ConnectivityRestored` edge to the recovery runner and
     /// wake it.
     fn note_connectivity_restored(&self) {
@@ -10980,7 +11024,7 @@ impl AppTransportRouting {
     fn recovery_runner_catching_up(
         &self,
     ) -> tokio::sync::watch::Sender<
-        Option<std::collections::BTreeSet<storage_sqlite::TransportReconciliationRoute>>,
+        Option<Arc<std::collections::BTreeSet<storage_sqlite::TransportReconciliationRoute>>>,
     > {
         self.inner.recovery_runner_catching_up.clone()
     }
@@ -10992,7 +11036,7 @@ impl AppTransportRouting {
     fn subscribe_recovery_runner_catching_up(
         &self,
     ) -> tokio::sync::watch::Receiver<
-        Option<std::collections::BTreeSet<storage_sqlite::TransportReconciliationRoute>>,
+        Option<Arc<std::collections::BTreeSet<storage_sqlite::TransportReconciliationRoute>>>,
     > {
         self.inner.recovery_runner_catching_up.subscribe()
     }

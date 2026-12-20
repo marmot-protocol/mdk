@@ -152,7 +152,7 @@ pub(crate) struct GroupNotices {
 /// wrong. Only a survey that changed the set counts: the runner sends none
 /// that would not (mdk#3273).
 pub(crate) struct SurveyMark(
-    tokio::sync::watch::Receiver<Option<BTreeSet<TransportReconciliationRoute>>>,
+    tokio::sync::watch::Receiver<Option<Arc<BTreeSet<TransportReconciliationRoute>>>>,
 );
 
 impl SurveyMark {
@@ -167,7 +167,7 @@ impl SurveyMark {
     #[cfg(test)]
     pub(crate) fn settled_idle(&self) -> bool {
         let survey = self.0.borrow();
-        !self.landed_since() && survey.as_ref().is_some_and(BTreeSet::is_empty)
+        !self.landed_since() && survey.as_deref().is_some_and(BTreeSet::is_empty)
     }
 }
 
@@ -345,10 +345,10 @@ impl AppClient {
         }
         let mut catching_up = BTreeSet::new();
         let mut inbox_catching_up = false;
-        for route in surveyed.into_iter().flatten() {
-            if route == TransportReconciliationRoute::Inbox {
+        for route in surveyed.as_deref().into_iter().flatten() {
+            if *route == TransportReconciliationRoute::Inbox {
                 inbox_catching_up = true;
-            } else if let Some(Some(group_id)) = routes.get(&route) {
+            } else if let Some(Some(group_id)) = routes.get(route) {
                 catching_up.insert(group_id.clone());
             }
         }

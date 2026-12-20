@@ -1040,7 +1040,7 @@ pub struct AccountDeviceRuntime<A, R = StaticTransportRouting, K = NoopKeyPackag
     monotonic_clock: Arc<dyn MonotonicClock>,
     entropy: Arc<dyn EntropySource>,
     maintenance_timing: MaintenanceTiming,
-    maintenance_paused: bool,
+    maintenance_paused_watch: tokio::sync::watch::Sender<bool>,
     /// Commits noted before their Welcome seal. They stay here until returned
     /// to a caller, durably staged for fanout, or rolled back. Maintenance
     /// rolls back any commit left here when a call is dropped.
@@ -1243,7 +1243,7 @@ where
             monotonic_clock: Arc::new(SystemMonotonicClock::default()),
             entropy: Arc::new(OsEntropy),
             maintenance_timing: MaintenanceTiming::default(),
-            maintenance_paused: false,
+            maintenance_paused_watch: tokio::sync::watch::channel(false).0,
             sealing_commits: Vec::new(),
             queued_seal_refusals: HashMap::new(),
             seal_rollback_batch: None,
@@ -3112,7 +3112,7 @@ where
             // work, so it leaves the replacement for resume.
             if result.as_ref().is_err_and(|error| error.artifact_unusable)
                 && mode == KeyPackagePreparationMode::PrepareIfNeeded
-                && !self.maintenance_paused
+                && !self.maintenance_is_paused()
                 && may_replace_unusable_artifact(&lifecycle)
             {
                 tracing::info!(
@@ -3710,7 +3710,7 @@ where
     /// stays unset until at least one relay accepts so disabled retries
     /// continue with backoff.
     async fn withdraw_disabled_secondary_slots(&mut self) -> AccountResult<()> {
-        if self.maintenance_paused || self.key_package_slot_withdrawn {
+        if self.maintenance_is_paused() || self.key_package_slot_withdrawn {
             return Ok(());
         }
         let entries = self.disabled_secondary_slots_needing_withdrawal()?;
@@ -3980,7 +3980,7 @@ where
             // replacement for resume and backs off as for any failure.
             Err(error)
                 if error.artifact_unusable
-                    && !self.maintenance_paused
+                    && !self.maintenance_is_paused()
                     && may_replace_unusable_artifact(&lifecycle) =>
             {
                 self.replace_unusable_current_artifact_for(ciphersuite, &mut lifecycle)?;
@@ -4202,7 +4202,7 @@ where
         rows: Option<&GroupMaintenanceRows>,
     ) -> AccountResult<GroupMaintenanceStatus> {
         let mut obligations = self.session.maintenance_obligations_for_group(group_id)?;
-        if self.maintenance_paused {
+        if self.maintenance_is_paused() {
             // Pause is intentionally process-local. Project it in status
             // without overwriting the durable phase/deadlines needed by resume.
             for obligation in &mut obligations {
@@ -4228,7 +4228,7 @@ where
                     .filter(|fanout| fanout.group_id.as_ref() == Some(group_id))
                     .collect(),
             },
-            paused: self.maintenance_paused,
+            paused: self.maintenance_is_paused(),
         })
     }
 
@@ -4244,15 +4244,45 @@ where
     }
 
     pub fn pause_maintenance(&mut self) {
-        self.maintenance_paused = true;
+        self.maintenance_paused_watch.send_if_modified(|paused| {
+            if *paused {
+                false
+            } else {
+                *paused = true;
+                true
+            }
+        });
     }
 
     pub fn resume_maintenance(&mut self) {
-        self.maintenance_paused = false;
+        self.maintenance_paused_watch.send_if_modified(|paused| {
+            if !*paused {
+                false
+            } else {
+                *paused = false;
+                true
+            }
+        });
     }
 
     pub fn maintenance_is_paused(&self) -> bool {
-        self.maintenance_paused
+        *self.maintenance_paused_watch.borrow()
+    }
+
+    /// Read-only live subscription to [`Self::maintenance_is_paused`] so the
+    /// recovery runner and background housekeeping tasks observe pause/resume
+    /// transitions immediately when [`Self::pause_maintenance`] or
+    /// [`Self::resume_maintenance`] runs.
+    pub fn subscribe_maintenance_paused(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.maintenance_paused_watch.subscribe()
+    }
+
+    pub fn set_block_in_place_on_multi_thread(&mut self, enabled: bool) {
+        self.session.set_block_in_place_on_multi_thread(enabled);
+    }
+
+    pub fn block_in_place_on_multi_thread(&self) -> bool {
+        self.session.block_in_place_on_multi_thread()
     }
 
     pub fn schedule_manual_self_update(
@@ -4645,7 +4675,7 @@ where
             let advertised = boxed(|| self.advertise_ciphersuites_for_maintenance(held)).await?;
             output.absorb_account_effects(advertised);
         }
-        if !self.maintenance_paused && !self.key_package_slot_withdrawn {
+        if !self.maintenance_is_paused() && !self.key_package_slot_withdrawn {
             self.withdraw_disabled_secondary_slots().await?;
         }
         for ciphersuite in self.session.supported_ciphersuite_ids() {
@@ -4673,9 +4703,9 @@ where
             // therefore waits for resume like every other new preparation.
             let key_package_prepared =
                 self.has_prepared_key_package_replacement_for(ciphersuite)?;
-            if key_package_due && (!self.maintenance_paused || key_package_prepared) {
+            if key_package_due && (!self.maintenance_is_paused() || key_package_prepared) {
                 let started = self.monotonic_clock.elapsed();
-                let mode = if self.maintenance_paused {
+                let mode = if self.maintenance_is_paused() {
                     KeyPackagePreparationMode::PreparedOnly
                 } else {
                     KeyPackagePreparationMode::PrepareIfNeeded
@@ -4721,7 +4751,7 @@ where
 
         // Old groups have no enrollment row and are intentionally excluded.
         let mut active_obligations = self.session.maintenance_obligations()?;
-        let live_groups = if self.maintenance_paused {
+        let live_groups = if self.maintenance_is_paused() {
             Vec::new()
         } else {
             self.session.live_group_ids()?
@@ -4765,7 +4795,7 @@ where
             }
         }
 
-        if !self.maintenance_paused {
+        if !self.maintenance_is_paused() {
             self.schedule_leaf_refreshes(now, &live_groups, &mut active_obligations)?;
         }
 
@@ -4844,7 +4874,7 @@ where
                 obligation.overdue = true;
             }
 
-            if self.maintenance_paused {
+            if self.maintenance_is_paused() {
                 let Some(evolutions) = skips_group_this_tick(
                     self.session
                         .group_evolutions_for_group(&obligation.group_id),
@@ -5121,7 +5151,7 @@ where
             self.persist_if_changed(&original, &obligation)?;
         }
         boxed(|| self.activate_due_account_devices(held, &mut output)).await?;
-        if !self.maintenance_paused {
+        if !self.maintenance_is_paused() {
             boxed(|| self.answer_owed_reinit_requests(&mut output)).await?;
             boxed(|| self.send_due_reinit_auto_upgrades(&live_groups, held, &mut output)).await?;
             boxed(|| self.complete_owed_reinit_phase2(&mut output)).await?;

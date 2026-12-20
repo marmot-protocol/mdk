@@ -493,8 +493,28 @@ fn capture_conversation_from_session(
 pub struct ConversationWindowHandle {
     commands: mpsc::Sender<Command>,
     closed: tokio_util::sync::CancellationToken,
+    stopping: watch::Receiver<bool>,
 }
 impl ConversationWindowHandle {
+    /// Cancel this window handle and stop its native window actor immediately.
+    /// Idempotent; safe to call while a host conversion task still holds the
+    /// subscription value.
+    pub fn close(&self) {
+        self.closed.cancel();
+    }
+    /// Completes when the owning runtime begins shutting down, the subscription
+    /// is closed, or the native window actor exits (for example on account
+    /// removal/reset or a terminal error). Cancel-safe and does not retain the
+    /// subscription's update stream.
+    pub async fn wait_for_closed(&self) {
+        let mut stopping = self.stopping.clone();
+        tokio::select! {
+            biased;
+            _ = wait_for_runtime_shutdown(&mut stopping) => {}
+            _ = self.closed.cancelled() => {}
+            _ = self.commands.closed() => {}
+        }
+    }
     /// Extend context around the retained visible anchor, keeping at most 200 rows.
     /// This never implicitly moves the visible anchor. At the cap, a request may
     /// return the same rows even when `has_more_before`/`has_more_after` is true:
@@ -573,6 +593,25 @@ pub struct RuntimeConversationWindowSubscription {
 impl RuntimeConversationWindowSubscription {
     pub fn window_handle(&self) -> ConversationWindowHandle {
         self.handle.clone()
+    }
+    /// Completes when the owning runtime begins shutting down or the native
+    /// window actor exits (for example on account removal/reset or a terminal
+    /// window error). Returns `Err(error)` if the actor exited with a terminal
+    /// error, or `Ok(())` on clean closure. Does not advance `self.updates`'s
+    /// seen cursor while non-terminal snapshots arrive. Cancel-safe.
+    pub async fn wait_for_terminal(&mut self) -> Result<(), ConversationWindowError> {
+        let mut updates = self.updates.clone();
+        let mut stopping = self.stopping.clone();
+        tokio::select! {
+            biased;
+            _ = wait_for_runtime_shutdown(&mut stopping) => Ok(()),
+            _ = async {
+                while updates.changed().await.is_ok() {}
+            } => match self.updates.borrow_and_update().as_ref() {
+                Err(error) if error.terminal() => Err(error.clone()),
+                _ => Ok(()),
+            },
+        }
     }
     /// Cancellation does not consume a notification; no command lock is held.
     pub async fn recv(
@@ -1078,6 +1117,8 @@ impl MarmotAppRuntime {
             let (updates, rx) = watch::channel(Ok(snapshot.clone()));
             let (commands, command_rx) = mpsc::channel(8);
             let closed = tokio_util::sync::CancellationToken::new();
+            let closed_for_actor = closed.clone();
+            let stopping = self.shared.lifecycle().subscribe_shutdown();
             let snapshot_for_actor = snapshot.clone();
             let accounts = self.accounts.clone();
             let label = reader.label.clone();
@@ -1092,7 +1133,8 @@ impl MarmotAppRuntime {
                         sources,
                         resets,
                         command_rx,
-                        updates
+                        updates,
+                        closed_for_actor,
                     ),
                 );
             });
@@ -1101,9 +1143,10 @@ impl MarmotAppRuntime {
                 handle: ConversationWindowHandle {
                     commands,
                     closed: closed.clone(),
+                    stopping: stopping.clone(),
                 },
                 updates: rx,
-                stopping: self.shared.lifecycle().subscribe_shutdown(),
+                stopping,
                 _close_on_drop: closed.drop_guard(),
             })
         })
@@ -1263,6 +1306,10 @@ impl Sources {
         }
     }
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "window actor takes its distinct reader, query state, event sources, channels, and cancellation token"
+)]
 async fn run(
     mut reader: Reader,
     mut position: ConversationWindowQuery,
@@ -1271,6 +1318,7 @@ async fn run(
     mut resets: broadcast::Receiver<String>,
     mut commands: mpsc::Receiver<Command>,
     updates: watch::Sender<Result<ConversationWindowSnapshot, ConversationWindowError>>,
+    closed: tokio_util::sync::CancellationToken,
 ) {
     let mut worker_updates = reader.worker.clone();
     let mut send_updates = reader.send_capture.changed.subscribe();
@@ -1294,6 +1342,7 @@ async fn run(
             _ = wait_for_runtime_shutdown(&mut stopping) => return,
             _ = wait_for_account_reset(&mut resets, &reader.label) => return,
             _ = updates.closed() => return,
+            _ = closed.cancelled() => return,
             _ = std::future::ready(()), if deferred_command.is_some() => deferred_command.take(),
             command = commands.recv() => { let Some(command) = command else { return; }; Some(command) },
             // A ready refresh outranks hot watches, while lifecycle and
@@ -1358,6 +1407,7 @@ async fn run(
             _ = wait_for_runtime_shutdown(&mut sources.stopping) => return,
             _ = wait_for_account_reset(&mut resets, &reset_label) => return,
             _ = updates.closed() => return,
+            _ = closed.cancelled() => return,
             // A fresh background capture can be queued behind publication.
             // Navigation may supersede that read; it must still pass the same
             // revision check on the next iteration. Explicit commands stay FIFO.

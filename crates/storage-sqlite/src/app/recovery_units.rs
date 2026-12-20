@@ -17,6 +17,35 @@
 #[cfg(test)]
 mod tests;
 
+const OBSERVED_CAPS_CACHE_MAX_ENTRIES: usize = 4096;
+
+#[derive(Default)]
+pub(crate) struct ObservedCapsCache {
+    data_version: i64,
+    observed_cap_mark: crate::RecoveryStatusMark,
+    entries: BTreeMap<(TransportReconciliationRoute, String), Option<u32>>,
+}
+
+fn read_unit_observed_cap_tx(
+    conn: &Connection,
+    route: &TransportReconciliationRoute,
+    relay: &str,
+) -> StorageResult<Option<u32>> {
+    let (kind, id) = route.storage_key();
+    let cap: Option<Option<i64>> = conn
+        .query_row_cached(
+            "SELECT observed_cap FROM account_recovery_units
+             WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3",
+            params![kind, id, relay],
+            |row| row.get(0),
+        )
+        .optional()
+        .storage()?;
+    cap.flatten()
+        .map(|cap| u32::try_from(cap).map_err(|_| invalid()))
+        .transpose()
+}
+
 #[cfg(test)]
 pub(super) const TEST_POLICY: RecoveryUnitPolicy = RecoveryUnitPolicy {
     backoff_base_seconds: 30,
@@ -1024,6 +1053,68 @@ pub(crate) fn retire_before_copy_unit_tx(
         .storage()?;
     }
     rearm_tx(conn, route, relay)
+}
+
+/// Read one group route's durable slow-route pacing and rolling-hour pause
+/// deadline on an already-locked connection. `Inbox` is exempt and returns
+/// default (eligible now).
+fn route_schedule_tx(
+    conn: &Connection,
+    route: &TransportReconciliationRoute,
+    policy: &RecoveryUnitPolicy,
+    now_seconds: u64,
+) -> StorageResult<RecoveryRouteSchedule> {
+    if matches!(route, TransportReconciliationRoute::Inbox) {
+        return Ok(RecoveryRouteSchedule::default());
+    }
+    let (kind, id) = route.storage_key();
+    let pacing = conn
+        .query_row_cached(
+            "SELECT slow_streak, backoff_step, next_attempt_at_seconds
+             FROM account_recovery_route_pacing
+             WHERE route_kind = ?1 AND route_id = ?2",
+            params![kind, id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .storage()?
+        .map(|(streak, step, next_at)| {
+            Ok::<_, cgka_traits::storage::StorageError>(RecoveryRoutePacing {
+                slow_streak: count(streak)?,
+                backoff_step: count(step)?,
+                next_attempt_at_seconds: i64_to_u64(next_at)?,
+            })
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let first = integer(now_seconds.saturating_sub(BUDGET_WINDOW_SECS) / 60)?;
+    let rows = crate::app::query_rows::<(i64, i64, i64)>(
+        conn,
+        "SELECT minute, attempts, event_bytes
+             FROM account_recovery_route_budget
+             WHERE route_kind = ?1 AND route_id = ?2 AND minute >= ?3
+             ORDER BY minute",
+        params![kind, id, first],
+        |row| row.try_into(),
+    )?
+    .into_iter()
+    .map(decode_budget)
+    .collect::<StorageResult<Vec<_>>>()?;
+    let paused_until_seconds = paused_until_for_budget_rows(
+        &rows,
+        policy.max_route_attempts_per_hour,
+        policy.max_route_event_bytes_per_hour,
+    );
+    Ok(RecoveryRouteSchedule {
+        pacing,
+        paused_until_seconds,
+    })
 }
 
 /// [`SqliteAppStorage::rearm_all_recovery_units`] inside the caller's
@@ -2435,6 +2526,67 @@ impl SqliteAppStorage {
         .storage()
     }
 
+    /// Arm due broken-unit probes only for the specified routes (used under
+    /// `HeldFramesOnly` so paused/wake-collection surveys never write probe
+    /// state for quiet groups while still arming held routes on time).
+    pub fn arm_due_recovery_probes_for_routes(
+        &self,
+        routes: &[TransportReconciliationRoute],
+        now_seconds: u64,
+        max_broken_probes: u32,
+    ) -> StorageResult<usize> {
+        if routes.is_empty() {
+            return Ok(0);
+        }
+        let now = integer(now_seconds)?;
+        let max_step = i64::from(max_broken_probes);
+        let due_routes: Vec<&TransportReconciliationRoute> = {
+            let conn = self.lock()?;
+            let mut due_routes = Vec::new();
+            for route in routes {
+                let (kind, id) = route.storage_key();
+                let due: bool = conn
+                    .query_row_cached(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM account_recovery_units
+                             WHERE route_kind = ?1 AND route_id = ?2
+                               AND state = 1 AND probe = 0
+                               AND next_attempt_at_seconds <= ?3
+                               AND backoff_step <= ?4
+                         )",
+                        params![kind, id, now, max_step],
+                        |row| row.get(0),
+                    )
+                    .storage()?;
+                if due {
+                    due_routes.push(route);
+                }
+            }
+            due_routes
+        };
+        if due_routes.is_empty() {
+            return Ok(0);
+        }
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            let mut armed = 0usize;
+            for route in &due_routes {
+                let (kind, id) = route.storage_key();
+                armed += conn
+                    .execute_cached(
+                        "UPDATE account_recovery_units SET probe = 1
+                         WHERE route_kind = ?1 AND route_id = ?2
+                           AND state = 1 AND probe = 0
+                           AND next_attempt_at_seconds <= ?3
+                           AND backoff_step <= ?4",
+                        params![kind, id, now, max_step],
+                    )
+                    .storage()?;
+            }
+            Ok(armed)
+        })
+    }
+
     /// Every broken unit still eligible for a timed probe
     /// (`backoff_step <= max_broken_probes`), which falls due at its
     /// `next_attempt_at_seconds`.
@@ -2582,6 +2734,174 @@ impl SqliteAppStorage {
             }
             Ok(())
         })
+    }
+
+    /// Largest persisted `observed_cap` per `(relay, is_inbox)` across the
+    /// requested current `(route, relay)` memberships. Uses per-connection
+    /// PK-indexed caching with `PRAGMA data_version` and `conn.is_autocommit()`
+    /// checks so paused held-route surveys inherit relay-wide observed-cap
+    /// evidence from current quiet routes without scanning quiet rows, leaking
+    /// retired routes, retaining rolled-back writes, or succeeding on closed
+    /// handles.
+    pub fn recovery_relay_observed_caps(
+        &self,
+        units: &[(&TransportReconciliationRoute, &str)],
+    ) -> StorageResult<BTreeMap<(String, bool), u32>> {
+        let conn = self.lock()?;
+        if units.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let data_version: i64 = conn
+            .query_row_cached("PRAGMA data_version", [], |row| row.get(0))
+            .storage()?;
+        let autocommit = conn.is_autocommit();
+        let mut slot = self
+            .recovery_caches
+            .observed_caps
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut caps = BTreeMap::<(String, bool), u32>::new();
+        if autocommit {
+            let cache = match slot.as_mut() {
+                Some(cached) if cached.data_version == data_version => {
+                    let (current_mark, changed) = self
+                        .recovery_fence_counters
+                        .observed_cap_changed_units_since(cached.observed_cap_mark);
+                    match changed {
+                        Some(dirty) => {
+                            for key in dirty {
+                                cached.entries.remove(&key);
+                            }
+                        }
+                        None => cached.entries.clear(),
+                    }
+                    cached.observed_cap_mark = current_mark;
+                    cached
+                }
+                _ => {
+                    let mark = self.recovery_fence_counters.observed_cap_mark();
+                    slot.insert(ObservedCapsCache {
+                        data_version,
+                        observed_cap_mark: mark,
+                        entries: BTreeMap::new(),
+                    })
+                }
+            };
+            let mut did_read = false;
+            let mut pruned_for_call = false;
+            for &(route, relay) in units {
+                let key = (route.clone(), relay.to_owned());
+                let cap = if let Some(&cap) = cache.entries.get(&key) {
+                    cap
+                } else {
+                    did_read = true;
+                    let cap = read_unit_observed_cap_tx(&conn, route, relay)?;
+                    if cache.entries.len() >= OBSERVED_CAPS_CACHE_MAX_ENTRIES && !pruned_for_call {
+                        let active: std::collections::BTreeSet<(
+                            TransportReconciliationRoute,
+                            String,
+                        )> = units
+                            .iter()
+                            .map(|&(r, rel)| (r.clone(), rel.to_owned()))
+                            .collect();
+                        cache.entries.retain(|k, _| active.contains(k));
+                        pruned_for_call = true;
+                    }
+                    if cache.entries.len() < OBSERVED_CAPS_CACHE_MAX_ENTRIES {
+                        cache.entries.insert(key, cap);
+                    }
+                    cap
+                };
+                if let Some(cap) = cap {
+                    let is_inbox = matches!(route, TransportReconciliationRoute::Inbox);
+                    caps.entry((relay.to_owned(), is_inbox))
+                        .and_modify(|max| *max = (*max).max(cap))
+                        .or_insert(cap);
+                }
+            }
+            if did_read {
+                let post_data_version: i64 = conn
+                    .query_row_cached("PRAGMA data_version", [], |row| row.get(0))
+                    .storage()?;
+                if post_data_version != data_version {
+                    *slot = None;
+                    caps.clear();
+                    let tx = conn.unchecked_transaction().storage()?;
+                    for &(route, relay) in units {
+                        if let Some(cap) = read_unit_observed_cap_tx(&tx, route, relay)? {
+                            let is_inbox = matches!(route, TransportReconciliationRoute::Inbox);
+                            caps.entry((relay.to_owned(), is_inbox))
+                                .and_modify(|max| *max = (*max).max(cap))
+                                .or_insert(cap);
+                        }
+                    }
+                    tx.commit().storage()?;
+                }
+            }
+            return Ok(caps);
+        }
+        // Inside an explicit transaction: never publish uncommitted reads into
+        // the per-connection cache. Drop stale cache if another connection
+        // already committed (`data_version` moved), and reuse only confirmed
+        // non-dirty entries while reading dirty/uncached units directly from
+        // `conn`.
+        if slot
+            .as_ref()
+            .is_some_and(|cached| cached.data_version != data_version)
+        {
+            *slot = None;
+        }
+        let dirty_set: Option<BTreeSet<(TransportReconciliationRoute, String)>> =
+            slot.as_ref().and_then(|cached| {
+                let shared_dirty = self
+                    .recovery_fence_counters
+                    .observed_cap_changed_units_since(cached.observed_cap_mark)
+                    .1?;
+                let pending_dirty = self.recovery_invalidations.pending_observed_cap_units()?;
+                Some(shared_dirty.into_iter().chain(pending_dirty).collect())
+            });
+        let mut did_read = false;
+        for &(route, relay) in units {
+            let key = (route.clone(), relay.to_owned());
+            let cap = match (slot.as_ref(), dirty_set.as_ref()) {
+                (Some(cached), Some(dirty)) if !dirty.contains(&key) => {
+                    if let Some(&cap) = cached.entries.get(&key) {
+                        cap
+                    } else {
+                        did_read = true;
+                        read_unit_observed_cap_tx(&conn, route, relay)?
+                    }
+                }
+                _ => {
+                    did_read = true;
+                    read_unit_observed_cap_tx(&conn, route, relay)?
+                }
+            };
+            if let Some(cap) = cap {
+                let is_inbox = matches!(route, TransportReconciliationRoute::Inbox);
+                caps.entry((relay.to_owned(), is_inbox))
+                    .and_modify(|max| *max = (*max).max(cap))
+                    .or_insert(cap);
+            }
+        }
+        if did_read {
+            let post_data_version: i64 = conn
+                .query_row_cached("PRAGMA data_version", [], |row| row.get(0))
+                .storage()?;
+            if post_data_version != data_version {
+                *slot = None;
+                caps.clear();
+                for &(route, relay) in units {
+                    if let Some(cap) = read_unit_observed_cap_tx(&conn, route, relay)? {
+                        let is_inbox = matches!(route, TransportReconciliationRoute::Inbox);
+                        caps.entry((relay.to_owned(), is_inbox))
+                            .and_modify(|max| *max = (*max).max(cap))
+                            .or_insert(cap);
+                    }
+                }
+            }
+        }
+        Ok(caps)
     }
 
     /// Remember the sweep's slice width and the cap it observed on this unit.
@@ -2806,6 +3126,46 @@ impl SqliteAppStorage {
             .collect()
     }
 
+    /// Keyed variant of [`Self::recovery_unit_fences`] for small route subsets
+    /// (such as paused held-frame surveys): seeks each route by its primary key
+    /// prefix under one lock instead of scanning every quiet group's fences.
+    pub fn recovery_unit_fences_for_routes(
+        &self,
+        routes: &[TransportReconciliationRoute],
+    ) -> StorageResult<Vec<RecoveryUnitFence>> {
+        if routes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT relay, since_seconds, until_seconds
+                 FROM account_recovery_unit_fences
+                 WHERE route_kind = ?1 AND route_id = ?2
+                 ORDER BY relay, since_seconds",
+            )
+            .storage()?;
+        let mut out = Vec::new();
+        for route in routes {
+            let (kind, id) = route.storage_key();
+            let rows = stmt
+                .query_map(params![kind, id], |row| <(String, i64, i64)>::try_from(row))
+                .storage()?;
+            for row in rows {
+                let (relay, since, until) = row.storage()?;
+                out.push(RecoveryUnitFence {
+                    route: route.clone(),
+                    relay,
+                    range: RecoveryCoverageRange {
+                        since_seconds: i64_to_u64(since)?,
+                        until_seconds: i64_to_u64(until)?,
+                    },
+                });
+            }
+        }
+        Ok(out)
+    }
+
     /// A unit's parked and retired spans, oldest first.
     pub fn recovery_unit_spans(
         &self,
@@ -2989,55 +3349,7 @@ impl SqliteAppStorage {
         if matches!(route, TransportReconciliationRoute::Inbox) {
             return Ok(RecoveryRouteSchedule::default());
         }
-        let (kind, id) = route.storage_key();
-        let conn = self.lock()?;
-        let pacing = conn
-            .query_row_cached(
-                "SELECT slow_streak, backoff_step, next_attempt_at_seconds
-                 FROM account_recovery_route_pacing
-                 WHERE route_kind = ?1 AND route_id = ?2",
-                params![kind, id],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                },
-            )
-            .optional()
-            .storage()?
-            .map(|(streak, step, next_at)| {
-                Ok::<_, cgka_traits::storage::StorageError>(RecoveryRoutePacing {
-                    slow_streak: count(streak)?,
-                    backoff_step: count(step)?,
-                    next_attempt_at_seconds: i64_to_u64(next_at)?,
-                })
-            })
-            .transpose()?
-            .unwrap_or_default();
-        let first = integer(now_seconds.saturating_sub(BUDGET_WINDOW_SECS) / 60)?;
-        let rows = crate::app::query_rows::<(i64, i64, i64)>(
-            &conn,
-            "SELECT minute, attempts, event_bytes
-                 FROM account_recovery_route_budget
-                 WHERE route_kind = ?1 AND route_id = ?2 AND minute >= ?3
-                 ORDER BY minute",
-            params![kind, id, first],
-            |row| row.try_into(),
-        )?
-        .into_iter()
-        .map(decode_budget)
-        .collect::<StorageResult<Vec<_>>>()?;
-        let paused_until_seconds = paused_until_for_budget_rows(
-            &rows,
-            policy.max_route_attempts_per_hour,
-            policy.max_route_event_bytes_per_hour,
-        );
-        Ok(RecoveryRouteSchedule {
-            pacing,
-            paused_until_seconds,
-        })
+        route_schedule_tx(&*self.lock()?, route, policy, now_seconds)
     }
 
     /// Bulk-read durable slow-route pacing and rolling-hour route pause
@@ -3123,6 +3435,34 @@ impl SqliteAppStorage {
         Ok(schedules)
     }
 
+    /// Keyed variant of [`Self::recovery_route_schedules`] for small route
+    /// subsets (such as paused held-frame surveys): seeks each group route's
+    /// pacing and hourly budget rows by primary key under one lock instead of
+    /// scanning quiet routes' budget history.
+    pub fn recovery_route_schedules_for_routes(
+        &self,
+        routes: &[TransportReconciliationRoute],
+        policy: &RecoveryUnitPolicy,
+        now_seconds: u64,
+    ) -> StorageResult<BTreeMap<TransportReconciliationRoute, RecoveryRouteSchedule>> {
+        if routes.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let conn = self.lock()?;
+        let mut schedules = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for route in routes {
+            if matches!(route, TransportReconciliationRoute::Inbox) || !seen.insert(route) {
+                continue;
+            }
+            let schedule = route_schedule_tx(&conn, route, policy, now_seconds)?;
+            if schedule != RecoveryRouteSchedule::default() {
+                schedules.insert(route.clone(), schedule);
+            }
+        }
+        Ok(schedules)
+    }
+
     /// Every route with a broken unit. Its revision is the newest among their
     /// parks and the route's remainder.
     pub fn parked_recovery_routes(&self) -> StorageResult<Vec<RecoveryParkedRoute>> {
@@ -3189,6 +3529,31 @@ impl SqliteAppStorage {
         until_seconds: u64,
     ) -> StorageResult<Vec<RecoveryCoverageRange>> {
         unit_debt_tx(&*self.lock()?, route, relay, until_seconds)
+    }
+
+    /// Keyed variant of [`Self::recovery_unit_debts`] for small scoped lookups
+    /// (such as paused held-frame surveys): reads each unit via indexed
+    /// `(route, relay)` queries under one lock instead of scanning the full
+    /// account ledger.
+    pub fn recovery_unit_debts_keyed(
+        &self,
+        units: &[(&TransportReconciliationRoute, &str, u64)],
+    ) -> StorageResult<Vec<(Vec<RecoveryCoverageRange>, Option<RecoveryUnit>)>> {
+        if units.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let mut out = Vec::with_capacity(units.len());
+        for &(route, relay, until_seconds) in units {
+            let unit = unit_tx(&conn, route, relay)?;
+            let probing = unit.as_ref().is_some_and(|u| u.probe);
+            let debt = match route_goal_tx(&conn, route)?.filter(|goal| *goal <= until_seconds) {
+                Some(goal) => debt_from_goal_tx(&conn, route, relay, goal, until_seconds, probing)?,
+                None => Vec::new(),
+            };
+            out.push((debt, unit));
+        }
+        Ok(out)
     }
 
     /// Each `(route, relay, until_seconds)` unit's debt, as

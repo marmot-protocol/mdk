@@ -11453,6 +11453,16 @@ pub(crate) fn run_blocking_in_place<T>(work: impl FnOnce() -> T) -> T {
     }
 }
 
+/// Only call [`run_blocking_in_place`] when the owning worker opted in
+/// (guaranteed spawned multi-thread Tokio worker task, never a `LocalSet`).
+pub(crate) fn maybe_block_in_place<T>(enabled: bool, work: impl FnOnce() -> T) -> T {
+    if enabled {
+        run_blocking_in_place(work)
+    } else {
+        work()
+    }
+}
+
 pub(crate) async fn blocking_app_task<T>(
     task: impl FnOnce() -> Result<T, AppError> + Send + 'static,
 ) -> Result<T, AppError>

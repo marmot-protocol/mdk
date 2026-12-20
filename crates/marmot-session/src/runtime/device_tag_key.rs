@@ -82,7 +82,7 @@ where
         &mut self,
         held: &[GroupId],
     ) -> AccountDeviceEffects {
-        if self.maintenance_paused {
+        if self.maintenance_is_paused() {
             return AccountDeviceEffects::default();
         }
         self.set_device_tag_key_holding(held)

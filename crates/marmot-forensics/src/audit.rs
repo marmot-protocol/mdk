@@ -332,9 +332,10 @@ pub struct AuditTransportContext {
 }
 
 /// Reusable transport "wire envelope": the transport-layer identifiers of the
-/// event that carried a Marmot message, attached to inbound (`transport_received`,
-/// `ingest_entry`) and outbound (`publish_*`) audit rows so an analyzer can
-/// correlate engine activity with raw transport traffic.
+/// event that carried a Marmot message, attached to inbound `transport_received`
+/// rows (plus ignored-replay `ingest_outcome` rows that skip `transport_received`)
+/// and outbound (`publish_*`) audit rows so an analyzer can correlate engine
+/// activity with raw transport traffic by joining on `operation_ref`.
 ///
 /// All fields are optional so any transport (and either direction) can populate
 /// only what it has. These are transport-layer identifiers (e.g. an ephemeral

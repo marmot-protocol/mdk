@@ -575,6 +575,8 @@ fn overlapping_inbox_ingests_keep_each_deliveries_audit_context() {
     ]) {
         let id = support::v5_msg_ref(&msg.id);
         let protected_transport = support::v5_protect_transport(transport);
+        let mut expected_context_transport = protected_transport.clone();
+        expected_context_transport.wire = None;
         assert!(matches!(&wire.kind, AuditEventKind::TransportReceived {
             msg_id: Some(msg_id), transport: actual, ..
         } if msg_id == &id && Some(actual) == protected_transport.wire.as_ref()));
@@ -594,7 +596,10 @@ fn overlapping_inbox_ingests_keep_each_deliveries_audit_context() {
         for row in [wire, entry, done] {
             let context = row.context.as_ref().unwrap();
             assert_eq!(context.operation_id.as_deref(), Some(operation_id));
-            assert_eq!(context.transport.as_ref(), Some(&protected_transport));
+            assert_eq!(
+                context.transport.as_ref(),
+                Some(&expected_context_transport)
+            );
         }
     }
     assert!(
@@ -778,6 +783,28 @@ fn ignored_replays_record_only_their_outcome() {
         ["ingest_outcome/own_echo"],
         "an own echo records only its outcome"
     );
+    // When `transport_received` carried the wire envelope, its own
+    // `record_context.transport` and the paired `ingest_entry` / `ingest_outcome`
+    // omit the duplicate `wire` object while retaining operation and transport
+    // correlation fields.
+    let first_op_ref = peer_rows[0].1["record_context"]["operation_ref"]
+        .as_str()
+        .expect("transport_received carries operation_ref");
+    for (label, event) in &peer_rows[..3] {
+        assert_eq!(
+            event["record_context"]["operation_ref"].as_str(),
+            Some(first_op_ref),
+            "{label} stays correlated by operation_ref"
+        );
+        let transport = &event["record_context"]["transport"];
+        for field in ["endpoint_ref", "subscription_ref"] {
+            assert!(transport[field].is_string(), "{label}: {transport}");
+        }
+        assert!(
+            transport.get("wire").is_none(),
+            "{label} must not duplicate transport.wire once transport_received carried it: {transport}"
+        );
+    }
     // The reader finds a replay's group through the transport context the
     // kept outcome still carries.
     let replay_transport = &peer_rows[3].1["record_context"]["transport"];

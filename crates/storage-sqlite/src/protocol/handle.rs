@@ -22,7 +22,9 @@ pub struct SqliteAccountStorage {
     migration_duration: Duration,
     pub(crate) connection: SharedConnection,
     pub(crate) notification_revision: Arc<AtomicU64>,
-    pub(crate) recovery_fence_revision: Arc<AtomicU64>,
+    pub(crate) recovery_fence_counters: Arc<crate::cross::handles::RecoveryFenceCounters>,
+    pub(crate) recovery_invalidations: Arc<crate::cross::handles::RecoveryInvalidationBuffer>,
+    pub(crate) app_recovery_caches: Arc<crate::cross::handles::AppRecoveryCaches>,
     /// See [`cgka_traits::storage::StorageProvider::group_write_generation`].
     pub(crate) group_writes: crate::cross::group_writes::GroupWriteCounter,
     pub(crate) openmls: SqliteOpenMlsStorage,
@@ -35,20 +37,29 @@ pub type SqliteStorage = SqliteAccountStorage;
 
 impl SqliteAccountStorage {
     pub(crate) fn from_opened(opened: OpenedAccount) -> StorageResult<Self> {
-        let (notification_revision, recovery_fence_revision) = {
+        let (notification_revision, recovery_fence_counters, recovery_invalidations) = {
             let conn = opened.connection.lock()?;
+            let notification_revision = crate::cross::handles::notification_counter(&conn)?;
+            let (recovery_fence_counters, recovery_invalidations) =
+                crate::cross::handles::recovery_fence_counter(&conn)?;
             (
-                crate::cross::handles::notification_counter(&conn)?,
-                crate::cross::handles::recovery_fence_counter(&conn)?,
+                notification_revision,
+                recovery_fence_counters,
+                recovery_invalidations,
             )
         };
         let openmls = SqliteOpenMlsStorage::new(opened.connection.clone())?;
         crate::protocol::provider::install_openmls_write_epoch_tracker(&opened.connection)?;
-        let group_writes = crate::cross::group_writes::install(&opened.connection)?;
+        let group_writes = crate::cross::group_writes::install(
+            &opened.connection,
+            Arc::clone(&recovery_invalidations),
+        )?;
         Ok(Self {
             connection: opened.connection,
             notification_revision,
-            recovery_fence_revision,
+            recovery_fence_counters,
+            recovery_invalidations,
+            app_recovery_caches: Arc::default(),
             group_writes,
             openmls,
             draft_commit_observer: Default::default(),

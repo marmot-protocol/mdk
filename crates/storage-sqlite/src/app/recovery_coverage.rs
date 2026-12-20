@@ -435,6 +435,7 @@ fn uncover_on_route_tx(
         Reach::Evidence => evidence_opens_tx(conn, route, since)?,
         Reach::Reason(_) => None,
     };
+    let _route_local_uncover = crate::cross::handles::enter_route_local_uncover();
     remove_coverage_tx(conn, Some(route), relays, since, until_seconds)?;
     goal_tx(conn, route, since, reopen_settled)?;
     log_uncover_tx(conn, Some(route), &[(since, until_seconds)], now_seconds)?;
@@ -934,27 +935,62 @@ impl SqliteAppStorage {
         &self,
         mark: RecoveryCoverageMark,
     ) -> StorageResult<Option<Vec<TransportReconciliationRoute>>> {
+        self.uncovered_routes_since(mark, false)
+    }
+
+    /// Every route uncovered after `mark`, including single-second receipt
+    /// releases (`until_seconds = since_seconds`). Returns `None` on an
+    /// account-wide uncover or when the uncover log has been pruned past `mark`.
+    pub fn recovery_coverage_uncovered_routes_since(
+        &self,
+        mark: RecoveryCoverageMark,
+    ) -> StorageResult<Option<Vec<TransportReconciliationRoute>>> {
+        self.uncovered_routes_since(mark, true)
+    }
+
+    fn uncovered_routes_since(
+        &self,
+        mark: RecoveryCoverageMark,
+        include_single_second: bool,
+    ) -> StorageResult<Option<Vec<TransportReconciliationRoute>>> {
         let conn = self.lock()?;
         let mark = integer(mark.0)?;
-        if pruned_through_tx(&conn)? > mark {
-            return Ok(None);
-        }
-        let rows = crate::app::query_rows::<(Option<i64>, Option<Vec<u8>>)>(
-            &conn,
-            "SELECT DISTINCT route_kind, route_id FROM account_recovery_coverage_uncovers
-                 WHERE generation > ?1
-                   AND (until_seconds IS NULL OR until_seconds <> since_seconds)",
-            [mark],
-            |row| row.try_into(),
-        )?;
-        let mut routes = Vec::with_capacity(rows.len());
-        for row in rows {
-            match row {
-                (Some(kind), Some(id)) => routes.push(route_from(kind, &id)?),
-                _ => return Ok(None),
+        let read = |db: &Connection| -> StorageResult<Option<Vec<TransportReconciliationRoute>>> {
+            if pruned_through_tx(db)? > mark {
+                return Ok(None);
             }
+            let sql = if include_single_second {
+                "SELECT DISTINCT route_kind, route_id FROM account_recovery_coverage_uncovers
+                     WHERE generation > ?1"
+            } else {
+                "SELECT DISTINCT route_kind, route_id FROM account_recovery_coverage_uncovers
+                     WHERE generation > ?1
+                       AND (until_seconds IS NULL OR until_seconds <> since_seconds)"
+            };
+            let rows =
+                crate::app::query_rows::<(Option<i64>, Option<Vec<u8>>)>(db, sql, [mark], |row| {
+                    row.try_into()
+                })?;
+            let mut routes = Vec::with_capacity(rows.len());
+            for row in rows {
+                match row {
+                    (Some(kind), Some(id)) => routes.push(route_from(kind, &id)?),
+                    _ => return Ok(None),
+                }
+            }
+            Ok(Some(routes))
+        };
+        if conn.is_autocommit() {
+            // Read the pruning watermark and uncover rows in one DEFERRED
+            // snapshot so a concurrent sibling prune between the two queries
+            // cannot evict an uncover row after the watermark check passed.
+            let tx = conn.unchecked_transaction().storage()?;
+            let out = read(&tx)?;
+            tx.commit().storage()?;
+            Ok(out)
+        } else {
+            read(&conn)
         }
-        Ok(Some(routes))
     }
 
     /// The routes need everything from `since_seconds` up to now, no lower
@@ -2838,5 +2874,211 @@ mod tests {
             }
         }
         panic!("wall clock kept ticking across second boundary during uncover_second_tx check");
+    }
+
+    #[test]
+    fn recovery_coverage_uncovered_routes_since_includes_single_second_releases_and_account_wide_loss()
+     {
+        let storage = SqliteAccountStorage::in_memory().unwrap();
+        let app = storage.app_storage();
+        let route_a = group(1);
+        let route_b = group(2);
+        let now = i64_to_u64(crate::base::codec::unix_now_seconds_i64()).unwrap();
+
+        let mark0 = app.recovery_coverage_mark().unwrap();
+        assert_eq!(
+            app.recovery_coverage_uncovered_routes_since(mark0).unwrap(),
+            Some(Vec::new())
+        );
+
+        // Single-second receipt release is omitted from `lost_since` (live
+        // boundaries do not cover released seconds) but MUST appear in
+        // `uncovered_routes_since` so paused admission reconciles only `route_a`.
+        storage
+            .connection
+            .with_transaction(|| uncover_second_tx(&*storage.lock()?, &route_a, now))
+            .unwrap();
+        assert_eq!(
+            app.recovery_coverage_lost_since(mark0).unwrap(),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            app.recovery_coverage_uncovered_routes_since(mark0).unwrap(),
+            Some(vec![route_a.clone()])
+        );
+
+        let mark1 = app.recovery_coverage_mark().unwrap();
+        app.uncover_recovery_coverage(
+            std::slice::from_ref(&route_b),
+            now.saturating_sub(60),
+            CopyFloorReason::Loss,
+        )
+        .unwrap();
+        assert_eq!(
+            app.recovery_coverage_uncovered_routes_since(mark1).unwrap(),
+            Some(vec![route_b.clone()])
+        );
+
+        // Account-wide uncover returns `None` so callers invalidate all routes.
+        let mark2 = app.recovery_coverage_mark().unwrap();
+        storage
+            .connection
+            .with_transaction(|| {
+                log_uncover_tx(
+                    &*storage.lock()?,
+                    None,
+                    &[(now.saturating_sub(120), None)],
+                    now,
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            app.recovery_coverage_uncovered_routes_since(mark2).unwrap(),
+            None
+        );
+    }
+
+    /// Regression: `uncovered_routes_since` must read `pruned_through` and the
+    /// uncover log rows in one SQLite snapshot so a sibling connection pruning
+    /// the oldest uncover entry between the two statements cannot hide a
+    /// released receipt on `route_a` (`mdk#4625`).
+    #[test]
+    fn uncovered_routes_since_reads_pruned_watermark_and_rows_in_one_snapshot() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::RefCell;
+
+        struct PruneInterleave {
+            sibling_app: SqliteAppStorage,
+            route_b: TransportReconciliationRoute,
+            now: u64,
+            fired: bool,
+        }
+
+        thread_local! {
+            static PRUNE_HOOK: RefCell<Option<PruneInterleave>> = const { RefCell::new(None) };
+        }
+
+        fn prune_before_uncover_scan(event: TraceEvent<'_>) {
+            let TraceEvent::Stmt(_, sql) = event else {
+                return;
+            };
+            if sql.contains("FROM account_recovery_coverage_uncovers")
+                && sql.contains("WHERE generation > ?1")
+            {
+                PRUNE_HOOK.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    if let Some(state) = slot.as_mut()
+                        && !state.fired
+                    {
+                        state.fired = true;
+                        state
+                            .sibling_app
+                            .uncover_recovery_coverage(
+                                std::slice::from_ref(&state.route_b),
+                                state.now.saturating_sub(60),
+                                CopyFloorReason::Loss,
+                            )
+                            .unwrap();
+                    }
+                });
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("uncover-prune-snapshot.sqlite");
+        let key = crate::SqlCipherKey::raw([0x47; 32]);
+        let app_storage = SqliteAccountStorage::open_encrypted(&db_path, &key).unwrap();
+        let sibling_storage = SqliteAccountStorage::open_encrypted(&db_path, &key).unwrap();
+        let app = app_storage.app_storage();
+        let sibling_app = sibling_storage.app_storage();
+
+        let route_a = group(1);
+        let route_b = group(2);
+        let now = i64_to_u64(crate::base::codec::unix_now_seconds_i64()).unwrap();
+        let mark0 = app.recovery_coverage_mark().unwrap();
+
+        // Generation 1: release a receipt on `route_a`.
+        sibling_storage
+            .connection
+            .with_transaction(|| uncover_second_tx(&*sibling_storage.lock()?, &route_a, now))
+            .unwrap();
+        // Fill the remaining slots up to `UNCOVER_LOG_MAX_ROWS` (generations
+        // 2..=UNCOVER_LOG_MAX_ROWS) with `route_b` uncovers so the very next
+        // sibling uncover evicts generation 1 (`route_a`) and advances
+        // `pruned_through` past `mark0`.
+        sibling_storage
+            .connection
+            .with_transaction(|| {
+                let conn = sibling_storage.lock()?;
+                let (kind_b, id_b) = route_b.storage_key();
+                let mut stmt = conn
+                    .prepare(
+                        "INSERT INTO account_recovery_coverage_uncovers
+                         (generation, route_kind, route_id, since_seconds, until_seconds, recorded_at_seconds)
+                         VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+                    )
+                    .storage()?;
+                for generation in 2..=UNCOVER_LOG_MAX_ROWS {
+                    stmt.execute(params![
+                        generation,
+                        kind_b,
+                        &id_b,
+                        integer(now.saturating_sub(60))?,
+                        integer(now)?
+                    ])
+                    .storage()?;
+                }
+                conn.execute(
+                    "UPDATE account_recovery_coverage_uncover_state
+                     SET generation = ?1 WHERE singleton = 1",
+                    [UNCOVER_LOG_MAX_ROWS],
+                )
+                .storage()?;
+                Ok::<_, cgka_traits::storage::StorageError>(())
+            })
+            .unwrap();
+
+        PRUNE_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(PruneInterleave {
+                sibling_app: sibling_app.clone(),
+                route_b: route_b.clone(),
+                now,
+                fired: false,
+            });
+        });
+        app_storage
+            .trace_queries_for_test(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(prune_before_uncover_scan),
+            )
+            .unwrap();
+
+        let affected = app.recovery_coverage_uncovered_routes_since(mark0).unwrap();
+
+        app_storage
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
+        let fired = PRUNE_HOOK.with(|slot| slot.borrow_mut().take().is_some_and(|s| s.fired));
+
+        assert!(
+            fired,
+            "sibling prune hook must have fired before scanning account_recovery_coverage_uncovers"
+        );
+        assert!(
+            affected
+                .as_ref()
+                .is_none_or(|routes| routes.contains(&route_a)),
+            "single-snapshot uncover read must either include route_a or return None, got {affected:?}"
+        );
+        assert_eq!(
+            sibling_app
+                .recovery_coverage_uncovered_routes_since(mark0)
+                .unwrap(),
+            None,
+            "sibling's post-prune view confirms generation 1 was evicted past mark0"
+        );
+
+        sibling_storage.close().unwrap();
+        app_storage.close().unwrap();
     }
 }

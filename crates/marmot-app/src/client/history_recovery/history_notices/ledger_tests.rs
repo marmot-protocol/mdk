@@ -107,7 +107,7 @@ pub(super) fn catching_up(client: &AppClient, routes: &[&TransportReconciliation
     client
         .routing
         .recovery_runner_catching_up()
-        .send_replace(Some(routes));
+        .send_replace(Some(std::sync::Arc::new(routes)));
 }
 
 /// Neither a broken unit's park, on a group route or the inbox, nor a
@@ -219,13 +219,13 @@ async fn the_answers_mark_a_survey_that_lands_after_them() {
     assert!(!answers.survey().landed_since());
     let published = answers.account_status(&LiveFacts(&client)).unwrap();
     assert_eq!(published, client.account_recovery_status().unwrap());
-    let same = BTreeSet::from([route.clone()]);
+    let same = std::sync::Arc::new(BTreeSet::from([route.clone()]));
     let sent = client
         .routing
         .recovery_runner_catching_up()
         .send_if_modified(|last| {
             let changed = last.as_ref() != Some(&same);
-            *last = Some(same.clone());
+            *last = Some(std::sync::Arc::clone(&same));
             changed
         });
     assert!(

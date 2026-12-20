@@ -3354,6 +3354,52 @@ struct AccountRoutes {
 /// before their REQs go out and only then retires the ones they replace, so
 /// a route still wanted is always owed from no later a floor than before,
 /// and only a route the sync removed stops being owed.
+/// Per-account log of standing live tails that ended (on disconnect, post-EOSE
+/// `CLOSED`, subscription retirement/repack, boundary drop, deactivation, or
+/// replacement). Retained on [`AdapterState`] across deactivation, failed
+/// activation rollback, and retry so `generation` is strictly monotonic for the
+/// lifetime of the adapter and never resets to a value the app already saw.
+#[derive(Default)]
+struct LiveTailEndedLog {
+    generation: u64,
+    evicted_before: u64,
+    log: VecDeque<(u64, Option<[u8; 32]>, RelayIndex)>,
+}
+
+impl LiveTailEndedLog {
+    fn record(&mut self, windows: &HashMap<String, ReplayWindow>, ended: &[(String, RelayIndex)]) {
+        if ended.is_empty() {
+            return;
+        }
+        let next_gen = self.generation.wrapping_add(1);
+        self.generation = next_gen;
+        for (id, relay) in ended {
+            match windows.get(id).map(|window| &window.scope) {
+                Some(ReplayScope::Inbox) => {
+                    self.push_entry(next_gen, None, *relay);
+                }
+                Some(ReplayScope::Groups(routes)) => {
+                    for &route in routes {
+                        self.push_entry(next_gen, Some(route), *relay);
+                    }
+                }
+                None => {
+                    self.evicted_before = next_gen;
+                }
+            }
+        }
+    }
+
+    fn push_entry(&mut self, generation: u64, route: Option<[u8; 32]>, relay: RelayIndex) {
+        if self.log.len() >= LIVE_TAIL_ENDED_LOG_CAP
+            && let Some((evicted_gen, _, _)) = self.log.pop_front()
+        {
+            self.evicted_before = self.evicted_before.max(evicted_gen);
+        }
+        self.log.push_back((generation, route, relay));
+    }
+}
+
 #[derive(Default)]
 struct AccountReplayCoverage {
     wire_generation: u64,
@@ -3400,6 +3446,10 @@ struct AccountReplayCoverage {
     /// (`CursorPersistence::Frozen`) wakes even if the fence ticket itself did
     /// not move.
     fence_held_generation: u64,
+    /// Shared per-account ended live-tail log owned by [`AdapterState`] so its
+    /// watermark and bounded unit log survive deactivation, failed-activation
+    /// rollback, and route replacement.
+    ended_live_tails: Arc<std::sync::Mutex<LiveTailEndedLog>>,
     /// History copies a replaced coverage dropped because this one's REQs
     /// ask for them again, owed until they come (see `replay_fence`).
     replayed: HashMap<[u8; 32], replay_fence::ReplayedCopy>,
@@ -3543,19 +3593,20 @@ enum ReplayReplySource {
 impl ReplayEndpoint {
     /// The relay closed the REQ or the connection dropped: this serial's
     /// count stops streaming. A count whose boundary was admitted is kept as
-    /// ended; nothing it counted carries into the next serial.
-    fn end_live_count(&mut self) {
+    /// ended; nothing it counted carries into the next serial. Returns whether
+    /// an active live count ended.
+    fn end_live_count(&mut self) -> bool {
         self.reply_source = ReplayReplySource::Stopped;
-        self.take_live_count();
+        self.take_live_count()
     }
 
     /// The relay closed the REQ, but the SDK keeps it and sends it again:
     /// the count stops as [`Self::end_live_count`] stops it, and the restored
     /// reply's EOSE counts afresh in this serial. While the relay still
     /// awaits its EOSE, its own counting does that; past it, `after_eose`
-    /// starts a recount.
-    fn hold_live_count(&mut self, after_eose: bool) {
-        self.take_live_count();
+    /// starts a recount. Returns whether an active live count ended.
+    fn hold_live_count(&mut self, after_eose: bool) -> bool {
+        let ended = self.take_live_count();
         if !matches!(self.reply_source, ReplayReplySource::Stopped) {
             self.reply_source = if after_eose {
                 ReplayReplySource::Recounting(ReplayTally::default())
@@ -3563,6 +3614,7 @@ impl ReplayEndpoint {
                 ReplayReplySource::Resent
             };
         }
+        ended
     }
 
     fn recount_mut(&mut self) -> Option<&mut ReplayTally> {
@@ -3603,8 +3655,23 @@ impl ReplayEndpoint {
         self.live_count = Some(count);
     }
 
-    fn take_live_count(&mut self) {
+    /// Whether this endpoint currently holds an admitted, connected, standing
+    /// (non-withheld) live tail that `LiveCoverage::tails` trusts. Unadmitted
+    /// boundaries, unknown-connection requests (`streaming() == false`), and
+    /// withheld counts (NIP-67 `auth` or empty `more`) never establish a live
+    /// tail and must not trigger ended-tail window renewals on teardown.
+    fn has_standing_live_tail(&self) -> bool {
+        self.boundary_admitted
+            && self.connection.is_some()
+            && self
+                .live_count
+                .as_ref()
+                .is_some_and(|count| !count.withheld)
+    }
+
+    fn take_live_count(&mut self) -> bool {
         self.count_id += 1;
+        let had_standing_tail = self.has_standing_live_tail();
         if let Some(count) = self.live_count.take()
             && self.boundary_admitted
         {
@@ -3613,28 +3680,65 @@ impl ReplayEndpoint {
                 count,
             });
         }
+        had_standing_tail
     }
 
     /// The source leaves its admitted boundary through loss or a restart:
     /// its count proves nothing past here. A reconnect
     /// whose disconnect the transport reported has already ended the count;
-    /// one it did not report keeps none.
-    fn drop_boundary(&mut self) {
+    /// one it did not report keeps none. Returns whether a standing
+    /// (non-withheld) live tail was dropped.
+    fn drop_boundary(&mut self) -> bool {
         self.count_id += 1;
+        let had_standing_tail = self.has_standing_live_tail();
         self.live_count = None;
         self.boundary_admitted = false;
+        had_standing_tail
     }
 }
 
+const LIVE_TAIL_ENDED_LOG_CAP: usize = 512;
+
 impl AccountReplayCoverage {
+    fn record_live_tail_ended_units(&mut self, ended: &[(String, RelayIndex)], wake: bool) {
+        if ended.is_empty() {
+            return;
+        }
+        self.ended_live_tails
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(&self.windows, ended);
+        if wake {
+            self.wake_replay();
+        }
+    }
+
+    fn record_all_standing_live_tails_ended(&mut self) {
+        let ended: Vec<(String, RelayIndex)> = self
+            .endpoint_deadlines
+            .iter()
+            .flat_map(|(id, relays)| {
+                relays
+                    .iter()
+                    .filter(|(_, endpoint)| endpoint.has_standing_live_tail())
+                    .map(|(&relay, _)| (id.clone(), relay))
+            })
+            .collect();
+        self.record_live_tail_ended_units(&ended, false);
+    }
+
     /// `relay`'s connection dropped under every live REQ issued there.
     fn end_relay_live_counts(&mut self, relay: RelayIndex) {
-        for relays in self.endpoint_deadlines.values_mut() {
-            if let Some(endpoint) = relays.get_mut(&relay) {
-                endpoint.end_live_count();
+        let mut ended = Vec::new();
+        for (id, relays) in &mut self.endpoint_deadlines {
+            if let Some(endpoint) = relays.get_mut(&relay)
+                && endpoint.end_live_count()
+            {
+                ended.push((id.clone(), relay));
             }
         }
         self.prune_fence_armings();
+        self.record_live_tail_ended_units(&ended, true);
     }
 }
 
@@ -4737,6 +4841,15 @@ impl AccountReplayCoverage {
         for group in self.groups.values_mut() {
             group.routes.remove(id);
         }
+        let ended_live_tails: Vec<(String, RelayIndex)> = self
+            .endpoint_deadlines
+            .get(id)
+            .into_iter()
+            .flat_map(|relays| relays.iter())
+            .filter(|(_, endpoint)| endpoint.has_standing_live_tail())
+            .map(|(&relay, _)| (id.to_owned(), relay))
+            .collect();
+        self.record_live_tail_ended_units(&ended_live_tails, false);
         let native = self.subscriptions.remove(id).is_some();
         self.windows.remove(id);
         self.stored.remove(id);
@@ -4836,14 +4949,16 @@ impl AccountReplayCoverage {
                 *placements.entry(group.clone()).or_default() += 1;
             }
         }
-        for endpoint in self
-            .endpoint_deadlines
-            .values_mut()
-            .flat_map(HashMap::values_mut)
-        {
-            endpoint.drop_boundary();
-            endpoint.deadline = None;
+        let mut ended_live_tails = Vec::new();
+        for (id, relays) in &mut self.endpoint_deadlines {
+            for (&relay, endpoint) in relays {
+                if endpoint.drop_boundary() {
+                    ended_live_tails.push((id.clone(), relay));
+                }
+                endpoint.deadline = None;
+            }
         }
+        self.record_live_tail_ended_units(&ended_live_tails, false);
         for replay in self
             .subscriptions
             .values_mut()
@@ -4979,7 +5094,7 @@ impl AccountReplayCoverage {
         }
         self.stored.get_mut(id)?.insert(relay, stored);
         let endpoint = self.endpoint_deadlines.get_mut(id)?.get_mut(&relay)?;
-        endpoint.drop_boundary();
+        let dropped_live = endpoint.drop_boundary();
         endpoint.reply_source = ReplayReplySource::Resent;
         endpoint.deadline = (restart == ReplayStart::Connection).then_some(deadline);
         endpoint.serial = serial;
@@ -4987,6 +5102,9 @@ impl AccountReplayCoverage {
             ReplayStart::Connection => RelayReplay::Awaiting,
             ReplayStart::Gap => RelayReplay::Incomplete,
         };
+        if dropped_live {
+            self.record_live_tail_ended_units(&[(id.to_owned(), relay)], false);
+        }
         self.settle_replayed();
         self.wake_replay();
         Some(())
@@ -5259,18 +5377,22 @@ impl AccountReplayCoverage {
             .is_some_and(|replay| *replay != RelayReplay::Awaiting);
         // The REQ no longer streams live on this relay, even after EOSE,
         // until the SDK sends a kept one again.
+        let mut ended_live_count = false;
         if let Some(endpoint) = self
             .endpoint_deadlines
             .get_mut(id)
             .and_then(|relays| relays.get_mut(&relay))
         {
-            if disposition == SubscriptionRefusalDisposition::Pending {
-                endpoint.hold_live_count(after_eose);
+            ended_live_count = if disposition == SubscriptionRefusalDisposition::Pending {
+                endpoint.hold_live_count(after_eose)
             } else {
-                endpoint.end_live_count();
-            }
+                endpoint.end_live_count()
+            };
         }
         self.prune_fence_armings();
+        if ended_live_count {
+            self.record_live_tail_ended_units(&[(id.to_owned(), relay)], true);
+        }
         // The restored reply counts alone: what the closed one sent says
         // nothing of the time it was closed.
         if disposition == SubscriptionRefusalDisposition::Pending
@@ -5497,6 +5619,11 @@ struct AdapterState {
     /// the ids its predecessor is still using. Bounded by the number of distinct
     /// accounts activated in this process.
     activation_attempt_high_water: HashMap<MemberId, SubscriptionAttempt>,
+    /// Per-account ended live-tail watermark and bounded unit log.
+    /// Deliberately retained across `deactivate`, failed-activation rollback,
+    /// and route replacement so `live_tail_ended_generation` never resets to a
+    /// generation the owner already observed.
+    ended_live_tails: HashMap<MemberId, Arc<std::sync::Mutex<LiveTailEndedLog>>>,
     /// Accounts whose owner fences their groups' live frames. Survives
     /// account replacement, so an activation's first counts arm fences.
     replay_fencing: HashSet<MemberId>,
@@ -5867,9 +5994,21 @@ impl AdapterState {
         self.accounts.get(account_id).map(|routes| routes.attempt)
     }
 
+    fn ended_live_tails_for(
+        &mut self,
+        account_id: &MemberId,
+    ) -> Arc<std::sync::Mutex<LiveTailEndedLog>> {
+        self.ended_live_tails
+            .entry(account_id.clone())
+            .or_default()
+            .clone()
+    }
+
     fn deactivate(&mut self, account_id: &MemberId, removed_count: usize) {
         self.accounts.remove(account_id);
-        self.account_replay_coverage.remove(account_id);
+        if let Some(mut removed) = self.account_replay_coverage.remove(account_id) {
+            removed.record_all_standing_live_tails_ended();
+        }
         for ((account, _), watermark) in &mut self.replay_epochs {
             if account.as_ref() == Some(account_id) {
                 watermark.state = ReplayEpochState::Deactivated;
@@ -5937,10 +6076,12 @@ impl AdapterState {
         // with the old one. A history copy a fresh REQ asks for again is
         // owed by the new coverage instead, lost only if it does not come.
         let fresh = self.fresh_replay_starts(subscriptions);
+        let ended_live_tails = self.ended_live_tails_for(account_id);
         let (carried, replayed) = self
             .account_replay_coverage
             .get_mut(account_id)
             .map(|replaced| {
+                replaced.record_all_standing_live_tails_ended();
                 let carried = replaced.take_carried_live();
                 (carried, replaced.take_replayed_history(&fresh))
             })
@@ -5950,6 +6091,7 @@ impl AdapterState {
             self.replay_losses.clone(),
             self.source_clock.clone(),
         );
+        coverage.ended_live_tails = ended_live_tails;
         if let Some(ingress) = self.replay_ingresses.get(account_id) {
             coverage.attach_ingress(ingress.clone());
         }
@@ -7465,7 +7607,8 @@ mod batch_tests {
         let adapter =
             ConnectionRelayClient::owing(TransportEndpoint("wss://elsewhere.example".to_owned()));
         let account = MemberId::new(vec![0xA1; 32]);
-        let (mut coverage, id, _) = replay_coverage(1);
+        let connections = HashMap::from([(RelayIndex(1), RelayConnection::new(1, 2))]);
+        let (mut coverage, id, _) = replay_coverage_on(1, &connections);
         coverage.record_eose(&id, RelayIndex(1));
         let first = ReplaySourceGeneration(coverage.endpoint_deadlines[&id][&RelayIndex(1)].serial);
         {
@@ -7489,11 +7632,29 @@ mod batch_tests {
                 .await
         );
 
+        let mut changes = adapter.replay_changes(&account).await.unwrap();
+        let _ = changes.borrow_and_update();
+        let tail_gen_before = adapter
+            .take_replay_status(&account)
+            .await
+            .live_tail_ended_generation();
+
         adapter
             .observe_replay_disconnect(Some(&account), &relay, [1, 1])
             .await;
         let (live, ended) = endpoint().await;
         assert!(live.is_some() && ended.is_none(), "a replaced connection");
+        assert!(
+            !changes.has_changed().unwrap(),
+            "stale disconnect must not notify replay_changes"
+        );
+        assert_eq!(
+            adapter
+                .take_replay_status(&account)
+                .await
+                .live_tail_ended_generation(),
+            tail_gen_before
+        );
 
         adapter
             .observe_replay_disconnect(Some(&account), &relay, [1, 2])
@@ -7501,6 +7662,41 @@ mod batch_tests {
         let (live, ended) = endpoint().await;
         assert!(live.is_none());
         assert!(ended.expect("the admitted count ended").generation == first);
+        assert!(
+            changes.has_changed().unwrap(),
+            "ending a standing live count on disconnect must notify replay_changes"
+        );
+        let _ = changes.borrow_and_update();
+        let status = adapter.take_replay_status(&account).await;
+        let tail_gen_after = status.live_tail_ended_generation();
+        assert_eq!(tail_gen_after, tail_gen_before + 1);
+        let expected_endpoint = TransportEndpoint("wss://a.example/".to_owned());
+        assert_eq!(
+            status.live_tail_ended_units_since(tail_gen_before),
+            Some(vec![(Some([0; 32]), &expected_endpoint)])
+        );
+        assert_eq!(
+            status.live_tail_ended_units_since(tail_gen_after),
+            Some(Vec::new())
+        );
+        drop(status);
+
+        // A second disconnect with no active live count must not spuriously
+        // wake replay_changes again.
+        adapter
+            .observe_replay_disconnect(Some(&account), &relay, [1, 2])
+            .await;
+        assert!(
+            !changes.has_changed().unwrap(),
+            "disconnect with no active live count must not notify replay_changes"
+        );
+        assert_eq!(
+            adapter
+                .take_replay_status(&account)
+                .await
+                .live_tail_ended_generation(),
+            tail_gen_after
+        );
     }
 
     /// An EOSE already in flight when the connection dropped belongs to no
@@ -7530,13 +7726,434 @@ mod batch_tests {
     /// count ends, though the history it served stays admitted.
     #[tokio::test]
     async fn closed_after_eose_ends_the_live_count() {
-        let (mut coverage, id, _) = replay_coverage(1);
+        let connections = HashMap::from([(RelayIndex(1), RelayConnection::new(1, 1))]);
+        let (mut coverage, id, _) = replay_coverage_on(1, &connections);
         coverage.record_eose(&id, RelayIndex(1));
+        let mut changes = coverage.changes.tx.subscribe();
+        let _ = changes.borrow_and_update();
+        let tail_gen_before = coverage.ended_live_tails.lock().unwrap().generation;
         coverage.record_refusal(&id, RelayIndex(1), SubscriptionRefusalDisposition::Dropped);
         let endpoint = &coverage.endpoint_deadlines[&id][&RelayIndex(1)];
         assert!(endpoint.boundary_admitted, "EOSE is final");
         assert!(endpoint.live_count.is_none());
         assert!(endpoint.ended_count.is_some());
+        {
+            let log = coverage.ended_live_tails.lock().unwrap();
+            assert_eq!(log.generation, tail_gen_before + 1);
+            assert_eq!(
+                log.log.back().copied(),
+                Some((tail_gen_before + 1, Some([0; 32]), RelayIndex(1)))
+            );
+        }
+        assert!(
+            changes.has_changed().unwrap(),
+            "post-EOSE CLOSED ending a live count must notify replay_changes"
+        );
+    }
+
+    /// An EOSE on an endpoint with no recorded connection (`connection == None`)
+    /// can never stream under `ReplayEndpointView::streaming()`, so tearing it
+    /// down must NOT record an ended live tail or renew settled windows.
+    #[tokio::test]
+    async fn unknown_connection_eose_teardown_does_not_record_ended_live_tail() {
+        // 1. Post-EOSE CLOSED (Dropped)
+        let (mut coverage, id, _) = replay_coverage(1);
+        coverage.record_eose(&id, RelayIndex(1));
+        assert!(coverage.endpoint_deadlines[&id][&RelayIndex(1)].boundary_admitted);
+        assert!(
+            coverage.endpoint_deadlines[&id][&RelayIndex(1)]
+                .connection
+                .is_none()
+        );
+        let gen_before = coverage.ended_live_tails.lock().unwrap().generation;
+        coverage.record_refusal(&id, RelayIndex(1), SubscriptionRefusalDisposition::Dropped);
+        assert_eq!(
+            coverage.ended_live_tails.lock().unwrap().generation,
+            gen_before,
+            "CLOSED on an unknown-connection EOSE must not record an ended live tail"
+        );
+
+        // 2. Post-EOSE CLOSED (Pending recount)
+        let (mut coverage, id, _) = replay_coverage(1);
+        coverage.record_eose(&id, RelayIndex(1));
+        let gen_before = coverage.ended_live_tails.lock().unwrap().generation;
+        coverage.record_refusal(&id, RelayIndex(1), SubscriptionRefusalDisposition::Pending);
+        assert_eq!(
+            coverage.ended_live_tails.lock().unwrap().generation,
+            gen_before,
+            "pending recount CLOSED on an unknown-connection EOSE must not record an ended live tail"
+        );
+
+        // 3. Subscription retirement (`remove_subscription`)
+        let (mut coverage, id, _) = replay_coverage(1);
+        coverage.record_eose(&id, RelayIndex(1));
+        let gen_before = coverage.ended_live_tails.lock().unwrap().generation;
+        coverage.remove_subscription(&id);
+        assert_eq!(
+            coverage.ended_live_tails.lock().unwrap().generation,
+            gen_before,
+            "retiring an unknown-connection subscription must not record an ended live tail"
+        );
+
+        // 4. Whole-coverage teardown (`record_all_standing_live_tails_ended`)
+        let (mut coverage, id, _) = replay_coverage(1);
+        coverage.record_eose(&id, RelayIndex(1));
+        let gen_before = coverage.ended_live_tails.lock().unwrap().generation;
+        coverage.record_all_standing_live_tails_ended();
+        assert_eq!(
+            coverage.ended_live_tails.lock().unwrap().generation,
+            gen_before,
+            "tearing down coverage with unknown connections must not record an ended live tail"
+        );
+
+        // 5. Boundary drop (`drop_boundary`)
+        let (mut coverage, id, _) = replay_coverage(1);
+        coverage.record_eose(&id, RelayIndex(1));
+        let endpoint = coverage
+            .endpoint_deadlines
+            .get_mut(&id)
+            .unwrap()
+            .get_mut(&RelayIndex(1))
+            .unwrap();
+        assert!(
+            !endpoint.drop_boundary(),
+            "drop_boundary on an unknown-connection EOSE must report no standing live tail"
+        );
+    }
+
+    /// Retiring a subscription whose endpoint holds a standing live count (e.g.
+    /// a batch repack whose replacement REQ is still awaiting EOSE) records the
+    /// affected `(route, relay)` unit in `ended_live_tails` before dropping
+    /// the endpoint.
+    #[tokio::test]
+    async fn retiring_subscription_with_standing_live_count_records_ended_tail_unit() {
+        let connections = HashMap::from([(RelayIndex(1), RelayConnection::new(1, 1))]);
+        let (mut coverage, id, _) = replay_coverage_on(1, &connections);
+        coverage.record_eose(&id, RelayIndex(1));
+        let gen_before = coverage.ended_live_tails.lock().unwrap().generation;
+
+        coverage.remove_subscription(&id);
+        {
+            let log = coverage.ended_live_tails.lock().unwrap();
+            assert_eq!(log.generation, gen_before + 1);
+            assert_eq!(
+                log.log.back().copied(),
+                Some((gen_before + 1, Some([0; 32]), RelayIndex(1)))
+            );
+        }
+
+        // Retiring a subscription with no active live count does not bump the
+        // ended-tail log.
+        let (mut coverage_no_eose, id_no_eose, _) = replay_coverage_on(1, &connections);
+        let gen_no_eose = coverage_no_eose.ended_live_tails.lock().unwrap().generation;
+        coverage_no_eose.remove_subscription(&id_no_eose);
+        let log = coverage_no_eose.ended_live_tails.lock().unwrap();
+        assert_eq!(log.generation, gen_no_eose);
+        assert!(log.log.is_empty());
+    }
+
+    /// A NIP-67 `auth` reply or empty `more` reply installs a `withheld = true`
+    /// count that `LiveCoverage::tails` excludes from standing live tails.
+    /// Closing, dropping boundary, retiring, or tearing down such an endpoint
+    /// must NOT record an ended live tail.
+    #[tokio::test]
+    async fn withheld_eose_teardown_does_not_record_ended_live_tail() {
+        let connections = HashMap::from([(RelayIndex(1), RelayConnection::new(1, 1))]);
+        let withheld_replies = [
+            EoseReply {
+                sent_nothing: true,
+                more: true,
+                auth: false,
+            },
+            EoseReply {
+                sent_nothing: true,
+                more: false,
+                auth: true,
+            },
+        ];
+        for reply in withheld_replies {
+            // 1. Post-EOSE CLOSED (Dropped)
+            let (mut coverage, id, _) = replay_coverage_on(1, &connections);
+            coverage.record_eose_reply(&id, RelayIndex(1), reply);
+            assert!(
+                coverage.endpoint_deadlines[&id][&RelayIndex(1)]
+                    .live_count
+                    .expect("withheld count installed")
+                    .withheld
+            );
+            let gen_before = coverage.ended_live_tails.lock().unwrap().generation;
+            coverage.record_refusal(&id, RelayIndex(1), SubscriptionRefusalDisposition::Dropped);
+            assert_eq!(
+                coverage.ended_live_tails.lock().unwrap().generation,
+                gen_before,
+                "CLOSED after withheld EOSE must not record an ended live tail"
+            );
+
+            // 2. Post-EOSE CLOSED (Pending recount)
+            let (mut coverage, id, _) = replay_coverage_on(1, &connections);
+            coverage.record_eose_reply(&id, RelayIndex(1), reply);
+            let gen_before = coverage.ended_live_tails.lock().unwrap().generation;
+            coverage.record_refusal(&id, RelayIndex(1), SubscriptionRefusalDisposition::Pending);
+            assert_eq!(
+                coverage.ended_live_tails.lock().unwrap().generation,
+                gen_before,
+                "pending recount CLOSED after withheld EOSE must not record an ended live tail"
+            );
+
+            // 3. Subscription retirement (`remove_subscription`)
+            let (mut coverage, id, _) = replay_coverage_on(1, &connections);
+            coverage.record_eose_reply(&id, RelayIndex(1), reply);
+            let gen_before = coverage.ended_live_tails.lock().unwrap().generation;
+            coverage.remove_subscription(&id);
+            assert_eq!(
+                coverage.ended_live_tails.lock().unwrap().generation,
+                gen_before,
+                "retiring a subscription with only a withheld count must not record an ended live tail"
+            );
+
+            // 4. Whole-coverage teardown (`record_all_standing_live_tails_ended`)
+            let (mut coverage, id, _) = replay_coverage_on(1, &connections);
+            coverage.record_eose_reply(&id, RelayIndex(1), reply);
+            let gen_before = coverage.ended_live_tails.lock().unwrap().generation;
+            coverage.record_all_standing_live_tails_ended();
+            assert_eq!(
+                coverage.ended_live_tails.lock().unwrap().generation,
+                gen_before,
+                "tearing down coverage with only a withheld count must not record an ended live tail"
+            );
+
+            // 5. Boundary drop (`drop_boundary`)
+            let (mut coverage, id, _) = replay_coverage_on(1, &connections);
+            coverage.record_eose_reply(&id, RelayIndex(1), reply);
+            let endpoint = coverage
+                .endpoint_deadlines
+                .get_mut(&id)
+                .unwrap()
+                .get_mut(&RelayIndex(1))
+                .unwrap();
+            assert!(
+                !endpoint.drop_boundary(),
+                "drop_boundary on a withheld count must report no standing live tail"
+            );
+        }
+    }
+
+    /// A failed reactivation rollback drops the replacement coverage, and a
+    /// subsequent retry installs a new coverage. Both pre-existing standing
+    /// counts replaced at reactivation start and standing counts established on
+    /// a replacement subscription before a sibling subscription fails must be
+    /// recorded durably on `AdapterState` and survive rollback and retry
+    /// without resetting to `0`.
+    #[tokio::test]
+    async fn failed_activation_rollback_and_retry_preserves_ended_live_tail_log() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct PartialFailRelayClient {
+            arm_partial_failure: AtomicBool,
+            route_a_group: GroupId,
+            route_b_group: GroupId,
+            route_a_sub_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<String>>>,
+            release_fail_rx: tokio::sync::watch::Receiver<bool>,
+        }
+
+        #[async_trait]
+        impl NostrRelayClient for PartialFailRelayClient {
+            async fn subscribe(
+                &self,
+                subscription: NostrSubscription,
+            ) -> Result<(), TransportAdapterError> {
+                if self.arm_partial_failure.load(Ordering::SeqCst) {
+                    if subscription.carries_group(&self.route_a_group) {
+                        if let Some(tx) = self.route_a_sub_tx.lock().unwrap().take() {
+                            let _ = tx.send(subscription.subscription_id());
+                        }
+                        return Ok(());
+                    }
+                    if subscription.carries_group(&self.route_b_group) {
+                        let mut rx = self.release_fail_rx.clone();
+                        let _ = rx.wait_for(|&released| released).await;
+                        return Err(TransportAdapterError::Other(
+                            "simulated subscribe failure".into(),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+
+            async fn unsubscribe(
+                &self,
+                _subscription: NostrSubscription,
+            ) -> Result<(), TransportAdapterError> {
+                Ok(())
+            }
+
+            async fn unsubscribe_account(
+                &self,
+                _account_id: &MemberId,
+                _replacements: &[NostrSubscription],
+            ) -> Result<(), TransportAdapterError> {
+                Ok(())
+            }
+
+            fn relay_connection(
+                &self,
+                _account: &MemberId,
+                _endpoint: &TransportEndpoint,
+            ) -> Option<RelayConnection> {
+                Some(RelayConnection::new(1, 1))
+            }
+
+            async fn publish_event(
+                &self,
+                _endpoints: &[TransportEndpoint],
+                _event: &NostrTransportEvent,
+                _required_acks: usize,
+            ) -> Result<NostrPublishOutcome, TransportAdapterError> {
+                unreachable!("activation rollback test does not publish")
+            }
+        }
+
+        let account = MemberId::new(vec![0xA1; 32]);
+        let relay_a = TransportEndpoint("wss://a.example/".to_owned());
+        let relay_b = TransportEndpoint("wss://b.example/".to_owned());
+        let group_a = GroupId::new(vec![0x42; 16]);
+        let group_b = GroupId::new(vec![0x43; 16]);
+        let route_a = [0x77u8; 32];
+        let route_b = [0x88u8; 32];
+        let (route_a_sub_tx, route_a_sub_rx) = tokio::sync::oneshot::channel();
+        let (release_fail_tx, release_fail_rx) = tokio::sync::watch::channel(false);
+
+        let relay_client = Arc::new(PartialFailRelayClient {
+            arm_partial_failure: AtomicBool::new(false),
+            route_a_group: group_a.clone(),
+            route_b_group: group_b.clone(),
+            route_a_sub_tx: std::sync::Mutex::new(Some(route_a_sub_tx)),
+            release_fail_rx,
+        });
+        let adapter = Arc::new(NostrTransportAdapter::new(relay_client.clone()));
+        let activation = || TransportAccountActivation {
+            account_id: account.clone(),
+            inbox_endpoints: vec![relay_a.clone()],
+            since: Some(Timestamp(100)),
+            group_subscriptions: vec![
+                TransportGroupSubscription {
+                    group_id: group_a.clone(),
+                    transport_group_id: route_a.to_vec(),
+                    endpoints: vec![relay_a.clone()],
+                    retained_since: None,
+                },
+                TransportGroupSubscription {
+                    group_id: group_b.clone(),
+                    transport_group_id: route_b.to_vec(),
+                    endpoints: vec![relay_b.clone()],
+                    retained_since: None,
+                },
+            ],
+        };
+
+        // 1. Initial activation succeeds and `route_a`'s batch reaches EOSE,
+        //    installing a standing `live_count` while `ended_live_tails` is
+        //    still at generation `0`.
+        adapter.activate_account(activation()).await.unwrap();
+        let initial_sub_a = {
+            let status = adapter.take_replay_status(&account).await;
+            assert_eq!(status.live_tail_ended_generation(), 0);
+            status
+                .sources()
+                .find(|s| s.group_routes().any(|r| *r == route_a))
+                .expect("initial route_a batch active")
+                .id()
+                .to_owned()
+        };
+        adapter
+            .handle_relay_eose(relay_a.clone(), initial_sub_a)
+            .await;
+
+        // 2. Reactivation replaces initial coverage (recording initial
+        //    `route_a`), succeeds for replacement `route_a`, establishes a
+        //    standing `live_count` on replacement `route_a` via EOSE while
+        //    replacement `route_b` is held, and then fails `route_b` so
+        //    `deactivate` rolls back the replacement coverage.
+        relay_client
+            .arm_partial_failure
+            .store(true, Ordering::SeqCst);
+        let adapter_for_task = Arc::clone(&adapter);
+        let second_activation = activation();
+        let reactivate_task =
+            tokio::spawn(async move { adapter_for_task.activate_account(second_activation).await });
+
+        let replacement_sub_a = route_a_sub_rx
+            .await
+            .expect("replacement route_a subscribed before route_b failed");
+        let gen_after_replace = {
+            let status = adapter.take_replay_status(&account).await;
+            let gen_now = status.live_tail_ended_generation();
+            assert!(
+                gen_now > 0,
+                "replacing initial coverage must record the initial standing live tail"
+            );
+            assert!(
+                status
+                    .live_tail_ended_units_since(0)
+                    .expect("ended units intact after replacement")
+                    .contains(&(Some(route_a), &relay_a)),
+                "initial ended unit must be recorded before rollback"
+            );
+            gen_now
+        };
+
+        // Establish a standing `live_count` on the replacement `route_a` batch
+        // itself, then fail sibling `route_b` to trigger rollback deactivation.
+        adapter
+            .handle_relay_eose(relay_a.clone(), replacement_sub_a)
+            .await;
+        assert_eq!(
+            adapter
+                .take_replay_status(&account)
+                .await
+                .live_tail_ended_generation(),
+            gen_after_replace,
+            "EOSE on replacement batch must not advance ended live-tail generation"
+        );
+        release_fail_tx.send_replace(true);
+        assert!(reactivate_task.await.unwrap().is_err());
+
+        let gen_after_rollback = {
+            let status = adapter.take_replay_status(&account).await;
+            let gen_now = status.live_tail_ended_generation();
+            assert!(
+                gen_now > gen_after_replace,
+                "rollback deactivation must advance ended live-tail generation for the replacement batch's standing live count"
+            );
+            assert!(
+                status
+                    .live_tail_ended_units_since(gen_after_replace)
+                    .expect("ended units intact after rollback")
+                    .contains(&(Some(route_a), &relay_a)),
+                "rollback deactivation must record the replacement batch's ended (route, relay) unit"
+            );
+            gen_now
+        };
+
+        // 3. A successful retry installs fresh coverage without resetting
+        //    generation or losing the replacement-rollback unit.
+        relay_client
+            .arm_partial_failure
+            .store(false, Ordering::SeqCst);
+        adapter.activate_account(activation()).await.unwrap();
+        let status = adapter.take_replay_status(&account).await;
+        assert_eq!(
+            status.live_tail_ended_generation(),
+            gen_after_rollback,
+            "retry activation must preserve the post-rollback ended live-tail generation"
+        );
+        assert!(
+            status
+                .live_tail_ended_units_since(gen_after_replace)
+                .expect("ended units intact after retry")
+                .contains(&(Some(route_a), &relay_a)),
+            "retry activation must still report the replacement-rollback ended (route, relay) unit"
+        );
     }
 
     /// The wire's word that a relay sent no EVENT frame rides on the live

@@ -560,6 +560,10 @@ impl ConversationConversionCache {
         self.rows.clear();
         self.closed = true;
     }
+    #[cfg(test)]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
     pub(crate) fn convert(
         &mut self,
         v: &app::ConversationWindowSnapshot,

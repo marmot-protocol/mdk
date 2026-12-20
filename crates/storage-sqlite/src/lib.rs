@@ -27,6 +27,7 @@ pub use app::peer_pq_keys::{
     GroupPqKeyScan, PEER_PQ_KEY_ALERT_CAP, PeerPqKeyAlertRecord, PeerPqKeyAlertSource,
     PeerPqKeyLeaf, PqKeyHash,
 };
+pub use cross::handles::RecoveryStatusMark;
 
 pub use app::account_recovery::{
     MAX_LOSS_ROUTES, ParkedRecoveryObligation, RecoveryCause, RecoveryConvertedLoss,

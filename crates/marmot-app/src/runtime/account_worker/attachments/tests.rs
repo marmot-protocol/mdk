@@ -2305,7 +2305,7 @@ async fn the_maintenance_batch_cleans_past_the_keep_media_window() {
     let shared = RuntimeSharedServices::default();
     let updates = shared.attachment_updates.subscribe();
     let mut admission = Admission::default();
-    spawn_legacy_migration(&client, &shared, &mut admission);
+    spawn_legacy_migration(&client, &shared, &mut admission, false);
     admission.legacy_migration.take().unwrap().await.unwrap();
     let status = transfer_status(&app_storage, GROUP, now);
     assert_eq!(
@@ -2480,7 +2480,7 @@ async fn the_housekeeping_batch_runs_only_while_a_part_is_owed() {
             .completed
     };
     let run = async |admission: &mut Admission| {
-        spawn_legacy_migration(&client, &shared, admission);
+        spawn_legacy_migration(&client, &shared, admission, false);
         if let Some(task) = admission.legacy_migration.take() {
             task.await.unwrap();
         }

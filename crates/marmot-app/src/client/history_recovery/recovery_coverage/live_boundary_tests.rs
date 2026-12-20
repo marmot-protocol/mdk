@@ -303,9 +303,10 @@ fn the_tail_starts_past_released_seconds() {
     let route = |n| TransportReconciliationRoute::Group([n; 32]);
     let facts = [fact((1..=4).map(route).collect(), count(0, None), false)];
     let released = BTreeMap::from([
-        (route(2), REQUESTED - 5),
-        (route(3), REQUESTED),
-        (route(4), REQUESTED + 5),
+        (route(1), None),
+        (route(2), Some(REQUESTED - 5)),
+        (route(3), Some(REQUESTED)),
+        (route(4), Some(REQUESTED + 5)),
     ]);
     let tails = LiveCoverage::opened_at(None).tails(&facts, &released);
     let owed = |n| tails.owed_until(&route(n), &relay(), 5_000);
@@ -1211,5 +1212,183 @@ async fn record_native_coverage_honors_delivery_loss_guards_and_matches_streamin
         tails_c.owed_until(&INBOX, &relay(), later),
         later,
         "post-write delivery_loss_blocks_cursor guard must withhold live tail"
+    );
+}
+
+/// Regression: if a sibling connection appends an uncover that prunes an
+/// earlier receipt release on `route_a` between `pruned_through` and the
+/// uncover-log scan during `live_tails`, `LiveCoverage`'s released-receipt
+/// cache must NOT miss `route_a` or suppress recovery of its released second
+/// (`mdk#4625`).
+#[tokio::test]
+async fn live_tails_preserves_released_boundary_when_sibling_prunes_uncover_log_mid_read() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::RefCell;
+
+    struct SiblingPrune {
+        sibling_app: storage_sqlite::SqliteAppStorage,
+        route_b: TransportReconciliationRoute,
+        now: u64,
+        fired: bool,
+    }
+
+    thread_local! {
+        static LIVE_PRUNE_HOOK: RefCell<Option<SiblingPrune>> = const { RefCell::new(None) };
+    }
+
+    fn fire_sibling_prune(event: TraceEvent<'_>) {
+        let TraceEvent::Stmt(_, sql) = event else {
+            return;
+        };
+        if sql.contains(
+            "SELECT DISTINCT route_kind, route_id FROM account_recovery_coverage_uncovers",
+        ) && sql.contains("WHERE generation > ?1")
+            && !sql.contains("until_seconds")
+        {
+            LIVE_PRUNE_HOOK.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if let Some(state) = slot.as_mut()
+                    && !state.fired
+                {
+                    state.fired = true;
+                    state
+                        .sibling_app
+                        .uncover_recovery_coverage(
+                            std::slice::from_ref(&state.route_b),
+                            state.now.saturating_sub(60),
+                            storage_sqlite::CopyFloorReason::Loss,
+                        )
+                        .unwrap();
+                }
+            });
+        }
+    }
+
+    let f = fixture().await;
+    let app = f.storage.app_storage();
+    let sibling_storage = crate::MarmotApp::with_relays_and_config(
+        f._dir.path(),
+        vec![RELAY.to_owned()],
+        crate::MarmotAppConfig::white_noise(),
+    )
+    .account_storage("alice")
+    .unwrap();
+    let sibling_app = sibling_storage.app_storage();
+    assert!(
+        !sibling_app.shares_connection_with(&app),
+        "regression must use a genuine second SQLite connection"
+    );
+
+    let all_routes = routes(&f.client);
+    let route_a = all_routes
+        .iter()
+        .find(|r| matches!(r, TransportReconciliationRoute::Group(_)))
+        .expect("fixture has a group route")
+        .clone();
+    let route_b = INBOX;
+    let now = unix_now_seconds();
+
+    // 1. Warm `LiveCoverage::released_cache` on `f.client` with no released
+    //    receipts; `route_a`'s live tail covers through `now`.
+    let initial_tails = f.client.live_tails(&app, now).await;
+    assert!(
+        initial_tails.owed_until(&route_a, &relay(), now) < now,
+        "initial live tail must cover route_a through now before any release"
+    );
+
+    // 2. Through the sibling connection, release a receipt on `route_a` at
+    //    `released_at` (generation 1) via `stage_recovery_slice` +
+    //    `reclaim_staged_recovery_routes`, then fill the uncover log to its
+    //    4,096-row bound with `route_b` uncovers inside one transaction.
+    let released_at = now;
+    let transport_group_id = match route_a {
+        TransportReconciliationRoute::Group(id) => id.to_vec(),
+        TransportReconciliationRoute::Inbox => unreachable!("route_a is a group route"),
+    };
+    let staged_delivery = cgka_traits::TransportDelivery {
+        account_id: cgka_traits::MemberId::new(vec![0xaa; 32]),
+        group_id_hint: None,
+        message: cgka_traits::transport::TransportMessage {
+            id: cgka_traits::MessageId::new(vec![0x33; 32]),
+            payload: vec![0x44; 32],
+            timestamp: cgka_traits::transport::Timestamp(released_at),
+            causal_deps: Vec::new(),
+            source: cgka_traits::transport::TransportSource("nostr".to_owned()),
+            envelope: cgka_traits::transport::TransportEnvelope::GroupMessage {
+                transport_group_id,
+            },
+        },
+        received_at: cgka_traits::transport::Timestamp(released_at),
+        source: cgka_traits::TransportDeliverySource {
+            transport: cgka_traits::transport::TransportSource("nostr".to_owned()),
+            plane: cgka_traits::TransportDeliveryPlane::Group,
+            endpoint: Some(cgka_traits::TransportEndpoint(relay())),
+            subscription_id: Some("prune-interleave".to_owned()),
+            wire: None,
+        },
+    };
+    let stage_mark = sibling_app.recovery_coverage_mark().unwrap();
+    sibling_app
+        .stage_recovery_slice(
+            &storage_sqlite::RecoveryStagedSlice {
+                route: &route_a,
+                relay: &relay(),
+                events: &[staged_delivery],
+                fetched_bytes: 0,
+                covered: &[],
+                proof: RecoveryCoverageProof::SweepSlice,
+                mark: stage_mark,
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        sibling_app
+            .reclaim_staged_recovery_routes(std::slice::from_ref(&route_a))
+            .unwrap(),
+        1
+    );
+    sibling_app
+        .with_transaction(|| {
+            for _ in 0..4095 {
+                sibling_app.uncover_recovery_coverage(
+                    std::slice::from_ref(&route_b),
+                    now.saturating_sub(60),
+                    storage_sqlite::CopyFloorReason::Loss,
+                )?;
+            }
+            Ok::<_, cgka_traits::storage::StorageError>(())
+        })
+        .unwrap();
+
+    // 3. Arm the trace hook so the sibling prunes `route_a`'s generation-1
+    //    uncover right before `f.client`'s uncover-log scan runs.
+    LIVE_PRUNE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(SiblingPrune {
+            sibling_app,
+            route_b,
+            now,
+            fired: false,
+        });
+    });
+    f.storage
+        .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(fire_sibling_prune))
+        .unwrap();
+
+    let tails_after = f.client.live_tails(&app, now).await;
+
+    f.storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    let fired = LIVE_PRUNE_HOOK.with(|slot| slot.borrow_mut().take().is_some_and(|s| s.fired));
+
+    assert!(
+        fired,
+        "sibling prune hook must have fired between pruned_through and uncover scan"
+    );
+    assert_eq!(
+        tails_after.owed_until(&route_a, &relay(), now),
+        released_at,
+        "live tail must start past route_a's released second and never suppress its recovery"
     );
 }

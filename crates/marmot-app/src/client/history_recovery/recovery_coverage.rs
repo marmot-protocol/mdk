@@ -94,22 +94,25 @@ type GenerationKey = (String, String, ReplaySourceGeneration);
 /// fence) is the ledger's debt through its standing live tail, read from
 /// [`AppClient::live_tails`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct LiveTails(BTreeMap<(TransportReconciliationRoute, String), u64>);
+pub(crate) struct LiveTails(BTreeMap<TransportReconciliationRoute, BTreeMap<String, u64>>);
 
 impl super::recovery_runner::LiveTailRead for LiveTails {
     fn history_end(&self, route: &TransportReconciliationRoute, relay: &str) -> Option<u64> {
         self.0
-            .get(&(route.clone(), relay.to_owned()))
+            .get(route)
+            .and_then(|relays| relays.get(relay))
             .map(|since| since.saturating_sub(1))
     }
 }
 
 impl LiveTails {
     fn start(&mut self, route: &TransportReconciliationRoute, relay: &str, since: u64) {
-        self.0
-            .entry((route.clone(), relay.to_owned()))
-            .and_modify(|held| *held = (*held).min(since))
-            .or_insert(since);
+        let relays = self.0.entry(route.clone()).or_default();
+        if let Some(held) = relays.get_mut(relay) {
+            *held = (*held).min(since);
+        } else {
+            relays.insert(relay.to_owned(), since);
+        }
     }
 }
 
@@ -132,6 +135,13 @@ impl LiveTails {
 /// shared adapter may still report generations an earlier session of the
 /// account saw begin, and loss imported before that mark could have reached
 /// them, so none of those is trusted.
+struct CachedReleasedBounds {
+    connection_serial: u64,
+    mark: RecoveryCoverageMark,
+    delete_revision: u64,
+    bounds: BTreeMap<TransportReconciliationRoute, Option<u64>>,
+}
+
 pub(crate) struct LiveCoverage {
     mark: Option<RecoveryCoverageMark>,
     /// The routes of each generation loss may have reached, while the adapter
@@ -141,6 +151,11 @@ pub(crate) struct LiveCoverage {
     /// unable to prove anything. A count is written once on each route.
     settled: HashMap<GenerationKey, BTreeSet<TransportReconciliationRoute>>,
     tails: LiveTails,
+    /// Per-route cache of `account_recovery_coverage_released` newest bounds,
+    /// refreshed incrementally via `recovery_coverage_uncovered_routes_since`
+    /// so releasing one receipt does not make every subsequent observation
+    /// query `MAX(second)` across all quiet live routes.
+    released_cache: Option<CachedReleasedBounds>,
 }
 
 impl LiveCoverage {
@@ -167,6 +182,7 @@ impl LiveCoverage {
             broken: HashMap::new(),
             settled: HashMap::new(),
             tails: LiveTails::default(),
+            released_cache: None,
         }
     }
 
@@ -259,7 +275,7 @@ impl LiveCoverage {
     fn tails(
         &self,
         facts: &[LiveCountFact],
-        released: &BTreeMap<TransportReconciliationRoute, u64>,
+        released: &BTreeMap<TransportReconciliationRoute, Option<u64>>,
     ) -> LiveTails {
         let mut tails = LiveTails::default();
         for fact in facts
@@ -278,8 +294,8 @@ impl LiveCoverage {
                 .iter()
                 .filter(|route| !self.route_broken(&fact.key, route))
             {
-                let since = match released.get(route) {
-                    Some(second) if *second >= since => second.saturating_add(1),
+                let since = match released.get(route).copied().flatten() {
+                    Some(second) if second >= since => second.saturating_add(1),
                     _ => since,
                 };
                 tails.start(route, &fact.key.1, since);
@@ -1335,15 +1351,21 @@ impl AppClient {
         app: &SqliteAppStorage,
         now: u64,
     ) -> Option<LiveCountRead> {
+        let block_in_place = self.runtime.block_in_place_on_multi_thread();
         let mut live = self.history_recovery.state.live_coverage.lock().await;
         live.tails = LiveTails::default();
         // Before the adapter: whatever this observation sees for the first
         // time began after this mark.
-        let mark = coverage_result(app.recovery_coverage_mark())?;
-        let lost = match live.mark {
-            Some(previous) => coverage_result(app.recovery_coverage_lost_since(previous))?,
-            None => None,
-        };
+        let previous_mark = live.mark;
+        let (mark, lost) =
+            coverage_result(crate::runtime::maybe_block_in_place(block_in_place, || {
+                let mark = app.recovery_coverage_mark()?;
+                let lost = match previous_mark {
+                    Some(previous) => app.recovery_coverage_lost_since(previous)?,
+                    None => None,
+                };
+                Ok((mark, lost))
+            }))?;
         let (input_placed, facts, present, mut live_read) = {
             let observation = self.adapter.replay_admission().await;
             let (input_placed, facts, present) =
@@ -1372,37 +1394,20 @@ impl AppClient {
                 })
             })
             .collect::<Vec<_>>();
-        if !slices.is_empty() {
-            match coverage_result(app.record_recovery_coverage_since(&slices, now, mark)) {
-                Some(true) => {
-                    for (fact, _, routes) in &durable {
-                        live.settled
-                            .entry(fact.key.clone())
-                            .or_default()
-                            .extend(routes.iter().map(|route| (*route).clone()));
-                    }
-                }
-                Some(false) => {
-                    tracing::debug!(target: TARGET, method = "record_native_coverage",
-                        slices = slices.len(), "un-cover log no longer reaches the observation's mark");
-                    return Some(live_read);
-                }
-                None => return Some(live_read),
-            }
-        }
-        // Loss imported while the adapter was read may have reached routes
-        // of a generation this observation saw: the write left their seconds
-        // out, and they get no tail either.
-        let Some(lost) = coverage_result(app.recovery_coverage_lost_since(mark)) else {
-            return Some(live_read);
-        };
-        live.break_reached(&present, lost.as_deref());
         let facts = if slices.is_empty() {
             // No SQLite coverage write is needed, so skip the write transaction
             // and the second adapter observation. Keep the cheap post-read
             // un-cover check (no adapter lock) so loss imported during the
             // first observation still breaks affected tails and withholds
             // marking affected `durable` entries as settled.
+            let Some(lost) =
+                coverage_result(crate::runtime::maybe_block_in_place(block_in_place, || {
+                    app.recovery_coverage_lost_since(mark)
+                }))
+            else {
+                return Some(live_read);
+            };
+            live.break_reached(&present, lost.as_deref());
             if self.delivery_loss_blocks_cursor() {
                 return Some(live_read);
             }
@@ -1420,6 +1425,33 @@ impl AppClient {
                 .filter(|fact| !fact.ended)
                 .collect::<Vec<_>>()
         } else {
+            let recorded =
+                coverage_result(crate::runtime::maybe_block_in_place(block_in_place, || {
+                    if !app.record_recovery_coverage_since(&slices, now, mark)? {
+                        return Ok(None);
+                    }
+                    Ok(Some(app.recovery_coverage_lost_since(mark)?))
+                }));
+            match recorded {
+                Some(Some(lost)) => {
+                    for (fact, _, routes) in &durable {
+                        live.settled
+                            .entry(fact.key.clone())
+                            .or_default()
+                            .extend(routes.iter().map(|route| (*route).clone()));
+                    }
+                    // Loss imported while the adapter was read may have reached routes
+                    // of a generation this observation saw: the write left their seconds
+                    // out, and they get no tail either.
+                    live.break_reached(&present, lost.as_deref());
+                }
+                Some(None) => {
+                    tracing::debug!(target: TARGET, method = "record_native_coverage",
+                        slices = slices.len(), "un-cover log no longer reaches the observation's mark");
+                    return Some(live_read);
+                }
+                None => return Some(live_read),
+            }
             // The adapter may also have ended a generation while the ledger was
             // written (a `CLOSED` or reconnect it processed meanwhile): a tail
             // stands only on a generation it still reports streaming, with the
@@ -1445,13 +1477,80 @@ impl AppClient {
                 })
                 .collect::<Vec<_>>()
         };
-        // One read for every route: a turn otherwise looks once per route
-        // and relay.
-        if let Some(released) = coverage_result(
-            app.recovery_coverage_newest_released(facts.iter().flat_map(|fact| &fact.routes)),
-        ) {
-            live.tails = live.tails(&facts, &released);
-        }
+        // Refresh cached released-receipt bounds incrementally using the
+        // uncover mark and delete counter, so releasing a single receipt never
+        // causes every observation to run `SELECT MAX(second)` per quiet route.
+        let current_routes: BTreeSet<TransportReconciliationRoute> = facts
+            .iter()
+            .flat_map(|fact| fact.routes.iter().cloned())
+            .collect();
+        let existing_cache = live.released_cache.take();
+        let Some(updated_cache) =
+            coverage_result(crate::runtime::maybe_block_in_place(block_in_place, || {
+                let connection_serial = app.connection_serial();
+                let delete_revision = app.recovery_released_delete_revision();
+                let post_mark = app.recovery_coverage_mark()?;
+                let incremental = match existing_cache {
+                    Some(mut cache)
+                        if cache.connection_serial == connection_serial
+                            && cache.delete_revision == delete_revision =>
+                    {
+                        let affected = if cache.mark == post_mark {
+                            Some(Vec::new())
+                        } else {
+                            app.recovery_coverage_uncovered_routes_since(cache.mark)?
+                        };
+                        affected.map(|affected_routes| -> StorageResult<CachedReleasedBounds> {
+                            let mut to_refresh: BTreeSet<TransportReconciliationRoute> =
+                                current_routes
+                                    .iter()
+                                    .filter(|route| !cache.bounds.contains_key(*route))
+                                    .cloned()
+                                    .collect();
+                            for route in affected_routes {
+                                if current_routes.contains(&route) {
+                                    to_refresh.insert(route);
+                                }
+                            }
+                            cache
+                                .bounds
+                                .retain(|route, _| current_routes.contains(route));
+                            if !to_refresh.is_empty() {
+                                let fresh = app.recovery_coverage_newest_released(&to_refresh)?;
+                                for route in to_refresh {
+                                    let bound = fresh.get(&route).copied();
+                                    cache.bounds.insert(route, bound);
+                                }
+                            }
+                            cache.mark = post_mark;
+                            Ok(cache)
+                        })
+                    }
+                    _ => None,
+                };
+                let cache = match incremental {
+                    Some(result) => result?,
+                    None => {
+                        let fresh = app.recovery_coverage_newest_released(&current_routes)?;
+                        let bounds = current_routes
+                            .iter()
+                            .map(|route| (route.clone(), fresh.get(route).copied()))
+                            .collect();
+                        CachedReleasedBounds {
+                            connection_serial,
+                            mark: post_mark,
+                            delete_revision,
+                            bounds,
+                        }
+                    }
+                };
+                Ok(cache)
+            }))
+        else {
+            return Some(live_read);
+        };
+        live.tails = live.tails(&facts, &updated_cache.bounds);
+        live.released_cache = Some(updated_cache);
         Some(live_read)
     }
 

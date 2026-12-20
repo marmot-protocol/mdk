@@ -2042,13 +2042,27 @@ async fn configured_recorder_preserves_delivery_source_and_open_health() {
         .into_iter()
         .map(protect_transport)
         .collect::<Vec<_>>();
-    // Every delivery's outcome carries its source, a replay's too.
+    // Every delivery's outcome carries its transport source; non-replay
+    // deliveries that already emitted `transport_received` omit the duplicate
+    // `wire` envelope from `record_context.transport`, while the replay
+    // (index 2) keeps `wire` on its sole `ingest_outcome` row.
+    let expected_outcomes = expected
+        .iter()
+        .enumerate()
+        .map(|(index, context)| {
+            let mut outcome_transport = context.clone();
+            if index != 2 {
+                outcome_transport.wire = None;
+            }
+            outcome_transport
+        })
+        .collect::<Vec<_>>();
     let outcomes = records
         .iter()
         .filter(|record| matches!(record.kind, AuditEventKind::IngestOutcome { .. }))
         .map(|record| record.context.as_ref().unwrap().transport.clone().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(outcomes, expected);
+    assert_eq!(outcomes, expected_outcomes);
     // The duplicate (the third delivery) records only its outcome; the others
     // open with their wire evidence.
     let wires = records
@@ -2865,4 +2879,57 @@ async fn deferred_hydration_background_drain_recovers_deferred_reinit_welcome_af
     assert!(live.contains(&new_gid));
     assert!(live.contains(&other_gid));
     assert!(live.contains(&new_gid_2));
+}
+
+#[test]
+fn public_session_ingest_and_convergence_survive_local_set_on_multi_thread_runtime() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let key = SqlCipherKey::raw([0x42; 32]);
+                let alice_db = dir.path().join("alice.db");
+                let mut alice =
+                    AccountDeviceSession::open(config(&alice_db, &key, b"alice")).unwrap();
+                let gid =
+                    create_confirmed_group(&mut alice, group_request("localset-test", vec![]))
+                        .await;
+                let sent = alice
+                    .send(SendIntent::AppMessage {
+                        group_id: gid.clone(),
+                        payload: app_payload_for(&alice, b"hello"),
+                        expected_epoch: None,
+                        only_to_members: None,
+                    })
+                    .await
+                    .unwrap();
+                let wire = match &sent.publish[0] {
+                    PublishWork::ApplicationMessage { msg, .. } => route(msg.clone(), &gid),
+                    other => panic!("expected ApplicationMessage publish work, got {other:?}"),
+                };
+                let delivery = TransportDelivery {
+                    account_id: alice.self_id(),
+                    group_id_hint: Some(gid.clone()),
+                    message: wire,
+                    received_at: Timestamp(100),
+                    source: TransportDeliverySource {
+                        transport: TransportSource("test".to_owned()),
+                        plane: TransportDeliveryPlane::Group,
+                        endpoint: None,
+                        subscription_id: None,
+                        wire: None,
+                    },
+                };
+                alice.ingest_delivery(&delivery).await.unwrap();
+                alice.advance_convergence(&gid).await.unwrap();
+                alice.advance_convergence_inputs(&gid).await.unwrap();
+            })
+            .await;
+    });
 }

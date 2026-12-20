@@ -1940,7 +1940,14 @@ async fn checkpoint_older_than_drained_draft_invalidation_is_followed_by_a_fresh
     let (commands, command_rx) = mpsc::channel(8);
     let (updates, mut changes) = watch::channel(Ok(initial.clone()));
     let actor = tokio::spawn(run(
-        reader, query, initial, sources, resets, command_rx, updates,
+        reader,
+        query,
+        initial,
+        sources,
+        resets,
+        command_rx,
+        updates,
+        tokio_util::sync::CancellationToken::new(),
     ));
     let updated = timeout(Duration::from_secs(3), async {
         loop {
@@ -2459,6 +2466,7 @@ fn return_to_latest_reuses_checkpoint_when_background_presentation_is_cancelled(
                 resets,
                 command_rx,
                 updates,
+                tokio_util::sync::CancellationToken::new(),
             ));
             timeout(Duration::from_secs(10), async {
                 loop {
@@ -2800,7 +2808,14 @@ async fn assert_hot_checkpoints_do_not_postpone_refresh(prior_not_ready: bool) {
     let (commands, command_rx) = mpsc::channel(8);
     let (updates, mut changes) = watch::channel(Ok(initial.clone()));
     let actor = tokio::spawn(run(
-        reader, query, initial, sources, resets, command_rx, updates,
+        reader,
+        query,
+        initial,
+        sources,
+        resets,
+        command_rx,
+        updates,
+        tokio_util::sync::CancellationToken::new(),
     ));
     if prior_not_ready {
         timeout(Duration::from_secs(3), async {

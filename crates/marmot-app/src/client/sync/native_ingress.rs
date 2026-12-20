@@ -193,6 +193,8 @@ impl AppClient {
         if self.recovery_owner.native_cursor_target <= self.checkpointed_transport_timestamp {
             self.recovery_owner.native_cursor_target = None;
         }
+        let block_in_place = self.runtime.block_in_place_on_multi_thread();
+        let mut inventory_flushed = false;
         if !suppress_cursor_promotion
             && self.recovery_owner.native_cursor_target.is_some()
             && !self.delivery_loss_blocks_cursor()
@@ -203,42 +205,43 @@ impl AppClient {
             drop(observation);
             if drained {
                 if let Err(error) = self.synchronize_native_replay().await {
-                    inventory.flush(self);
+                    crate::runtime::maybe_block_in_place(block_in_place, || inventory.flush(self));
                     return Err(error);
                 }
-                if !self.recovery_owner.native_replay_authorizes(generation) {
-                    inventory.flush(self);
-                    return Ok((progressed, frames_processed));
+                if self.recovery_owner.native_replay_authorizes(generation) {
+                    // Native-owned live tails do not pass through the ordinary
+                    // queue. Promote the fully acknowledged prefix, retaining the
+                    // save intent on error. Ordinary drain later settles its floor;
+                    // the existing large-promotion rule avoids per-message audit rows.
+                    let previous = self.checkpointed_transport_timestamp;
+                    crate::runtime::maybe_block_in_place(block_in_place, || {
+                        let sealed = self.seal_transport_cursor();
+                        let saved = if inventory.is_empty() {
+                            self.save_state_with_pending_local_group_deletion_frontier_clears()
+                        } else {
+                            self.with_app_storage_tx(|this| {
+                                inventory.flush(this);
+                                this.save_state_with_pending_local_group_deletion_frontier_clears()
+                            })
+                        };
+                        self.finish_transport_cursor(
+                            Some(sealed),
+                            marmot_forensics::TransportCursorTrigger::LivePromotion,
+                            saved,
+                        )
+                    })?;
+                    inventory_flushed = true;
+                    if self.recovery_owner.native_cursor_target
+                        <= self.checkpointed_transport_timestamp
+                    {
+                        self.recovery_owner.native_cursor_target = None;
+                    }
+                    progressed |= self.checkpointed_transport_timestamp != previous;
                 }
-                // Native-owned live tails do not pass through the ordinary
-                // queue. Promote the fully acknowledged prefix, retaining the
-                // save intent on error. Ordinary drain later settles its floor;
-                // the existing large-promotion rule avoids per-message audit rows.
-                let previous = self.checkpointed_transport_timestamp;
-                let sealed = self.seal_transport_cursor();
-                let saved = if inventory.is_empty() {
-                    self.save_state_with_pending_local_group_deletion_frontier_clears()
-                } else {
-                    self.with_app_storage_tx(|this| {
-                        inventory.flush(this);
-                        this.save_state_with_pending_local_group_deletion_frontier_clears()
-                    })
-                };
-                self.finish_transport_cursor(
-                    Some(sealed),
-                    marmot_forensics::TransportCursorTrigger::LivePromotion,
-                    saved,
-                )?;
-                if self.recovery_owner.native_cursor_target <= self.checkpointed_transport_timestamp
-                {
-                    self.recovery_owner.native_cursor_target = None;
-                }
-                progressed |= self.checkpointed_transport_timestamp != previous;
-            } else {
-                inventory.flush(self);
             }
-        } else {
-            inventory.flush(self);
+        }
+        if !inventory_flushed {
+            crate::runtime::maybe_block_in_place(block_in_place, || inventory.flush(self));
         }
         Ok((progressed, frames_processed))
     }

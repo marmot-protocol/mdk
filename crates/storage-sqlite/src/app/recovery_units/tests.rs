@@ -3339,3 +3339,656 @@ fn prune_spans_clears_broken_state_once_all_parked_spans_expire() {
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].route, surviving);
 }
+
+#[test]
+fn arm_due_recovery_probes_for_routes_only_arms_matching_due_routes() {
+    let app = in_memory();
+    let held = group(1);
+    let quiet = group(2);
+    widen(&app, &held, NOW - 500);
+    widen(&app, &quiet, NOW - 500);
+
+    let held_broken = settle(&app, &held, RELAY, Outcome::Refused, NOW);
+    let quiet_broken = settle(&app, &quiet, RELAY, Outcome::Refused, NOW);
+    let probe_at = held_broken.next_attempt_at_seconds;
+    assert_eq!(quiet_broken.next_attempt_at_seconds, probe_at);
+
+    // Empty route slice is a no-op even when probes are due.
+    assert_eq!(
+        app.arm_due_recovery_probes_for_routes(&[], probe_at, POLICY.max_broken_probes)
+            .unwrap(),
+        0
+    );
+    assert!(!unit(&app, &held, RELAY).probe);
+    assert!(!unit(&app, &quiet, RELAY).probe);
+
+    // Before `probe_at`, matching route is not armed.
+    assert_eq!(
+        app.arm_due_recovery_probes_for_routes(
+            std::slice::from_ref(&held),
+            probe_at - 1,
+            POLICY.max_broken_probes,
+        )
+        .unwrap(),
+        0
+    );
+    assert!(!unit(&app, &held, RELAY).probe);
+
+    // At `probe_at`, only the requested route is armed; quiet stays unarmed.
+    assert_eq!(
+        app.arm_due_recovery_probes_for_routes(
+            std::slice::from_ref(&held),
+            probe_at,
+            POLICY.max_broken_probes,
+        )
+        .unwrap(),
+        1
+    );
+    assert!(unit(&app, &held, RELAY).probe);
+    assert!(!unit(&app, &quiet, RELAY).probe);
+}
+
+#[test]
+fn keyed_recovery_unit_debts_and_fences_match_full_reads() {
+    let app = in_memory();
+    let active = group(1);
+    let broken = group(2);
+    let probing = group(3);
+    let untouched = group(4);
+
+    owing(&app, &active, NOW - 500, (NOW - 500, NOW - 400));
+    owing(&app, &broken, NOW - 500, (NOW - 500, NOW - 400));
+    owing(&app, &probing, NOW - 500, (NOW - 500, NOW - 400));
+
+    let _ = settle(&app, &broken, RELAY, Outcome::Refused, NOW);
+    let probe_at = settle(&app, &probing, RELAY, Outcome::Refused, NOW).next_attempt_at_seconds;
+    assert_eq!(
+        app.arm_due_recovery_probes_for_routes(
+            std::slice::from_ref(&probing),
+            probe_at,
+            POLICY.max_broken_probes,
+        )
+        .unwrap(),
+        1
+    );
+
+    app.set_recovery_unit_fences(&active, RELAY, &[range(NOW - 300, NOW - 200)])
+        .unwrap();
+    app.set_recovery_unit_fences(&broken, RELAY, &[range(NOW - 150, NOW - 50)])
+        .unwrap();
+
+    assert!(app.recovery_unit_debts_keyed(&[]).unwrap().is_empty());
+    assert!(app.recovery_unit_fences_for_routes(&[]).unwrap().is_empty());
+
+    let query = vec![
+        (&active, RELAY, NOW),
+        (&broken, RELAY, NOW),
+        (&probing, RELAY, probe_at),
+        (&untouched, RELAY, NOW),
+    ];
+    assert!(
+        app.recovery_unit_debts_keyed(&query).unwrap() == app.recovery_unit_debts(&query).unwrap(),
+        "keyed debt reads must match full debt reads"
+    );
+
+    let scoped_fences = app
+        .recovery_unit_fences_for_routes(std::slice::from_ref(&active))
+        .unwrap();
+    let expected_fences: Vec<_> = app
+        .recovery_unit_fences()
+        .unwrap()
+        .into_iter()
+        .filter(|fence| fence.route == active)
+        .collect();
+    assert!(
+        scoped_fences == expected_fences,
+        "keyed route fence reads must match filtered full fence reads"
+    );
+    assert_eq!(scoped_fences.len(), 1);
+
+    let tight_policy = RecoveryUnitPolicy {
+        max_route_attempts_per_hour: 1,
+        ..POLICY
+    };
+    let scoped_schedules = app
+        .recovery_route_schedules_for_routes(std::slice::from_ref(&broken), &tight_policy, NOW)
+        .unwrap();
+    let expected_schedules: BTreeMap<_, _> = app
+        .recovery_route_schedules(&tight_policy, NOW)
+        .unwrap()
+        .into_iter()
+        .filter(|(route, _)| *route == broken)
+        .collect();
+    assert!(
+        scoped_schedules == expected_schedules,
+        "keyed route schedule reads must match filtered full schedule reads"
+    );
+    assert_eq!(scoped_schedules.len(), 1);
+}
+
+#[test]
+fn observed_caps_cache_handles_rollback_concurrent_handles_closure_and_reopen() {
+    use crate::SqliteAccountStorage;
+    use cgka_traits::storage::StorageError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("observed-caps.sqlite");
+    let key = crate::SqlCipherKey::raw([0x44u8; 32]);
+    let route_a = group(1);
+    let route_b = group(2);
+
+    let storage_a = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+    let storage_b = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+    let app_a = storage_a.app_storage();
+    let app_b = storage_b.app_storage();
+    let query_a = [(&route_a, RELAY)];
+    let query_both = [(&route_a, RELAY), (&route_b, RELAY)];
+
+    // 1. Warm cache with empty observed_cap on handle A.
+    assert!(
+        app_a
+            .recovery_relay_observed_caps(&query_both)
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. Rollback inside `with_transaction`: in-tx read observes the written cap
+    //    without publishing it into the cache; after rollback, handle A must
+    //    not retain the rolled-back cap.
+    let rolled_back: StorageResult<()> = app_a.with_transaction(|| {
+        app_a.record_recovery_unit_slicing(&route_a, RELAY, 60, Some(42))?;
+        let in_tx = app_a.recovery_relay_observed_caps(&query_a)?;
+        assert_eq!(in_tx.get(&(RELAY.to_owned(), false)), Some(&42));
+        Err(StorageError::Serialization(
+            "observed-cap-rollback-sentinel".to_owned(),
+        ))
+    });
+    assert!(
+        matches!(
+            rolled_back,
+            Err(StorageError::Serialization(ref msg)) if msg == "observed-cap-rollback-sentinel"
+        ),
+        "rollback test must fail only via its explicit post-assertion sentinel (got {rolled_back:?})"
+    );
+    assert!(
+        app_a
+            .recovery_relay_observed_caps(&query_a)
+            .unwrap()
+            .is_empty(),
+        "rolled-back observed_cap must not survive in cache"
+    );
+
+    // 3. Concurrent sibling handle B commits `observed_cap = 77` on `route_b`:
+    //    handle A observes it via `PRAGMA data_version` / trigger invalidation.
+    app_b
+        .record_recovery_unit_slicing(&route_b, RELAY, 60, Some(77))
+        .unwrap();
+    assert_eq!(
+        app_a
+            .recovery_relay_observed_caps(&query_both)
+            .unwrap()
+            .get(&(RELAY.to_owned(), false)),
+        Some(&77)
+    );
+    // Asking only for `route_a` excludes `route_b` (retired/unlisted routes
+    // cannot leak observed_cap evidence into unrelated queries).
+    assert!(
+        app_a
+            .recovery_relay_observed_caps(&query_a)
+            .unwrap()
+            .is_empty(),
+        "omitted route_b must not leak into route_a query"
+    );
+
+    // 4. Closure: closing `storage_a` must cause surviving `app_a` clone to
+    //    fail with `Closed` even on a warm cache hit.
+    storage_a.close().unwrap();
+    assert!(
+        matches!(
+            app_a.recovery_relay_observed_caps(&query_both),
+            Err(StorageError::Closed(_))
+        ),
+        "closed app handle must fail instead of returning cached observed_caps"
+    );
+
+    // 5. Reopen / replacement DB at the same path while old closed `app_a`
+    //    survives: the fresh handle must not inherit cached caps from the old
+    //    database.
+    storage_b.close().unwrap();
+    drop(storage_b);
+    std::fs::remove_file(&path).unwrap();
+    let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+    std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    let reopened = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+    let app_reopened = reopened.app_storage();
+    assert!(
+        app_reopened
+            .recovery_relay_observed_caps(&query_both)
+            .unwrap()
+            .is_empty(),
+        "replacement database at same path must not inherit old handle's observed_caps cache"
+    );
+    drop(app_a);
+    reopened.close().unwrap();
+}
+
+#[test]
+fn arm_due_recovery_probes_for_routes_rolls_back_atomically_on_second_route_failure() {
+    let storage = crate::SqliteAccountStorage::in_memory().unwrap();
+    let app = storage.app_storage();
+    let route_a = group(10);
+    let route_b = group(11);
+    for route in [&route_a, &route_b] {
+        app.widen_recovery_coverage_goals(
+            std::slice::from_ref(route),
+            1_000,
+            CopyFloorReason::Clamp,
+        )
+        .unwrap();
+        app.begin_recovery_unit_attempt(route, RELAY, None, NOW)
+            .unwrap();
+        app.settle_recovery_unit(
+            route,
+            RELAY,
+            RecoveryUnitOutcome::Refused,
+            &TEST_POLICY,
+            NOW,
+        )
+        .unwrap();
+    }
+    let due_at = app
+        .recovery_unit(&route_a, RELAY)
+        .unwrap()
+        .unwrap()
+        .next_attempt_at_seconds
+        .max(
+            app.recovery_unit(&route_b, RELAY)
+                .unwrap()
+                .unwrap()
+                .next_attempt_at_seconds,
+        );
+    let (_, id_b) = route_b.storage_key();
+    {
+        let conn = app.lock().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TEMP TRIGGER fail_second_probe_arm
+             BEFORE UPDATE OF probe ON account_recovery_units
+             WHEN NEW.probe = 1 AND NEW.route_id = X'{}'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected second-route probe arm failure');
+             END;",
+            hex::encode(id_b),
+        ))
+        .unwrap();
+    }
+    let err = app
+        .arm_due_recovery_probes_for_routes(
+            &[route_a.clone(), route_b.clone()],
+            due_at,
+            TEST_POLICY.max_broken_probes,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("injected second-route probe arm failure"),
+        "expected injected trigger abort, got {err:?}"
+    );
+    assert!(
+        !app.recovery_unit(&route_a, RELAY).unwrap().unwrap().probe,
+        "first route must remain unarmed after second route failure rolls back the transaction"
+    );
+    assert!(
+        !app.recovery_unit(&route_b, RELAY).unwrap().unwrap().probe,
+        "second route must remain unarmed"
+    );
+    {
+        let conn = app.lock().unwrap();
+        conn.execute_batch("DROP TRIGGER fail_second_probe_arm;")
+            .unwrap();
+    }
+    assert_eq!(
+        app.arm_due_recovery_probes_for_routes(
+            &[route_a.clone(), route_b.clone()],
+            due_at,
+            TEST_POLICY.max_broken_probes,
+        )
+        .unwrap(),
+        2
+    );
+    assert!(app.recovery_unit(&route_a, RELAY).unwrap().unwrap().probe);
+    assert!(app.recovery_unit(&route_b, RELAY).unwrap().unwrap().probe);
+}
+
+#[test]
+fn observed_caps_cache_observes_raw_external_commit_paired_with_counted_sibling_commit() {
+    use crate::SqliteAccountStorage;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::Cell;
+
+    thread_local! {
+        static CAP_READS: Cell<usize> = const { Cell::new(0) };
+    }
+    fn count_cap_reads(event: TraceEvent<'_>) {
+        let TraceEvent::Stmt(_, sql) = event else {
+            return;
+        };
+        if sql.contains("SELECT observed_cap FROM account_recovery_units") {
+            CAP_READS.with(|c| c.set(c.get() + 1));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("observed-caps-external-sibling.sqlite");
+    let app_storage = SqliteAccountStorage::from_connection_with_options(
+        rusqlite::Connection::open(&path).unwrap(),
+        crate::SqliteStorageOptions::default(),
+    )
+    .unwrap();
+    let engine_storage = SqliteAccountStorage::from_connection_with_options(
+        rusqlite::Connection::open(&path).unwrap(),
+        crate::SqliteStorageOptions::default(),
+    )
+    .unwrap();
+    let app = app_storage.app_storage();
+
+    let routes: Vec<TransportReconciliationRoute> = (1u8..=20u8).map(group).collect();
+    let query: Vec<(&TransportReconciliationRoute, &str)> =
+        routes.iter().map(|r| (r, RELAY)).collect();
+
+    // 1. Warm all 20 cached entries (empty / None) on `app`, and confirm warm
+    //    re-reads perform 0 SQL queries.
+    assert!(app.recovery_relay_observed_caps(&query).unwrap().is_empty());
+    CAP_READS.with(|c| c.set(0));
+    app_storage
+        .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_cap_reads))
+        .unwrap();
+    assert!(app.recovery_relay_observed_caps(&query).unwrap().is_empty());
+    assert_eq!(CAP_READS.with(Cell::get), 0);
+
+    // 2. External process (raw SQLite connection outside `GroupWriteCounter`,
+    //    production `declared = false`) writes `observed_cap = 40` on
+    //    `routes[0]`, AND in the same window our counted sibling
+    //    `engine_storage` commits an unrelated `openmls_values` row.
+    //    `app` must NOT promote the stale cached empty entry across the
+    //    `PRAGMA data_version` advance.
+    {
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        let (kind0, id0) = routes[0].storage_key();
+        raw.execute(
+            "INSERT INTO account_recovery_units
+             (route_kind, route_id, relay, slice_width_seconds, observed_cap)
+             VALUES (?1, ?2, ?3, 60, 40)",
+            rusqlite::params![kind0, id0, RELAY],
+        )
+        .unwrap();
+    }
+    {
+        let conn = engine_storage.lock().unwrap();
+        conn.execute(
+            "INSERT INTO openmls_values (provider_version, label, storage_key, value)
+             VALUES (1, X'00', ?1, X'00')",
+            [&[0x88u8; 32][..]],
+        )
+        .unwrap();
+    }
+
+    assert_eq!(
+        app.recovery_relay_observed_caps(&query)
+            .unwrap()
+            .get(&(RELAY.to_owned(), false)),
+        Some(&40),
+        "counted sibling commit in the same window must not mask a raw external observed_cap commit"
+    );
+
+    // 3. Same-connection `observed_cap` write on 1 unit re-reads ONLY that 1
+    //    dirty unit instead of all 20.
+    CAP_READS.with(|c| c.set(0));
+    app.record_recovery_unit_slicing(&routes[1], RELAY, 60, Some(55))
+        .unwrap();
+    assert_eq!(
+        app.recovery_relay_observed_caps(&query)
+            .unwrap()
+            .get(&(RELAY.to_owned(), false)),
+        Some(&55)
+    );
+    assert_eq!(
+        CAP_READS.with(Cell::get),
+        1,
+        "same-connection observed_cap update must re-read only the single dirty unit"
+    );
+
+    app_storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    engine_storage.close().unwrap();
+    app_storage.close().unwrap();
+}
+
+/// Regression: during an incremental `ObservedCapsCache` refresh where unit B
+/// is dirty and unit A is cached as `None`, a sibling connection may set unit
+/// A's `observed_cap` and clear unit B's `observed_cap` right before unit B is
+/// read. Rechecking `PRAGMA data_version` after the miss read must detect the
+/// sibling commit and fall back to a single-snapshot transaction so the
+/// relay's cap is never missed (`mdk#4625`).
+#[test]
+fn observed_caps_refresh_falls_back_on_concurrent_cap_move_interleaving() {
+    use crate::SqliteAccountStorage;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::RefCell;
+
+    struct CapMoveState {
+        sibling_app: SqliteAppStorage,
+        route_a: TransportReconciliationRoute,
+        route_b: TransportReconciliationRoute,
+        fired: bool,
+    }
+
+    thread_local! {
+        static CAP_MOVE: RefCell<Option<CapMoveState>> = const { RefCell::new(None) };
+    }
+
+    fn move_cap_before_read(event: TraceEvent<'_>) {
+        let TraceEvent::Stmt(_, sql) = event else {
+            return;
+        };
+        if sql.contains("SELECT observed_cap FROM account_recovery_units") {
+            CAP_MOVE.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if let Some(state) = slot.as_mut()
+                    && !state.fired
+                {
+                    state.fired = true;
+                    state
+                        .sibling_app
+                        .record_recovery_unit_slicing(&state.route_a, RELAY, 60, Some(50))
+                        .unwrap();
+                    let conn = state.sibling_app.lock().unwrap();
+                    let (kind_b, id_b) = state.route_b.storage_key();
+                    conn.execute(
+                        "UPDATE account_recovery_units SET observed_cap = NULL
+                         WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3",
+                        rusqlite::params![kind_b, id_b, RELAY],
+                    )
+                    .unwrap();
+                }
+            });
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("observed-caps-move-interleave.sqlite");
+    let key = crate::SqlCipherKey::raw([0x48u8; 32]);
+    let app_storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+    let sibling_storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+    let app = app_storage.app_storage();
+    let sibling_app = sibling_storage.app_storage();
+
+    let route_a = group(1);
+    let route_b = group(2);
+    let query = [(&route_a, RELAY), (&route_b, RELAY)];
+
+    // 1. Warm `ObservedCapsCache` on `app` with `route_a -> None` and
+    //    `route_b -> Some(25)`.
+    app.record_recovery_unit_slicing(&route_b, RELAY, 60, Some(25))
+        .unwrap();
+    assert_eq!(
+        app.recovery_relay_observed_caps(&query)
+            .unwrap()
+            .get(&(RELAY.to_owned(), false)),
+        Some(&25)
+    );
+
+    // 2. Dirty ONLY `route_b` on `app` (same connection, so `data_version`
+    //    still matches the warm cache and `route_a` remains cached as `None`).
+    app.record_recovery_unit_slicing(&route_b, RELAY, 60, Some(30))
+        .unwrap();
+
+    // 3. Arm the trace hook so the sibling moves the cap from `route_b` to
+    //    `route_a` right before `app` reads dirty `route_b`.
+    CAP_MOVE.with(|slot| {
+        *slot.borrow_mut() = Some(CapMoveState {
+            sibling_app,
+            route_a: route_a.clone(),
+            route_b: route_b.clone(),
+            fired: false,
+        });
+    });
+    app_storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move_cap_before_read),
+        )
+        .unwrap();
+
+    let caps = app.recovery_relay_observed_caps(&query).unwrap();
+
+    app_storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    let fired = CAP_MOVE.with(|slot| slot.borrow_mut().take().is_some_and(|s| s.fired));
+
+    assert!(
+        fired,
+        "interleaving hook must have fired before route_b's observed_cap read"
+    );
+    assert_eq!(
+        caps.get(&(RELAY.to_owned(), false)),
+        Some(&50),
+        "single-snapshot fallback must observe route_a's cap instead of reporting None"
+    );
+
+    sibling_storage.close().unwrap();
+    app_storage.close().unwrap();
+}
+
+#[test]
+fn observed_caps_cache_bounds_churned_negative_entries_while_keeping_active_units_warm() {
+    use crate::SqliteAccountStorage;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::Cell;
+
+    thread_local! {
+        static CHURN_CAP_READS: Cell<usize> = const { Cell::new(0) };
+    }
+    fn count_churn_cap_reads(event: TraceEvent<'_>) {
+        let TraceEvent::Stmt(_, sql) = event else {
+            return;
+        };
+        if sql.contains("SELECT observed_cap FROM account_recovery_units") {
+            CHURN_CAP_READS.with(|c| c.set(c.get() + 1));
+        }
+    }
+
+    let storage = SqliteAccountStorage::in_memory().unwrap();
+    let app = storage.app_storage();
+
+    // Fill the cache to its cap with obsolete negative lookups (absent rows),
+    // then push past the cap to verify the size never exceeds the bound.
+    let mut churned = Vec::with_capacity(super::OBSERVED_CAPS_CACHE_MAX_ENTRIES);
+    for i in 0..super::OBSERVED_CAPS_CACHE_MAX_ENTRIES {
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+        churned.push(TransportReconciliationRoute::Group(id));
+    }
+    for chunk in churned.chunks(256) {
+        let query: Vec<(&TransportReconciliationRoute, &str)> =
+            chunk.iter().map(|r| (r, RELAY)).collect();
+        assert!(app.recovery_relay_observed_caps(&query).unwrap().is_empty());
+        let len = app
+            .recovery_caches
+            .observed_caps
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |c| c.entries.len());
+        assert!(
+            len <= super::OBSERVED_CAPS_CACHE_MAX_ENTRIES,
+            "ObservedCapsCache exceeded bound: {len} > {}",
+            super::OBSERVED_CAPS_CACHE_MAX_ENTRIES
+        );
+    }
+    assert_eq!(
+        app.recovery_caches
+            .observed_caps
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |c| c.entries.len()),
+        super::OBSERVED_CAPS_CACHE_MAX_ENTRIES
+    );
+
+    // Now query 20 active memberships (one with a recorded observed_cap and
+    // 19 negative lookups). Because the cache is at its cap, all 4096 obsolete
+    // negative keys are pruned and only the 20 active memberships remain warm.
+    let active_routes: Vec<TransportReconciliationRoute> = (1u8..=20u8)
+        .map(|i| {
+            let mut id = [0xffu8; 32];
+            id[0] = i;
+            TransportReconciliationRoute::Group(id)
+        })
+        .collect();
+    app.record_recovery_unit_slicing(&active_routes[0], RELAY, 60, Some(33))
+        .unwrap();
+    let active_query: Vec<(&TransportReconciliationRoute, &str)> =
+        active_routes.iter().map(|r| (r, RELAY)).collect();
+    assert_eq!(
+        app.recovery_relay_observed_caps(&active_query)
+            .unwrap()
+            .get(&(RELAY.to_owned(), false)),
+        Some(&33)
+    );
+    let len_after_active = app
+        .recovery_caches
+        .observed_caps
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map_or(0, |c| c.entries.len());
+    assert_eq!(
+        len_after_active,
+        active_routes.len(),
+        "overflow pruning must evict obsolete churned negative keys and retain only active memberships"
+    );
+
+    CHURN_CAP_READS.with(|c| c.set(0));
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(count_churn_cap_reads),
+        )
+        .unwrap();
+    assert_eq!(
+        app.recovery_relay_observed_caps(&active_query)
+            .unwrap()
+            .get(&(RELAY.to_owned(), false)),
+        Some(&33)
+    );
+    assert_eq!(
+        CHURN_CAP_READS.with(Cell::get),
+        0,
+        "active memberships must remain warm with zero SQL queries after churn pruning"
+    );
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+}

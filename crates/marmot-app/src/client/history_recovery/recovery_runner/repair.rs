@@ -147,7 +147,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         if Instant::now() >= bound.deadline {
             return RepairEnd::Deadline;
         }
-        let requested = match self.host.debt_turn(rearm).await {
+        let requested = match self.host.debt_turn(None, rearm).await {
             None => return RepairEnd::Stopped,
             Some(Err(error)) => return RepairEnd::Failed(error),
             Some(Ok(requested)) => requested,
