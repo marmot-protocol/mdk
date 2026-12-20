@@ -1150,6 +1150,55 @@ impl AccountWorkerCommand {
                 | Self::RetryRuntimeGroupSubscriptions { .. }
         )
     }
+
+    /// Whether running this command via `handle_account_worker_command` after
+    /// a `CursorPersistence::Frozen` startup drain invalidates reusing that
+    /// startup drain for the first post-startup `CatchUp` (mdk#4669). Early
+    /// worker-dispatched commands (`CheckRelays`, `RefreshRelayHealth`,
+    /// `Drain`, `PendingWelcomeDeliveries`, `CheckSignIns`, and
+    /// `RecoveryRunnerPassForTest`) handle reuse directly in their own arms.
+    /// Pure reads, startup fences, and test read probes preserve reuse;
+    /// mutations, connectivity edges, and subscription refreshes fail closed
+    /// and invalidate it.
+    fn invalidates_frozen_startup_drain(&self) -> bool {
+        if !self.may_change_maintenance() {
+            return matches!(self, Self::RetryRuntimeGroupSubscriptions { .. });
+        }
+        !matches!(
+            self,
+            Self::StartupCatchUpResult { .. }
+                | Self::NetworkStartupSettled { .. }
+                | Self::Members { .. }
+                | Self::GroupCoMembers { .. }
+                | Self::MemberIdsPage { .. }
+                | Self::CaptureConversation { .. }
+                | Self::GroupMlsState { .. }
+                | Self::GroupRoster { .. }
+                | Self::HydrateGroups { .. }
+                | Self::AccountDevicesActivation { .. }
+                | Self::SafeExportSecret { .. }
+                | Self::GroupRecoveryStatus { .. }
+                | Self::StartedFresh { .. }
+                | Self::GroupChangesNotDelivered { .. }
+                | Self::GroupPendingCommit { .. }
+                | Self::PendingExternalTreeInvites { .. }
+                | Self::GroupAppComponent { .. }
+                | Self::BuildMediaImetaTag { .. }
+                | Self::GroupPushDebugInfo { .. }
+        ) && {
+            #[cfg(test)]
+            {
+                !matches!(
+                    self,
+                    Self::UnhydratedGroupCount { .. } | Self::SubscribeReadStateForTest { .. }
+                )
+            }
+            #[cfg(not(test))]
+            {
+                true
+            }
+        }
+    }
 }
 
 impl AccountWorkerCommand {
@@ -1783,6 +1832,10 @@ async fn run_app_runtime_account_worker(
                 .map(ClassifiedSyncFailure::classification),
         );
     }
+    let startup_joined_groups = matches!(
+        &startup_sync_result,
+        Ok(Some(summary)) if !summary.joined_groups.is_empty()
+    );
     let catch_up_result = match startup_sync_result {
         Ok(None) => None,
         Ok(Some(summary)) => {
@@ -1863,6 +1916,9 @@ async fn run_app_runtime_account_worker(
     let periodic_relay_check_override = None;
     let mut relay_checks =
         relay_checks::RelayChecks::new(&account_id_hex, periodic_relay_check_override);
+    let startup_catch_up_coalesced = deferred
+        .iter()
+        .any(|deferred_command| matches!(deferred_command, DeferredStartupCommand::CatchUp(_)));
     pending.extend(
         deferred
             .into_iter()
@@ -1941,6 +1997,28 @@ async fn run_app_runtime_account_worker(
     let mut scheduled_starvation_turns: usize = 0;
     let mut replay_changes = client.adapter.replay_changes().await;
     let mut admission_retry = ReplayAdmissionRetry::default();
+    let mut frozen_startup_drain = if app.cursor_persistence() == crate::CursorPersistence::Frozen
+        && matches!(catch_up_result, Some(Ok(())))
+        && !startup_catch_up_coalesced
+        && client
+            .adapter
+            .account_subscriptions_reusable(!startup_joined_groups)
+            .await
+    {
+        client
+            .adapter
+            .account_subscription_attempt()
+            .await
+            .map(|attempt| {
+                if startup_joined_groups {
+                    FrozenStartupDrainState::JoinedGroupNeedsDrain { attempt }
+                } else {
+                    FrozenStartupDrainState::Drained { attempt }
+                }
+            })
+    } else {
+        None
+    };
     'worker: loop {
         let startup_draining = active_catch_up
             .as_ref()
@@ -2122,6 +2200,7 @@ async fn run_app_runtime_account_worker(
             Ok(false) => false,
             Err(error) => {
                 client.open_read_state_unit();
+                frozen_startup_drain = None;
                 // A failed turn may still have ingested an earlier frame in
                 // the batch and opened or settled a session obligation.
                 maintenance_due_dirty = true;
@@ -2186,6 +2265,11 @@ async fn run_app_runtime_account_worker(
             );
         });
         if native_received || admitted != SyncSummary::default() {
+            if !admitted.joined_groups.is_empty()
+                && let Some(state) = frozen_startup_drain.as_mut()
+            {
+                state.mark_joined_group();
+            }
             // The receive seams below write what a recheck covers, as the
             // receive arm's do; a joined group opened the unit already.
             client.mark_read_state_recheck();
@@ -2582,6 +2666,7 @@ async fn run_app_runtime_account_worker(
                     }
                 }
                 if changed {
+                    frozen_startup_drain = None;
                     relay_config_work = RelayConfigWork::Ready;
                 }
             }
@@ -2664,6 +2749,9 @@ async fn run_app_runtime_account_worker(
                         avatar_due = true;
                         schedule.wake(schedule::Job::AttachmentPass);
                         if settled.ratchet_tree_joined {
+                            if let Some(state) = frozen_startup_drain.as_mut() {
+                                state.mark_joined_group();
+                            }
                             schedule.wake(schedule::Job::PostJoin);
                             schedule.wake(schedule::Job::Recovery);
                         }
@@ -2787,6 +2875,7 @@ async fn run_app_runtime_account_worker(
                             }
                             AccountWorkerCommand::CheckSignIns { respond } => {
                                 wait.take_up();
+                                frozen_startup_drain = None;
                                 if let Some(settled) = sign_in_reads.check_now(&mut client, respond) {
                                     finish_sign_in_check(&mut client, settled, &shared, publish);
                                 }
@@ -2833,48 +2922,84 @@ async fn run_app_runtime_account_worker(
                                 if let Some(active) = active_catch_up.as_mut() {
                                     active.coalesce(respond, shared.observer.performance());
                                 } else {
-                                    let active =
-                                        ActiveCatchUp::start(respond, shared.observer.performance());
-                                    let outcome = crate::client::boxed(|| {
-                                        run_account_worker_catch_up_slice(
-                                            &mut client,
-                                            active,
-                                            &mut commands,
-                                            &mut pending,
-                                            Some(&mut shutdown),
-                                            AccountWorkerCatchUpContext {
-                                                app: &app,
-                                                lifecycle: &lifecycle,
-                                                publish,
-                                                shared: &shared,
-                                                unit: &unit,
-                                                media_http: &media_http,
-                                                sign_in_held: sign_in_reads.holds_place(),
-                                                local_submission_due,
-                                                local_submission_service_owed,
-                                                local_submission_retry_at,
-                                            },
-                                        )
-                                    })
-                                    .await;
-                                    active_catch_up = outcome.active;
-                                    if outcome.local_submission_woke {
-                                        wake_owed_submission(
-                                            &mut commands,
-                                            &mut pending,
-                                            &mut local_submission_due,
-                                            &mut local_submission_retry_at,
-                                        );
-                                    }
-                                    if let Some(stop) = outcome.worker_stopped {
-                                        if stop.is_ok() {
-                                            welcome_runs.stop(&mut client).await;
-                                            fanout_tail_runs.cancel_and_join(Some(&mut client)).await;
-                                            publish.welcome_deliveries(&mut client);
-                                            client.finish_audit_recording();
+                                    let reuse = match frozen_startup_drain.take() {
+                                        Some(startup_state) => {
+                                            crate::client::boxed(|| {
+                                                decide_frozen_startup_catch_up_reuse(
+                                                    &mut client,
+                                                    startup_state,
+                                                )
+                                            })
+                                            .await
                                         }
-                                        stop_recovery_runner(&mut recovery_runner, &mut client).await;
-                                        break 'worker;
+                                        None => FrozenStartupCatchUpReuse::FullCatchUp,
+                                    };
+                                    let active = match reuse {
+                                        FrozenStartupCatchUpReuse::SatisfiedByStartup => {
+                                            shared.observer.performance().record_runtime(
+                                                RuntimeOp::CatchUpCoalesced,
+                                                Duration::ZERO,
+                                                TelemetryOutcome::Success,
+                                            );
+                                            publish.account_changes(&mut client);
+                                            let _ = reply(respond, Ok(()), &client);
+                                            None
+                                        }
+                                        FrozenStartupCatchUpReuse::DrainWithoutReactivation => Some(
+                                            ActiveCatchUp::start_reusing_activation(
+                                                respond,
+                                                shared.observer.performance(),
+                                            ),
+                                        ),
+                                        FrozenStartupCatchUpReuse::FullCatchUp => Some(
+                                            ActiveCatchUp::start(
+                                                respond,
+                                                shared.observer.performance(),
+                                            ),
+                                        ),
+                                    };
+                                    if let Some(active) = active {
+                                        let outcome = crate::client::boxed(|| {
+                                            run_account_worker_catch_up_slice(
+                                                &mut client,
+                                                active,
+                                                &mut commands,
+                                                &mut pending,
+                                                Some(&mut shutdown),
+                                                AccountWorkerCatchUpContext {
+                                                    app: &app,
+                                                    lifecycle: &lifecycle,
+                                                    publish,
+                                                    shared: &shared,
+                                                    unit: &unit,
+                                                    media_http: &media_http,
+                                                    sign_in_held: sign_in_reads.holds_place(),
+                                                    local_submission_due,
+                                                    local_submission_service_owed,
+                                                    local_submission_retry_at,
+                                                },
+                                            )
+                                        })
+                                        .await;
+                                        active_catch_up = outcome.active;
+                                        if outcome.local_submission_woke {
+                                            wake_owed_submission(
+                                                &mut commands,
+                                                &mut pending,
+                                                &mut local_submission_due,
+                                                &mut local_submission_retry_at,
+                                            );
+                                        }
+                                        if let Some(stop) = outcome.worker_stopped {
+                                            if stop.is_ok() {
+                                                welcome_runs.stop(&mut client).await;
+                                                fanout_tail_runs.cancel_and_join(Some(&mut client)).await;
+                                                publish.welcome_deliveries(&mut client);
+                                                client.finish_audit_recording();
+                                            }
+                                            stop_recovery_runner(&mut recovery_runner, &mut client).await;
+                                            break 'worker;
+                                        }
                                     }
                                 }
                             }
@@ -2887,6 +3012,9 @@ async fn run_app_runtime_account_worker(
                                 );
                             }
                             command => {
+                                if command.invalidates_frozen_startup_drain() {
+                                    frozen_startup_drain = None;
+                                }
                                 crate::client::boxed(|| {
                                     handle_account_worker_command(
                                         &mut client,
@@ -3276,6 +3404,10 @@ async fn run_app_runtime_account_worker(
                     .then(|| unit.time(UnitKind::Delivery))
                     .flatten();
                 let receive_observation = shared.observer.performance().observe(RuntimeOp::WorkerReceive);
+                let received_overflow = matches!(
+                    &received,
+                    Ok(transport_nostr::AccountDeliveryReceive::Overflow(_))
+                );
                 let result = match received {
                     Ok(transport_nostr::AccountDeliveryReceive::Delivery(delivery)) => {
                         let ingested =
@@ -3315,6 +3447,7 @@ async fn run_app_runtime_account_worker(
                         continue 'worker;
                     }
                     Ok(crate::client::LiveDeliveryOutcome::DeferredToSpill(err)) => {
+                        frozen_startup_drain = None;
                         client.mark_read_state_recheck();
                         maintenance_due_dirty = true;
                         #[cfg(any(test, feature = "app-performance-telemetry"))]
@@ -3337,6 +3470,7 @@ async fn run_app_runtime_account_worker(
                         continue 'worker;
                     }
                     Ok(crate::client::LiveDeliveryOutcome::DeferredProjectionRetry(err)) => {
+                        frozen_startup_drain = None;
                         client.mark_read_state_recheck();
                         maintenance_due_dirty = true;
                         #[cfg(any(test, feature = "app-performance-telemetry"))]
@@ -3357,6 +3491,13 @@ async fn run_app_runtime_account_worker(
                         continue 'worker;
                     }
                     Ok(crate::client::LiveDeliveryOutcome::Ingested(summary)) => {
+                        if received_overflow {
+                            frozen_startup_drain = None;
+                        } else if !summary.joined_groups.is_empty()
+                            && let Some(state) = frozen_startup_drain.as_mut()
+                        {
+                            state.mark_joined_group();
+                        }
                         // A delivery marks what it writes (mdk#3805): application
                         // messages for mirrored groups their groups, any other batch
                         // every answer (`note_effects_for_read_state`), and its
@@ -3441,6 +3582,7 @@ async fn run_app_runtime_account_worker(
                         .await;
                     }
                     Err(err) => {
+                        frozen_startup_drain = None;
                         client.mark_read_state_recheck();
                         maintenance_due_dirty = true;
                         #[cfg(any(test, feature = "app-performance-telemetry"))]
@@ -3944,6 +4086,7 @@ async fn run_app_runtime_account_worker(
             }
             local_submission_due = retry.is_some();
             if let Some(delay) = retry {
+                frozen_startup_drain = None;
                 local_submission_retry_at = TokioInstant::now() + delay;
                 schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
             }
@@ -4130,6 +4273,7 @@ async fn run_app_runtime_account_worker(
                 if client.key_package_maintenance_requires_catch_up() {
                     // The catch-up syncs inbound state and can consume
                     // or replace the KeyPackage (mdk#3265).
+                    frozen_startup_drain = None;
                     maintenance_due_dirty = true;
                     crate::client::boxed(|| {
                         run_key_package_catch_up(
@@ -5004,6 +5148,16 @@ impl ActiveCatchUp {
         }
     }
 
+    fn start_reusing_activation(
+        respond: oneshot::Sender<Result<(), AccountCatchUpFailure>>,
+        telemetry: &marmot_observability::PerformanceRecorder,
+    ) -> Self {
+        Self {
+            activated: true,
+            ..Self::start(respond, telemetry)
+        }
+    }
+
     fn startup(started_at: Instant) -> Self {
         Self {
             responders: Vec::new(),
@@ -5034,6 +5188,98 @@ struct CatchUpSliceOutcome {
     startup_finished: Option<bool>,
     local_submission_woke: bool,
     worker_stopped: Option<Result<(), oneshot::error::RecvError>>,
+}
+
+/// Unconsumed `CursorPersistence::Frozen` startup transport state available to
+/// the first post-startup `CatchUp` (mdk#4669).
+///
+/// While startup sync is still in flight, an arriving `CatchUp` coalesces via
+/// `DeferredStartupCommand::CatchUp`. Once startup finishes before
+/// `collect_notifications_after_wake()` dispatches `CatchUp`, this records the
+/// exact startup activation so the first post-startup `CatchUp` reuses it
+/// instead of tearing down and reinstalling every relay subscription via
+/// `require_fresh_activation()` and draining a second time. Any later `CatchUp`
+/// on a reused Frozen runtime sees `None` and forces a fresh activation and
+/// drain.
+///
+/// `decide_frozen_startup_catch_up_reuse` is the authoritative safety gate on
+/// use (re-checking activation attempt, live subscription health, overflow/loss
+/// state, routes, pending drain state, native ingress, and queued deliveries);
+/// the per-site clears across the worker loop are fail-closed early exits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrozenStartupDrainState {
+    /// Startup activated transport and drained relays to completion without
+    /// installing new post-join group subscriptions afterwards.
+    Drained {
+        attempt: transport_nostr_adapter::SubscriptionAttempt,
+    },
+    /// Startup's live activation is still active, but post-join group route(s)
+    /// were subscribed after `drain_frozen_startup()` finished and still need
+    /// draining on the existing activation.
+    JoinedGroupNeedsDrain {
+        attempt: transport_nostr_adapter::SubscriptionAttempt,
+    },
+}
+
+impl FrozenStartupDrainState {
+    fn mark_joined_group(&mut self) {
+        if let Self::Drained { attempt } = *self {
+            *self = Self::JoinedGroupNeedsDrain { attempt };
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrozenStartupCatchUpReuse {
+    /// Startup already activated transport and drained cleanly with no pending
+    /// live deliveries, route changes, or loss since startup.
+    SatisfiedByStartup,
+    /// Startup's live activation is still active on the same attempt, but new
+    /// deliveries, newly joined group routes, or pending route refreshes need
+    /// draining without tearing down subscriptions.
+    DrainWithoutReactivation,
+    /// Startup's activation is no longer reusable: run a normal fresh catch-up.
+    FullCatchUp,
+}
+
+async fn decide_frozen_startup_catch_up_reuse(
+    client: &mut AppClient,
+    startup_state: FrozenStartupDrainState,
+) -> FrozenStartupCatchUpReuse {
+    let (expected_attempt, joined_group_needs_drain) = match startup_state {
+        FrozenStartupDrainState::Drained { attempt } => (attempt, false),
+        FrozenStartupDrainState::JoinedGroupNeedsDrain { attempt } => (attempt, true),
+    };
+    if client.adapter.account_subscription_attempt().await != Some(expected_attempt) {
+        return FrozenStartupCatchUpReuse::FullCatchUp;
+    }
+    if !client
+        .adapter
+        .account_subscriptions_reusable(!joined_group_needs_drain)
+        .await
+    {
+        return FrozenStartupCatchUpReuse::FullCatchUp;
+    }
+    if client.adapter.delivery_overflow_signal_outstanding()
+        || client.adapter.unpersisted_notification_loss().is_some()
+        || client.adapter.pending_delivery_overflow().is_some()
+    {
+        return FrozenStartupCatchUpReuse::FullCatchUp;
+    }
+    let routing_changed = match client.refresh_sync_routes_recording_pending_refresh() {
+        Ok(changed) => changed,
+        Err(_) => return FrozenStartupCatchUpReuse::FullCatchUp,
+    };
+    let needs_drain = joined_group_needs_drain
+        || routing_changed
+        || client.has_pending_sync_drain_state()
+        || client.has_pending_native_ingress().await
+        || client.adapter.has_queued_account_delivery().await;
+    if needs_drain {
+        FrozenStartupCatchUpReuse::DrainWithoutReactivation
+    } else {
+        FrozenStartupCatchUpReuse::SatisfiedByStartup
+    }
 }
 
 async fn run_account_worker_catch_up_slice(

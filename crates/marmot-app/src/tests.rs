@@ -1569,6 +1569,15 @@ impl ScriptedPushRelayClient {
         *self.hold_replies.lock().unwrap() = hold;
     }
 
+    /// Whether `subscription_id` currently has a held reply awaiting release.
+    pub(crate) fn has_held_reply(&self, subscription_id: &str) -> bool {
+        self.held_replies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _, _)| id == subscription_id)
+    }
+
     /// Answer every held REQ that `release` selects now, late, and wait
     /// until every plane on this relay has handled the answers.
     pub(crate) async fn release_held_replies(
@@ -1643,6 +1652,21 @@ impl ScriptedPushRelayClient {
         reason: &str,
     ) {
         self.messages.closed(endpoint, id, reason);
+        self.replies_handled().await;
+    }
+
+    /// Answer a held REQ with a NIP-67 `auth`-hinted EOSE (withholding stored
+    /// events pending authentication) and wait until every plane has handled it.
+    pub(crate) async fn answer_held_reply_with_auth_hint(
+        &self,
+        endpoint: &TransportEndpoint,
+        id: &str,
+    ) {
+        self.held_replies
+            .lock()
+            .unwrap()
+            .retain(|(held_id, _, held_endpoint)| !(held_id == id && held_endpoint == endpoint));
+        self.messages.eose_with_auth_hint(endpoint, id);
         self.replies_handled().await;
     }
 

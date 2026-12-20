@@ -889,6 +889,10 @@ async fn notification_lag_keeps_account_delivery_open_and_bounds_the_loss() {
         adapter.try_receive_account_delivery().is_none(),
         "one control record per loss generation"
     );
+    assert!(
+        !adapter.has_queued_account_delivery().await,
+        "empty delivery queue reports no queued delivery"
+    );
     assert!(other_adapter.pending_delivery_overflow().is_none());
 
     // A later router delivery still reaches the same adapter. Source replay
@@ -899,6 +903,10 @@ async fn notification_lag_keeps_account_delivery_open_and_bounds_the_loss() {
         GroupId::new(vec![0xC3; 32]),
         later.clone(),
     ));
+    assert!(
+        adapter.has_queued_account_delivery().await,
+        "queued delivery reports ready without consuming the item"
+    );
     let Some(AccountDeliveryReceive::Delivery(delivery)) =
         timeout(Duration::from_secs(1), adapter.receive_account_delivery())
             .await

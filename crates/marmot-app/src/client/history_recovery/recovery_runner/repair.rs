@@ -74,14 +74,10 @@ impl AppClient {
         if cancelled() {
             return Err(self.incomplete_repair(Reason::Cancelled));
         }
-        if self
-            .refresh_sync_routes()
-            .map_err(|error| state_persist(SyncSummary::default(), error))?
-        {
-            // The live subscriptions follow the route change later; the runner
-            // reads the refreshed routes without touching them.
-            self.pending_runtime_group_subscription_refresh = true;
-        }
+        // The live subscriptions follow any route change later; the runner
+        // reads the refreshed routes without touching them.
+        self.refresh_sync_routes_recording_pending_refresh()
+            .map_err(|error| state_persist(SyncSummary::default(), error))?;
         let reason = match self
             .repair_through_recovery_runner(spawned, bound, cancelled)
             .await

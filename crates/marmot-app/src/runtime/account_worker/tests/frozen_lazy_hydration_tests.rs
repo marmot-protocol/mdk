@@ -953,3 +953,645 @@ async fn frozen_worker_reconnect_preserves_lazy_hydration() {
 
     frozen_runtime.shutdown().await;
 }
+
+/// Opening a fresh `CursorPersistence::Frozen` runtime (`start()`), letting
+/// startup transport activation and `drain_frozen_startup()` complete, and then
+/// calling `collect_notifications_after_wake()` must activate live transport
+/// and drain once (not twice), while delivering push #1 via the eager wake
+/// listener, keeping unrelated groups unhydrated, and leaving the durable
+/// cursor untouched (mdk#4669). A second wake on the same reused runtime must
+/// still perform a fresh activation and drain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_fresh_wake_activates_and_drains_once_then_reused_wake_reactivates() {
+    let mut fx = setup_three_groups_for_alice_and_bob().await;
+    let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+    let alice_id = MemberId::new(
+        hex::decode(
+            frozen_app
+                .account_home()
+                .account("alice")
+                .unwrap()
+                .account_id_hex,
+        )
+        .unwrap(),
+    );
+    let group_a_hex = hex::encode(fx.group_a.as_slice());
+
+    let inbox_subs_before_start = fx.relay.inbox_subscription_count(&alice_id);
+    let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
+    frozen_runtime.start().await.unwrap();
+    // Deterministically place the worker past startup sync in its main loop
+    // before calling `collect_notifications_after_wake()`, and confirm
+    // `drain_in_flight_work()` does not invalidate startup reuse.
+    crate::worker_fences::worker_startup_finished(&frozen_runtime, "alice")
+        .await
+        .unwrap();
+    frozen_runtime.drain_in_flight_work().await.unwrap();
+
+    let after_startup = frozen_runtime
+        .shared_services()
+        .app_performance_telemetry()
+        .snapshot();
+    assert_eq!(
+        fx.relay.inbox_subscription_count(&alice_id),
+        inbox_subs_before_start + 1
+    );
+    assert_eq!(after_startup.account_transport_activation.attempts, 1);
+    assert_eq!(after_startup.account_subscription_registration.attempts, 1);
+    assert_eq!(after_startup.account_sync.attempts, 1);
+    assert_eq!(
+        frozen_runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap(),
+        3
+    );
+
+    // Push #1 arrives on the active startup subscription and is captured by the
+    // eager wake listener before wake #1 dispatches `CatchUp`.
+    let cursor = fx.relay.published_events.lock().unwrap().len();
+    fx.bob
+        .send(&fx.group_a, b"push 1 in group A")
+        .await
+        .unwrap();
+    let (cursor, _) = deliver_and_await_worker_ingest(
+        &fx.relay,
+        &frozen_runtime,
+        &frozen_app,
+        cursor,
+        "push 1 in group A",
+    )
+    .await;
+
+    let wake1 = frozen_runtime
+        .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
+        .await;
+    assert_eq!(wake1.error, None);
+    assert_eq!(wake1.status, NotificationCollectionStatus::NewData);
+    assert_eq!(
+        wake_previews(&wake1),
+        vec![(group_a_hex.clone(), Some("push 1 in group A".to_owned()))]
+    );
+    let after_wake1 = frozen_runtime
+        .shared_services()
+        .app_performance_telemetry()
+        .snapshot();
+    assert_eq!(
+        fx.relay.inbox_subscription_count(&alice_id),
+        inbox_subs_before_start + 1,
+        "first Frozen wake after startup must not tear down and reinstall relay subscriptions"
+    );
+    assert_eq!(
+        after_wake1.account_transport_activation.attempts, 1,
+        "first Frozen wake after startup must activate live transport only once"
+    );
+    assert_eq!(
+        after_wake1.account_subscription_registration.attempts, 1,
+        "first Frozen wake after startup must register group subscriptions only once"
+    );
+    assert_eq!(
+        after_wake1.account_sync.attempts, 1,
+        "first Frozen wake after startup must reuse the startup drain instead of draining twice"
+    );
+    assert_eq!(
+        frozen_runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap(),
+        2,
+        "wake #1 must hydrate only Group A and leave Groups B and C unhydrated"
+    );
+    assert_eq!(
+        frozen_app
+            .load_state("alice")
+            .unwrap()
+            .last_transport_timestamp,
+        fx.cursor_before,
+        "wake #1 must keep the durable transport cursor frozen"
+    );
+
+    // Push #2 on the same reused Frozen runtime must perform a fresh activation
+    // and drain and observe only push #2.
+    fx.bob
+        .send(&fx.group_a, b"push 2 in group A")
+        .await
+        .unwrap();
+    let _ = deliver_and_await_worker_ingest(
+        &fx.relay,
+        &frozen_runtime,
+        &frozen_app,
+        cursor,
+        "push 2 in group A",
+    )
+    .await;
+
+    let wake2 = frozen_runtime
+        .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
+        .await;
+    assert_eq!(wake2.error, None);
+    assert_eq!(wake2.status, NotificationCollectionStatus::NewData);
+    assert_eq!(
+        wake_previews(&wake2),
+        vec![(group_a_hex, Some("push 2 in group A".to_owned()))]
+    );
+    let after_wake2 = frozen_runtime
+        .shared_services()
+        .app_performance_telemetry()
+        .snapshot();
+    assert_eq!(
+        fx.relay.inbox_subscription_count(&alice_id),
+        inbox_subs_before_start + 2,
+        "a second wake on a reused Frozen runtime must perform a fresh activation"
+    );
+    assert_eq!(after_wake2.account_transport_activation.attempts, 2);
+    assert_eq!(after_wake2.account_sync.attempts, 2);
+    assert_eq!(
+        frozen_runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap(),
+        2,
+        "wake #2 must keep Groups B and C unhydrated"
+    );
+    assert_eq!(
+        frozen_app
+            .load_state("alice")
+            .unwrap()
+            .last_transport_timestamp,
+        fx.cursor_before,
+        "wake #2 must still keep the durable transport cursor frozen"
+    );
+
+    frozen_runtime.shutdown().await;
+}
+
+/// If a `CursorPersistence::Frozen` worker joins a new group via Welcome after
+/// startup drain finished and before the first `CatchUp`, that first `CatchUp`
+/// must drain the newly subscribed group route without tearing down and
+/// reinstalling the account activation (`require_fresh_activation`), while a
+/// subsequent `CatchUp` still forces a fresh activation (mdk#4669).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_startup_reuse_drains_newly_joined_group_without_reactivation() {
+    let mut fx = setup_three_groups_for_alice_and_bob().await;
+    let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+    let alice_id_hex = frozen_app
+        .account_home()
+        .account("alice")
+        .unwrap()
+        .account_id_hex;
+    let alice_id = MemberId::new(hex::decode(&alice_id_hex).unwrap());
+
+    let inbox_subs_before_start = fx.relay.inbox_subscription_count(&alice_id);
+    let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
+    let mut events = frozen_runtime.subscribe();
+    frozen_runtime.start().await.unwrap();
+    crate::worker_fences::worker_startup_finished(&frozen_runtime, "alice")
+        .await
+        .unwrap();
+
+    // Bob invites Alice to Group D after startup drain finished; Alice receives
+    // the Welcome on the live startup subscription and installs Group D's route.
+    let cursor = fx.relay.published_events.lock().unwrap().len();
+    let group_d = fx
+        .bob
+        .create_group("Group D", &[alice_id_hex.as_str()])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture member");
+    let _ = deliver_new_events_to_plane(&fx.relay, cursor, &frozen_app.inner.relay_plane).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match events.recv().await {
+                Ok(MarmotAppEvent::GroupJoined { group_id, .. }) if group_id == group_d => break,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("runtime events closed before Group D joined")
+                }
+            }
+        }
+    })
+    .await
+    .expect("live startup subscription joins Group D");
+    // Finish the receive turn (including post-join group route registration).
+    crate::worker_fences::worker_round_trip(&frozen_runtime, "alice")
+        .await
+        .unwrap();
+
+    // First CatchUp drains the newly subscribed Group D route WITHOUT tearing
+    // down and reinstalling the live account activation.
+    frozen_runtime.catch_up_accounts().await.unwrap();
+    let after_first = frozen_runtime
+        .shared_services()
+        .app_performance_telemetry()
+        .snapshot();
+    assert_eq!(
+        fx.relay.inbox_subscription_count(&alice_id),
+        inbox_subs_before_start + 1,
+        "draining a newly joined group route on the first Frozen CatchUp must not re-activate the account"
+    );
+    assert_eq!(after_first.account_transport_activation.attempts, 1);
+    assert_eq!(after_first.account_sync.attempts, 2);
+    assert_eq!(
+        frozen_runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap(),
+        3,
+        "Groups A, B, and C must remain unhydrated after joining Group D"
+    );
+
+    // Second CatchUp still forces a fresh Frozen activation and drain.
+    frozen_runtime.catch_up_accounts().await.unwrap();
+    let after_second = frozen_runtime
+        .shared_services()
+        .app_performance_telemetry()
+        .snapshot();
+    assert_eq!(
+        fx.relay.inbox_subscription_count(&alice_id),
+        inbox_subs_before_start + 2
+    );
+    assert_eq!(after_second.account_transport_activation.attempts, 2);
+    assert_eq!(after_second.account_sync.attempts, 3);
+
+    frozen_runtime.shutdown().await;
+}
+
+/// A `CursorPersistence::Frozen` worker must NOT reuse its startup drain when
+/// startup transport activation failed, when `notify_connectivity_restored()`
+/// fired before the first wake, or when a mutating command (`send_message`) ran
+/// before the first wake (mdk#4669).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_startup_reuse_invalidates_on_failure_connectivity_and_mutation() {
+    let fx = setup_three_groups_for_alice_and_bob().await;
+    let alice_id = MemberId::new(
+        hex::decode(
+            AccountHome::open(fx.alice_dir.path())
+                .account("alice")
+                .unwrap()
+                .account_id_hex,
+        )
+        .unwrap(),
+    );
+
+    // 1) Failed startup transport activation must not be reused: the first
+    // CatchUp retries activation and succeeds.
+    {
+        let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+        fx.relay.fail_next_subscribe();
+        let inbox_subs_before = fx.relay.inbox_subscription_count(&alice_id);
+        let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
+        frozen_runtime.start().await.unwrap();
+        crate::worker_fences::worker_startup_finished(&frozen_runtime, "alice")
+            .await
+            .unwrap();
+        let after_failed_startup = frozen_runtime
+            .shared_services()
+            .app_performance_telemetry()
+            .snapshot();
+        assert_eq!(after_failed_startup.account_sync.failures, 1);
+        assert_eq!(after_failed_startup.account_sync.successes, 0);
+
+        frozen_runtime.catch_up_accounts().await.unwrap();
+        let after_retry = frozen_runtime
+            .shared_services()
+            .app_performance_telemetry()
+            .snapshot();
+        assert_eq!(
+            after_retry.account_sync.attempts, 2,
+            "CatchUp after a failed Frozen startup must run a fresh drain"
+        );
+        assert_eq!(after_retry.account_sync.successes, 1);
+        assert!(
+            fx.relay.inbox_subscription_count(&alice_id) > inbox_subs_before,
+            "CatchUp after a failed Frozen startup must activate live transport"
+        );
+        frozen_runtime.shutdown().await;
+        frozen_app.close_storage().unwrap();
+    }
+
+    // 2) ConnectivityRestored before the first CatchUp invalidates startup
+    // reuse so the first wake freshly re-activates and drains.
+    {
+        let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+        let inbox_subs_before = fx.relay.inbox_subscription_count(&alice_id);
+        let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
+        frozen_runtime.start().await.unwrap();
+        crate::worker_fences::worker_startup_finished(&frozen_runtime, "alice")
+            .await
+            .unwrap();
+
+        frozen_runtime.notify_connectivity_restored().await.unwrap();
+        frozen_runtime.catch_up_accounts().await.unwrap();
+
+        let after_catch_up = frozen_runtime
+            .shared_services()
+            .app_performance_telemetry()
+            .snapshot();
+        assert_eq!(
+            fx.relay.inbox_subscription_count(&alice_id),
+            inbox_subs_before + 2,
+            "CatchUp after ConnectivityRestored must perform a fresh activation"
+        );
+        assert_eq!(after_catch_up.account_transport_activation.attempts, 2);
+        assert_eq!(after_catch_up.account_sync.attempts, 2);
+        frozen_runtime.shutdown().await;
+        frozen_app.close_storage().unwrap();
+    }
+
+    // 3) A mutating command (`send_message`, e.g. from a quick reply) before
+    // the first CatchUp invalidates startup reuse so a later CatchUp runs
+    // freshly.
+    {
+        let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+        let inbox_subs_before = fx.relay.inbox_subscription_count(&alice_id);
+        let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
+        frozen_runtime.start().await.unwrap();
+        crate::worker_fences::worker_startup_finished(&frozen_runtime, "alice")
+            .await
+            .unwrap();
+
+        frozen_runtime
+            .send_message("alice", &fx.group_b, b"quick reply".to_vec())
+            .await
+            .unwrap();
+        frozen_runtime.catch_up_accounts().await.unwrap();
+
+        let after_catch_up = frozen_runtime
+            .shared_services()
+            .app_performance_telemetry()
+            .snapshot();
+        assert_eq!(
+            fx.relay.inbox_subscription_count(&alice_id),
+            inbox_subs_before + 2,
+            "CatchUp after a host mutation must perform a fresh activation"
+        );
+        assert_eq!(after_catch_up.account_transport_activation.attempts, 2);
+        assert_eq!(after_catch_up.account_sync.attempts, 2);
+        frozen_runtime.shutdown().await;
+        frozen_app.close_storage().unwrap();
+    }
+}
+
+/// A relay dropping a startup subscription with `CLOSED` — either before EOSE
+/// (which settles startup drain without completing it) or after EOSE (which
+/// preserves historical completion while ending the live REQ) — must prevent
+/// the first Frozen wake from skipping activation so the replacement REQ is
+/// issued and serves the pending message on wake #1 (mdk#4669).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_startup_reuse_reissues_dropped_subscription_on_first_wake() {
+    let mut fx = setup_three_groups_for_alice_and_bob().await;
+    let endpoint = TransportEndpoint(RELAY_URL.to_owned());
+    let group_a_hex = hex::encode(fx.group_a.as_slice());
+
+    async fn wait_for_group_sub(
+        relay: &ScriptedPushRelayClient,
+        from: usize,
+        group: &GroupId,
+        require_held: bool,
+    ) -> transport_nostr_adapter::NostrSubscription {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(sub) =
+                    relay
+                        .accepted_subscriptions()
+                        .into_iter()
+                        .skip(from)
+                        .find(|sub| {
+                            sub.carries_group(group)
+                                && (!require_held || relay.has_held_reply(&sub.subscription_id()))
+                        })
+                {
+                    return sub;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker should issue the group subscription")
+    }
+
+    // 1) Pre-EOSE CLOSED during startup settles `drain_frozen_startup` without
+    // completing it; wake #1 must reissue the dropped subscription and serve
+    // the pending message.
+    {
+        let subs_before = fx.relay.accepted_subscriptions().len();
+        fx.relay.hold_replies(Some(|sub, _| sub.is_group_route()));
+        let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+        let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
+        frozen_runtime.start().await.unwrap();
+
+        let startup_group_sub = wait_for_group_sub(&fx.relay, subs_before, &fx.group_a, true).await;
+        fx.relay
+            .close_subscription(
+                &endpoint,
+                &startup_group_sub.subscription_id(),
+                "restricted: startup drop",
+            )
+            .await;
+        crate::worker_fences::worker_startup_finished(&frozen_runtime, "alice")
+            .await
+            .unwrap();
+
+        let event_cursor = fx.relay.published_events.lock().unwrap().len();
+        fx.bob
+            .send(&fx.group_a, b"pending after pre-eose close")
+            .await
+            .unwrap();
+        let pending_events = fx.relay.published_events.lock().unwrap()[event_cursor..].to_vec();
+
+        let subs_after_startup = fx.relay.accepted_subscriptions().len();
+        let wake_runtime = frozen_runtime.clone();
+        let wake = tokio::spawn(async move {
+            wake_runtime
+                .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
+                .await
+        });
+
+        let replacement =
+            wait_for_group_sub(&fx.relay, subs_after_startup, &fx.group_a, true).await;
+        assert_ne!(
+            replacement.subscription_id(),
+            startup_group_sub.subscription_id(),
+            "first wake after pre-EOSE CLOSED must issue a replacement group subscription"
+        );
+        fx.relay.hold_replies(None);
+        let replacement_id = replacement.subscription_id();
+        fx.relay
+            .release_held_replies(|sub, _| sub.subscription_id() == replacement_id)
+            .await;
+        for event in &pending_events {
+            fx.relay
+                .deliver_relay_event(&endpoint, &replacement_id, event);
+        }
+        fx.relay.replies_handled().await;
+
+        let wake1 = wake.await.unwrap();
+        assert_eq!(wake1.error, None);
+        assert_eq!(wake1.status, NotificationCollectionStatus::NewData);
+        assert_eq!(
+            wake_previews(&wake1),
+            vec![(
+                group_a_hex.clone(),
+                Some("pending after pre-eose close".to_owned()),
+            )]
+        );
+        let telemetry = frozen_runtime
+            .shared_services()
+            .app_performance_telemetry()
+            .snapshot();
+        assert_eq!(telemetry.account_transport_activation.attempts, 2);
+        assert_eq!(telemetry.account_sync.attempts, 2);
+
+        frozen_runtime.shutdown().await;
+        frozen_app.close_storage().unwrap();
+    }
+
+    // 2) Post-EOSE CLOSED after startup completed preserves historical EOSE
+    // completion, but ends the live REQ; wake #1 must still reissue it and
+    // serve the pending message.
+    {
+        fx.relay.hold_replies(None);
+        let subs_before = fx.relay.accepted_subscriptions().len();
+        let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+        let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
+        frozen_runtime.start().await.unwrap();
+        crate::worker_fences::worker_startup_finished(&frozen_runtime, "alice")
+            .await
+            .unwrap();
+
+        let startup_group_sub =
+            wait_for_group_sub(&fx.relay, subs_before, &fx.group_a, false).await;
+        let event_cursor = fx.relay.published_events.lock().unwrap().len();
+        fx.bob
+            .send(&fx.group_a, b"pending after post-eose close")
+            .await
+            .unwrap();
+        let pending_events = fx.relay.published_events.lock().unwrap()[event_cursor..].to_vec();
+
+        fx.relay
+            .close_subscription(
+                &endpoint,
+                &startup_group_sub.subscription_id(),
+                "error: dropped after eose",
+            )
+            .await;
+
+        fx.relay.hold_replies(Some(|sub, _| sub.is_group_route()));
+        let subs_after_startup = fx.relay.accepted_subscriptions().len();
+        let wake_runtime = frozen_runtime.clone();
+        let wake = tokio::spawn(async move {
+            wake_runtime
+                .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
+                .await
+        });
+
+        let replacement =
+            wait_for_group_sub(&fx.relay, subs_after_startup, &fx.group_a, true).await;
+        assert_ne!(
+            replacement.subscription_id(),
+            startup_group_sub.subscription_id(),
+            "first wake after post-EOSE CLOSED must issue a replacement group subscription"
+        );
+        fx.relay.hold_replies(None);
+        let replacement_id = replacement.subscription_id();
+        fx.relay
+            .release_held_replies(|sub, _| sub.subscription_id() == replacement_id)
+            .await;
+        for event in &pending_events {
+            fx.relay
+                .deliver_relay_event(&endpoint, &replacement_id, event);
+        }
+        fx.relay.replies_handled().await;
+
+        let wake1 = wake.await.unwrap();
+        assert_eq!(wake1.error, None);
+        assert_eq!(wake1.status, NotificationCollectionStatus::NewData);
+        assert_eq!(
+            wake_previews(&wake1),
+            vec![(
+                group_a_hex.clone(),
+                Some("pending after post-eose close".to_owned()),
+            )]
+        );
+        let telemetry = frozen_runtime
+            .shared_services()
+            .app_performance_telemetry()
+            .snapshot();
+        assert_eq!(telemetry.account_transport_activation.attempts, 2);
+        assert_eq!(telemetry.account_sync.attempts, 2);
+
+        frozen_runtime.shutdown().await;
+        frozen_app.close_storage().unwrap();
+    }
+
+    // 3) Startup EOSE carrying a NIP-67 `auth` hint marks `live_count.withheld`
+    // while settling input. Even if authentication succeeds before wake #1
+    // without the SDK resending the REQ, wake #1 must reissue it so the
+    // previously withheld message is delivered.
+    {
+        let subs_before = fx.relay.accepted_subscriptions().len();
+        fx.relay.hold_replies(Some(|sub, _| sub.is_group_route()));
+        let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+        let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
+        frozen_runtime.start().await.unwrap();
+
+        let startup_group_sub = wait_for_group_sub(&fx.relay, subs_before, &fx.group_a, true).await;
+        fx.relay
+            .answer_held_reply_with_auth_hint(&endpoint, &startup_group_sub.subscription_id())
+            .await;
+        crate::worker_fences::worker_startup_finished(&frozen_runtime, "alice")
+            .await
+            .unwrap();
+
+        let event_cursor = fx.relay.published_events.lock().unwrap().len();
+        fx.bob
+            .send(&fx.group_a, b"withheld until auth")
+            .await
+            .unwrap();
+        let pending_events = fx.relay.published_events.lock().unwrap()[event_cursor..].to_vec();
+
+        let subs_after_startup = fx.relay.accepted_subscriptions().len();
+        let wake_runtime = frozen_runtime.clone();
+        let wake = tokio::spawn(async move {
+            wake_runtime
+                .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
+                .await
+        });
+
+        let replacement =
+            wait_for_group_sub(&fx.relay, subs_after_startup, &fx.group_a, true).await;
+        assert_ne!(
+            replacement.subscription_id(),
+            startup_group_sub.subscription_id(),
+            "first wake after auth-withheld startup EOSE must issue a replacement group subscription"
+        );
+        fx.relay.hold_replies(None);
+        let replacement_id = replacement.subscription_id();
+        fx.relay
+            .release_held_replies(|sub, _| sub.subscription_id() == replacement_id)
+            .await;
+        for event in &pending_events {
+            fx.relay
+                .deliver_relay_event(&endpoint, &replacement_id, event);
+        }
+        fx.relay.replies_handled().await;
+
+        let wake1 = wake.await.unwrap();
+        assert_eq!(wake1.error, None);
+        assert_eq!(wake1.status, NotificationCollectionStatus::NewData);
+        assert_eq!(
+            wake_previews(&wake1),
+            vec![(group_a_hex, Some("withheld until auth".to_owned()))]
+        );
+        let telemetry = frozen_runtime
+            .shared_services()
+            .app_performance_telemetry()
+            .snapshot();
+        assert_eq!(telemetry.account_transport_activation.attempts, 2);
+        assert_eq!(telemetry.account_sync.attempts, 2);
+
+        frozen_runtime.shutdown().await;
+        frozen_app.close_storage().unwrap();
+    }
+}

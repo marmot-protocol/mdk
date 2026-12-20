@@ -256,6 +256,24 @@ impl AppClient {
         self.recovery_owner.native_batch = None;
     }
 
+    /// Whether native replay currently has a ready or pending range waiting
+    /// for admission. Preserves any batch already held by the worker and
+    /// immediately releases a newly borrowed batch so no loan leaks across
+    /// unrelated turns.
+    pub(crate) async fn has_pending_native_ingress(&mut self) -> bool {
+        if self
+            .recovery_owner
+            .native_batch
+            .as_ref()
+            .is_some_and(|batch| batch.delivery().is_some())
+        {
+            return true;
+        }
+        let pending = !matches!(self.take_native_batch(None).await, NativeFrontier::Empty);
+        self.recovery_owner.native_batch = None;
+        pending
+    }
+
     /// Keep the selected lease on the existing owner. A group-specific lookup
     /// never mistakes an unfinished native range for an empty one.
     pub(super) async fn take_native_batch(&mut self, group: Option<&GroupId>) -> NativeFrontier {
