@@ -29,23 +29,11 @@ impl FloorFixture {
         let alice_seed: &'static [u8] = name.as_bytes();
         let mut alice = session(&alice_path, &key, alice_seed);
         let mut bob = session(dir.path().join(format!("bob-{name}.sqlite")), &key, b"bob");
-        let created = alice
-            .create_group(CreateGroupRequest {
-                name: name.into(),
-                description: String::new(),
-                members: vec![bob.fresh_key_package().await.unwrap()],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .await
-            .unwrap();
-        let group_id = created.group_id.clone();
-        let (create_pending, welcome) = match &created.effects.publish[0] {
-            PublishWork::GroupCreated { pending, welcomes } => (*pending, seal_and_bind(&mut alice, welcomes).await.remove(0)),
-            other => panic!("expected GroupCreated publish work, got {other:?}"),
-        };
-        alice.confirm_published(create_pending).await.unwrap();
+        let (group_id, welcome) = legacy_group_welcome(
+            &mut alice,
+            group_request(name, vec![bob.fresh_key_package().await.unwrap()]),
+        )
+        .await;
         bob.ingest(welcome).await.unwrap();
         let policy = StaticTransportRouting::new(vec![TransportEndpoint(
             "wss://commit-floor-inbox.example".into(),
@@ -74,30 +62,16 @@ impl FloorFixture {
         )
     }
 
-    fn runtime(
-        &self,
-        alice: AccountDeviceSession,
-        adapter: &RecordingAdapter,
-    ) -> AccountDeviceRuntime<RecordingAdapter, StaticTransportRouting, RecordingKeyPackages> {
-        AccountDeviceRuntime::new(
-            alice,
-            adapter.clone(),
-            self.policy.clone(),
-            RecordingKeyPackages::default(),
-        )
-        .with_maintenance_sources(
+    fn runtime(&self, alice: AccountDeviceSession, adapter: &RecordingAdapter) -> FloorRuntime {
+        timed_runtime(
+            recording_runtime(alice, adapter.clone(), self.policy.clone()),
             self.wall.clone(),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
+            0,
         )
     }
 
     fn rename(&self) -> SendIntent {
-        SendIntent::UpdateGroupData {
-            group_id: self.group_id.clone(),
-            name: Some("renamed".into()),
-            description: None,
-        }
+        rename_group(self.group_id.clone(), "renamed")
     }
 }
 
@@ -237,12 +211,10 @@ async fn a_commit_one_relay_refuses_for_size_confirms_on_the_other() {
 
     let checks = adapter.commit_size_checks().len();
     runtime
-        .send(SendIntent::AppMessage {
-            group_id: fixture.group_id.clone(),
-            payload: app_payload_for(&alice_hex, b"not a commit"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(chat_message(
+            fixture.group_id.clone(),
+            app_payload_for(&alice_hex, b"not a commit"),
+        ))
         .await
         .unwrap();
     assert_eq!(adapter.publishes().len(), 3, "one publish per relay");
@@ -283,13 +255,7 @@ async fn a_stalled_size_check_holds_back_no_other_relay() {
     assert_eq!(commit_targets(), vec![vec![ready.clone()]]);
     let stored = runtime.session().outbound_fanouts().unwrap();
     assert_eq!(stored.len(), 1);
-    let index = stored[0]
-        .request()
-        .target
-        .endpoints()
-        .iter()
-        .position(|target| *target == stalled)
-        .unwrap();
+    let index = fanout_target_index(&stored[0], &stalled);
     assert_eq!(
         stored[0].target_status(index),
         Some(FanoutTargetStatus::NotAttempted)
@@ -329,13 +295,7 @@ async fn a_stalled_size_check_holds_back_no_other_relay() {
         "no send to the relay checked late"
     );
     let stored = runtime.session().outbound_fanouts().unwrap();
-    let index = stored[0]
-        .request()
-        .target
-        .endpoints()
-        .iter()
-        .position(|target| *target == late)
-        .unwrap();
+    let index = fanout_target_index(&stored[0], &late);
     assert_eq!(
         stored[0].target_status(index),
         Some(FanoutTargetStatus::NotAttempted)
@@ -362,15 +322,7 @@ async fn a_size_refusal_before_marking_leaves_no_attempt_behind() {
     let stored = fixture.reopen().outbound_fanouts().unwrap();
     assert_eq!(stored.len(), 1);
     let fanout = &stored[0];
-    let index = |endpoint: &TransportEndpoint| {
-        fanout
-            .request()
-            .target
-            .endpoints()
-            .iter()
-            .position(|target| target == endpoint)
-            .unwrap()
-    };
+    let index = |endpoint| fanout_target_index(fanout, endpoint);
     assert_eq!(
         fanout.target_status(index(&refusing)),
         Some(FanoutTargetStatus::Failed)
@@ -535,13 +487,7 @@ async fn a_relay_that_answered_rate_limited_keeps_the_commit_pending() {
     let stored = runtime.session().outbound_fanouts().unwrap();
     assert_eq!(stored.len(), 1);
     let status = |endpoint: &TransportEndpoint| {
-        let index = stored[0]
-            .request()
-            .target
-            .endpoints()
-            .iter()
-            .position(|target| target == endpoint)
-            .unwrap();
+        let index = fanout_target_index(&stored[0], endpoint);
         stored[0].target_status(index)
     };
     assert_eq!(status(&limited), Some(FanoutTargetStatus::PossiblyExposed));
@@ -603,15 +549,7 @@ async fn a_held_relay_keeps_the_exposure_it_had() {
     assert!(epoch_is_pending(&runtime, &fixture));
     let stored = runtime.session().outbound_fanouts().unwrap();
     let fanout = &stored[0];
-    let index = |endpoint: &TransportEndpoint| {
-        fanout
-            .request()
-            .target
-            .endpoints()
-            .iter()
-            .position(|target| target == endpoint)
-            .unwrap()
-    };
+    let index = |endpoint| fanout_target_index(fanout, endpoint);
     assert_eq!(
         fanout.target_status(index(&exposed)),
         Some(FanoutTargetStatus::PossiblyExposed)
@@ -638,16 +576,9 @@ async fn a_relay_answer_stored_before_the_upgrade_keeps_the_commit_pending() {
         let answered = TransportEndpoint(format!("wss://{name}-answered.example"));
         let refusing = TransportEndpoint(format!("wss://{name}-refusing.example"));
         let (fixture, alice) = FloorFixture::new(name, &[&answered, &refusing]).await;
-        let failure = |endpoint: &TransportEndpoint, kind, category, pre_send| {
-            TransportEndpointFailure {
-                endpoint: endpoint.clone(),
-                reason: "scripted".into(),
-                kind,
-                rejection_category: category,
-                size_class: None,
-                required_pow_difficulty: None,
-                pre_send,
-            }
+        let failure = |endpoint, kind, category, pre_send| TransportEndpointFailure {
+            pre_send,
+            ..relay_answer(endpoint, kind, category)
         };
         let adapter = RecordingAdapter::default();
         adapter.script_failures(
@@ -679,13 +610,7 @@ async fn a_relay_answer_stored_before_the_upgrade_keeps_the_commit_pending() {
         // Rewrite the waiting target as the previous release stored an answer.
         let alice = fixture.reopen();
         let stored = alice.outbound_fanouts().unwrap().remove(0);
-        let index = stored
-            .request()
-            .target
-            .endpoints()
-            .iter()
-            .position(|target| target == &answered)
-            .unwrap();
+        let index = fanout_target_index(&stored, &answered);
         assert_eq!(
             stored.target_status(index),
             Some(FanoutTargetStatus::RetryableUnavailable)
