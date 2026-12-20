@@ -109,23 +109,18 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     send reads the group again and it keeps a countdown; a group held for an epoch gap is due when its hold ends.
     A due Commit first measures its Phase 2 (`measure_reinit_phase2_before_commit`, a dry run in a savepoint it rolls
     back) and holds, recording `ReInitAutoUpgrade::undeliverable` and retrying a new delay later, unless the Welcome
-    Phase 2 would send fits every member's relays' known limits. It chooses as the unified Policy A coordinator
-    (`runtime/ratchet_tree_delivery.rs`) does: by reference when every offer takes `0xF2E1`, the injected
-    `RatchetTreeBlobUploader` has a deployment endpoint (`has_deployment_ratchet_tree_upload_endpoints`), and the
-    inline Welcome passes 64 KiB (`ratchet_tree_inline_threshold_bytes`) or a relay's limit; inline otherwise.
+    Phase 2 would send fits every member's relays' known limits. It chooses as the host's Phase 2 does: by reference
+    when every offer takes `0xF2E1`, the host has a Blossom endpoint for every group
+    (`set_reinit_phase2_tree_by_reference`) and the inline Welcome passes 64 KiB or a relay's limit; inline otherwise.
     The by-reference Welcome is measured with the largest reference Phase 2 can attach (mdk#4199).
-    `reinit_upgrade_target` is the same target rule for the app's capability gate. Members answer a `kind 462` from
-    `note_reinit_events` (in memory: a lost answer is asked again). Phase 2 is ungated: the primary creator of any
-    settled `ReInit` completes it from the engine tombstone (`reinit_phase2_owed_group_ids`) directly in session
-    maintenance via `complete_reinit_phase2`, which uploads to predecessor then deployment Blossom endpoints when
-    Policy A selects external delivery and falls back to inline on upload failure only when every eligible inbox relay
-    explicitly advertises room. A failure leaves the Phase 2 owed for the next pass.
-  - `runtime/ratchet_tree_delivery.rs` — single unified Policy A (64 KiB) Welcome tree-delivery coordinator across all
-    five Welcome producers (founding create, direct/invite-plan invites, engine-drained queued `Invite` and
-    `AddOwnAccountDevices`, `ReInit` Phase 2, and direct `AddOwnAccountDevices`), using an optional
-    `Arc<dyn RatchetTreeBlobUploader>` injected by the host. Drained queued uploads track bounded exponential backoff
-    (`queued_ratchet_tree_upload_retry_delay_ms`) and retire with `ratchet_tree_blob_upload_failed` after 5 consecutive
-    failures when no relay explicitly admits inline fallback.
+    `reinit_upgrade_target` is the same target rule for the app's capability gate. Members answer a `kind 462` from `note_reinit_events`
+    (in memory: a lost answer is asked again). Phase 2 is ungated: the primary creator of any settled `ReInit`
+    completes it from the engine tombstone (`reinit_phase2_owed_group_ids`). The runtime reads that list when it is
+    built, so a Phase 2 owed across a restart wakes maintenance, and an idle device with none stays quiet. A host
+    that can upload to Blossom takes Phase 2 over (`set_reinit_phase2_by_host`): it drains `take_owed_reinit_phase2`
+    and either completes inline (`complete_reinit_phase2`) or measures, prepares by reference, uploads, and commits
+    (`measure_reinit_phase2_inline_welcomes`, `prepare_reinit_phase2_reference`, `commit_prepared_reinit_phase2`),
+    reporting a failure with `reinit_phase2_failed` so it stays owed.
   - `runtime/removed_slot_expiry.rs` — maintenance drops `removed` slot records 30 days after their `rejected_at`, by
     this device's clock (device-roster-v1.md), in one roster update after the KeyPackage steps. `not_me` records stay.
   - `runtime/sign_in_rejection.rs` — the host's rejected sign-ins (mdk#2628 3.2) as `not_me` rejected slots, in one

@@ -424,25 +424,6 @@ fn handle_blossom_connection(
             .to_string();
             write_blossom_response(&mut stream, 201, "application/json", descriptor.as_bytes());
         }
-        ("HEAD", blob_path) => {
-            let hash = blob_path
-                .trim_start_matches('/')
-                .split_once('.')
-                .map(|(hash, _)| hash)
-                .unwrap_or_else(|| blob_path.trim_start_matches('/'));
-            let blob = blobs.lock().expect("blossom blobs").get(hash).cloned();
-            if let Some(blob) = blob {
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    blob.len()
-                );
-                stream
-                    .write_all(head.as_bytes())
-                    .expect("write head response");
-            } else {
-                write_blossom_response(&mut stream, 404, "text/plain", b"");
-            }
-        }
         ("GET", blob_path) => {
             let hash = blob_path
                 .trim_start_matches('/')
@@ -499,9 +480,6 @@ fn relay_pair_json(first: &TestRelay, second: &TestRelay) -> Value {
 fn cli_binary(program: &str) -> Command {
     let mut command = Command::new(program);
     command.env_remove("WN_DEVICE_GROUPS");
-    if cfg!(feature = "test-policy-overrides") {
-        command.env("WN_DEV_MEDIA_ENDPOINTS", "");
-    }
     command
 }
 
@@ -1541,24 +1519,10 @@ fn create_account_with_real_relay(home: &std::path::Path, relay: &str) -> String
 }
 
 fn sync_until_joined(home: &std::path::Path, relay: &str, account: &str, group_id: &str) -> Value {
-    sync_until_joined_with_env(home, relay, account, group_id, &[])
-}
-
-fn sync_until_joined_with_env(
-    home: &std::path::Path,
-    relay: &str,
-    account: &str,
-    group_id: &str,
-    envs: &[(&str, &str)],
-) -> Value {
     let deadline = Instant::now() + POLL_TIMEOUT;
     let mut last = Value::Null;
     while Instant::now() < deadline {
-        let mut command = wn_with_relay(home, relay);
-        for (key, value) in envs {
-            command.env(key, value);
-        }
-        let mut sync = run_json_command(command, &["--account", account], &["sync"]);
+        let mut sync = run_json_with_relay(home, relay, &["--account", account, "sync"]);
         if sync["joined_groups"]
             .as_array()
             .is_some_and(|groups| groups.iter().any(|group| group == group_id))
@@ -2587,20 +2551,9 @@ fn media_upload_and_download_round_trip_through_blossom() {
     let home = tempfile::tempdir().expect("tempdir");
     let blossom = TestBlossom::new();
 
-    let (alice, bob) = create_account_pair(home.path());
-    let created_group = run_json_with_env(
-        home.path(),
-        &["--account", &alice, "groups", "create", "media", &bob],
-        &[("WN_DEV_MEDIA_ENDPOINTS", blossom.url())],
-    );
+    let (alice, bob, created_group) = create_pair_group(home.path(), "groups", "media");
     let group_id = created_group["group_id"].as_str().expect("group id");
-    sync_until_joined_with_env(
-        home.path(),
-        test_relay_url(),
-        &bob,
-        group_id,
-        &[("WN_DEV_MEDIA_ENDPOINTS", blossom.url())],
-    );
+    run_json(home.path(), &["--account", &bob, "sync"]);
 
     let source_path = home.path().join("note.txt");
     let plaintext = b"hello encrypted cli media";
@@ -6328,12 +6281,10 @@ fn chats_list_archived_rows_carry_projection_keys() {
 fn daemon_executes_cli_commands_over_socket() {
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
-    let blossom = TestBlossom::new();
     let daemon = DaemonGuard::start(&socket, |wnd| {
         configure_local_daemon(wnd, home.path(), test_relay_url())
             // The forwarded media upload below targets a loopback Blossom server.
             .env("WN_ALLOW_LOOPBACK_BLOB_ENDPOINTS", "1")
-            .env("WN_DEV_MEDIA_ENDPOINTS", blossom.url())
     });
 
     let output = cli_binary(env!("CARGO_BIN_EXE_wn"))
@@ -6390,6 +6341,7 @@ fn daemon_executes_cli_commands_over_socket() {
     // test process's, not the caller's. Relative file arguments must still
     // mean the caller's files: run the client from an unrelated directory
     // holding `note.txt` and upload through the daemon.
+    let blossom = TestBlossom::new();
     let created = cli_binary(env!("CARGO_BIN_EXE_wn"))
         .arg("--socket")
         .arg(&socket)
@@ -9085,20 +9037,9 @@ fn media_upload_many_and_send_existing_references_preserve_order_and_source_epoc
     let home = tempfile::tempdir().expect("tempdir");
     let blossom = TestBlossom::new();
 
-    let (alice, bob) = create_account_pair(home.path());
-    let created_group = run_json_with_env(
-        home.path(),
-        &["--account", &alice, "groups", "create", "albums", &bob],
-        &[("WN_DEV_MEDIA_ENDPOINTS", blossom.url())],
-    );
+    let (alice, bob, created_group) = create_pair_group(home.path(), "groups", "albums");
     let group_id = created_group["group_id"].as_str().expect("group id");
-    sync_until_joined_with_env(
-        home.path(),
-        test_relay_url(),
-        &bob,
-        group_id,
-        &[("WN_DEV_MEDIA_ENDPOINTS", blossom.url())],
-    );
+    sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
 
     let first_path = home.path().join("first.txt");
     let second_path = home.path().join("second.txt");

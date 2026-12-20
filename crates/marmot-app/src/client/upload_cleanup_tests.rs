@@ -1893,8 +1893,7 @@ async fn a_file_batch_another_members_commit_overtakes_opens_for_that_member() {
             .with_dev_settlement_quiescence_ms(0)
             .with_dev_scheduled_convergence_delay_ms(0),
     )
-    .with_test_relay_client(relay.clone())
-    .with_ratchet_tree_inline_threshold_for_test(usize::MAX);
+    .with_test_relay_client(relay.clone());
     crate::tests::remember_test_member_inbox(
         &app,
         &bob_account.account_id_hex,

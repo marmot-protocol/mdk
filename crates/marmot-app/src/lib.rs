@@ -934,13 +934,6 @@ pub(crate) struct MarmotAppInner {
     pub(crate) test_sign_out_leaving_wait: Arc<Mutex<Option<Duration>>>,
     #[cfg(test)]
     pub(crate) extra_supported_app_components: Vec<u16>,
-    /// Dev/test-only: suppress attaching `AppRatchetTreeBlobUploader` when a
-    /// `MarmotApp::with_relay*` test constructor leaves `new_group_media_endpoints`
-    /// at White Noise's live public Blossom servers or the RFC 863 discard
-    /// placeholder (`http://127.0.0.1:9`) instead of a local mock. Production
-    /// entry points (`with_relays_and_account_home*`) and release builds always
-    /// keep it false.
-    pub(crate) suppress_live_blossom_ratchet_tree_uploads: bool,
     /// In place of
     /// [`cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES`],
     /// so a test reaches
@@ -2016,8 +2009,6 @@ pub(crate) struct OpenAppAccount {
     state: AccountState,
     delivery_overflow_recovery_pending: bool,
     signer: Arc<dyn transport_nostr_peeler::MarmotNostrSigner>,
-    blossom_http_transport: crate::media::BlossomHttpTransport,
-    ratchet_tree_custody_changed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct AppAccountSessionGuard {
@@ -2320,36 +2311,13 @@ impl MarmotApp {
         {
             config.dev_settlement_quiescence_ms = Some(0);
         }
-        // In dev/test builds, offline relay-only constructors (`with_relay*`)
-        // must never upload ephemeral test ratchet trees to White Noise's live
-        // public Blossom servers or RFC 863 discard placeholders
-        // (`http://127.0.0.1:9`) when the caller did not point at a local test
-        // Blossom server. Release builds and production entry points
-        // (`with_relays_and_account_home*`) keep Policy A active unconditionally.
-        let suppress_live_blossom = cfg!(any(
-            test,
-            debug_assertions,
-            feature = "test-policy-overrides",
-            feature = "test-support"
-        )) && !config.deployment.new_group_media_endpoints.is_empty()
-            && (config.deployment.new_group_media_endpoints
-                == MarmotDeployment::white_noise().new_group_media_endpoints
-                || config
-                    .deployment
-                    .new_group_media_endpoints
-                    .iter()
-                    .all(|endpoint| endpoint.trim_end_matches('/') == "http://127.0.0.1:9"));
         let root = root.as_ref();
-        let mut app = Self::with_relays_and_account_home_and_config(
+        Self::with_relays_and_account_home_and_config(
             root,
             relay_urls,
             AccountHome::open(root),
             config,
-        );
-        if suppress_live_blossom {
-            Arc::make_mut(&mut app.inner).suppress_live_blossom_ratchet_tree_uploads = true;
-        }
-        app
+        )
     }
 
     /// Constructor for tests and embeddings that coordinate root ownership
@@ -2499,7 +2467,6 @@ impl MarmotApp {
                 test_sign_out_leaving_wait: Arc::default(),
                 #[cfg(test)]
                 extra_supported_app_components: Vec::new(),
-                suppress_live_blossom_ratchet_tree_uploads: false,
                 #[cfg(test)]
                 test_ratchet_tree_inline_threshold_bytes: None,
                 shared_storage,
@@ -2641,35 +2608,7 @@ impl MarmotApp {
         // Boxed: the pass nests deep enough that one more layer of future
         // overflows the compiler's layout query depth in a caller such as
         // `wn`'s command future.
-        let mut summary = match client::boxed(|| client.sync_with_partial_progress()).await {
-            Ok(summary) => summary,
-            Err(failure) => return Ok(Err(failure)),
-        };
-        // A one-shot `sync_account` has no long-lived `AccountWorker` to drive
-        // off-worker `0xF2E1` external ratchet-tree fetches after the relay
-        // drain, so drive due trusted fetches here and drain any waiting group
-        // traffic for newly joined groups before dropping the client. Any
-        // failure after the initial sync has started must return `SyncFailure`
-        // carrying the already-applied `summary`.
-        let fetched = match client::boxed(|| {
-            client.drive_due_ratchet_tree_fetches_for_one_shot_sync(&mut summary)
-        })
-        .await
-        {
-            Ok(changed) => changed,
-            Err(error) => return Ok(Err(SyncFailure::new(summary, error))),
-        };
-        if fetched {
-            match client::boxed(|| client.sync_with_partial_progress()).await {
-                Ok(follow_up) => summary.merge(follow_up),
-                Err(mut failure) => {
-                    summary.merge(std::mem::take(&mut failure.partial_summary));
-                    failure.partial_summary = summary;
-                    return Ok(Err(failure));
-                }
-            }
-        }
-        Ok(Ok(summary))
+        Ok(client::boxed(|| client.sync_with_partial_progress()).await)
     }
 
     /// The relay plane a directly owned client opens on: full history, or a
@@ -2952,7 +2891,23 @@ impl MarmotApp {
             routing: open.routing,
             relay_plane: relay_plane.clone(),
             transport_signer: open.signer,
-            blossom_http_transport: open.blossom_http_transport,
+            blossom_http_transport: {
+                #[cfg(test)]
+                {
+                    self.inner
+                        .test_blossom_transport
+                        .clone()
+                        .unwrap_or_else(|| {
+                            crate::media::BlossomHttpTransport::new(
+                                self.allow_loopback_blob_endpoints(),
+                            )
+                        })
+                }
+                #[cfg(not(test))]
+                {
+                    crate::media::BlossomHttpTransport::new(self.allow_loopback_blob_endpoints())
+                }
+            },
             state: open.state,
             seen_events_index,
             inbox_relay_checks: Default::default(),
@@ -3094,7 +3049,7 @@ impl MarmotApp {
             history_dispatch_changed: Default::default(),
             ratchet_tree_fetch_changed: Default::default(),
             ratchet_tree_receive: Box::default(),
-            ratchet_tree_custody_changed: open.ratchet_tree_custody_changed,
+            ratchet_tree_custody_changed: Default::default(),
             ratchet_tree_custody_in_flight: HashSet::new(),
             ratchet_tree_repair_failed_locators: HashMap::new(),
             backups_configured: None,
@@ -6898,42 +6853,17 @@ impl MarmotApp {
         // strongest configured ciphersuite (mdk#3976); with only `0x0001`
         // configured there is nothing to upgrade to.
         runtime.set_reinit_auto_upgrade_tiers(self.inner.config.reinit_auto_upgrade_tiers);
-        // Wire the host Blossom uploader and inline threshold into the session
-        // runtime so all Welcome producers (founding create, direct &
-        // engine-queued invites, ReInit Phase 2, and AddOwnAccountDevices)
-        // share one unified Policy A tree-delivery coordinator.
-        let blossom_http_transport = {
-            #[cfg(test)]
-            {
-                self.inner
-                    .test_blossom_transport
-                    .clone()
-                    .unwrap_or_else(|| {
-                        crate::media::BlossomHttpTransport::new(
-                            self.allow_loopback_blob_endpoints(),
-                        )
-                    })
-            }
-            #[cfg(not(test))]
-            {
-                crate::media::BlossomHttpTransport::new(self.allow_loopback_blob_endpoints())
-            }
-        };
-        let ratchet_tree_custody_changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        #[cfg(test)]
-        let has_test_blossom_transport = self.inner.test_blossom_transport.is_some();
-        #[cfg(not(test))]
-        let has_test_blossom_transport = false;
-        if !self.inner.suppress_live_blossom_ratchet_tree_uploads || has_test_blossom_transport {
-            runtime.set_ratchet_tree_uploader(Some(Arc::new(
-                crate::client::ratchet_tree_custody::AppRatchetTreeBlobUploader::new(
-                    self,
-                    blossom_http_transport.clone(),
-                    Arc::clone(&ratchet_tree_custody_changed),
-                ),
-            )));
-        }
-        runtime.set_ratchet_tree_inline_threshold_bytes(self.ratchet_tree_inline_threshold_bytes());
+        // Phase 2 of a `ReInit` this device won runs in the app's maintenance
+        // pass, which can put a large successor's ratchet tree on Blossom
+        // (mdk#4191).
+        runtime.set_reinit_phase2_by_host(true);
+        // With a deployment Blossom endpoint every group has one to put that
+        // tree on, so an automatic `ReInit` may commit a group whose inline
+        // Phase 2 Welcome would not fit its relays (mdk#4199).
+        runtime.set_reinit_phase2_tree_by_reference(
+            !crate::client::ratchet_tree_custody::deployment_ratchet_tree_upload_endpoints(self)
+                .is_empty(),
+        );
         Ok(OpenAppAccount {
             runtime: Box::new(runtime),
             engine_storage,
@@ -6945,8 +6875,6 @@ impl MarmotApp {
             state,
             delivery_overflow_recovery_pending,
             signer: nostr_signer,
-            blossom_http_transport,
-            ratchet_tree_custody_changed,
         })
     }
 

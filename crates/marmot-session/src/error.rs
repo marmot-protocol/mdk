@@ -36,10 +36,6 @@ pub enum AccountError {
     InvalidDeviceRosterEdit,
     #[error("transport delivery was addressed to a different account")]
     WrongAccountDelivery,
-    /// Uploading an encrypted out-of-band ratchet-tree blob (`0xF2E1`) failed
-    /// across every configured endpoint and inline fallback was not safe.
-    #[error("ratchet tree blob upload failed")]
-    RatchetTreeBlobUploadFailed,
 }
 
 impl AccountError {

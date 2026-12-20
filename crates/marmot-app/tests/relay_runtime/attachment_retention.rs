@@ -30,16 +30,9 @@ async fn genuine_outgoing_upload_is_local_after_confirmed_send_and_restart() {
             .unwrap()
             .operation
             .expect("eligible fixture members");
+        bob.sync().await.unwrap();
         drop(alice);
         drop(bob);
-        app.sync_account("bob").await.unwrap().unwrap();
-        // Reset Blossom counters after the founding PQ Welcome upload/fetch so
-        // the assertions below measure only the attachment uploads under test.
-        blossom.ledger.puts.store(0, Ordering::SeqCst);
-        blossom.ledger.uploaded_bytes.store(0, Ordering::SeqCst);
-        blossom.ledger.gets.store(0, Ordering::SeqCst);
-        blossom.ledger.heads.store(0, Ordering::SeqCst);
-        blossom.ledger.response_bytes.store(0, Ordering::SeqCst);
         let runtime = MarmotAppRuntime::new(app.clone());
         let mut events = runtime.subscribe();
         assert!(runtime.sign_in_account("bob").await.unwrap().running);

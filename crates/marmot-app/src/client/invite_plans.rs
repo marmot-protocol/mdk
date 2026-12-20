@@ -890,23 +890,42 @@ impl AppClient {
         Ok(true)
     }
 
+    /// The inline-Welcome size above which an invite to `recipients` uses a
+    /// referenced ratchet tree: the app's inline threshold, capped at the
+    /// unknown-relay floor when any recipient's inbox relay limit is unknown,
+    /// the size above which a commit there is refused.
+    pub(crate) fn inline_welcome_threshold_for(&self, recipients: &[MemberId]) -> usize {
+        let threshold = self.app.ratchet_tree_inline_threshold_bytes();
+        let limits = self.adapter.event_size_limits();
+        let any_unknown = recipients.iter().any(|recipient| {
+            self.routing.inbox_target(recipient).map_or(true, |target| {
+                let endpoints = limits.publish_endpoints(&target);
+                limit_bounds_for_endpoints(limits.as_ref(), &endpoints)
+                    .known_max_bytes
+                    .is_none()
+            })
+        });
+        if any_unknown {
+            threshold.min(COMMIT_SIZE_FLOOR_BYTES)
+        } else {
+            threshold
+        }
+    }
+
     /// Check whether inline Welcomes for `key_packages` into `group_id` would
-    /// exceed Policy A's inline threshold (64 KiB by default) or any invitee's
-    /// known inbox relay limit, and whether every eligible inbox relay
-    /// explicitly advertises room for inline fallback.
+    /// exceed the inline threshold (see [`Self::inline_welcome_threshold_for`])
+    /// or any invitee's known inbox relay limit, and whether inline delivery
+    /// still fits known relay limits.
+    ///
+    /// Returns `(exceeds_threshold_or_limit, fits_relay_limits)`.
     pub(crate) async fn inline_invite_needs_reference_mode(
         &mut self,
         group_id: &GroupId,
         key_packages: &[KeyPackage],
         initial_admins: &[MemberId],
-    ) -> Result<marmot_session::InlineWelcomeDecision, AppError> {
+    ) -> Result<(bool, bool), AppError> {
         if key_packages.is_empty() {
-            return Ok(marmot_session::InlineWelcomeDecision {
-                max_sealed_len: 0,
-                exceeds_threshold: false,
-                inline_fits_known_relays: true,
-                inline_explicitly_admitted: true,
-            });
+            return Ok((false, true));
         }
         let (recipient_strs, recipients) = unique_key_package_recipients(key_packages)?;
         self.warm_limits_for_group_and_accounts(
@@ -921,10 +940,18 @@ impl AppClient {
             initial_admins.to_vec(),
         ) && !welcomes.is_empty()
         {
-            return Ok(self
+            let max_sealed_len = welcomes
+                .iter()
+                .map(|welcome| self.runtime.sealed_welcome_len(welcome))
+                .max()
+                .unwrap_or(0);
+            let relay_oversized = self
                 .runtime
-                .evaluate_inline_welcomes(&recipients, &welcomes)
-                .await);
+                .welcome_oversized_for_relays(&recipients, &welcomes)
+                .await
+                .is_some();
+            let exceeds = max_sealed_len > self.inline_welcome_threshold_for(&recipients);
+            return Ok((exceeds || relay_oversized, !relay_oversized));
         }
 
         // Fallback estimate when the engine cannot stage a dry Add momentarily.
@@ -939,33 +966,22 @@ impl AppClient {
         );
         let limits = self.adapter.event_size_limits();
         let mut relay_oversized = false;
-        let mut inline_explicitly_admitted = !recipients.is_empty();
         for recipient in &recipients {
-            match self.routing.inbox_target(recipient) {
-                Ok(target) => {
-                    if limits
-                        .welcome_size_class_over(est_welcome, est_welcome, &target)
-                        .is_some()
-                    {
-                        relay_oversized = true;
-                    }
-                    if !limits.welcome_inline_explicitly_admitted(est_welcome, est_welcome, &target)
-                    {
-                        inline_explicitly_admitted = false;
-                    }
-                }
-                Err(_) => {
-                    inline_explicitly_admitted = false;
+            if let Ok(target) = self.routing.inbox_target(recipient) {
+                let endpoints = limits.publish_endpoints(&target);
+                let bounds = limit_bounds_for_endpoints(limits.as_ref(), &endpoints);
+                let max_allowed = bounds
+                    .known_max_bytes
+                    .unwrap_or(bounds.target_bytes)
+                    .max(bounds.target_bytes);
+                if est_welcome > max_allowed {
+                    relay_oversized = true;
+                    break;
                 }
             }
         }
-        let threshold = self.runtime.ratchet_tree_inline_threshold_bytes();
-        Ok(marmot_session::InlineWelcomeDecision {
-            max_sealed_len: est_welcome,
-            exceeds_threshold: est_welcome > threshold,
-            inline_fits_known_relays: !relay_oversized,
-            inline_explicitly_admitted,
-        })
+        let exceeds = est_welcome > self.inline_welcome_threshold_for(&recipients);
+        Ok((exceeds || relay_oversized, !relay_oversized))
     }
 
     /// Decide whether a validated `invite_members` call should execute as a
@@ -980,10 +996,9 @@ impl AppClient {
         has_active_plan: bool,
     ) -> Result<InviteExecutionPlan, AppError> {
         let kps_by_account = self.group_key_packages_by_account(key_packages)?;
-        let decision = self
+        let (exceeds_threshold, _fits_relays) = self
             .inline_invite_needs_reference_mode(group_id, key_packages, initial_admins)
             .await?;
-        let exceeds_threshold = decision.needs_external_tree();
 
         let mut legacy_outcomes = Vec::new();
         let mut capable_outcomes = Vec::new();
@@ -1009,7 +1024,6 @@ impl AppClient {
         }
 
         let has_upload_endpoints = !self
-            .runtime
             .ratchet_tree_upload_endpoints(Some(group_id))
             .is_empty();
 
@@ -1301,7 +1315,7 @@ impl AppClient {
                 let exceeds = self
                     .inline_invite_needs_reference_mode(group_id, &fallback_kps, &fallback_admins)
                     .await
-                    .is_ok_and(|decision| decision.needs_external_tree());
+                    .is_ok_and(|(exceeds, _)| exceeds);
                 let all_capable = fallback_kps.iter().all(|kp| {
                     self.runtime
                         .key_package_supports_ratchet_tree_reference(kp)
@@ -1829,11 +1843,7 @@ impl AppClient {
             }
 
             let mut effective_tree_mode = next_batch.tree_mode;
-            let has_upload_endpoints = !self
-                .runtime
-                .ratchet_tree_upload_endpoints(Some(group_id))
-                .is_empty();
-            if effective_tree_mode == StoredInviteTreeMode::Reference || has_upload_endpoints {
+            if effective_tree_mode == StoredInviteTreeMode::Reference {
                 let mut legacy_accounts = Vec::new();
                 let mut capable_accounts = Vec::new();
                 for acct in &ready_accounts {
@@ -1921,32 +1931,19 @@ impl AppClient {
                 }
             }
 
-            // Stage + publish strictly one batch at a time: sync first so live
-            // tree growth from earlier batches or peers is reflected before
-            // deciding Policy A inline vs external delivery for EVERY batch
-            // (including durable plans originally persisted as `Inline`).
-            self.invite_pre_send_sync(group_id, telemetry).await?;
-
-            let all_batch_support_ref = !batch_kps.is_empty()
-                && batch_kps.iter().all(|kp| {
-                    self.runtime
-                        .key_package_supports_ratchet_tree_reference(kp)
-                        .unwrap_or(false)
-                });
-            let batch_tree_mode = if all_batch_support_ref
-                && !self
-                    .runtime
-                    .ratchet_tree_upload_endpoints(Some(group_id))
-                    .is_empty()
+            let batch_tree_mode = if effective_tree_mode == StoredInviteTreeMode::Reference
                 && self
                     .inline_invite_needs_reference_mode(group_id, &batch_kps, &batch_admins)
                     .await
-                    .is_ok_and(|decision| decision.needs_external_tree())
+                    .is_ok_and(|(exceeds, _)| exceeds)
             {
                 OutboundRatchetTreeMode::ExternalReference
             } else {
                 OutboundRatchetTreeMode::Inline
             };
+
+            // Stage + publish strictly one batch at a time.
+            self.invite_pre_send_sync(group_id, telemetry).await?;
 
             let batch_seq = plan.next_batch_seq;
             plan.next_batch_seq = plan.next_batch_seq.saturating_add(1);
@@ -2124,21 +2121,15 @@ impl AppClient {
         telemetry: Option<&PerformanceRecorder>,
         mut on_staged: impl FnMut(&str) -> Result<(), AppError>,
     ) -> Result<StagedInviteCommitOutcome, AppError> {
-        let has_endpoints = !self
-            .runtime
-            .ratchet_tree_upload_endpoints(Some(group_id))
-            .is_empty();
-        // When the group is unsettled (e.g., an open settlement window or due
-        // SelfRemove auto-commit), `Engine::admit_outbound_send` queues the
-        // `ExternalReference` Invite in `queued_outbound_intents` in its single
-        // admission pass; `marmot-session` upgrades it to `ExternalReference`
-        // under live Policy A checks at drain time.
-        let effective_mode =
-            if ratchet_tree_mode == OutboundRatchetTreeMode::ExternalReference && !has_endpoints {
-                OutboundRatchetTreeMode::Inline
-            } else {
-                ratchet_tree_mode
-            };
+        let effective_mode = if ratchet_tree_mode == OutboundRatchetTreeMode::ExternalReference
+            && self
+                .ratchet_tree_upload_endpoints(Some(group_id))
+                .is_empty()
+        {
+            OutboundRatchetTreeMode::Inline
+        } else {
+            ratchet_tree_mode
+        };
         let fallback = (effective_mode == OutboundRatchetTreeMode::ExternalReference)
             .then(|| (key_packages.clone(), initial_admins.clone()));
         let outcome = self
@@ -2160,7 +2151,7 @@ impl AppClient {
             && self
                 .inline_invite_needs_reference_mode(group_id, &kps, &admins)
                 .await
-                .is_ok_and(|decision| decision.inline_explicitly_admitted)
+                .is_ok_and(|(_, fits)| fits)
         {
             let inline = self
                 .stage_and_publish_invite_commit_in_mode(
@@ -2228,7 +2219,7 @@ impl AppClient {
         };
 
         let upload_endpoints = if ratchet_tree_mode == OutboundRatchetTreeMode::ExternalReference {
-            self.runtime.ratchet_tree_upload_endpoints(Some(group_id))
+            self.ratchet_tree_upload_endpoints(Some(group_id))
         } else {
             Vec::new()
         };
@@ -2316,41 +2307,66 @@ impl AppClient {
         let commit_id_hex = hex::encode(commit_id.as_slice());
 
         if ratchet_tree_mode == OutboundRatchetTreeMode::ExternalReference {
-            match self
+            let blob = match self
                 .runtime
-                .upload_and_validate_staged_reference_invite(
-                    group_id,
-                    commit_id,
-                    &prepared,
-                    &upload_endpoints,
-                )
-                .await
-                .map_err(AppError::from)
+                .outbound_ratchet_tree_blob_for_commit(group_id, commit_id)?
             {
-                Ok(None) => {}
-                Ok(Some(oversized)) => {
+                Some(blob) => blob,
+                None => {
                     self.abort_staged_reference_invite_commit(prepared, &mut push_snapshot)
                         .await;
-                    record_publish(false);
-                    return Ok(StagedInviteCommitOutcome::Refused(
-                        AppError::EventTooLarge {
-                            artifact: oversized.artifact,
-                            size_class: oversized.size_class,
-                        },
-                    ));
+                    return Err(AppError::from(SessionError::from(EngineError::Backend(
+                        "staged external invite missing outbound ratchet_tree blob".into(),
+                    ))));
                 }
-                Err(AppError::RatchetTreeBlobUploadFailed) => {
+            };
+            match self
+                .upload_ratchet_tree_blob_to_endpoints(&upload_endpoints, &blob)
+                .await
+            {
+                Ok(locators) => {
+                    if let Err(err) = self
+                        .runtime
+                        .attach_staged_ratchet_tree_locators(&blob.blob_sha256, &locators)
+                    {
+                        self.abort_staged_reference_invite_commit(prepared, &mut push_snapshot)
+                            .await;
+                        return Err(err.into());
+                    }
+                    match self
+                        .runtime
+                        .validate_prepared_reference_invite_before_publish(
+                            &prepared,
+                            &blob.blob_sha256,
+                        )
+                        .await
+                    {
+                        Ok(None) => {}
+                        Ok(Some(oversized)) => {
+                            self.abort_staged_reference_invite_commit(prepared, &mut push_snapshot)
+                                .await;
+                            record_publish(false);
+                            return Ok(StagedInviteCommitOutcome::Refused(
+                                AppError::EventTooLarge {
+                                    artifact: oversized.artifact,
+                                    size_class: oversized.size_class,
+                                },
+                            ));
+                        }
+                        Err(err) => {
+                            self.abort_staged_reference_invite_commit(prepared, &mut push_snapshot)
+                                .await;
+                            return Err(err.into());
+                        }
+                    }
+                }
+                Err(_) => {
                     self.abort_staged_reference_invite_commit(prepared, &mut push_snapshot)
                         .await;
                     record_publish(false);
                     return Ok(StagedInviteCommitOutcome::Refused(
                         AppError::RatchetTreeBlobUploadFailed,
                     ));
-                }
-                Err(err) => {
-                    self.abort_staged_reference_invite_commit(prepared, &mut push_snapshot)
-                        .await;
-                    return Err(err);
                 }
             }
         }

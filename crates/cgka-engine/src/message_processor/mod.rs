@@ -1264,10 +1264,6 @@ impl<S: StorageProvider> Engine<S> {
             }
             if ratchet_tree_mode
                 == cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::ExternalReference
-                && !matches!(
-                    &intent,
-                    SendIntent::Invite { .. } | SendIntent::AddOwnAccountDevices { .. }
-                )
             {
                 return Err(refused_transition(
                     "Unsettled",

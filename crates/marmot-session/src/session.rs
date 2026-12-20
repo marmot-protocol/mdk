@@ -3558,21 +3558,6 @@ impl AccountDeviceSession {
         Ok(self.collect_effects(vec![]))
     }
 
-    /// Roll back an unstaged commit drained from `queued_outbound_intents`
-    /// and durably retire its queued intent as `ratchet_tree_blob_upload_failed`
-    /// after Blossom upload retries are exhausted.
-    pub async fn publish_failed_ratchet_tree_upload_refused(
-        &mut self,
-        pending: PendingStateRef,
-    ) -> SessionResult<SessionEffects> {
-        let _selection = self.pause_welcome_publishes().await;
-        let result = self
-            .engine
-            .publish_failed_ratchet_tree_upload_refused(pending);
-        self.refresh_welcome_holds();
-        result?;
-        Ok(self.collect_effects(vec![]))
-    }
     /// The queued intent the drain prepared `pending` from, for its frozen
     /// fanout to name (mdk#2332).
     pub fn drained_queued_intent_id(&self, pending: PendingStateRef) -> Option<MessageId> {
@@ -3596,29 +3581,6 @@ impl AccountDeviceSession {
     /// Whether `pending` is the commit of a queued invite the drain prepared.
     pub fn pending_is_queued_invite(&self, pending: PendingStateRef) -> SessionResult<bool> {
         Ok(self.engine.pending_is_queued_invite(pending)?)
-    }
-
-    /// The queued intent record the drain prepared `pending` from, if still queued.
-    pub fn queued_intent_for_pending(
-        &self,
-        pending: PendingStateRef,
-    ) -> SessionResult<Option<cgka_traits::storage::QueuedOutboundIntent>> {
-        Ok(self.engine.queued_intent_for_pending(pending)?)
-    }
-
-    /// Roll back an unstaged commit drained from `queued_outbound_intents` and
-    /// immediately re-stage that same queued intent with `ratchet_tree_mode`.
-    pub async fn restage_drained_queued_intent(
-        &mut self,
-        pending: PendingStateRef,
-        ratchet_tree_mode: cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode,
-    ) -> SessionResult<SendResult> {
-        let _selection = self.pause_welcome_publishes().await;
-        let result = self
-            .engine
-            .restage_drained_queued_intent(pending, ratchet_tree_mode);
-        self.refresh_welcome_holds();
-        Ok(result?)
     }
 
     /// Bounded local policy recovery, driven by account maintenance.
@@ -4397,16 +4359,6 @@ impl AccountDeviceSession {
         Ok(self
             .engine
             .measure_inline_sibling_add_welcome(group_id, siblings, forwarded)?)
-    }
-
-    pub fn staged_sibling_welcome_max_bytes(
-        &self,
-        group_id: &GroupId,
-        commit_id: &MessageId,
-    ) -> SessionResult<Option<usize>> {
-        Ok(self
-            .engine
-            .staged_sibling_welcome_max_bytes(group_id, commit_id)?)
     }
 
     pub(crate) fn sealed_welcome_len_with_pow(

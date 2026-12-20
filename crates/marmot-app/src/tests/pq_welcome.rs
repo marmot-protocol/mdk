@@ -138,6 +138,7 @@ impl LocalBlossomServer {
         self.state.lock().unwrap().puts
     }
 
+    #[cfg(feature = "test-policy-overrides")]
     fn set_reject_puts(&self, reject: bool) {
         self.state.lock().unwrap().reject_puts = reject;
     }
@@ -3300,6 +3301,7 @@ async fn owed_pq_reinit_phase2_unboxed(
 async fn pq_reinit_phase2_over_the_unknown_relay_floor_uploads_the_tree_to_blossom_and_a_member_joins()
  {
     use cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES;
+    use transport_nostr::COMMIT_SIZE_FLOOR_BYTES;
 
     let OwedPqReInitPhase2 {
         blossom,
@@ -3318,8 +3320,9 @@ async fn pq_reinit_phase2_over_the_unknown_relay_floor_uploads_the_tree_to_bloss
         .measure_reinit_phase2_inline_welcomes(&old_gid)
         .unwrap()
         .expect("Phase 2 is owed");
-    // Policy A: any Phase 2 inline Welcome above 64 KiB goes by reference via
-    // Blossom when all offers support 0xF2E1 and upload endpoints exist.
+    // Bob's inbox relay has no known limit, so a Welcome under the 1 MiB
+    // inline threshold but over the 128 KiB unknown-relay floor still goes
+    // by reference.
     let largest = inline
         .welcomes
         .iter()
@@ -3327,8 +3330,8 @@ async fn pq_reinit_phase2_over_the_unknown_relay_floor_uploads_the_tree_to_bloss
         .max()
         .unwrap();
     assert!(
-        largest > RATCHET_TREE_INLINE_THRESHOLD_BYTES,
-        "the inline Phase 2 Welcome ({largest} bytes) must exceed the 64 KiB Policy A cap"
+        (COMMIT_SIZE_FLOOR_BYTES..=RATCHET_TREE_INLINE_THRESHOLD_BYTES).contains(&largest),
+        "the inline Phase 2 Welcome ({largest} bytes) must sit between 128 KiB and 1 MiB"
     );
     alice.run_due_maintenance().await.unwrap();
     assert_eq!(
@@ -3824,91 +3827,4 @@ async fn pq_reinit_phase2_uploads_to_predecessor_group_endpoint_for_cross_deploy
             PQ_SUITE_ID
         );
     }
-}
-
-/// Policy A: a post-quantum `ReInit` Phase 2 whose inline Welcome sits between
-/// 64 KiB and 128 KiB must upload its ratchet tree to Blossom, and when Blossom
-/// upload fails on an unknown-limit relay it must stay owed (never silently
-/// falling back to inline delivery), succeeding once Blossom recovers.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pq_reinit_phase2_over_64kib_uses_blossom_and_refuses_inline_fallback_on_unknown_relay() {
-    use cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES;
-
-    let OwedPqReInitPhase2 {
-        blossom,
-        relay,
-        _alice_dir,
-        _bob_dir,
-        alice_app,
-        bob_app: _,
-        old_gid,
-        phase1: _,
-    } = owed_pq_reinit_phase2(2).await;
-
-    let mut alice = crate::client::boxed(|| alice_app.client("alice"))
-        .await
-        .unwrap();
-    let inline = alice
-        .runtime
-        .measure_reinit_phase2_inline_welcomes(&old_gid)
-        .unwrap()
-        .expect("Phase 2 is owed");
-    let largest = inline
-        .welcomes
-        .iter()
-        .map(|welcome| alice.runtime.sealed_welcome_len(welcome))
-        .max()
-        .unwrap();
-    assert!(
-        largest > RATCHET_TREE_INLINE_THRESHOLD_BYTES
-            && largest < transport_nostr::COMMIT_SIZE_FLOOR_BYTES,
-        "expected inline Phase 2 Welcome ({largest} bytes) between 64 KiB and 128 KiB"
-    );
-
-    // Unknown-limit inbox relay + failing Blossom: must NOT fall back to inline;
-    // Phase 2 remains owed with no successor group or Phase 2 Welcomes created.
-    let gift_wrap_events = || {
-        relay
-            .attempted_events()
-            .into_iter()
-            .filter(|ev| ev.kind == 1059)
-            .count()
-    };
-    blossom.set_reject_puts(true);
-    alice.run_due_maintenance().await.unwrap();
-    assert!(
-        alice.runtime.reinit_successor(&old_gid).unwrap().is_none(),
-        "Phase 2 must stay owed rather than falling back inline onto an unknown-limit relay"
-    );
-    assert_eq!(
-        blossom.put_count(),
-        1,
-        "Phase 2 must attempt Blossom upload before refusing inline fallback"
-    );
-    let gift_wraps_after_failed_pass = gift_wrap_events();
-
-    // Once Blossom recovers, the next maintenance pass uploads the tree,
-    // creates G_new cleanly via the unified session coordinator, and publishes
-    // G_new's referenced Welcomes.
-    blossom.set_reject_puts(false);
-    alice.run_due_maintenance().await.unwrap();
-    assert_eq!(
-        blossom.put_count(),
-        2,
-        "Phase 2 must upload G_new's ratchet tree once Blossom recovers"
-    );
-    assert!(
-        gift_wrap_events() > gift_wraps_after_failed_pass,
-        "referenced Phase 2 Welcomes must publish once Blossom upload succeeds"
-    );
-    let new_gid = alice
-        .runtime
-        .reinit_successor(&old_gid)
-        .unwrap()
-        .expect("G_old transitions to G_new after Blossom upload succeeds")
-        .successor_group_id;
-    assert_eq!(
-        alice.runtime.group_ciphersuite_id(&new_gid).unwrap(),
-        PQ_SUITE_ID
-    );
 }

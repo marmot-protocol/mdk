@@ -956,25 +956,9 @@ impl AppClient {
                     // Restarted queued sends must get their ordinary wake even
                     // when secondary replication retains a longer retry cutoff.
                     // The drain uses the same durable publication safety gate.
-                    // When the head queued intent is backing off after a failed
-                    // Blossom ratchet-tree upload, honor that retry floor so
-                    // the worker does not spin.
-                    let retry_after_ms = match self
-                        .runtime
-                        .queued_ratchet_tree_upload_retry_delay_ms(group_id)?
-                    {
-                        None => None,
-                        Some(upload_ms) => {
-                            if self.runtime.has_pending_outbound_fanouts(group_id)? {
-                                self.runtime
-                                    .outbound_fanout_retry_delay_ms(group_id)?
-                                    .map(|fanout_ms| upload_ms.min(fanout_ms))
-                            } else {
-                                Some(upload_ms)
-                            }
-                        }
-                    };
-                    Ok(ConvergenceScheduleState::PendingOutbound { retry_after_ms })
+                    Ok(ConvergenceScheduleState::PendingOutbound {
+                        retry_after_ms: None,
+                    })
                 } else if fanouts_block_work
                     || self.runtime.has_pending_outbound_fanouts(group_id)?
                 {

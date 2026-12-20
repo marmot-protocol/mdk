@@ -11,15 +11,13 @@
 //!   deleting `Released` blobs early on completion evidence.
 
 use std::collections::HashSet;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use cgka_traits::GroupId;
 use cgka_traits::app_components::BLOSSOM_LOCATOR_KIND_V1;
 use cgka_traits::ratchet_tree_reference::{
-    OutboundRatchetTreeBlobMetadata, OutboundRatchetTreeBlobState, RatchetTreeBlobUploadError,
-    RatchetTreeBlobUploader, RatchetTreeInviteCustodyState, RatchetTreeLocator,
+    OutboundRatchetTreeBlob, OutboundRatchetTreeBlobMetadata, OutboundRatchetTreeBlobState,
+    RatchetTreeInviteCustodyState, RatchetTreeLocator,
 };
 use sha2::{Digest as _, Sha256};
 use tracing::{info, warn};
@@ -201,8 +199,8 @@ fn push_unique_allowed_endpoint(
 
 /// The deployment's `new_group_media_endpoints` a ratchet tree may be
 /// uploaded to, at most [`MAX_RATCHET_TREE_UPLOAD_ENDPOINTS`]:
-/// `AccountDeviceRuntime::ratchet_tree_upload_endpoints` falls back to these
-/// for a group whose policy names none, so with any of them every group has one.
+/// [`AppClient::ratchet_tree_upload_endpoints`] falls back to these for a
+/// group whose policy names none, so with any of them every group has one.
 pub(crate) fn deployment_ratchet_tree_upload_endpoints(app: &crate::MarmotApp) -> Vec<String> {
     let allow_loopback = app.allow_loopback_blob_endpoints();
     let mut endpoints = Vec::with_capacity(MAX_RATCHET_TREE_UPLOAD_ENDPOINTS);
@@ -226,6 +224,15 @@ fn locator_server_root(locator_value: &str, blob_sha256: &[u8; 32]) -> Option<St
     url.set_query(None);
     url.set_fragment(None);
     Some(url.to_string().trim_end_matches('/').to_owned())
+}
+
+/// Build up to two canonical `blossom-v1` locators for `blob_sha256` from
+/// pre-validated endpoints.
+pub(crate) fn canonical_blossom_locators(
+    endpoints: &[String],
+    blob_sha256: &[u8; 32],
+) -> Vec<RatchetTreeLocator> {
+    RatchetTreeLocator::canonical_blossom_v1_list(endpoints, blob_sha256)
 }
 
 /// Detached background Blossom custody operation prepared on `AppClient` and
@@ -397,64 +404,140 @@ impl RatchetTreeCustodyWork {
     }
 }
 
-/// Host-side Blossom uploader injected into `marmot-session` so all Welcome
-/// producers share one unified Policy A tree-delivery coordinator.
-pub(crate) struct AppRatchetTreeBlobUploader {
-    blossom_http_transport: BlossomHttpTransport,
-    deployment_endpoints: Vec<String>,
-    allow_loopback_blob_endpoints: bool,
-    custody_changed: Arc<AtomicBool>,
-}
-
-impl AppRatchetTreeBlobUploader {
-    pub(crate) fn new(
-        app: &crate::MarmotApp,
-        blossom_http_transport: BlossomHttpTransport,
-        custody_changed: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            blossom_http_transport,
-            deployment_endpoints: deployment_ratchet_tree_upload_endpoints(app),
-            allow_loopback_blob_endpoints: app.allow_loopback_blob_endpoints(),
-            custody_changed,
+impl AppClient {
+    /// Upload an outbound ratchet-tree ciphertext to at most two Blossom endpoints,
+    /// persisting each attempted canonical locator durably before issuing PUT (`Codex` Round 1 #1).
+    ///
+    /// Succeeds once at least one endpoint verifies hash and size and serves the
+    /// canonical extensionless GET URL (`R5`), else returns `AppError::RatchetTreeBlobUploadFailed`.
+    pub(crate) async fn upload_ratchet_tree_blob_to_endpoints(
+        &self,
+        endpoints: &[String],
+        blob: &OutboundRatchetTreeBlob,
+    ) -> Result<Vec<RatchetTreeLocator>, AppError> {
+        let canonical_locators = canonical_blossom_locators(endpoints, &blob.blob_sha256);
+        if canonical_locators.is_empty() {
+            return Err(AppError::RatchetTreeBlobUploadFailed);
+        }
+        let payload = Bytes::copy_from_slice(&blob.ciphertext);
+        let mut locators = Vec::new();
+        for (server, canonical) in endpoints
+            .iter()
+            .take(MAX_RATCHET_TREE_UPLOAD_ENDPOINTS)
+            .filter_map(|server| {
+                RatchetTreeLocator::canonical_blossom_v1(server, &blob.blob_sha256)
+                    .ok()
+                    .map(|loc| (server, loc))
+            })
+        {
+            self.runtime.record_staged_ratchet_tree_attempted_locators(
+                &blob.blob_sha256,
+                std::slice::from_ref(&canonical),
+            )?;
+            match upload_ratchet_tree_blob(
+                server,
+                payload.clone(),
+                &blob.blob_sha256,
+                &blob.upload_secret_key,
+                &self.blossom_http_transport,
+            )
+            .await
+            {
+                Ok(locator) => {
+                    if !locators.contains(&locator) {
+                        locators.push(locator);
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        target: TRACE_TARGET,
+                        method = "upload_ratchet_tree_blob_to_endpoints",
+                        error_kind = err.privacy_safe_kind(),
+                        "Blossom endpoint rejected or failed ratchet_tree upload"
+                    );
+                }
+            }
+        }
+        if locators.is_empty() {
+            Err(AppError::RatchetTreeBlobUploadFailed)
+        } else {
+            Ok(locators)
         }
     }
-}
 
-#[async_trait::async_trait]
-impl RatchetTreeBlobUploader for AppRatchetTreeBlobUploader {
-    fn deployment_upload_endpoints(&self) -> Vec<String> {
-        self.deployment_endpoints.clone()
-    }
-
-    fn upload_endpoint_allowed(&self, raw_endpoint: &str) -> bool {
-        blossom_upload_endpoint_allowed(raw_endpoint, self.allow_loopback_blob_endpoints)
-    }
-
-    async fn upload_blob(
+    /// Resolve up to two usable Blossom upload endpoints from a terminal
+    /// `ReInit` predecessor's settled tombstone (`encrypted-media.v2`
+    /// `blossom-v1` `default_blob_endpoints`, `mdk#4432`). Returns empty if the
+    /// group is not reinitialized or carries no usable Blossom endpoint.
+    pub(crate) fn reinit_predecessor_ratchet_tree_upload_endpoints(
         &self,
-        server: &str,
-        payload: &[u8],
-        blob_sha256: &[u8; 32],
-        upload_secret_key: &[u8; 32],
-    ) -> Result<RatchetTreeLocator, RatchetTreeBlobUploadError> {
-        upload_ratchet_tree_blob(
-            server,
-            Bytes::copy_from_slice(payload),
-            blob_sha256,
-            upload_secret_key,
-            &self.blossom_http_transport,
-        )
-        .await
-        .map_err(|err| RatchetTreeBlobUploadError::new(err.privacy_safe_kind()))
+        old_group_id: &GroupId,
+    ) -> Vec<String> {
+        self.runtime
+            .group_record(old_group_id)
+            .ok()
+            .and_then(|group| group.reinitialized)
+            .map(|tombstone| self.tombstone_ratchet_tree_upload_endpoints(&tombstone))
+            .unwrap_or_default()
     }
 
-    fn note_custody_changed(&self) {
-        self.custody_changed.store(true, Ordering::Release);
+    fn tombstone_ratchet_tree_upload_endpoints(
+        &self,
+        tombstone: &cgka_traits::ReInitTombstone,
+    ) -> Vec<String> {
+        let allow_loopback = self.app.allow_loopback_blob_endpoints();
+        let mut endpoints = Vec::with_capacity(MAX_RATCHET_TREE_UPLOAD_ENDPOINTS);
+        let mut seen = HashSet::new();
+        for base_url in
+            marmot_session::reinit_tombstone_encrypted_media_v2_blossom_endpoints(tombstone)
+        {
+            push_unique_allowed_endpoint(&mut endpoints, &mut seen, &base_url, allow_loopback);
+        }
+        endpoints
     }
-}
 
-impl AppClient {
+    /// Resolve up to two Blossom upload endpoints for an outbound ratchet-tree
+    /// blob: group `default_blob_endpoints` (`blossom-v1`) if present and
+    /// usable (reading from the settled `ReInitTombstone` for terminal
+    /// `ReInit` predecessors whose live MLS state was deleted), otherwise the
+    /// inviter's `new_group_media_endpoints` (`R5`, `mdk#4432`).
+    pub(crate) fn ratchet_tree_upload_endpoints(&self, group_id: Option<&GroupId>) -> Vec<String> {
+        let allow_loopback = self.app.allow_loopback_blob_endpoints();
+        let mut endpoints = Vec::with_capacity(MAX_RATCHET_TREE_UPLOAD_ENDPOINTS);
+        let mut seen = HashSet::new();
+
+        if let Some(group_id) = group_id {
+            if let Ok(group) = self.runtime.group_record(group_id)
+                && let Some(tombstone) = group.reinitialized.as_ref()
+            {
+                endpoints = self.tombstone_ratchet_tree_upload_endpoints(tombstone);
+            } else if let Ok(policy) = self.encrypted_media_policy_for_group(group_id) {
+                let allows_blossom = policy.allowed_locator_kinds.is_empty()
+                    || policy
+                        .allowed_locator_kinds
+                        .iter()
+                        .any(|kind| kind == BLOSSOM_LOCATOR_KIND_V1);
+                if allows_blossom {
+                    for endpoint in policy.default_blob_endpoints {
+                        if endpoint.locator_kind == BLOSSOM_LOCATOR_KIND_V1 {
+                            push_unique_allowed_endpoint(
+                                &mut endpoints,
+                                &mut seen,
+                                &endpoint.base_url,
+                                allow_loopback,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if endpoints.is_empty() {
+            endpoints = deployment_ratchet_tree_upload_endpoints(&self.app);
+        }
+        endpoints
+    }
+
     /// Wake `Job::RatchetTreeCustody` on the worker's next turn.
     pub(crate) fn note_ratchet_tree_custody_changed(&self) {
         self.ratchet_tree_custody_changed

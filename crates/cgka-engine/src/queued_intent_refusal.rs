@@ -61,9 +61,6 @@ pub(crate) enum QueuedIntentRetirement<'a> {
     /// Its commit reached no relay and was given up (mdk#2332). Preparing it
     /// again would send to the same relays.
     NotDelivered,
-    /// Its required out-of-band ratchet-tree Blossom upload exhausted its
-    /// retry budget and no relay explicitly admitted an inline fallback.
-    RatchetTreeBlobUploadFailed,
 }
 
 impl QueuedIntentRetirement<'_> {
@@ -72,7 +69,6 @@ impl QueuedIntentRetirement<'_> {
         match self {
             Self::Refused(error) => error.privacy_safe_kind(),
             Self::NotDelivered => "not_delivered",
-            Self::RatchetTreeBlobUploadFailed => "ratchet_tree_blob_upload_failed",
         }
     }
 }
@@ -235,9 +231,6 @@ impl<S: StorageProvider> Engine<S> {
                         "queued_outbound_intent_refused_on_settled_state"
                     }
                     QueuedIntentRetirement::NotDelivered => "queued_outbound_intent_not_delivered",
-                    QueuedIntentRetirement::RatchetTreeBlobUploadFailed => {
-                        "queued_outbound_intent_ratchet_tree_blob_upload_failed"
-                    }
                 }
                 .to_string(),
             },

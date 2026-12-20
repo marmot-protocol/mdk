@@ -153,9 +153,9 @@ pub use ratchet_tree_reference::{
     RATCHET_TREE_MAX_LOCATOR_VALUE_LEN, RATCHET_TREE_MAX_LOCATORS,
     RATCHET_TREE_MAX_UPLOAD_ENDPOINTS, RATCHET_TREE_MIN_BLOB_SIZE,
     RATCHET_TREE_REFERENCE_CAPABILITY, RATCHET_TREE_REFERENCE_EXTENSION_TYPE,
-    RATCHET_TREE_REFERENCE_FEATURE, RATCHET_TREE_REFERENCE_VERSION, RatchetTreeBlobUploadError,
-    RatchetTreeBlobUploader, RatchetTreeCustodyPolicy, RatchetTreeInviteCustodyRecord,
-    RatchetTreeInviteCustodyState, RatchetTreeLocator, RatchetTreeReference,
+    RATCHET_TREE_REFERENCE_FEATURE, RATCHET_TREE_REFERENCE_VERSION, RatchetTreeCustodyPolicy,
+    RatchetTreeInviteCustodyRecord, RatchetTreeInviteCustodyState, RatchetTreeLocator,
+    RatchetTreeReference,
 };
 pub use storage::{
     CapabilityStorage, CommittedMembers, CommittedRoster, CommittedRosterStorage,

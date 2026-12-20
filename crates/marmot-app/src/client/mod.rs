@@ -119,6 +119,7 @@ pub use ratchet_tree_receive::{
 pub(crate) mod read_state;
 mod receipts;
 pub(crate) mod recovery;
+mod reinit_phase2;
 pub(crate) mod relay_checks;
 mod retention;
 pub(crate) mod sibling_chat_gaps;
@@ -296,7 +297,7 @@ enum FoundingCreateTreeMode {
     Inline,
     Reference {
         endpoints: Vec<String>,
-        inline_explicitly_admitted: bool,
+        inline_fits_relays: bool,
     },
 }
 
@@ -1701,7 +1702,7 @@ pub struct AppClient {
     pub(crate) ratchet_tree_fetch_changed: std::sync::atomic::AtomicBool,
     pub(crate) ratchet_tree_receive: Box<ratchet_tree_receive::RatchetTreeReceiveState>,
     /// An outbound ratchet-tree custody blob or deadline changed (`#3516` PR 5).
-    pub(crate) ratchet_tree_custody_changed: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) ratchet_tree_custody_changed: std::sync::atomic::AtomicBool,
     pub(crate) ratchet_tree_custody_in_flight: HashSet<[u8; 32]>,
     /// Failed locators (plus the unix timestamp recorded) from the most recent
     /// `VerifyAndRepair` attempt on a blob during its bounded quick-retry
@@ -2616,7 +2617,10 @@ impl AppClient {
         if key_package_before.is_none() || key_package_after != key_package_before {
             self.key_package_lifecycle_changed = true;
         }
-        let effects = effects?;
+        let mut effects = effects?;
+        // After session maintenance, so a `ReInit` it settled completes its
+        // Phase 2 in the same pass.
+        boxed(|| self.complete_owed_reinit_phase2(&mut effects)).await;
         boxed(|| self.finish_maintenance_effects(&effects)).await
     }
 
@@ -3739,7 +3743,7 @@ impl AppClient {
         selected_ciphersuite: u16,
         optional_app_components: &[cgka_traits::app_components::AppComponentData],
         siblings: &[cgka_traits::engine::SiblingKeyPackage],
-    ) -> Result<marmot_session::InlineWelcomeDecision, AppError> {
+    ) -> Result<(bool, bool), AppError> {
         let measurement = self.runtime.measure_founding_inline_welcomes(
             request.clone(),
             Some(selected_ciphersuite),
@@ -3750,10 +3754,19 @@ impl AppClient {
         self.runtime
             .warm_size_check_limits_for_group_and_recipients(None, &recipients)
             .await;
-        Ok(self
+        let max_sealed_len = measurement
+            .welcomes
+            .iter()
+            .map(|welcome| self.runtime.sealed_welcome_len(welcome))
+            .max()
+            .unwrap_or(0);
+        let relay_oversized = self
             .runtime
-            .evaluate_inline_welcomes(&recipients, &measurement.welcomes)
-            .await)
+            .welcome_oversized_for_relays(&recipients, &measurement.welcomes)
+            .await
+            .is_some();
+        let exceeds = max_sealed_len > self.inline_welcome_threshold_for(&recipients);
+        Ok((exceeds, !relay_oversized))
     }
 
     fn persist_pre_commit_founding_invite_plan(
@@ -3855,7 +3868,7 @@ impl AppClient {
         deferred_founding_plan: Option<&PendingFoundingInvitePlan>,
         audit_context: AuditEventContext,
     ) -> Result<(marmot_session::CreateGroupEffects, bool), AppError> {
-        let (endpoints, inline_explicitly_admitted) = match tree_mode {
+        let (endpoints, inline_fits_relays) = match tree_mode {
             FoundingCreateTreeMode::Inline => {
                 return self
                     .execute_founding_inline_create_commit(
@@ -3867,8 +3880,8 @@ impl AppClient {
             }
             FoundingCreateTreeMode::Reference {
                 endpoints,
-                inline_explicitly_admitted,
-            } => (endpoints, inline_explicitly_admitted),
+                inline_fits_relays,
+            } => (endpoints, inline_fits_relays),
         };
 
         let preview_sibling_kps: Vec<cgka_traits::engine::SiblingKeyPackage> = spec
@@ -3877,89 +3890,158 @@ impl AppClient {
             .map(|(kp, _)| kp.clone())
             .collect();
         let (_, recipients) = unique_key_package_recipients(&spec.request.members)?;
-        let prepared = match self
+        let prepared = self.runtime.prepare_founding_create_reference(
+            spec.request.clone(),
+            Some(spec.ciphersuite),
+            spec.optional_app_components.clone(),
+            preview_sibling_kps,
+        )?;
+        let blob_sha256 = *prepared.blob_sha256();
+        let blob = self
             .runtime
-            .prepare_and_upload_founding_create_reference(
-                spec.request.clone(),
-                Some(spec.ciphersuite),
-                spec.optional_app_components.clone(),
-                preview_sibling_kps,
-                &recipients,
-                &endpoints,
-            )
-            .await
-            .map_err(AppError::from)
-        {
-            Ok(prepared) => prepared,
-            Err(AppError::RatchetTreeBlobUploadFailed) => {
-                if inline_explicitly_admitted {
-                    return self
-                        .execute_founding_inline_create_commit(
-                            spec,
-                            deferred_founding_plan,
-                            audit_context,
-                        )
-                        .await
-                        .map_err(|error| {
-                            if matches!(error, AppError::EventTooLarge { .. }) {
-                                AppError::RatchetTreeBlobUploadFailed
-                            } else {
-                                error
-                            }
-                        });
-                }
-                return Err(AppError::RatchetTreeBlobUploadFailed);
-            }
-            Err(error) => return Err(error),
-        };
-
-        let pre_persisted_plan_id = match deferred_founding_plan {
-            Some(plan) => {
-                match self.persist_pre_commit_founding_invite_plan(prepared.group_id(), plan) {
-                    Ok(saved) => Some(saved.plan_id),
-                    Err(err) => {
-                        let _ = self.runtime.abort_prepared_founding_create(
-                            prepared,
-                            "founding_invite_plan_persist_failed",
-                        );
-                        self.note_ratchet_tree_custody_changed();
-                        return Err(err);
-                    }
-                }
-            }
-            None => None,
-        };
-        if let Err(err) = self.claim_founding_sibling_key_packages_strict(&spec.preview_siblings) {
-            if let Some(plan_id) = pre_persisted_plan_id.as_deref() {
-                self.delete_pre_commit_founding_invite_plan(plan_id);
-            }
-            let _ = self
+            .outbound_ratchet_tree_blob(&blob_sha256)?
+            .ok_or_else(|| {
+                AppError::from(marmot_session::SessionError::from(EngineError::Backend(
+                    "prepared founding external create missing outbound ratchet_tree blob".into(),
+                )))
+            })?;
+        let candidate_locators =
+            ratchet_tree_custody::canonical_blossom_locators(&endpoints, &blob_sha256);
+        if !candidate_locators.is_empty() {
+            let probe_until = self
                 .runtime
-                .abort_prepared_founding_create(prepared, "sibling_stock_claim_failed");
-            self.note_ratchet_tree_custody_changed();
-            return Err(err);
-        }
-        let has_siblings = !spec.preview_siblings.is_empty();
-        let committed = self
-            .runtime
-            .commit_prepared_founding_create_with_audit_context(
-                prepared,
-                &recipients,
-                audit_context,
-            )
-            .await;
-        let effects = match committed {
-            Ok(effects) => effects,
-            Err(error) => {
-                if let Some(plan_id) = pre_persisted_plan_id.as_deref() {
-                    self.delete_pre_commit_founding_invite_plan(plan_id);
-                }
+                .wall_clock_now()
+                .0
+                .saturating_add(self.runtime.ratchet_tree_custody_policy().retention_secs);
+            let probe_ref = cgka_traits::ratchet_tree_reference::RatchetTreeReference {
+                version: cgka_traits::ratchet_tree_reference::RATCHET_TREE_REFERENCE_VERSION,
+                blob_sha256: blob.blob_sha256,
+                blob_size: blob.blob_size,
+                available_until: probe_until,
+                locators: candidate_locators,
+            };
+            let probed_welcomes: Vec<cgka_traits::OutboundWelcome> = prepared
+                .welcomes()
+                .iter()
+                .cloned()
+                .map(|mut welcome| {
+                    welcome
+                        .metadata
+                        .get_or_insert_with(|| cgka_traits::WelcomeMetadata {
+                            key_package_event_id: cgka_traits::MessageId::new(Vec::new()),
+                            key_package_ref: None,
+                            relays: Vec::new(),
+                            ratchet_tree_reference: None,
+                            pq_wrap: None,
+                        })
+                        .ratchet_tree_reference = Some(probe_ref.clone());
+                    welcome
+                })
+                .collect();
+            if let Some(size_class) = self
+                .runtime
+                .welcome_oversized_for_relays(&recipients, &probed_welcomes)
+                .await
+            {
+                let _ = self
+                    .runtime
+                    .abort_prepared_founding_create(prepared, "welcome_oversized_before_upload");
                 self.note_ratchet_tree_custody_changed();
-                return Err(error.into());
+                return Err(AppError::EventTooLarge {
+                    artifact: cgka_traits::OversizedArtifact::Welcome,
+                    size_class,
+                });
             }
-        };
-        self.note_ratchet_tree_custody_changed();
-        Ok((effects, has_siblings))
+        }
+        match self
+            .upload_ratchet_tree_blob_to_endpoints(&endpoints, &blob)
+            .await
+        {
+            Ok(locators) => {
+                if let Err(err) = self
+                    .runtime
+                    .attach_staged_ratchet_tree_locators(&blob_sha256, &locators)
+                {
+                    let _ = self
+                        .runtime
+                        .abort_prepared_founding_create(prepared, "locator_attach_failed");
+                    self.note_ratchet_tree_custody_changed();
+                    return Err(err.into());
+                }
+                let pre_persisted_plan_id = match deferred_founding_plan {
+                    Some(plan) => match self
+                        .persist_pre_commit_founding_invite_plan(prepared.group_id(), plan)
+                    {
+                        Ok(saved) => Some(saved.plan_id),
+                        Err(err) => {
+                            let _ = self.runtime.abort_prepared_founding_create(
+                                prepared,
+                                "founding_invite_plan_persist_failed",
+                            );
+                            self.note_ratchet_tree_custody_changed();
+                            return Err(err);
+                        }
+                    },
+                    None => None,
+                };
+                if let Err(err) =
+                    self.claim_founding_sibling_key_packages_strict(&spec.preview_siblings)
+                {
+                    if let Some(plan_id) = pre_persisted_plan_id.as_deref() {
+                        self.delete_pre_commit_founding_invite_plan(plan_id);
+                    }
+                    let _ = self
+                        .runtime
+                        .abort_prepared_founding_create(prepared, "sibling_stock_claim_failed");
+                    self.note_ratchet_tree_custody_changed();
+                    return Err(err);
+                }
+                let has_siblings = !spec.preview_siblings.is_empty();
+                let committed = self
+                    .runtime
+                    .commit_prepared_founding_create_with_audit_context(
+                        prepared,
+                        &recipients,
+                        audit_context,
+                    )
+                    .await;
+                let effects = match committed {
+                    Ok(effects) => effects,
+                    Err(error) => {
+                        if let Some(plan_id) = pre_persisted_plan_id.as_deref() {
+                            self.delete_pre_commit_founding_invite_plan(plan_id);
+                        }
+                        self.note_ratchet_tree_custody_changed();
+                        return Err(error.into());
+                    }
+                };
+                self.note_ratchet_tree_custody_changed();
+                Ok((effects, has_siblings))
+            }
+            Err(_) => {
+                let _ = self
+                    .runtime
+                    .abort_prepared_founding_create(prepared, "upload_failed");
+                self.note_ratchet_tree_custody_changed();
+                if inline_fits_relays {
+                    self.execute_founding_inline_create_commit(
+                        spec,
+                        deferred_founding_plan,
+                        audit_context,
+                    )
+                    .await
+                    .map_err(|error| {
+                        if matches!(error, AppError::EventTooLarge { .. }) {
+                            AppError::RatchetTreeBlobUploadFailed
+                        } else {
+                            error
+                        }
+                    })
+                } else {
+                    Err(AppError::RatchetTreeBlobUploadFailed)
+                }
+            }
+        }
     }
 
     async fn execute_founding_create_with_mode(
@@ -3978,7 +4060,7 @@ impl AppClient {
                 .private_key_package_supports_ratchet_tree_reference(&s.key_package)
                 .unwrap_or(false)
         });
-        let full_decision = self
+        let (full_exceeds, full_fits_relays) = self
             .measure_founding_inline_needs_reference(
                 &spec.request,
                 spec.ciphersuite,
@@ -4012,11 +4094,11 @@ impl AppClient {
             }
         }
 
-        let upload_endpoints = self.runtime.ratchet_tree_upload_endpoints(None);
+        let upload_endpoints = self.ratchet_tree_upload_endpoints(None);
         if upload_endpoints.is_empty()
-            || !full_decision.needs_external_tree()
+            || (!full_exceeds && full_fits_relays)
             || capable_members.is_empty()
-            || (!legacy_members.is_empty() && full_decision.inline_fits_known_relays)
+            || (!legacy_members.is_empty() && full_fits_relays)
         {
             let (effects, has_siblings) = self
                 .execute_founding_create_commit(
@@ -4030,10 +4112,10 @@ impl AppClient {
         }
 
         if legacy_members.is_empty() {
-            let tree_mode = if full_decision.needs_external_tree() && all_siblings_capable {
+            let tree_mode = if (full_exceeds || !full_fits_relays) && all_siblings_capable {
                 FoundingCreateTreeMode::Reference {
                     endpoints: upload_endpoints,
-                    inline_explicitly_admitted: full_decision.inline_explicitly_admitted,
+                    inline_fits_relays: full_fits_relays,
                 }
             } else {
                 FoundingCreateTreeMode::Inline
@@ -4069,7 +4151,7 @@ impl AppClient {
         founding_request.members = capable_members;
         founding_request.initial_admins = founding_admins;
 
-        let smaller_decision = self
+        let (smaller_exceeds, smaller_fits_relays) = self
             .measure_founding_inline_needs_reference(
                 &founding_request,
                 spec.ciphersuite,
@@ -4090,10 +4172,10 @@ impl AppClient {
             legacy_kps,
         };
 
-        let tree_mode = if smaller_decision.needs_external_tree() && all_siblings_capable {
+        let tree_mode = if (smaller_exceeds || !smaller_fits_relays) && all_siblings_capable {
             FoundingCreateTreeMode::Reference {
                 endpoints: upload_endpoints,
-                inline_explicitly_admitted: smaller_decision.inline_explicitly_admitted,
+                inline_fits_relays: smaller_fits_relays,
             }
         } else {
             FoundingCreateTreeMode::Inline
@@ -4741,7 +4823,7 @@ impl AppClient {
             let exceeds = if all_capable {
                 self.inline_invite_needs_reference_mode(group_id, &key_packages, &initial_admins)
                     .await?
-                    .needs_external_tree()
+                    .0
             } else {
                 false
             };
