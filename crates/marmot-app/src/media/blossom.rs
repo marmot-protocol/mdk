@@ -1555,10 +1555,10 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
                 )));
             }
         }
-        let too_large = |length| {
+        let too_large = || {
             AttachmentDownloadFailure::SizeLimit(
                 AppError::BlobStore("file download exceeds transfer bound".into()),
-                length,
+                limit,
             )
         };
         let length = response.content_length();
@@ -1567,11 +1567,8 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
         } else {
             length
         };
-        if let Some(excess) = length
-            .filter(|n| *n > limit)
-            .or_else(|| total.filter(|n| *n > limit))
-        {
-            return Err(too_large(excess));
+        if length.is_some_and(|n| n > limit) || total.is_some_and(|n| n > limit) {
+            return Err(too_large());
         }
         let identity =
             etag.zip(total)
@@ -1657,7 +1654,7 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
             len = len
                 .checked_add(chunk.len() as u64)
                 .filter(|length| *length <= limit)
-                .ok_or_else(|| too_large(limit + 1))?;
+                .ok_or_else(too_large)?;
             if total.is_some_and(|total| len > total) {
                 observation.clear(Some(&current)).await?;
                 return Err(AttachmentDownloadFailure::Stop(AppError::BlobStore(

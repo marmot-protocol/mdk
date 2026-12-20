@@ -4310,3 +4310,253 @@ async fn cancelled_policy_mutation_still_broadcasts_revocation_wake() {
         .unwrap();
     runtime.shutdown_and_close().await.unwrap();
 }
+
+/// Regression for mdk#4661: automatic size-cap blocks (`policy.transfer_limit`,
+/// `explicit_request = 0`) project as `PolicyBlocked(SizeLimit)` and promote via
+/// `request_explicit_attachment`, while explicit hard-ceiling size failures
+/// (`MAX_FILE_MEDIA_CIPHERTEXT_BYTES`, `explicit_request = 1`) project as
+/// `Failed` (`policy_block_reason: None`), survive runtime reopen, and refuse
+/// promotion or automatic cap-raise readmission until deliberate `Retry`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_size_cap_vs_explicit_hard_ceiling_status_and_promotion() {
+    use crate::{AttachmentControl, PolicyBlockReason, RuntimeNetworkClass};
+    use storage_sqlite::AttachmentTransferState;
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let config = native_loopback_config();
+    let app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config.clone());
+    let runtime = app.runtime();
+    let client = app.client("alice").await.unwrap();
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+    let group_id = GroupId::new(hex::decode(GROUP).unwrap());
+
+    let (mut auto_ref, _) = crate::media::tests::attachment_worker_fixture(b"auto oversized body");
+    auto_ref.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("http://127.0.0.1:10/{}", auto_ref.ciphertext_sha256),
+    }];
+    auto_ref.media_type = "image/png".into();
+    let (mut hard_ref, _) = crate::media::tests::attachment_worker_fixture(b"hard ceiling body");
+    hard_ref.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("http://127.0.0.1:10/{}", hard_ref.ciphertext_sha256),
+    }];
+    hard_ref.media_type = "video/mp4".into();
+    seed(&storage, &auto_ref, false);
+    let hard_msg_id = "44".repeat(32);
+    let hard_source_id = "55".repeat(32);
+    app_storage
+        .record_app_event(&StoredAppEvent {
+            group_id_hex: GROUP.into(),
+            message_id_hex: hard_msg_id.clone(),
+            source_message_id_hex: Some(hard_source_id.clone()),
+            source_epoch: Some(3),
+            direction: "received".into(),
+            sender: "33".repeat(32),
+            plaintext: String::new(),
+            kind: 9,
+            tags: vec![fixture_tag(&hard_ref)],
+            recorded_at: 10,
+            received_at: 10,
+            origin_commit_id: None,
+            moderation_grant: false,
+        })
+        .unwrap();
+
+    let auto_target = automatic_target();
+    let hard_target = crate::AttachmentLocalTarget {
+        message_id_hex: hard_msg_id.clone(),
+        source_message_id_hex: hard_source_id.clone(),
+        attachment_index: 0,
+    };
+
+    let net_gen = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", net_gen, RuntimeNetworkClass::Unmetered)
+            .await
+            .unwrap()
+    );
+
+    // 1. Automatic demand hits the automatic transfer limit (< 900 MiB).
+    let now = crate::unix_now_seconds();
+    let auto_entry = app_storage
+        .attachment_control_entry(
+            GROUP,
+            &auto_target.message_id_hex,
+            &auto_target.source_message_id_hex,
+            0,
+            now,
+        )
+        .unwrap()
+        .unwrap();
+    let auto_digest = crate::media::media_hash_from_reference(&auto_ref).unwrap();
+    let storage_sqlite::AttachmentDemand::Requested(auto_asset) = app_storage
+        .request_attachment_acquisition(GROUP, &auto_entry, auto_digest, now)
+        .unwrap()
+    else {
+        panic!("expected automatic demand");
+    };
+    let auto_job = app_storage
+        .claim_attachment_acquisition(&auto_asset, now, now + 60)
+        .unwrap()
+        .unwrap();
+    complete_acquired(
+        &client,
+        &auto_job,
+        Err(AttachmentDownloadFailure::SizeLimit(
+            AppError::BlobStore("download exceeds size limit".into()),
+            64 * 1024 * 1024,
+        )),
+    )
+    .unwrap();
+
+    // 2. Explicit demand hits the 900 MiB hard ceiling.
+    let hard_asset = runtime
+        .request_explicit_attachment("alice", &group_id, hard_target.clone())
+        .await
+        .unwrap()
+        .expect("explicit hard-ceiling demand");
+    let claim_now = crate::unix_now_seconds();
+    let hard_job = app_storage
+        .claim_attachment_acquisition(&hard_asset, claim_now, claim_now + 60)
+        .unwrap()
+        .unwrap();
+    complete_acquired(
+        &client,
+        &hard_job,
+        Err(AttachmentDownloadFailure::SizeLimit(
+            AppError::BlobStore("file download exceeds transfer bound".into()),
+            crate::MAX_FILE_MEDIA_CIPHERTEXT_BYTES,
+        )),
+    )
+    .unwrap();
+
+    let snap = runtime
+        .attachment_transfer_snapshot(
+            "alice",
+            &group_id,
+            vec![auto_target.clone(), hard_target.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        snap[0].as_ref().unwrap().state,
+        AttachmentTransferState::PolicyBlocked
+    );
+    assert_eq!(
+        snap[0].as_ref().unwrap().policy_block_reason,
+        Some(PolicyBlockReason::SizeLimit)
+    );
+    assert_eq!(
+        snap[1].as_ref().unwrap().state,
+        AttachmentTransferState::Failed
+    );
+    assert_eq!(snap[1].as_ref().unwrap().policy_block_reason, None);
+
+    // Reopen runtime to verify both persisted states survive restart.
+    drop(client);
+    drop(storage);
+    runtime.shutdown_and_close().await.unwrap();
+
+    let reopened_app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config);
+    let reopened = reopened_app.runtime();
+    let reopened_gen = reopened.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        reopened
+            .set_runtime_network_class("alice", reopened_gen, RuntimeNetworkClass::Unmetered)
+            .await
+            .unwrap()
+    );
+    let reopened_snap = reopened
+        .attachment_transfer_snapshot(
+            "alice",
+            &group_id,
+            vec![auto_target.clone(), hard_target.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened_snap[0].as_ref().unwrap().state,
+        AttachmentTransferState::PolicyBlocked
+    );
+    assert_eq!(
+        reopened_snap[0].as_ref().unwrap().policy_block_reason,
+        Some(PolicyBlockReason::SizeLimit)
+    );
+    assert_eq!(
+        reopened_snap[1].as_ref().unwrap().state,
+        AttachmentTransferState::Failed
+    );
+    assert_eq!(reopened_snap[1].as_ref().unwrap().policy_block_reason, None);
+
+    // Explicit tap promotes the automatic size-cap row, but refuses to restart the
+    // explicit hard-ceiling failure.
+    assert!(
+        reopened
+            .request_explicit_attachment("alice", &group_id, auto_target.clone())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let hard_ref_after = reopened
+        .request_explicit_attachment("alice", &group_id, hard_target.clone())
+        .await
+        .unwrap()
+        .expect("existing ref returned without restarting failed row");
+    let after_tap = reopened
+        .attachment_transfer_snapshot(
+            "alice",
+            &group_id,
+            vec![auto_target.clone(), hard_target.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_tap[0].as_ref().unwrap().state,
+        AttachmentTransferState::Queued
+    );
+    assert_eq!(after_tap[0].as_ref().unwrap().policy_block_reason, None);
+    assert_eq!(
+        after_tap[1].as_ref().unwrap().state,
+        AttachmentTransferState::Failed
+    );
+    assert_eq!(after_tap[1].as_ref().unwrap().policy_block_reason, None);
+
+    // Raising the automatic transfer cap must not readmit the explicit hard-ceiling failure.
+    let mut policy = reopened.attachment_download_policy("alice").await.unwrap();
+    policy.transfer_limit = 128 * 1024 * 1024;
+    reopened
+        .set_attachment_download_policy("alice", policy)
+        .await
+        .unwrap();
+    let after_cap = reopened
+        .attachment_transfer_snapshot("alice", &group_id, vec![hard_target.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        after_cap[0].as_ref().unwrap().state,
+        AttachmentTransferState::Failed
+    );
+
+    // Deliberate Retry still requeues the hard-ceiling failure.
+    assert!(
+        reopened
+            .control_attachment("alice", hard_ref_after, AttachmentControl::Retry)
+            .await
+            .unwrap()
+    );
+    let after_retry = reopened
+        .attachment_transfer_snapshot("alice", &group_id, vec![hard_target])
+        .await
+        .unwrap();
+    assert_eq!(
+        after_retry[0].as_ref().unwrap().state,
+        AttachmentTransferState::Queued
+    );
+    reopened.shutdown_and_close().await.unwrap();
+}

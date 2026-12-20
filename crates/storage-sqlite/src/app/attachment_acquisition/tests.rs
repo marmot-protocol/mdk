@@ -2313,7 +2313,7 @@ fn attachment_preparation_deferral_backs_off_then_fails_until_explicit_retry() {
 }
 
 #[test]
-fn automatic_transport_budget_counts_each_attempt_and_keeps_size_cause_visible() {
+fn automatic_transport_budget_counts_each_attempt_and_projects_retry_exhausted_when_spent() {
     let (_store, app, asset) = requested_automatically("one");
     let job = claim(&app, &asset, 12, 100);
     for _ in 0..64 {
@@ -2321,7 +2321,7 @@ fn automatic_transport_budget_counts_each_attempt_and_keeps_size_cause_visible()
     }
     assert!(!app.begin_attachment_network_attempt(&job, 12).unwrap());
     app.block_attachment_size_policy(&job, 64, 12).unwrap();
-    assert_transfer(&app, "one", true, AttachmentTransferState::PolicyBlocked);
+    assert_transfer(&app, "one", true, AttachmentTransferState::RetryExhausted);
     app.set_attachment_download_policy(&policy(true, 128), 13)
         .unwrap();
     assert_no_claim(&app, &asset, 14, 100);

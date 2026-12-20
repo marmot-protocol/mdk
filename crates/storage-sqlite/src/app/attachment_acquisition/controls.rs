@@ -553,9 +553,14 @@ impl SqliteAppStorage {
             drop(conn);
             self.pause_automatic_attachments(now)?;
             let conn = self.lock()?;
-            conn.execute("UPDATE attachment_acquisition SET state=0,due=?1,size_blocked_max=NULL,storage_blocked_headroom=NULL
-                WHERE cancelled=0 AND state=4 AND size_blocked_max IS NOT NULL AND size_blocked_max<?2",
-                params![u64_to_i64(now)?,u64_to_i64(policy.transfer_limit)?]).storage()?;
+            conn.execute(
+                "UPDATE attachment_acquisition SET state=0,due=max(?1,retry_not_before),size_blocked_max=NULL,permission_paused=0,untrusted_host_blocked=0
+                WHERE cancelled=0 AND explicit_request=0 AND body_completed=0 AND storage_blocked_headroom IS NULL
+                AND state=4 AND size_blocked_max IS NOT NULL AND size_blocked_max>=0 AND size_blocked_max<?2
+                AND (automatic_history=0 OR (acquisition_attempts<4 AND network_attempts<64))",
+                params![u64_to_i64(now)?, u64_to_i64(policy.transfer_limit)?],
+            )
+            .storage()?;
             Ok(())
         })
     }
@@ -575,9 +580,11 @@ impl SqliteAppStorage {
     }
 
     /// Upgrade live demand without resetting retry budgets, backoff or an active
-    /// lease. Only permission-paused work may be readmitted, at its existing
-    /// backoff deadline. Cancellation, removal, completed bodies and exhausted
-    /// budgets require a deliberate recovery action instead.
+    /// lease. Permission-paused work, automatic untrusted-host blocks and
+    /// automatic size-cap blocks (below `MAX_RETAINED_FILE_ATTACHMENT_BYTES`)
+    /// may be readmitted, at their existing backoff deadline. Hard-ceiling size
+    /// failures, storage blocks, cancellation, removal, completed bodies and
+    /// exhausted budgets require a deliberate recovery action instead.
     pub fn promote_attachment_demand(
         &self,
         reference: &AttachmentAssetRef,
@@ -592,12 +599,19 @@ impl SqliteAppStorage {
                 .execute(
                     &format!(
                         "UPDATE attachment_acquisition AS q SET
-                    explicit_request=1,priority_at=?2,keep_from=?2,permission_paused=0,untrusted_host_blocked=0,
-                    state=CASE WHEN state=5 OR (state=4 AND untrusted_host_blocked=1) THEN 0 ELSE state END,
-                    due=CASE WHEN state=5 OR (state=4 AND untrusted_host_blocked=1) THEN max(?2,retry_not_before) ELSE due END
+                    explicit_request=1,priority_at=?2,keep_from=?2,permission_paused=0,untrusted_host_blocked=0,size_blocked_max=NULL,
+                    state=CASE WHEN state IN (4,5) THEN 0 ELSE state END,
+                    due=CASE WHEN state IN (4,5) THEN max(?2,retry_not_before) ELSE due END
                     WHERE token=?1 AND explicit_request=0 AND cancelled=0
-                    AND (state IN (0,1,2) OR (state=5 AND permission_paused=1) OR (state=4 AND untrusted_host_blocked=1))
-                    AND body_completed=0 AND size_blocked_max IS NULL
+                    AND (
+                        (state IN (0,1,2) AND size_blocked_max IS NULL)
+                        OR (state=5 AND permission_paused=1 AND size_blocked_max IS NULL)
+                        OR (state=4 AND storage_blocked_headroom IS NULL AND (
+                            (untrusted_host_blocked=1 AND size_blocked_max IS NULL)
+                            OR (size_blocked_max IS NOT NULL AND size_blocked_max>=0 AND size_blocked_max<?3)
+                        ))
+                    )
+                    AND body_completed=0
                     AND (state=1 OR automatic_history=0 OR (acquisition_attempts<4 AND network_attempts<64))
                     AND {SOURCE_MATCH} AND {ACCEPTED}
                     AND (expires_at IS NULL OR expires_at>?2)
@@ -605,7 +619,11 @@ impl SqliteAppStorage {
                         WHERE r.group_id_hex=q.group_id_hex AND r.message_id_hex=q.message_id_hex
                         AND r.attachment_index=q.attachment_index)"
                     ),
-                    params![reference.token, u64_to_i64(now)?],
+                    params![
+                        reference.token,
+                        u64_to_i64(now)?,
+                        MAX_RETAINED_FILE_ATTACHMENT_BYTES as i64
+                    ],
                 )
                 .storage()?
                 == 1)
@@ -780,26 +798,130 @@ impl SqliteAppStorage {
         partial::valid_attempt(&conn, job, now)
     }
 
+    /// Settle a live acquisition attempt that exceeded its transfer size bound
+    /// `max` (clamped at [`MAX_RETAINED_FILE_ATTACHMENT_BYTES`]).
+    ///
+    /// Requeues at `max(now, retry_not_before)` when `body_completed = 0` and
+    /// retry budget remains (after refunding a policy-paused
+    /// `permission_paused = 1` claim on an automatic mid-flight cap raise) and
+    /// either the row was promoted to an explicit request mid-flight (with
+    /// `max < MAX_RETAINED_FILE_ATTACHMENT_BYTES`) or an automatic row already
+    /// has a persisted `transfer_limit` raised above `max`; otherwise parks the
+    /// row in state 4 (`due = NULL`).
     pub fn block_attachment_size_policy(
         &self,
         job: &AttachmentAcquisition,
         max: u64,
         now: u64,
     ) -> StorageResult<()> {
-        let conn = self.lock()?;
-        if !matches_store(&conn, &job.reference)? {
-            return Ok(());
-        }
-        conn.execute(
-            "UPDATE attachment_acquisition SET
-            state=CASE WHEN explicit_request=1 AND ?3<?5 THEN 0 ELSE 4 END,
-            due=CASE WHEN explicit_request=1 AND ?3<?5 THEN ?4 ELSE NULL END,
-            attempt=NULL,size_blocked_max=CASE WHEN explicit_request=1 AND ?3<?5 THEN NULL ELSE ?3 END
-            WHERE token=?1 AND state=1 AND attempt=?2",
-            params![job.reference.token, job.attempt, u64_to_i64(max)?,u64_to_i64(now)?, MAX_RETAINED_FILE_ATTACHMENT_BYTES as i64],
-        )
-        .storage()?;
-        Ok(())
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            if !matches_store(&conn, &job.reference)? {
+                return Ok(());
+            }
+            let Some((
+                explicit_request,
+                automatic_history,
+                permission_paused,
+                body_completed,
+                acquisition_attempts,
+                network_attempts,
+            )) = conn
+                .query_row(
+                    "SELECT explicit_request,automatic_history,permission_paused,body_completed,acquisition_attempts,network_attempts
+                     FROM attachment_acquisition WHERE token=?1 AND state=1 AND attempt=?2",
+                    params![job.reference.token, job.attempt],
+                    |r| {
+                        Ok((
+                            r.get::<_, bool>(0)?,
+                            r.get::<_, bool>(1)?,
+                            r.get::<_, bool>(2)?,
+                            r.get::<_, bool>(3)?,
+                            nonnegative(r, 4)?,
+                            nonnegative(r, 5)?,
+                        ))
+                    },
+                )
+                .optional()
+                .storage()?
+            else {
+                return Ok(());
+            };
+            let recorded_max = max.min(MAX_RETAINED_FILE_ATTACHMENT_BYTES);
+            let current_transfer_limit: Option<i64> = conn
+                .query_row(
+                    "SELECT transfer_limit FROM attachment_download_policy WHERE id=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .storage()?;
+            let automatic_cap_raised = current_transfer_limit
+                .is_some_and(|limit| u64::try_from(limit).is_ok_and(|limit| recorded_max < limit));
+            let refund_claim = !explicit_request
+                && automatic_cap_raised
+                && permission_paused
+                && !body_completed
+                && automatic_history
+                && network_attempts < 64
+                && acquisition_attempts.saturating_sub(1) < 4;
+            let effective_acquisitions = if refund_claim {
+                acquisition_attempts.saturating_sub(1)
+            } else {
+                acquisition_attempts
+            };
+            let budget_remains =
+                !automatic_history || (effective_acquisitions < 4 && network_attempts < 64);
+            let requeue = !body_completed
+                && budget_remains
+                && ((explicit_request && recorded_max < MAX_RETAINED_FILE_ATTACHMENT_BYTES)
+                    || (!explicit_request && automatic_cap_raised));
+            if requeue {
+                conn.execute(
+                    "UPDATE attachment_acquisition SET
+                    acquisition_attempts=?3,
+                    state=0,
+                    due=max(?4,retry_not_before),
+                    attempt=NULL,
+                    permission_paused=0,
+                    untrusted_host_blocked=0,
+                    size_blocked_max=NULL
+                    WHERE token=?1 AND state=1 AND attempt=?2",
+                    params![
+                        job.reference.token,
+                        job.attempt,
+                        u64_to_i64(effective_acquisitions)?,
+                        u64_to_i64(now)?,
+                    ],
+                )
+                .storage()?;
+            } else {
+                // An explicit-promoted row hitting a sub-ceiling automatic cap
+                // only lands here when its budget is spent or body is completed;
+                // leave size_blocked_max NULL so projection stays RetryExhausted
+                // or CompletedUnretained rather than hard-ceiling Failed.
+                let park_size_blocked_max = if explicit_request
+                    && recorded_max < MAX_RETAINED_FILE_ATTACHMENT_BYTES
+                {
+                    None
+                } else {
+                    Some(u64_to_i64(recorded_max)?)
+                };
+                conn.execute(
+                    "UPDATE attachment_acquisition SET
+                    state=4,
+                    due=NULL,
+                    attempt=NULL,
+                    permission_paused=0,
+                    untrusted_host_blocked=0,
+                    size_blocked_max=?3
+                    WHERE token=?1 AND state=1 AND attempt=?2",
+                    params![job.reference.token, job.attempt, park_size_blocked_max],
+                )
+                .storage()?;
+            }
+            Ok(())
+        })
     }
 
     /// Park an automatic attachment whose blob was not found on any trusted
@@ -1204,7 +1326,15 @@ fn transfer_status_with_sender(
                 let stored_state = r.get::<_,u8>(1)?;
                 let cancelled = r.get::<_,bool>(2)?;
                 let explicit = r.get::<_,bool>(3)?;
-                let size_blocked = r.get::<_,Option<i64>>(4)?.is_some();
+                let size_blocked_max = r.get::<_,Option<i64>>(4)?;
+                let automatic_size_blocked = stored_state == 4
+                    && !explicit
+                    && size_blocked_max.is_some_and(|max| {
+                        u64::try_from(max)
+                            .is_ok_and(|max| max < MAX_RETAINED_FILE_ATTACHMENT_BYTES)
+                    });
+                let hard_size_blocked =
+                    stored_state == 4 && size_blocked_max.is_some() && !automatic_size_blocked;
                 let storage_blocked = r.get::<_,Option<i64>>(16)?.is_some();
                 let untrusted_host_blocked = r.get::<_,bool>(17)?;
                 let phase = r.get::<_,u8>(8)?;
@@ -1214,9 +1344,10 @@ fn transfer_status_with_sender(
                     _ if cancelled => AttachmentTransferState::Cancelled,
                     4 if storage_blocked => AttachmentTransferState::StorageBlocked,
                     _ if r.get::<_,bool>(14)? && r.get::<_,bool>(10)? && stored_state!=1 => AttachmentTransferState::CompletedUnretained,
-                    _ if size_blocked => AttachmentTransferState::PolicyBlocked,
-                    _ if untrusted_host_blocked => AttachmentTransferState::PolicyBlocked,
+                    4 if hard_size_blocked => AttachmentTransferState::Failed,
                     _ if r.get::<_,bool>(14)? && (nonnegative(r,11)? >= 64 || nonnegative(r,13)? >= 4) && stored_state!=1 => AttachmentTransferState::RetryExhausted,
+                    4 if automatic_size_blocked => AttachmentTransferState::PolicyBlocked,
+                    _ if untrusted_host_blocked => AttachmentTransferState::PolicyBlocked,
                     _ if r.get::<_,bool>(15)? && !r.get::<_,bool>(10)? => AttachmentTransferState::Paused,
                     4 => AttachmentTransferState::Failed,
                     _ if !automatic && !explicit => AttachmentTransferState::Paused,
@@ -1232,7 +1363,7 @@ fn transfer_status_with_sender(
                     _ => AttachmentTransferState::Failed,
                 };
                 let policy_block_reason = if state == AttachmentTransferState::PolicyBlocked {
-                    Some(if size_blocked {
+                    Some(if automatic_size_blocked {
                         crate::PolicyBlockReason::SizeLimit
                     } else {
                         crate::PolicyBlockReason::UntrustedHost
