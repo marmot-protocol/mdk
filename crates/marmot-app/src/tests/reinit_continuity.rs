@@ -12,6 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::invite_plans::{create_solo_group, deliver_new};
 use super::*;
 use crate::media::{EncryptedMediaVersion, MediaAttachmentReference, MediaLocator};
 use crate::messages::AppMessageIntent;
@@ -23,6 +24,28 @@ use cgka_traits::types::{EpochId, GroupId, MemberId};
 use storage_sqlite::TimelinePagination;
 
 const RELAY: &str = "wss://relay.example";
+
+fn continuity_app() -> (tempfile::TempDir, MarmotApp, AccountSummary) {
+    let dir = tempfile::tempdir().unwrap();
+    let account = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(dir.path(), RELAY)
+        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    (dir, app, account)
+}
+
+fn overflow_events(runtime: &MarmotAppRuntime, account: &AccountSummary, prefix: &str) {
+    for i in 0..1200 {
+        let _ = runtime.events.send(MarmotAppEvent::AccountError(
+            crate::runtime::RuntimeAccountError {
+                account_id_hex: account.account_id_hex.clone(),
+                account_label: account.label.clone(),
+                message: format!("{prefix}-{i}"),
+            },
+        ));
+    }
+}
 
 fn hex_of(group_id: &GroupId) -> String {
     hex::encode(group_id.as_slice())
@@ -192,12 +215,7 @@ async fn reinit_continuity_stitches_multihop_timeline_state_legacy_resolution_an
     let (g1, m1, m2, m3) = {
         let app = open_app();
         let mut client = app.client("alice").await.unwrap();
-        let g1 = client
-            .create_group("Upgrading Chat", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("G1");
+        let g1 = create_solo_group(&mut client, "Upgrading Chat").await;
         let m1 = send_distinct_second_text(&mut client, &g1, "hop1-first", &mut last_sec).await;
         let m2 = send_distinct_second_text(&mut client, &g1, "hop1-deleted", &mut last_sec).await;
         let m3 = send_distinct_second_text(&mut client, &g1, "hop1-third", &mut last_sec).await;
@@ -279,12 +297,7 @@ async fn reinit_continuity_stitches_multihop_timeline_state_legacy_resolution_an
     let (g2_hex, g3, g3_hex, m4, m5, m6_via_legacy) = {
         let app = open_app();
         let mut client = app.client("alice").await.unwrap();
-        let g2 = client
-            .create_group("Upgrading Chat", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("G2");
+        let g2 = create_solo_group(&mut client, "Upgrading Chat").await;
         let g2_hex = hex_of(&g2);
         let updates_1_2 = record_and_stitch_reinit(&mut client, &g1, &g2, 0x0020);
         assert!(updates_1_2.iter().any(|u| {
@@ -324,12 +337,7 @@ async fn reinit_continuity_stitches_multihop_timeline_state_legacy_resolution_an
         app.set_chat_manually_unread("alice", &g2_hex, true)
             .unwrap();
 
-        let g3 = client
-            .create_group("Upgrading Chat", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("G3");
+        let g3 = create_solo_group(&mut client, "Upgrading Chat").await;
         let g3_hex = hex_of(&g3);
         record_and_stitch_reinit(&mut client, &g2, &g3, 0x0021);
         let carried_g3 = app.chat_list_row("alice", &g3_hex).unwrap().unwrap();
@@ -698,26 +706,11 @@ async fn reinit_continuity_stitches_multihop_timeline_state_legacy_resolution_an
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reinit_published_group_reads_stay_responsive_while_sqlite_connection_is_held() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_dir, app, _) = continuity_app();
     let (g1, _g2, g2_hex) = {
         let mut client = app.client("alice").await.unwrap();
-        let g1 = client
-            .create_group("Locked DB Published Reads", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("G1");
-        let g2 = client
-            .create_group("Locked DB Published Reads", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("G2");
+        let g1 = create_solo_group(&mut client, "Locked DB Published Reads").await;
+        let g2 = create_solo_group(&mut client, "Locked DB Published Reads").await;
         let updates = record_and_stitch_reinit(&mut client, &g1, &g2, 0x0020);
         assert!(!updates.is_empty());
         let g2_hex = hex_of(&g2);
@@ -799,26 +792,11 @@ async fn reinit_published_group_reads_stay_responsive_while_sqlite_connection_is
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reinit_live_conversation_window_orders_stitched_epochs_and_retroactive_prepend() {
-    let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_dir, app, account) = continuity_app();
     let (g1, g2, g1_hex, g2_hex) = {
         let mut client = app.client("alice").await.unwrap();
-        let g1 = client
-            .create_group("Epoch Reset Window", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("G1");
-        let g2 = client
-            .create_group("Epoch Reset Window", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("G2");
+        let g1 = create_solo_group(&mut client, "Epoch Reset Window").await;
+        let g2 = create_solo_group(&mut client, "Epoch Reset Window").await;
         let g1_hex = hex_of(&g1);
         let g2_hex = hex_of(&g2);
         // Advance G1's epoch above the epoch 5/6 messages injected below so the
@@ -1075,20 +1053,10 @@ async fn reinit_live_conversation_window_orders_stitched_epochs_and_retroactive_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reinit_premature_protocol_edge_keeps_live_predecessor_healthy() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (dir, app, _) = continuity_app();
     let g1 = {
         let mut client = app.client("alice").await.unwrap();
-        let g1 = client
-            .create_group("Premature Protocol Edge", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("G1");
+        let g1 = create_solo_group(&mut client, "Premature Protocol Edge").await;
         let g2_unprojected = GroupId::new(vec![0x77; 16]);
         let storage = app.account_storage("alice").unwrap();
         storage
@@ -1153,18 +1121,8 @@ async fn reinit_premature_protocol_edge_keeps_live_predecessor_healthy() {
                 .is_empty()
         );
 
-        let a1 = client
-            .create_group("Partial Chain", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("A1");
-        let a2 = client
-            .create_group("Partial Chain", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("A2");
+        let a1 = create_solo_group(&mut client, "Partial Chain").await;
+        let a2 = create_solo_group(&mut client, "Partial Chain").await;
         let updates = record_and_stitch_reinit(&mut client, &a1, &a2, 0x0020);
         assert!(!updates.is_empty());
         let a3_unprojected = GroupId::new(vec![0x88; 16]);
@@ -1211,22 +1169,12 @@ async fn reinit_premature_protocol_edge_keeps_live_predecessor_healthy() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reinit_stale_local_submission_rejected_and_cross_hop_actions_route_via_head() {
-    let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_dir, app, account) = continuity_app();
     let runtime = MarmotAppRuntime::new(app.clone());
 
     let (g1, g1_hex, m1, pending_sub, failed_id) = {
         let mut client = app.client("alice").await.unwrap();
-        let g1 = client
-            .create_group("Cross Hop Actions", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("G1");
+        let g1 = create_solo_group(&mut client, "Cross Hop Actions").await;
         let g1_hex = hex_of(&g1);
         let m1 = send_text_msg(&mut client, &g1, "anchor on g1").await;
 
@@ -1296,12 +1244,7 @@ async fn reinit_stale_local_submission_rejected_and_cross_hop_actions_route_via_
 
     let (mut client, g2, g2_hex, stitched_updates) = {
         let mut client = app.client("alice").await.unwrap();
-        let g2 = client
-            .create_group("Cross Hop Actions", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("G2");
+        let g2 = create_solo_group(&mut client, "Cross Hop Actions").await;
         let g2_hex = hex_of(&g2);
         let stitched_updates = record_and_stitch_reinit(&mut client, &g1, &g2, 0x0020);
         (client, g2, g2_hex, stitched_updates)
@@ -1442,23 +1385,10 @@ async fn reinit_stale_local_submission_rejected_and_cross_hop_actions_route_via_
 /// not name, so the replay must be found before the revision is checked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reinit_draft_send_retried_after_a_stitch_returns_the_stored_acceptance() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_dir, app, _) = continuity_app();
     let mut client = app.client("alice").await.unwrap();
-    let mut create = async |name| {
-        client
-            .create_group(name, &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members")
-    };
-    let g1 = create("Draft Retry").await;
-    let g2 = create("Draft Retry").await;
+    let g1 = create_solo_group(&mut client, "Draft Retry").await;
+    let g2 = create_solo_group(&mut client, "Draft Retry").await;
     app.save_message_draft("alice", &hex_of(&g1), "sent from g1", None, Vec::new())
         .unwrap();
     let revision = app
@@ -1488,21 +1418,8 @@ async fn reinit_draft_send_retried_after_a_stitch_returns_the_stored_acceptance(
 /// still hear `ArchiveChanged` for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_archive_whose_caller_stops_waiting_still_notifies_hosts() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let group = app
-        .client("alice")
-        .await
-        .unwrap()
-        .create_group("Archive", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_dir, app, _) = continuity_app();
+    let group = create_solo_group(&mut app.client("alice").await.unwrap(), "Archive").await;
     let group_hex = hex_of(&group);
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
@@ -1549,19 +1466,9 @@ async fn an_archive_whose_caller_stops_waiting_still_notifies_hosts() {
 async fn reinit_failed_send_discard_waits_on_the_hop_the_send_was_made_in() {
     use cgka_traits::storage::{OutboundIntentStorage, QueuedOutboundIntent};
 
-    let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_dir, app, account) = continuity_app();
     let mut client = app.client("alice").await.unwrap();
-    let g1 = client
-        .create_group("Failed Send Discard", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("G1");
+    let g1 = create_solo_group(&mut client, "Failed Send Discard").await;
     let g1_hex = hex_of(&g1);
     let failed = "44".repeat(32);
     app.record_account_app_event(
@@ -1606,12 +1513,7 @@ async fn reinit_failed_send_discard_waits_on_the_hop_the_send_was_made_in() {
             reissue_attempts: 0,
         })
         .unwrap();
-    let g2 = client
-        .create_group("Failed Send Discard", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("G2");
+    let g2 = create_solo_group(&mut client, "Failed Send Discard").await;
     record_and_stitch_reinit(&mut client, &g1, &g2, 0x0020);
 
     let refused = client
@@ -1630,35 +1532,15 @@ async fn reinit_failed_send_discard_waits_on_the_hop_the_send_was_made_in() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reinit_multihop_stitch_syncs_client_archive_mirror_across_saves() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_dir, app, _) = continuity_app();
 
     // Late multi-hop predecessor stitch (A1 -> A2 stitched after A2 -> A3) carries
     // archive onto terminal head A3 AND syncs A3's `client.state.groups` mirror across saves.
     let mut client = app.client("alice").await.unwrap();
-    let a1 = client
-        .create_group("Archived Late Pred", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("A1");
+    let a1 = create_solo_group(&mut client, "Archived Late Pred").await;
     client.set_group_archived(&a1, true).unwrap();
-    let a2 = client
-        .create_group("Mid Hop", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("A2");
-    let a3 = client
-        .create_group("Terminal Head", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("A3");
+    let a2 = create_solo_group(&mut client, "Mid Hop").await;
+    let a3 = create_solo_group(&mut client, "Terminal Head").await;
     let a1_hex = hex_of(&a1);
     let a2_hex = hex_of(&a2);
     let a3_hex = hex_of(&a3);
@@ -1689,25 +1571,10 @@ async fn reinit_multihop_stitch_syncs_client_archive_mirror_across_saves() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reinit_late_stitch_winning_unarchive_syncs_client_mirror_across_saves() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_dir, app, _) = continuity_app();
     let mut client = app.client("alice").await.unwrap();
-    let pred = client
-        .create_group("Unarchived Pred", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("pred");
-    let head = client
-        .create_group("Archived Head", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("head");
+    let pred = create_solo_group(&mut client, "Unarchived Pred").await;
+    let head = create_solo_group(&mut client, "Archived Head").await;
     client.set_group_archived(&head, true).unwrap();
     let (pred_hex, head_hex) = (hex_of(&pred), hex_of(&head));
 
@@ -1746,29 +1613,14 @@ async fn reinit_late_stitch_winning_unarchive_syncs_client_mirror_across_saves()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reinit_forget_respects_unstitched_protocol_lineage_guards() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_dir, app, _) = continuity_app();
     let mut client = app.client("alice").await.unwrap();
 
     // Part 1 (codex #1): Wiping G1 locally while G1 -> G2 is unstitched leaves the
     // protocol lineage guard in `cgka_group_reinit_lineage`. Forgetting G2 must NOT
     // traverse backward across that unstitched edge or forget G1.
-    let g1 = client
-        .create_group("Wiped Predecessor", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("G1");
-    let g2 = client
-        .create_group("Unstitched Successor", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("G2");
+    let g1 = create_solo_group(&mut client, "Wiped Predecessor").await;
+    let g2 = create_solo_group(&mut client, "Unstitched Successor").await;
     let storage = app.account_storage("alice").unwrap();
     let g1_epoch = storage.get_group(&g1).unwrap().epoch;
     storage
@@ -1808,12 +1660,7 @@ async fn reinit_forget_respects_unstitched_protocol_lineage_guards() {
     // Part 2 (claude #4): Forgetting terminal G3 while G4 Welcome is still in flight
     // (unstitched protocol edge G3 -> G4) must forget G3 without setting a reset cutoff
     // on G4.
-    let g3 = client
-        .create_group("Terminal Predecessor", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("G3");
+    let g3 = create_solo_group(&mut client, "Terminal Predecessor").await;
     let g4_unjoined = GroupId::new(vec![0x9a; 16]);
     storage
         .record_group_reinit_lineage(&GroupReInitLineageEdge {
@@ -1842,20 +1689,10 @@ async fn reinit_forget_respects_unstitched_protocol_lineage_guards() {
 // Single-threaded runtime keeps the 1200-event burst deterministic so the subscriber hits RecvError::Lagged before draining.
 #[tokio::test(flavor = "current_thread")]
 async fn reinit_chats_subscription_lag_emits_superseded_predecessor_tombstone() {
-    let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_dir, app, account) = continuity_app();
     let (g1, g1_hex) = {
         let mut client = app.client("alice").await.unwrap();
-        let g1 = client
-            .create_group("Chats Lag Stitch", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("G1");
+        let g1 = create_solo_group(&mut client, "Chats Lag Stitch").await;
         let g1_hex = hex_of(&g1);
         (g1, g1_hex)
     };
@@ -1873,12 +1710,7 @@ async fn reinit_chats_subscription_lag_emits_superseded_predecessor_tombstone() 
 
     let g2_hex = {
         let mut client = app.client("alice").await.unwrap();
-        let g2 = client
-            .create_group("Chats Lag Stitch", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("G2");
+        let g2 = create_solo_group(&mut client, "Chats Lag Stitch").await;
         let g2_hex = hex_of(&g2);
         let updates = record_and_stitch_reinit(&mut client, &g1, &g2, 0x0020);
         assert!(!updates.is_empty());
@@ -1887,15 +1719,7 @@ async fn reinit_chats_subscription_lag_emits_superseded_predecessor_tombstone() 
 
     // Overflow `runtime.events` (capacity 1024) synchronously on current_thread so
     // `chats_sub` deterministically enters `RecvError::Lagged`.
-    for i in 0..1200 {
-        let _ = runtime.events.send(MarmotAppEvent::AccountError(
-            crate::runtime::RuntimeAccountError {
-                account_id_hex: account.account_id_hex.clone(),
-                account_label: account.label.clone(),
-                message: format!("lag-{i}"),
-            },
-        ));
-    }
+    overflow_events(&runtime, &account, "lag");
 
     let mut saw_g1_tombstone = false;
     let mut saw_g2 = false;
@@ -1930,26 +1754,11 @@ async fn reinit_chats_subscription_lag_emits_superseded_predecessor_tombstone() 
 // Single-threaded runtime keeps the 1200-event burst deterministic so the subscriber hits RecvError::Lagged before draining.
 #[tokio::test(flavor = "current_thread")]
 async fn reinit_chats_subscription_lag_with_archived_head_emits_predecessor_tombstone() {
-    let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_dir, app, account) = continuity_app();
     let (g1, g1_hex, sentinel_hex) = {
         let mut client = app.client("alice").await.unwrap();
-        let g1 = client
-            .create_group("Archived Head Lag Stitch", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("G1");
-        let sentinel = client
-            .create_group("Unrelated Sentinel", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("sentinel");
+        let g1 = create_solo_group(&mut client, "Archived Head Lag Stitch").await;
+        let sentinel = create_solo_group(&mut client, "Unrelated Sentinel").await;
         let g1_hex = hex_of(&g1);
         (g1, g1_hex, hex_of(&sentinel))
     };
@@ -1968,12 +1777,7 @@ async fn reinit_chats_subscription_lag_with_archived_head_emits_predecessor_tomb
 
     let g2_hex = {
         let mut client = app.client("alice").await.unwrap();
-        let g2 = client
-            .create_group("Archived Head Lag Stitch", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("G2");
+        let g2 = create_solo_group(&mut client, "Archived Head Lag Stitch").await;
         let g2_hex = hex_of(&g2);
         let updates = record_and_stitch_reinit(&mut client, &g1, &g2, 0x0020);
         assert!(!updates.is_empty());
@@ -1990,15 +1794,7 @@ async fn reinit_chats_subscription_lag_with_archived_head_emits_predecessor_tomb
         "archived head G2 must be hidden when include_archived=false"
     );
 
-    for i in 0..1200 {
-        let _ = runtime.events.send(MarmotAppEvent::AccountError(
-            crate::runtime::RuntimeAccountError {
-                account_id_hex: account.account_id_hex.clone(),
-                account_label: account.label.clone(),
-                message: format!("archived-lag-{i}"),
-            },
-        ));
-    }
+    overflow_events(&runtime, &account, "archived-lag");
 
     let got = tokio::time::timeout(Duration::from_secs(3), chats_sub.recv())
         .await
@@ -2043,27 +1839,12 @@ async fn reinit_chats_subscription_lag_with_archived_head_emits_predecessor_tomb
 // Single-threaded runtime keeps the broadcast-lag burst and locked-SQLite subscriber scheduling deterministic.
 #[tokio::test(flavor = "current_thread")]
 async fn reinit_filtered_subscriptions_advance_without_blocking_on_unrelated_groups() {
-    let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_dir, app, account) = continuity_app();
 
     let (g1, g1_hex, g_other, g_other_hex) = {
         let mut client = app.client("alice").await.unwrap();
-        let g1 = client
-            .create_group("Filtered Target", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("G1");
-        let g_other = client
-            .create_group("Unrelated Traffic", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("G_other");
+        let g1 = create_solo_group(&mut client, "Filtered Target").await;
+        let g_other = create_solo_group(&mut client, "Unrelated Traffic").await;
         let g1_hex = hex_of(&g1);
         let g_other_hex = hex_of(&g_other);
         (g1, g1_hex, g_other, g_other_hex)
@@ -2201,12 +1982,7 @@ async fn reinit_filtered_subscriptions_advance_without_blocking_on_unrelated_gro
     // subscriptions advance `wanted_hex` on wake without missing G2's new message.
     let (g2, g2_hex, g2_msg_id) = {
         let mut client = app.client("alice").await.unwrap();
-        let g2 = client
-            .create_group("Filtered Target", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("G2");
+        let g2 = create_solo_group(&mut client, "Filtered Target").await;
         let g2_hex = hex_of(&g2);
         let updates = record_and_stitch_reinit(&mut client, &g1, &g2, 0x0020);
         assert!(!updates.is_empty());
@@ -2215,15 +1991,7 @@ async fn reinit_filtered_subscriptions_advance_without_blocking_on_unrelated_gro
     };
     let _ = (&g2, &g2_hex);
 
-    for i in 0..1200 {
-        let _ = runtime.events.send(MarmotAppEvent::AccountError(
-            crate::runtime::RuntimeAccountError {
-                account_id_hex: account.account_id_hex.clone(),
-                account_label: account.label.clone(),
-                message: format!("lag-{i}"),
-            },
-        ));
-    }
+    overflow_events(&runtime, &account, "lag");
 
     let mut recovered = Vec::new();
     for _ in 0..2 {
@@ -2267,26 +2035,11 @@ async fn reinit_filtered_subscriptions_advance_without_blocking_on_unrelated_gro
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reinit_post_stitch_failure_retains_projection_updates_across_retry() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_dir, app, _) = continuity_app();
     let mut client = app.client("alice").await.unwrap();
 
-    let g1 = client
-        .create_group("Retry Post Stitch", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("G1");
-    let g2 = client
-        .create_group("Retry Post Stitch", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("G2");
+    let g1 = create_solo_group(&mut client, "Retry Post Stitch").await;
+    let g2 = create_solo_group(&mut client, "Retry Post Stitch").await;
     let g1_hex = hex_of(&g1);
     let g2_hex = hex_of(&g2);
 
@@ -2526,25 +2279,10 @@ async fn stitched_reinit_system_row_survives_write_failure_and_reopen() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reinit_stale_decline_never_leaves_an_accepted_successor() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_dir, app, _) = continuity_app();
     let mut client = app.client("alice").await.unwrap();
-    let g1 = client
-        .create_group("Stale Decline", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("G1");
-    let g2 = client
-        .create_group("Stale Decline", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("G2");
+    let g1 = create_solo_group(&mut client, "Stale Decline").await;
+    let g2 = create_solo_group(&mut client, "Stale Decline").await;
     record_and_stitch_reinit(&mut client, &g1, &g2, 0x0020);
     let g2_hex = hex_of(&g2);
     assert!(
@@ -2575,24 +2313,9 @@ async fn reinit_forget_clears_whole_chain_in_one_wipe_even_if_post_wipe_sync_fai
     let app = MarmotApp::with_relay(dir.path(), RELAY).with_test_relay_client(relay.clone());
     let mut client = app.client("alice").await.unwrap();
 
-    let g1 = client
-        .create_group("Forget Single Wipe", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("G1");
-    let g2 = client
-        .create_group("Forget Single Wipe", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("G2");
-    let g_kept = client
-        .create_group("Kept Unrelated Chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("G_kept");
+    let g1 = create_solo_group(&mut client, "Forget Single Wipe").await;
+    let g2 = create_solo_group(&mut client, "Forget Single Wipe").await;
+    let g_kept = create_solo_group(&mut client, "Kept Unrelated Chat").await;
     let g1_hex = hex_of(&g1);
     let g2_hex = hex_of(&g2);
     let g_kept_hex = hex_of(&g_kept);
@@ -2691,20 +2414,10 @@ async fn reinit_forget_clears_whole_chain_in_one_wipe_even_if_post_wipe_sync_fai
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reinit_group_state_subscription_follows_head_after_missed_stitch_event() {
-    let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_dir, app, account) = continuity_app();
     let (g1, g1_hex) = {
         let mut client = app.client("alice").await.unwrap();
-        let g1 = client
-            .create_group("Group State Head", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("G1");
+        let g1 = create_solo_group(&mut client, "Group State Head").await;
         let g1_hex = hex_of(&g1);
         (g1, g1_hex)
     };
@@ -2721,12 +2434,7 @@ async fn reinit_group_state_subscription_follows_head_after_missed_stitch_event(
     // had failed). Only the lineage-generation retry can move it to G2.
     let g2_hex = {
         let mut client = app.client("alice").await.unwrap();
-        let g2 = client
-            .create_group("Group State Head", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("G2");
+        let g2 = create_solo_group(&mut client, "Group State Head").await;
         let updates = record_and_stitch_reinit(&mut client, &g1, &g2, 0x0020);
         assert!(!updates.is_empty());
         hex_of(&g2)
@@ -2756,25 +2464,10 @@ async fn reinit_group_state_subscription_follows_head_after_missed_stitch_event(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reinit_media_download_named_by_head_opens_with_the_hop_that_sent_the_file() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_dir, app, _) = continuity_app();
     let mut client = app.client("alice").await.unwrap();
-    let g1 = client
-        .create_group("Media Download", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("G1");
-    let g2 = client
-        .create_group("Media Download", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("G2");
+    let g1 = create_solo_group(&mut client, "Media Download").await;
+    let g2 = create_solo_group(&mut client, "Media Download").await;
     record_and_stitch_reinit(&mut client, &g1, &g2, 0x0020);
     let g1_hex = hex_of(&g1);
     // G1's history names this file at an epoch only G1 has a secret for.
@@ -2860,51 +2553,6 @@ mod pq_e2e {
         kp
     }
 
-    async fn deliver_from(
-        client: &mut AppClient,
-        relay: &ScriptedPushRelayClient,
-        cursor: &mut usize,
-    ) {
-        let events = relay.published_events.lock().unwrap().clone();
-        let account = client
-            .app
-            .account_home()
-            .account(&client.state.label)
-            .unwrap();
-        for event in &events[*cursor..] {
-            let plane = match event.kind {
-                1059 if event.tags.iter().any(|tag| {
-                    tag.first().is_some_and(|v| v == "p")
-                        && tag.get(1) == Some(&account.account_id_hex)
-                }) =>
-                {
-                    cgka_traits::TransportDeliveryPlane::AccountInbox
-                }
-                transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE => {
-                    cgka_traits::TransportDeliveryPlane::Group
-                }
-                _ => continue,
-            };
-            client
-                .ingest_received_delivery(cgka_traits::TransportDelivery {
-                    account_id: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
-                    group_id_hint: None,
-                    message: event.to_transport_message().unwrap(),
-                    received_at: cgka_traits::Timestamp(unix_now_seconds()),
-                    source: cgka_traits::TransportDeliverySource {
-                        transport: cgka_traits::transport::TransportSource("nostr".into()),
-                        plane,
-                        endpoint: None,
-                        subscription_id: None,
-                        wire: None,
-                    },
-                })
-                .await
-                .unwrap();
-        }
-        *cursor = events.len();
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reinit_pq_e2e_commit_welcome_sibling_auto_accept_and_push_rotation() {
         const PQ_ID: u16 = 0x0020;
@@ -2978,7 +2626,7 @@ mod pq_e2e {
             .operation
             .unwrap();
         let g_old_hex = hex_of(&g_old);
-        deliver_from(&mut bob, &relay, &mut cursor_bob).await;
+        deliver_new(&mut bob, &relay, &mut cursor_bob).await;
         bob.sync().await.unwrap();
         bob.accept_group_invite(&g_old).unwrap();
 
@@ -3016,10 +2664,10 @@ mod pq_e2e {
             .observe_drained_session_events(&invite_sib)
             .await
             .unwrap();
-        deliver_from(&mut sibling, &relay, &mut cursor_sib).await;
+        deliver_new(&mut sibling, &relay, &mut cursor_sib).await;
         sibling.sync().await.unwrap();
         sibling.accept_group_invite(&g_old).unwrap();
-        deliver_from(&mut bob, &relay, &mut cursor_bob).await;
+        deliver_new(&mut bob, &relay, &mut cursor_bob).await;
         bob.sync().await.unwrap();
 
         drop(alice);
@@ -3230,7 +2878,7 @@ mod pq_e2e {
         );
 
         let mut sibling2 = sibling_app.client("alice").await.unwrap();
-        deliver_from(&mut sibling2, &relay, &mut cursor_sib).await;
+        deliver_new(&mut sibling2, &relay, &mut cursor_sib).await;
         sibling2.sync().await.unwrap();
         let sib_group = sibling_app.group("alice", &g_new_hex).unwrap().unwrap();
         assert!(
