@@ -979,8 +979,8 @@ struct EndpointSummary {
 ///   4. `EventLimitTooSmall` (< 128 KiB)
 ///   5. `RestrictsSenders`
 ///   6. `RequiresHighPow`
-///   7. `ExcessCount` (preserving deployment defaults and earlier-declared
-///      healthy relays deterministically)
+///   7. `ExcessCount` (`Suspected`/`Unchecked` before confirmed `Healthy`,
+///      breaking ties by reverse lexicographical canonical URL)
 /// - Enforces the configured minimum healthy floor (default >= 2 for inbox) by
 ///   proposing deployment default additions in the same atomic proposal.
 /// - Never proposes an empty resulting list from a non-empty input: when no
@@ -1377,16 +1377,13 @@ fn removal_rank(
     )
 }
 
-fn excess_trim_rank(
-    entry: &EndpointSummary,
-) -> (Reverse<bool>, bool, Reverse<&str>, Reverse<usize>) {
+fn excess_trim_rank(entry: &EndpointSummary) -> (Reverse<bool>, bool, Reverse<&str>) {
     (
         Reverse(entry.flagged_excess),
         // Per account-relay-health.md §6: Suspected/Unchecked trim before
         // confirmed Healthy, with reverse lexicographical URL tie-breaking.
         entry.confirmed_healthy,
         Reverse(entry.canonical_url.as_str()),
-        Reverse(entry.first_index),
     )
 }
 
@@ -1899,14 +1896,22 @@ pub(crate) fn plan_account_relay_repair(
         let mut plan = plan_relay_repair(&input);
 
         // Under Scope::All, keep the combined unique relay count across inbox
-        // and NIP-65 within the recommended 8-relay target when possible,
-        // preferring to trim NIP-65-only entries first.
+        // and NIP-65 within the recommended 8-relay target when possible by
+        // flagging every original NIP-65 endpoint as excess unless it is both
+        // shared with the planned inbox list and kept by the first pass.
+        // Flagging all other original candidates prevents pass 2 from
+        // un-flagging and restoring relays that pass 1 already trimmed.
         if scope == RelayRepairScope::All
             && let SingleListOutcome::Planned {
                 plan: inbox_plan, ..
             } = &inbox_outcome
         {
             let inbox_set: HashSet<&str> = inbox_plan
+                .resulting_endpoints
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let first_pass_set: HashSet<&str> = plan
                 .resulting_endpoints
                 .iter()
                 .map(String::as_str)
@@ -1922,11 +1927,17 @@ pub(crate) fn plan_account_relay_repair(
                     .len()
                     .saturating_sub(overflow)
                     .max(DEFAULT_NIP65_MIN_HEALTHY);
-                for url in &plan.resulting_endpoints {
-                    if !inbox_set.contains(url.as_str()) {
+                let original_endpoints: Vec<String> =
+                    parse_relay_tags(RelayListKind::Nip65, &input.tags)
+                        .into_iter()
+                        .filter_map(|tag| tag.canonical_endpoint())
+                        .collect();
+                for url in original_endpoints {
+                    if !(inbox_set.contains(url.as_str()) && first_pass_set.contains(url.as_str()))
+                    {
                         input
                             .diagnoses
-                            .entry(url.clone())
+                            .entry(url)
                             .or_default()
                             .push(RelayRepairReason::ExcessCount);
                     }
@@ -3549,18 +3560,307 @@ mod tests {
                 unique.insert(r.clone());
             }
         }
+        let mut nip65_kept = Vec::new();
         if let Some(nip65) = &planned.nip65_event {
             for t in &nip65.tags {
                 if t.first().map(String::as_str) == Some("r") {
                     unique.insert(t[1].clone());
+                    nip65_kept.push(t[1].clone());
                 }
             }
         }
-        assert!(
-            unique.len() <= HARD_RELAY_CAP,
-            "expected <= {HARD_RELAY_CAP} unique relays, got {}",
+        assert_eq!(
+            unique.len(),
+            DEFAULT_NIP65_TARGET_MAX,
+            "expected exactly {DEFAULT_NIP65_TARGET_MAX} unique relays, got {}",
             unique.len()
         );
+        assert_eq!(
+            nip65_kept,
+            vec![
+                "wss://nip65-1.example".to_string(),
+                "wss://nip65-2.example".to_string(),
+                "wss://nip65-3.example".to_string(),
+                "wss://nip65-4.example".to_string(),
+            ]
+        );
+        for removed in ["wss://nip65-5.example", "wss://nip65-6.example"] {
+            assert!(
+                planned.proposal.removing.iter().any(|entry| {
+                    entry.url == removed && entry.reason == Some(RelayRepairReason::ExcessCount)
+                }),
+                "expected {removed} to be removed as ExcessCount"
+            );
+        }
+    }
+
+    #[test]
+    fn account_planner_all_scope_combined_trim_removes_non_healthy_before_healthy() {
+        let now = 20_000;
+        let base_inbox_tags = vec![
+            tag(&["relay", "wss://inbox-1.example"]),
+            tag(&["relay", "wss://inbox-2.example"]),
+            tag(&["relay", "wss://inbox-3.example"]),
+            tag(&["relay", "wss://inbox-4.example"]),
+        ];
+        let base_inbox_rows: Vec<RelayHealthRow> = (1..=4)
+            .map(|idx| {
+                healthy_row(
+                    &format!("wss://inbox-{idx}.example"),
+                    vec![RelayRole::Inbox],
+                )
+            })
+            .collect();
+
+        // Case 1: 4 healthy inbox + 9 distinct unmarked NIP-65 (8 healthy + 1 unchecked).
+        let mut status_unchecked = AccountRelayListStatus::empty();
+        status_unchecked.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-ev-comb-1",
+            base_inbox_tags.clone(),
+            "",
+        );
+        let mut nip65_tags_1 = vec![tag(&["r", "wss://nip65-0-unchecked.example"])];
+        let mut rows_1 = base_inbox_rows.clone();
+        rows_1.push(RelayHealthRow {
+            url: "wss://nip65-0-unchecked.example".into(),
+            roles: vec![RelayRole::Read, RelayRole::Write],
+            state: RelayHealthState::Unchecked,
+            fault: None,
+            liveness: crate::RelayLivenessStatus::Unknown,
+            checked_at_unix: None,
+            checking: false,
+            last_healthy_unix: None,
+            unhealthy_since_unix: None,
+            consecutive_failures: 0,
+        });
+        for idx in 1..=8 {
+            let url = format!("wss://nip65-{idx}.example");
+            nip65_tags_1.push(tag(&["r", &url]));
+            rows_1.push(healthy_row(&url, vec![RelayRole::Read, RelayRole::Write]));
+        }
+        status_unchecked.nip65 = make_list_state(
+            KIND_NIP65_RELAY_LIST,
+            100,
+            "nip65-ev-comb-1",
+            nip65_tags_1,
+            "",
+        );
+
+        let planned_1 = plan_account_relay_repair(
+            &status_unchecked,
+            &account_plan_health(rows_1),
+            &CheckSnapshot::default(),
+            &defaults(),
+            RelayRepairScope::All,
+            now,
+        );
+        assert_eq!(planned_1.proposal.mode, RelayRepairMode::Applicable);
+        assert!(planned_1.proposal.removing.iter().any(|entry| {
+            entry.url == "wss://nip65-0-unchecked.example"
+                && entry.reason == Some(RelayRepairReason::ExcessCount)
+        }));
+        let kept_1: Vec<String> = planned_1
+            .nip65_event
+            .as_ref()
+            .expect("nip65 event planned")
+            .tags
+            .iter()
+            .filter(|t| t.first().map(String::as_str) == Some("r"))
+            .map(|t| t[1].clone())
+            .collect();
+        assert_eq!(
+            kept_1,
+            vec![
+                "wss://nip65-1.example".to_string(),
+                "wss://nip65-2.example".to_string(),
+                "wss://nip65-3.example".to_string(),
+                "wss://nip65-4.example".to_string(),
+            ]
+        );
+        let unique_1: BTreeSet<String> = status_unchecked
+            .inbox
+            .relays
+            .iter()
+            .cloned()
+            .chain(kept_1.iter().cloned())
+            .collect();
+        assert_eq!(unique_1.len(), DEFAULT_NIP65_TARGET_MAX);
+
+        // Case 2: 4 healthy inbox + 12 distinct unmarked NIP-65 (8 healthy + 4 non-persistent Suspected).
+        let mut status_suspected = AccountRelayListStatus::empty();
+        status_suspected.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-ev-comb-2",
+            base_inbox_tags,
+            "",
+        );
+        let mut nip65_tags_2 = Vec::new();
+        let mut rows_2 = base_inbox_rows;
+        let suspected_urls: Vec<String> = (1..=4)
+            .map(|idx| format!("wss://nip65-0-suspected-{idx}.example"))
+            .collect();
+        for url in &suspected_urls {
+            nip65_tags_2.push(tag(&["r", url]));
+            rows_2.push(RelayHealthRow {
+                url: url.clone(),
+                roles: vec![RelayRole::Read, RelayRole::Write],
+                state: RelayHealthState::Suspected,
+                fault: None,
+                liveness: crate::RelayLivenessStatus::Unknown,
+                checked_at_unix: Some(now - 60),
+                checking: false,
+                last_healthy_unix: Some(now - 3_600),
+                unhealthy_since_unix: Some(now - 600),
+                consecutive_failures: 1,
+            });
+        }
+        for idx in 1..=8 {
+            let url = format!("wss://nip65-{idx}.example");
+            nip65_tags_2.push(tag(&["r", &url]));
+            rows_2.push(healthy_row(&url, vec![RelayRole::Read, RelayRole::Write]));
+        }
+        status_suspected.nip65 = make_list_state(
+            KIND_NIP65_RELAY_LIST,
+            100,
+            "nip65-ev-comb-2",
+            nip65_tags_2,
+            "",
+        );
+
+        let planned_2 = plan_account_relay_repair(
+            &status_suspected,
+            &account_plan_health(rows_2),
+            &CheckSnapshot::default(),
+            &defaults(),
+            RelayRepairScope::All,
+            now,
+        );
+        assert_eq!(planned_2.proposal.mode, RelayRepairMode::Applicable);
+        for url in &suspected_urls {
+            assert!(
+                planned_2.proposal.removing.iter().any(|entry| {
+                    entry.url == *url && entry.reason == Some(RelayRepairReason::ExcessCount)
+                }),
+                "expected suspected relay {url} to be removed as ExcessCount"
+            );
+        }
+        let kept_2: Vec<String> = planned_2
+            .nip65_event
+            .as_ref()
+            .expect("nip65 event planned")
+            .tags
+            .iter()
+            .filter(|t| t.first().map(String::as_str) == Some("r"))
+            .map(|t| t[1].clone())
+            .collect();
+        assert_eq!(
+            kept_2,
+            vec![
+                "wss://nip65-1.example".to_string(),
+                "wss://nip65-2.example".to_string(),
+                "wss://nip65-3.example".to_string(),
+                "wss://nip65-4.example".to_string(),
+            ]
+        );
+        let unique_2: BTreeSet<String> = status_suspected
+            .inbox
+            .relays
+            .iter()
+            .cloned()
+            .chain(kept_2.iter().cloned())
+            .collect();
+        assert_eq!(unique_2.len(), DEFAULT_NIP65_TARGET_MAX);
+    }
+
+    #[test]
+    fn account_planner_all_scope_combined_trim_does_not_restore_unchecked_shared_inbox_relay() {
+        let shared = "wss://shared-unchecked.example";
+        let mut status = AccountRelayListStatus::empty();
+        status.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-ev-shared",
+            vec![
+                tag(&["relay", shared]),
+                tag(&["relay", "wss://inbox-2.example"]),
+                tag(&["relay", "wss://inbox-3.example"]),
+                tag(&["relay", "wss://inbox-4.example"]),
+            ],
+            "",
+        );
+        let mut nip65_tags = vec![tag(&["r", shared])];
+        let mut rows = vec![
+            RelayHealthRow {
+                url: shared.into(),
+                roles: vec![RelayRole::Inbox, RelayRole::Read, RelayRole::Write],
+                state: RelayHealthState::Unchecked,
+                fault: None,
+                liveness: crate::RelayLivenessStatus::Unknown,
+                checked_at_unix: None,
+                checking: false,
+                last_healthy_unix: None,
+                unhealthy_since_unix: None,
+                consecutive_failures: 0,
+            },
+            healthy_row("wss://inbox-2.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://inbox-3.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://inbox-4.example", vec![RelayRole::Inbox]),
+        ];
+        for idx in 1..=8 {
+            let url = format!("wss://nip65-{idx}.example");
+            nip65_tags.push(tag(&["r", &url]));
+            rows.push(healthy_row(&url, vec![RelayRole::Read, RelayRole::Write]));
+        }
+        status.nip65 = make_list_state(
+            KIND_NIP65_RELAY_LIST,
+            100,
+            "nip65-ev-shared",
+            nip65_tags,
+            "",
+        );
+
+        let planned = plan_account_relay_repair(
+            &status,
+            &account_plan_health(rows),
+            &CheckSnapshot::default(),
+            &defaults(),
+            RelayRepairScope::All,
+            2_000,
+        );
+        assert_eq!(planned.proposal.mode, RelayRepairMode::Applicable);
+        let nip65_kept: Vec<String> = planned
+            .nip65_event
+            .as_ref()
+            .expect("nip65 event planned")
+            .tags
+            .iter()
+            .filter(|t| t.first().map(String::as_str) == Some("r"))
+            .map(|t| t[1].clone())
+            .collect();
+        assert!(
+            !nip65_kept.iter().any(|url| url == shared),
+            "unchecked shared inbox relay must not be restored into NIP-65"
+        );
+        assert_eq!(
+            nip65_kept,
+            vec![
+                "wss://nip65-1.example".to_string(),
+                "wss://nip65-2.example".to_string(),
+                "wss://nip65-3.example".to_string(),
+                "wss://nip65-4.example".to_string(),
+            ]
+        );
+        let unique: BTreeSet<String> = status
+            .inbox
+            .relays
+            .iter()
+            .cloned()
+            .chain(nip65_kept.iter().cloned())
+            .collect();
+        assert_eq!(unique.len(), DEFAULT_NIP65_TARGET_MAX);
     }
 
     #[test]
