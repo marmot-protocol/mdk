@@ -1,16 +1,16 @@
 {
   "schema_version": 1,
   "state": "red",
-  "updated_at": "2026-12-20T17:51:32Z",
+  "updated_at": "2026-12-20T18:21:27Z",
   "reason": "2 consecutive red hosted_canary runs on unreproducible job `Full cross-platform CI (6 shards) / Doctests and diagnostic exporters` (step `Test consent and diagnostic exporters with app performance telemetry`)",
-  "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/50654247381",
+  "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/50659486748",
   "incidents": {
     "hosted_canary": {
       "source": "hosted_canary",
-      "tip_sha": "d1fa9a285a49a20f840251ab37a3df348cd17575",
+      "tip_sha": "2a5c375f01c9a7b57b6935861742c19a59521ecb",
       "started_at": 1797789091.7961078,
       "reason": "2 consecutive red hosted_canary runs on unreproducible job `Full cross-platform CI (6 shards) / Doctests and diagnostic exporters` (step `Test consent and diagnostic exporters with app performance telemetry`)",
-      "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/50654247381",
+      "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/50659486748",
       "culprit_sha": null
     }
   }
