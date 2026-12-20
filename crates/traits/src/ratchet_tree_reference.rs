@@ -59,13 +59,17 @@ pub const RATCHET_TREE_EXPORTER_CONTEXT: &[u8] = b"ratchet-tree-v1";
 /// AEAD AAD bytes for external ratchet-tree blob encryption.
 pub const RATCHET_TREE_AEAD_AAD: &[u8] = b"marmot-ratchet-tree-v1";
 
-/// Serialized Welcome event bytes (1 MiB) above which external ratchet-tree
-/// delivery is selected when all Commit invitees support `0xF2E1`. The Nostr
-/// binding suggests 64 KiB, but relays in practice accept far larger events
-/// (White Noise's accept 2 MiB), and every leaf now carries a 3.8 KB
-/// `0x8011` proof, so 64 KiB would send most groups of four or more by
-/// reference.
-pub const RATCHET_TREE_INLINE_THRESHOLD_BYTES: usize = 1_048_576;
+/// Serialized Welcome event bytes (64 KiB) above which external ratchet-tree
+/// delivery (`0xF2E1`) is selected whenever all Commit invitees support
+/// `0xF2E1` and a Blossom upload endpoint is available.
+///
+/// Keeping inline Welcomes capped at 64 KiB avoids hitting common relay
+/// `max_content_length` and `max_message_length` limits on post-quantum
+/// (`0x0020`) and multi-member groups, regardless of whether NIP-11 metadata
+/// is cached or complete. NIP-11 limits govern preflight refusal, legacy
+/// non-`0xF2E1` recipients, and whether a transient Blossom upload failure may
+/// safely fall back to inline delivery.
+pub const RATCHET_TREE_INLINE_THRESHOLD_BYTES: usize = 64 * 1024;
 
 /// Default Blossom custody retention duration from Welcome release (30 days).
 pub const RATCHET_TREE_CUSTODY_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
@@ -81,6 +85,60 @@ pub const RATCHET_TREE_MAX_UPLOAD_ENDPOINTS: usize = 2;
 /// custody window, each with a small bounded quick-retry burst on failure
 /// before waiting for the next 7–14 day jittered slot).
 pub const RATCHET_TREE_CUSTODY_REPAIR_CHECK_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Privacy-safe error from uploading an encrypted ratchet-tree blob to an
+/// external store (such as Blossom).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RatchetTreeBlobUploadError {
+    pub privacy_safe_kind: &'static str,
+}
+
+impl RatchetTreeBlobUploadError {
+    pub const fn new(privacy_safe_kind: &'static str) -> Self {
+        Self { privacy_safe_kind }
+    }
+}
+
+impl fmt::Display for RatchetTreeBlobUploadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.privacy_safe_kind)
+    }
+}
+
+impl std::error::Error for RatchetTreeBlobUploadError {}
+
+/// Host-supplied uploader for out-of-band encrypted ratchet-tree blobs
+/// (`0xF2E1`).
+///
+/// Injecting this trait into `marmot-session` keeps `cgka-engine` completely
+/// transport- and HTTP-free while allowing one unified Welcome tree-delivery
+/// coordinator in `marmot-session` to handle founding creates, direct and
+/// engine-queued invites, `ReInit` Phase 2, and `AddOwnAccountDevices`.
+#[async_trait::async_trait]
+pub trait RatchetTreeBlobUploader: Send + Sync {
+    /// Deployment-level default Blossom upload endpoints (already filtered
+    /// and capped to canonical allowed endpoints).
+    fn deployment_upload_endpoints(&self) -> Vec<String>;
+
+    /// Whether `raw_endpoint` is permitted for ratchet-tree blob upload under
+    /// the host's endpoint-safety policy (including loopback dev flags).
+    fn upload_endpoint_allowed(&self, raw_endpoint: &str) -> bool;
+
+    /// Upload encrypted padded ratchet-tree `payload` to one validated `server`
+    /// endpoint using `upload_secret_key`, returning its canonical `blossom-v1`
+    /// locator.
+    async fn upload_blob(
+        &self,
+        server: &str,
+        payload: &[u8],
+        blob_sha256: &[u8; 32],
+        upload_secret_key: &[u8; 32],
+    ) -> Result<RatchetTreeLocator, RatchetTreeBlobUploadError>;
+
+    /// Notify the host that outbound ratchet-tree custody state changed
+    /// (for example, a blob was staged, released, or condemned).
+    fn note_custody_changed(&self) {}
+}
 
 /// One ordered storage locator for an external ratchet-tree blob.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

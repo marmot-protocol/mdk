@@ -872,13 +872,14 @@ async fn single_oversized_invitee_refused_typed_without_blocking_valid_invitees(
         .invite_members(&group, &member_refs([&bob, &tiny, &carol]))
         .await
         .unwrap_err();
-    // The inline Welcome does not fit Tiny's 200-byte inbox, so the invite
-    // tries a referenced tree; that smaller Welcome does not fit either.
+    // The inline Welcome does not fit Tiny's 200-byte inbox; without an
+    // external Blossom server in this offline fixture, the oversized inline
+    // Welcome is refused atomically with zero commits.
     assert!(matches!(
         legacy_err,
         AppError::EventTooLarge {
             artifact: OversizedArtifact::Welcome,
-            size_class: EventSizeClass::Under64Kib,
+            ..
         }
     ));
     assert!(alice.invite_plans(Some(&group)).unwrap().is_empty());
@@ -918,7 +919,7 @@ async fn single_oversized_invitee_refused_typed_without_blocking_valid_invitees(
         plan.members[1].status,
         AppInvitePlanMemberStatus::Failed(AppInvitePlanMemberFailure::EventTooLarge {
             artifact: OversizedArtifact::Welcome,
-            size_class: EventSizeClass::Under64Kib,
+            size_class: EventSizeClass::From64To128Kib,
         })
     );
     assert!(matches!(

@@ -106,20 +106,21 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   `TimelineUpdateTrigger::CustomEvent` (never folding onto a target message like reactions/deletes) and are queryable
   by kind through `AppMessageQuery::kinds`.
 - The automatic post-quantum `ReInit` upgrade (mdk#3976) is MDK policy. `MarmotAppConfig::reinit_auto_upgrade_tiers`
-  (default: both tiers) goes to the session runtime at open, with whether the deployment has a Blossom endpoint for a
-  Phase 2 ratchet tree (`set_reinit_phase2_tree_by_reference`; the runtime holds a Phase 1 Commit whose Phase 2 could
-  not reach every member, mdk#4199); the upgrade and the `0x8010` capability both
-  stay behind `supported_ciphersuites` (default: every suite the build operates, `0x0001` and `0x0020`, since
-  #3973), so a device configured with no suite a `ReInit` may upgrade to advertises and upgrades nothing (`reinit_upgrades_configured`). `observe_event` drops kinds 462/463: no row,
-  summary, unread count or notification. The device that runs Phase 2 learns of the successor only from maintenance
-  effects, which project native-only; `project_created_reinit_successors` projects it and has its route subscribed.
-- The app, not the session runtime, completes owed `ReInit` Phase 2s (`src/client/reinit_phase2.rs`, mdk#4191):
-  `set_reinit_phase2_by_host(true)` at open, then `run_due_maintenance` drives them after session maintenance. It
-  picks the ratchet-tree mode the way a founding create does: inline unless the inline Welcomes pass
-  `inline_welcome_threshold_for` (1 MiB, 128 KiB when a recipient's inbox limit is unknown) or a relay's limit, every
-  offer advertises `0xF2E1`, and a Blossom endpoint
-  exists; by reference it prepares, uploads, attaches locators, then commits, and aborts (condemning the blob) on
-  upload failure, falling back to inline only when inline fits the relays. A failure leaves the Phase 2 owed.
+  (default: both tiers) goes to the session runtime at open alongside the host's `AppRatchetTreeBlobUploader`
+  (whose deployment endpoints let the runtime determine `has_deployment_ratchet_tree_upload_endpoints`; the runtime
+  holds a Phase 1 Commit whose Phase 2 could not reach every member, mdk#4199); the upgrade and the `0x8010`
+  capability both stay behind `supported_ciphersuites` (default: every suite the build operates, `0x0001` and
+  `0x0020`, since #3973), so a device configured with no suite a `ReInit` may upgrade to advertises and upgrades
+  nothing (`reinit_upgrades_configured`). `observe_event` drops kinds 462/463: no row, summary, unread count or
+  notification. The device that runs Phase 2 learns of the successor only from maintenance effects, which project
+  native-only; `project_created_reinit_successors` projects it and has its route subscribed.
+- Out-of-band ratchet-tree delivery (`0xF2E1`) is owned by one unified Policy A coordinator in `marmot-session`
+  (`runtime/ratchet_tree_delivery.rs`), backed by `AppRatchetTreeBlobUploader` injected at account open. All five
+  Welcome producers (founding create, direct & invite-plan invites, engine-drained queued `Invite` and
+  `AddOwnAccountDevices`, `ReInit` Phase 2, and direct `AddOwnAccountDevices`) switch to Blossom whenever a sealed
+  Welcome exceeds 64 KiB (`RATCHET_TREE_INLINE_THRESHOLD_BYTES`) or a relay's known NIP-11 event/content limit (when
+  all recipients support `0xF2E1` and a Blossom endpoint exists), and fall back to inline on upload failure only when
+  every eligible target relay explicitly advertises room.
 - Never project the account's device group (mdk#2628 item 3.1, `src/client/device_group.rs`). A group is one when
   `device_groups` records it or the engine says it requires the device roster (`is_device_group`). Every seam that
   could re-project a group absent from the projection checks that first and keeps only its route:

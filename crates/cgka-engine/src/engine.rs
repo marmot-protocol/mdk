@@ -2351,7 +2351,7 @@ impl<S: StorageProvider> Engine<S> {
 
     /// The queued intent the drain prepared `pending` from, while it is
     /// still queued.
-    fn queued_intent_for_pending(
+    pub fn queued_intent_for_pending(
         &self,
         pending: PendingStateRef,
     ) -> Result<Option<cgka_traits::storage::QueuedOutboundIntent>, EngineError> {
@@ -2363,6 +2363,138 @@ impl<S: StorageProvider> Engine<S> {
             .list_queued_outbound_intents(group_id)?
             .into_iter()
             .find(|record| record.id == *intent_id))
+    }
+
+    /// Validate that `pending` is an unstaged `GroupEvolution` commit drained
+    /// from an eligible `Invite` or `AddOwnAccountDevices` row in
+    /// `queued_outbound_intents` with no persisted matching `OutboundFanout`.
+    fn validate_unstaged_drained_ratchet_tree_intent(
+        &self,
+        pending: PendingStateRef,
+        to: &'static str,
+    ) -> Result<(GroupId, cgka_traits::storage::QueuedOutboundIntent), EngineError> {
+        let Some(pending_kind) = self.epoch_manager.kind_for_pending(pending) else {
+            return Err(EngineError::UnknownPending);
+        };
+        let Some((group_id, intent_id)) = self.queued_intent_by_pending.get(&pending).cloned()
+        else {
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::InvalidTransition {
+                    from: "PendingPublish",
+                    to,
+                    reason: "pending commit was not drained from queued_outbound_intents",
+                },
+            ));
+        };
+        if pending_kind != crate::epoch_manager::PendingKind::GroupEvolution {
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::InvalidTransition {
+                    from: "PendingPublish",
+                    to,
+                    reason: "operation is restricted to GroupEvolution pending commits",
+                },
+            ));
+        }
+        let origin_commit_id = self.peek_pending_origin_commit(pending);
+        let fanouts = self.storage.list_outbound_fanouts_for_group(&group_id)?;
+        let has_matching_fanout = fanouts.iter().any(|fanout| {
+            fanout.pending_ref() == Some(pending)
+                || fanout.queued_intent_id() == Some(&intent_id)
+                || origin_commit_id
+                    .as_ref()
+                    .is_some_and(|commit_id| fanout.message_id() == commit_id)
+        });
+        if has_matching_fanout {
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::InvalidTransition {
+                    from: "PendingPublish",
+                    to,
+                    reason: "cannot mutate a queued commit after an outbound fanout exists",
+                },
+            ));
+        }
+        let record = self
+            .storage
+            .list_queued_outbound_intents(&group_id)?
+            .into_iter()
+            .find(|record| record.id == intent_id)
+            .ok_or(EngineError::InvalidTransition(
+                cgka_traits::InvalidTransition {
+                    from: "PendingPublish",
+                    to,
+                    reason: "queued_outbound_intent row missing for drained pending commit",
+                },
+            ))?;
+        if !matches!(
+            record.intent,
+            SendIntent::Invite { .. } | SendIntent::AddOwnAccountDevices { .. }
+        ) {
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::InvalidTransition {
+                    from: "PendingPublish",
+                    to,
+                    reason: "only Invite and AddOwnAccountDevices queued intents are eligible",
+                },
+            ));
+        }
+        Ok((group_id, record))
+    }
+
+    /// Roll back an unstaged `pending` commit drained from
+    /// `queued_outbound_intents` (preserving its durable queued row) and
+    /// immediately re-stage that same queued intent with `ratchet_tree_mode`,
+    /// keeping the new pending commit bound to the same queued intent id.
+    ///
+    /// Rejects once any matching `OutboundFanout` exists in storage (so a
+    /// persisted or possibly exposed commit can never be rolled back without
+    /// exposure checks) and restricts restaging to eligible `Invite` and
+    /// `AddOwnAccountDevices` `GroupEvolution` commits.
+    pub fn restage_drained_queued_intent(
+        &mut self,
+        pending: PendingStateRef,
+        ratchet_tree_mode: cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode,
+    ) -> Result<SendResult, EngineError> {
+        let (group_id, record) = self.validate_unstaged_drained_ratchet_tree_intent(
+            pending,
+            "restage_drained_queued_intent",
+        )?;
+        let intent_id = record.id;
+        self.do_publish_failed_with_fanout(pending, None, None, None)?;
+        let result = self.do_send_ready_with_reissue_attempts_and_ratchet_tree_mode(
+            record.intent,
+            record.reissue_attempts,
+            ratchet_tree_mode,
+        )?;
+        if let SendResult::GroupEvolution {
+            pending: new_pending,
+            ..
+        } = &result
+        {
+            self.queued_intent_by_pending
+                .insert(*new_pending, (group_id, intent_id));
+        }
+        Ok(result)
+    }
+
+    /// Roll back an unstaged `pending` commit drained from
+    /// `queued_outbound_intents` and durably retire its queued intent with
+    /// `ratchet_tree_blob_upload_failed` once Blossom upload retries are
+    /// exhausted. Rejects once a matching `OutboundFanout` exists or for
+    /// non-eligible/direct commits.
+    pub fn publish_failed_ratchet_tree_upload_refused(
+        &mut self,
+        pending: PendingStateRef,
+    ) -> Result<(), EngineError> {
+        let (_group_id, record) = self.validate_unstaged_drained_ratchet_tree_intent(
+            pending,
+            "publish_failed_ratchet_tree_upload_refused",
+        )?;
+        self.do_publish_failed_with_fanout(
+            pending,
+            None,
+            Some((&record, QueuedIntentRetirement::RatchetTreeBlobUploadFailed)),
+            None,
+        )
     }
 
     /// Roll back a commit that none of its relays will take, and retire the

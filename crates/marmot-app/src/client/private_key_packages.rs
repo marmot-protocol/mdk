@@ -73,20 +73,18 @@ use base64::Engine as _;
 use cgka_traits::app_components::{DeviceSlotId, valid_sibling_welcome_relays};
 use cgka_traits::engine::{EpochPin, ForwardedInvitation, SendIntent, SiblingKeyPackage};
 use cgka_traits::error::{EngineError, SiblingAddRefusal};
-use cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode;
 use cgka_traits::storage::{IssuedPrivateKeyPackage, MessageStorage as _};
 use cgka_traits::welcome::SiblingWelcomeJoin;
 use cgka_traits::{
     EpochId, GroupId, IngestOutcome, KeyPackage, MemberId, MessageId, MessageState, StorageError,
-    Timestamp, TransportAdapter as _, TransportPublishTarget,
+    Timestamp,
 };
 use marmot_session::{
     KIND_PRIVATE_KEY_PACKAGE_HAND_OFF, KIND_PRIVATE_KEY_PACKAGE_REQUEST, KIND_SIBLING_WELCOME,
     KeyPackageMetadata, KeyPackageRequirements, MAX_PRIVATE_KEY_PACKAGE_WANT,
-    PRIVATE_KEY_PACKAGE_STOCK_LOW, PRIVATE_KEY_PACKAGE_STOCK_TARGET, PreparedSessionSend,
-    PrivateKeyPackageHandOff, PrivateKeyPackageRequest, SiblingWelcome, TransportRoutingPolicy,
-    partition_hand_off_batches, private_key_package_ciphersuite_id,
-    private_key_package_stock_for_ciphersuite,
+    PRIVATE_KEY_PACKAGE_STOCK_LOW, PRIVATE_KEY_PACKAGE_STOCK_TARGET, PrivateKeyPackageHandOff,
+    PrivateKeyPackageRequest, SiblingWelcome, partition_hand_off_batches,
+    private_key_package_ciphersuite_id, private_key_package_stock_for_ciphersuite,
     validate_received_private_key_package_for_ciphersuite,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -1154,55 +1152,11 @@ impl AppClient {
             slot: *sibling,
             key_package,
         };
-        let limits = self.adapter.event_size_limits();
-        let device_group_endpoints: Vec<cgka_traits::TransportEndpoint> = self
+        let device_group_id = self
             .device_group_exchange()
             .ok()
             .flatten()
-            .and_then(|ex| {
-                let route = self
-                    .routing
-                    .group_subscriptions()
-                    .into_iter()
-                    .find(|r| r.group_id == ex.group_id && r.retained_since.is_none())?;
-                let target = TransportPublishTarget::Group {
-                    group_id: route.group_id,
-                    transport_group_id: route.transport_group_id,
-                    endpoints: route.endpoints,
-                };
-                Some(limits.publish_endpoints(&target))
-            })
-            .unwrap_or_default();
-        if !device_group_endpoints.is_empty() {
-            self.adapter
-                .warm_event_limits(&device_group_endpoints)
-                .await;
-        }
-        let device_group_planning_limit = device_group_endpoints
-            .iter()
-            .map(|ep| limits.planning_event_bytes(ep, transport_nostr::COMMIT_SIZE_FLOOR_BYTES))
-            .max()
-            .unwrap_or(transport_nostr::COMMIT_SIZE_FLOOR_BYTES);
-        let has_upload_endpoints = !self.ratchet_tree_upload_endpoints(Some(chat)).is_empty();
-        let (estimated_event_bytes, use_external) =
-            match self.runtime.measure_inline_sibling_add_welcome(
-                chat,
-                std::slice::from_ref(&sibling_kp),
-                forwarded.clone(),
-            ) {
-                Ok((raw_inline_bytes, all_support_ref)) => {
-                    let estimated = (raw_inline_bytes.saturating_mul(16) / 9).saturating_add(1_024);
-                    let inline_threshold = self.app.ratchet_tree_inline_threshold_bytes();
-                    // An unknown device-group limit takes the unknown-relay floor,
-                    // tightened by any learned `TooLarge` bound without lifting it.
-                    let threshold = device_group_planning_limit.min(inline_threshold);
-                    (
-                        estimated,
-                        has_upload_endpoints && all_support_ref && estimated > threshold,
-                    )
-                }
-                Err(_) => (0, false),
-            };
+            .map(|ex| ex.group_id);
         let epoch_state_before = self.runtime.epoch_state(chat);
         let after_epoch = epoch_state_before.as_ref().map(|state| {
             if state.is_resolving_local_publish() {
@@ -1245,21 +1199,15 @@ impl AppClient {
             siblings: vec![sibling_kp],
             forwarded,
         };
-        let sent = if use_external {
-            let inline_fits = device_group_endpoints.is_empty()
-                || device_group_endpoints.iter().any(|ep| {
-                    limits
-                        .effective_max_event_bytes(ep)
-                        .is_none_or(|limit| estimated_event_bytes <= limit)
-                });
-            self.send_external_sibling_add(chat, intent, audit_context, inline_fits)
-                .await
-        } else {
-            self.runtime
-                .send_with_audit_context(intent, audit_context)
-                .await
-                .map_err(AppError::from)
-        };
+        let sent = self
+            .runtime
+            .send_add_own_account_devices_with_ratchet_tree_delivery(
+                intent,
+                device_group_id.as_ref(),
+                audit_context,
+            )
+            .await
+            .map_err(AppError::from);
         if let Err(error) = &sent {
             if let Some(snapshot) = push_snapshot.take()
                 && self.runtime.epoch_state(chat) == epoch_state_before
@@ -1306,90 +1254,6 @@ impl AppClient {
         // leaves the durable Welcome owed if that readiness cannot be read.
         self.send_owed_sibling_welcomes(&[]).await;
         Ok(())
-    }
-
-    async fn send_external_sibling_add(
-        &mut self,
-        chat: &GroupId,
-        intent: SendIntent,
-        audit_context: marmot_forensics::AuditEventContext,
-        inline_fits: bool,
-    ) -> Result<marmot_session::AccountDeviceEffects, AppError> {
-        let endpoints = self.ratchet_tree_upload_endpoints(Some(chat));
-        let staged = self
-            .runtime
-            .confirm_host_change_without_publish_with_ratchet_tree_mode_and_audit_context(
-                intent.clone(),
-                OutboundRatchetTreeMode::ExternalReference,
-                &endpoints,
-                audit_context.clone(),
-            )
-            .await?;
-        let effects = match staged {
-            PreparedSessionSend::Commit(prepared) => {
-                let commit_id = super::staged_commit_id(
-                    &prepared,
-                    "staged sibling Add missing GroupEvolution work",
-                )?;
-                let blob = self
-                    .runtime
-                    .outbound_ratchet_tree_blob_for_commit(chat, commit_id)?
-                    .ok_or_else(|| {
-                        AppError::from(marmot_session::SessionError::from(EngineError::Backend(
-                            "staged external sibling Add missing outbound ratchet_tree blob".into(),
-                        )))
-                    })?;
-                let Ok(locators) = self
-                    .upload_ratchet_tree_blob_to_endpoints(&endpoints, &blob)
-                    .await
-                else {
-                    let _ = self
-                        .runtime
-                        .rollback_prepared_session_commit(prepared)
-                        .await;
-                    self.note_ratchet_tree_custody_changed();
-                    if !inline_fits {
-                        return Err(AppError::RatchetTreeBlobUploadFailed);
-                    }
-                    return self
-                        .runtime
-                        .send_with_audit_context(intent, audit_context)
-                        .await
-                        .map_err(|err| match err {
-                            marmot_session::AccountError::Engine(EngineError::EventTooLarge {
-                                ..
-                            }) => AppError::RatchetTreeBlobUploadFailed,
-                            other => AppError::from(other),
-                        });
-                };
-                if let Err(err) = self
-                    .runtime
-                    .attach_staged_ratchet_tree_locators(&blob.blob_sha256, &locators)
-                {
-                    let _ = self
-                        .runtime
-                        .rollback_prepared_session_commit(prepared)
-                        .await;
-                    self.note_ratchet_tree_custody_changed();
-                    return Err(err.into());
-                }
-                prepared.into_effects_and_welcomes().0
-            }
-            PreparedSessionSend::Queued(effects) => effects,
-            PreparedSessionSend::Refused(effects) => {
-                self.note_ratchet_tree_custody_changed();
-                self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-                    .await?;
-                return Err(crate::groups::publish_failure_error(&effects.failures));
-            }
-        };
-        let result = self
-            .runtime
-            .publish_prepared_session_effects_with_audit_context(effects, audit_context)
-            .await
-            .map_err(AppError::from);
-        self.note_ratchet_tree_custody_changed();
-        result
     }
 
     /// Send each sibling Welcome this device owes as a 461 in the trusted

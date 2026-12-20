@@ -183,11 +183,24 @@ impl<S: StorageProvider> Engine<S> {
         intent: SendIntent,
         reissue_attempts: u32,
     ) -> Result<SendResult, EngineError> {
+        self.do_send_ready_with_reissue_attempts_and_ratchet_tree_mode(
+            intent,
+            reissue_attempts,
+            OutboundRatchetTreeMode::Inline,
+        )
+    }
+
+    pub(crate) fn do_send_ready_with_reissue_attempts_and_ratchet_tree_mode(
+        &mut self,
+        intent: SendIntent,
+        reissue_attempts: u32,
+        ratchet_tree_mode: OutboundRatchetTreeMode,
+    ) -> Result<SendResult, EngineError> {
         self.do_send_ready_staged(
             intent,
             reissue_attempts,
             PendingProposals::Consume,
-            OutboundRatchetTreeMode::Inline,
+            ratchet_tree_mode,
         )
     }
 

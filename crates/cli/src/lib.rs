@@ -1498,6 +1498,21 @@ fn app_for_role(
         deployment.discovery_indexer_relays = value.split(',').map(str::to_owned).collect();
         config = config.with_deployment(deployment);
     }
+    // Explicit test builds only: WN_DEV_MEDIA_ENDPOINTS (comma-separated,
+    // empty clears) replaces the public Blossom servers, so end-to-end tests
+    // stay local instead of uploading to White Noise's Blossom servers.
+    if cfg!(feature = "test-policy-overrides")
+        && let Ok(value) = std::env::var("WN_DEV_MEDIA_ENDPOINTS")
+    {
+        let mut deployment = config.deployment.clone();
+        deployment.new_group_media_endpoints = value
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_owned)
+            .collect();
+        config = config.with_deployment(deployment);
+    }
     Ok(MarmotApp::with_relays_and_account_home_and_config(
         home,
         relay.into_iter().collect(),

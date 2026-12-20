@@ -1760,6 +1760,36 @@ impl AppClient {
         outcome: RatchetTreeFetchOutcome,
         now: u64,
     ) -> bool {
+        match self.finish_ratchet_tree_fetch_try_at(outcome, now).await {
+            Ok(joined_or_changed) => joined_or_changed,
+            Err(error) => {
+                tracing::warn!(
+                    target: TRACE_TARGET,
+                    method = "finish_ratchet_tree_fetch",
+                    error_kind = error.privacy_safe_kind(),
+                    "failed settling fetched ratchet-tree delivery; delivery remains held"
+                );
+                false
+            }
+        }
+    }
+
+    /// Fallible variant of [`Self::finish_ratchet_tree_fetch`] used by one-shot
+    /// sync callers that must surface settlement errors (with partial progress)
+    /// instead of silently dropping them.
+    async fn finish_ratchet_tree_fetch_try(
+        &mut self,
+        outcome: RatchetTreeFetchOutcome,
+    ) -> Result<bool, AppError> {
+        self.finish_ratchet_tree_fetch_try_at(outcome, unix_now_seconds())
+            .await
+    }
+
+    async fn finish_ratchet_tree_fetch_try_at(
+        &mut self,
+        outcome: RatchetTreeFetchOutcome,
+        now: u64,
+    ) -> Result<bool, AppError> {
         self.ratchet_tree_receive
             .in_flight
             .remove(&outcome.delivery_id_hex);
@@ -1778,18 +1808,7 @@ impl AppClient {
             downloaded_bytes,
             now,
         );
-        match self.finish_ratchet_tree_fetch_inner(outcome, now).await {
-            Ok(joined_or_changed) => joined_or_changed,
-            Err(error) => {
-                tracing::warn!(
-                    target: TRACE_TARGET,
-                    method = "finish_ratchet_tree_fetch",
-                    error_kind = error.privacy_safe_kind(),
-                    "failed settling fetched ratchet-tree delivery; delivery remains held"
-                );
-                false
-            }
-        }
+        self.finish_ratchet_tree_fetch_inner(outcome, now).await
     }
 
     async fn finish_ratchet_tree_fetch_inner(
@@ -3195,6 +3214,48 @@ impl AppClient {
                     .await
             }
         }
+    }
+
+    /// Drive any due trusted external ratchet-tree fetches for a one-shot
+    /// [`crate::MarmotApp::sync_account`] call, which has no long-lived
+    /// `AccountWorker` to run off-worker fetches after the relay drain.
+    /// Returns whether any fetch joined a group or changed visible state.
+    pub(crate) async fn drive_due_ratchet_tree_fetches_for_one_shot_sync(
+        &mut self,
+        summary: &mut crate::SyncSummary,
+    ) -> Result<bool, AppError> {
+        let mut changed = false;
+        let mut visited = std::collections::HashSet::new();
+        loop {
+            let fetch = match self.prepare_ratchet_tree_fetch() {
+                Ok(Some(fetch)) => fetch,
+                Ok(None) => break,
+                Err(error) => {
+                    summary.merge(self.take_pending_applied_sync_summary());
+                    return Err(error);
+                }
+            };
+            if !visited.insert(fetch.delivery_id_hex.clone()) {
+                self.ratchet_tree_receive
+                    .in_flight
+                    .remove(&fetch.delivery_id_hex);
+                break;
+            }
+            let outcome = fetch.run().await;
+            match self.finish_ratchet_tree_fetch_try(outcome).await {
+                Ok(joined_or_changed) => {
+                    if joined_or_changed {
+                        changed = true;
+                    }
+                }
+                Err(error) => {
+                    summary.merge(self.take_pending_applied_sync_summary());
+                    return Err(error);
+                }
+            }
+        }
+        summary.merge(self.take_pending_applied_sync_summary());
+        Ok(changed)
     }
 
     #[cfg(test)]

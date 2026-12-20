@@ -43,10 +43,7 @@ use cgka_traits::maintenance::{
     GroupMaintenanceState, ReInitAutoUpgrade, ReInitAutoUpgradeRequest, ReInitAutoUpgradeStep,
     ReInitPhase2Undeliverable,
 };
-use cgka_traits::{
-    EngineError, EpochId, GroupId, MemberId, RATCHET_TREE_INLINE_THRESHOLD_BYTES, Timestamp,
-    TransportAdapter,
-};
+use cgka_traits::{EngineError, EpochId, GroupId, MemberId, Timestamp, TransportAdapter};
 
 use super::{
     AccountDeviceEffects, AccountDeviceRuntime, MaintenanceTiming, TRACE_TARGET, boxed,
@@ -522,7 +519,7 @@ where
             group_id,
             target,
             transition,
-            self.reinit_phase2_by_host && self.reinit_phase2_tree_by_reference,
+            self.has_deployment_ratchet_tree_upload_endpoints(),
         )?;
         let inline = &measured.inline.welcomes;
         let recipients = inline
@@ -538,7 +535,7 @@ where
                 .iter()
                 .map(|welcome| self.sealed_welcome_len(welcome))
                 .max()
-                .is_some_and(|len| len > RATCHET_TREE_INLINE_THRESHOLD_BYTES);
+                .is_some_and(|len| len > self.ratchet_tree_inline_threshold_bytes());
             if past_threshold || !inline_fits {
                 let referenced_fits = self
                     .welcome_oversized_for_relays(&recipients, referenced)
@@ -785,50 +782,43 @@ where
     }
 
     /// Complete Phase 2 of every settled `ReInit` this device won, while one
-    /// may be owed, with the ratchet tree inline. A failed read or Phase 2 is
-    /// retried on the next pass. A host that completes them itself
-    /// ([`Self::set_reinit_phase2_by_host`]) is left to.
+    /// may be owed, using the unified Policy A ratchet-tree delivery
+    /// coordinator (inline up to 64 KiB when relays admit it, otherwise out-of-band
+    /// via the configured `RatchetTreeBlobUploader`). A failed read or Phase 2
+    /// stays owed and is retried on the next pass.
     pub(super) async fn complete_owed_reinit_phase2(
         &mut self,
         output: &mut AccountDeviceEffects,
     ) -> AccountResult<()> {
-        if self.reinit_phase2_by_host {
+        let owed = self.take_owed_reinit_phase2();
+        if owed.is_empty() {
             return Ok(());
         }
-        for group_id in self.take_owed_reinit_phase2() {
+        // Keep the wake armed across every `.await` so cancelling this future
+        // mid-upload does not drop remaining owed Phase 2 completions.
+        self.reinit_phase2_owed = true;
+        let mut any_failed = false;
+        for group_id in owed {
             match boxed(|| self.complete_reinit_phase2(&group_id)).await {
                 Ok(effects) => output.absorb_account_effects(effects),
-                Err(error) => self.reinit_phase2_failed(
-                    error
-                        .as_engine_error()
-                        .map_or("other", EngineError::privacy_safe_kind),
-                ),
+                Err(error) => {
+                    any_failed = true;
+                    let kind = match &error {
+                        AccountError::RatchetTreeBlobUploadFailed => {
+                            "ratchet_tree_blob_upload_failed"
+                        }
+                        other => other
+                            .as_engine_error()
+                            .map_or("other", EngineError::privacy_safe_kind),
+                    };
+                    self.reinit_phase2_failed(kind);
+                }
             }
         }
+        if !any_failed {
+            self.reinit_phase2_owed = false;
+        }
         Ok(())
-    }
-
-    /// Have the host complete owed Phase 2s ([`Self::take_owed_reinit_phase2`])
-    /// instead of maintenance, so it can deliver a large `G_new`'s ratchet
-    /// tree by reference (mdk#4191). Maintenance still wakes while one is owed.
-    pub fn set_reinit_phase2_by_host(&mut self, by_host: bool) {
-        self.reinit_phase2_by_host = by_host;
-    }
-
-    /// Whether the host that completes Phase 2s
-    /// ([`Self::set_reinit_phase2_by_host`]) can put a ratchet tree on
-    /// Blossom for every group, as a deployment endpoint lets it. An
-    /// automatic `ReInit` commits Phase 1 only when Phase 2 can reach every
-    /// member (mdk#4199): with this off, only when the inline Welcomes fit
-    /// the relays.
-    pub fn set_reinit_phase2_tree_by_reference(&mut self, available: bool) {
-        self.reinit_phase2_tree_by_reference = available;
-    }
-
-    /// Whether the Phase 2 host can put a ratchet tree on Blossom
-    /// ([`Self::set_reinit_phase2_tree_by_reference`]).
-    pub fn reinit_phase2_tree_by_reference(&self) -> bool {
-        self.reinit_phase2_tree_by_reference
     }
 
     /// The groups whose Phase 2 this device owes, if one may be: taking them
@@ -868,9 +858,21 @@ where
         );
     }
 
-    /// Complete `old_group_id`'s Phase 2 with the ratchet tree inline and
-    /// publish `G_new`'s Welcomes.
+    /// Complete `old_group_id`'s Phase 2 and publish `G_new`'s Welcomes,
+    /// delivering the ratchet tree out-of-band via the configured uploader
+    /// when Policy A (64 KiB cap) or relay limits require it.
     pub async fn complete_reinit_phase2(
+        &mut self,
+        old_group_id: &GroupId,
+    ) -> AccountResult<AccountDeviceEffects> {
+        self.complete_reinit_phase2_with_ratchet_tree_delivery(old_group_id)
+            .await
+    }
+
+    /// Complete `old_group_id`'s Phase 2 strictly inline and publish `G_new`'s
+    /// Welcomes (internal helper used when Policy A selects inline delivery or
+    /// after an explicit-room fallback).
+    pub(super) async fn complete_reinit_phase2_inline(
         &mut self,
         old_group_id: &GroupId,
     ) -> AccountResult<AccountDeviceEffects> {

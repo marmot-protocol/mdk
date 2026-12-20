@@ -1230,14 +1230,14 @@ async fn a_later_invite_too_large_for_the_inbox_goes_by_reference_under_the_inli
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pr5_app_r5_upload_failure_fallback_or_typed_refusal() {
-    // 1. Default 2 MiB relay limits: Blossom upload failure rolls back external Commit and falls back to inline.
+    // 1. Explicit 2 MiB relay limit: Blossom upload failure rolls back external Commit and safely falls back to inline.
     let SendFixture {
         dir: _dir1,
         relay: relay1,
         fetcher: fetcher1,
         blossom: blossom1,
         app: app1,
-    } = SendFixture::new(&[]);
+    } = SendFixture::new(&[(RELAY, 2_097_152)]);
     create_accounts(&app1, &["alice", "bob"]);
     let peers = Members::new(&app1, &relay1, &fetcher1);
     let (mut bob1, bob1_acc) = peers.open("bob", TreeSupport::Reference, RELAY).await;
@@ -1255,6 +1255,37 @@ async fn pr5_app_r5_upload_failure_fallback_or_typed_refusal() {
     assert_eq!(commits_after, commits_before + 1);
     deliver_to_client(&mut bob1, &relay1).await;
     assert!(bob1.state_group_record(&large1).is_some());
+
+    // 1b. Unknown relay limit: Blossom upload failure publishes NOTHING and fails
+    // with AppError::RatchetTreeBlobUploadFailed rather than silently falling back inline.
+    let SendFixture {
+        dir: _dir_unknown,
+        relay: relay_unknown,
+        fetcher: fetcher_unknown,
+        blossom: blossom_unknown,
+        app: app_unknown,
+    } = SendFixture::new(&[]);
+    let home_unknown = app_unknown.account_home();
+    home_unknown.create_account("alice").unwrap();
+    home_unknown.create_account("bob").unwrap();
+    let peers = Members::new(&app_unknown, &relay_unknown, &fetcher_unknown);
+    let (_bob_u, bob_u_acc) = peers.open("bob", TreeSupport::Reference, RELAY).await;
+    let mut alice_u = app_unknown.client("alice").await.unwrap();
+    let large_u = setup_large_capable_group(&mut alice_u, &fetcher_unknown, 57).await;
+    let commits_before_u = group_message_count(&relay_unknown);
+    blossom_unknown.set_fail_uploads(true);
+    let err_u = invite_one(&mut alice_u, &large_u, &bob_u_acc)
+        .await
+        .expect_err("must refuse when Blossom fails and inbox relay limit is unknown");
+    assert!(
+        matches!(err_u, AppError::RatchetTreeBlobUploadFailed),
+        "got {err_u:?}"
+    );
+    assert_eq!(
+        group_message_count(&relay_unknown),
+        commits_before_u,
+        "unknown-limit relay must not receive an inline fallback commit"
+    );
 
     // 2. Tight 32 KiB inbox relay limit: Blossom upload failure publishes NOTHING, claims NOTHING,
     // and fails with AppError::RatchetTreeBlobUploadFailed.
@@ -3236,6 +3267,256 @@ mod sibling_v4_send {
             "phone must join external founding group created right before laptop crash/reopen"
         );
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_sibling_add_over_64kib_upgrades_to_blossom_at_drain_and_refuses_unknown_relay_fallback()
+     {
+        let Siblings {
+            blossom,
+            relay,
+            fetcher,
+            _phone_dir,
+            laptop_dir,
+            deployment,
+            laptop_app,
+            mut phone,
+            mut laptop,
+            ..
+        } = crate::client::boxed(|| linked_siblings(0x5c)).await;
+
+        // Open Bob on a separate account dir sharing the same relay & directory fetcher.
+        let bob_dir = tempfile::tempdir().unwrap();
+        let bob_app = sibling_app(&bob_dir, &relay, deployment.clone(), Some(&fetcher));
+        AccountHome::open(bob_dir.path())
+            .create_account("bob")
+            .unwrap();
+        let bob_peers = Members::new(&bob_app, &relay, &fetcher);
+        let (mut bob, bob_acc) =
+            crate::client::boxed(|| bob_peers.open("bob", TreeSupport::Reference, RELAY)).await;
+        let bob_id = bob_acc.account_id_hex.clone();
+        remember_test_member_inbox(&laptop_app, &bob_id, RELAY);
+
+        // Tag laptop in the device group first (before phone stocks private KPs)
+        // so laptop can create `large_chat` with `account-devices.v1` enabled
+        // without adding phone at founding.
+        let _ = crate::client::boxed(|| laptop.run_due_maintenance()).await;
+        deliver_all(&mut phone, &relay).await;
+        let _ = crate::client::boxed(|| phone.sync()).await;
+
+        let mut members = vec![bob_id.clone()];
+        add_capable_members(&laptop_app, &fetcher, &mut members, "qsib", 57, RELAY);
+        let member_refs: Vec<&str> = members.iter().map(String::as_str).collect();
+        let large_chat =
+            crate::client::boxed(|| laptop.create_group("queued-sibling", &member_refs))
+                .await
+                .unwrap()
+                .operation
+                .expect("large chat created");
+        deliver_all(&mut bob, &relay).await;
+        let _ = crate::client::boxed(|| bob.sync()).await;
+        let _ = bob.drive_ratchet_tree_fetches_for_test().await;
+        assert!(
+            bob.state_group_record(&large_chat).is_some(),
+            "Bob must join the large chat before sending SelfUpdate"
+        );
+        assert!(
+            phone.state_group_record(&large_chat).is_none(),
+            "phone must not be in large_chat yet"
+        );
+
+        // Let laptop request `large_chat`'s ciphersuite stock from phone, then
+        // let phone tag itself and deliver private KPs to laptop (syncing
+        // laptop without running laptop's gap-fill maintenance yet).
+        let _ = crate::client::boxed(|| laptop.run_due_maintenance()).await;
+        for _ in 0..3 {
+            deliver_all(&mut phone, &relay).await;
+            let _ = crate::client::boxed(|| phone.sync()).await;
+            let _ = crate::client::boxed(|| phone.run_due_maintenance()).await;
+            deliver_all(&mut laptop, &relay).await;
+            let _ = crate::client::boxed(|| laptop.sync()).await;
+        }
+        let stocked = laptop_app
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .received_private_key_packages()
+            .unwrap();
+        assert!(
+            !stocked.is_empty(),
+            "phone must have stocked at least one private KeyPackage on laptop"
+        );
+        let sibling_kp = stocked
+            .into_iter()
+            .find_map(|pkg| {
+                let sibling_slot_bytes = hex::decode(&pkg.issuer_slot_hex).ok()?;
+                let sibling_slot: [u8; 32] = sibling_slot_bytes.try_into().ok()?;
+                let sibling = cgka_traits::engine::SiblingKeyPackage {
+                    slot: sibling_slot,
+                    key_package: AppClient::received_private_key_package(&pkg),
+                };
+                laptop
+                    .runtime
+                    .sibling_add_refusal(&large_chat, &sibling)
+                    .is_ok_and(|refusal| refusal.is_none())
+                    .then_some(sibling)
+            })
+            .expect("phone must have stocked a private KeyPackage compatible with large_chat");
+        let device_group_id = laptop
+            .device_group_exchange()
+            .ok()
+            .flatten()
+            .map(|ex| ex.group_id);
+        drop(laptop);
+
+        // Reopen laptop with a 60s settlement window so Bob's SelfUpdate leaves
+        // `large_chat` unsettled.
+        let make_laptop_app = |quiescence_ms: u64| {
+            let mut app = sibling_app(&laptop_dir, &relay, deployment.clone(), Some(&fetcher));
+            app.inner_mut().config = app
+                .inner
+                .config
+                .clone()
+                .with_dev_settlement_quiescence_ms(quiescence_ms)
+                .with_dev_scheduled_convergence_delay_ms(0);
+            app
+        };
+        let unsettled_app = make_laptop_app(60_000);
+        let mut laptop = crate::client::boxed(|| unsettled_app.client("alice"))
+            .await
+            .unwrap();
+
+        // Bob's SelfUpdate opens a 60s settlement window on `large_chat`.
+        bob.runtime
+            .send(cgka_traits::engine::SendIntent::SelfUpdate {
+                group_id: large_chat.clone(),
+            })
+            .await
+            .unwrap();
+        deliver_all(&mut laptop, &relay).await;
+
+        // Send an empty-forwarded AddOwnAccountDevices (> 64 KiB Welcome) while
+        // `large_chat` is unsettled: it must queue cleanly without uploading to
+        // Blossom yet.
+        let puts_before_queue = blossom.put_count();
+        laptop
+            .runtime
+            .send_add_own_account_devices_with_ratchet_tree_delivery(
+                cgka_traits::engine::SendIntent::AddOwnAccountDevices {
+                    group_id: large_chat.clone(),
+                    siblings: vec![sibling_kp],
+                    forwarded: cgka_traits::engine::ForwardedInvitation::default(),
+                },
+                device_group_id.as_ref(),
+                marmot_forensics::AuditEventContext::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            laptop
+                .runtime
+                .has_queued_outbound_intents(&large_chat)
+                .unwrap(),
+            "unsettled AddOwnAccountDevices over 64 KiB must queue cleanly"
+        );
+        assert_eq!(
+            blossom.put_count(),
+            puts_before_queue,
+            "queued AddOwnAccountDevices must not upload to Blossom before drain"
+        );
+        drop(laptop);
+
+        // Reopen laptop with zero quiescence and failing Blossom: drain must
+        // refuse inline fallback onto unknown-limit device-group relays and arm backoff.
+        let settled_app = make_laptop_app(0);
+        let mut laptop = crate::client::boxed(|| settled_app.client("alice"))
+            .await
+            .unwrap();
+        let commits_before_fail = group_message_count(&relay);
+        blossom.set_fail_uploads(true);
+        let _ = laptop
+            .runtime
+            .advance_convergence(&large_chat)
+            .await
+            .unwrap();
+        assert!(
+            laptop
+                .runtime
+                .has_queued_outbound_intents(&large_chat)
+                .unwrap(),
+            "failed Blossom upload on unknown-limit relay must keep sibling Add queued"
+        );
+        assert_eq!(
+            group_message_count(&relay),
+            commits_before_fail,
+            "drained sibling Add must not fall back inline onto unknown-limit relays"
+        );
+        let schedule = laptop.convergence_schedule_state(&large_chat).unwrap();
+        assert!(
+            matches!(
+                schedule,
+                crate::client::ConvergenceScheduleState::PendingOutbound {
+                    retry_after_ms: Some(delay)
+                } if delay > 0
+            ),
+            "failed drained sibling Add upload must arm backoff in convergence schedule, got {schedule:?}"
+        );
+        drop(laptop);
+
+        // Once Blossom recovers and backoff clears on reopen, drain upgrades
+        // the queued AddOwnAccountDevices to ExternalReference, uploads to
+        // Blossom, emits SiblingWelcomeV4, and phone joins!
+        blossom.set_fail_uploads(false);
+        let mut laptop = crate::client::boxed(|| settled_app.client("alice"))
+            .await
+            .unwrap();
+        let puts_before_drain = blossom.put_count();
+        for _ in 0..8 {
+            let _ = laptop
+                .runtime
+                .advance_convergence(&large_chat)
+                .await
+                .unwrap();
+            if !laptop
+                .runtime
+                .has_queued_outbound_intents(&large_chat)
+                .unwrap()
+            {
+                break;
+            }
+        }
+        assert!(
+            !laptop
+                .runtime
+                .has_queued_outbound_intents(&large_chat)
+                .unwrap(),
+            "queued sibling Add must drain and confirm once Blossom recovers"
+        );
+        assert_eq!(
+            blossom.put_count(),
+            puts_before_drain + 1,
+            "drained sibling Add must upload its ratchet tree to Blossom"
+        );
+        let owed = laptop
+            .runtime
+            .owed_sibling_welcomes(Timestamp(unix_now_seconds()))
+            .unwrap();
+        assert!(
+            owed.iter()
+                .filter(|item| item.group_id == large_chat)
+                .any(|item| SiblingWelcome::decode(&item.content)
+                    .is_ok_and(|sw| sw.ratchet_tree.is_some())),
+            "drained external sibling Add must emit SiblingWelcomeV4 with ratchet_tree reference"
+        );
+        let _ = crate::client::boxed(|| laptop.send_owed_sibling_welcomes(&[])).await;
+        deliver_all(&mut phone, &relay).await;
+        let _ = crate::client::boxed(|| phone.sync()).await;
+        let _ = crate::client::boxed(|| phone.run_due_maintenance()).await;
+        let _ = phone.drive_ratchet_tree_fetches_for_test().await;
+        assert!(
+            phone.state_group_record(&large_chat).is_some(),
+            "phone must join large chat from drained external SiblingWelcomeV4"
+        );
+    }
 }
 
 /// mdk#4432: sender custody must not beacon `HEAD` every 6 hours over the
@@ -3898,4 +4179,369 @@ async fn custody_delayed_partial_retry_rechecks_all_locators_after_ttl() {
         .unwrap()
         .unwrap();
     assert_eq!(verified.last_verified_at, Some(t2));
+}
+
+/// Producer 3 (engine-drained queued invite): inviting a `0xF2E1`-capable member
+/// whose Welcome exceeds 64 KiB while a settlement window is open queues cleanly
+/// in `queued_outbound_intents` (no `InvalidTransition`), refuses silent inline
+/// fallback on an unknown-limit relay when Blossom is down, and upgrades to
+/// Blossom at drain time once Blossom is healthy so the invitee fetches and joins.
+#[cfg(feature = "test-policy-overrides")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_invite_over_64kib_upgrades_to_blossom_at_drain_and_refuses_unknown_relay_fallback()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let blossom = SendBlossomServer::start();
+
+    let make_app = |quiescence_ms: u64| {
+        let mut app = app_with_send_config(
+            &dir,
+            relay.clone(),
+            Some(fetcher.clone()),
+            vec![blossom.base_url.clone()],
+            &[],
+        );
+        app.inner_mut().config = app
+            .inner
+            .config
+            .clone()
+            .with_dev_settlement_quiescence_ms(quiescence_ms)
+            .with_dev_scheduled_convergence_delay_ms(0);
+        app
+    };
+
+    let open_window_app = make_app(60_000);
+    let home = open_window_app.account_home();
+    for name in ["alice", "bob", "carol"] {
+        home.create_account(name).unwrap();
+    }
+    let peers = Members::new(&open_window_app, &relay, &fetcher);
+    let (mut bob, bob_acc) = peers.open("bob", TreeSupport::Reference, RELAY).await;
+    let (mut carol, carol_acc) = peers.open("carol", TreeSupport::Reference, RELAY).await;
+
+    // Seed a group whose inline Welcome exceeds 64 KiB and includes Bob so Bob
+    // can send a SelfUpdate that opens a settlement window on Alice.
+    let mut alice = open_window_app.client("alice").await.unwrap();
+    let mut members = vec![bob_acc.account_id_hex.clone()];
+    add_capable_members(&open_window_app, &fetcher, &mut members, "qfill", 57, RELAY);
+    let member_refs: Vec<&str> = members.iter().map(String::as_str).collect();
+    let group_id = alice
+        .create_group("queued-blossom", &member_refs)
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+    deliver_and_fetch(&mut bob, &relay).await;
+    assert!(bob.state_group_record(&group_id).is_some());
+
+    // Bob's SelfUpdate opens a 60s settlement window on Alice.
+    bob.runtime
+        .send(cgka_traits::engine::SendIntent::SelfUpdate {
+            group_id: group_id.clone(),
+        })
+        .await
+        .unwrap();
+    deliver_to_client(&mut alice, &relay).await;
+
+    // Inviting Carol while the window is open queues cleanly (no InvalidTransition).
+    let puts_before_queue = blossom.put_count();
+    let invited = invite_one(&mut alice, &group_id, &carol_acc).await.unwrap();
+    assert!(invited.result.operation.is_some());
+    assert!(
+        alice
+            .runtime
+            .has_queued_outbound_intents(&group_id)
+            .unwrap(),
+        "invite over 64 KiB must queue cleanly while settlement window is open"
+    );
+    assert_eq!(
+        blossom.put_count(),
+        puts_before_queue,
+        "queued invite must not upload to Blossom before drain time"
+    );
+    drop(alice);
+
+    // Reopen Alice with zero settlement quiescence so drain runs immediately.
+    let settled_app = make_app(0);
+    let mut alice = settled_app.client("alice").await.unwrap();
+    let commits_before_fail = group_message_count(&relay);
+    blossom.set_fail_uploads(true);
+    let _ = alice.runtime.advance_convergence(&group_id).await.unwrap();
+    assert!(
+        alice
+            .runtime
+            .has_queued_outbound_intents(&group_id)
+            .unwrap(),
+        "when Blossom fails on an unknown-limit relay, queued invite must stay queued for retry"
+    );
+    assert_eq!(
+        group_message_count(&relay),
+        commits_before_fail,
+        "must not fall back inline onto an unknown-limit relay during drain"
+    );
+    let schedule = alice.convergence_schedule_state(&group_id).unwrap();
+    assert!(
+        matches!(
+            schedule,
+            crate::client::ConvergenceScheduleState::PendingOutbound {
+                retry_after_ms: Some(delay)
+            } if delay > 0
+        ),
+        "failed drained invite upload must arm retry backoff, got {schedule:?}"
+    );
+    let puts_after_first_fail = blossom.put_count();
+    let _ = alice.runtime.advance_convergence(&group_id).await.unwrap();
+    assert_eq!(
+        blossom.put_count(),
+        puts_after_first_fail,
+        "immediate re-drain inside backoff window must not repeat Blossom PUTs"
+    );
+    drop(alice);
+
+    // Once Blossom recovers (reopen clears ephemeral backoff), drain upgrades
+    // the queued invite to ExternalReference, uploads the tree, publishes the
+    // Add Commit + referenced Welcome, and Carol joins.
+    blossom.set_fail_uploads(false);
+    let mut alice = settled_app.client("alice").await.unwrap();
+    let puts_before_drain = blossom.put_count();
+    for _ in 0..8 {
+        let _ = alice.runtime.advance_convergence(&group_id).await.unwrap();
+        if !alice
+            .runtime
+            .has_queued_outbound_intents(&group_id)
+            .unwrap()
+        {
+            break;
+        }
+    }
+    assert!(
+        !alice
+            .runtime
+            .has_queued_outbound_intents(&group_id)
+            .unwrap(),
+        "queued invite should drain and confirm once Blossom recovers"
+    );
+    assert_eq!(
+        blossom.put_count(),
+        puts_before_drain + 1,
+        "drained queued invite must upload its ratchet tree to Blossom"
+    );
+    deliver_and_fetch(&mut carol, &relay).await;
+    assert!(
+        carol.state_group_record(&group_id).is_some(),
+        "Carol must join after fetching the ratchet tree uploaded at drain time"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumed_inline_invite_plan_switches_to_blossom_after_tree_crosses_threshold() {
+    let SendFixture {
+        dir: _dir,
+        relay,
+        fetcher,
+        blossom,
+        app,
+    } = SendFixture::new(&[]);
+    let home = app.account_home();
+    for name in ["alice", "bob", "carol"] {
+        home.create_account(name).unwrap();
+    }
+    let peers = Members::new(&app, &relay, &fetcher);
+    let (_bob, bob_acc) = peers.open("bob", TreeSupport::Reference, RELAY).await;
+    let (mut carol, carol_acc) = peers.open("carol", TreeSupport::Reference, RELAY).await;
+
+    // Seed a group whose inline Welcome exceeds the 64 KiB threshold (modeling
+    // either earlier batches growing the tree or a restart across the 1 MiB ->
+    // 64 KiB threshold upgrade).
+    let mut alice = app.client("alice").await.unwrap();
+    let mut members = vec![bob_acc.account_id_hex.clone()];
+    add_capable_members(&app, &fetcher, &mut members, "resplan", 57, RELAY);
+    let member_refs: Vec<&str> = members.iter().map(String::as_str).collect();
+    let group_id = alice
+        .create_group("resumed-inline-plan", &member_refs)
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+
+    // Persist a durable invite plan whose batch was stored as `Inline` for
+    // `0xF2E1`-capable Carol.
+    let inline_plan = storage_sqlite::StoredInvitePlan {
+        plan_id: "stored-inline-plan-crosses-64kib".into(),
+        group_id_hex: hex::encode(group_id.as_slice()),
+        source: storage_sqlite::StoredInvitePlanSource::Invite,
+        status: storage_sqlite::StoredInvitePlanStatus::Active,
+        held_reason: None,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        next_attempt_at_ms: 0,
+        retry_attempts: 0,
+        directory_incomplete_attempts: 0,
+        next_batch_seq: 1,
+        in_flight: None,
+        pending_batches: vec![storage_sqlite::StoredInvitePlanBatch {
+            members: vec![carol_acc.account_id_hex.clone()],
+            tree_mode: storage_sqlite::StoredInviteTreeMode::Inline,
+        }],
+        terminal_failure_kind: None,
+        members: vec![storage_sqlite::StoredInvitePlanMember {
+            position: 0,
+            account_id_hex: carol_acc.account_id_hex.clone(),
+            initial_admin: false,
+            tree_mode: storage_sqlite::StoredInviteTreeMode::Inline,
+            status: storage_sqlite::StoredInvitePlanMemberStatus::Pending,
+            updated_at_ms: 1,
+        }],
+    };
+    app.account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .create_invite_plan(&inline_plan)
+        .unwrap();
+
+    // Resuming the durable Inline plan must re-evaluate live Policy A after
+    // pre-send sync, upgrade to ExternalReference, upload to Blossom, and let
+    // Carol join.
+    let puts_before = blossom.put_count();
+    let _ = alice.advance_durable_invite_plans().await.unwrap();
+    assert_eq!(
+        blossom.put_count(),
+        puts_before + 1,
+        "resumed Inline invite plan must re-evaluate Policy A and upload to Blossom"
+    );
+    deliver_and_fetch(&mut carol, &relay).await;
+    assert!(
+        carol.state_group_record(&group_id).is_some(),
+        "Carol must join from Blossom ratchet tree uploaded by resumed Inline invite plan"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_account_preserves_partial_progress_when_ratchet_tree_fetch_prepare_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let bob_acc = home.create_account("bob").unwrap();
+
+    let relay = crate::tests::limited_relay::app_relay().await;
+    let url = relay.url().await.to_string();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        url.clone(),
+        MarmotAppConfig::default()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_dev_settlement_quiescence_ms(0),
+    );
+    remember_test_member_inbox(&app, &bob_acc.account_id_hex, &url);
+
+    let mut bob = app.client("bob").await.unwrap();
+    bob.publish_key_package().await.unwrap();
+    drop(bob);
+
+    let mut alice = app.client("alice").await.unwrap();
+    let group_id = alice
+        .create_group("inline-before-fetch-error", &[&bob_acc.account_id_hex])
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+    drop(alice);
+
+    // Corrupt only the held-ratchet-tree table so the initial relay sync
+    // durably joins `group_id`, then `prepare_ratchet_tree_fetch` fails with a
+    // storage error. `sync_account` must surface `Ok(Err(SyncFailure))` with
+    // `group_id` preserved in `partial_summary`, never an outer `Err`.
+    app.account_storage("bob")
+        .unwrap()
+        .execute_batch_for_test("DROP TABLE held_ratchet_tree_welcomes;")
+        .unwrap();
+
+    let outcome = app.sync_account("bob").await.expect(
+        "storage error during post-sync fetch prepare must return SyncFailure, not outer Err",
+    );
+    let failure = outcome.expect_err("broken held_ratchet_tree_welcomes table must fail sync");
+    assert!(
+        failure
+            .source
+            .to_string()
+            .contains("held_ratchet_tree_welcomes"),
+        "failure must originate from held_ratchet_tree_welcomes prepare query, got: {}",
+        failure.source
+    );
+    assert!(
+        failure.partial_summary.joined_groups.contains(&group_id),
+        "SyncFailure::partial_summary must preserve durable join progress from initial sync: {:?}",
+        failure.partial_summary.joined_groups
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_account_surfaces_sync_failure_when_ratchet_tree_fetch_settlement_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let bob_acc = home.create_account("bob").unwrap();
+
+    let relay = crate::tests::limited_relay::app_relay().await;
+    let url = relay.url().await.to_string();
+    let blossom = SendBlossomServer::start();
+    let deployment = MarmotDeployment {
+        new_group_media_endpoints: vec![blossom.base_url.clone()],
+        ..MarmotDeployment::neutral()
+    };
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        url.clone(),
+        MarmotAppConfig::default()
+            .with_deployment(deployment)
+            .with_allow_loopback_relay_endpoints(true)
+            .with_allow_loopback_blob_endpoints(true)
+            .with_dev_settlement_quiescence_ms(0),
+    );
+    remember_test_member_inbox(&app, &bob_acc.account_id_hex, &url);
+
+    let mut bob = app.client("bob").await.unwrap();
+    bob.publish_key_package().await.unwrap();
+    drop(bob);
+
+    // 2-member PQ founding Welcome (~77 KiB > 64 KiB) uploads its ratchet tree
+    // to the local Blossom server and sends a `0xF2E1` referenced Welcome.
+    let mut alice = app.client("alice").await.unwrap();
+    let _group_id = alice
+        .create_group("blossom-settlement-error", &[&bob_acc.account_id_hex])
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+    drop(alice);
+    assert_eq!(blossom.put_count(), 1);
+
+    // Fail only the app-projection INSERT into `account_groups` after the
+    // Blossom ratchet tree is fetched and MLS join runs. `sync_account` must
+    // return `Ok(Err(SyncFailure))` instead of silently swallowing the error.
+    app.account_storage("bob")
+        .unwrap()
+        .execute_batch_for_test(
+            "CREATE TRIGGER fail_group_projection \
+             BEFORE INSERT ON account_groups \
+             BEGIN SELECT RAISE(ABORT, 'injected_projection_failure'); END;",
+        )
+        .unwrap();
+
+    let outcome = app
+        .sync_account("bob")
+        .await
+        .expect("settlement error during one-shot sync must return SyncFailure, not outer Err");
+    let failure =
+        outcome.expect_err("projection failure during ratchet-tree settlement must fail sync");
+    assert!(
+        failure
+            .source
+            .to_string()
+            .contains("injected_projection_failure"),
+        "expected injected projection failure, got: {}",
+        failure.source
+    );
 }

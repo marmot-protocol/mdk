@@ -2399,3 +2399,263 @@ fn pr5_r7_external_invite_excludes_stored_legacy_add_proposal_and_preserves_it()
             .any(|m| m.id == carol.self_id())
     );
 }
+
+#[test]
+fn restage_drained_queued_intent_rejects_after_fanout_persistence_and_restart() {
+    use cgka_traits::storage::OutboundFanoutStorage as _;
+    use cgka_traits::{
+        EpochState, OutboundFanout, TransportEndpoint, TransportPublishRequest,
+        TransportPublishTarget,
+    };
+
+    let clock = FixedClock::at(APP_TIME);
+    let (mut alice, alice_storage) = build_client_with_clock(b"restage-guard-alice", clock.clone());
+    let (mut bob, _bob_storage) = build_client_with_clock(b"restage-guard-bob", clock.clone());
+    let (mut carol, _carol_storage) =
+        build_client_with_clock(b"restage-guard-carol", clock.clone());
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
+
+    let (gid, created) = alice
+        .create_group(group_request("restage-guard-group", vec![bob_kp]))
+        .unwrap();
+    let SendResult::FoundingGroupCreated { welcomes } = created else {
+        panic!("expected FoundingGroupCreated");
+    };
+    let (bob_msg, bob_peeled) = peeled_external_welcome(
+        b"restage-guard-bob-welcome",
+        alice.self_id(),
+        bob.self_id(),
+        welcomes[0].payload.ciphertext.clone(),
+        Timestamp(APP_TIME),
+        None,
+        None,
+    );
+    assert_eq!(
+        bob.ingest_unsealed_with_ratchet_tree(bob_msg, Ok(bob_peeled), None)
+            .unwrap(),
+        IngestOutcome::Processed
+    );
+
+    // Bob's SelfUpdate opens a settlement window on Alice.
+    let SendResult::GroupEvolution {
+        msg: bob_update,
+        pending: bob_pending,
+        ..
+    } = bob
+        .send(SendIntent::SelfUpdate {
+            group_id: gid.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("expected GroupEvolution from Bob SelfUpdate");
+    };
+    bob.confirm_published(bob_pending).unwrap();
+    alice.ingest(bob_update).unwrap();
+
+    // Queue Carol's Invite while unsettled.
+    let SendResult::Queued { intent_id, .. } = alice
+        .send_host_change_with_ratchet_tree_mode_and_audit_context(
+            SendIntent::Invite {
+                group_id: gid.clone(),
+                key_packages: vec![carol_kp],
+                initial_admins: vec![],
+            },
+            OutboundRatchetTreeMode::ExternalReference,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("expected unsettled ExternalReference Invite to queue cleanly");
+    };
+
+    // Advance past settlement quiescence so the queued Invite drains inline.
+    let drained = alice
+        .converge_and_drain_queued_outbound_intents(&gid, u64::MAX / 2)
+        .unwrap();
+    let (commit_msg, pending) = drained
+        .into_iter()
+        .find_map(|res| match res {
+            SendResult::GroupEvolution { msg, pending, .. } => Some((msg, pending)),
+            _ => None,
+        })
+        .expect("drained queued Invite commit");
+
+    // Persist a matching OutboundFanout (simulating fanout staging before network publish).
+    let TransportEnvelope::GroupMessage { transport_group_id } = &commit_msg.envelope else {
+        panic!("expected Group envelope on drained Invite commit");
+    };
+    let request = TransportPublishRequest {
+        account_id: alice.self_id(),
+        message: commit_msg.clone(),
+        target: TransportPublishTarget::Group {
+            group_id: gid.clone(),
+            transport_group_id: transport_group_id.clone(),
+            endpoints: vec![TransportEndpoint("wss://relay.example".into())],
+        },
+        required_acks: 1,
+    };
+    let mut fanout =
+        OutboundFanout::stage(request, Some(pending), Some(gid.clone()), APP_TIME * 1000).unwrap();
+    fanout.set_queued_intent(intent_id.clone()).unwrap();
+    alice_storage.put_outbound_fanout(&fanout).unwrap();
+
+    // Immediate rejection before restart.
+    let err = alice
+        .restage_drained_queued_intent(pending, OutboundRatchetTreeMode::ExternalReference)
+        .expect_err("restaging must reject once a matching OutboundFanout is persisted");
+    assert!(
+        matches!(err, EngineError::InvalidTransition(_)),
+        "expected InvalidTransition, got {err:?}"
+    );
+    assert!(
+        matches!(alice.epoch_state(&gid), Some(EpochState::PendingPublish(_))),
+        "rejected restage must leave PendingPublish intact"
+    );
+    assert!(
+        alice_storage
+            .outbound_fanout(&commit_msg.id)
+            .unwrap()
+            .is_some(),
+        "rejected restage must leave stored fanout intact"
+    );
+
+    // Rejection after restart & rehydration (where pending_ref is restored from the fanout).
+    drop(alice);
+    let mut reopened =
+        reopen_client_with_clock(b"restage-guard-alice", alice_storage.clone(), clock);
+    reopened.hydrate_all_stored_groups().unwrap();
+    let restored_pending = match reopened.epoch_state(&gid) {
+        Some(EpochState::PendingPublish(state)) => state.pending_ref(),
+        other => panic!("expected restored PendingPublish after restart, got {other:?}"),
+    };
+    let err_after_restart = reopened
+        .restage_drained_queued_intent(restored_pending, OutboundRatchetTreeMode::ExternalReference)
+        .expect_err("restaging must still reject after restart while matching fanout exists");
+    assert!(
+        matches!(err_after_restart, EngineError::InvalidTransition(_)),
+        "expected InvalidTransition after restart, got {err_after_restart:?}"
+    );
+    assert!(
+        matches!(
+            reopened.epoch_state(&gid),
+            Some(EpochState::PendingPublish(_))
+        ),
+        "rejected restage after restart must leave PendingPublish intact"
+    );
+}
+
+#[test]
+fn restage_drained_queued_intent_rejects_non_invite_intents() {
+    let clock = FixedClock::at(APP_TIME);
+    let (mut alice, _alice_storage) = build_client_with_clock(b"restage-kind-alice", clock.clone());
+    let (mut bob, _bob_storage) = build_client_with_clock(b"restage-kind-bob", clock.clone());
+    let bob_kp = bob.fresh_key_package().unwrap();
+
+    let (gid, created) = alice
+        .create_group(group_request("restage-kind-group", vec![bob_kp]))
+        .unwrap();
+    let SendResult::FoundingGroupCreated { welcomes } = created else {
+        panic!("expected FoundingGroupCreated");
+    };
+    let (bob_msg, bob_peeled) = peeled_external_welcome(
+        b"restage-kind-bob-welcome",
+        alice.self_id(),
+        bob.self_id(),
+        welcomes[0].payload.ciphertext.clone(),
+        Timestamp(APP_TIME),
+        None,
+        None,
+    );
+    assert_eq!(
+        bob.ingest_unsealed_with_ratchet_tree(bob_msg, Ok(bob_peeled), None)
+            .unwrap(),
+        IngestOutcome::Processed
+    );
+
+    let SendResult::GroupEvolution {
+        msg: bob_update,
+        pending: bob_pending,
+        ..
+    } = bob
+        .send(SendIntent::SelfUpdate {
+            group_id: gid.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("expected GroupEvolution from Bob SelfUpdate");
+    };
+    bob.confirm_published(bob_pending).unwrap();
+    alice.ingest(bob_update).unwrap();
+
+    let SendResult::Queued { .. } = alice
+        .send(SendIntent::SelfUpdate {
+            group_id: gid.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("expected unsettled SelfUpdate to queue");
+    };
+    let drained = alice
+        .converge_and_drain_queued_outbound_intents(&gid, u64::MAX / 2)
+        .unwrap();
+    let pending = drained
+        .into_iter()
+        .find_map(|res| match res {
+            SendResult::GroupEvolution { pending, .. } => Some(pending),
+            _ => None,
+        })
+        .expect("drained SelfUpdate commit");
+
+    let err = alice
+        .restage_drained_queued_intent(pending, OutboundRatchetTreeMode::ExternalReference)
+        .expect_err("restaging must reject non-Invite / non-AddOwnAccountDevices intents");
+    assert!(
+        matches!(err, EngineError::InvalidTransition(_)),
+        "expected InvalidTransition, got {err:?}"
+    );
+    let err_retire = alice
+        .publish_failed_ratchet_tree_upload_refused(pending)
+        .expect_err(
+            "upload-refused retirement must reject non-Invite / non-AddOwnAccountDevices intents",
+        );
+    assert!(
+        matches!(err_retire, EngineError::InvalidTransition(_)),
+        "expected InvalidTransition, got {err_retire:?}"
+    );
+    alice.confirm_published(pending).unwrap();
+
+    // Once `pending` is already gone from the epoch manager, both methods must
+    // report `UnknownPending` (not `InvalidTransition`) so dropped-seal
+    // maintenance cleanup can clear a retry after a post-commit failure.
+    assert!(matches!(
+        alice.restage_drained_queued_intent(pending, OutboundRatchetTreeMode::ExternalReference),
+        Err(EngineError::UnknownPending)
+    ));
+    assert!(matches!(
+        alice.publish_failed_ratchet_tree_upload_refused(pending),
+        Err(EngineError::UnknownPending)
+    ));
+
+    // Direct (non-queued) Invite commit must also be rejected by both methods.
+    let (mut carol, _carol_storage) = build_client_with_clock(b"restage-kind-carol", clock.clone());
+    let carol_kp = carol.fresh_key_package().unwrap();
+    let (_, _, direct_pending) = stage_invite(
+        &mut alice,
+        &gid,
+        vec![carol_kp],
+        vec![],
+        OutboundRatchetTreeMode::Inline,
+    );
+    assert!(matches!(
+        alice.restage_drained_queued_intent(
+            direct_pending,
+            OutboundRatchetTreeMode::ExternalReference
+        ),
+        Err(EngineError::InvalidTransition(_))
+    ));
+    assert!(matches!(
+        alice.publish_failed_ratchet_tree_upload_refused(direct_pending),
+        Err(EngineError::InvalidTransition(_))
+    ));
+}
