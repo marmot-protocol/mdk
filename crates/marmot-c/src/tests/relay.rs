@@ -1,8 +1,4 @@
 use crate::CEnum;
-use crate::commands::records::{
-    MarmotRelayRepairMode, MarmotRelayRepairReason, MarmotRelayRepairScope,
-    MarmotRelayRepairTagDisposition,
-};
 use crate::memory::boxed;
 use crate::types::relay::*;
 use marmot_uniffi::conversions::{

@@ -56,8 +56,8 @@ pub(crate) const DEFAULT_NIP65_TARGET_MAX: usize = 8;
 pub(crate) const HARD_RELAY_CAP: usize = 16;
 
 /// Maximum future clock skew tolerated on a cached relay-list event before
-/// automatic repair defers to manual review (15 minutes).
-const REPAIR_FUTURE_CLOCK_SKEW_SECS: u64 = 15 * 60;
+/// automatic repair defers to manual review (5 minutes).
+const REPAIR_FUTURE_CLOCK_SKEW_SECS: u64 = 5 * 60;
 
 /// Which account-owned Nostr relay list a tag vector belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1448,32 +1448,22 @@ fn list_is_known(state: &AccountRelayListState) -> bool {
         || state.raw_event_truncated
 }
 
-fn raw_tags_for_list(
-    kind: RelayListKind,
-    state: &AccountRelayListState,
-) -> Option<Vec<Vec<String>>> {
+fn raw_tags_for_list(state: &AccountRelayListState) -> Option<Vec<Vec<String>>> {
     if state.raw_event_truncated {
         return None;
     }
-    if let Some(tags) = &state.raw_tags {
-        if tags
-            .iter()
-            .any(|fields| fields.is_empty() || Tag::parse(fields.clone()).is_err())
-        {
-            return None;
-        }
-        return Some(tags.clone());
+    // Never synthesize tags from parsed URLs when raw event metadata is absent
+    // (for example, pre-upgrade cache rows): doing so would silently discard
+    // unknown tags, markers, and non-empty `content`. Require ManualReview
+    // until a fresh event fetch populates `raw_tags`.
+    let tags = state.raw_tags.as_ref()?;
+    if tags
+        .iter()
+        .any(|fields| fields.is_empty() || Tag::parse(fields.clone()).is_err())
+    {
+        return None;
     }
-    Some(match kind {
-        RelayListKind::Inbox => tags_from_inbox_relays(&state.relays),
-        RelayListKind::Nip65 => {
-            if state.read_relays.is_empty() && state.write_relays.is_empty() {
-                tags_from_nip65_relays(&state.relays, &state.relays)
-            } else {
-                tags_from_nip65_relays(&state.read_relays, &state.write_relays)
-            }
-        }
-    })
+    Some(tags.clone())
 }
 
 fn roles_for_tag(role: RelayTagRole) -> Vec<RelayRole> {
@@ -1852,7 +1842,7 @@ pub(crate) fn plan_account_relay_repair(
         SingleListOutcome::ManualReview {
             retained_changes: retain_all_changes(RelayListKind::Inbox, &lists.inbox),
         }
-    } else if let Some(raw_tags) = raw_tags_for_list(RelayListKind::Inbox, &lists.inbox) {
+    } else if let Some(raw_tags) = raw_tags_for_list(&lists.inbox) {
         let (input, fault_keys) = build_list_input(
             RelayListKind::Inbox,
             raw_tags,
@@ -1894,7 +1884,7 @@ pub(crate) fn plan_account_relay_repair(
         SingleListOutcome::ManualReview {
             retained_changes: retain_all_changes(RelayListKind::Nip65, &lists.nip65),
         }
-    } else if let Some(raw_tags) = raw_tags_for_list(RelayListKind::Nip65, &lists.nip65) {
+    } else if let Some(raw_tags) = raw_tags_for_list(&lists.nip65) {
         let (mut input, fault_keys) = build_list_input(
             RelayListKind::Nip65,
             raw_tags,
@@ -2242,6 +2232,16 @@ impl MarmotApp {
             });
         }
 
+        // 3b. Revalidate locally AFTER signing (external signers such as
+        //     NIP-46/Amber can wait tens of seconds) so a concurrent relay-list
+        //     edit or health shift during signing aborts before publishing.
+        let post_sign_plan = self.plan_account_relay_repair(label, proposal.scope, checks)?;
+        if post_sign_plan.proposal.mode != RelayRepairMode::Applicable
+            || post_sign_plan.proposal != proposal
+        {
+            return Err(AppError::StaleRelayRepairProposal);
+        }
+
         // 4. Publish and account per-list confirmation truthfully.
         let relay_client = self.relay_client_for_account_id(&account.account_id_hex, nostr_signer);
         let outcomes = relay_client
@@ -2253,10 +2253,25 @@ impl MarmotApp {
             ));
         }
 
+        // Process acknowledged relay outcomes BEFORE touching local directory
+        // storage so a transient local storage read/write error never discards
+        // externally confirmed publications.
         let mut completion = QuorumCancelledDelivery::new(relay_client.clone(), account_id.clone());
-        let mut status = self
+        let mut status = match self
             .directory()
-            .account_relay_list_status_for_account_id(&account.account_id_hex)?;
+            .account_relay_list_status_for_account_id(&account.account_id_hex)
+        {
+            Ok(fresh_status) => fresh_status,
+            Err(error) => {
+                tracing::warn!(
+                    target: "marmot_app::relay_repair",
+                    method = "apply_account_relay_repair",
+                    error_kind = error.privacy_safe_kind(),
+                    "failed to re-read directory relay lists after publish; falling back to pre-publish snapshot"
+                );
+                cached_status
+            }
+        };
         let mut confirmed_events: Vec<NostrTransportEvent> = Vec::new();
         let mut inbox_published = false;
         let mut nip65_published = false;
@@ -2332,8 +2347,17 @@ impl MarmotApp {
             endpoints.iter().map(|endpoint| endpoint.0.clone()),
         );
         status.refresh();
-        self.directory()
-            .remember_directory_relay_lists(&account.account_id_hex, &status)?;
+        if let Err(error) = self
+            .directory()
+            .remember_directory_relay_lists(&account.account_id_hex, &status)
+        {
+            tracing::warn!(
+                target: "marmot_app::relay_repair",
+                method = "apply_account_relay_repair",
+                error_kind = error.privacy_safe_kind(),
+                "failed to persist repaired relay lists after relay acknowledgement"
+            );
+        }
 
         let declared_relays: Vec<TransportEndpoint> = status
             .inbox
@@ -2368,7 +2392,18 @@ impl MarmotApp {
             self.spawn_public_indexer_copy(copy);
         }
 
-        let health = self.account_relay_health(label, checks)?;
+        let health = match self.account_relay_health(label, checks) {
+            Ok(health) => health,
+            Err(error) => {
+                tracing::warn!(
+                    target: "marmot_app::relay_repair",
+                    method = "apply_account_relay_repair",
+                    error_kind = error.privacy_safe_kind(),
+                    "failed to reload account relay health after publish; projecting from confirmed status"
+                );
+                self.evaluate_account_relay_health_from_status(&status, checks)
+            }
+        };
         Ok((
             RelayRepairApplyOutcome {
                 inbox_published,
@@ -3405,10 +3440,27 @@ mod tests {
         assert_eq!(truncated.proposal.mode, RelayRepairMode::ManualReview);
         assert!(truncated.inbox_event.is_none());
 
-        // Future-dated event also requires ManualReview (cannot monotonically replace).
+        // Legacy pre-upgrade cache row (created_at > 0, raw_tags == None) must
+        // require ManualReview rather than silently dropping unknown tags/content.
+        let mut legacy_status = AccountRelayListStatus::empty();
+        legacy_status.inbox.created_at = 100;
+        legacy_status.inbox.relays = vec!["wss://bad-inbox.example".into()];
+        let legacy = plan_account_relay_repair(
+            &legacy_status,
+            &health,
+            &CheckSnapshot::default(),
+            &defaults(),
+            RelayRepairScope::InboxOnly,
+            2_000,
+        );
+        assert_eq!(legacy.proposal.mode, RelayRepairMode::ManualReview);
+        assert!(legacy.inbox_event.is_none());
+
+        // Future-dated event boundary: +300s is accepted (Applicable), +301s
+        // requires ManualReview (cannot safely replace within relay limits).
         status.inbox.raw_event_truncated = false;
-        status.inbox.created_at = 2_000 + REPAIR_FUTURE_CLOCK_SKEW_SECS + 10;
-        let future = plan_account_relay_repair(
+        status.inbox.created_at = 2_000 + 300;
+        let within_skew = plan_account_relay_repair(
             &status,
             &health,
             &CheckSnapshot::default(),
@@ -3416,7 +3468,18 @@ mod tests {
             RelayRepairScope::InboxOnly,
             2_000,
         );
-        assert_eq!(future.proposal.mode, RelayRepairMode::ManualReview);
+        assert_eq!(within_skew.proposal.mode, RelayRepairMode::Applicable);
+
+        status.inbox.created_at = 2_000 + 301;
+        let beyond_skew = plan_account_relay_repair(
+            &status,
+            &health,
+            &CheckSnapshot::default(),
+            &defaults(),
+            RelayRepairScope::InboxOnly,
+            2_000,
+        );
+        assert_eq!(beyond_skew.proposal.mode, RelayRepairMode::ManualReview);
     }
 
     #[test]

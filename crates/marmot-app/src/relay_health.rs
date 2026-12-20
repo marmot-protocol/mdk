@@ -1273,6 +1273,24 @@ impl crate::MarmotApp {
         Ok((lists, merged_snapshot, health))
     }
 
+    /// Pure in-memory fallback health projection from an already-updated
+    /// [`AccountRelayListStatus`] and live [`CheckSnapshot`], used if a local
+    /// cache read fails after relay publication has already been confirmed.
+    pub(crate) fn evaluate_account_relay_health_from_status(
+        &self,
+        lists: &AccountRelayListStatus,
+        checks: &CheckSnapshot,
+    ) -> AccountRelayHealth {
+        let (health, _) = account_relay_health_with_dismissals(
+            lists,
+            |urls| self.inner.relay_plane.classify_relay_endpoints(urls),
+            checks,
+            &[],
+            crate::unix_now_seconds(),
+        );
+        health
+    }
+
     /// Account relay health for a local account, merging persisted observations
     /// and warning dismissals from `app-cache.sqlite3` with any live check
     /// snapshot (`checks`, empty while no worker runs). Best-effort prunes any

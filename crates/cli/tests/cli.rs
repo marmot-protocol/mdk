@@ -3513,6 +3513,10 @@ fn relays_repair_previews_locally_and_applies_with_flag() {
         "{preview}"
     );
 
+    let proposal_id = preview["proposal"]["proposal_id"]
+        .as_str()
+        .expect("proposal_id")
+        .to_owned();
     let preview_plain = run_plain(
         home.path(),
         &[
@@ -3525,11 +3529,33 @@ fn relays_repair_previews_locally_and_applies_with_flag() {
         ],
     );
     assert!(
-        preview_plain.contains("mode=applicable (preview; pass --apply"),
+        preview_plain.contains(&format!(
+            "mode=applicable proposal_id={proposal_id} (preview; pass --apply"
+        )),
         "{preview_plain}"
     );
 
-    // 2. --apply signs and publishes the repaired inbox list.
+    // 1b. A stale/mismatched --proposal-id is rejected without mutating or publishing.
+    let stale_err = run_json_error(
+        home.path(),
+        &[
+            "--account",
+            &account_id,
+            "relays",
+            "repair",
+            "--scope",
+            "inbox",
+            "--apply",
+            "--proposal-id",
+            "stale-proposal-id",
+        ],
+    );
+    assert_eq!(
+        stale_err["code"], "stale_relay_repair_proposal",
+        "{stale_err}"
+    );
+
+    // 2. --apply --proposal-id <id> signs and publishes the repaired inbox list.
     let applied = run_json_with_relay(
         home.path(),
         relay_a.url(),
@@ -3541,6 +3567,8 @@ fn relays_repair_previews_locally_and_applies_with_flag() {
             "--scope",
             "inbox",
             "--apply",
+            "--proposal-id",
+            &proposal_id,
         ],
     );
     assert_eq!(applied["applied"], true, "{applied}");
@@ -3551,7 +3579,7 @@ fn relays_repair_previews_locally_and_applies_with_flag() {
         "{applied}"
     );
 
-    // 3. Running repair again reports no_changes and does not republish.
+    // 3. Running repair again reports no_changes, and reusing the old proposal_id fails stale.
     let after = run_json_without_relay(
         home.path(),
         &[
@@ -3561,12 +3589,30 @@ fn relays_repair_previews_locally_and_applies_with_flag() {
             "repair",
             "--scope",
             "inbox",
-            "--apply",
         ],
     );
     assert_eq!(after["applied"], false, "{after}");
     assert_eq!(after["proposal"]["mode"], "no_changes", "{after}");
     assert_eq!(after["outcome"], Value::Null, "{after}");
+
+    let reused_err = run_json_error(
+        home.path(),
+        &[
+            "--account",
+            &account_id,
+            "relays",
+            "repair",
+            "--scope",
+            "inbox",
+            "--apply",
+            "--proposal-id",
+            &proposal_id,
+        ],
+    );
+    assert_eq!(
+        reused_err["code"], "stale_relay_repair_proposal",
+        "{reused_err}"
+    );
 }
 
 #[test]

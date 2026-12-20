@@ -2059,7 +2059,9 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                     && target.completed_relay_records.iter().any(|record| {
                         record.event.kind == KIND_MARMOT_INBOX_RELAY_LIST
                             && record.event.created_at == inbox.created_at
-                            && relay_list_state_from_event(&record.event).as_ref() == Some(inbox)
+                            && relay_list_state_from_event(&record.event)
+                                .as_ref()
+                                .is_some_and(|parsed| parsed.same_declarations(inbox))
                     })
                     && self.has_safe_inbox(target, "member inbox outbox discovery")
             }) {

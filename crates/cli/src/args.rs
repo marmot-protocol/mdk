@@ -1491,6 +1491,15 @@ pub(crate) enum RelaysCommand {
         )]
         #[serde(default)]
         apply: bool,
+        #[arg(
+            long = "proposal-id",
+            value_name = "ID",
+            requires = "apply",
+            required_if_eq("apply", "true"),
+            help = "Proposal ID from preview (`wn relays repair`) that binds confirmation to the reviewed diff"
+        )]
+        #[serde(default)]
+        proposal_id: Option<String>,
     },
 }
 

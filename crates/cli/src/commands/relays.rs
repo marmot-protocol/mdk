@@ -109,7 +109,11 @@ pub(crate) async fn relays_command_with_runtime(
             };
             return relay_health_output(&account, health);
         }
-        RelaysCommand::Repair { scope, apply } => {
+        RelaysCommand::Repair {
+            scope,
+            apply,
+            proposal_id,
+        } => {
             let repair_scope = relay_repair_scope_from_arg(scope);
             if !apply {
                 let proposal = runtime
@@ -117,6 +121,11 @@ pub(crate) async fn relays_command_with_runtime(
                     .await?;
                 return relay_repair_output(&account, proposal, None);
             }
+            let expected_proposal_id = proposal_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or(WnError::App(AppError::StaleRelayRepairProposal))?;
             ensure_signing_ready(runtime, &account).await?;
             let _edit = match edits {
                 Some(edits) => Some(edits.lock(&account.account_id_hex).await),
@@ -125,6 +134,11 @@ pub(crate) async fn relays_command_with_runtime(
             let proposal = runtime
                 .propose_relay_repair(&account.label, repair_scope)
                 .await?;
+            // Enforce consent binding to the exact previewed proposal so drift
+            // between preview and `--apply` never signs unreviewed edits.
+            if proposal.proposal_id != expected_proposal_id {
+                return Err(WnError::App(AppError::StaleRelayRepairProposal));
+            }
             let outcome = if proposal.mode == RelayRepairMode::Applicable {
                 Some(
                     runtime
@@ -732,14 +746,17 @@ fn relay_repair_plain(
 ) -> String {
     let status_note = match (proposal.mode, outcome.is_some()) {
         (RelayRepairMode::Applicable, true) => "applied",
-        (RelayRepairMode::Applicable, false) => "preview; pass --apply to sign and publish",
+        (RelayRepairMode::Applicable, false) => {
+            "preview; pass --apply --proposal-id <id> to sign and publish"
+        }
         (RelayRepairMode::NoChanges, _) => "no changes needed",
         (RelayRepairMode::ManualReview, _) => "manual review required; not applied",
     };
     let mut lines = vec![format!(
-        "relay repair: scope={} mode={} ({status_note})",
+        "relay repair: scope={} mode={} proposal_id={} ({status_note})",
         relay_repair_scope_str(proposal.scope),
         relay_repair_mode_str(proposal.mode),
+        terminal_safe_text(&proposal.proposal_id),
     )];
     if !proposal.adding.is_empty() {
         lines.push("adding:".to_owned());
@@ -1182,25 +1199,36 @@ mod tests {
     fn relay_and_relays_repair_cli_args_parse() {
         use clap::Parser;
 
-        for (argv, expected_scope, expected_apply, expected_json) in [
+        for (argv, expected_scope, expected_apply, expected_proposal_id, expected_json) in [
             (
                 vec!["wn", "relays", "repair"],
                 RelayRepairScopeArg::All,
                 false,
+                None,
                 false,
             ),
             (
                 vec!["wn", "relay", "repair", "--scope", "inbox"],
                 RelayRepairScopeArg::Inbox,
                 false,
+                None,
                 false,
             ),
             (
                 vec![
-                    "wn", "--json", "relays", "repair", "--scope", "nip65", "--apply",
+                    "wn",
+                    "--json",
+                    "relays",
+                    "repair",
+                    "--scope",
+                    "nip65",
+                    "--apply",
+                    "--proposal-id",
+                    "abc123",
                 ],
                 RelayRepairScopeArg::Nip65,
                 true,
+                Some("abc123"),
                 true,
             ),
         ] {
@@ -1210,13 +1238,22 @@ mod tests {
                 matches!(
                     cli.command,
                     crate::Command::Relays {
-                        command: RelaysCommand::Repair { scope, apply }
-                    } if scope == expected_scope && apply == expected_apply
+                        command: RelaysCommand::Repair {
+                            scope,
+                            apply,
+                            ref proposal_id,
+                        }
+                    } if scope == expected_scope
+                        && apply == expected_apply
+                        && proposal_id.as_deref() == expected_proposal_id
                 ),
                 "{argv:?} -> {:?}",
                 cli.command
             );
         }
+        // `--apply` without `--proposal-id` must be rejected by clap so callers
+        // cannot sign unreviewed edits.
+        assert!(crate::Cli::try_parse_from(["wn", "relays", "repair", "--apply"]).is_err());
     }
 
     #[test]
@@ -1272,10 +1309,11 @@ mod tests {
         let output = relay_repair_output(&account, proposal, None).expect("repair output");
         assert!(!output.plain.contains('\u{1b}'));
         assert!(!output.plain.contains('\u{7}'));
+        assert!(output.plain.contains("proposal_id=prop-123"));
         assert!(
             output
                 .plain
-                .contains("mode=applicable (preview; pass --apply")
+                .contains("mode=applicable proposal_id=prop-123 (preview; pass --apply")
         );
         assert!(output.plain.contains("+ wss://good.example [inbox]"));
         assert_eq!(output.json["applied"], false);
