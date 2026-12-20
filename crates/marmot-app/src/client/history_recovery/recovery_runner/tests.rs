@@ -148,6 +148,40 @@ fn account() -> Account {
     }
 }
 
+fn closed_account() -> Account {
+    let closed = account();
+    closed._storage.close().unwrap();
+    closed
+}
+
+fn set_goal(app: &SqliteAppStorage, route: &Route, since: u64) {
+    app.widen_recovery_coverage_goals(
+        std::slice::from_ref(route),
+        since,
+        storage_sqlite::CopyFloorReason::Clamp,
+    )
+    .unwrap();
+}
+
+fn record_caps(app: &SqliteAppStorage, relay: &str, caps: RelayCaps, now: u64) {
+    app.record_recovery_relay_caps(relay, Some(recovery_caps(caps)), now)
+        .unwrap();
+}
+
+fn record_attempt(
+    app: &SqliteAppStorage,
+    route: &Route,
+    relay: &str,
+    outcome: Outcome,
+    policy: &storage_sqlite::RecoveryUnitPolicy,
+    at: u64,
+) {
+    app.begin_recovery_unit_attempt(route, relay, None, at)
+        .unwrap();
+    app.settle_recovery_unit(route, relay, outcome, policy, at)
+        .unwrap();
+}
+
 fn timed_account() -> (Account, Clock, u64) {
     let account = account();
     let clock = Clock::new();
@@ -188,6 +222,20 @@ fn epoch_account() -> Account {
         .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
         .unwrap();
     account
+}
+
+fn epoch_group() -> (Account, Clock, u64, Route) {
+    let account = epoch_account();
+    let clock = Clock::new();
+    let now = clock.now();
+    (account, clock, now, group(1))
+}
+
+fn gap_intent() -> storage_sqlite::StoredEpochBackfillIntent {
+    storage_sqlite::StoredEpochBackfillIntent {
+        group_id_hex: "0a".into(),
+        stalled_epoch: 1,
+    }
 }
 
 fn epoch_route(route: &Route, relays: &[&str], group_id: u8) -> RunnerRoute {
@@ -234,18 +282,15 @@ impl Account {
 
     fn arm_gap(&self) {
         self.app
-            .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-                group_id_hex: "0a".into(),
-                stalled_epoch: 1,
-            }])
+            .arm_epoch_backfill_intents(&[gap_intent()])
             .unwrap();
     }
 
     fn single_host(&self, clock: &Clock, route: &Route, relay: &Arc<ModelRelay>) -> Arc<TestHost> {
-        self.group_host(clock, &[route], relay)
+        self.route_host(clock, &[route], relay)
     }
 
-    fn group_host(
+    fn route_host(
         &self,
         clock: &Clock,
         routes: &[&Route],
@@ -253,7 +298,7 @@ impl Account {
     ) -> Arc<TestHost> {
         let routes = routes
             .iter()
-            .map(|route| required(route, &[RELAY]))
+            .map(|route| required(route, &[relay.url]))
             .collect();
         TestHost::new(self, clock, routes, &[relay])
     }
@@ -281,10 +326,10 @@ impl Account {
         floor: u64,
         tail: u64,
     ) -> Arc<TestHost> {
-        self.live_group_host(clock, &[route], relay, floor, tail)
+        self.live_route_host(clock, &[route], relay, floor, tail)
     }
 
-    fn live_group_host(
+    fn live_route_host(
         &self,
         clock: &Clock,
         routes: &[&Route],
@@ -292,18 +337,12 @@ impl Account {
         floor: u64,
         tail: u64,
     ) -> Arc<TestHost> {
-        let host = self.group_host(clock, routes, relay);
+        let host = self.route_host(clock, routes, relay);
         for route in routes {
             self.goal(route, floor);
-            host.tails.stand(route, RELAY, tail);
+            host.tails.stand(route, relay.url, tail);
         }
         host
-    }
-
-    fn record_caps(&self, relay: &str, caps: RelayCaps, now: u64) {
-        self.app
-            .record_recovery_relay_caps(relay, Some(recovery_caps(caps)), now)
-            .unwrap();
     }
 
     fn loss(&self, route: &Route, since: u64) {
@@ -316,18 +355,18 @@ impl Account {
             .unwrap();
     }
 
-    fn usage(&self, clock: &Clock) -> storage_sqlite::RecoveryAccountUsage {
-        self.app.recovery_account_usage(clock.now()).unwrap()
+    fn usage(&self, now: u64) -> storage_sqlite::RecoveryAccountUsage {
+        self.app.recovery_account_usage(now).unwrap()
     }
 
     fn schedule(
         &self,
         route: &Route,
-        policy: &RecoveryRunnerPolicy,
-        clock: &Clock,
+        policy: &storage_sqlite::RecoveryUnitPolicy,
+        now: u64,
     ) -> storage_sqlite::RecoveryRouteSchedule {
         self.app
-            .recovery_route_schedule(route, &policy.unit, clock.now())
+            .recovery_route_schedule(route, policy, now)
             .unwrap()
     }
 
@@ -373,13 +412,7 @@ impl Account {
     }
 
     fn goal(&self, route: &Route, since: u64) {
-        self.app
-            .widen_recovery_coverage_goals(
-                std::slice::from_ref(route),
-                since,
-                storage_sqlite::CopyFloorReason::Clamp,
-            )
-            .unwrap();
+        set_goal(&self.app, route, since);
     }
 
     /// A live REQ's EOSE proved `[since, until]` on `relay`.
@@ -1324,6 +1357,14 @@ struct TestHost {
 }
 
 impl TestHost {
+    fn planned_relay(&self, relay: &str, caps: RelayCaps) -> Option<PlannedRelay> {
+        Some(PlannedRelay {
+            relay: Arc::clone(self.relays.get(relay)?),
+            caps,
+            cut: CancellationToken::new(),
+        })
+    }
+
     fn new(
         account: &Account,
         clock: &Clock,
@@ -1413,6 +1454,15 @@ impl TestHost {
         *self.counts.lock().unwrap() = counts;
     }
 
+    fn set_capture(&self, routes: Vec<Route>, since: u64, oldest: u64) {
+        self.set_counts(vec![LiveCount {
+            routes,
+            relay: RELAY.to_owned(),
+            since,
+            oldest_seen: Some(oldest),
+        }]);
+    }
+
     fn set_held_frames(&self, held_frames: BTreeSet<Route>) {
         *self.held_frames.lock().unwrap() = held_frames;
     }
@@ -1476,11 +1526,7 @@ impl TestHost {
     /// The next `turns` worker turns (not debt turns) run on a closed
     /// database, so every storage call in them fails.
     fn fail_next_turns(&self, turns: usize) {
-        self.closed.get_or_init(|| {
-            let closed = account();
-            closed._storage.close().unwrap();
-            closed
-        });
+        self.closed.get_or_init(closed_account);
         self.failing_turns.store(turns, Ordering::SeqCst);
     }
 
@@ -1488,22 +1534,14 @@ impl TestHost {
     /// as the account host's does when a write before the turn's closure
     /// fails.
     fn fail_debt_preparations(&self, skip: usize, turns: usize) {
-        self.closed.get_or_init(|| {
-            let closed = account();
-            closed._storage.close().unwrap();
-            closed
-        });
+        self.closed.get_or_init(closed_account);
         *self.failing_preparations.lock().unwrap() = (skip, turns);
     }
 
     /// After `skip` debt turns, the next fails after its closure succeeds,
     /// as the account host's does when its fence read fails.
     fn fail_fence_read(&self, skip: usize) {
-        self.closed.get_or_init(|| {
-            let closed = account();
-            closed._storage.close().unwrap();
-            closed
-        });
+        self.closed.get_or_init(closed_account);
         *self.failing_fence.lock().unwrap() = Some(skip);
     }
 
@@ -1653,12 +1691,9 @@ impl RunnerHost for TestHost {
         caps: Option<RelayCaps>,
         _request_timeout: Duration,
     ) -> Option<Box<dyn SweepRelay>> {
-        let relay = self.relays.get(relay)?.clone();
-        Some(Box::new(PlannedRelay {
-            relay,
-            caps: caps.unwrap_or_default(),
-            cut: CancellationToken::new(),
-        }))
+        Some(Box::new(
+            self.planned_relay(relay, caps.unwrap_or_default())?,
+        ))
     }
 
     fn compare_relay(
@@ -1667,12 +1702,7 @@ impl RunnerHost for TestHost {
         caps: RelayCaps,
         _request_timeout: Duration,
     ) -> Option<Box<dyn CompareRelay>> {
-        let relay = self.relays.get(relay)?.clone();
-        Some(Box::new(PlannedRelay {
-            relay,
-            caps,
-            cut: CancellationToken::new(),
-        }))
+        Some(Box::new(self.planned_relay(relay, caps)?))
     }
 
     async fn deliveries(&self, _relay: &str, event: Event) -> Option<Vec<TransportDelivery>> {
@@ -1858,7 +1888,7 @@ async fn recovery_runner_never_charges_an_idle_connected_account_for_its_own_tai
     );
     assert!(relay.queries().is_empty());
     assert!(account.app.recovery_unit(&route, RELAY).unwrap().is_none());
-    assert_eq!(account.usage(&clock).attempts, 0);
+    assert_eq!(account.usage(clock.now()).attempts, 0);
     // The ledger alone owes the tail's seconds; only the tail spares them.
     assert_eq!(
         account
@@ -1952,12 +1982,7 @@ async fn recovery_runner_explicit_repair_revisits_a_healthy_live_tail() {
     };
     let clock = Clock::new();
     let now = clock.now();
-    app.widen_recovery_coverage_goals(
-        std::slice::from_ref(&route),
-        now - DAY,
-        storage_sqlite::CopyFloorReason::Clamp,
-    )
-    .unwrap();
+    set_goal(&app, &route, now - DAY);
     let model = ModelRelay::new(url, caps(500, true))
         .with_events(vec![event(group_key, now)])
         .build();
@@ -2073,10 +2098,7 @@ const QUIET_RELAYS: [&str; 8] = [
 // A paused clock (current-thread only) moves only when the test advances it.
 #[tokio::test(start_paused = true)]
 async fn recovery_runner_empty_sweeps_without_a_tail_finish_as_the_clock_advances() {
-    let account = account();
-    let clock = Clock::new();
-    let route = group(1);
-    let start = clock.now();
+    let (account, clock, start, route) = group_account();
     account.goal(&route, start - 100);
     let endpoints = QUIET_RELAYS;
     let relays = endpoints.map(|url| ModelRelay::new(url, caps(500, false)).build());
@@ -2116,10 +2138,8 @@ async fn recovery_runner_empty_sweeps_without_a_tail_finish_as_the_clock_advance
 // A paused clock (current-thread only) keeps every step in the same second.
 #[tokio::test(start_paused = true)]
 async fn recovery_runner_publishes_what_is_catching_up_by_route() {
-    let account = account();
-    let clock = Clock::new();
-    let route = group(1);
-    account.goal(&route, clock.now() - 100);
+    let (account, clock, now, route) = group_account();
+    account.goal(&route, now - 100);
     let relays = [RELAY, OTHER_RELAY].map(|url| ModelRelay::new(url, caps(500, false)).build());
     let host = TestHost::new(
         &account,
@@ -2235,7 +2255,7 @@ async fn recovery_runner_refunds_the_attempt_an_aborted_quantum_left_open() {
     account.rechecked(&route, RELAY, t0);
     let host = account.single_host(&clock, &route, &relay);
     host.tails.stand(&route, RELAY, t0);
-    let attempts = || account.usage(&clock).attempts;
+    let attempts = || account.usage(clock.now()).attempts;
 
     relay.gate.hold_from(0);
     let (aborted, _handle) = runner(&host, test_policy());
@@ -2573,12 +2593,7 @@ async fn recovery_runner_keeps_fencing_a_second_whose_listed_ids_were_withheld()
     account.goal(&route, floor);
     account.live_boundary(&route, RELAY, floor, busy - 1);
     host.tails.stand(&route, RELAY, requested);
-    host.set_counts(vec![LiveCount {
-        routes: vec![route.clone()],
-        relay: RELAY.to_owned(),
-        since: busy,
-        oldest_seen: Some(t0 - 25 * 60),
-    }]);
+    host.set_capture(vec![route.clone()], busy, t0 - 25 * 60);
     let (mut runner, _handle) = runner(&host, test_policy());
     let held = vec![(vec![route.clone()], busy)];
     assert_eq!(host.fences().await, held);
@@ -2749,12 +2764,7 @@ async fn recovery_runner_reconnect_unblocks_fenced_unit_before_unreachable_retry
     relay.set_reachable(true);
     let since = t0 - 30;
     host.tails.stand(&route, RELAY, reconnected_at);
-    host.set_counts(vec![LiveCount {
-        routes: vec![route.clone()],
-        relay: RELAY.to_owned(),
-        since,
-        oldest_seen: Some(t0),
-    }]);
+    host.set_capture(vec![route.clone()], since, t0);
     assert_eq!(host.fences().await, vec![(vec![route.clone()], since)]);
 
     // Reconnect clears the per-unit wait immediately so the runner drains the
@@ -2935,7 +2945,7 @@ async fn recovery_runner_tries_a_best_effort_relay_once_per_new_debt() {
     assert!(
         health.is_none_or(|health| health.unreachable_streak == 0 && health.cooldown.is_none())
     );
-    assert_eq!(account.usage(&clock).attempts, 1);
+    assert_eq!(account.usage(clock.now()).attempts, 1);
 
     // A reconnect is new evidence: one more attempt.
     handle.relay_reconnected(OTHER_RELAY);
@@ -3017,7 +3027,7 @@ async fn recovery_runner_cools_a_relay_that_only_says_rate_limited() {
     let health = account.health(RELAY);
     let (_, until) = health.cooldown.expect("the relay cools down");
     assert_eq!(idle(runner.step().await), Some(until));
-    assert_eq!(account.usage(&clock).attempts, 1);
+    assert_eq!(account.usage(clock.now()).attempts, 1);
 }
 
 /// One route on a relay that stalls on its oldest second (every reply is
@@ -3095,7 +3105,7 @@ async fn recovery_runner_reads_a_pass_cut_during_a_rate_limit_as_preempted() {
     assert_eq!((unit.no_progress, unit.backoff_step), (0, 0));
     let health = account.app.recovery_relay_health(RELAY).unwrap();
     assert!(health.is_none_or(|health| health.cooldown.is_none()));
-    assert_eq!(account.usage(&clock).attempts, 0);
+    assert_eq!(account.usage(clock.now()).attempts, 0);
 
     // A full quantum waits the limit out.
     assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
@@ -3365,7 +3375,7 @@ async fn recovery_runner_charges_returned_bytes_to_required_units_alone() {
     host.tails.stand(&route, RELAY, t0);
     host.tails.stand(&route, OTHER_RELAY, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
-    let usage = || account.usage(&clock);
+    let usage = || account.usage(clock.now());
 
     let first = ran(runner.step().await);
     assert_eq!(
@@ -3402,7 +3412,7 @@ async fn recovery_runner_leaves_a_slice_owed_while_its_events_route_nowhere() {
         .unwrap()
         .extend(events.iter().map(|event| event.id.to_bytes().to_vec()));
     let (mut runner, _handle) = runner(&host, test_policy());
-    let usage = || account.usage(&clock);
+    let usage = || account.usage(clock.now());
 
     // A local failure: the relay is not blamed, and the unit waits out a
     // local hold rather than fetching the same slice again at once.
@@ -3441,7 +3451,7 @@ async fn recovery_runner_charges_what_a_dropped_request_already_read() {
 
     assert_eq!(ran(runner.step().await).outcome, Outcome::Unanswered);
     assert_eq!(relay.gate.waiting(), 0, "the deadline dropped the request");
-    assert_eq!(account.usage(&clock).event_bytes, READ);
+    assert_eq!(account.usage(clock.now()).event_bytes, READ);
 }
 
 // The paused clock (Tokio allows one only on the current-thread runtime)
@@ -3466,7 +3476,7 @@ async fn recovery_runner_charges_the_reply_a_cut_request_was_reading() {
         "the interrupted request ended within the grace"
     );
     assert_eq!(relay.gate.waiting(), 0);
-    assert_eq!(account.usage(&clock).event_bytes, READ);
+    assert_eq!(account.usage(clock.now()).event_bytes, READ);
 }
 
 // The paused clock (Tokio allows one only on the current-thread runtime)
@@ -3495,7 +3505,7 @@ async fn recovery_runner_charges_the_reply_a_stopped_request_was_reading() {
     let (step, ()) = tokio::join!(runner.step(), stop);
     assert_eq!(ran(step).outcome, Outcome::Unanswered);
     assert_eq!(relay.gate.waiting(), 0, "the stop ended the request");
-    assert_eq!(account.usage(&clock).event_bytes, READ);
+    assert_eq!(account.usage(clock.now()).event_bytes, READ);
 }
 
 // The paused clock (Tokio allows one only on the current-thread runtime)
@@ -3520,7 +3530,7 @@ async fn recovery_runner_reads_a_cut_retry_after_a_rate_limit_as_rate_limited() 
     assert_eq!(relay.requests(), 2);
     let health = account.health(RELAY);
     assert!(health.cooldown.is_some(), "the relay cools down");
-    assert_eq!(account.usage(&clock).event_bytes, READ);
+    assert_eq!(account.usage(clock.now()).event_bytes, READ);
 }
 
 // A paused clock (Tokio allows one only on the current-thread runtime) lets
@@ -3888,15 +3898,13 @@ async fn recovery_runner_admits_nothing_newer_ahead_of_a_laggards_older_commit()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capture_fence_waits_for_fetched_history_admission() {
-    let account = account();
-    let clock = Clock::new();
-    let now = clock.now();
+    let (account, clock, now) = timed_account();
     let (capture, empty) = (group(1), group(2));
     for route in [&capture, &empty] {
         account.goal(route, now - 100);
     }
     let relay = ModelRelay::new(RELAY, caps(500, false)).build();
-    let host = account.group_host(&clock, &[&capture, &empty], &relay);
+    let host = account.route_host(&clock, &[&capture, &empty], &relay);
     for route in [&capture, &empty] {
         host.tails.stand(route, RELAY, now);
     }
@@ -4252,12 +4260,7 @@ async fn recovery_runner_fetches_only_held_groups_in_a_wake_collection_process()
     for route in [&held, &retained] {
         host.tails.stand(route, RELAY, requested);
     }
-    host.set_counts(vec![LiveCount {
-        routes: vec![held.clone()],
-        relay: RELAY.to_owned(),
-        since,
-        oldest_seen: Some(oldest),
-    }]);
+    host.set_capture(vec![held.clone()], since, oldest);
     host.set_held_frames(BTreeSet::from([held.clone()]));
     let policy = RecoveryRunnerPolicy {
         wake_scope: WakeScope::HeldFramesOnly,
@@ -4330,12 +4333,7 @@ impl TwoCaptures {
         // request; the second REQ's `since` is past the first's request.
         account.live_boundary(&route, OTHER_RELAY, first.until_seconds + 1, between - 1);
         account.live_boundary(&route, OTHER_RELAY, second.until_seconds + 1, at(20) - 1);
-        let host = TestHost::new(
-            &account,
-            clock,
-            vec![required(&route, &[OTHER_RELAY])],
-            &[&b],
-        );
+        let host = account.single_host(clock, &route, &b);
         host.tails.stand(&route, OTHER_RELAY, at(20));
         Self {
             account,
@@ -4780,7 +4778,7 @@ async fn recovery_runner_holds_a_group_behind_an_event_the_engine_kept_no_trace_
         account.swept(route, RELAY, events, floor, t0 - 1);
     }
     let relay = ModelRelay::new(RELAY, caps(500, true)).build();
-    let host = account.group_host(&clock, &[&stuck, &other], &relay);
+    let host = account.route_host(&clock, &[&stuck, &other], &relay);
     host.tails.stand(&stuck, RELAY, t0);
     host.tails.stand(&other, RELAY, t0);
     // For now the engine refuses the stuck group's third event.
@@ -4833,12 +4831,7 @@ async fn recovery_runner_lets_go_of_an_event_refused_for_its_groups_resources() 
     let host = account.single_host(&clock, &route, &relay);
     host.tails.stand(&route, RELAY, t0);
     // A live REQ's capture spans the staged hour, so its frames wait on it.
-    host.set_counts(vec![LiveCount {
-        routes: vec![route.clone()],
-        relay: RELAY.to_owned(),
-        since: floor,
-        oldest_seen: Some(t0 - 1),
-    }]);
+    host.set_capture(vec![route.clone()], floor, t0 - 1);
     assert_eq!(host.fences().await, vec![(vec![route.clone()], floor)]);
     host.refused
         .lock()
@@ -4931,11 +4924,11 @@ async fn recovery_runner_fetches_nothing_while_admission_waits_after_a_local_fai
     account.swept(&failing, RELAY, &failing_events, floor, t0 - 1);
     account.goal(&other, floor);
     account.live_boundary(&other, RELAY, floor, mid);
-    account.record_caps(RELAY, caps(500, true), t0);
+    record_caps(&account.app, RELAY, caps(500, true), t0);
     let relay = ModelRelay::new(RELAY, caps(500, true))
         .with_events(every([2; 32], floor, t0, 10 * 60))
         .build();
-    let host = account.group_host(&clock, &[&failing, &other], &relay);
+    let host = account.route_host(&clock, &[&failing, &other], &relay);
     host.tails.stand(&failing, RELAY, t0);
     host.tails.stand(&other, RELAY, t0);
     // For now the failing group's first event fails to go in, after longer
@@ -5192,7 +5185,7 @@ async fn recovery_runner_repair_never_covers_a_route_with_no_required_relay() {
 async fn recovery_runner_repair_waits_for_no_recheck_the_survey_never_schedules() {
     let (account, clock, t0, route) = group_account();
     let floor = t0 - storage_sqlite::TRANSPORT_RECONCILIATION_RETENTION_SECS;
-    account.record_caps(RELAY, caps(500, true), t0);
+    record_caps(&account.app, RELAY, caps(500, true), t0);
     let relay = ModelRelay::new(RELAY, caps(500, true)).build();
     let host = account.retained_host(&clock, &route, &relay, floor - HOUR);
     account.goal(&route, floor - 2 * HOUR);
@@ -5425,7 +5418,7 @@ async fn recovery_runner_shares_relay_observed_cap_across_sparse_routes() {
     )
     .with_events(events)
     .build();
-    let host = account.group_host(&clock, &[&dense, &sparse], &relay);
+    let host = account.route_host(&clock, &[&dense, &sparse], &relay);
     // Give `dense` smaller debt than `sparse` so `dense` runs first and learns
     // `observed_cap = 12` from real relay replies.
     account.goal(&dense, floor);
@@ -5538,12 +5531,7 @@ async fn recovery_runner_nip11_caps_fetch_does_not_hold_recovery_credit() {
     let fast_route = group(2);
     fast_account.goal(&fast_route, t0 - HOUR);
     let fast_relay = ModelRelay::new(OTHER_RELAY, caps(500, true)).build();
-    let fast_host = TestHost::new(
-        &fast_account,
-        &clock,
-        vec![required(&fast_route, &[OTHER_RELAY])],
-        &[&fast_relay],
-    );
+    let fast_host = fast_account.single_host(&clock, &fast_route, &fast_relay);
     fast_host.tails.stand(&fast_route, OTHER_RELAY, t0);
     let (mut fast_runner, _fast_handle) = runner_sharing(&fast_host, &credits);
 
@@ -5586,22 +5574,13 @@ async fn recovery_runner_nip11_caps_fetch_does_not_hold_recovery_credit() {
 async fn recovery_runner_batches_quiet_group_routes_into_single_req() {
     let (account, clock, t0) = timed_account();
     let floor = t0 - HOUR;
-    let routes: Vec<Route> = (1..=5).map(group).collect();
+    let routes = [1, 2, 3, 4, 5].map(group);
     let lone_event = event([2; 32], floor + 300);
     let relay = ModelRelay::new(RELAY, caps(500, false))
         .with_events(vec![lone_event.clone()])
         .with_group_batching()
         .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        routes.iter().map(|r| required(r, &[RELAY])).collect(),
-        &[&relay],
-    );
-    for route in &routes {
-        account.goal(route, floor);
-        host.tails.stand(route, RELAY, t0);
-    }
+    let host = account.live_route_host(&clock, &routes.each_ref(), &relay, floor, t0);
 
     let (mut runner, _handle) = runner(&host, test_policy());
     let open = runner.open_attempts();
@@ -5658,7 +5637,7 @@ async fn recovery_runner_batch_saturated_reply_never_certifies_and_falls_back_pe
         .with_events(events)
         .with_group_batching()
         .build();
-    let host = account.live_group_host(&clock, &[&g1, &g2, &g3, &g4], &relay, floor, t0);
+    let host = account.live_route_host(&clock, &[&g1, &g2, &g3, &g4], &relay, floor, t0);
 
     let (mut runner, _handle) = runner(&host, test_policy());
     let open = runner.open_attempts();
@@ -5830,7 +5809,7 @@ async fn recovery_runner_batch_mid_flight_uncover_and_released_receipt_never_fal
         .with_group_batching()
         .build();
     relay.gate.hold_from(0);
-    let host = account.group_host(&clock, &[&g1, &g2], &relay);
+    let host = account.route_host(&clock, &[&g1, &g2], &relay);
     account.goal(&g1, floor);
     account.goal(&g2, floor);
     host.tails.stand(&g1, RELAY, t0);
@@ -5915,7 +5894,7 @@ async fn recovery_runner_batch_routes_mixed_events_strictly_by_h_tag() {
         .with_extra_batch_events(vec![unrelated.clone(), tagless.clone()])
         .with_group_batching()
         .build();
-    let host = account.group_host(&clock, &[&g1, &g2], &relay);
+    let host = account.route_host(&clock, &[&g1, &g2], &relay);
     account.goal(&g1, floor);
     account.goal(&g2, floor);
     host.tails.stand(&g1, RELAY, t0);
@@ -6036,7 +6015,7 @@ async fn recovery_runner_per_relay_lanes_isolate_stalled_relay_and_serialize_sam
 
     // Now stall Relay A again and verify clean shutdown cancels/drains the
     // lane, settles/refunds its attempt, and releases all recovery credits.
-    let attempts_before = account.usage(&clock).attempts;
+    let attempts_before = account.usage(clock.now()).attempts;
     relay_a.gate.hold_from(relay_a.requests());
     account.loss(&a1, floor);
     handle.bump();
@@ -6057,7 +6036,7 @@ async fn recovery_runner_per_relay_lanes_isolate_stalled_relay_and_serialize_sam
         "clean shutdown must release all recovery credits"
     );
     assert_eq!(
-        account.usage(&clock).attempts,
+        account.usage(clock.now()).attempts,
         attempts_before,
         "cancelled in-flight lane must refund its preempted attempt"
     );
@@ -6141,7 +6120,7 @@ async fn recovery_runner_batch_rate_limited_closed_settles_without_immediate_fal
         .rate_limiting()
         .with_group_batching()
         .build();
-    let host = account.live_group_host(&clock, &[&g1, &g2, &g3], &relay, floor, t0);
+    let host = account.live_route_host(&clock, &[&g1, &g2, &g3], &relay, floor, t0);
 
     let (mut runner, _handle) = runner(&host, test_policy());
     let open = runner.open_attempts();
@@ -6174,7 +6153,7 @@ async fn recovery_runner_batch_unreachable_increments_streak_once_and_refunds_pe
         .unreachable()
         .with_group_batching()
         .build();
-    let host = account.live_group_host(&clock, &[&g1, &g2, &g3], &relay, floor, t0);
+    let host = account.live_route_host(&clock, &[&g1, &g2, &g3], &relay, floor, t0);
 
     let (mut runner, _handle) = runner(&host, test_policy());
     let open = runner.open_attempts();
@@ -6221,7 +6200,7 @@ async fn recovery_runner_batch_partial_settle_fault_keeps_failing_route_open_and
             .with_events(vec![ev1, ev2])
             .with_group_batching()
             .build();
-        let host = account.live_group_host(&clock, &[&g1, &g2, &g3], &relay, floor, t0);
+        let host = account.live_route_host(&clock, &[&g1, &g2, &g3], &relay, floor, t0);
         let faults = account.fault_connection();
         faults
             .execute_batch(&format!(
@@ -6255,7 +6234,7 @@ async fn recovery_runner_batch_partial_settle_fault_keeps_failing_route_open_and
             open.contains(&unit_key(&g2, RELAY)),
             "failed batch settle must keep g2 open in OpenAttempts like single-route settles"
         );
-        let usage = account.usage(&clock);
+        let usage = account.usage(clock.now());
         assert_eq!(
             usage.attempts, 3,
             "failed settle retains its rolling-hour attempt charge so repeated local faults still trip the breaker"
@@ -6278,7 +6257,7 @@ async fn recovery_runner_batch_partial_settle_fault_keeps_failing_route_open_and
         );
         assert!(account.debt(&g2, RELAY, t0 - 1).is_empty());
         assert!(open.is_empty());
-        assert_eq!(account.usage(&clock).attempts, 4);
+        assert_eq!(account.usage(clock.now()).attempts, 4);
     }
 
     // Phase 2: primary route g1 fails on coverage write; g1 stays open for
@@ -6293,7 +6272,7 @@ async fn recovery_runner_batch_partial_settle_fault_keeps_failing_route_open_and
             .with_events(vec![ev2])
             .with_group_batching()
             .build();
-        let host = account.live_group_host(&clock, &[&g1, &g2], &relay, floor, t0);
+        let host = account.live_route_host(&clock, &[&g1, &g2], &relay, floor, t0);
         let faults = account.fault_connection();
         faults
             .execute_batch(&format!(
@@ -6316,7 +6295,7 @@ async fn recovery_runner_batch_partial_settle_fault_keeps_failing_route_open_and
         assert!(account.debt(&g2, RELAY, t0 - 1).is_empty());
         assert!(open.contains(&unit_key(&g1, RELAY)));
         assert!(!open.contains(&unit_key(&g2, RELAY)));
-        let usage = account.usage(&clock);
+        let usage = account.usage(clock.now());
         assert_eq!(usage.attempts, 2);
         assert_eq!(
             usage.event_bytes, expected_batch_bytes,
@@ -6330,7 +6309,7 @@ async fn recovery_runner_batch_partial_settle_fault_keeps_failing_route_open_and
         open.refund(&account.app, &test_policy().unit, clock.now());
         assert!(open.is_empty());
         assert_eq!(
-            account.usage(&clock).attempts,
+            account.usage(clock.now()).attempts,
             1,
             "stop-time refund must reclaim g1's open attempt charge"
         );
@@ -6408,14 +6387,14 @@ async fn recovery_runner_partial_lane_fill_wakes_due_relay_while_slow_lane_is_in
     // Put Relay B on a finite unreachable retry backoff (`t0 + delay`) while
     // Relay A is held at its gate, then make Relay B reachable.
     relay_a.gate.hold_from(0);
-    account
-        .app
-        .begin_recovery_unit_attempt(&g2, OTHER_RELAY, None, t0)
-        .unwrap();
-    account
-        .app
-        .settle_recovery_unit(&g2, OTHER_RELAY, Outcome::Unreachable, &policy.unit, t0)
-        .unwrap();
+    record_attempt(
+        &account.app,
+        &g2,
+        OTHER_RELAY,
+        Outcome::Unreachable,
+        &policy.unit,
+        t0,
+    );
     let due_b = account.unit(&g2, OTHER_RELAY).next_attempt_at_seconds;
     assert_eq!(due_b, t0 + delay);
     relay_b.set_reachable(true);
@@ -6480,6 +6459,24 @@ async fn recovery_runner_concurrent_lanes_do_not_deadlock_on_bounded_turn_channe
         turns: mpsc::Sender<QueuedJob>,
     }
 
+    impl BoundedTurnHost {
+        async fn queue<T: Send + 'static>(
+            &self,
+            work: impl Future<Output = Option<T>> + Send + 'static,
+        ) -> Option<T> {
+            let (tx, rx) = oneshot::channel();
+            self.turns
+                .send(Box::pin(async move {
+                    if let Some(value) = work.await {
+                        let _ = tx.send(value);
+                    }
+                }))
+                .await
+                .ok()?;
+            rx.await.ok()
+        }
+    }
+
     #[async_trait]
     impl RunnerHost for BoundedTurnHost {
         async fn turn<T, F>(&self, turn: F) -> Option<T>
@@ -6487,17 +6484,8 @@ async fn recovery_runner_concurrent_lanes_do_not_deadlock_on_bounded_turn_channe
             F: FnOnce(&WorkerTurn<'_>) -> T + Send + 'static,
             T: Send + 'static,
         {
-            let (tx, rx) = oneshot::channel();
             let inner = Arc::clone(&self.inner);
-            self.turns
-                .send(Box::pin(async move {
-                    if let Some(value) = inner.turn(turn).await {
-                        let _ = tx.send(value);
-                    }
-                }))
-                .await
-                .ok()?;
-            rx.await.ok()
+            self.queue(async move { inner.turn(turn).await }).await
         }
 
         async fn debt_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
@@ -6507,17 +6495,8 @@ async fn recovery_runner_concurrent_lanes_do_not_deadlock_on_bounded_turn_channe
                 + 'static,
             T: Send + 'static,
         {
-            let (tx, rx) = oneshot::channel();
             let inner = Arc::clone(&self.inner);
-            self.turns
-                .send(Box::pin(async move {
-                    if let Some(value) = inner.debt_turn(turn).await {
-                        let _ = tx.send(value);
-                    }
-                }))
-                .await
-                .ok()?;
-            rx.await.ok()
+            self.queue(async move { inner.debt_turn(turn).await }).await
         }
 
         async fn begin_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
@@ -6527,17 +6506,9 @@ async fn recovery_runner_concurrent_lanes_do_not_deadlock_on_bounded_turn_channe
                 + 'static,
             T: Send + 'static,
         {
-            let (tx, rx) = oneshot::channel();
             let inner = Arc::clone(&self.inner);
-            self.turns
-                .send(Box::pin(async move {
-                    if let Some(value) = inner.begin_turn(turn).await {
-                        let _ = tx.send(value);
-                    }
-                }))
+            self.queue(async move { inner.begin_turn(turn).await })
                 .await
-                .ok()?;
-            rx.await.ok()
         }
 
         async fn relay_caps(&self, relay: &str) -> Option<RelayCaps> {
@@ -6681,12 +6652,7 @@ async fn recovery_runner_frozen_batched_live_req_fetches_only_groups_with_held_l
         host.tails.stand(route, RELAY, requested);
     }
     // Single batched live REQ covering g1, g2, and g3 arms fences on all three.
-    host.set_counts(vec![LiveCount {
-        routes: vec![g1.clone(), g2.clone(), g3.clone()],
-        relay: RELAY.to_owned(),
-        since,
-        oldest_seen: Some(oldest),
-    }]);
+    host.set_capture(vec![g1.clone(), g2.clone(), g3.clone()], since, oldest);
     let policy = RecoveryRunnerPolicy {
         wake_scope: WakeScope::HeldFramesOnly,
         ..test_policy()
@@ -6723,10 +6689,7 @@ async fn recovery_runner_frozen_batched_live_req_fetches_only_groups_with_held_l
 /// notification wakes, while an explicit repair remains allowed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_frozen_skips_background_epoch_gap_visits() {
-    let account = epoch_account();
-    let clock = Clock::new();
-    let t0 = clock.now();
-    let route = group(1);
+    let (account, clock, t0, route) = epoch_group();
     account.goal(&route, t0 - DAY);
     account.live_boundary(&route, RELAY, t0 - DAY, t0 - 1);
     let owned = epoch_route(&route, &[RELAY], 0x0a);
@@ -6828,14 +6791,14 @@ async fn slow_deadline_group_demotes_behind_healthy_groups_and_caps_to_one_lane(
             Outcome::Advanced,
             "slow crawl still advances coverage before hitting deadline"
         );
-        let sched = account.schedule(&slow_route, &policy, &clock);
+        let sched = account.schedule(&slow_route, &policy.unit, clock.now());
         assert_eq!(sched.pacing.slow_streak, expected_streak);
         assert_eq!(sched.pacing.backoff_step, 0);
         assert_eq!(sched.pacing.next_attempt_at_seconds, 0);
     }
     assert!(
         account
-            .schedule(&slow_route, &policy, &clock)
+            .schedule(&slow_route, &policy.unit, clock.now())
             .is_demoted(&policy.unit),
         "2 consecutive slow DeadlineReached quanta must demote the route"
     );
@@ -6978,7 +6941,7 @@ async fn slow_deadline_group_demotes_behind_healthy_groups_and_caps_to_one_lane(
         let ran_unit = ran(owner2.step().await);
         assert_eq!(ran_unit.key.route, slow_route);
         assert_eq!(ran_unit.outcome, Outcome::Advanced);
-        let sched = account.schedule(&slow_route, &policy, &clock);
+        let sched = account.schedule(&slow_route, &policy.unit, clock.now());
         assert_eq!(sched.pacing.slow_streak, expected_streak);
         assert_eq!(
             sched.pacing.backoff_step, 0,
@@ -6988,7 +6951,7 @@ async fn slow_deadline_group_demotes_behind_healthy_groups_and_caps_to_one_lane(
     }
     assert!(
         account
-            .schedule(&slow_route, &policy, &clock)
+            .schedule(&slow_route, &policy.unit, clock.now())
             .is_demoted(&policy.unit)
     );
     // Step 5 runs immediately with zero sleep backoff while idle.
@@ -7033,7 +6996,8 @@ async fn slow_deadline_group_demotes_behind_healthy_groups_and_caps_to_one_lane(
         low_yield_account.loss(&low_yield_route, t0 - 30);
         let ran_ly = ran(ly_runner.step().await);
         assert_eq!(ran_ly.key.route, low_yield_route);
-        let sched = low_yield_account.schedule(&low_yield_route, &low_yield_policy, &clock);
+        let sched =
+            low_yield_account.schedule(&low_yield_route, &low_yield_policy.unit, clock.now());
         assert_eq!(sched.pacing.slow_streak, expected_streak);
         if expected_streak < 4 {
             assert_eq!(sched.pacing.backoff_step, 0);
@@ -7075,7 +7039,7 @@ async fn slow_deadline_group_demotes_behind_healthy_groups_and_caps_to_one_lane(
         .build();
     let inbox_account = super::tests::account();
     let inbox_host = inbox_account.single_host(&clock, &inbox, &inbox_relay);
-    inbox_account.record_caps(RELAY, caps(500, true), t0);
+    record_caps(&inbox_account.app, RELAY, caps(500, true), t0);
     // Create 12 disjoint owed ranges separated by 1s covered gaps so each 1s
     // quantum certifies two 400ms ranges and hits `DeadlineReached` on the 3rd.
     let inbox_floor = t0 - 200;
@@ -7092,7 +7056,7 @@ async fn slow_deadline_group_demotes_behind_healthy_groups_and_caps_to_one_lane(
         assert_eq!(ran_unit.outcome, Outcome::Advanced);
     }
     assert_eq!(
-        inbox_account.schedule(&inbox, &policy, &clock),
+        inbox_account.schedule(&inbox, &policy.unit, clock.now()),
         storage_sqlite::RecoveryRouteSchedule::default(),
         "Inbox must remain completely exempt from slow-route demotion and backoff"
     );
@@ -7145,7 +7109,7 @@ async fn route_hourly_cap_pauses_only_noisy_group_never_account_breaker() {
     assert_eq!(ran(owner.step().await).key.route, noisy_attempts);
     assert_eq!(ran(owner.step().await).key.route, noisy_attempts);
 
-    let sched = account.schedule(&noisy_attempts, &policy, &clock);
+    let sched = account.schedule(&noisy_attempts, &policy.unit, clock.now());
     assert!(
         sched
             .paused_until_seconds
@@ -7189,7 +7153,7 @@ async fn route_hourly_cap_pauses_only_noisy_group_never_account_breaker() {
     byte_policy.unit.max_route_attempts_per_hour = 100;
     let (mut byte_runner, _h) = runner(&host, byte_policy);
     assert_eq!(ran(byte_runner.step().await).key.route, noisy_bytes);
-    let byte_sched = account.schedule(&noisy_bytes, &byte_policy, &clock);
+    let byte_sched = account.schedule(&noisy_bytes, &byte_policy.unit, clock.now());
     assert!(
         byte_sched
             .paused_until_seconds
@@ -7267,7 +7231,7 @@ async fn batched_quiet_sweep_attributes_bytes_and_pacing_per_route() {
             .with_group_batching()
             .build();
         let host =
-            account.live_group_host(&clock, &[&healthy_primary, &noisy_peer], &relay, floor, t0);
+            account.live_route_host(&clock, &[&healthy_primary, &noisy_peer], &relay, floor, t0);
 
         let mut policy = test_policy();
         policy.unit.max_route_event_bytes_per_hour = peer_event_bytes;
@@ -7283,12 +7247,12 @@ async fn batched_quiet_sweep_attributes_bytes_and_pacing_per_route() {
         assert!(relay.queries().is_empty());
 
         // Account receives the exact single batch total (no double charging).
-        let account_usage = account.usage(&clock);
+        let account_usage = account.usage(clock.now());
         assert_eq!(account_usage.event_bytes, peer_event_bytes);
 
         // Healthy primary A (0 matched events) spends 0 route bytes and is neither
         // paused nor marked slow.
-        let primary_sched = account.schedule(&healthy_primary, &policy, &clock);
+        let primary_sched = account.schedule(&healthy_primary, &policy.unit, clock.now());
         assert_eq!(
             primary_sched.paused_until_seconds, None,
             "healthy primary A must not inherit noisy peer B's batched bytes"
@@ -7300,7 +7264,7 @@ async fn batched_quiet_sweep_attributes_bytes_and_pacing_per_route() {
 
         // Noisy peer B receives all batched bytes -> pauses at its route byte cap
         // AND increments `slow_streak` for low-yield `< 60s` coverage.
-        let peer_sched = account.schedule(&noisy_peer, &policy, &clock);
+        let peer_sched = account.schedule(&noisy_peer, &policy.unit, clock.now());
         assert!(
             peer_sched
                 .paused_until_seconds
@@ -7333,7 +7297,7 @@ async fn batched_quiet_sweep_attributes_bytes_and_pacing_per_route() {
             .with_group_batching()
             .build();
         let host =
-            account.live_group_host(&clock, &[&healthy_primary, &noisy_peer], &relay, floor, t0);
+            account.live_route_host(&clock, &[&healthy_primary, &noisy_peer], &relay, floor, t0);
 
         let mut policy = test_policy();
         policy.unit.max_route_event_bytes_per_hour = total_peer_bytes;
@@ -7353,7 +7317,7 @@ async fn batched_quiet_sweep_attributes_bytes_and_pacing_per_route() {
         );
         assert!(account.debt(&healthy_primary, RELAY, t0 - 1).is_empty());
 
-        let account_usage = account.usage(&clock);
+        let account_usage = account.usage(clock.now());
         assert_eq!(
             account_usage.event_bytes, total_peer_bytes,
             "saturated fallback batch must charge the exact single wire total to the account"
@@ -7366,7 +7330,7 @@ async fn batched_quiet_sweep_attributes_bytes_and_pacing_per_route() {
             None
         );
 
-        let primary_sched = account.schedule(&healthy_primary, &policy, &clock);
+        let primary_sched = account.schedule(&healthy_primary, &policy.unit, clock.now());
         assert_eq!(
             primary_sched.paused_until_seconds, None,
             "healthy primary A must not absorb noisy peer B's saturated batch bytes on fallback"
@@ -7376,7 +7340,7 @@ async fn batched_quiet_sweep_attributes_bytes_and_pacing_per_route() {
             "healthy primary A must not be marked slow for noisy peer B's saturated batch"
         );
 
-        let peer_sched = account.schedule(&noisy_peer, &policy, &clock);
+        let peer_sched = account.schedule(&noisy_peer, &policy.unit, clock.now());
         assert!(
             peer_sched
                 .paused_until_seconds
@@ -7423,7 +7387,7 @@ async fn repair_clears_route_pacing_and_budget_even_on_verdict_failure() {
         matches!(end, RepairEnd::Failed(_)),
         "expected repair to exit via RepairEnd::Failed on transient verdict-read failure"
     );
-    let account_usage = account.usage(&clock);
+    let account_usage = account.usage(clock.now());
     assert!(
         account_usage.attempts >= 1 && account_usage.event_bytes >= 2_048,
         "repair pass must have run and retained its account-wide budget charge, got {account_usage:?}"
@@ -7467,9 +7431,7 @@ async fn tail_less_group_does_not_repoll_rolling_windows_across_idle_timers_unre
         None
     }
 
-    let account = account();
-    let clock = Clock::new();
-    let start = clock.now();
+    let (account, clock, start) = timed_account();
     let route_a = group(1);
     let route_b = group(2);
     account.goal(&route_a, start - 100);

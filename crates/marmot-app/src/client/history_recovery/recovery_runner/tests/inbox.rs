@@ -12,28 +12,13 @@ fn wraps(since: u64, until: u64, step: u64) -> Vec<Event> {
         .collect()
 }
 
-fn inbox_host(
-    account: &Account,
-    clock: &Clock,
-    relay: &Arc<ModelRelay>,
-    routes: &[&Route],
-) -> Arc<TestHost> {
-    let routes = routes
-        .iter()
-        .map(|route| required(route, &[RELAY]))
-        .collect();
-    TestHost::new(account, clock, routes, &[relay])
-}
-
 /// The inbox's debt is compared even where the account holds nothing: only
 /// the account's own gift wraps are fetched, by id, and admitted, and its
 /// re-check runs too. Another recipient's wraps and a group event tagged
 /// with the same bytes are not the inbox's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_compares_the_inbox_never_sweeps_it_and_admits_its_wraps() {
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
+    let (account, clock, t0) = timed_account();
     let floor = t0 - DAY;
     let ours = wraps(floor, t0, HOUR);
     let mut events = ours.clone();
@@ -44,9 +29,7 @@ async fn recovery_runner_compares_the_inbox_never_sweeps_it_and_admits_its_wraps
     let relay = ModelRelay::new(RELAY, caps(500, true))
         .with_events(events)
         .build();
-    let host = inbox_host(&account, &clock, &relay, &[&Route::Inbox]);
-    account.goal(&Route::Inbox, floor);
-    host.tails.stand(&Route::Inbox, RELAY, t0);
+    let host = account.live_route_host(&clock, &[&Route::Inbox], &relay, floor, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
 
     let outcomes = run_until_idle(&mut runner, 8).await;
@@ -78,9 +61,7 @@ async fn recovery_runner_compares_the_inbox_never_sweeps_it_and_admits_its_wraps
 /// relay is swept as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_breaks_an_inbox_unit_whose_relay_will_not_compare() {
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
+    let (account, clock, t0) = timed_account();
     let floor = t0 - DAY;
     let group_route = group(1);
     let mut events = wraps(floor, t0, HOUR);
@@ -88,12 +69,7 @@ async fn recovery_runner_breaks_an_inbox_unit_whose_relay_will_not_compare() {
     let relay = ModelRelay::new(RELAY, caps(500, false))
         .with_events(events)
         .build();
-    let routes = [&Route::Inbox, &group_route];
-    let host = inbox_host(&account, &clock, &relay, &routes);
-    for route in routes {
-        account.goal(route, floor);
-        host.tails.stand(route, RELAY, t0);
-    }
+    let host = account.live_route_host(&clock, &[&Route::Inbox, &group_route], &relay, floor, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
 
     run_until_idle(&mut runner, 8).await;
@@ -123,13 +99,11 @@ async fn recovery_runner_breaks_an_inbox_unit_whose_relay_will_not_compare() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_probes_a_refusing_inbox_relay_on_a_growing_interval() {
     const BASE: u64 = RUNNER_PROBE_BASE_SECS;
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
+    let (account, clock, t0) = timed_account();
     let relay = ModelRelay::new(RELAY, caps(500, false))
         .with_events(wraps(t0 - DAY, t0, HOUR))
         .build();
-    let host = inbox_host(&account, &clock, &relay, &[&Route::Inbox]);
+    let host = account.route_host(&clock, &[&Route::Inbox], &relay);
     account.goal(&Route::Inbox, t0 - DAY);
     let (mut runner, _handle) = runner(&host, test_policy());
 
@@ -166,9 +140,7 @@ async fn recovery_runner_probes_a_refusing_inbox_relay_on_a_growing_interval() {
 /// unit: its groups still compare there, not sweep.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_keeps_comparing_groups_on_a_relay_that_refuses_the_inbox() {
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
+    let (account, clock, t0) = timed_account();
     let floor = t0 - DAY;
     let group_route = group(1);
     let held = spread([1; 32], floor, t0, 20);
@@ -180,9 +152,8 @@ async fn recovery_runner_keeps_comparing_groups_on_a_relay_that_refuses_the_inbo
         .refusing_inbox()
         .with_events(events)
         .build();
-    let routes = [&Route::Inbox, &group_route];
-    let host = inbox_host(&account, &clock, &relay, &routes);
-    for route in routes {
+    let host = account.route_host(&clock, &[&Route::Inbox, &group_route], &relay);
+    for route in [&Route::Inbox, &group_route] {
         account.goal(route, floor);
         account.rechecked(route, RELAY, t0);
         host.tails.stand(route, RELAY, t0);
@@ -213,22 +184,15 @@ async fn recovery_runner_keeps_comparing_groups_on_a_relay_that_refuses_the_inbo
 /// inbox raises no fence, stored or read, and does not put the inbox first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_never_fences_the_inbox() {
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
+    let (account, clock, t0) = timed_account();
     let requested = t0 - HOUR;
     let since = requested - HOUR;
     let relay = ModelRelay::new(RELAY, caps(500, true)).build();
-    let host = inbox_host(&account, &clock, &relay, &[&Route::Inbox]);
+    let host = account.route_host(&clock, &[&Route::Inbox], &relay);
     account.goal(&Route::Inbox, t0 - DAY);
     account.live_boundary(&Route::Inbox, RELAY, t0 - DAY, since - 1);
     host.tails.stand(&Route::Inbox, RELAY, requested);
-    host.set_counts(vec![LiveCount {
-        routes: vec![Route::Inbox],
-        relay: RELAY.to_owned(),
-        since,
-        oldest_seen: Some(since + 60),
-    }]);
+    host.set_capture(vec![Route::Inbox], since, since + 60);
     assert_eq!(
         account.debt(&Route::Inbox, RELAY, requested - 1),
         vec![range(since, requested - 1)]
@@ -252,9 +216,7 @@ async fn recovery_runner_never_fences_the_inbox() {
 // A paused clock (current-thread only) moves only when the test advances it.
 #[tokio::test(start_paused = true)]
 async fn recovery_runner_admits_an_inbox_wrap_a_renewed_window_staged() {
-    let account = account();
-    let clock = Clock::new();
-    let start = clock.now();
+    let (account, clock, start) = timed_account();
     let quiet = ModelRelay::new(RELAY, caps(500, true)).build();
     let renewed = ModelRelay::new(OTHER_RELAY, caps(500, true))
         .with_events(vec![wrap(INBOX_KEY, start + 2)])
