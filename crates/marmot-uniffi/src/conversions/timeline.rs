@@ -806,6 +806,7 @@ impl From<RuntimeTimelineMessageUpdate> for TimelineSubscriptionUpdateFfi {
 
 #[cfg(test)]
 mod tests {
+    use super::super::media_fixtures::{accepted, imeta_metadata, imeta_tag};
     use std::collections::BTreeMap;
 
     use super::*;
@@ -1044,81 +1045,25 @@ mod tests {
         }
     }
 
-    fn imeta_tag(byte: u8, media_type: &str, file_name: &str) -> Vec<String> {
-        vec![
-            "imeta".to_owned(),
-            "v encrypted-media-v1".to_owned(),
-            format!(
-                "locator blossom-v1 https://media.example/{}.bin",
-                hex::encode([byte; 32])
-            ),
-            format!("ciphertext_sha256 {}", hex::encode([byte; 32])),
-            format!(
-                "plaintext_sha256 {}",
-                hex::encode([byte.wrapping_add(1); 32])
-            ),
-            format!("nonce {}", hex::encode([byte; 12])),
-            format!("m {media_type}"),
-            format!("filename {file_name}"),
-        ]
-    }
-
-    fn imeta_metadata(tags: &[Vec<String>]) -> serde_json::Value {
-        serde_json::json!({ "imeta": tags })
-    }
-
-    fn accepted(
-        outcome: &MediaAttachmentOutcomeFfi,
-    ) -> (u32, &super::super::MediaAttachmentReferenceFfi) {
-        match outcome {
-            MediaAttachmentOutcomeFfi::Accepted {
-                attachment_index,
-                reference,
-            } => (*attachment_index, reference),
-            other => panic!("expected an accepted attachment, got {other:?}"),
-        }
-    }
-
     fn record_with_media(
         source_epoch: Option<u64>,
         media: Option<serde_json::Value>,
         reply_preview: Option<TimelineReplyPreview>,
     ) -> TimelineMessageRecord {
         TimelineMessageRecord {
-            client_token: None,
-            has_reports: false,
-            group_system: None,
-            poll: None,
-            edit: None,
             message_id_hex: "msg".to_owned(),
-            source_message_id_hex: None,
             source_epoch,
-            retention_seconds: None,
-            retention_expires_at: None,
             direction: "received".to_owned(),
             group_id_hex: "11".repeat(32),
             sender: "alice".to_owned(),
             plaintext: "see attached".to_owned(),
             kind: 9,
-            tags: Vec::new(),
             timeline_at: 10,
             received_at: 11,
             reply_to_message_id_hex: reply_preview.as_ref().map(|p| p.message_id_hex.clone()),
             reply_preview,
-            thread: None,
             media,
-            reactions: TimelineReactionSummary::default(),
-            deleted: false,
-            deletion_source: Default::default(),
-            deleted_by_message_id_hex: None,
-            invalidation_status: None,
-            recipient_confirmed: false,
-            imported_from: None,
-            history_import_provenance: None,
-            agent_item: None,
-            timeline_order_seq: 0,
-            lineage_hop_index: 0,
-            agent_item_first_event_missing: false,
+            ..crate::timeline_record()
         }
     }
 
@@ -1196,7 +1141,7 @@ mod tests {
 
     #[test]
     fn timeline_message_record_ffi_resolves_media_with_source_epoch() {
-        let media = imeta_metadata(&[imeta_tag(0x11, "image/png", "diagram.png")]);
+        let media = imeta_metadata(&[imeta_tag(0x11, "image/png", "diagram.png", &[])]);
         let record: TimelineMessageRecordFfi = record_with_media(Some(7), Some(media), None).into();
 
         assert_eq!(record.media.len(), 1);
@@ -1214,7 +1159,7 @@ mod tests {
         // reason at its position instead of leaving an empty media list that
         // looks like a text-only message.
         let malformed = vec!["imeta".to_owned(), "v encrypted-media-v1".to_owned()];
-        let media = imeta_metadata(&[imeta_tag(0x11, "image/png", "ok.png"), malformed]);
+        let media = imeta_metadata(&[imeta_tag(0x11, "image/png", "ok.png", &[]), malformed]);
         let record: TimelineMessageRecordFfi = record_with_media(Some(7), Some(media), None).into();
 
         assert_eq!(record.plaintext, "see attached");
@@ -1306,7 +1251,12 @@ mod tests {
             source_epoch: Some(3),
             retention_seconds: None,
             retention_expires_at: None,
-            media: Some(imeta_metadata(&[imeta_tag(0x22, "video/mp4", "clip.mp4")])),
+            media: Some(imeta_metadata(&[imeta_tag(
+                0x22,
+                "video/mp4",
+                "clip.mp4",
+                &[],
+            )])),
             deleted: false,
             deletion_source: Default::default(),
             invalidation_status: Some("LosingBranch".to_owned()),
