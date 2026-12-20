@@ -8354,6 +8354,91 @@ async fn account_publishes_and_the_adapter_refuse_the_same_relays() {
     }
 }
 
+#[tokio::test]
+async fn known_limit_publish_client_checks_content_limit_separately_from_event_len() {
+    struct SeparateLimits {
+        max_event: usize,
+        max_content: usize,
+    }
+    #[async_trait::async_trait]
+    impl RelayEventLimits for SeparateLimits {
+        async fn max_event_bytes(
+            &self,
+            _endpoint: &TransportEndpoint,
+            _event_bytes: usize,
+        ) -> Option<usize> {
+            Some(self.max_event)
+        }
+        fn cached_max_event_bytes(&self, _endpoint: &TransportEndpoint) -> Option<usize> {
+            Some(self.max_event)
+        }
+        async fn max_content_bytes(
+            &self,
+            _endpoint: &TransportEndpoint,
+            _content_bytes: usize,
+        ) -> Option<usize> {
+            Some(self.max_content)
+        }
+        fn cached_max_content_bytes(&self, _endpoint: &TransportEndpoint) -> Option<usize> {
+            Some(self.max_content)
+        }
+    }
+
+    let keys = Keys::generate();
+    let account = MemberId::new(keys.public_key().to_bytes().to_vec());
+    let endpoints = vec![TransportEndpoint("wss://content-capped.example".to_owned())];
+    let limits: Arc<dyn RelayEventLimits> = Arc::new(SeparateLimits {
+        max_event: 131_072,
+        max_content: 65_536,
+    });
+
+    // 65,400 bytes of content + JSON envelope exceeds 65,536 total bytes,
+    // but content <= 65,536 and event <= 131,072 so the publish MUST succeed.
+    let fits_nostr = EventBuilder::new(Kind::TextNote, "a".repeat(65_400))
+        .finalize(&keys)
+        .unwrap();
+    let fits_event = NostrTransportEvent::from_nostr_event(&fits_nostr).unwrap();
+    assert!(event_json_bytes(&fits_event) > 65_536);
+    let inner_ok = Arc::new(SizeRefusingClient::default());
+    let client_ok = KnownLimitPublishClient::new(inner_ok.clone(), limits.clone());
+    client_ok
+        .publish_event_for_account(&account, &endpoints, &fits_event, 1)
+        .await
+        .expect("event whose content fits max_content_length must not be refused locally");
+    assert_eq!(inner_ok.sent_to.lock().unwrap().len(), 1);
+
+    // 40,000 multi-byte Unicode characters (80,000 UTF-8 bytes) fit NIP-11's
+    // character-based max_content_length (65,536) and max_event_bytes (131,072).
+    let unicode_nostr = EventBuilder::new(Kind::TextNote, "é".repeat(40_000))
+        .finalize(&keys)
+        .unwrap();
+    let unicode_event = NostrTransportEvent::from_nostr_event(&unicode_nostr).unwrap();
+    assert!(unicode_event.content.len() > 65_536);
+    assert_eq!(unicode_event.content.chars().count(), 40_000);
+    let inner_unicode = Arc::new(SizeRefusingClient::default());
+    let client_unicode = KnownLimitPublishClient::new(inner_unicode.clone(), limits.clone());
+    client_unicode
+        .publish_event_for_account(&account, &endpoints, &unicode_event, 1)
+        .await
+        .expect("multi-byte UTF-8 content within max_content_length chars must not be refused");
+    assert_eq!(inner_unicode.sent_to.lock().unwrap().len(), 1);
+
+    // 65,600 bytes of content exceeds max_content_length (65,536) even though
+    // total event size fits max_event_bytes (131,072): MUST be refused locally.
+    let over_nostr = EventBuilder::new(Kind::TextNote, "a".repeat(65_600))
+        .finalize(&keys)
+        .unwrap();
+    let over_event = NostrTransportEvent::from_nostr_event(&over_nostr).unwrap();
+    let inner_refused = Arc::new(SizeRefusingClient::default());
+    let client_refused = KnownLimitPublishClient::new(inner_refused.clone(), limits);
+    let err = client_refused
+        .publish_event_for_account(&account, &endpoints, &over_event, 1)
+        .await
+        .expect_err("event whose content exceeds max_content_length must be refused locally");
+    assert!(matches!(err, TransportAdapterError::PublishEndpoints(_)));
+    assert!(inner_refused.sent_to.lock().unwrap().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn publish_clients_shut_down_on_eviction_replacement_deactivation_and_plane_shutdown() {
     let plane = MarmotRelayPlane::full_history();
@@ -9200,4 +9285,208 @@ async fn blocked_inbox_publish_does_not_stall_group_publish() {
     );
 
     plane.shutdown().await;
+}
+
+/// Publishing a Welcome to a content-capped relay plus a larger `auth_required`
+/// relay refuses the content-capped relay unsent and still classifies the
+/// combined failure as `event_size_class = Some(...)` when the `auth_required`
+/// relay rejects with `auth-required`, while an all-`auth_required` target does
+/// not misclassify access rejection as oversized.
+#[tokio::test]
+async fn welcome_publish_classifies_content_limit_refusal_despite_auth_required_relay() {
+    struct ContentAndAuthLimits {
+        content_capped: TransportEndpoint,
+        auth_required: TransportEndpoint,
+    }
+
+    #[async_trait]
+    impl RelayEventLimits for ContentAndAuthLimits {
+        async fn max_event_bytes(
+            &self,
+            _endpoint: &TransportEndpoint,
+            _event_bytes: usize,
+        ) -> Option<usize> {
+            Some(2_097_152)
+        }
+
+        fn cached_max_event_bytes(&self, _endpoint: &TransportEndpoint) -> Option<usize> {
+            Some(2_097_152)
+        }
+
+        async fn max_content_bytes(
+            &self,
+            endpoint: &TransportEndpoint,
+            _content_bytes: usize,
+        ) -> Option<usize> {
+            (endpoint == &self.content_capped).then_some(8)
+        }
+
+        fn cached_max_content_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+            (endpoint == &self.content_capped).then_some(8)
+        }
+
+        fn cached_welcome_auth_required(&self, endpoint: &TransportEndpoint) -> bool {
+            endpoint == &self.auth_required
+        }
+    }
+
+    struct ScriptedAuthRelayClient {
+        sent_to: std::sync::Mutex<Vec<TransportEndpoint>>,
+        failure_kind: std::sync::Mutex<TransportEndpointFailureKind>,
+        rejection_category: std::sync::Mutex<Option<TransportEndpointRejectionCategory>>,
+    }
+
+    #[async_trait]
+    impl NostrRelayClient for ScriptedAuthRelayClient {
+        async fn subscribe(&self, _: NostrSubscription) -> Result<(), TransportAdapterError> {
+            Ok(())
+        }
+
+        async fn unsubscribe(&self, _: NostrSubscription) -> Result<(), TransportAdapterError> {
+            Ok(())
+        }
+
+        async fn unsubscribe_account(
+            &self,
+            _: &MemberId,
+            _: &[NostrSubscription],
+        ) -> Result<(), TransportAdapterError> {
+            Ok(())
+        }
+
+        async fn publish_event(
+            &self,
+            endpoints: &[TransportEndpoint],
+            _event: &NostrTransportEvent,
+            _required_acks: usize,
+        ) -> Result<NostrPublishOutcome, TransportAdapterError> {
+            self.sent_to
+                .lock()
+                .unwrap()
+                .extend(endpoints.iter().cloned());
+            let kind = *self.failure_kind.lock().unwrap();
+            let rejection_category = *self.rejection_category.lock().unwrap();
+            let failed = endpoints
+                .iter()
+                .cloned()
+                .map(|endpoint| TransportEndpointFailure {
+                    endpoint,
+                    reason: match kind {
+                        TransportEndpointFailureKind::PossiblyExposed => {
+                            "relay publish timed out after write".into()
+                        }
+                        _ => "auth-required: must authenticate".into(),
+                    },
+                    kind,
+                    rejection_category,
+                    pre_send: false,
+                    size_class: None,
+                    required_pow_difficulty: None,
+                })
+                .collect();
+            Err(TransportAdapterError::PublishEndpoints(
+                TransportPublishFailure::with_endpoint_failures("relay failure", failed),
+            ))
+        }
+
+        async fn publish_event_for_account(
+            &self,
+            _: &MemberId,
+            endpoints: &[TransportEndpoint],
+            event: &NostrTransportEvent,
+            required_acks: usize,
+        ) -> Result<NostrPublishOutcome, TransportAdapterError> {
+            self.publish_event(endpoints, event, required_acks).await
+        }
+    }
+
+    let content_capped = TransportEndpoint("wss://content-capped.example".into());
+    let auth_required = TransportEndpoint("wss://auth-big.example".into());
+    let limits = Arc::new(ContentAndAuthLimits {
+        content_capped: content_capped.clone(),
+        auth_required: auth_required.clone(),
+    });
+    let client = Arc::new(ScriptedAuthRelayClient {
+        sent_to: std::sync::Mutex::new(Vec::new()),
+        failure_kind: std::sync::Mutex::new(TransportEndpointFailureKind::TerminalRejected),
+        rejection_category: std::sync::Mutex::new(Some(
+            TransportEndpointRejectionCategory::AuthRequired,
+        )),
+    });
+    let plane = MarmotRelayPlane::new(Some(Duration::from_secs(30)), client.clone());
+    let account = MemberId::new(vec![0xA1; 32]);
+    let adapter = plane
+        .account_adapter(account.clone(), client.clone())
+        .with_event_limits(limits);
+    let welcome = welcome_message();
+    let TransportEnvelope::Welcome { recipient } = welcome.envelope.clone() else {
+        panic!("expected Welcome envelope");
+    };
+
+    let err = adapter
+        .publish(TransportPublishRequest {
+            account_id: account.clone(),
+            message: welcome.clone(),
+            target: TransportPublishTarget::Inbox {
+                recipient: recipient.clone(),
+                endpoints: vec![content_capped.clone(), auth_required.clone()],
+            },
+            required_acks: 1,
+        })
+        .await
+        .unwrap_err();
+    let TransportAdapterError::PublishEndpoints(failure) = err else {
+        panic!("expected PublishEndpoints, got {err:?}");
+    };
+    assert_eq!(*client.sent_to.lock().unwrap(), vec![auth_required.clone()]);
+    assert!(
+        failure.event_size_class.is_some(),
+        "auth_required relay must not mask content-limit refusal on the only eligible relay: {failure:?}"
+    );
+
+    // Ambiguous publish outcome on the auth_required relay (PossiblyExposed)
+    // must NOT be classified as a definitive size refusal.
+    *client.failure_kind.lock().unwrap() = TransportEndpointFailureKind::PossiblyExposed;
+    *client.rejection_category.lock().unwrap() = None;
+    let ambiguous_err = adapter
+        .publish(TransportPublishRequest {
+            account_id: account.clone(),
+            message: welcome.clone(),
+            target: TransportPublishTarget::Inbox {
+                recipient: recipient.clone(),
+                endpoints: vec![content_capped, auth_required.clone()],
+            },
+            required_acks: 1,
+        })
+        .await
+        .unwrap_err();
+    let TransportAdapterError::PublishEndpoints(ambiguous_failure) = ambiguous_err else {
+        panic!("expected PublishEndpoints, got {ambiguous_err:?}");
+    };
+    assert_eq!(
+        ambiguous_failure.event_size_class, None,
+        "unresolved PossiblyExposed outcome on auth_required relay must prevent definitive size classification"
+    );
+
+    // All-ineligible fallback: when only the auth_required relay is targeted,
+    // an AuthRequired rejection is NOT misclassified as EventTooLarge.
+    *client.failure_kind.lock().unwrap() = TransportEndpointFailureKind::TerminalRejected;
+    *client.rejection_category.lock().unwrap() =
+        Some(TransportEndpointRejectionCategory::AuthRequired);
+    let all_auth_err = adapter
+        .publish(TransportPublishRequest {
+            account_id: account,
+            message: welcome,
+            target: TransportPublishTarget::Inbox {
+                recipient,
+                endpoints: vec![auth_required],
+            },
+            required_acks: 1,
+        })
+        .await
+        .unwrap_err();
+    let TransportAdapterError::PublishEndpoints(all_auth_failure) = all_auth_err else {
+        panic!("expected PublishEndpoints, got {all_auth_err:?}");
+    };
+    assert_eq!(all_auth_failure.event_size_class, None);
 }

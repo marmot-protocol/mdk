@@ -2505,7 +2505,11 @@ impl MarmotApp {
     fn direct_client_relay_plane(&self) -> MarmotRelayPlane {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(client) = &self.inner.test_relay_client {
-            return MarmotRelayPlane::new(None, client.clone());
+            return MarmotRelayPlane::new_with_loopback(
+                None,
+                client.clone(),
+                self.inner.config.allow_loopback_relay_endpoints,
+            );
         }
         MarmotRelayPlane::full_history_with_relay_safety(self.inner.config.relay_safety_policy())
     }

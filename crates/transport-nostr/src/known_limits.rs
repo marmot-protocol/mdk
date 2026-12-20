@@ -44,6 +44,22 @@ pub trait RelayEventLimits: Send + Sync {
     /// without I/O (mdk#3499); `None` when unknown, or not looked up yet.
     fn cached_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize>;
 
+    /// The endpoint's NIP-11 `limitation.max_content_length` limit in bytes of
+    /// `event.content`, or `None` when unknown or unadvertised.
+    async fn max_content_bytes(
+        &self,
+        _endpoint: &TransportEndpoint,
+        _content_bytes: usize,
+    ) -> Option<usize> {
+        None
+    }
+
+    /// The endpoint's cached NIP-11 `limitation.max_content_length` limit, read
+    /// without I/O; `None` when unknown or unadvertised.
+    fn cached_max_content_bytes(&self, _endpoint: &TransportEndpoint) -> Option<usize> {
+        None
+    }
+
     /// The endpoint's minimum NIP-13 proof-of-work difficulty as cached from
     /// its NIP-11 document or learned from a prior `pow:` refusal, read without
     /// I/O. `None` when unknown or zero.
@@ -54,6 +70,12 @@ pub trait RelayEventLimits: Send + Sync {
     /// Remember a minimum NIP-13 proof-of-work difficulty learned from a
     /// relay's `pow:` refusal.
     fn note_min_pow_difficulty(&self, _endpoint: &TransportEndpoint, _difficulty: u8) {}
+
+    /// Whether `endpoint`'s cached NIP-11 document advertises `auth_required`,
+    /// which rejects unauthenticated Welcome publishes. Read without I/O.
+    fn cached_welcome_auth_required(&self, _endpoint: &TransportEndpoint) -> bool {
+        false
+    }
 }
 
 /// An account adapter's cached limits, judged on the endpoints its publish
@@ -68,8 +90,18 @@ impl EventSizeLimits for CachedEventLimits {
         self.limits.as_deref()?.cached_max_event_bytes(endpoint)
     }
 
+    fn max_content_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+        self.limits.as_deref()?.cached_max_content_bytes(endpoint)
+    }
+
     fn publish_endpoints(&self, target: &TransportPublishTarget) -> Vec<TransportEndpoint> {
         self.relay_safety.reachable_publish_endpoints(target)
+    }
+
+    fn welcome_ineligible(&self, endpoint: &TransportEndpoint) -> bool {
+        self.limits
+            .as_deref()
+            .is_some_and(|limits| limits.cached_welcome_auth_required(endpoint))
     }
 }
 
@@ -105,20 +137,23 @@ pub(crate) async fn refuse_over_known_limits(
     limits: Option<&dyn RelayEventLimits>,
     endpoints: &[TransportEndpoint],
     event_bytes: usize,
+    content_bytes: usize,
 ) -> (Vec<TransportEndpoint>, Vec<TransportEndpointFailure>) {
     let Some(limits) = limits else {
         return (endpoints.to_vec(), Vec::new());
     };
-    let known = futures::future::join_all(
-        endpoints
-            .iter()
-            .map(|endpoint| limits.max_event_bytes(endpoint, event_bytes)),
-    )
+    let known = futures::future::join_all(endpoints.iter().map(|endpoint| async move {
+        let event_limit = limits.max_event_bytes(endpoint, event_bytes).await;
+        let content_limit = limits.max_content_bytes(endpoint, content_bytes).await;
+        (event_limit, content_limit)
+    }))
     .await;
     let mut sendable = Vec::with_capacity(endpoints.len());
     let mut refused = Vec::new();
-    for (endpoint, limit) in endpoints.iter().zip(known) {
-        if limit.is_some_and(|limit| event_bytes > limit) {
+    for (endpoint, (event_limit, content_limit)) in endpoints.iter().zip(known) {
+        if event_limit.is_some_and(|limit| event_bytes > limit)
+            || content_limit.is_some_and(|limit| content_bytes > limit)
+        {
             refused.push(TransportEndpointFailure::over_known_limit(
                 endpoint.clone(),
                 event_bytes,
@@ -155,17 +190,16 @@ pub(crate) async fn admit_commit(
     connections: &dyn NostrRelayClient,
     endpoints: &[TransportEndpoint],
     event_bytes: usize,
+    content_bytes: usize,
 ) -> CommitAdmission {
     let mut admission = CommitAdmission::default();
     let Some(limits) = limits else {
         admission.sendable = endpoints.to_vec();
         return admission;
     };
-    let verdicts = futures::future::join_all(
-        endpoints
-            .iter()
-            .map(|endpoint| commit_size_verdict(limits, connections, endpoint, event_bytes)),
-    )
+    let verdicts = futures::future::join_all(endpoints.iter().map(|endpoint| {
+        commit_size_verdict(limits, connections, endpoint, event_bytes, content_bytes)
+    }))
     .await;
     for (endpoint, verdict) in endpoints.iter().zip(verdicts) {
         match verdict {
@@ -216,8 +250,14 @@ pub(crate) async fn commit_size_verdict(
     connections: &dyn NostrRelayClient,
     endpoint: &TransportEndpoint,
     event_bytes: usize,
+    content_bytes: usize,
 ) -> CommitSizeVerdict {
-    match limits.max_event_bytes(endpoint, event_bytes).await {
+    let event_limit = limits.max_event_bytes(endpoint, event_bytes).await;
+    let content_limit = limits.max_content_bytes(endpoint, content_bytes).await;
+    if content_limit.is_some_and(|limit| content_bytes > limit) {
+        return CommitSizeVerdict::Refuse;
+    }
+    match event_limit {
         Some(limit) if event_bytes > limit => CommitSizeVerdict::Refuse,
         Some(_) => CommitSizeVerdict::Send,
         None if event_bytes <= COMMIT_SIZE_FLOOR_BYTES => CommitSizeVerdict::Send,
@@ -277,13 +317,31 @@ pub(crate) fn join_refusals(
     error: TransportAdapterError,
     targets: &[TransportEndpoint],
     refused: Vec<TransportEndpointFailure>,
+    welcome_limits: Option<&dyn EventSizeLimits>,
 ) -> TransportAdapterError {
     match error {
-        TransportAdapterError::PublishEndpoints(mut failure) if !refused.is_empty() => {
-            failure.endpoint_failures.extend(refused);
-            failure.event_size_class = failure.event_size_class.and_then(|_| {
-                EventSizeClass::from_rejected_targets(targets, &failure.endpoint_failures)
-            });
+        TransportAdapterError::PublishEndpoints(mut failure) => {
+            if !refused.is_empty() {
+                failure.endpoint_failures.extend(refused);
+            }
+            if !targets.is_empty()
+                && (failure.event_size_class.is_some()
+                    || failure
+                        .endpoint_failures
+                        .iter()
+                        .any(|entry| entry.size_class.is_some()))
+            {
+                failure.event_size_class = match welcome_limits {
+                    Some(limits) => EventSizeClass::from_rejected_welcome_targets(
+                        targets,
+                        &failure.endpoint_failures,
+                        limits,
+                    ),
+                    None => {
+                        EventSizeClass::from_rejected_targets(targets, &failure.endpoint_failures)
+                    }
+                };
+            }
             TransportAdapterError::PublishEndpoints(failure)
         }
         error => error,
@@ -321,6 +379,7 @@ impl KnownLimitPublishClient {
             Some(self.limits.as_ref()),
             endpoints,
             event_json_bytes(event),
+            event.content.chars().count(),
         )
         .await
     }
@@ -433,7 +492,7 @@ fn join_outcome(
             outcome.failed.extend(refused);
             Ok(outcome)
         }
-        Err(error) => Err(join_refusals(error, targets, refused)),
+        Err(error) => Err(join_refusals(error, targets, refused, None)),
     }
 }
 

@@ -4079,12 +4079,14 @@ impl MarmotRelayPlaneAccountAdapter {
         // reads as a possible exposure and resends the event (mdk#2334). A
         // commit also meets the floor where the limit is unknown (mdk#2332).
         let event_bytes = event_json_bytes(&event);
+        let content_bytes = event.content.chars().count();
         let (endpoints, refused, held) = if commit {
             let admission = admit_commit(
                 self.event_limits.as_deref(),
                 self.group_event_client(),
                 request.target.endpoints(),
                 event_bytes,
+                content_bytes,
             )
             .await;
             (admission.sendable, admission.refused, admission.held)
@@ -4093,6 +4095,7 @@ impl MarmotRelayPlaneAccountAdapter {
                 self.event_limits.as_deref(),
                 request.target.endpoints(),
                 event_bytes,
+                content_bytes,
             )
             .await;
             (endpoints, refused, Vec::new())
@@ -4153,11 +4156,17 @@ impl MarmotRelayPlaneAccountAdapter {
         {
             Ok(outcome) => outcome,
             Err(error) => {
+                let welcome_limits = matches!(
+                    request.target,
+                    cgka_traits::TransportPublishTarget::Inbox { .. }
+                )
+                .then(|| self.event_size_limits());
                 return Err(join_unsafe_refusals(
                     spellings.restore_error(join_refusals(
                         error,
                         request.target.endpoints(),
                         refused.into_iter().chain(held).collect(),
+                        welcome_limits.as_deref(),
                     )),
                     unsafe_refused,
                 ));
@@ -4237,6 +4246,7 @@ impl MarmotRelayPlaneAccountAdapter {
             self.event_limits.as_deref(),
             endpoints,
             event_json_bytes(event),
+            event.content.chars().count(),
         )
         .await;
         if sendable.is_empty() && !refused.is_empty() {
@@ -4250,7 +4260,7 @@ impl MarmotRelayPlaneAccountAdapter {
                 outcome.failed.extend(refused);
                 Ok(outcome)
             }
-            Err(error) => Err(join_refusals(error, endpoints, refused)),
+            Err(error) => Err(join_refusals(error, endpoints, refused, None)),
         }
     }
 
@@ -5044,6 +5054,7 @@ impl TransportAdapter for MarmotRelayPlaneAccountAdapter {
             return Vec::new();
         };
         let event_bytes = event_json_bytes(&event);
+        let content_bytes = event.content.chars().count();
         let connections = self.group_event_client();
         // Judge each endpoint as the one-endpoint request `publish_commit`
         // gets would reach it, and name it as `target` does. A held or unsafe
@@ -5055,7 +5066,9 @@ impl TransportAdapter for MarmotRelayPlaneAccountAdapter {
                     .inner
                     .relay_safety
                     .reachable_publish_endpoint(target, endpoint)?;
-                let verdict = commit_size_verdict(limits, connections, &reached, event_bytes).await;
+                let verdict =
+                    commit_size_verdict(limits, connections, &reached, event_bytes, content_bytes)
+                        .await;
                 matches!(verdict, CommitSizeVerdict::Refuse).then(|| {
                     TransportEndpointFailure::over_known_limit(endpoint.clone(), event_bytes)
                 })
@@ -5077,6 +5090,11 @@ impl TransportAdapter for MarmotRelayPlaneAccountAdapter {
     fn event_len(&self, message: &cgka_traits::TransportMessage) -> Option<usize> {
         let event = NostrTransportEvent::from_transport_message(message).ok()?;
         Some(event_json_bytes(&event))
+    }
+
+    fn event_content_len(&self, message: &cgka_traits::TransportMessage) -> Option<usize> {
+        let event = NostrTransportEvent::from_transport_message(message).ok()?;
+        Some(event.content.chars().count())
     }
 
     async fn warm_event_limits(&self, endpoints: &[TransportEndpoint]) {
