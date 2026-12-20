@@ -130,12 +130,7 @@ fn three_linked_devices_converge_after_competing_edits_and_a_durable_reopen() {
         assert_eq!(phone.roster(&group).devices.len(), 3);
         let laptop_slot = laptop.slot_hex();
         let laptop_slot_bytes: [u8; 32] = hex::decode(&laptop_slot).unwrap().try_into().unwrap();
-        let alice = phone
-            .app
-            .account_home()
-            .account("alice")
-            .unwrap()
-            .account_id_hex;
+        let alice = phone.account_id();
 
         let bob_dir = tempfile::tempdir().unwrap();
         AccountHome::open(bob_dir.path())
@@ -163,12 +158,7 @@ fn three_linked_devices_converge_after_competing_edits_and_a_durable_reopen() {
         remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
         let mut bob = bob_app.client("bob").await.unwrap();
         let mut bob_cursor = 0;
-        let chat = bob
-            .create_group("Three linked copies", &[&alice])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let chat = create_chat(&mut bob, "Three linked copies", &[&alice]).await;
         for device in [&mut phone, &mut tablet, &mut laptop] {
             device.step(&relay).await;
             assert!(

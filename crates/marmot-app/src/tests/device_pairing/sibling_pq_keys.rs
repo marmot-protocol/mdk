@@ -100,22 +100,12 @@ async fn a_contact_of_a_multi_device_account_accepts_its_invites() {
         // devices each keep their own key. A post-quantum one hands every
         // device the account key when it links.
         let (relay, [mut phone, mut laptop]) = classical_alice_devices::<2>().await;
-        let alice = phone
-            .app
-            .account_home()
-            .account("alice")
-            .unwrap()
-            .account_id_hex;
+        let alice = phone.account_id();
         link(&relay, &mut phone, &mut laptop, "Laptop").await;
         let (phone_key, laptop_key) = (own_key_hex(&phone), own_key_hex(&laptop));
         assert_ne!(phone_key, laptop_key);
 
-        let bob_dir = tempfile::tempdir().unwrap();
-        let bob_id = AccountHome::open(bob_dir.path())
-            .create_account("bob")
-            .unwrap()
-            .account_id_hex;
-        let bob_app = crate::tests::canonical_membership::app_at(&bob_dir, relay.clone());
+        let (_bob_dir, bob_app, bob_id) = bob_account(&relay);
         remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
         for device in [&phone, &laptop] {
             remember_test_member_inbox(&device.app, &bob_id, "wss://relay.example");
@@ -125,11 +115,7 @@ async fn a_contact_of_a_multi_device_account_accepts_its_invites() {
         let members = [bob_id.as_str()];
         let invite = async |from: &mut Device, bob: &mut AppClient| {
             bob.publish_key_package().await.unwrap();
-            boxed(|| from.client.create_group("Alice and Bob", &members))
-                .await
-                .unwrap()
-                .operation
-                .expect("bob is invited")
+            create_chat(&mut from.client, "Alice and Bob", &members).await
         };
 
         // The phone invites Bob twice; the device group adds the laptop to

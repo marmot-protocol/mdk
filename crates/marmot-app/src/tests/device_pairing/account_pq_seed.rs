@@ -84,31 +84,6 @@ fn passes<'a>(
     })
 }
 
-/// One of Alice's devices operating `suites`; `secret` signs Alice in on
-/// a new device.
-async fn suite_device(
-    relay: &Arc<ScriptedPushRelayClient>,
-    dir: tempfile::TempDir,
-    alice: &str,
-    secret: Option<&str>,
-    suites: &[u16],
-) -> Device {
-    if let Some(secret) = secret {
-        AccountHome::open(dir.path())
-            .import_account("alice", secret)
-            .unwrap();
-    }
-    let app = suite_app(relay, &dir, alice, suites);
-    let mut client = boxed(|| app.client("alice")).await.unwrap();
-    boxed(|| published_key_package(&mut client, relay)).await;
-    Device {
-        _dir: dir,
-        app,
-        client,
-        cursor: 0,
-    }
-}
-
 /// `device` closed and opened again on a build operating `suites`.
 async fn reopen_with(
     device: Device,
@@ -142,15 +117,10 @@ async fn a_classical_device_group_never_carries_the_account_seed() {
     // linker that operates no post-quantum suite founds (mdk#4237).
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let (phone_dir, alice, secret) = new_alice_account();
-    let mut phone = suite_device(&relay, phone_dir, &alice, None, &[SUITE]).await;
-    let mut laptop = suite_device(
-        &relay,
-        tempfile::tempdir().unwrap(),
-        &alice,
-        Some(&secret),
-        &[SUITE],
-    )
-    .await;
+    let mut phone = suite_device(&relay, phone_dir, &alice, CLASSICAL).await;
+    boxed(|| published_key_package(&mut phone.client, &relay)).await;
+    let mut laptop = suite_device(&relay, import_alice(&secret), &alice, CLASSICAL).await;
+    boxed(|| published_key_package(&mut laptop.client, &relay)).await;
     let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
     assert_eq!(phone.suite(&group), SUITE);
     let laptop_key = own_pq_key(&laptop, SUITE);
@@ -194,37 +164,13 @@ async fn a_classical_device_group_never_carries_the_account_seed() {
 mod post_quantum {
     use super::*;
 
-    const PQ_SUITE: u16 = 0x0020;
-
-    /// One of Alice's devices with a seed of its own, supporting `0x0020`,
-    /// so a device group it founds is post-quantum. `secret` signs Alice in
-    /// on a new device.
-    async fn alice_pq_device(
-        relay: &Arc<ScriptedPushRelayClient>,
-        dir: tempfile::TempDir,
-        alice: &str,
-        secret: Option<&str>,
-    ) -> Device {
-        if let Some(secret) = secret {
-            AccountHome::open(dir.path())
-                .import_account("alice", secret)
-                .unwrap();
-        }
-        open_alice_device(
-            relay,
-            dir,
-            alice,
-            &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
-        )
-        .await
-    }
-
-    async fn alice_pq_devices(relay: &Arc<ScriptedPushRelayClient>) -> [Device; 2] {
-        let (phone_dir, alice, secret) = new_alice_account();
-        let phone = alice_pq_device(relay, phone_dir, &alice, None).await;
-        let laptop =
-            alice_pq_device(relay, tempfile::tempdir().unwrap(), &alice, Some(&secret)).await;
-        [phone, laptop]
+    fn alice_pq_devices(relay: &Arc<ScriptedPushRelayClient>) -> impl Future<Output = [Device; 2]> {
+        boxed(move || async move {
+            let (phone_dir, alice, secret) = new_alice_account();
+            let phone = open_alice_device(relay, phone_dir, &alice, BOTH).await;
+            let laptop = open_alice_device(relay, import_alice(&secret), &alice, BOTH).await;
+            [phone, laptop]
+        })
     }
 
     /// A linked device's PQ KeyPackage carries the account key (`0x8011`),
@@ -299,28 +245,18 @@ mod post_quantum {
     async fn a_linked_device_takes_the_account_key_and_peers_see_one_key() {
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let (phone_dir, alice, secret) = new_alice_account();
-        let mut phone = alice_pq_device(&relay, phone_dir, &alice, None).await;
+        let mut phone = open_alice_device(&relay, phone_dir, &alice, BOTH).await;
         let account_key = own_pq_key(&phone, cgka_traits::DEFAULT_CIPHERSUITE_ID);
 
         // Bob's chat with Alice, from before she signs in on the laptop.
-        let bob_dir = tempfile::tempdir().unwrap();
-        AccountHome::open(bob_dir.path())
-            .create_account("bob")
-            .unwrap();
-        let bob_app = crate::tests::canonical_membership::app_at(&bob_dir, relay.clone());
+        let (_bob_dir, bob_app, _) = bob_account(&relay);
         remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
         let mut bob = bob_app.client("bob").await.unwrap();
         let mut bob_cursor = 0;
-        let chat = bob
-            .create_group("Bob and Alice", &[&alice])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let chat = create_chat(&mut bob, "Bob and Alice", &[&alice]).await;
         phone.step(&relay).await;
         phone.client.accept_group_invite(&chat).unwrap();
-        let mut laptop =
-            alice_pq_device(&relay, tempfile::tempdir().unwrap(), &alice, Some(&secret)).await;
+        let mut laptop = open_alice_device(&relay, import_alice(&secret), &alice, BOTH).await;
         assert_ne!(
             own_pq_key(&laptop, cgka_traits::DEFAULT_CIPHERSUITE_ID),
             account_key
@@ -505,28 +441,21 @@ mod post_quantum {
         // jitter defers the initial automatic check on freshly opened clients.
         boxed(|| phone.client.check_sign_ins()).await.unwrap();
         assert_ne!(own_pq_key(&laptop, PQ_SUITE), own_pq_key(&phone, PQ_SUITE));
-        let alice = AccountHome::open(phone._dir.path())
-            .account("alice")
-            .unwrap()
-            .account_id_hex;
+        let alice = phone.account_id();
         let secret = AccountHome::open(phone._dir.path())
             .load_signing_keys("alice")
             .unwrap()
             .secret_key()
             .to_secret_hex();
 
-        let mut tablet =
-            alice_pq_device(&relay, tempfile::tempdir().unwrap(), &alice, Some(&secret)).await;
-        let watch_dir = tempfile::tempdir().unwrap();
-        AccountHome::open(watch_dir.path())
-            .import_account("alice", &secret)
-            .unwrap();
+        let mut tablet = open_alice_device(&relay, import_alice(&secret), &alice, BOTH).await;
+        let watch_dir = import_alice(&secret);
         crate::tests::share_account_pq_key(
             &AccountHome::open(phone._dir.path()),
             &AccountHome::open(watch_dir.path()),
             "alice",
         );
-        let mut watch = alice_pq_device(&relay, watch_dir, &alice, None).await;
+        let mut watch = open_alice_device(&relay, watch_dir, &alice, BOTH).await;
         published_key_package(&mut tablet.client, &relay).await;
         published_key_package(&mut watch.client, &relay).await;
 
@@ -689,27 +618,14 @@ mod post_quantum {
     /// to publish.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_late_device_reset_rotated_and_relinked_takes_the_account_key_in_both_slots() {
-        const CLASSICAL: &[u16] = &[cgka_traits::DEFAULT_CIPHERSUITE_ID];
-        const BOTH: &[u16] = &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE];
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let (phone_dir, alice, secret) = new_alice_account();
-        let mut phone = suite_device(&relay, phone_dir, &alice, None, CLASSICAL).await;
-        let mut laptop = suite_device(
-            &relay,
-            tempfile::tempdir().unwrap(),
-            &alice,
-            Some(&secret),
-            CLASSICAL,
-        )
-        .await;
-        let mut tablet = suite_device(
-            &relay,
-            tempfile::tempdir().unwrap(),
-            &alice,
-            Some(&secret),
-            CLASSICAL,
-        )
-        .await;
+        let mut phone = suite_device(&relay, phone_dir, &alice, CLASSICAL).await;
+        boxed(|| published_key_package(&mut phone.client, &relay)).await;
+        let mut laptop = suite_device(&relay, import_alice(&secret), &alice, CLASSICAL).await;
+        boxed(|| published_key_package(&mut laptop.client, &relay)).await;
+        let mut tablet = suite_device(&relay, import_alice(&secret), &alice, CLASSICAL).await;
+        boxed(|| published_key_package(&mut tablet.client, &relay)).await;
         let old = link(&relay, &mut phone, &mut laptop, "Laptop").await;
         link(&relay, &mut phone, &mut tablet, "Tablet").await;
         passes(&relay, &mut [&mut phone, &mut laptop, &mut tablet], 2).await;
