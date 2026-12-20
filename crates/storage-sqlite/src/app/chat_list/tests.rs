@@ -132,6 +132,12 @@ fn chat(id: &str, sender: &str, at: u64, plaintext: &str) -> StoredAppEvent {
     chat_with_tags(id, sender, at, plaintext, Vec::new())
 }
 
+fn preview_id(row: &ChatListRow) -> Option<&str> {
+    row.last_message
+        .as_ref()
+        .map(|message| message.message_id_hex.as_str())
+}
+
 fn pending_chat(id: &str, at: u64, plaintext: &str) -> StoredAppEvent {
     StoredAppEvent {
         source_message_id_hex: None,
@@ -1576,12 +1582,7 @@ fn refresh_chat_list_row_returns_refreshed_single_group_projection() {
     let row = refresh_chat(&store).expect("chat row");
 
     assert_eq!(row.group_id_hex, GROUP);
-    assert_eq!(
-        row.last_message
-            .as_ref()
-            .map(|message| message.message_id_hex.as_str()),
-        Some("latest")
-    );
+    assert_eq!(preview_id(&row), Some("latest"));
     assert_eq!(
         store
             .refresh_chat_list_row(LOCAL, "missing-group", &no_mentions)
@@ -2126,22 +2127,11 @@ fn failed_local_send_does_not_replace_delivered_preview_after_prune_or_ensure() 
 
     app.refresh_chat_list_rows(LOCAL, &no_mentions).unwrap();
     let row = current_chat(&app).expect("chat row");
-    assert_eq!(
-        row.last_message
-            .as_ref()
-            .map(|message| message.message_id_hex.as_str()),
-        Some("delivered")
-    );
+    assert_eq!(preview_id(&row), Some("delivered"));
 
     prune_before(&app, 20);
     let after_prune = current_chat(&app).expect("chat row");
-    assert_eq!(
-        after_prune
-            .last_message
-            .as_ref()
-            .map(|message| message.message_id_hex.as_str()),
-        Some("delivered")
-    );
+    assert_eq!(preview_id(&after_prune), Some("delivered"));
 
     {
         let conn = store.lock().unwrap();
@@ -2152,13 +2142,7 @@ fn failed_local_send_does_not_replace_delivered_preview_after_prune_or_ensure() 
     }
     app.ensure_chat_list_rows(LOCAL, &no_mentions).unwrap();
     let after_ensure = current_chat(&app).expect("chat row");
-    assert_eq!(
-        after_ensure
-            .last_message
-            .as_ref()
-            .map(|message| message.message_id_hex.as_str()),
-        Some("delivered")
-    );
+    assert_eq!(preview_id(&after_ensure), Some("delivered"));
 }
 
 #[test]
@@ -2174,13 +2158,7 @@ fn secure_prune_does_not_resurrect_a_pending_preview_displaced_by_accepted_activ
     app.record_app_event(&accepted).unwrap();
 
     let before = refresh_chat(&app).expect("chat row");
-    assert_eq!(
-        before
-            .last_message
-            .as_ref()
-            .map(|message| message.message_id_hex.as_str()),
-        Some("accepted")
-    );
+    assert_eq!(preview_id(&before), Some("accepted"));
 
     prune_before(&app, 20);
 
@@ -5027,8 +5005,7 @@ fn peer_reaction_delivers_a_failed_preview_without_outranking_newer_history() {
             .expect("preview")
     };
     let failed_send = |store: &SqliteAppStorage, id: &str, at: u64, epoch: Option<u64>| {
-        let mut send = chat(id, LOCAL, at, "hello");
-        send.source_message_id_hex = None;
+        let mut send = pending_chat(id, at, "hello");
         send.source_epoch = epoch;
         store.record_app_event(&send).unwrap();
         fail_publish(store, id);
