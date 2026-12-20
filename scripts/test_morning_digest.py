@@ -259,7 +259,13 @@ class MorningDigestTest(unittest.TestCase):
         # Offline regression: empty tempdir isolated via GIT_CEILING_DIRECTORIES emits warnings and UNKNOWN status.
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(Path(tmp).resolve().parent)}):
-                report = md.build_report(Path(tmp), fetch=False, skip_github=True, now=self.now)
+                report = md.build_report(
+                    Path(tmp),
+                    fetch=False,
+                    skip_github=True,
+                    now=self.now,
+                    proposals_file=Path(tmp) / "none.jsonl",
+                )
             rendered = md.render_markdown(report)
             self.assertIn("**Overall Status: `UNKNOWN`**", rendered)
             self.assertTrue(any("origin/master" in w for w in report["warnings"]))
@@ -524,6 +530,56 @@ class MorningDigestTest(unittest.TestCase):
         self.assertIn("Unavailable (GitHub MDK attention-PR query failed).", rendered_failed)
         self.assertIn("Unavailable (GitHub tracking-issues query failed).", rendered_failed)
         self.assertNotIn("- None open.", rendered_failed)
+
+    def test_load_and_render_private_tier0b_proposals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "does-not-exist.jsonl"
+            notes: list[str] = []
+            self.assertEqual(md.load_tier0b_proposals(missing, notes=notes), [])
+            self.assertEqual(notes, [])
+
+            prop_file = Path(tmp) / "tier0b-proposals.jsonl"
+            prop_file.write_bytes(
+                b"\n".join(
+                    [
+                        b"not valid json",
+                        b"\xff\xfe",
+                        b'{"title": ""}',
+                        b'{"created_at":"2026-12-20T08:00:00Z","title":"Unify relay retry policy","lens":"duplication","score":8.5,"crates":["transport-nostr","marmot-app"],"summary":"Share backoff state machine","status":"proposed"}',
+                        b'{"created_at":"2026-12-20T08:30:00Z","title":"Extract keypackage cache trait","lens":"duplication","score":7.5,"crates":["nostr-directory"],"summary":"Deduplicate lookup layer","status":"proposed"}',
+                        b'{"created_at":"2026-12-20T09:00:00Z","title":"Split storage projection SQL","lens":"architecture","score":9.2,"crates":["storage-sqlite"],"summary":"Isolate read queries","status":"proposed"}',
+                        b'{"created_at":"2026-12-20T10:00:00Z","title":"Unify relay retry policy","status":"approved"}',
+                    ]
+                )
+                + b"\n"
+            )
+            notes = []
+            loaded = md.load_tier0b_proposals(prop_file, notes=notes)
+            self.assertEqual([item["title"] for item in loaded], [
+                "Split storage projection SQL",
+                "Extract keypackage cache trait",
+            ])
+            self.assertEqual([item["score"] for item in loaded], [9.2, 7.5])
+            self.assertTrue(any("3 malformed" in n for n in notes))
+
+            rendered = md.render_markdown(
+                {
+                    "generated_at": "2026-12-20T14:00:00Z",
+                    "git": {
+                        "tree_state": {"state": "green", "reason": "ok", "updated_at": "2026-12-20T10:00:00Z"},
+                        "canary_branch": {"master_sha": "abc123456", "canary_sha": "abc123456", "lag_commits": 0},
+                        "canary_telemetry": md.summarize_flake_feed({"runs": []}, self.now),
+                        "latest_rc": None,
+                    },
+                    "github": None,
+                    "tier0b_proposals": loaded,
+                    "notes": notes,
+                    "warnings": [],
+                }
+            )
+            self.assertIn("Tier 0b Architectural Proposals (Private Queue)", rendered)
+            self.assertIn("Split storage projection SQL", rendered)
+            self.assertNotIn("Unify relay retry policy", rendered)
 
     def test_invalid_now_cli_exits_2(self) -> None:
         self.assertEqual(md.main(["--now", "not-a-timestamp", "--skip-github"]), 2)
