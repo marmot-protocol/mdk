@@ -615,6 +615,11 @@ pub enum MarmotKitError {
     // Critical relay warnings cannot be dismissed or snoozed.
     #[error("critical relay warnings cannot be dismissed")]
     RelayWarningNotDismissible,
+    // Cached relay lists, dial policy, or relay health changed since the
+    // proposal was computed. Nothing was signed or published; call
+    // `propose_relay_repair` again and re-confirm.
+    #[error("relay repair proposal is stale; refresh and confirm again")]
+    StaleRelayRepairProposal,
 }
 
 impl From<AppError> for MarmotKitError {
@@ -665,6 +670,7 @@ impl From<&AppError> for MarmotKitError {
             AppError::ReactionNotFound => Self::ReactionNotFound,
             AppError::RelayCheckRunning => Self::RelayCheckRunning,
             AppError::RelayWarningNotDismissible => Self::RelayWarningNotDismissible,
+            AppError::StaleRelayRepairProposal => Self::StaleRelayRepairProposal,
             AppError::ProductAnalytics(marmot_app::ProductAnalyticsError::ConsentRequired) => {
                 Self::ConsentRequired
             }
@@ -1356,6 +1362,10 @@ mod tests {
         assert!(matches!(
             MarmotKitError::from(AppError::RelayWarningNotDismissible),
             MarmotKitError::RelayWarningNotDismissible
+        ));
+        assert!(matches!(
+            MarmotKitError::from(AppError::StaleRelayRepairProposal),
+            MarmotKitError::StaleRelayRepairProposal
         ));
     }
 

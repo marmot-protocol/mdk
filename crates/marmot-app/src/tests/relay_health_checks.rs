@@ -1577,3 +1577,1371 @@ async fn hysteresis_threshold_crossing_emits_relay_health_changed_without_probe(
     );
     runtime.shutdown().await;
 }
+
+/// Loopback relay that records every published `EVENT` and optionally rejects
+/// specific event kinds with `["OK", id, false, "blocked: test"]`.
+struct RepairTestRelay {
+    url: String,
+    connections: Arc<AtomicUsize>,
+    published: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+async fn repair_test_relay(reject_kinds: &'static [u64]) -> RepairTestRelay {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let published = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let server = tokio::spawn({
+        let connections = connections.clone();
+        let published = published.clone();
+        async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let connections = connections.clone();
+                let published = published.clone();
+                tasks.spawn(async move {
+                    let Ok(mut socket) = accept_async(stream).await else {
+                        return;
+                    };
+                    connections.fetch_add(1, Ordering::SeqCst);
+                    while let Some(Ok(message)) = socket.next().await {
+                        let Message::Text(text) = message else {
+                            continue;
+                        };
+                        let Ok(frame) = serde_json::from_str::<serde_json::Value>(&text) else {
+                            continue;
+                        };
+                        match frame[0].as_str() {
+                            Some("EVENT") => {
+                                let event = frame[1].clone();
+                                let id = event["id"].as_str().unwrap_or_default().to_owned();
+                                let kind = event["kind"].as_u64().unwrap_or_default();
+                                published.lock().unwrap().push(event);
+                                let ok = !reject_kinds.contains(&kind);
+                                let reason = if ok { "" } else { "blocked: rejected by test" };
+                                let reply = serde_json::json!(["OK", id, ok, reason]);
+                                if socket
+                                    .send(Message::Text(reply.to_string().into()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Some("REQ") => {
+                                let sub_id = frame[1].as_str().unwrap_or_default();
+                                let eose = serde_json::json!(["EOSE", sub_id]);
+                                if socket
+                                    .send(Message::Text(eose.to_string().into()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        }
+    });
+    RepairTestRelay {
+        url,
+        connections,
+        published,
+        server,
+    }
+}
+
+fn signed_relay_list_event(
+    keys: &nostr::prelude::Keys,
+    kind: u16,
+    created_at: u64,
+    raw_tags: Vec<Vec<String>>,
+    content: &str,
+) -> transport_nostr_peeler::NostrTransportEvent {
+    use nostr::event::FinalizeEvent;
+    let tags: Vec<nostr::prelude::Tag> = raw_tags
+        .into_iter()
+        .map(|fields| nostr::prelude::Tag::parse(fields).unwrap())
+        .collect();
+    let event = nostr::prelude::EventBuilder::new(nostr::prelude::Kind::Custom(kind), content)
+        .tags(tags)
+        .custom_created_at(nostr::prelude::Timestamp::from_secs(created_at))
+        .finalize(keys)
+        .unwrap();
+    transport_nostr_peeler::NostrTransportEvent::from_nostr_event(&event).unwrap()
+}
+
+/// `propose_relay_repair` performs zero network I/O and zero signing;
+/// `apply_relay_repair` rejects stale proposals without signing or publishing,
+/// and when valid publishes lossless kind 10050/10002 events preserving unknown
+/// tags and non-empty content, updates the directory cache, and emits
+/// `RelayHealthChanged`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_repair_propose_is_local_and_apply_revalidates_and_preserves_unknown_tags() {
+    let relay_a = repair_test_relay(&[]).await;
+    let relay_b = repair_test_relay(&[]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let account = home
+        .add_external_signer_account(&keys.public_key().to_hex())
+        .unwrap();
+
+    let app = crate::MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![relay_a.url.clone(), relay_b.url.clone()],
+        crate::MarmotAppConfig::default()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_deployment(crate::MarmotDeployment::neutral()),
+    );
+    let signer = super::TestExternalAccountSigner::new(keys.clone());
+    let signer_calls = signer.calls.clone();
+    app.register_external_signer(&account.account_id_hex, signer)
+        .await
+        .unwrap();
+
+    let retired = format!(
+        "wss://{}",
+        crate::retired_relay_hosts()
+            .first()
+            .expect("retired relay host")
+    );
+    let now = crate::unix_now_seconds();
+    let inbox_event = signed_relay_list_event(
+        &keys,
+        10_050,
+        now.saturating_sub(60),
+        vec![
+            vec!["relay".into(), relay_a.url.clone()],
+            vec!["relay".into(), retired.clone()],
+            vec!["client".into(), "whitenoise-custom".into()],
+        ],
+        "preserve-inbox-content",
+    );
+    let nip65_event = signed_relay_list_event(
+        &keys,
+        10_002,
+        now.saturating_sub(60),
+        vec![
+            vec!["r".into(), relay_a.url.clone()],
+            vec!["r".into(), retired.clone(), "write".into()],
+            vec!["x-custom".into(), "keep-me".into()],
+        ],
+        "preserve-nip65-content",
+    );
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.inbox = nostr_directory::relay_list_state_from_event(&inbox_event).unwrap();
+    lists.nip65 = nostr_directory::relay_list_state_from_event(&nip65_event).unwrap();
+    lists.bootstrap_relays = vec![relay_a.url.clone(), relay_b.url.clone()];
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let mut events = runtime.subscribe();
+
+    // 1. Propose is purely local: zero network connections, zero signing calls.
+    let calls_before = signer_calls.load(Ordering::SeqCst);
+    let proposal = runtime
+        .propose_relay_repair(&account.label, crate::RelayRepairScope::All)
+        .await
+        .unwrap();
+    assert_eq!(proposal.mode, crate::RelayRepairMode::Applicable);
+    assert_eq!(
+        proposal.base_inbox_event_id.as_deref(),
+        Some(inbox_event.id.as_str())
+    );
+    assert_eq!(
+        proposal.base_nip65_event_id.as_deref(),
+        Some(nip65_event.id.as_str())
+    );
+    assert_eq!(signer_calls.load(Ordering::SeqCst), calls_before);
+    assert_eq!(relay_a.connections.load(Ordering::SeqCst), 0);
+    assert_eq!(relay_b.connections.load(Ordering::SeqCst), 0);
+
+    // 2. Stale/tampered proposal is rejected without calling the signer or publishing.
+    let mut tampered = proposal.clone();
+    tampered.proposal_id = "tampered-id".into();
+    let err = runtime
+        .apply_relay_repair(&account.label, tampered)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, crate::AppError::StaleRelayRepairProposal));
+    assert_eq!(signer_calls.load(Ordering::SeqCst), calls_before);
+    assert!(relay_a.published.lock().unwrap().is_empty());
+
+    // 3. Apply valid proposal: signs & publishes lossless events, updates cache, emits event.
+    let outcome = runtime
+        .apply_relay_repair(&account.label, proposal)
+        .await
+        .unwrap();
+    assert!(outcome.inbox_published);
+    assert!(outcome.nip65_published);
+    assert!(outcome.inbox_event_id.is_some());
+    assert!(outcome.nip65_event_id.is_some());
+    assert!(outcome.inbox_error.is_none());
+    assert!(outcome.nip65_error.is_none());
+    assert_eq!(signer_calls.load(Ordering::SeqCst), calls_before + 2);
+
+    // Verify published events preserved unknown tags and original non-empty content.
+    // Either relay can satisfy the `required_acks = 1` quorum first, so check the
+    // union of events received across both relays.
+    let mut published = relay_a.published.lock().unwrap().clone();
+    published.extend(relay_b.published.lock().unwrap().iter().cloned());
+    let published_inbox = published
+        .iter()
+        .find(|ev| ev["kind"] == 10_050)
+        .expect("kind 10050 published");
+    assert_eq!(published_inbox["content"], "preserve-inbox-content");
+    let inbox_tags: Vec<Vec<String>> =
+        serde_json::from_value(published_inbox["tags"].clone()).unwrap();
+    assert!(inbox_tags.contains(&vec!["client".into(), "whitenoise-custom".into()]));
+    assert!(inbox_tags.contains(&vec!["relay".into(), relay_a.url.clone()]));
+    assert!(inbox_tags.contains(&vec!["relay".into(), relay_b.url.clone()]));
+    assert!(!inbox_tags.iter().any(|t| t.get(1) == Some(&retired)));
+
+    let published_nip65 = published
+        .iter()
+        .find(|ev| ev["kind"] == 10_002)
+        .expect("kind 10002 published");
+    assert_eq!(published_nip65["content"], "preserve-nip65-content");
+    let nip65_tags: Vec<Vec<String>> =
+        serde_json::from_value(published_nip65["tags"].clone()).unwrap();
+    assert!(nip65_tags.contains(&vec!["x-custom".into(), "keep-me".into()]));
+    assert!(nip65_tags.contains(&vec!["r".into(), relay_a.url.clone()]));
+    assert!(!nip65_tags.iter().any(|t| t.get(1) == Some(&retired)));
+
+    // Verify RelayHealthChanged was emitted.
+    timeout(
+        Duration::from_secs(5),
+        next_health_change(&mut events, &account.account_id_hex),
+    )
+    .await
+    .expect("apply_relay_repair should emit RelayHealthChanged");
+
+    // Subsequent proposal is now NoChanges, and passing a NoChanges proposal to apply fails stale.
+    let next_proposal = runtime
+        .propose_relay_repair(&account.label, crate::RelayRepairScope::All)
+        .await
+        .unwrap();
+    assert_eq!(next_proposal.mode, crate::RelayRepairMode::NoChanges);
+    let err = runtime
+        .apply_relay_repair(&account.label, next_proposal)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, crate::AppError::StaleRelayRepairProposal));
+    assert_eq!(signer_calls.load(Ordering::SeqCst), calls_before + 2);
+
+    runtime.shutdown().await;
+    relay_a.server.abort();
+    relay_b.server.abort();
+}
+
+/// Multi-step partial publish accounting: when kind 10050 is accepted and kind
+/// 10002 is rejected, only the confirmed inbox list updates the local cache and
+/// `nip65_published` stays false with a privacy-safe error; when both are
+/// rejected, `apply_relay_repair` returns an error and leaves the cache
+/// untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_repair_apply_reports_partial_publish_and_does_not_confirm_rejected_lists() {
+    let partial_relay = repair_test_relay(&[10_002]).await;
+    let reject_all_relay = repair_test_relay(&[10_050, 10_002]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let account = home
+        .add_external_signer_account(&keys.public_key().to_hex())
+        .unwrap();
+
+    // Case A: all relays reject both kinds -> returns Err and leaves cache untouched.
+    let retired = format!(
+        "wss://{}",
+        crate::retired_relay_hosts()
+            .first()
+            .expect("retired relay host")
+    );
+    let now = crate::unix_now_seconds();
+    let inbox_event = signed_relay_list_event(
+        &keys,
+        10_050,
+        now.saturating_sub(120),
+        vec![
+            vec!["relay".into(), reject_all_relay.url.clone()],
+            vec!["relay".into(), retired.clone()],
+        ],
+        "",
+    );
+    let nip65_event = signed_relay_list_event(
+        &keys,
+        10_002,
+        now.saturating_sub(120),
+        vec![
+            vec!["r".into(), reject_all_relay.url.clone()],
+            vec!["r".into(), retired.clone()],
+        ],
+        "",
+    );
+    let app_reject = crate::MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![reject_all_relay.url.clone(), partial_relay.url.clone()],
+        crate::MarmotAppConfig::default()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_deployment(crate::MarmotDeployment::neutral()),
+    );
+    app_reject
+        .register_external_signer(
+            &account.account_id_hex,
+            super::TestExternalAccountSigner::new(keys.clone()),
+        )
+        .await
+        .unwrap();
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.inbox = nostr_directory::relay_list_state_from_event(&inbox_event).unwrap();
+    lists.nip65 = nostr_directory::relay_list_state_from_event(&nip65_event).unwrap();
+    lists.bootstrap_relays = vec![reject_all_relay.url.clone()];
+    lists.refresh();
+    app_reject
+        .directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    let runtime_reject = crate::MarmotAppRuntime::new(app_reject.clone());
+    // Use Nip65Only targeting only reject_all_relay so zero relays acknowledge.
+    let prop_reject = runtime_reject
+        .propose_relay_repair(&account.label, crate::RelayRepairScope::Nip65Only)
+        .await
+        .unwrap();
+    assert_eq!(prop_reject.mode, crate::RelayRepairMode::Applicable);
+    assert!(
+        runtime_reject
+            .apply_relay_repair(&account.label, prop_reject)
+            .await
+            .is_err(),
+        "zero acknowledged lists must return Err"
+    );
+    let after_reject = app_reject
+        .account_relay_list_status(&account.label)
+        .unwrap();
+    assert_eq!(
+        after_reject.nip65.event_id.as_deref(),
+        Some(nip65_event.id.as_str()),
+        "failed publish must not mutate cached NIP-65 list"
+    );
+    runtime_reject.shutdown().await;
+
+    // Case B: partial_relay accepts kind 10050 and rejects kind 10002.
+    let inbox_event_b = signed_relay_list_event(
+        &keys,
+        10_050,
+        now.saturating_sub(60),
+        vec![
+            vec!["relay".into(), partial_relay.url.clone()],
+            vec!["relay".into(), reject_all_relay.url.clone()],
+            vec!["relay".into(), retired.clone()],
+        ],
+        "",
+    );
+    let nip65_event_b = signed_relay_list_event(
+        &keys,
+        10_002,
+        now.saturating_sub(60),
+        vec![
+            vec!["r".into(), partial_relay.url.clone()],
+            vec!["r".into(), retired.clone()],
+        ],
+        "",
+    );
+    lists.inbox = nostr_directory::relay_list_state_from_event(&inbox_event_b).unwrap();
+    lists.nip65 = nostr_directory::relay_list_state_from_event(&nip65_event_b).unwrap();
+    lists.bootstrap_relays = vec![partial_relay.url.clone()];
+    lists.refresh();
+    app_reject
+        .directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    let runtime_partial = crate::MarmotAppRuntime::new(app_reject.clone());
+    let prop_partial = runtime_partial
+        .propose_relay_repair(&account.label, crate::RelayRepairScope::All)
+        .await
+        .unwrap();
+    assert_eq!(prop_partial.mode, crate::RelayRepairMode::Applicable);
+    let outcome = runtime_partial
+        .apply_relay_repair(&account.label, prop_partial)
+        .await
+        .unwrap();
+    assert!(outcome.inbox_published);
+    assert!(outcome.inbox_event_id.is_some());
+    assert!(outcome.inbox_error.is_none());
+    assert!(!outcome.nip65_published);
+    assert!(outcome.nip65_event_id.is_none());
+    assert!(outcome.nip65_error.is_some());
+
+    let after_partial = app_reject
+        .account_relay_list_status(&account.label)
+        .unwrap();
+    assert_eq!(
+        after_partial.inbox.event_id.as_deref(),
+        outcome.inbox_event_id.as_deref(),
+        "confirmed inbox list must update cache"
+    );
+    assert_eq!(
+        after_partial.nip65.event_id.as_deref(),
+        Some(nip65_event_b.id.as_str()),
+        "unconfirmed NIP-65 list must remain at prior event"
+    );
+
+    runtime_partial.shutdown().await;
+    partial_relay.server.abort();
+    reject_all_relay.server.abort();
+}
+
+#[derive(Debug)]
+struct PausedEventSigner {
+    keys: nostr::prelude::Keys,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl transport_nostr_peeler::MarmotNostrSigner for PausedEventSigner {
+    fn get_public_key(
+        &self,
+    ) -> transport_nostr_peeler::SignerFuture<
+        '_,
+        Result<nostr::prelude::PublicKey, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        transport_nostr_peeler::MarmotNostrSigner::get_public_key(&self.keys)
+    }
+
+    fn sign_event(
+        &self,
+        unsigned: nostr::prelude::UnsignedEvent,
+    ) -> transport_nostr_peeler::SignerFuture<
+        '_,
+        Result<nostr::prelude::Event, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        Box::pin(async move {
+            self.entered.notify_one();
+            self.release.notified().await;
+            transport_nostr_peeler::MarmotNostrSigner::sign_event(&self.keys, unsigned).await
+        })
+    }
+
+    fn nip04_encrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        content: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        transport_nostr_peeler::MarmotNostrSigner::nip04_encrypt(&self.keys, public_key, content)
+    }
+
+    fn nip04_decrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        payload: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        transport_nostr_peeler::MarmotNostrSigner::nip04_decrypt(&self.keys, public_key, payload)
+    }
+
+    fn nip44_encrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        content: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        transport_nostr_peeler::MarmotNostrSigner::nip44_encrypt(&self.keys, public_key, content)
+    }
+
+    fn nip44_decrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        payload: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        transport_nostr_peeler::MarmotNostrSigner::nip44_decrypt(&self.keys, public_key, payload)
+    }
+}
+
+impl marmot_session::AccountIdentityProofSigner for PausedEventSigner {
+    fn sign_account_identity_proof(
+        &self,
+        request: &marmot_session::AccountIdentityProofRequest,
+    ) -> Result<[u8; 64], String> {
+        use nostr::event::FinalizeEvent;
+        let event = request
+            .proof_event()?
+            .finalize(&self.keys)
+            .map_err(|err| err.to_string())?;
+        request.signature_from_signed_event(event)
+    }
+}
+
+impl marmot_session::AccountIdentityProofV3ClassicalSigner for PausedEventSigner {
+    fn sign_account_identity_proof_v3(
+        &self,
+        request: &marmot_session::AccountIdentityProofV3Request,
+    ) -> Result<[u8; 64], String> {
+        use nostr::event::FinalizeEvent;
+        let event = request
+            .proof_event()?
+            .finalize(&self.keys)
+            .map_err(|err| err.to_string())?;
+        request.signature_from_signed_event(event)
+    }
+}
+
+/// If a relay list changes concurrently while an external signer is paused
+/// waiting for user approval, `apply_relay_repair` revalidates after signing
+/// and aborts with `StaleRelayRepairProposal` before publishing anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_repair_aborts_before_publish_when_list_changes_during_external_signing() {
+    let relay_a = repair_test_relay(&[]).await;
+    let relay_b = repair_test_relay(&[]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let account = home
+        .add_external_signer_account(&keys.public_key().to_hex())
+        .unwrap();
+
+    let app = crate::MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![relay_a.url.clone(), relay_b.url.clone()],
+        crate::MarmotAppConfig::default()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_deployment(crate::MarmotDeployment::neutral()),
+    );
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    app.register_external_signer(
+        &account.account_id_hex,
+        PausedEventSigner {
+            keys: keys.clone(),
+            entered: entered.clone(),
+            release: release.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let retired = format!(
+        "wss://{}",
+        crate::retired_relay_hosts()
+            .first()
+            .expect("retired relay host")
+    );
+    let now = crate::unix_now_seconds();
+    let inbox_event = signed_relay_list_event(
+        &keys,
+        10_050,
+        now.saturating_sub(60),
+        vec![
+            vec!["relay".into(), relay_a.url.clone()],
+            vec!["relay".into(), relay_b.url.clone()],
+            vec!["relay".into(), retired],
+        ],
+        "",
+    );
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.inbox = nostr_directory::relay_list_state_from_event(&inbox_event).unwrap();
+    lists.bootstrap_relays = vec![relay_a.url.clone(), relay_b.url.clone()];
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let proposal = runtime
+        .propose_relay_repair(&account.label, crate::RelayRepairScope::InboxOnly)
+        .await
+        .unwrap();
+    assert_eq!(proposal.mode, crate::RelayRepairMode::Applicable);
+
+    let apply_task = tokio::spawn({
+        let runtime = runtime.clone();
+        let label = account.label.clone();
+        async move { runtime.apply_relay_repair(&label, proposal).await }
+    });
+
+    // Wait until the external signer is suspended inside sign_event.
+    timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("external signer should be entered");
+
+    // Mutate the cached inbox list concurrently while signing is suspended.
+    let concurrent_inbox = signed_relay_list_event(
+        &keys,
+        10_050,
+        now.saturating_sub(30),
+        vec![
+            vec!["relay".into(), relay_a.url.clone()],
+            vec!["relay".into(), relay_b.url.clone()],
+        ],
+        "concurrent-edit",
+    );
+    let mut updated = crate::AccountRelayListStatus::empty();
+    updated.inbox = nostr_directory::relay_list_state_from_event(&concurrent_inbox).unwrap();
+    updated.bootstrap_relays = vec![relay_a.url.clone(), relay_b.url.clone()];
+    updated.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &updated)
+        .unwrap();
+
+    // Release the signer: post-signing revalidation must abort before publish.
+    release.notify_one();
+    let err = apply_task.await.unwrap().unwrap_err();
+    assert!(matches!(err, crate::AppError::StaleRelayRepairProposal));
+    assert!(relay_a.published.lock().unwrap().is_empty());
+    assert!(relay_b.published.lock().unwrap().is_empty());
+
+    runtime.shutdown().await;
+    relay_a.server.abort();
+    relay_b.server.abort();
+}
+
+/// A pre-upgrade cached list lacking `raw_tags` defers to `ManualReview` rather
+/// than publishing a lossy replacement; once a same-timestamp refresh enriches
+/// the row with its raw event metadata, `propose_relay_repair` returns an
+/// `Applicable` proposal preserving unknown tags and original `content`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_repair_defers_legacy_cache_until_same_timestamp_refresh_enriches_metadata() {
+    let relay_a = repair_test_relay(&[]).await;
+    let relay_b = repair_test_relay(&[]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let account = home
+        .add_external_signer_account(&keys.public_key().to_hex())
+        .unwrap();
+
+    let app = crate::MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![relay_a.url.clone(), relay_b.url.clone()],
+        crate::MarmotAppConfig::default()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_deployment(crate::MarmotDeployment::neutral()),
+    );
+    let retired = format!(
+        "wss://{}",
+        crate::retired_relay_hosts()
+            .first()
+            .expect("retired relay host")
+    );
+    let created_at = crate::unix_now_seconds().saturating_sub(60);
+
+    // 1. Seed a legacy pre-upgrade cache row with no raw_tags/content/event_id.
+    let mut legacy = crate::AccountRelayListStatus::empty();
+    legacy.inbox.created_at = created_at;
+    legacy.inbox.relays = vec![relay_a.url.clone(), relay_b.url.clone(), retired.clone()];
+    legacy.bootstrap_relays = vec![relay_a.url.clone(), relay_b.url.clone()];
+    legacy.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &legacy)
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let legacy_proposal = runtime
+        .propose_relay_repair(&account.label, crate::RelayRepairScope::InboxOnly)
+        .await
+        .unwrap();
+    assert_eq!(legacy_proposal.mode, crate::RelayRepairMode::ManualReview);
+
+    // 2. Refresh with the exact same timestamp carrying unknown tag + content.
+    let full_event = signed_relay_list_event(
+        &keys,
+        10_050,
+        created_at,
+        vec![
+            vec!["relay".into(), relay_a.url.clone()],
+            vec!["relay".into(), relay_b.url.clone()],
+            vec!["relay".into(), retired],
+            vec!["client".into(), "preserved-after-upgrade".into()],
+        ],
+        "keep-upgrade-content",
+    );
+    let mut refreshed = crate::AccountRelayListStatus::empty();
+    refreshed.inbox = nostr_directory::relay_list_state_from_event(&full_event).unwrap();
+    refreshed.bootstrap_relays = vec![relay_a.url.clone(), relay_b.url.clone()];
+    refreshed.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &refreshed)
+        .unwrap();
+
+    let enriched_proposal = runtime
+        .propose_relay_repair(&account.label, crate::RelayRepairScope::InboxOnly)
+        .await
+        .unwrap();
+    assert_eq!(enriched_proposal.mode, crate::RelayRepairMode::Applicable);
+    assert!(enriched_proposal.inbox_changes.iter().any(|change| {
+        change.disposition == crate::RelayRepairTagDisposition::Retained
+            && change.raw_fields == vec!["client", "preserved-after-upgrade"]
+    }));
+
+    runtime.shutdown().await;
+    relay_a.server.abort();
+    relay_b.server.abort();
+}
+
+/// A concurrent native relay-list setter (`set_account_inbox_relays`) waiting
+/// on a deferred relay `OK` must serialize ahead of `apply_relay_repair` on the
+/// shared per-account edit lane so the repair observes the newly committed
+/// manual edit and aborts with `StaleRelayRepairProposal` instead of publishing
+/// a newer event that drops the user's manual change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_repair_serializes_behind_pending_native_relay_list_setter() {
+    let event_seen = Arc::new(Notify::new());
+    let allow_ok = Arc::new(Notify::new());
+    let published_count = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gated_url = format!("ws://{}", listener.local_addr().unwrap());
+    let gated_server = tokio::spawn({
+        let event_seen = event_seen.clone();
+        let allow_ok = allow_ok.clone();
+        let published_count = published_count.clone();
+        async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let event_seen = event_seen.clone();
+                let allow_ok = allow_ok.clone();
+                let published_count = published_count.clone();
+                tasks.spawn(async move {
+                    let Ok(mut socket) = accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(message)) = socket.next().await {
+                        let Message::Text(text) = message else {
+                            continue;
+                        };
+                        let Ok(frame) = serde_json::from_str::<serde_json::Value>(&text) else {
+                            continue;
+                        };
+                        if frame[0].as_str() == Some("EVENT") {
+                            let id = frame[1]["id"].as_str().unwrap_or_default().to_owned();
+                            let count = published_count.fetch_add(1, Ordering::SeqCst) + 1;
+                            if count == 1 {
+                                event_seen.notify_one();
+                                allow_ok.notified().await;
+                            }
+                            let reply = serde_json::json!(["OK", id, true, ""]);
+                            let _ = socket.send(Message::Text(reply.to_string().into())).await;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    let relay_b = repair_test_relay(&[]).await;
+    let manual_relay = repair_test_relay(&[]).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let account = home
+        .import_nostr_account(&keys.secret_key().to_secret_hex())
+        .unwrap();
+
+    let app = crate::MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![gated_url.clone()],
+        crate::MarmotAppConfig::default()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_deployment(crate::MarmotDeployment::neutral()),
+    );
+
+    let retired = format!(
+        "wss://{}",
+        crate::retired_relay_hosts()
+            .first()
+            .expect("retired relay host")
+    );
+    let now = crate::unix_now_seconds();
+    let inbox_event = signed_relay_list_event(
+        &keys,
+        10_050,
+        now.saturating_sub(60),
+        vec![
+            vec!["relay".into(), gated_url.clone()],
+            vec!["relay".into(), relay_b.url.clone()],
+            vec!["relay".into(), retired],
+        ],
+        "",
+    );
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.inbox = nostr_directory::relay_list_state_from_event(&inbox_event).unwrap();
+    lists.bootstrap_relays = vec![gated_url.clone()];
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let proposal = runtime
+        .propose_relay_repair(&account.label, crate::RelayRepairScope::InboxOnly)
+        .await
+        .unwrap();
+    assert_eq!(proposal.mode, crate::RelayRepairMode::Applicable);
+
+    // Start a native inbox list edit whose relay OK is deferred.
+    let setter_task = tokio::spawn({
+        let runtime = runtime.clone();
+        let label = account.label.clone();
+        let gated = gated_url.clone();
+        let manual = manual_relay.url.clone();
+        async move {
+            runtime
+                .set_account_inbox_relays(
+                    &label,
+                    vec![
+                        cgka_traits::TransportEndpoint(gated.clone()),
+                        cgka_traits::TransportEndpoint(manual),
+                    ],
+                    vec![cgka_traits::TransportEndpoint(gated)],
+                )
+                .await
+        }
+    });
+
+    timeout(Duration::from_secs(5), event_seen.notified())
+        .await
+        .expect("native setter should send EVENT to gated relay");
+
+    // Start apply_relay_repair while the native setter is still waiting for OK.
+    let repair_task = tokio::spawn({
+        let runtime = runtime.clone();
+        let label = account.label.clone();
+        async move { runtime.apply_relay_repair(&label, proposal).await }
+    });
+
+    // Give the repair task scheduling turns and confirm it stays serialized
+    // behind the native setter instead of publishing a competing event.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        published_count.load(Ordering::SeqCst),
+        1,
+        "repair must wait on the shared per-account edit lane until the pending native setter finishes"
+    );
+
+    allow_ok.notify_one();
+
+    let updated_status = setter_task
+        .await
+        .unwrap()
+        .expect("native setter should succeed once OK arrives");
+    assert!(
+        updated_status.inbox.relays.contains(&manual_relay.url),
+        "native setter must commit manual relay edit"
+    );
+
+    let repair_result = repair_task.await.unwrap();
+    assert!(
+        matches!(
+            repair_result,
+            Err(crate::AppError::StaleRelayRepairProposal)
+        ),
+        "repair must detect staleness after native setter commits, got {repair_result:?}"
+    );
+    assert_eq!(
+        published_count.load(Ordering::SeqCst),
+        1,
+        "stale repair must not publish a second event that overwrites the manual edit"
+    );
+    assert!(
+        app.account_inbox_relays(&account.label)
+            .unwrap()
+            .contains(&manual_relay.url),
+        "local directory must retain the manual relay edit"
+    );
+
+    runtime.shutdown().await;
+    gated_server.abort();
+    relay_b.server.abort();
+    manual_relay.server.abort();
+}
+
+/// If persisting the repaired relay list to the local directory cache fails
+/// after relay acknowledgement while directory reads still succeed,
+/// `apply_relay_repair` must still return `Ok(outcome)` with the confirmed
+/// event ID and project `outcome.health` from the confirmed in-memory lists
+/// rather than re-reading the stale pre-repair lists from SQLite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_repair_projects_confirmed_health_when_directory_write_fails() {
+    let relay_a = repair_test_relay(&[]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let account = home
+        .import_nostr_account(&keys.secret_key().to_secret_hex())
+        .unwrap();
+
+    let app = crate::MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![relay_a.url.clone()],
+        crate::MarmotAppConfig::default()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_deployment(crate::MarmotDeployment::neutral()),
+    );
+
+    let retired = format!(
+        "wss://{}",
+        crate::retired_relay_hosts()
+            .first()
+            .expect("retired relay host")
+    );
+    let now = crate::unix_now_seconds();
+    let nip65_event = signed_relay_list_event(
+        &keys,
+        10_002,
+        now.saturating_sub(60),
+        vec![
+            vec!["r".into(), relay_a.url.clone()],
+            vec!["r".into(), retired.clone()],
+        ],
+        "",
+    );
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.nip65 = nostr_directory::relay_list_state_from_event(&nip65_event).unwrap();
+    lists.bootstrap_relays = vec![relay_a.url.clone()];
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let proposal = runtime
+        .propose_relay_repair(&account.label, crate::RelayRepairScope::Nip65Only)
+        .await
+        .unwrap();
+    assert_eq!(proposal.mode, crate::RelayRepairMode::Applicable);
+
+    // Fail writes to `directory_users` while keeping reads working so
+    // `remember_directory_relay_lists` fails but `account_relay_health` would
+    // still succeed with the stale pre-repair row if called.
+    let conn = rusqlite::Connection::open(app.shared_storage_path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_directory_users_update
+         BEFORE UPDATE ON directory_users
+         BEGIN
+             SELECT RAISE(ABORT, 'simulated directory write failure');
+         END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    // Sanity check: directory reads still succeed and still hold the retired relay.
+    assert!(
+        app.account_relay_list_status(&account.label)
+            .unwrap()
+            .nip65
+            .relays
+            .contains(&retired)
+    );
+
+    let outcome = runtime
+        .apply_relay_repair(&account.label, proposal)
+        .await
+        .expect("confirmed publish must succeed even when local directory write fails");
+    assert!(outcome.nip65_published);
+    assert!(outcome.nip65_event_id.is_some());
+    assert!(outcome.nip65_error.is_none());
+    assert!(
+        outcome.health.rows.iter().any(|row| row.url == relay_a.url),
+        "projected health must keep the confirmed surviving relay"
+    );
+    assert!(
+        !outcome.health.rows.iter().any(|row| row.url == retired),
+        "projected health must not include the retired relay removed by the acknowledged repair"
+    );
+    assert!(
+        !outcome
+            .health
+            .warnings
+            .iter()
+            .any(|warning| warning.relays.contains(&retired)),
+        "projected health must clear warnings for the removed retired relay"
+    );
+    // Confirm the SQLite row truly stayed stale so the test proves in-memory projection ran.
+    assert!(
+        app.account_relay_list_status(&account.label)
+            .unwrap()
+            .nip65
+            .relays
+            .contains(&retired)
+    );
+
+    runtime.shutdown().await;
+    relay_a.server.abort();
+}
+
+/// Even when a pending native setter receives relay acknowledgement and then
+/// fails to persist the updated list to the local directory cache, a waiting
+/// `apply_relay_repair` must still reject its superseded proposal with
+/// `StaleRelayRepairProposal` without publishing a newer replacement event that
+/// would overwrite the user's acknowledged manual edit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_repair_rejects_stale_proposal_when_pending_native_setter_directory_write_fails() {
+    let event_seen = Arc::new(Notify::new());
+    let allow_ok = Arc::new(Notify::new());
+    let published_count = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gated_url = format!("ws://{}", listener.local_addr().unwrap());
+    let gated_server = tokio::spawn({
+        let event_seen = event_seen.clone();
+        let allow_ok = allow_ok.clone();
+        let published_count = published_count.clone();
+        async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let event_seen = event_seen.clone();
+                let allow_ok = allow_ok.clone();
+                let published_count = published_count.clone();
+                tasks.spawn(async move {
+                    let Ok(mut socket) = accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(message)) = socket.next().await {
+                        let Message::Text(text) = message else {
+                            continue;
+                        };
+                        let Ok(frame) = serde_json::from_str::<serde_json::Value>(&text) else {
+                            continue;
+                        };
+                        if frame[0].as_str() == Some("EVENT") {
+                            let id = frame[1]["id"].as_str().unwrap_or_default().to_owned();
+                            let count = published_count.fetch_add(1, Ordering::SeqCst) + 1;
+                            if count == 1 {
+                                event_seen.notify_one();
+                                allow_ok.notified().await;
+                            }
+                            let reply = serde_json::json!(["OK", id, true, ""]);
+                            let _ = socket.send(Message::Text(reply.to_string().into())).await;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    let relay_b = repair_test_relay(&[]).await;
+    let manual_relay = repair_test_relay(&[]).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let account = home
+        .import_nostr_account(&keys.secret_key().to_secret_hex())
+        .unwrap();
+
+    let app = crate::MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![gated_url.clone()],
+        crate::MarmotAppConfig::default()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_deployment(crate::MarmotDeployment::neutral()),
+    );
+
+    let retired = format!(
+        "wss://{}",
+        crate::retired_relay_hosts()
+            .first()
+            .expect("retired relay host")
+    );
+    let now = crate::unix_now_seconds();
+    let inbox_event = signed_relay_list_event(
+        &keys,
+        10_050,
+        now.saturating_sub(60),
+        vec![
+            vec!["relay".into(), gated_url.clone()],
+            vec!["relay".into(), relay_b.url.clone()],
+            vec!["relay".into(), retired.clone()],
+        ],
+        "",
+    );
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.inbox = nostr_directory::relay_list_state_from_event(&inbox_event).unwrap();
+    lists.bootstrap_relays = vec![gated_url.clone()];
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let proposal = runtime
+        .propose_relay_repair(&account.label, crate::RelayRepairScope::InboxOnly)
+        .await
+        .unwrap();
+    assert_eq!(proposal.mode, crate::RelayRepairMode::Applicable);
+
+    // Cause local directory writes to fail while reads keep returning the old
+    // inbox list.
+    let conn = rusqlite::Connection::open(app.shared_storage_path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_directory_users_update_on_setter
+         BEFORE UPDATE ON directory_users
+         BEGIN
+             SELECT RAISE(ABORT, 'simulated directory write failure');
+         END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    // Start the native setter whose relay OK is deferred.
+    let setter_task = tokio::spawn({
+        let runtime = runtime.clone();
+        let label = account.label.clone();
+        let gated = gated_url.clone();
+        let manual = manual_relay.url.clone();
+        async move {
+            runtime
+                .set_account_inbox_relays(
+                    &label,
+                    vec![
+                        cgka_traits::TransportEndpoint(gated.clone()),
+                        cgka_traits::TransportEndpoint(manual),
+                    ],
+                    vec![cgka_traits::TransportEndpoint(gated)],
+                )
+                .await
+        }
+    });
+
+    timeout(Duration::from_secs(5), event_seen.notified())
+        .await
+        .expect("native setter should send EVENT to gated relay");
+
+    // Queue apply_relay_repair behind the in-flight native setter.
+    let repair_task = tokio::spawn({
+        let runtime = runtime.clone();
+        let label = account.label.clone();
+        async move { runtime.apply_relay_repair(&label, proposal).await }
+    });
+
+    allow_ok.notify_one();
+
+    // Native setter gets relay OK, records acknowledged head, then fails on the
+    // SQLite trigger so the cached directory row stays stale.
+    let setter_result = setter_task.await.unwrap();
+    assert!(
+        setter_result.is_err(),
+        "expected native setter to fail local directory write, got {setter_result:?}"
+    );
+    assert!(
+        app.account_inbox_relays(&account.label)
+            .unwrap()
+            .contains(&retired),
+        "directory row must remain unchanged so this test exercises the in-memory acknowledged head guard"
+    );
+
+    // The waiting repair must still detect staleness and publish nothing.
+    let repair_result = repair_task.await.unwrap();
+    assert!(
+        matches!(
+            repair_result,
+            Err(crate::AppError::StaleRelayRepairProposal)
+        ),
+        "repair must reject superseded proposal even after directory write failure, got {repair_result:?}"
+    );
+    assert_eq!(
+        published_count.load(Ordering::SeqCst),
+        1,
+        "stale repair must not publish a second event that overwrites the acknowledged manual edit"
+    );
+
+    runtime.shutdown().await;
+    gated_server.abort();
+    relay_b.server.abort();
+    manual_relay.server.abort();
+}
+
+/// When an outstanding relay-list replication journal exists, `apply_relay_repair`
+/// must adopt the signed replacement events into the replication journal under
+/// its lock AFTER final revalidation and BEFORE sending them to relays. Even if
+/// the repair task is interrupted mid-publication (before relay `OK` arrives),
+/// the journal already holds the repaired events so maintenance cannot resend
+/// the superseded broken lists after restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_repair_records_replication_journal_before_publish_even_when_interrupted() {
+    let event_seen = Arc::new(Notify::new());
+    let seen_ids = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gated_url = format!("ws://{}", listener.local_addr().unwrap());
+    let gated_server = tokio::spawn({
+        let event_seen = event_seen.clone();
+        let seen_ids = seen_ids.clone();
+        async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let event_seen = event_seen.clone();
+                let seen_ids = seen_ids.clone();
+                tasks.spawn(async move {
+                    let Ok(mut socket) = accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(message)) = socket.next().await {
+                        let Message::Text(text) = message else {
+                            continue;
+                        };
+                        let Ok(frame) = serde_json::from_str::<serde_json::Value>(&text) else {
+                            continue;
+                        };
+                        if frame[0].as_str() == Some("EVENT") {
+                            let id = frame[1]["id"].as_str().unwrap_or_default().to_owned();
+                            seen_ids.lock().unwrap().push(id);
+                            event_seen.notify_one();
+                            // Intentionally hold OK indefinitely so we can
+                            // abort the repair task mid-publish.
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    let relay_b = repair_test_relay(&[]).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let account = home
+        .import_nostr_account(&keys.secret_key().to_secret_hex())
+        .unwrap();
+
+    let app = crate::MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![gated_url.clone()],
+        crate::MarmotAppConfig::default()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_deployment(crate::MarmotDeployment::neutral()),
+    );
+
+    let retired = format!(
+        "wss://{}",
+        crate::retired_relay_hosts()
+            .first()
+            .expect("retired relay host")
+    );
+    let now = crate::unix_now_seconds();
+    let old_inbox_event = signed_relay_list_event(
+        &keys,
+        10_050,
+        now.saturating_sub(60),
+        vec![
+            vec!["relay".into(), gated_url.clone()],
+            vec!["relay".into(), relay_b.url.clone()],
+            vec!["relay".into(), retired.clone()],
+        ],
+        "",
+    );
+    let old_nip65_event = signed_relay_list_event(
+        &keys,
+        10_002,
+        now.saturating_sub(60),
+        vec![
+            vec!["r".into(), gated_url.clone()],
+            vec!["r".into(), retired.clone()],
+        ],
+        "",
+    );
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.inbox = nostr_directory::relay_list_state_from_event(&old_inbox_event).unwrap();
+    lists.nip65 = nostr_directory::relay_list_state_from_event(&old_nip65_event).unwrap();
+    lists.bootstrap_relays = vec![gated_url.clone()];
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    // Seed an active replication journal holding the superseded pre-repair events.
+    app.begin_relay_list_replication(
+        &account.label,
+        vec![old_nip65_event.clone(), old_inbox_event.clone()],
+        &[cgka_traits::TransportEndpoint(gated_url.clone())],
+        &[cgka_traits::TransportEndpoint(gated_url.clone())],
+    )
+    .unwrap();
+    let before_recorded = app
+        .recorded_relay_lists(&account.label)
+        .unwrap()
+        .expect("active replication journal");
+    assert!(before_recorded.iter().any(|ev| ev.id == old_inbox_event.id));
+    assert!(before_recorded.iter().any(|ev| ev.id == old_nip65_event.id));
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let proposal = runtime
+        .propose_relay_repair(&account.label, crate::RelayRepairScope::All)
+        .await
+        .unwrap();
+    assert_eq!(proposal.mode, crate::RelayRepairMode::Applicable);
+
+    // Start apply_relay_repair and interrupt it as soon as the first signed
+    // EVENT reaches the relay (before any relay OK arrives).
+    let repair_task = tokio::spawn({
+        let runtime = runtime.clone();
+        let label = account.label.clone();
+        async move { runtime.apply_relay_repair(&label, proposal).await }
+    });
+    timeout(Duration::from_secs(5), event_seen.notified())
+        .await
+        .expect("repair should send signed EVENT to gated relay");
+    repair_task.abort();
+    let _ = repair_task.await;
+
+    // Even though publication was interrupted mid-flight, the replication
+    // journal was already updated before publish with both repaired events.
+    let after_recorded = app
+        .recorded_relay_lists(&account.label)
+        .unwrap()
+        .expect("replication journal must remain populated");
+    assert_eq!(after_recorded.len(), 2);
+    let recorded_inbox = after_recorded
+        .iter()
+        .find(|ev| ev.kind == 10_050)
+        .expect("repaired inbox event recorded");
+    let recorded_nip65 = after_recorded
+        .iter()
+        .find(|ev| ev.kind == 10_002)
+        .expect("repaired nip65 event recorded");
+    assert_ne!(recorded_inbox.id, old_inbox_event.id);
+    assert_ne!(recorded_nip65.id, old_nip65_event.id);
+    assert!(
+        !recorded_inbox
+            .tags
+            .iter()
+            .any(|tag| tag.get(1).is_some_and(|url| url == &retired)),
+        "recorded inbox event must not retain retired relay"
+    );
+    assert!(
+        !recorded_nip65
+            .tags
+            .iter()
+            .any(|tag| tag.get(1).is_some_and(|url| url == &retired)),
+        "recorded nip65 event must not retain retired relay"
+    );
+    let sent_ids = seen_ids.lock().unwrap().clone();
+    assert!(
+        sent_ids
+            .iter()
+            .any(|id| id == &recorded_inbox.id || id == &recorded_nip65.id),
+        "event sent to relay must match the replication journal entry recorded before publish"
+    );
+
+    runtime.shutdown().await;
+    gated_server.abort();
+    relay_b.server.abort();
+}

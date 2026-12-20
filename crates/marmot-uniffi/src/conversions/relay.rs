@@ -656,6 +656,341 @@ impl From<marmot_app::RelayHealthRow> for RelayHealthRowFfi {
     }
 }
 
+impl From<RelayRoleFfi> for marmot_app::RelayRole {
+    fn from(role: RelayRoleFfi) -> Self {
+        match role {
+            RelayRoleFfi::Inbox => Self::Inbox,
+            RelayRoleFfi::Write => Self::Write,
+            RelayRoleFfi::Read => Self::Read,
+        }
+    }
+}
+
+/// Which account-owned relay list(s) a repair proposal evaluates and modifies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum RelayRepairScopeFfi {
+    /// Propose repairs for both Inbox (kind 10050) and NIP-65 (kind 10002) lists.
+    All,
+    /// Propose repairs for the Inbox (kind 10050) list only.
+    InboxOnly,
+    /// Propose repairs for the NIP-65 (kind 10002) general relay list only.
+    Nip65Only,
+}
+
+impl From<marmot_app::RelayRepairScope> for RelayRepairScopeFfi {
+    fn from(scope: marmot_app::RelayRepairScope) -> Self {
+        match scope {
+            marmot_app::RelayRepairScope::All => Self::All,
+            marmot_app::RelayRepairScope::InboxOnly => Self::InboxOnly,
+            marmot_app::RelayRepairScope::Nip65Only => Self::Nip65Only,
+        }
+    }
+}
+
+impl From<RelayRepairScopeFfi> for marmot_app::RelayRepairScope {
+    fn from(scope: RelayRepairScopeFfi) -> Self {
+        match scope {
+            RelayRepairScopeFfi::All => Self::All,
+            RelayRepairScopeFfi::InboxOnly => Self::InboxOnly,
+            RelayRepairScopeFfi::Nip65Only => Self::Nip65Only,
+        }
+    }
+}
+
+/// Whether a computed relay repair proposal can be applied automatically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum RelayRepairModeFfi {
+    /// Safe concrete edits are ready for explicit user confirmation.
+    Applicable,
+    /// Evaluated lists in scope need no automatic changes.
+    NoChanges,
+    /// Malformed/truncated tags or insufficient repair-eligible defaults
+    /// prevent safe automatic repair; direct the user to edit relays manually.
+    ManualReview,
+}
+
+impl From<marmot_app::RelayRepairMode> for RelayRepairModeFfi {
+    fn from(mode: marmot_app::RelayRepairMode) -> Self {
+        match mode {
+            marmot_app::RelayRepairMode::Applicable => Self::Applicable,
+            marmot_app::RelayRepairMode::NoChanges => Self::NoChanges,
+            marmot_app::RelayRepairMode::ManualReview => Self::ManualReview,
+        }
+    }
+}
+
+impl From<RelayRepairModeFfi> for marmot_app::RelayRepairMode {
+    fn from(mode: RelayRepairModeFfi) -> Self {
+        match mode {
+            RelayRepairModeFfi::Applicable => Self::Applicable,
+            RelayRepairModeFfi::NoChanges => Self::NoChanges,
+            RelayRepairModeFfi::ManualReview => Self::ManualReview,
+        }
+    }
+}
+
+/// Whether a lossless tag diff entry retains, removes, or adds a tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum RelayRepairTagDispositionFfi {
+    Retained,
+    Removed,
+    Added,
+}
+
+impl From<marmot_app::RelayRepairTagDisposition> for RelayRepairTagDispositionFfi {
+    fn from(disposition: marmot_app::RelayRepairTagDisposition) -> Self {
+        match disposition {
+            marmot_app::RelayRepairTagDisposition::Retained => Self::Retained,
+            marmot_app::RelayRepairTagDisposition::Removed => Self::Removed,
+            marmot_app::RelayRepairTagDisposition::Added => Self::Added,
+        }
+    }
+}
+
+impl From<RelayRepairTagDispositionFfi> for marmot_app::RelayRepairTagDisposition {
+    fn from(disposition: RelayRepairTagDispositionFfi) -> Self {
+        match disposition {
+            RelayRepairTagDispositionFfi::Retained => Self::Retained,
+            RelayRepairTagDispositionFfi::Removed => Self::Removed,
+            RelayRepairTagDispositionFfi::Added => Self::Added,
+        }
+    }
+}
+
+/// Per-relay diagnosis or repair reason. Later versions may add reasons: keep
+/// a default branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum RelayRepairReasonFfi {
+    Retired,
+    Invalid,
+    Unsafe,
+    Failing,
+    PersistentlyUnreachable,
+    EventLimitTooSmall,
+    RestrictsSenders,
+    RequiresHighPow,
+    ExcessCount,
+    RestoresMinimumRedundancy,
+}
+
+impl From<marmot_app::RelayRepairReason> for RelayRepairReasonFfi {
+    fn from(reason: marmot_app::RelayRepairReason) -> Self {
+        match reason {
+            marmot_app::RelayRepairReason::Retired => Self::Retired,
+            marmot_app::RelayRepairReason::Invalid => Self::Invalid,
+            marmot_app::RelayRepairReason::Unsafe => Self::Unsafe,
+            marmot_app::RelayRepairReason::Failing => Self::Failing,
+            marmot_app::RelayRepairReason::PersistentlyUnreachable => Self::PersistentlyUnreachable,
+            marmot_app::RelayRepairReason::EventLimitTooSmall => Self::EventLimitTooSmall,
+            marmot_app::RelayRepairReason::RestrictsSenders => Self::RestrictsSenders,
+            marmot_app::RelayRepairReason::RequiresHighPow => Self::RequiresHighPow,
+            marmot_app::RelayRepairReason::ExcessCount => Self::ExcessCount,
+            marmot_app::RelayRepairReason::RestoresMinimumRedundancy => {
+                Self::RestoresMinimumRedundancy
+            }
+        }
+    }
+}
+
+impl From<RelayRepairReasonFfi> for marmot_app::RelayRepairReason {
+    fn from(reason: RelayRepairReasonFfi) -> Self {
+        match reason {
+            RelayRepairReasonFfi::Retired => Self::Retired,
+            RelayRepairReasonFfi::Invalid => Self::Invalid,
+            RelayRepairReasonFfi::Unsafe => Self::Unsafe,
+            RelayRepairReasonFfi::Failing => Self::Failing,
+            RelayRepairReasonFfi::PersistentlyUnreachable => Self::PersistentlyUnreachable,
+            RelayRepairReasonFfi::EventLimitTooSmall => Self::EventLimitTooSmall,
+            RelayRepairReasonFfi::RestrictsSenders => Self::RestrictsSenders,
+            RelayRepairReasonFfi::RequiresHighPow => Self::RequiresHighPow,
+            RelayRepairReasonFfi::ExcessCount => Self::ExcessCount,
+            RelayRepairReasonFfi::RestoresMinimumRedundancy => Self::RestoresMinimumRedundancy,
+        }
+    }
+}
+
+/// One exact tag entry in a per-list lossless repair diff.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RelayRepairTagChangeFfi {
+    pub disposition: RelayRepairTagDispositionFfi,
+    /// Canonical relay URL when this tag declares a relay route; `None` for
+    /// preserved unknown / non-relay tags.
+    pub url: Option<String>,
+    /// Raw Nostr tag fields in exact event order, preserved losslessly.
+    pub raw_fields: Vec<String>,
+    /// Relay roles declared by this tag (ordered Inbox, Write, Read; empty for
+    /// preserved unknown tags).
+    pub roles: Vec<RelayRoleFfi>,
+    /// Why this tag is removed or added; `None` for retained tags.
+    pub reason: Option<RelayRepairReasonFfi>,
+}
+
+redact!(RelayRepairTagChangeFfi);
+
+impl From<marmot_app::RelayRepairTagChange> for RelayRepairTagChangeFfi {
+    fn from(value: marmot_app::RelayRepairTagChange) -> Self {
+        Self {
+            disposition: value.disposition.into(),
+            url: value.url,
+            raw_fields: value.raw_fields,
+            roles: value
+                .roles
+                .into_iter()
+                .map(|role| match role {
+                    marmot_app::RelayRole::Inbox => RelayRoleFfi::Inbox,
+                    marmot_app::RelayRole::Write => RelayRoleFfi::Write,
+                    marmot_app::RelayRole::Read => RelayRoleFfi::Read,
+                })
+                .collect(),
+            reason: value.reason.map(Into::into),
+        }
+    }
+}
+
+impl From<RelayRepairTagChangeFfi> for marmot_app::RelayRepairTagChange {
+    fn from(value: RelayRepairTagChangeFfi) -> Self {
+        Self {
+            disposition: value.disposition.into(),
+            url: value.url,
+            raw_fields: value.raw_fields,
+            roles: value.roles.into_iter().map(Into::into).collect(),
+            reason: value.reason.map(Into::into),
+        }
+    }
+}
+
+/// One deduplicated relay entry in a repair proposal's summary lists
+/// (`adding`, `removing`, `retaining`).
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RelayRepairEntryFfi {
+    /// Canonical relay URL (or trimmed raw endpoint if unparseable).
+    pub url: String,
+    /// Relay roles affected by this entry (ordered Inbox, Write, Read).
+    pub roles: Vec<RelayRoleFfi>,
+    /// Why this relay is removed or added; `None` for retained entries.
+    pub reason: Option<RelayRepairReasonFfi>,
+}
+
+redact!(RelayRepairEntryFfi);
+
+impl From<marmot_app::RelayRepairEntry> for RelayRepairEntryFfi {
+    fn from(value: marmot_app::RelayRepairEntry) -> Self {
+        Self {
+            url: value.url,
+            roles: value
+                .roles
+                .into_iter()
+                .map(|role| match role {
+                    marmot_app::RelayRole::Inbox => RelayRoleFfi::Inbox,
+                    marmot_app::RelayRole::Write => RelayRoleFfi::Write,
+                    marmot_app::RelayRole::Read => RelayRoleFfi::Read,
+                })
+                .collect(),
+            reason: value.reason.map(Into::into),
+        }
+    }
+}
+
+impl From<RelayRepairEntryFfi> for marmot_app::RelayRepairEntry {
+    fn from(value: RelayRepairEntryFfi) -> Self {
+        Self {
+            url: value.url,
+            roles: value.roles.into_iter().map(Into::into).collect(),
+            reason: value.reason.map(Into::into),
+        }
+    }
+}
+
+/// Consent-gated relay-list repair proposal returned by `propose_relay_repair`
+/// and passed back unchanged to `apply_relay_repair` after explicit user
+/// confirmation.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RelayRepairProposalFfi {
+    pub scope: RelayRepairScopeFfi,
+    pub mode: RelayRepairModeFfi,
+    /// Deterministic SHA-256 hex digest over scope, mode, staleness guards, and
+    /// exact resulting tag lists and content.
+    pub proposal_id: String,
+    pub base_inbox_event_id: Option<String>,
+    pub base_nip65_event_id: Option<String>,
+    pub base_inbox_created_at: Option<u64>,
+    pub base_nip65_created_at: Option<u64>,
+    pub inbox_changes: Vec<RelayRepairTagChangeFfi>,
+    pub nip65_changes: Vec<RelayRepairTagChangeFfi>,
+    pub adding: Vec<RelayRepairEntryFfi>,
+    pub removing: Vec<RelayRepairEntryFfi>,
+    pub retaining: Vec<RelayRepairEntryFfi>,
+}
+
+redact!(RelayRepairProposalFfi);
+
+impl From<marmot_app::RelayRepairProposal> for RelayRepairProposalFfi {
+    fn from(value: marmot_app::RelayRepairProposal) -> Self {
+        Self {
+            scope: value.scope.into(),
+            mode: value.mode.into(),
+            proposal_id: value.proposal_id,
+            base_inbox_event_id: value.base_inbox_event_id,
+            base_nip65_event_id: value.base_nip65_event_id,
+            base_inbox_created_at: value.base_inbox_created_at,
+            base_nip65_created_at: value.base_nip65_created_at,
+            inbox_changes: value.inbox_changes.into_iter().map(Into::into).collect(),
+            nip65_changes: value.nip65_changes.into_iter().map(Into::into).collect(),
+            adding: value.adding.into_iter().map(Into::into).collect(),
+            removing: value.removing.into_iter().map(Into::into).collect(),
+            retaining: value.retaining.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<RelayRepairProposalFfi> for marmot_app::RelayRepairProposal {
+    fn from(value: RelayRepairProposalFfi) -> Self {
+        Self {
+            scope: value.scope.into(),
+            mode: value.mode.into(),
+            proposal_id: value.proposal_id,
+            base_inbox_event_id: value.base_inbox_event_id,
+            base_nip65_event_id: value.base_nip65_event_id,
+            base_inbox_created_at: value.base_inbox_created_at,
+            base_nip65_created_at: value.base_nip65_created_at,
+            inbox_changes: value.inbox_changes.into_iter().map(Into::into).collect(),
+            nip65_changes: value.nip65_changes.into_iter().map(Into::into).collect(),
+            adding: value.adding.into_iter().map(Into::into).collect(),
+            removing: value.removing.into_iter().map(Into::into).collect(),
+            retaining: value.retaining.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// Outcome of `apply_relay_repair`, reporting per-list publication truth and
+/// updated account relay health.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RelayRepairApplyOutcomeFfi {
+    pub inbox_published: bool,
+    pub nip65_published: bool,
+    pub inbox_event_id: Option<String>,
+    pub nip65_event_id: Option<String>,
+    pub inbox_error: Option<String>,
+    pub nip65_error: Option<String>,
+    pub health: AccountRelayHealthFfi,
+}
+
+redact!(RelayRepairApplyOutcomeFfi);
+
+impl From<marmot_app::RelayRepairApplyOutcome> for RelayRepairApplyOutcomeFfi {
+    fn from(value: marmot_app::RelayRepairApplyOutcome) -> Self {
+        Self {
+            inbox_published: value.inbox_published,
+            nip65_published: value.nip65_published,
+            inbox_event_id: value.inbox_event_id,
+            nip65_event_id: value.nip65_event_id,
+            inbox_error: value.inbox_error,
+            nip65_error: value.nip65_error,
+            health: value.health.into(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -856,5 +1191,145 @@ mod tests {
         assert!(!rendered.contains("super-secret-otlp-token"), "{rendered}");
         assert!(rendered.contains("<redacted>"), "{rendered}");
         assert!(rendered.contains("otlp.example"), "{rendered}");
+    }
+
+    #[test]
+    fn relay_repair_dtos_round_trip_and_redact_debug() {
+        let core_proposal = marmot_app::RelayRepairProposal {
+            scope: marmot_app::RelayRepairScope::All,
+            mode: marmot_app::RelayRepairMode::Applicable,
+            proposal_id: "proposal-digest-1".into(),
+            base_inbox_event_id: Some("secret-inbox-event".into()),
+            base_nip65_event_id: Some("secret-nip65-event".into()),
+            base_inbox_created_at: Some(1_700_000_100),
+            base_nip65_created_at: Some(1_700_000_200),
+            inbox_changes: vec![
+                marmot_app::RelayRepairTagChange {
+                    disposition: marmot_app::RelayRepairTagDisposition::Removed,
+                    url: Some("wss://secret-retired.example".into()),
+                    raw_fields: vec!["relay".into(), "wss://secret-retired.example".into()],
+                    roles: vec![marmot_app::RelayRole::Inbox],
+                    reason: Some(marmot_app::RelayRepairReason::Retired),
+                },
+                marmot_app::RelayRepairTagChange {
+                    disposition: marmot_app::RelayRepairTagDisposition::Added,
+                    url: Some("wss://secret-added.example".into()),
+                    raw_fields: vec!["relay".into(), "wss://secret-added.example".into()],
+                    roles: vec![marmot_app::RelayRole::Inbox],
+                    reason: Some(marmot_app::RelayRepairReason::RestoresMinimumRedundancy),
+                },
+            ],
+            nip65_changes: vec![marmot_app::RelayRepairTagChange {
+                disposition: marmot_app::RelayRepairTagDisposition::Retained,
+                url: None,
+                raw_fields: vec!["client".into(), "secret-custom-tag".into()],
+                roles: Vec::new(),
+                reason: None,
+            }],
+            adding: vec![marmot_app::RelayRepairEntry {
+                url: "wss://secret-added.example".into(),
+                roles: vec![marmot_app::RelayRole::Inbox],
+                reason: Some(marmot_app::RelayRepairReason::RestoresMinimumRedundancy),
+            }],
+            removing: vec![marmot_app::RelayRepairEntry {
+                url: "wss://secret-retired.example".into(),
+                roles: vec![marmot_app::RelayRole::Inbox],
+                reason: Some(marmot_app::RelayRepairReason::Retired),
+            }],
+            retaining: vec![marmot_app::RelayRepairEntry {
+                url: "wss://secret-kept.example".into(),
+                roles: vec![marmot_app::RelayRole::Write, marmot_app::RelayRole::Read],
+                reason: None,
+            }],
+        };
+
+        let ffi_proposal = RelayRepairProposalFfi::from(core_proposal.clone());
+        assert_eq!(
+            marmot_app::RelayRepairProposal::from(ffi_proposal.clone()),
+            core_proposal
+        );
+
+        let debug_proposal = format!(
+            "{ffi_proposal:?} {:?} {:?}",
+            ffi_proposal.inbox_changes, ffi_proposal.adding
+        );
+        for secret in [
+            "secret-retired.example",
+            "secret-added.example",
+            "secret-kept.example",
+            "secret-custom-tag",
+            "secret-inbox-event",
+            "secret-nip65-event",
+        ] {
+            assert!(!debug_proposal.contains(secret), "{debug_proposal}");
+        }
+
+        for (ffi_reason, core_reason) in [
+            (
+                RelayRepairReasonFfi::Retired,
+                marmot_app::RelayRepairReason::Retired,
+            ),
+            (
+                RelayRepairReasonFfi::Invalid,
+                marmot_app::RelayRepairReason::Invalid,
+            ),
+            (
+                RelayRepairReasonFfi::Unsafe,
+                marmot_app::RelayRepairReason::Unsafe,
+            ),
+            (
+                RelayRepairReasonFfi::Failing,
+                marmot_app::RelayRepairReason::Failing,
+            ),
+            (
+                RelayRepairReasonFfi::PersistentlyUnreachable,
+                marmot_app::RelayRepairReason::PersistentlyUnreachable,
+            ),
+            (
+                RelayRepairReasonFfi::EventLimitTooSmall,
+                marmot_app::RelayRepairReason::EventLimitTooSmall,
+            ),
+            (
+                RelayRepairReasonFfi::RestrictsSenders,
+                marmot_app::RelayRepairReason::RestrictsSenders,
+            ),
+            (
+                RelayRepairReasonFfi::RequiresHighPow,
+                marmot_app::RelayRepairReason::RequiresHighPow,
+            ),
+            (
+                RelayRepairReasonFfi::ExcessCount,
+                marmot_app::RelayRepairReason::ExcessCount,
+            ),
+            (
+                RelayRepairReasonFfi::RestoresMinimumRedundancy,
+                marmot_app::RelayRepairReason::RestoresMinimumRedundancy,
+            ),
+        ] {
+            assert_eq!(RelayRepairReasonFfi::from(core_reason), ffi_reason);
+            assert_eq!(marmot_app::RelayRepairReason::from(ffi_reason), core_reason);
+        }
+
+        let outcome = RelayRepairApplyOutcomeFfi::from(marmot_app::RelayRepairApplyOutcome {
+            inbox_published: true,
+            nip65_published: false,
+            inbox_event_id: Some("secret-published-event".into()),
+            nip65_event_id: None,
+            inbox_error: None,
+            nip65_error: Some("publish".into()),
+            health: marmot_app::AccountRelayHealth {
+                inbox_list: marmot_app::RelayListPresence::Published,
+                falls_back_to_defaults: false,
+                highest_severity: None,
+                active_highest_severity: None,
+                rows: Vec::new(),
+                warnings: Vec::new(),
+            },
+        });
+        let debug_outcome = format!("{outcome:?}");
+        assert!(
+            !debug_outcome.contains("secret-published-event"),
+            "{debug_outcome}"
+        );
     }
 }

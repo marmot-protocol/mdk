@@ -220,6 +220,85 @@ impl MarmotAppRuntime {
         self.attach_relay_liveness(&account.label, after_base).await
     }
 
+    /// Compute a pure local, consent-gated repair proposal for `account_ref`
+    /// over cached kind `10050` / `10002` events, dial policy, persisted health
+    /// observations, and deployment defaults. Performs zero network I/O and
+    /// never signs or publishes events.
+    pub async fn propose_relay_repair(
+        &self,
+        account_ref: &str,
+        scope: crate::RelayRepairScope,
+    ) -> Result<crate::RelayRepairProposal, AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.accounts.resolve(account_ref)?;
+        let checks = self
+            .accounts
+            .relay_check_snapshot(&account.account_id_hex)
+            .await;
+        Ok(self
+            .accounts
+            .app
+            .plan_account_relay_repair(&account.label, scope, &checks)?
+            .proposal)
+    }
+
+    /// Revalidate, sign, publish, and commit a user-confirmed
+    /// [`crate::RelayRepairProposal`] for `account_ref`.
+    ///
+    /// Revalidates locally before signing: if cached relay lists, dial policy,
+    /// or persisted health changed since the proposal was computed, returns
+    /// [`AppError::StaleRelayRepairProposal`] without signing or publishing.
+    /// Confirms only list(s) acknowledged by at least one relay, updates the
+    /// local directory cache, refreshes routing, emits
+    /// [`super::MarmotAppEvent::RelayHealthChanged`], and returns per-list
+    /// publication outcomes alongside updated relay health.
+    pub async fn apply_relay_repair(
+        &self,
+        account_ref: &str,
+        proposal: crate::RelayRepairProposal,
+    ) -> Result<crate::RelayRepairApplyOutcome, AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.accounts.resolve(account_ref)?;
+        let checks = self
+            .accounts
+            .relay_check_snapshot(&account.account_id_hex)
+            .await;
+        let before = self
+            .accounts
+            .app
+            .account_relay_health(&account.label, &checks)?;
+        let (mut outcome, published) = self
+            .accounts
+            .app
+            .apply_account_relay_repair(&account.label, proposal, &checks)
+            .await?;
+        let changed = published || before.announced() != outcome.health.clone().announced();
+        self.notify_relay_health_after_dismissal_change(
+            &account.account_id_hex,
+            &account.label,
+            changed,
+        )
+        .await;
+        // Enriching with live pool liveness is best-effort once relay
+        // publication has already been acknowledged: a concurrent shutdown or
+        // transient local read failure must never discard confirmed outcomes.
+        match self
+            .attach_relay_liveness(&account.label, outcome.health.clone())
+            .await
+        {
+            Ok(enriched) => outcome.health = enriched,
+            Err(error) => {
+                tracing::warn!(
+                    target: "marmot_app::runtime",
+                    method = "apply_relay_repair",
+                    error_kind = error.privacy_safe_kind(),
+                    "failed to attach live relay liveness after confirmed relay repair publication"
+                );
+            }
+        }
+        Ok(outcome)
+    }
+
     async fn attach_relay_liveness(
         &self,
         account_label: &str,
@@ -352,5 +431,145 @@ impl MarmotAppRuntime {
             .await?;
         row.url = canonical_relay(&row.url);
         Ok(row)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use futures::{SinkExt, StreamExt};
+    use nostr::event::FinalizeEvent;
+    use nostr::prelude::{EventBuilder, Keys, Kind, Tag, Timestamp};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::Message;
+    use transport_nostr_peeler::NostrTransportEvent;
+
+    use crate::{
+        AccountRelayListStatus, AppError, MarmotApp, MarmotAppConfig, MarmotAppRuntime,
+        MarmotDeployment, RelayRepairMode, RelayRepairScope,
+    };
+
+    /// If the runtime enters shutdown while relay publication is in flight so
+    /// the post-publish `attach_relay_liveness` call fails with
+    /// `RuntimeStopping`, `apply_relay_repair` must still return `Ok(outcome)`
+    /// preserving the confirmed publication event ID rather than discarding an
+    /// externally committed repair.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_repair_preserves_confirmed_outcome_when_shutdown_fails_post_publish_liveness() {
+        let event_seen = Arc::new(Notify::new());
+        let allow_ok = Arc::new(Notify::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gated_url = format!("ws://{}", listener.local_addr().unwrap());
+        let gated_server = tokio::spawn({
+            let event_seen = event_seen.clone();
+            let allow_ok = allow_ok.clone();
+            async move {
+                let mut tasks = tokio::task::JoinSet::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    let event_seen = event_seen.clone();
+                    let allow_ok = allow_ok.clone();
+                    tasks.spawn(async move {
+                        let Ok(mut socket) = accept_async(stream).await else {
+                            return;
+                        };
+                        while let Some(Ok(message)) = socket.next().await {
+                            let Message::Text(text) = message else {
+                                continue;
+                            };
+                            let Ok(frame) = serde_json::from_str::<serde_json::Value>(&text) else {
+                                continue;
+                            };
+                            if frame[0].as_str() == Some("EVENT") {
+                                let id = frame[1]["id"].as_str().unwrap_or_default().to_owned();
+                                event_seen.notify_one();
+                                allow_ok.notified().await;
+                                let reply = serde_json::json!(["OK", id, true, ""]);
+                                let _ = socket.send(Message::Text(reply.to_string().into())).await;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = marmot_account::AccountHome::open(dir.path());
+        let keys = Keys::generate();
+        let account = home
+            .import_nostr_account(&keys.secret_key().to_secret_hex())
+            .unwrap();
+
+        let app = MarmotApp::with_relays_and_config(
+            dir.path(),
+            vec![gated_url.clone()],
+            MarmotAppConfig::default()
+                .with_allow_loopback_relay_endpoints(true)
+                .with_deployment(MarmotDeployment::neutral()),
+        );
+
+        let retired = format!(
+            "wss://{}",
+            crate::retired_relay_hosts()
+                .first()
+                .expect("retired relay host")
+        );
+        let now = crate::unix_now_seconds();
+        let nostr_event = EventBuilder::new(Kind::Custom(10_002), "")
+            .custom_created_at(Timestamp::from_secs(now.saturating_sub(60)))
+            .tags([
+                Tag::parse(["r", gated_url.as_str()]).unwrap(),
+                Tag::parse(["r", retired.as_str()]).unwrap(),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let nip65_event = NostrTransportEvent::from_nostr_event(&nostr_event).unwrap();
+        let mut lists = AccountRelayListStatus::empty();
+        lists.nip65 = nostr_directory::relay_list_state_from_event(&nip65_event).unwrap();
+        lists.bootstrap_relays = vec![gated_url];
+        lists.refresh();
+        app.directory()
+            .remember_directory_relay_lists(&account.account_id_hex, &lists)
+            .unwrap();
+
+        let runtime = MarmotAppRuntime::new(app);
+        let proposal = runtime
+            .propose_relay_repair(&account.label, RelayRepairScope::Nip65Only)
+            .await
+            .unwrap();
+        assert_eq!(proposal.mode, RelayRepairMode::Applicable);
+
+        let apply_task = tokio::spawn({
+            let runtime = runtime.clone();
+            let label = account.label.clone();
+            async move { runtime.apply_relay_repair(&label, proposal).await }
+        });
+
+        // Wait until the relay has received the signed EVENT, then begin
+        // shutdown (matching the first step of `runtime.shutdown()`) so the
+        // post-publish `attach_relay_liveness` call deterministically fails
+        // with `RuntimeStopping` while the in-flight relay ack still arrives.
+        timeout(Duration::from_secs(5), event_seen.notified())
+            .await
+            .expect("relay should receive EVENT");
+        assert!(runtime.shared.lifecycle().begin_shutdown());
+        assert!(matches!(
+            runtime.account_relay_liveness(&account.label).await,
+            Err(AppError::RuntimeStopping)
+        ));
+        allow_ok.notify_one();
+
+        let outcome = apply_task.await.unwrap().expect(
+            "confirmed relay publish must not be discarded by post-publish liveness failure",
+        );
+        assert!(outcome.nip65_published);
+        assert!(outcome.nip65_event_id.is_some());
+        assert!(outcome.nip65_error.is_none());
+
+        gated_server.abort();
     }
 }

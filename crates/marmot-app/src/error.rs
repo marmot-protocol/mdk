@@ -520,6 +520,11 @@ pub enum AppError {
     /// underlying broken inbox configuration instead.
     #[error("critical relay warnings cannot be dismissed")]
     RelayWarningNotDismissible,
+    /// The relay repair proposal no longer matches the account's current
+    /// cached relay lists, dial policy, or relay health. Nothing was signed
+    /// or published; request a fresh proposal and confirm again.
+    #[error("relay repair proposal is stale; refresh and confirm again")]
+    StaleRelayRepairProposal,
     #[error("no matching reaction by this account to retract")]
     ReactionNotFound,
     #[error("transport event stream closed")]
@@ -929,6 +934,7 @@ impl AppError {
             Self::RuntimeStopping => "runtime_stopping",
             Self::RelayCheckRunning => "relay_check_running",
             Self::RelayWarningNotDismissible => "relay_warning_not_dismissible",
+            Self::StaleRelayRepairProposal => "stale_relay_repair_proposal",
             Self::ReactionNotFound => "reaction_not_found",
             Self::TransportClosed => "transport_closed",
         }

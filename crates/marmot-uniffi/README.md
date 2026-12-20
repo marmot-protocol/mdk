@@ -1197,6 +1197,29 @@ when the warning's affected relay set changes. `clear_dismissed_relay_warnings(a
 dismissals for the account and returns the updated `AccountRelayHealthFfi`. Both calls survive caller cancellation
 (`survives_cancellation`, mdk#3670) and emit `RelayHealthChanged` when the announced health changes.
 
+### Consent-gated relay repair
+
+`propose_relay_repair(account_ref, scope)` computes a `RelayRepairProposalFfi` purely from locally held kind `10050`
+(inbox) and kind `10002` (NIP-65) lists, dial policy, persisted relay health checks, and deployment defaults. It performs
+zero network I/O and never signs or publishes, so remote or host signers (NIP-46, Amber) are never prompted while
+previewing. `scope` selects `All`, `InboxOnly`, or `Nip65Only`. The returned `mode` is `Applicable` (ready to confirm),
+`NoChanges` (held lists already match the recommended plan), or `ManualReview` (for example when fewer than two
+repair-eligible inbox relays would remain, when a held event was truncated or has malformed relay tags, or when a
+future-dated event blocks monotonic replacement). Modifying the inbox list always requires at least two repair-eligible
+inbox relays; `Nip65Only` never blocks on inbox count. Proposals preserve non-relay tags and original event `content`
+losslessly and carry staleness guards (`base_inbox_event_id`, `base_nip65_event_id`, `base_inbox_created_at`,
+`base_nip65_created_at`) plus `inbox_changes`, `nip65_changes`, and summary lists (`adding`, `removing`, `retaining`).
+
+`apply_relay_repair(account_ref, proposal)` revalidates locally before signing: if the held lists no longer match the
+proposal's staleness guards, or re-planning `proposal.scope` against current policy and health no longer produces an
+identical `Applicable` edit plan, it returns `MarmotKitError.StaleRelayRepairProposal` without prompting the signer or
+publishing. Otherwise it signs and publishes the modified kind `10050` and/or kind `10002` list(s), updates the local
+directory cache only for lists acknowledged by at least one relay, refreshes account routing, emits
+`RelayHealthChanged`, and returns `RelayRepairApplyOutcomeFfi` with per-list `inbox_published` / `nip65_published`,
+optional event IDs and privacy-safe error kinds, and the updated `health`. It survives caller cancellation
+(`survives_cancellation`, mdk#3670). Keep a default branch over `RelayRepairScopeFfi`, `RelayRepairModeFfi`,
+`RelayRepairTagDispositionFfi`, and `RelayRepairReasonFfi`.
+
 ### Inbox checks
 
 A relay check probes each allowed inbox relay (the first 16 by URL) with one bounded authenticated read of this

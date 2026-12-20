@@ -568,7 +568,7 @@ pub(crate) fn affected_relays_fingerprint(relays: &[String]) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn is_persistently_unreachable(row: &RelayHealthRow, now_unix: u64) -> bool {
+pub(crate) fn is_persistently_unreachable(row: &RelayHealthRow, now_unix: u64) -> bool {
     row.state == RelayHealthState::Suspected
         && matches!(
             row.fault,
@@ -577,6 +577,26 @@ fn is_persistently_unreachable(row: &RelayHealthRow, now_unix: u64) -> bool {
         && row.consecutive_failures >= PERSISTENT_UNREACHABLE_MIN_FAILURES
         && observed_unhealthy_secs(row, now_unix)
             .is_some_and(|duration| duration >= PERSISTENT_UNREACHABLE_MIN_SECS)
+}
+
+pub(crate) fn observation_is_persistently_unreachable(
+    obs: &RelayObservation,
+    now_unix: u64,
+) -> bool {
+    if obs.state != RelayHealthState::Suspected
+        || !matches!(
+            obs.fault,
+            Some(RelayHealthFault::Unreachable | RelayHealthFault::TimedOut)
+        )
+        || obs.consecutive_failures < PERSISTENT_UNREACHABLE_MIN_FAILURES
+    {
+        return false;
+    }
+    let Some(since) = obs.first_unhealthy_unix else {
+        return false;
+    };
+    let reference = now_unix.max(obs.checked_at_unix);
+    reference.saturating_sub(since) >= PERSISTENT_UNREACHABLE_MIN_SECS
 }
 
 fn observed_unhealthy_secs(row: &RelayHealthRow, now_unix: u64) -> Option<u64> {
@@ -1207,6 +1227,100 @@ impl crate::MarmotApp {
             0,
         );
         Ok(health.checkable_relays())
+    }
+
+    /// Pure read-only load of cached relay lists, merged persisted + live
+    /// check observations, and projected relay health for repair planning and
+    /// revalidation. Performs zero network I/O and writes nothing to SQLite.
+    pub(crate) fn load_relay_health_for_repair(
+        &self,
+        label: &str,
+        checks: &CheckSnapshot,
+        now_unix: u64,
+    ) -> Result<(AccountRelayListStatus, CheckSnapshot, AccountRelayHealth), crate::AppError> {
+        let cache = self.relay_health_cache(label)?;
+        let mut merged_results = BTreeMap::new();
+        if let Some(cache) = &cache {
+            let (obs_rows, _) = cache
+                .relay_health_snapshot()
+                .map_err(crate::AppError::from)?;
+            for record in &obs_rows {
+                if let Some((probe_kind, obs)) = observation_from_record(record) {
+                    merged_results.insert((record.relay_url.clone(), probe_kind), obs);
+                }
+            }
+        }
+        let lists = self.account_relay_list_status(label)?;
+        for (key, live) in &checks.results {
+            let replace = merged_results
+                .get(key)
+                .is_none_or(|persisted| live.checked_at_unix >= persisted.checked_at_unix);
+            if replace {
+                merged_results.insert(key.clone(), *live);
+            }
+        }
+        let merged_snapshot = CheckSnapshot {
+            results: merged_results,
+            checking: checks.checking.clone(),
+        };
+        let (health, _) = account_relay_health_with_dismissals(
+            &lists,
+            |urls| self.inner.relay_plane.classify_relay_endpoints(urls),
+            &merged_snapshot,
+            &[],
+            now_unix,
+        );
+        Ok((lists, merged_snapshot, health))
+    }
+
+    /// Pure in-memory health projection from an already-confirmed
+    /// [`AccountRelayListStatus`] and live [`CheckSnapshot`], used when local
+    /// directory cache persistence or reload fails after relay publication has
+    /// already been acknowledged. Best-effort merges readable persisted
+    /// observations and warning dismissals from `app-cache.sqlite3` without
+    /// failing on storage errors or re-reading stale directory relay lists.
+    pub(crate) fn evaluate_account_relay_health_from_status(
+        &self,
+        label: &str,
+        lists: &AccountRelayListStatus,
+        checks: &CheckSnapshot,
+    ) -> AccountRelayHealth {
+        let mut merged_results = BTreeMap::new();
+        let mut dismissals = Vec::new();
+        if let Ok(Some(cache)) = self.relay_health_cache(label)
+            && let Ok((obs_rows, dismissal_records)) = cache.relay_health_snapshot()
+        {
+            for record in &obs_rows {
+                if let Some((probe_kind, obs)) = observation_from_record(record) {
+                    merged_results.insert((record.relay_url.clone(), probe_kind), obs);
+                }
+            }
+            for record in dismissal_records {
+                if let Some(dismissal) = dismissal_from_record(&record) {
+                    dismissals.push(dismissal);
+                }
+            }
+        }
+        for (key, live) in &checks.results {
+            let replace = merged_results
+                .get(key)
+                .is_none_or(|persisted| live.checked_at_unix >= persisted.checked_at_unix);
+            if replace {
+                merged_results.insert(key.clone(), *live);
+            }
+        }
+        let merged_snapshot = CheckSnapshot {
+            results: merged_results,
+            checking: checks.checking.clone(),
+        };
+        let (health, _) = account_relay_health_with_dismissals(
+            lists,
+            |urls| self.inner.relay_plane.classify_relay_endpoints(urls),
+            &merged_snapshot,
+            &dismissals,
+            crate::unix_now_seconds(),
+        );
+        health
     }
 
     /// Account relay health for a local account, merging persisted observations

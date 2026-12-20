@@ -202,6 +202,14 @@ int main(int argc, char **argv) {
     marmot_presented_chat_list_snapshot_free(NULL);
     marmot_presented_chat_list_update_free(NULL);
     marmot_presented_chat_list_subscription_free(NULL);
+    marmot_relay_repair_proposal_free(NULL);
+    marmot_relay_repair_apply_outcome_free(NULL);
+    check(MARMOT_RELAY_REPAIR_SCOPE_ALL == 0 &&
+              MARMOT_RELAY_REPAIR_MODE_APPLICABLE == 0 &&
+              MARMOT_RELAY_REPAIR_TAG_DISPOSITION_REMOVED == 1 &&
+              MARMOT_RELAY_REPAIR_REASON_RETIRED == 0 &&
+              MARMOT_STATUS_STALE_RELAY_REPAIR_PROPOSAL == 142,
+          "relay repair symbolic constants and status code exported in header");
     check(marmot_presented_chat_list_subscription_next(NULL, 5000, NULL) ==
               MARMOT_STATUS_NULL_POINTER,
           "presented next validates output before reading");

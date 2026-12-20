@@ -29,7 +29,7 @@ pub(crate) use args::{
     AccountCommand, ChatsCommand, Cli, Command, DaemonCommand, DebugCommand, FollowsCommand,
     GroupCommand, GroupsCommand, KeyPackageCommand, MaintenancePolicySetting, MediaCommand,
     MessageCommand, MessageTimelineCommand, Nip46Command, NotificationsCommand, ProfileCommand,
-    RelaysCommand, SettingsCommand, UsageDiagnosticsCommand, UsersCommand,
+    RelayRepairScopeArg, RelaysCommand, SettingsCommand, UsageDiagnosticsCommand, UsersCommand,
 };
 pub(crate) use error::{WnError, wn_error_json};
 pub(crate) use secret::{ImportBunkerUri, ImportNsec};
@@ -1446,14 +1446,26 @@ pub(crate) fn normalize_group_id_hex(value: &str) -> Result<String, WnError> {
     Ok(hex::encode(hex::decode(value)?))
 }
 
+fn relay_list_state_json(state: marmot_app::AccountRelayListState) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("kind".to_owned(), json!(state.kind));
+    if state.created_at != 0 {
+        map.insert("created_at".to_owned(), json!(state.created_at));
+    }
+    map.insert("relays".to_owned(), json!(state.relays));
+    map.insert("read_relays".to_owned(), json!(state.read_relays));
+    map.insert("write_relays".to_owned(), json!(state.write_relays));
+    Value::Object(map)
+}
+
 pub(crate) fn relay_lists_json(status: AccountRelayListStatus) -> Value {
     json!({
         "complete": status.complete,
         "missing": status.missing,
         "default_relays": status.default_relays,
         "bootstrap_relays": status.bootstrap_relays,
-        "nip65": status.nip65,
-        "inbox": status.inbox,
+        "nip65": relay_list_state_json(status.nip65),
+        "inbox": relay_list_state_json(status.inbox),
     })
 }
 

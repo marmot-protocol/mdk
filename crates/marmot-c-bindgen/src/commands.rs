@@ -615,8 +615,34 @@ pub unsafe extern "C" fn marmot_{symbol}(client: *const MarmotClient{signature}{
                 "{name} needs a borrowed input reader"
             );
         }
-        self.inputs.insert(name.clone());
+        self.mark_input_records(name);
         Ok((mirror, true))
+    }
+
+    fn mark_input_records(&mut self, name: &str) {
+        if !self.inputs.insert(name.to_owned()) {
+            return;
+        }
+        let Some(rec) = self.ci.get_record_definition(name) else {
+            return;
+        };
+        let nested: Vec<String> = rec
+            .fields()
+            .iter()
+            .filter_map(|field| match field.as_type() {
+                Type::Record { name, .. } => Some(name),
+                Type::Optional { inner_type } | Type::Sequence { inner_type } => {
+                    match *inner_type {
+                        Type::Record { name, .. } => Some(name),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        for child in nested {
+            self.mark_input_records(&child);
+        }
     }
 
     fn output(&mut self, method: &str, ty: Option<&Type>) -> Result<Output> {

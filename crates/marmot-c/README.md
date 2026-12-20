@@ -97,6 +97,18 @@ dismissals](../marmot-uniffi/README.md#warning-dismissals) contract. `kind` is a
 `MarmotAccountRelayWarning`. Both block the calling thread for local cache persistence and write an owned
 `MarmotAccountRelayHealth` freed with `marmot_account_relay_health_free`.
 
+`marmot_propose_relay_repair` and `marmot_apply_relay_repair` follow the shared [consent-gated relay
+repair](../marmot-uniffi/README.md#consent-gated-relay-repair) contract. `marmot_propose_relay_repair` takes `scope`
+as a `uint32_t` discriminant matching `MarmotRelayRepairScope`, runs locally without dialing or signing, and writes an
+owned `MarmotRelayRepairProposal` freed with `marmot_relay_repair_proposal_free`. Because `MarmotRelayRepairProposal`
+(along with its nested `MarmotRelayRepairTagChange` and `MarmotRelayRepairEntry` records) is also borrowed back on
+input by `marmot_apply_relay_repair`, its enum fields and `roles` elements are `uint32_t` discriminants and its
+boolean/presence flags are `uint8_t` (nonzero means true); keep the proposal alive for the duration of
+`marmot_apply_relay_repair`. `marmot_apply_relay_repair` blocks the calling thread for signing and publication, returns
+`MARMOT_STATUS_STALE_RELAY_REPAIR_PROPOSAL` without signing or publishing when local revalidation fails, and writes an
+owned `MarmotRelayRepairApplyOutcome` freed with `marmot_relay_repair_apply_outcome_free`. Keep a default case over
+`MarmotRelayRepairScope`, `MarmotRelayRepairMode`, `MarmotRelayRepairTagDisposition`, and `MarmotRelayRepairReason`.
+
 
 ## Direct-follow availability
 

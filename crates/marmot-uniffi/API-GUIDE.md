@@ -3565,6 +3565,24 @@ Clear all dismissed (snoozed) relay warnings for `account_ref` and return the up
 caller cancellation (`survives_cancellation`, mdk#3670) and emits `RelayHealthChanged` when the announced health
 changes. See [warning dismissals](README.md#warning-dismissals).
 
+### `Marmot::propose_relay_repair`
+
+Compute a `RelayRepairProposalFfi` for `account_ref` under `scope` (`All`, `InboxOnly`, or `Nip65Only`) purely from
+cached kind `10050` / `10002` events, dial policy, persisted relay health observations, and deployment defaults. Never
+dials, signs, or publishes. Returns `mode` (`Applicable`, `NoChanges`, or `ManualReview`), staleness guards, exact
+per-list tag diffs preserving unknown tags and original `content`, and summary lists (`adding`, `removing`,
+`retaining`). Modifying the inbox list enforces at least two repair-eligible inbox relays; `Nip65Only` never blocks on
+inbox count. See [consent-gated relay repair](README.md#consent-gated-relay-repair).
+
+### `Marmot::apply_relay_repair`
+
+Revalidate `proposal` locally against current held lists, dial policy, and health for `account_ref`, returning
+`StaleRelayRepairProposal` without signing or publishing on any mismatch. When still valid and `Applicable`, sign and
+publish the proposed kind `10050` and/or kind `10002` event(s) (prompting remote/host signers only here), update the
+local directory cache for acknowledged lists, refresh routing, emit `RelayHealthChanged`, and return
+`RelayRepairApplyOutcomeFfi` with per-list publish outcomes and updated `health`. Survives caller cancellation
+(`survives_cancellation`, mdk#3670). See [consent-gated relay repair](README.md#consent-gated-relay-repair).
+
 <details>
 <summary>nip46.rs</summary>
 

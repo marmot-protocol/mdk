@@ -38,6 +38,16 @@ use storage_sqlite::{
 };
 use transport_nostr::{DirectoryEventQuery, DirectoryRelayEventRecord as RelayEventRecord};
 
+/// Maximum number of raw tags retained in cached [`AccountRelayListState`]
+/// for lossless post-onboarding relay-list repair.
+pub const MAX_CACHED_RELAY_LIST_RAW_TAGS: usize = 256;
+/// Maximum total number of string fields across all retained raw tags.
+pub const MAX_CACHED_RELAY_LIST_RAW_FIELDS: usize = 1_024;
+/// Maximum estimated serialized byte budget across all retained raw tags.
+pub const MAX_CACHED_RELAY_LIST_RAW_TAG_BYTES: usize = 32 * 1024;
+/// Maximum UTF-8 byte length retained for cached relay-list event `content`.
+pub const MAX_CACHED_RELAY_LIST_CONTENT_BYTES: usize = 16 * 1024;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccountRelayListStatus {
     pub complete: bool,
@@ -55,20 +65,8 @@ impl AccountRelayListStatus {
             missing: Vec::new(),
             default_relays: Vec::new(),
             bootstrap_relays: Vec::new(),
-            nip65: AccountRelayListState {
-                kind: KIND_NIP65_RELAY_LIST,
-                created_at: 0,
-                relays: Vec::new(),
-                read_relays: Vec::new(),
-                write_relays: Vec::new(),
-            },
-            inbox: AccountRelayListState {
-                kind: KIND_MARMOT_INBOX_RELAY_LIST,
-                created_at: 0,
-                relays: Vec::new(),
-                read_relays: Vec::new(),
-                write_relays: Vec::new(),
-            },
+            nip65: AccountRelayListState::empty_for_kind(KIND_NIP65_RELAY_LIST),
+            inbox: AccountRelayListState::empty_for_kind(KIND_MARMOT_INBOX_RELAY_LIST),
         };
         status.refresh();
         status
@@ -113,7 +111,7 @@ impl MissingRelayListKind {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccountRelayListState {
     pub kind: u64,
     /// Timestamp of the replaceable event that produced this cached state.
@@ -139,6 +137,105 @@ pub struct AccountRelayListState {
     /// `relays` field. Empty for non-NIP-65 lists and for legacy cache records.
     #[serde(default)]
     pub write_relays: Vec<String>,
+    /// Event id of the replaceable event that produced this cached state, when
+    /// known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+    /// Bounded raw Nostr tag vector from the cached event in exact order,
+    /// enabling lossless post-onboarding repair that preserves unknown tags and
+    /// original URL/marker spellings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_tags: Option<Vec<Vec<String>>>,
+    /// Bounded raw event `content` from the cached event when non-empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// `true` when the cached event exceeded safe raw-tag or content retention
+    /// bounds so automatic repair must fall back to manual review rather than
+    /// risk dropping unknown tags or content.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub raw_event_truncated: bool,
+}
+
+impl std::fmt::Debug for AccountRelayListState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountRelayListState")
+            .field("kind", &self.kind)
+            .field("created_at", &self.created_at)
+            .field("relay_count", &self.relays.len())
+            .field("read_relay_count", &self.read_relays.len())
+            .field("write_relay_count", &self.write_relays.len())
+            .field("has_event_id", &self.event_id.is_some())
+            .field("raw_tag_count", &self.raw_tags.as_ref().map(Vec::len))
+            .field("has_content", &self.content.is_some())
+            .field("raw_event_truncated", &self.raw_event_truncated)
+            .finish()
+    }
+}
+
+impl AccountRelayListState {
+    pub fn empty_for_kind(kind: u64) -> Self {
+        Self {
+            kind,
+            created_at: 0,
+            relays: Vec::new(),
+            read_relays: Vec::new(),
+            write_relays: Vec::new(),
+            event_id: None,
+            raw_tags: None,
+            content: None,
+            raw_event_truncated: false,
+        }
+    }
+
+    /// Compare only the parsed relay-list declaration fields (`kind`,
+    /// `created_at`, `relays`, `read_relays`, `write_relays`), ignoring
+    /// optional raw-event metadata so pre-upgrade cache rows compare equal to
+    /// freshly parsed copies of the same event.
+    pub fn same_declarations(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.created_at == other.created_at
+            && self.relays == other.relays
+            && self.read_relays == other.read_relays
+            && self.write_relays == other.write_relays
+    }
+
+    /// Attach bounded event metadata (`event_id`, `raw_tags`, `content`, and
+    /// truncation guard) from `event` without changing parsed relay lists.
+    pub fn with_event_metadata(mut self, event: &NostrTransportEvent) -> Self {
+        let trimmed_id = event.id.trim();
+        self.event_id = (!trimmed_id.is_empty()).then(|| trimmed_id.to_owned());
+        let mut total_fields: usize = 0;
+        let mut tag_bytes: usize = 0;
+        let mut tags_fit = event.tags.len() <= MAX_CACHED_RELAY_LIST_RAW_TAGS;
+        if tags_fit {
+            for tag in &event.tags {
+                total_fields = total_fields.saturating_add(tag.len());
+                // Charge framing overhead per tag and per field so many empty
+                // strings cannot bypass the byte budget.
+                tag_bytes = tag_bytes.saturating_add(4);
+                for field in tag {
+                    tag_bytes = tag_bytes.saturating_add(field.len().saturating_add(4));
+                }
+                if total_fields > MAX_CACHED_RELAY_LIST_RAW_FIELDS
+                    || tag_bytes > MAX_CACHED_RELAY_LIST_RAW_TAG_BYTES
+                {
+                    tags_fit = false;
+                    break;
+                }
+            }
+        }
+        let content_fits = event.content.len() <= MAX_CACHED_RELAY_LIST_CONTENT_BYTES;
+        if tags_fit && content_fits {
+            self.raw_tags = Some(event.tags.clone());
+            self.content = (!event.content.is_empty()).then(|| event.content.clone());
+            self.raw_event_truncated = false;
+        } else {
+            self.raw_tags = None;
+            self.content = None;
+            self.raw_event_truncated = true;
+        }
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,13 +315,20 @@ pub fn relay_list_state_from_event(event: &NostrTransportEvent) -> Option<Accoun
                 .into_iter()
                 .map(|endpoint| endpoint.0)
                 .collect::<Vec<_>>();
-            Some(AccountRelayListState {
-                kind: KIND_NIP65_RELAY_LIST,
-                created_at: event.created_at,
-                relays: write_relays.clone(),
-                read_relays,
-                write_relays,
-            })
+            Some(
+                AccountRelayListState {
+                    kind: KIND_NIP65_RELAY_LIST,
+                    created_at: event.created_at,
+                    relays: write_relays.clone(),
+                    read_relays,
+                    write_relays,
+                    event_id: None,
+                    raw_tags: None,
+                    content: None,
+                    raw_event_truncated: false,
+                }
+                .with_event_metadata(event),
+            )
         }
         KIND_MARMOT_INBOX_RELAY_LIST => {
             let mut relays = Vec::new();
@@ -235,13 +339,20 @@ pub fn relay_list_state_from_event(event: &NostrTransportEvent) -> Option<Accoun
                     push_unique_strings(&mut relays, [value.clone()]);
                 }
             }
-            Some(AccountRelayListState {
-                kind: KIND_MARMOT_INBOX_RELAY_LIST,
-                created_at: event.created_at,
-                relays,
-                read_relays: Vec::new(),
-                write_relays: Vec::new(),
-            })
+            Some(
+                AccountRelayListState {
+                    kind: KIND_MARMOT_INBOX_RELAY_LIST,
+                    created_at: event.created_at,
+                    relays,
+                    read_relays: Vec::new(),
+                    write_relays: Vec::new(),
+                    event_id: None,
+                    raw_tags: None,
+                    content: None,
+                    raw_event_truncated: false,
+                }
+                .with_event_metadata(event),
+            )
         }
         _ => None,
     }
@@ -501,24 +612,46 @@ pub(crate) fn event_is_deleted_as_derived_secondary(
     })
 }
 
+fn should_replace_relay_list_state(
+    current: &AccountRelayListState,
+    candidate: &AccountRelayListState,
+) -> bool {
+    if candidate.created_at > current.created_at {
+        return true;
+    }
+    if candidate.created_at == 0
+        && current.created_at == 0
+        && current.relays.is_empty()
+        && !candidate.relays.is_empty()
+    {
+        return true;
+    }
+    // Enrich pre-upgrade cache rows that lack raw-event metadata when the same
+    // replaceable event (matching timestamp and declarations) is re-fetched.
+    let current_lacks_metadata = current.raw_tags.is_none() && !current.raw_event_truncated;
+    let candidate_has_metadata = candidate.raw_tags.is_some() || candidate.raw_event_truncated;
+    let declarations_match = current.same_declarations(candidate)
+        || (current.kind == KIND_NIP65_RELAY_LIST
+            && candidate.kind == KIND_NIP65_RELAY_LIST
+            && current.created_at == candidate.created_at
+            && current.read_relays.is_empty()
+            && current.write_relays.is_empty()
+            && current.relays == candidate.relays);
+    candidate.created_at == current.created_at
+        && candidate.created_at > 0
+        && current_lacks_metadata
+        && candidate_has_metadata
+        && declarations_match
+}
+
 pub(crate) fn merge_relay_list_status(
     mut current: AccountRelayListStatus,
     candidate: AccountRelayListStatus,
 ) -> AccountRelayListStatus {
-    if candidate.nip65.created_at > current.nip65.created_at
-        || (candidate.nip65.created_at == 0
-            && current.nip65.created_at == 0
-            && current.nip65.relays.is_empty()
-            && !candidate.nip65.relays.is_empty())
-    {
+    if should_replace_relay_list_state(&current.nip65, &candidate.nip65) {
         current.nip65 = candidate.nip65;
     }
-    if candidate.inbox.created_at > current.inbox.created_at
-        || (candidate.inbox.created_at == 0
-            && current.inbox.created_at == 0
-            && current.inbox.relays.is_empty()
-            && !candidate.inbox.relays.is_empty())
-    {
+    if should_replace_relay_list_state(&current.inbox, &candidate.inbox) {
         current.inbox = candidate.inbox;
     }
     push_unique_strings(&mut current.bootstrap_relays, candidate.bootstrap_relays);
@@ -3461,5 +3594,128 @@ mod tests {
         );
         // Validly MLS-signed 0x8014 ML-KEM-768 modulus-violation anti-downgrade coverage
         // lives in `crates/marmot-app/src/tests/pq_welcome.rs`.
+    }
+
+    #[test]
+    fn merge_relay_list_status_enriches_legacy_same_timestamp_metadata_and_rejects_mismatch() {
+        let mut legacy = AccountRelayListStatus::empty();
+        legacy.inbox.created_at = 500;
+        legacy.inbox.relays = vec!["wss://a.example".into()];
+        legacy.nip65.created_at = 600;
+        legacy.nip65.relays = vec!["wss://w.example".into()];
+        legacy.refresh();
+
+        let mut enriched_candidate = AccountRelayListStatus::empty();
+        enriched_candidate.inbox = AccountRelayListState {
+            kind: KIND_MARMOT_INBOX_RELAY_LIST,
+            created_at: 500,
+            relays: vec!["wss://a.example".into()],
+            read_relays: Vec::new(),
+            write_relays: Vec::new(),
+            event_id: Some("inbox-ev-500".into()),
+            raw_tags: Some(vec![
+                vec!["relay".into(), "wss://a.example".into()],
+                vec!["client".into(), "whitenoise".into()],
+            ]),
+            content: Some("keep-inbox".into()),
+            raw_event_truncated: false,
+        };
+        enriched_candidate.nip65 = AccountRelayListState {
+            kind: KIND_NIP65_RELAY_LIST,
+            created_at: 600,
+            relays: vec!["wss://w.example".into()],
+            read_relays: vec!["wss://r.example".into(), "wss://w.example".into()],
+            write_relays: vec!["wss://w.example".into()],
+            event_id: Some("nip65-ev-600".into()),
+            raw_tags: Some(vec![
+                vec!["r".into(), "wss://w.example".into()],
+                vec!["r".into(), "wss://r.example".into(), "read".into()],
+            ]),
+            content: Some("keep-nip65".into()),
+            raw_event_truncated: false,
+        };
+
+        let merged = merge_relay_list_status(legacy.clone(), enriched_candidate);
+        assert_eq!(merged.inbox.event_id.as_deref(), Some("inbox-ev-500"));
+        assert!(merged.inbox.raw_tags.is_some());
+        assert_eq!(merged.inbox.content.as_deref(), Some("keep-inbox"));
+        assert_eq!(merged.nip65.event_id.as_deref(), Some("nip65-ev-600"));
+        assert_eq!(
+            merged.nip65.read_relays,
+            vec!["wss://r.example", "wss://w.example"]
+        );
+
+        // Mismatched declarations at the same timestamp must NOT overwrite legacy state.
+        let mut mismatched = AccountRelayListStatus::empty();
+        mismatched.inbox = AccountRelayListState {
+            kind: KIND_MARMOT_INBOX_RELAY_LIST,
+            created_at: 500,
+            relays: vec!["wss://different.example".into()],
+            read_relays: Vec::new(),
+            write_relays: Vec::new(),
+            event_id: Some("other-ev".into()),
+            raw_tags: Some(vec![vec!["relay".into(), "wss://different.example".into()]]),
+            content: None,
+            raw_event_truncated: false,
+        };
+        let untouched = merge_relay_list_status(legacy, mismatched);
+        assert_eq!(untouched.inbox.relays, vec!["wss://a.example"]);
+        assert!(untouched.inbox.raw_tags.is_none());
+    }
+
+    #[test]
+    fn with_event_metadata_truncates_excess_empty_fields_and_oversized_content() {
+        let mut empty_fields_event = NostrTransportEvent::new_unsigned_at(
+            "aa".repeat(32),
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            vec![vec![String::new(); MAX_CACHED_RELAY_LIST_RAW_FIELDS + 1]],
+            String::new(),
+            100,
+        );
+        empty_fields_event.id = "ev-fields".into();
+        let state = AccountRelayListState::empty_for_kind(KIND_MARMOT_INBOX_RELAY_LIST)
+            .with_event_metadata(&empty_fields_event);
+        assert!(state.raw_event_truncated);
+        assert!(state.raw_tags.is_none());
+        assert!(state.content.is_none());
+
+        let mut big_content_event = NostrTransportEvent::new_unsigned_at(
+            "aa".repeat(32),
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            vec![vec!["relay".into(), "wss://a.example".into()]],
+            "x".repeat(MAX_CACHED_RELAY_LIST_CONTENT_BYTES + 1),
+            100,
+        );
+        big_content_event.id = "ev-content".into();
+        let state = AccountRelayListState::empty_for_kind(KIND_MARMOT_INBOX_RELAY_LIST)
+            .with_event_metadata(&big_content_event);
+        assert!(state.raw_event_truncated);
+        assert!(state.raw_tags.is_none());
+        assert!(state.content.is_none());
+    }
+
+    #[test]
+    fn account_relay_list_state_debug_redacts_urls_event_id_tags_and_content() {
+        let mut event = NostrTransportEvent::new_unsigned_at(
+            "aa".repeat(32),
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            vec![
+                vec!["relay".into(), "wss://secret-debug-relay.example".into()],
+                vec!["x-secret".into(), "secret-tag-sentinel".into()],
+            ],
+            "secret-content-sentinel".into(),
+            500,
+        );
+        event.id = "secret-event-id-sentinel".into();
+        let state = relay_list_state_from_event(&event).expect("state");
+        let rendered = format!("{state:?}");
+        for sentinel in [
+            "secret-debug-relay.example",
+            "secret-tag-sentinel",
+            "secret-event-id-sentinel",
+            "secret-content-sentinel",
+        ] {
+            assert!(!rendered.contains(sentinel), "{rendered}");
+        }
     }
 }

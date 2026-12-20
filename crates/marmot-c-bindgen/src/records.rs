@@ -57,7 +57,10 @@ impl Record {
             | "ProductEventPropertyFfi"
             | "ProductAnalyticsMetadataFfi"
             | "RelayTelemetryResourceFfi"
-            | "RelayTelemetryRuntimeConfigFfi" => Some(Input::Borrowed),
+            | "RelayTelemetryRuntimeConfigFfi"
+            | "RelayRepairProposalFfi"
+            | "RelayRepairTagChangeFfi"
+            | "RelayRepairEntryFfi" => Some(Input::Borrowed),
             _ => None,
         };
         let rules: &[(&str, &str)] = match ffi {
@@ -93,8 +96,25 @@ impl Record {
             (Type::Boolean, Some("uint8_t")) => Some("flag"),
             (Type::Boolean, Some("bool")) if self.input.is_some() => Some("native_bool"),
             (Type::Boolean, None) if is_input || layout_reader => Some("flag"),
-            (Type::Enum { .. }, None) if layout_reader => Some("enum_val"),
+            (Type::Enum { .. }, None) if is_input || layout_reader => Some("enum_val"),
             (Type::Enum { .. }, Some("uint32_t")) => Some("enum_val"),
+            (Type::Optional { inner_type }, None | Some("uint32_t"))
+                if (is_input || layout_reader) && matches!(**inner_type, Type::Enum { .. }) =>
+            {
+                Some("inline_enum_val")
+            }
+            (Type::Optional { inner_type }, _)
+                if (is_input || layout_reader)
+                    && scalar(inner_type).is_some()
+                    && **inner_type != Type::Boolean =>
+            {
+                Some("flag_scalar")
+            }
+            (Type::Sequence { inner_type }, None | Some("uint32_t" | "uint32_t*"))
+                if (is_input || layout_reader) && matches!(**inner_type, Type::Enum { .. }) =>
+            {
+                Some("enum_val_vec")
+            }
             (Type::Optional { inner_type }, Some(t))
                 if t.starts_with("Marmot") && matches!(**inner_type, Type::Enum { .. }) =>
             {
@@ -258,6 +278,29 @@ impl Generator<'_> {
                     "Marmot{} discriminant carried as uint32_t.",
                     base(name)?
                 )),
+                (Some("inline_enum_val"), Type::Optional { inner_type }) => {
+                    if let Type::Enum { name: en, .. } = &**inner_type {
+                        Some(format!(
+                            "Nonzero `has_{name}` selects Marmot{} discriminant carried as uint32_t.",
+                            base(en)?
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                (Some("enum_val_vec"), Type::Sequence { inner_type }) => {
+                    if let Type::Enum { name: en, .. } = &**inner_type {
+                        Some(format!(
+                            "Array of Marmot{} discriminants carried as uint32_t.",
+                            base(en)?
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                (Some("flag_scalar"), _) => {
+                    Some(format!("Read `{name}` only when `has_{name}` is nonzero."))
+                }
                 (Some("flag"), _) => Some("Nonzero means true.".into()),
                 (Some("inline"), _) => Some(format!("Read only when has_{name} is true.")),
                 _ => None,
@@ -277,7 +320,22 @@ impl Generator<'_> {
             self.record_field(&mut layout, &attrs, name, &ty, rule, value)
                 .with_context(|| format!("field {name}"))?;
             if let Some(mode) = input {
-                let expr = input_field(name, &ty, rule, mode, self.owners)?;
+                let enum_mirror = match (&ty, rule) {
+                    (Type::Enum { .. }, Some("enum_val")) => Some(self.mirror(&ty)?),
+                    (Type::Optional { inner_type }, Some("inline_enum_val"))
+                    | (Type::Sequence { inner_type }, Some("enum_val_vec")) => {
+                        Some(self.mirror(inner_type)?)
+                    }
+                    _ => None,
+                };
+                let expr = input_field_with_mirror(
+                    name,
+                    &ty,
+                    rule,
+                    mode,
+                    self.owners,
+                    enum_mirror.as_deref(),
+                )?;
                 // Borrowed children must validate before the enclosing strings, regardless of layout.
                 let dest = if matches!(ty, Type::Optional { inner_type } if matches!(*inner_type, Type::Record { .. }))
                 {
@@ -443,6 +501,61 @@ impl Generator<'_> {
                     &format!("{}::from({value}) as u32", self.mirror(ty)?),
                 );
             }
+            (Some("inline_enum_val"), Type::Optional { inner_type }) => {
+                let Type::Enum { name: en, .. } = &**inner_type else {
+                    bail!("expected an optional enum");
+                };
+                ensure!(
+                    self.ci
+                        .get_enum_definition(en)
+                        .is_some_and(|e| !e.variants().is_empty() && e.is_flat()),
+                    "inline_enum_val requires a flat enum"
+                );
+                let mirror = self.mirror(inner_type)?;
+                fields.field(
+                    attrs,
+                    &format!("has_{name}"),
+                    "u8",
+                    &format!("u8::from({value}.is_some())"),
+                );
+                fields.field(
+                    "#[doc = \"Only meaningful when the matching `has_` flag is nonzero.\"] ",
+                    name,
+                    "u32",
+                    &format!("{value}.map(|v| {mirror}::from(v) as u32).unwrap_or(0)"),
+                );
+            }
+            (Some("flag_scalar"), Type::Optional { inner_type }) => {
+                let t = scalar(inner_type).context("flag_scalar requires a scalar")?;
+                fields.field(
+                    attrs,
+                    &format!("has_{name}"),
+                    "u8",
+                    &format!("u8::from({value}.is_some())"),
+                );
+                fields.field(
+                    "#[doc = \"Only meaningful when the matching `has_` flag is nonzero.\"] ",
+                    name,
+                    t,
+                    &format!("{value}.unwrap_or_default()"),
+                );
+            }
+            (Some("enum_val_vec"), Type::Sequence { inner_type }) => {
+                let Type::Enum { name: en, .. } = &**inner_type else {
+                    bail!("expected an enum sequence");
+                };
+                ensure!(
+                    self.ci.get_enum_definition(en).is_some_and(|e| e.is_flat()),
+                    "enum_val_vec requires a flat enum"
+                );
+                let mirror = self.mirror(inner_type)?;
+                fields.vector(
+                    attrs,
+                    name,
+                    "u32",
+                    &format!("{value}.into_iter().map(|v| {mirror}::from(v) as u32).collect()"),
+                );
+            }
             (Some("string_list"), Type::Optional { inner_type }) if vector(inner_type) => {
                 fields.optional_record(attrs, name, "crate::types::common::MarmotStringList")
             }
@@ -500,12 +613,57 @@ pub fn input_field(
     mode: Input,
     owners: &Owners,
 ) -> Result<String> {
+    input_field_with_mirror(name, ty, rule, mode, owners, None)
+}
+
+fn input_field_with_mirror(
+    name: &str,
+    ty: &Type,
+    rule: Option<&str>,
+    mode: Input,
+    owners: &Owners,
+    enum_mirror: Option<&str>,
+) -> Result<String> {
     Ok(match (ty, rule) {
         (Type::Boolean, Some("flag")) => format!("crate::memory::c_bool(self.{name})"),
         (Type::Boolean, Some("native_bool")) => format!("self.{name}"),
         (Type::Boolean, None) => bail!("{name}: borrowed booleans require flag"),
         (t, None) if scalar(t).is_some() => format!("self.{name}"),
         _ if matches!(mode, Input::Value) => bail!("{name}: value inputs must be scalars"),
+        (Type::Enum { .. }, Some("enum_val")) => {
+            let mirror = enum_mirror.context("missing enum mirror for enum_val")?;
+            format!("<{mirror} as crate::CEnum>::from_c(self.{name})?.into()")
+        }
+        (Type::Optional { .. }, Some("inline_enum_val")) => {
+            let mirror = enum_mirror.context("missing enum mirror for inline_enum_val")?;
+            format!(
+                "if crate::memory::c_bool(self.has_{name}) {{ Some(<{mirror} as crate::CEnum>::from_c(self.{name})?.into()) }} else {{ None }}"
+            )
+        }
+        (Type::Optional { .. }, Some("flag_scalar")) => {
+            format!("crate::memory::c_bool(self.has_{name}).then_some(self.{name})")
+        }
+        (Type::Sequence { .. }, Some("enum_val_vec")) => {
+            let mirror = enum_mirror.context("missing enum mirror for enum_val_vec")?;
+            format!(
+                r#"unsafe {{ crate::Abi::borrowed_slice(self.{name}, self.{name}_len, "{name} was NULL with nonzero length") }}?.iter().map(|&raw| <{mirror} as crate::CEnum>::from_c(raw).map(Into::into)).collect::<Result<Vec<_>, _>>()?"#
+            )
+        }
+        (Type::Sequence { inner_type }, None) if **inner_type == Type::String => {
+            format!("unsafe {{ crate::Abi::str_array(self.{name}.cast(), self.{name}_len) }}?")
+        }
+        (Type::Sequence { inner_type }, None) if matches!(**inner_type, Type::Record { .. }) => {
+            let Type::Record { name: child, .. } = &**inner_type else {
+                unreachable!()
+            };
+            let convert = match owners.records.get(child).and_then(|r| r.input) {
+                Some(Input::Value) => "|item| Ok(item.to_ffi())",
+                _ => "|item| item.to_ffi()",
+            };
+            format!(
+                "unsafe {{ crate::Abi::struct_array(self.{name}, self.{name}_len, {convert}) }}?"
+            )
+        }
         (Type::String, None) => format!("unsafe {{ crate::Abi::required_str(self.{name}) }}?"),
         (Type::Optional { inner_type }, None) if **inner_type == Type::String => {
             format!("unsafe {{ crate::Abi::optional_str(self.{name}) }}?")

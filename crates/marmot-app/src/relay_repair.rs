@@ -21,58 +21,43 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
-use transport_nostr::canonical_relay;
+use cgka_traits::{MemberId, TransportEndpoint};
+use nostr_directory::{AccountRelayListState, AccountRelayListStatus, relay_list_state_from_event};
+use nostr_sdk::prelude::Tag;
+use sha2::{Digest, Sha256};
+use transport_nostr::{RelayEndpointPolicy, canonical_relay};
+use transport_nostr_adapter::{
+    KIND_MARMOT_INBOX_RELAY_LIST, KIND_NIP65_RELAY_LIST, NostrEventPublishRequest,
+};
+use transport_nostr_peeler::NostrTransportEvent;
+
+use crate::relay_health::{
+    CheckSnapshot, ProbeKind, is_persistently_unreachable, observation_is_persistently_unreachable,
+};
+use crate::{
+    AccountRelayHealth, AppError, MarmotApp, PublicIndexerCopy, QuorumCancelledDelivery,
+    RelayHealthFault, RelayHealthRow, RelayHealthState, RelayRole, push_unique_strings,
+};
 
 /// Default minimum number of healthy inbox relays enforced by post-onboarding
 /// repair proposals (matches `SingleInboxRelay` notice below 2).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
 pub(crate) const DEFAULT_INBOX_MIN_HEALTHY: usize = 2;
 
 /// Default target upper bound for inbox (kind 10050) relays.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
 pub(crate) const DEFAULT_INBOX_TARGET_MAX: usize = 4;
 
 /// Default minimum number of healthy NIP-65 (kind 10002) relays.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
 pub(crate) const DEFAULT_NIP65_MIN_HEALTHY: usize = 1;
 
 /// Default target upper bound for NIP-65 (kind 10002) relays.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
 pub(crate) const DEFAULT_NIP65_TARGET_MAX: usize = 8;
 
 /// Hard relay cap enforced across MDK checks and fanout truncation.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
 pub(crate) const HARD_RELAY_CAP: usize = 16;
+
+/// Maximum future clock skew tolerated on a cached relay-list event before
+/// automatic repair defers to manual review (5 minutes).
+const REPAIR_FUTURE_CLOCK_SKEW_SECS: u64 = 5 * 60;
 
 /// Which account-owned Nostr relay list a tag vector belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -247,13 +232,6 @@ pub(crate) fn parse_relay_tags(kind: RelayListKind, tags: &[Vec<String>]) -> Vec
 }
 
 /// Synthesize canonical kind-10050 `"relay"` tags from a list of inbox URLs.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
 pub(crate) fn tags_from_inbox_relays(relays: &[String]) -> Vec<Vec<String>> {
     let mut seen = HashSet::new();
     let mut tags = Vec::new();
@@ -272,13 +250,6 @@ pub(crate) fn tags_from_inbox_relays(relays: &[String]) -> Vec<Vec<String>> {
 
 /// Synthesize canonical kind-10002 `"r"` tags from separate read and write
 /// relay lists, collapsing endpoints present in both into unmarked `"r"` tags.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
 pub(crate) fn tags_from_nip65_relays(
     read_relays: &[String],
     write_relays: &[String],
@@ -353,13 +324,6 @@ impl<R> LosslessTagDiff<R> {
     }
 
     /// Raw resulting tag vectors in order.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-        )
-    )]
     pub(crate) fn resulting_tags(&self) -> Vec<Vec<String>> {
         self.after_tags
             .iter()
@@ -368,13 +332,7 @@ impl<R> LosslessTagDiff<R> {
     }
 
     /// Unknown / non-relay tags preserved verbatim from `before_tags`, in order.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn preserved_unknown_tags(&self) -> Vec<Vec<String>> {
         self.after_tags
             .iter()
@@ -384,13 +342,6 @@ impl<R> LosslessTagDiff<R> {
     }
 
     /// Deduplicated canonical relay endpoints present in `after_tags`, in order.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-        )
-    )]
     pub(crate) fn canonical_endpoints(&self) -> Vec<String> {
         let mut seen = HashSet::new();
         let mut endpoints = Vec::new();
@@ -548,55 +499,88 @@ fn push_unique(values: &mut Vec<String>, value: &str) {
 // Post-onboarding consent-gated repair planner (#4637 Milestone 5)
 // ---------------------------------------------------------------------------
 
-/// Per-relay diagnosis / removal reason, ordered from highest to lowest
-/// removal priority.
+/// Which account-owned relay list(s) a repair proposal evaluates and modifies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RelayRepairScope {
+    /// Evaluate and propose repairs for both Inbox (kind 10050) and NIP-65
+    /// (kind 10002) relay lists.
+    All,
+    /// Evaluate and propose repairs for the Inbox (kind 10050) list only.
+    InboxOnly,
+    /// Evaluate and propose repairs for the NIP-65 (kind 10002) list only.
+    Nip65Only,
+}
+
+/// Whether a computed relay repair proposal can be applied automatically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RelayRepairMode {
+    /// Safe concrete edits are ready for explicit user confirmation via
+    /// `apply_relay_repair`.
+    Applicable,
+    /// Evaluated lists in scope need no automatic changes.
+    NoChanges,
+    /// Malformed/truncated tags or insufficient repair-eligible defaults
+    /// prevent safe automatic repair; direct the user to edit relays manually.
+    ManualReview,
+}
+
+/// Whether a lossless tag diff entry retains, removes, or adds a tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RelayRepairTagDisposition {
+    Retained,
+    Removed,
+    Added,
+}
+
+impl From<RelayTagDisposition> for RelayRepairTagDisposition {
+    fn from(value: RelayTagDisposition) -> Self {
+        match value {
+            RelayTagDisposition::Retained => Self::Retained,
+            RelayTagDisposition::Removed => Self::Removed,
+            RelayTagDisposition::Added => Self::Added,
+        }
+    }
+}
+
+/// Per-relay diagnosis / repair reason, ordered from highest to lowest removal
+/// priority, followed by additive redundancy restoration.
 ///
-/// Strict priority tiers:
+/// Strict removal priority tiers:
 /// 1. Policy-refused (`Retired`, `Invalid`, `Unsafe`)
-/// 2. Explicitly `Failing`
-/// 3. Persistently `Unreachable` (>= 12h)
+/// 2. Check-confirmed `Failing` (inbox only)
+/// 3. `PersistentlyUnreachable` (>= 12h, >= 2 corroborated checks)
 /// 4. `EventLimitTooSmall` (< 128 KiB)
 /// 5. `RestrictsSenders` (NIP-11 `auth_required` / `payment_required` / `restricted_writes`)
-/// 6. `HighPow`
+/// 6. `RequiresHighPow` (> 22 bits)
 /// 7. `ExcessCount`
+/// 8. `RestoresMinimumRedundancy` (added deployment default)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
-pub(crate) enum RelayRepairReason {
+pub enum RelayRepairReason {
     Retired,
     Invalid,
     Unsafe,
     Failing,
-    Unreachable,
+    PersistentlyUnreachable,
     EventLimitTooSmall,
     RestrictsSenders,
-    HighPow,
+    RequiresHighPow,
     ExcessCount,
+    RestoresMinimumRedundancy,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
 impl RelayRepairReason {
-    /// Strict priority tier (1 = highest urgency, 7 = excess count trim).
+    /// Strict priority tier (1 = highest removal urgency, 7 = excess trim, 8 = additive backfill).
+    #[cfg(test)]
     pub(crate) fn priority_tier(self) -> u8 {
         match self {
             Self::Retired | Self::Invalid | Self::Unsafe => 1,
             Self::Failing => 2,
-            Self::Unreachable => 3,
+            Self::PersistentlyUnreachable => 3,
             Self::EventLimitTooSmall => 4,
             Self::RestrictsSenders => 5,
-            Self::HighPow => 6,
+            Self::RequiresHighPow => 6,
             Self::ExcessCount => 7,
+            Self::RestoresMinimumRedundancy => 8,
         }
     }
 
@@ -606,21 +590,156 @@ impl RelayRepairReason {
     }
 
     /// Whether this reason is a per-relay health/policy fault (tiers 1..=6),
-    /// as opposed to a list-level count trim (`ExcessCount`).
+    /// as opposed to a list-level count trim (`ExcessCount`) or additive backfill.
     pub(crate) fn is_health_fault(self) -> bool {
-        !matches!(self, Self::ExcessCount)
+        !matches!(self, Self::ExcessCount | Self::RestoresMinimumRedundancy)
+    }
+}
+
+/// One exact tag entry in a per-list lossless repair diff.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RelayRepairTagChange {
+    pub disposition: RelayRepairTagDisposition,
+    /// Canonical relay URL when this tag declares a relay route; `None` for
+    /// preserved unknown / non-relay tags.
+    pub url: Option<String>,
+    /// Raw Nostr tag fields in exact event order, preserved losslessly.
+    pub raw_fields: Vec<String>,
+    /// Relay roles declared by this tag (ordered Inbox, Write, Read; empty for
+    /// preserved unknown tags).
+    pub roles: Vec<RelayRole>,
+    /// Why this tag is removed or added; `None` for retained tags.
+    pub reason: Option<RelayRepairReason>,
+}
+
+impl fmt::Debug for RelayRepairTagChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayRepairTagChange")
+            .field("disposition", &self.disposition)
+            .field("has_url", &self.url.is_some())
+            .field("raw_field_count", &self.raw_fields.len())
+            .field("roles", &self.roles)
+            .field("reason", &self.reason)
+            .finish()
+    }
+}
+
+/// One deduplicated relay entry in a repair proposal's summary lists
+/// (`adding`, `removing`, `retaining`) for direct host confirmation-sheet rendering.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RelayRepairEntry {
+    /// Canonical relay URL (or trimmed raw endpoint if unparseable).
+    pub url: String,
+    /// Relay roles affected by this entry (ordered Inbox, Write, Read).
+    pub roles: Vec<RelayRole>,
+    /// Why this relay is removed or added; `None` for retained entries.
+    pub reason: Option<RelayRepairReason>,
+}
+
+impl fmt::Debug for RelayRepairEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayRepairEntry")
+            .field("url", &"<redacted>")
+            .field("roles", &self.roles)
+            .field("reason", &self.reason)
+            .finish()
+    }
+}
+
+/// Consent-gated relay-list repair proposal computed purely from local cached
+/// relay lists, dial policy, persisted health checks, and deployment defaults.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RelayRepairProposal {
+    pub scope: RelayRepairScope,
+    pub mode: RelayRepairMode,
+    /// Deterministic SHA-256 hex digest over scope, mode, staleness guards, and
+    /// exact resulting tag lists and content.
+    pub proposal_id: String,
+    /// Cached kind-10050 event id when inbox is in scope and known.
+    pub base_inbox_event_id: Option<String>,
+    /// Cached kind-10002 event id when NIP-65 is in scope and known.
+    pub base_nip65_event_id: Option<String>,
+    /// Cached kind-10050 `created_at` when inbox is in scope and known.
+    pub base_inbox_created_at: Option<u64>,
+    /// Cached kind-10002 `created_at` when NIP-65 is in scope and known.
+    pub base_nip65_created_at: Option<u64>,
+    /// Per-tag lossless diff for kind 10050 (empty when out of scope or unknown).
+    pub inbox_changes: Vec<RelayRepairTagChange>,
+    /// Per-tag lossless diff for kind 10002 (empty when out of scope or unknown).
+    pub nip65_changes: Vec<RelayRepairTagChange>,
+    /// Direct summary of relays being added.
+    pub adding: Vec<RelayRepairEntry>,
+    /// Direct summary of relays being removed, ranked worst-first.
+    pub removing: Vec<RelayRepairEntry>,
+    /// Direct summary of relays being retained.
+    pub retaining: Vec<RelayRepairEntry>,
+}
+
+impl fmt::Debug for RelayRepairProposal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayRepairProposal")
+            .field("scope", &self.scope)
+            .field("mode", &self.mode)
+            .field("proposal_id", &self.proposal_id)
+            .field(
+                "has_base_inbox_event_id",
+                &self.base_inbox_event_id.is_some(),
+            )
+            .field(
+                "has_base_nip65_event_id",
+                &self.base_nip65_event_id.is_some(),
+            )
+            .field("base_inbox_created_at", &self.base_inbox_created_at)
+            .field("base_nip65_created_at", &self.base_nip65_created_at)
+            .field("inbox_change_count", &self.inbox_changes.len())
+            .field("nip65_change_count", &self.nip65_changes.len())
+            .field("adding_count", &self.adding.len())
+            .field("removing_count", &self.removing.len())
+            .field("retaining_count", &self.retaining.len())
+            .finish()
+    }
+}
+
+/// Outcome of `apply_relay_repair`, reporting per-list publication truth and
+/// updated account relay health without claiming unconfirmed work.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RelayRepairApplyOutcome {
+    /// Whether a kind-10050 inbox relay list event was acknowledged by at least
+    /// one relay and committed to the local directory cache.
+    pub inbox_published: bool,
+    /// Whether a kind-10002 NIP-65 relay list event was acknowledged by at least
+    /// one relay and committed to the local directory cache.
+    pub nip65_published: bool,
+    /// Signed kind-10050 event id when `inbox_published` is true.
+    pub inbox_event_id: Option<String>,
+    /// Signed kind-10002 event id when `nip65_published` is true.
+    pub nip65_event_id: Option<String>,
+    /// Privacy-safe error code if the inbox publish failed while the sibling
+    /// NIP-65 publish succeeded.
+    pub inbox_error: Option<String>,
+    /// Privacy-safe error code if the NIP-65 publish failed while the sibling
+    /// inbox publish succeeded.
+    pub nip65_error: Option<String>,
+    /// Updated account relay health after applying the confirmed edit(s).
+    pub health: AccountRelayHealth,
+}
+
+impl fmt::Debug for RelayRepairApplyOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayRepairApplyOutcome")
+            .field("inbox_published", &self.inbox_published)
+            .field("nip65_published", &self.nip65_published)
+            .field("has_inbox_event_id", &self.inbox_event_id.is_some())
+            .field("has_nip65_event_id", &self.nip65_event_id.is_some())
+            .field("inbox_error", &self.inbox_error)
+            .field("nip65_error", &self.nip65_error)
+            .field("health", &self.health)
+            .finish()
     }
 }
 
 /// Target count bounds for post-onboarding repair planning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
 pub(crate) struct RelayRepairBounds {
     /// Minimum usable relays to preserve or backfill using deployment defaults.
     pub(crate) min_healthy: usize,
@@ -630,13 +749,6 @@ pub(crate) struct RelayRepairBounds {
     pub(crate) hard_cap: usize,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
 impl RelayRepairBounds {
     pub(crate) fn inbox_default() -> Self {
         Self {
@@ -672,13 +784,6 @@ impl RelayRepairBounds {
 
 /// Inputs to the pure post-onboarding relay-list repair planner.
 #[derive(Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
 pub(crate) struct RelayRepairInput {
     pub(crate) list_kind: RelayListKind,
     /// Raw signed/cached event tags, preserving unknown tags and exact order.
@@ -687,19 +792,20 @@ pub(crate) struct RelayRepairInput {
     /// planning; multiple faults on the same relay resolve to the highest-priority
     /// reason).
     pub(crate) diagnoses: BTreeMap<String, Vec<RelayRepairReason>>,
+    /// Optional intra-tier tie-breaker score per canonical endpoint (lower sorts
+    /// first for removal: e.g. PaymentRequired < Restricted < AuthenticationRequired,
+    /// or `unhealthy_since_unix` ascending for longest outage first).
+    pub(crate) fault_tiebreakers: BTreeMap<String, u64>,
+    /// Optional set of canonical endpoints confirmed `Healthy` by a check (used
+    /// during excess-count trimming so `Suspected`/`Unchecked` relays trim before
+    /// confirmed `Healthy` ones).
+    pub(crate) confirmed_healthy: BTreeSet<String>,
     /// Count floor, target maximum, and hard cap.
     pub(crate) bounds: RelayRepairBounds,
     /// Deployment default relays (already dial-policy-safe), in preference order.
     pub(crate) default_relays: Vec<String>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
 impl RelayRepairInput {
     pub(crate) fn from_signed_tags(
         list_kind: RelayListKind,
@@ -710,11 +816,14 @@ impl RelayRepairInput {
             list_kind,
             tags,
             diagnoses: BTreeMap::new(),
+            fault_tiebreakers: BTreeMap::new(),
+            confirmed_healthy: BTreeSet::new(),
             bounds: RelayRepairBounds::for_kind(list_kind),
             default_relays,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn from_inbox_relays(relays: &[String], default_relays: Vec<String>) -> Self {
         Self::from_signed_tags(
             RelayListKind::Inbox,
@@ -723,6 +832,7 @@ impl RelayRepairInput {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn from_nip65_relays(
         read_relays: &[String],
         write_relays: &[String],
@@ -735,11 +845,13 @@ impl RelayRepairInput {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn with_bounds(mut self, bounds: RelayRepairBounds) -> Self {
         self.bounds = bounds;
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_diagnosis(
         mut self,
         endpoint: impl Into<String>,
@@ -767,13 +879,6 @@ impl fmt::Debug for RelayRepairInput {
 
 /// One relay nominated for removal, paired with its winning fault reason.
 #[derive(Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
 pub(crate) struct RelayRemoval {
     pub(crate) endpoint: String,
     pub(crate) reason: RelayRepairReason,
@@ -794,13 +899,6 @@ impl fmt::Debug for RelayRemoval {
 /// target an already-retained default endpoint so the missing role is covered
 /// without adding a duplicate relay endpoint or discarding the original tag.
 #[derive(Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
 pub(crate) struct RelayAddition {
     pub(crate) endpoint: String,
     pub(crate) capability: RelayCapability,
@@ -815,16 +913,9 @@ impl fmt::Debug for RelayAddition {
     }
 }
 
-/// Pure, inspectable, consent-gated relay-list repair proposal.
+/// Pure, inspectable single-list repair plan returned by [`plan_relay_repair`].
 #[derive(Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
-pub(crate) struct RelayRepairProposal {
+pub(crate) struct ListRepairPlan {
     pub(crate) list_kind: RelayListKind,
     /// Relays selected for removal, sorted in strict priority order (worst first).
     pub(crate) relays_to_remove: Vec<RelayRemoval>,
@@ -835,52 +926,36 @@ pub(crate) struct RelayRepairProposal {
     /// Deduplicated canonical relay endpoints present in `resulting_tags`.
     pub(crate) resulting_endpoints: Vec<String>,
     /// Unknown / non-relay tags preserved verbatim from the input, in order.
+    #[cfg(test)]
     pub(crate) preserved_unknown_tags: Vec<Vec<String>>,
     /// Per-tag lossless diff entries (`Retained`, `Removed`, `Added`).
     pub(crate) tag_changes: Vec<RelayTagChange<RelayRepairReason>>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
-impl RelayRepairProposal {
+impl ListRepairPlan {
     pub(crate) fn has_changes(&self) -> bool {
         !self.relays_to_remove.is_empty() || !self.relays_to_add.is_empty()
     }
 
+    #[cfg(test)]
     pub(crate) fn is_no_op(&self) -> bool {
         !self.has_changes()
     }
 }
 
-impl fmt::Debug for RelayRepairProposal {
+impl fmt::Debug for ListRepairPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RelayRepairProposal")
+        f.debug_struct("ListRepairPlan")
             .field("list_kind", &self.list_kind)
             .field("relays_to_remove", &self.relays_to_remove)
             .field("relays_to_add", &self.relays_to_add)
             .field("resulting_tag_count", &self.resulting_tags.len())
             .field("resulting_endpoint_count", &self.resulting_endpoints.len())
-            .field(
-                "preserved_unknown_tag_count",
-                &self.preserved_unknown_tags.len(),
-            )
             .field("tag_change_count", &self.tag_changes.len())
             .finish()
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
 #[derive(Clone)]
 struct EndpointSummary {
     canonical_url: String,
@@ -888,6 +963,8 @@ struct EndpointSummary {
     has_read: bool,
     has_write: bool,
     health_fault: Option<RelayRepairReason>,
+    fault_tiebreak: u64,
+    confirmed_healthy: bool,
     flagged_excess: bool,
     is_default: bool,
 }
@@ -898,12 +975,12 @@ struct EndpointSummary {
 /// - Ranks removal candidates in strict priority order:
 ///   1. Policy-refused (`Retired`, `Invalid`, `Unsafe`)
 ///   2. `Failing`
-///   3. Persistently `Unreachable` (>= 12h)
+///   3. `PersistentlyUnreachable` (>= 12h)
 ///   4. `EventLimitTooSmall` (< 128 KiB)
 ///   5. `RestrictsSenders`
-///   6. `HighPow`
-///   7. `ExcessCount` (preserving deployment defaults and earlier-declared
-///      healthy relays deterministically)
+///   6. `RequiresHighPow`
+///   7. `ExcessCount` (`Suspected`/`Unchecked` before confirmed `Healthy`,
+///      breaking ties by reverse lexicographical canonical URL)
 /// - Enforces the configured minimum healthy floor (default >= 2 for inbox) by
 ///   proposing deployment default additions in the same atomic proposal.
 /// - Never proposes an empty resulting list from a non-empty input: when no
@@ -911,14 +988,7 @@ struct EndpointSummary {
 ///   non-policy-refused relay (or returns a no-op if every entry is
 ///   policy-refused).
 /// - Preserves unknown/foreign tags and original tag order losslessly.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
-pub(crate) fn plan_relay_repair(input: &RelayRepairInput) -> RelayRepairProposal {
+pub(crate) fn plan_relay_repair(input: &RelayRepairInput) -> ListRepairPlan {
     let before_tags = parse_relay_tags(input.list_kind, &input.tags);
     let effective_max = input.bounds.effective_max();
     if effective_max == 0 {
@@ -985,6 +1055,12 @@ pub(crate) fn plan_relay_repair(input: &RelayRepairInput) -> RelayRepairProposal
             .entry(key.clone())
             .or_insert_with(|| EndpointSummary {
                 health_fault: normalized_faults.get(&key).copied(),
+                fault_tiebreak: input
+                    .fault_tiebreakers
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(u64::MAX),
+                confirmed_healthy: input.confirmed_healthy.contains(&key),
                 flagged_excess: flagged_excess.contains(&key),
                 is_default: default_set.contains(&key),
                 canonical_url: key,
@@ -1273,70 +1349,1113 @@ pub(crate) fn plan_relay_repair(input: &RelayRepairInput) -> RelayRepairProposal
     proposal_from_diff(input.list_kind, relays_to_remove, relays_to_add, diff)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
 fn removal_rank(
     entry: &EndpointSummary,
     reason: RelayRepairReason,
-) -> (RelayRepairReason, Reverse<bool>, bool, Reverse<usize>, &str) {
+) -> (
+    RelayRepairReason,
+    u64,
+    Reverse<bool>,
+    bool,
+    bool,
+    Reverse<usize>,
+    &str,
+) {
     (
         reason,
+        entry.fault_tiebreak,
         // For ExcessCount, explicitly flagged entries trim first; for tiers
         // 1..=6 this is secondary to `reason`.
         Reverse(entry.flagged_excess && reason == RelayRepairReason::ExcessCount),
         // Non-defaults are removed before deployment defaults.
         entry.is_default,
+        // For ExcessCount, unchecked/suspected trim before confirmed healthy.
+        entry.confirmed_healthy && reason == RelayRepairReason::ExcessCount,
         // Later-declared relays are removed before earlier-declared relays.
         Reverse(entry.first_index),
         entry.canonical_url.as_str(),
     )
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
-fn excess_trim_rank(entry: &EndpointSummary) -> (Reverse<bool>, bool, Reverse<usize>, &str) {
+fn excess_trim_rank(entry: &EndpointSummary) -> (Reverse<bool>, bool, Reverse<&str>) {
     (
         Reverse(entry.flagged_excess),
-        entry.is_default,
-        Reverse(entry.first_index),
-        entry.canonical_url.as_str(),
+        // Per account-relay-health.md §6: Suspected/Unchecked trim before
+        // confirmed Healthy, with reverse lexicographical URL tie-breaking.
+        entry.confirmed_healthy,
+        Reverse(entry.canonical_url.as_str()),
     )
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "post-onboarding repair planner wired in #4637 Milestone 5 follow-up"
-    )
-)]
 fn proposal_from_diff(
     list_kind: RelayListKind,
     relays_to_remove: Vec<RelayRemoval>,
     relays_to_add: Vec<RelayAddition>,
     diff: LosslessTagDiff<RelayRepairReason>,
-) -> RelayRepairProposal {
+) -> ListRepairPlan {
     let resulting_tags = diff.resulting_tags();
     let resulting_endpoints = diff.canonical_endpoints();
+    #[cfg(test)]
     let preserved_unknown_tags = diff.preserved_unknown_tags();
-    RelayRepairProposal {
+    ListRepairPlan {
         list_kind,
         relays_to_remove,
         relays_to_add,
         resulting_tags,
         resulting_endpoints,
+        #[cfg(test)]
         preserved_unknown_tags,
         tag_changes: diff.changes,
+    }
+}
+
+/// Exact unsigned event payload planned for one modified relay list.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PlannedListEvent {
+    pub(crate) kind: u64,
+    pub(crate) tags: Vec<Vec<String>>,
+    pub(crate) content: String,
+    pub(crate) resulting_endpoints: Vec<String>,
+}
+
+/// Complete local repair plan combining the host-facing [`RelayRepairProposal`]
+/// with the exact unsigned tag/content payload(s) to sign on confirmation.
+pub(crate) struct PlannedAccountRelayRepair {
+    pub(crate) proposal: RelayRepairProposal,
+    pub(crate) inbox_event: Option<PlannedListEvent>,
+    pub(crate) nip65_event: Option<PlannedListEvent>,
+}
+
+enum SingleListOutcome {
+    OutOfScope,
+    Unknown,
+    ManualReview {
+        retained_changes: Vec<RelayRepairTagChange>,
+    },
+    Planned {
+        plan: Box<ListRepairPlan>,
+        content: String,
+    },
+}
+
+fn list_is_known(state: &AccountRelayListState) -> bool {
+    state.created_at > 0
+        || !state.relays.is_empty()
+        || !state.read_relays.is_empty()
+        || !state.write_relays.is_empty()
+        || state.event_id.is_some()
+        || state.raw_tags.as_ref().is_some_and(|tags| !tags.is_empty())
+        || state.raw_event_truncated
+}
+
+fn raw_tags_for_list(state: &AccountRelayListState) -> Option<Vec<Vec<String>>> {
+    if state.raw_event_truncated {
+        return None;
+    }
+    // Never synthesize tags from parsed URLs when raw event metadata is absent
+    // (for example, pre-upgrade cache rows): doing so would silently discard
+    // unknown tags, markers, and non-empty `content`. Require ManualReview
+    // until a fresh event fetch populates `raw_tags`.
+    let tags = state.raw_tags.as_ref()?;
+    if tags
+        .iter()
+        .any(|fields| fields.is_empty() || Tag::parse(fields.clone()).is_err())
+    {
+        return None;
+    }
+    Some(tags.clone())
+}
+
+fn roles_for_tag(role: RelayTagRole) -> Vec<RelayRole> {
+    match role {
+        RelayTagRole::Inbox => vec![RelayRole::Inbox],
+        RelayTagRole::Unmarked => vec![RelayRole::Write, RelayRole::Read],
+        RelayTagRole::Write => vec![RelayRole::Write],
+        RelayTagRole::Read => vec![RelayRole::Read],
+        RelayTagRole::Other => Vec::new(),
+    }
+}
+
+fn public_tag_change(change: RelayTagChange<RelayRepairReason>) -> RelayRepairTagChange {
+    let disposition = RelayRepairTagDisposition::from(change.disposition);
+    let url = change.tag.canonical_endpoint();
+    let roles = roles_for_tag(change.tag.role);
+    let reason = match disposition {
+        RelayRepairTagDisposition::Retained => None,
+        RelayRepairTagDisposition::Removed => change.removal_reason,
+        RelayRepairTagDisposition::Added => Some(RelayRepairReason::RestoresMinimumRedundancy),
+    };
+    RelayRepairTagChange {
+        disposition,
+        url,
+        raw_fields: change.tag.fields,
+        roles,
+        reason,
+    }
+}
+
+fn retain_all_changes(
+    kind: RelayListKind,
+    state: &AccountRelayListState,
+) -> Vec<RelayRepairTagChange> {
+    let raw = state.raw_tags.clone().unwrap_or_else(|| match kind {
+        RelayListKind::Inbox => tags_from_inbox_relays(&state.relays),
+        RelayListKind::Nip65 => {
+            if state.read_relays.is_empty() && state.write_relays.is_empty() {
+                tags_from_nip65_relays(&state.relays, &state.relays)
+            } else {
+                tags_from_nip65_relays(&state.read_relays, &state.write_relays)
+            }
+        }
+    });
+    LosslessTagDiff::<RelayRepairReason>::retain_all(parse_relay_tags(kind, &raw))
+        .changes
+        .into_iter()
+        .map(public_tag_change)
+        .collect()
+}
+
+/// Derive per-relay repair fault diagnoses and intra-tier tie-breaker for
+/// `list_kind` from an [`AccountRelayHealth`] row.
+///
+/// Structured so future NIP-11 capability fields on [`RelayHealthRow`] plug
+/// directly into `EventLimitTooSmall`, `RestrictsSenders` (inbox only), and
+/// `RequiresHighPow` without changing the planner or ranking contract.
+fn diagnose_row_for_list(
+    row: &RelayHealthRow,
+    list_kind: RelayListKind,
+    now_unix: u64,
+) -> (Vec<RelayRepairReason>, Option<u64>) {
+    let mut reasons = Vec::new();
+    let mut tiebreak = None;
+
+    match row.state {
+        RelayHealthState::NotAllowed => {
+            let reason = match row.fault {
+                Some(RelayHealthFault::Retired) => RelayRepairReason::Retired,
+                Some(RelayHealthFault::Invalid) => RelayRepairReason::Invalid,
+                Some(RelayHealthFault::Unsafe) | None => RelayRepairReason::Unsafe,
+                Some(_) => RelayRepairReason::Unsafe,
+            };
+            reasons.push(reason);
+        }
+        RelayHealthState::Failing if list_kind == RelayListKind::Inbox => {
+            reasons.push(RelayRepairReason::Failing);
+            // PaymentRequired < Restricted < AuthenticationRequired per §6.
+            tiebreak = Some(match row.fault {
+                Some(RelayHealthFault::PaymentRequired) => 0,
+                Some(RelayHealthFault::Restricted) => 1,
+                Some(RelayHealthFault::AuthenticationRequired) => 2,
+                _ => 3,
+            });
+        }
+        RelayHealthState::Suspected if is_persistently_unreachable(row, now_unix) => {
+            reasons.push(RelayRepairReason::PersistentlyUnreachable);
+            // Longest unhealthy duration first -> smallest `unhealthy_since_unix` first.
+            tiebreak = row.unhealthy_since_unix;
+        }
+        RelayHealthState::Unchecked
+        | RelayHealthState::Healthy
+        | RelayHealthState::Suspected
+        | RelayHealthState::Failing => {}
+    }
+
+    (reasons, tiebreak)
+}
+
+fn default_is_eligible(
+    canonical_url: &str,
+    list_kind: RelayListKind,
+    checks: &CheckSnapshot,
+    health: &AccountRelayHealth,
+    now_unix: u64,
+) -> bool {
+    if let Some(row) = health.rows.iter().find(|row| row.url == canonical_url) {
+        let (reasons, _) = diagnose_row_for_list(row, list_kind, now_unix);
+        if reasons.iter().any(|reason| reason.is_health_fault()) {
+            return false;
+        }
+    }
+    for probe_kind in [ProbeKind::Inbox, ProbeKind::Nip65] {
+        if let Some(obs) = checks.results.get(&(canonical_url.to_owned(), probe_kind)) {
+            if list_kind == RelayListKind::Inbox
+                && probe_kind == ProbeKind::Inbox
+                && obs.state == RelayHealthState::Failing
+            {
+                return false;
+            }
+            if observation_is_persistently_unreachable(obs, now_unix) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn build_list_input(
+    list_kind: RelayListKind,
+    raw_tags: Vec<Vec<String>>,
+    health: &AccountRelayHealth,
+    checks: &CheckSnapshot,
+    allowed_defaults: &[String],
+    now_unix: u64,
+) -> (RelayRepairInput, HashSet<String>) {
+    let eligible_defaults: Vec<String> = allowed_defaults
+        .iter()
+        .map(|url| canonical_relay_key(url))
+        .filter(|url| default_is_eligible(url, list_kind, checks, health, now_unix))
+        .collect();
+    let mut input = RelayRepairInput::from_signed_tags(list_kind, raw_tags, eligible_defaults);
+    let mut fault_keys = HashSet::new();
+    for row in &health.rows {
+        let applies = match list_kind {
+            RelayListKind::Inbox => row.roles.contains(&RelayRole::Inbox),
+            RelayListKind::Nip65 => {
+                row.roles.contains(&RelayRole::Write) || row.roles.contains(&RelayRole::Read)
+            }
+        };
+        if !applies {
+            continue;
+        }
+        let key = canonical_relay_key(&row.url);
+        let (reasons, tiebreak) = diagnose_row_for_list(row, list_kind, now_unix);
+        if !reasons.is_empty() {
+            if reasons.iter().any(|reason| reason.is_health_fault()) {
+                fault_keys.insert(key.clone());
+            }
+            input
+                .diagnoses
+                .entry(key.clone())
+                .or_default()
+                .extend(reasons);
+            if let Some(score) = tiebreak {
+                input.fault_tiebreakers.insert(key.clone(), score);
+            }
+        }
+        if row.state == RelayHealthState::Healthy {
+            input.confirmed_healthy.insert(key);
+        }
+    }
+    (input, fault_keys)
+}
+
+fn merge_role(roles: &mut Vec<RelayRole>, role: RelayRole) {
+    if !roles.contains(&role) {
+        roles.push(role);
+        roles.sort();
+    }
+}
+
+fn aggregate_summaries(
+    inbox_changes: &[RelayRepairTagChange],
+    nip65_changes: &[RelayRepairTagChange],
+) -> (
+    Vec<RelayRepairEntry>,
+    Vec<RelayRepairEntry>,
+    Vec<RelayRepairEntry>,
+) {
+    let mut adding_order: Vec<String> = Vec::new();
+    let mut adding_map: HashMap<String, RelayRepairEntry> = HashMap::new();
+    let mut removing_map: BTreeMap<String, RelayRepairEntry> = BTreeMap::new();
+    let mut retaining_map: BTreeMap<String, RelayRepairEntry> = BTreeMap::new();
+
+    for change in inbox_changes.iter().chain(nip65_changes) {
+        let Some(url) = change.url.as_ref() else {
+            continue;
+        };
+        match change.disposition {
+            RelayRepairTagDisposition::Added => {
+                let entry = adding_map.entry(url.clone()).or_insert_with(|| {
+                    adding_order.push(url.clone());
+                    RelayRepairEntry {
+                        url: url.clone(),
+                        roles: Vec::new(),
+                        reason: Some(
+                            change
+                                .reason
+                                .unwrap_or(RelayRepairReason::RestoresMinimumRedundancy),
+                        ),
+                    }
+                });
+                for &role in &change.roles {
+                    merge_role(&mut entry.roles, role);
+                }
+            }
+            RelayRepairTagDisposition::Removed => {
+                let entry = removing_map
+                    .entry(url.clone())
+                    .or_insert_with(|| RelayRepairEntry {
+                        url: url.clone(),
+                        roles: Vec::new(),
+                        reason: change.reason,
+                    });
+                for &role in &change.roles {
+                    merge_role(&mut entry.roles, role);
+                }
+                if let Some(reason) = change.reason
+                    && entry.reason.is_none_or(|existing| reason < existing)
+                {
+                    entry.reason = Some(reason);
+                }
+            }
+            RelayRepairTagDisposition::Retained => {
+                let entry = retaining_map
+                    .entry(url.clone())
+                    .or_insert_with(|| RelayRepairEntry {
+                        url: url.clone(),
+                        roles: Vec::new(),
+                        reason: None,
+                    });
+                for &role in &change.roles {
+                    merge_role(&mut entry.roles, role);
+                }
+            }
+        }
+    }
+
+    let adding = adding_order
+        .into_iter()
+        .filter_map(|url| adding_map.remove(&url))
+        .collect();
+    let mut removing: Vec<RelayRepairEntry> = removing_map.into_values().collect();
+    removing.sort_by(|left, right| {
+        left.reason
+            .cmp(&right.reason)
+            .then_with(|| left.url.cmp(&right.url))
+    });
+    let retaining = retaining_map.into_values().collect();
+    (adding, removing, retaining)
+}
+
+fn hash_opt_str(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(text) => {
+            hasher.update([1u8]);
+            hasher.update((text.len() as u64).to_le_bytes());
+            hasher.update(text.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+fn hash_opt_u64(hasher: &mut Sha256, value: Option<u64>) {
+    match value {
+        Some(number) => {
+            hasher.update([1u8]);
+            hasher.update(number.to_le_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+fn hash_planned_event(hasher: &mut Sha256, event: Option<&PlannedListEvent>) {
+    match event {
+        Some(payload) => {
+            hasher.update([1u8]);
+            hasher.update(payload.kind.to_le_bytes());
+            hasher.update((payload.content.len() as u64).to_le_bytes());
+            hasher.update(payload.content.as_bytes());
+            hasher.update((payload.tags.len() as u64).to_le_bytes());
+            for tag in &payload.tags {
+                hasher.update((tag.len() as u64).to_le_bytes());
+                for field in tag {
+                    hasher.update((field.len() as u64).to_le_bytes());
+                    hasher.update(field.as_bytes());
+                }
+            }
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProposalBaseGuard<'a> {
+    event_id: Option<&'a str>,
+    created_at: Option<u64>,
+}
+
+fn compute_proposal_id(
+    scope: RelayRepairScope,
+    mode: RelayRepairMode,
+    base_inbox: ProposalBaseGuard<'_>,
+    base_nip65: ProposalBaseGuard<'_>,
+    inbox_event: Option<&PlannedListEvent>,
+    nip65_event: Option<&PlannedListEvent>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update([match scope {
+        RelayRepairScope::All => 0u8,
+        RelayRepairScope::InboxOnly => 1u8,
+        RelayRepairScope::Nip65Only => 2u8,
+    }]);
+    hasher.update([match mode {
+        RelayRepairMode::Applicable => 0u8,
+        RelayRepairMode::NoChanges => 1u8,
+        RelayRepairMode::ManualReview => 2u8,
+    }]);
+    hash_opt_str(&mut hasher, base_inbox.event_id);
+    hash_opt_str(&mut hasher, base_nip65.event_id);
+    hash_opt_u64(&mut hasher, base_inbox.created_at);
+    hash_opt_u64(&mut hasher, base_nip65.created_at);
+    hash_planned_event(&mut hasher, inbox_event);
+    hash_planned_event(&mut hasher, nip65_event);
+    hex::encode(hasher.finalize())
+}
+
+/// Pure local planner turning cached relay lists, health projection, persisted
+/// check observations, and dial-policy-allowed deployment defaults into a
+/// concrete [`PlannedAccountRelayRepair`]. Performs zero network I/O and never
+/// signs or mutates state.
+pub(crate) fn plan_account_relay_repair(
+    lists: &AccountRelayListStatus,
+    health: &AccountRelayHealth,
+    checks: &CheckSnapshot,
+    allowed_defaults: &[String],
+    scope: RelayRepairScope,
+    now_unix: u64,
+) -> PlannedAccountRelayRepair {
+    let include_inbox = matches!(scope, RelayRepairScope::All | RelayRepairScope::InboxOnly);
+    let include_nip65 = matches!(scope, RelayRepairScope::All | RelayRepairScope::Nip65Only);
+
+    let inbox_known = list_is_known(&lists.inbox);
+    let nip65_known = list_is_known(&lists.nip65);
+
+    let base_inbox_event_id = (include_inbox && inbox_known)
+        .then(|| lists.inbox.event_id.clone())
+        .flatten();
+    let base_nip65_event_id = (include_nip65 && nip65_known)
+        .then(|| lists.nip65.event_id.clone())
+        .flatten();
+    let base_inbox_created_at = (include_inbox && inbox_known && lists.inbox.created_at > 0)
+        .then_some(lists.inbox.created_at);
+    let base_nip65_created_at = (include_nip65 && nip65_known && lists.nip65.created_at > 0)
+        .then_some(lists.nip65.created_at);
+
+    let max_allowed_created_at = now_unix.saturating_add(REPAIR_FUTURE_CLOCK_SKEW_SECS);
+
+    // 1. Evaluate Inbox (kind 10050) when in scope.
+    let inbox_outcome = if !include_inbox {
+        SingleListOutcome::OutOfScope
+    } else if !inbox_known {
+        SingleListOutcome::Unknown
+    } else if lists.inbox.created_at > max_allowed_created_at {
+        SingleListOutcome::ManualReview {
+            retained_changes: retain_all_changes(RelayListKind::Inbox, &lists.inbox),
+        }
+    } else if let Some(raw_tags) = raw_tags_for_list(&lists.inbox) {
+        let (input, fault_keys) = build_list_input(
+            RelayListKind::Inbox,
+            raw_tags,
+            health,
+            checks,
+            allowed_defaults,
+            now_unix,
+        );
+        let plan = plan_relay_repair(&input);
+        let eligible_after = plan
+            .resulting_endpoints
+            .iter()
+            .filter(|url| !fault_keys.contains(*url))
+            .count();
+        // Enforce the atomic >= 2 repair-eligible inbox relay floor whenever
+        // the inbox list is evaluated (under All or InboxOnly).
+        if eligible_after < DEFAULT_INBOX_MIN_HEALTHY {
+            SingleListOutcome::ManualReview {
+                retained_changes: retain_all_changes(RelayListKind::Inbox, &lists.inbox),
+            }
+        } else {
+            SingleListOutcome::Planned {
+                plan: Box::new(plan),
+                content: lists.inbox.content.clone().unwrap_or_default(),
+            }
+        }
+    } else {
+        SingleListOutcome::ManualReview {
+            retained_changes: retain_all_changes(RelayListKind::Inbox, &lists.inbox),
+        }
+    };
+
+    // 2. Evaluate NIP-65 (kind 10002) when in scope (never blocked on inbox count).
+    let nip65_outcome = if !include_nip65 {
+        SingleListOutcome::OutOfScope
+    } else if !nip65_known {
+        SingleListOutcome::Unknown
+    } else if lists.nip65.created_at > max_allowed_created_at {
+        SingleListOutcome::ManualReview {
+            retained_changes: retain_all_changes(RelayListKind::Nip65, &lists.nip65),
+        }
+    } else if let Some(raw_tags) = raw_tags_for_list(&lists.nip65) {
+        let (mut input, fault_keys) = build_list_input(
+            RelayListKind::Nip65,
+            raw_tags,
+            health,
+            checks,
+            allowed_defaults,
+            now_unix,
+        );
+        let mut plan = plan_relay_repair(&input);
+
+        // Under Scope::All, keep the combined unique relay count across inbox
+        // and NIP-65 within the recommended 8-relay target when possible by
+        // flagging every original NIP-65 endpoint as excess unless it is both
+        // shared with the planned inbox list and kept by the first pass.
+        // Flagging all other original candidates prevents pass 2 from
+        // un-flagging and restoring relays that pass 1 already trimmed.
+        if scope == RelayRepairScope::All
+            && let SingleListOutcome::Planned {
+                plan: inbox_plan, ..
+            } = &inbox_outcome
+        {
+            let inbox_set: HashSet<&str> = inbox_plan
+                .resulting_endpoints
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let first_pass_set: HashSet<&str> = plan
+                .resulting_endpoints
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let mut union_set: HashSet<&str> = inbox_set.clone();
+            for url in &plan.resulting_endpoints {
+                union_set.insert(url.as_str());
+            }
+            if union_set.len() > DEFAULT_NIP65_TARGET_MAX {
+                let overflow = union_set.len() - DEFAULT_NIP65_TARGET_MAX;
+                let desired_nip65_max = plan
+                    .resulting_endpoints
+                    .len()
+                    .saturating_sub(overflow)
+                    .max(DEFAULT_NIP65_MIN_HEALTHY);
+                let original_endpoints: Vec<String> =
+                    parse_relay_tags(RelayListKind::Nip65, &input.tags)
+                        .into_iter()
+                        .filter_map(|tag| tag.canonical_endpoint())
+                        .collect();
+                for url in original_endpoints {
+                    if !(inbox_set.contains(url.as_str()) && first_pass_set.contains(url.as_str()))
+                    {
+                        input
+                            .diagnoses
+                            .entry(url)
+                            .or_default()
+                            .push(RelayRepairReason::ExcessCount);
+                    }
+                }
+                input.bounds.target_max = desired_nip65_max;
+                plan = plan_relay_repair(&input);
+            }
+        }
+
+        let eligible_after = plan
+            .resulting_endpoints
+            .iter()
+            .filter(|url| !fault_keys.contains(*url))
+            .count();
+        let has_remaining_fault = eligible_after < plan.resulting_endpoints.len();
+        if eligible_after == 0 || has_remaining_fault {
+            SingleListOutcome::ManualReview {
+                retained_changes: retain_all_changes(RelayListKind::Nip65, &lists.nip65),
+            }
+        } else {
+            SingleListOutcome::Planned {
+                plan: Box::new(plan),
+                content: lists.nip65.content.clone().unwrap_or_default(),
+            }
+        }
+    } else {
+        SingleListOutcome::ManualReview {
+            retained_changes: retain_all_changes(RelayListKind::Nip65, &lists.nip65),
+        }
+    };
+
+    let any_manual_review = matches!(inbox_outcome, SingleListOutcome::ManualReview { .. })
+        || matches!(nip65_outcome, SingleListOutcome::ManualReview { .. });
+
+    if any_manual_review {
+        let inbox_changes = match inbox_outcome {
+            SingleListOutcome::ManualReview { retained_changes } => retained_changes,
+            SingleListOutcome::Planned { .. } => {
+                retain_all_changes(RelayListKind::Inbox, &lists.inbox)
+            }
+            SingleListOutcome::OutOfScope | SingleListOutcome::Unknown => Vec::new(),
+        };
+        let nip65_changes = match nip65_outcome {
+            SingleListOutcome::ManualReview { retained_changes } => retained_changes,
+            SingleListOutcome::Planned { .. } => {
+                retain_all_changes(RelayListKind::Nip65, &lists.nip65)
+            }
+            SingleListOutcome::OutOfScope | SingleListOutcome::Unknown => Vec::new(),
+        };
+        let (adding, removing, retaining) = aggregate_summaries(&inbox_changes, &nip65_changes);
+        let proposal_id = compute_proposal_id(
+            scope,
+            RelayRepairMode::ManualReview,
+            ProposalBaseGuard {
+                event_id: base_inbox_event_id.as_deref(),
+                created_at: base_inbox_created_at,
+            },
+            ProposalBaseGuard {
+                event_id: base_nip65_event_id.as_deref(),
+                created_at: base_nip65_created_at,
+            },
+            None,
+            None,
+        );
+        return PlannedAccountRelayRepair {
+            proposal: RelayRepairProposal {
+                scope,
+                mode: RelayRepairMode::ManualReview,
+                proposal_id,
+                base_inbox_event_id,
+                base_nip65_event_id,
+                base_inbox_created_at,
+                base_nip65_created_at,
+                inbox_changes,
+                nip65_changes,
+                adding,
+                removing,
+                retaining,
+            },
+            inbox_event: None,
+            nip65_event: None,
+        };
+    }
+
+    let (inbox_changes, inbox_event) = match inbox_outcome {
+        SingleListOutcome::Planned { plan, content } => {
+            let plan = *plan;
+            let has_edits = plan.has_changes();
+            let event = has_edits.then_some(PlannedListEvent {
+                kind: KIND_MARMOT_INBOX_RELAY_LIST,
+                tags: plan.resulting_tags,
+                content,
+                resulting_endpoints: plan.resulting_endpoints,
+            });
+            let changes = plan
+                .tag_changes
+                .into_iter()
+                .map(public_tag_change)
+                .collect();
+            (changes, event)
+        }
+        SingleListOutcome::OutOfScope
+        | SingleListOutcome::Unknown
+        | SingleListOutcome::ManualReview { .. } => (Vec::new(), None),
+    };
+
+    let (nip65_changes, nip65_event) = match nip65_outcome {
+        SingleListOutcome::Planned { plan, content } => {
+            let plan = *plan;
+            let has_edits = plan.has_changes();
+            let event = has_edits.then_some(PlannedListEvent {
+                kind: KIND_NIP65_RELAY_LIST,
+                tags: plan.resulting_tags,
+                content,
+                resulting_endpoints: plan.resulting_endpoints,
+            });
+            let changes = plan
+                .tag_changes
+                .into_iter()
+                .map(public_tag_change)
+                .collect();
+            (changes, event)
+        }
+        SingleListOutcome::OutOfScope
+        | SingleListOutcome::Unknown
+        | SingleListOutcome::ManualReview { .. } => (Vec::new(), None),
+    };
+
+    let mode = if inbox_event.is_some() || nip65_event.is_some() {
+        RelayRepairMode::Applicable
+    } else {
+        RelayRepairMode::NoChanges
+    };
+    let (adding, removing, retaining) = aggregate_summaries(&inbox_changes, &nip65_changes);
+    let proposal_id = compute_proposal_id(
+        scope,
+        mode,
+        ProposalBaseGuard {
+            event_id: base_inbox_event_id.as_deref(),
+            created_at: base_inbox_created_at,
+        },
+        ProposalBaseGuard {
+            event_id: base_nip65_event_id.as_deref(),
+            created_at: base_nip65_created_at,
+        },
+        inbox_event.as_ref(),
+        nip65_event.as_ref(),
+    );
+    PlannedAccountRelayRepair {
+        proposal: RelayRepairProposal {
+            scope,
+            mode,
+            proposal_id,
+            base_inbox_event_id,
+            base_nip65_event_id,
+            base_inbox_created_at,
+            base_nip65_created_at,
+            inbox_changes,
+            nip65_changes,
+            adding,
+            removing,
+            retaining,
+        },
+        inbox_event,
+        nip65_event,
+    }
+}
+
+impl MarmotApp {
+    /// Compute a pure local relay-repair plan for `label` without dialing,
+    /// signing, or mutating any state.
+    pub(crate) fn plan_account_relay_repair(
+        &self,
+        label: &str,
+        scope: RelayRepairScope,
+        checks: &CheckSnapshot,
+    ) -> Result<PlannedAccountRelayRepair, AppError> {
+        let now_unix = crate::unix_now_seconds();
+        let (lists, merged_checks, health) =
+            self.load_relay_health_for_repair(label, checks, now_unix)?;
+        let allowed_defaults: Vec<String> = self
+            .inner
+            .relay_plane
+            .classify_relay_endpoints(self.inner.relay_urls.clone())
+            .into_iter()
+            .filter(|classified| classified.policy == RelayEndpointPolicy::Allowed)
+            .map(|classified| {
+                classified
+                    .normalized_endpoint
+                    .unwrap_or(classified.endpoint)
+            })
+            .collect();
+        Ok(plan_account_relay_repair(
+            &lists,
+            &health,
+            &merged_checks,
+            &allowed_defaults,
+            scope,
+            now_unix,
+        ))
+    }
+
+    /// Revalidate, sign, publish, and commit a user-confirmed relay repair
+    /// proposal for `label`. Returns `(outcome, any_list_published)`.
+    ///
+    /// - Revalidates locally against current cached lists, dial policy, and
+    ///   health before signing; returns [`AppError::StaleRelayRepairProposal`]
+    ///   on any mismatch without signing or publishing.
+    /// - Signs all needed events before publishing any so an external-signer
+    ///   rejection leaves both lists untouched.
+    /// - Commits only list(s) acknowledged by at least one relay and never
+    ///   claims unconfirmed work; returns `Err` when zero lists were confirmed.
+    pub(crate) async fn apply_account_relay_repair(
+        &self,
+        label: &str,
+        proposal: RelayRepairProposal,
+        checks: &CheckSnapshot,
+    ) -> Result<(RelayRepairApplyOutcome, bool), AppError> {
+        if proposal.mode != RelayRepairMode::Applicable {
+            return Err(AppError::StaleRelayRepairProposal);
+        }
+        let account = self.account_home().account(label)?;
+        // Serialize against concurrent native relay-list setters and other
+        // repairs for the same account from validation through local cache
+        // persistence so an in-flight manual list edit cannot be overwritten.
+        let _edit_guard = self
+            .lock_account_relay_list_edit(&account.account_id_hex)
+            .await;
+
+        // 1. Revalidate locally before looking up the signer or signing anything.
+        if self.proposal_superseded_by_acknowledged_head(&account.account_id_hex, &proposal) {
+            return Err(AppError::StaleRelayRepairProposal);
+        }
+        let planned = self.plan_account_relay_repair(label, proposal.scope, checks)?;
+        if planned.proposal.mode != RelayRepairMode::Applicable || planned.proposal != proposal {
+            return Err(AppError::StaleRelayRepairProposal);
+        }
+        if planned.inbox_event.is_none() && planned.nip65_event.is_none() {
+            return Err(AppError::StaleRelayRepairProposal);
+        }
+        let signer = self.account_signer_for_summary(&account)?;
+
+        // 2. Validate publish route and tag parseability BEFORE calling signer.
+        let mut requested_endpoints: Vec<TransportEndpoint> = Vec::new();
+        for event_plan in planned.inbox_event.iter().chain(&planned.nip65_event) {
+            for fields in &event_plan.tags {
+                Tag::parse(fields.clone())
+                    .map_err(|_| AppError::RelayDirectory("malformed relay-list tag".into()))?;
+            }
+            for endpoint in &event_plan.resulting_endpoints {
+                requested_endpoints.push(TransportEndpoint(endpoint.clone()));
+            }
+        }
+        requested_endpoints.extend(self.relay_endpoints());
+        let cached_status = self
+            .directory()
+            .account_relay_list_status_for_account_id(&account.account_id_hex)?;
+        requested_endpoints.extend(
+            cached_status
+                .bootstrap_relays
+                .iter()
+                .cloned()
+                .map(TransportEndpoint),
+        );
+        let raw_route = self.publish_route_including_requested(
+            &account.account_id_hex,
+            requested_endpoints.clone(),
+        );
+        let endpoints =
+            self.retain_safe_discovered_endpoints(raw_route, "relay repair publication");
+        if endpoints.is_empty() {
+            return Err(AppError::NoUsableRelay);
+        }
+
+        // 3. Sign all planned events before publishing any so an external
+        //    signer rejection cannot leave a half-published repair.
+        let account_id = MemberId::new(hex::decode(&account.account_id_hex)?);
+        let nostr_signer = signer.as_nostr_signer();
+        let mut publish_kinds: Vec<u64> = Vec::new();
+        let mut requests: Vec<NostrEventPublishRequest> = Vec::new();
+        for (event_plan, base_created_at) in [
+            (
+                planned.inbox_event.as_ref(),
+                planned.proposal.base_inbox_created_at,
+            ),
+            (
+                planned.nip65_event.as_ref(),
+                planned.proposal.base_nip65_created_at,
+            ),
+        ] {
+            let Some(event_plan) = event_plan else {
+                continue;
+            };
+            // Ensure the replacement event strictly supersedes the cached base
+            // event's `created_at` (for example when another device authored it
+            // with slight forward clock skew within REPAIR_FUTURE_CLOCK_SKEW_SECS)
+            // as well as this device's local monotonic floor.
+            let min_created_at =
+                crate::unix_now_seconds().max(base_created_at.unwrap_or(0).saturating_add(1));
+            let unsigned = NostrTransportEvent::new_unsigned_at(
+                account.account_id_hex.clone(),
+                event_plan.kind,
+                event_plan.tags.clone(),
+                event_plan.content.clone(),
+                min_created_at,
+            );
+            let signed = self
+                .sign_replaceable_identity_event_unadopted(label, nostr_signer.clone(), &unsigned)
+                .await?;
+            publish_kinds.push(event_plan.kind);
+            requests.push(NostrEventPublishRequest {
+                endpoints: endpoints.clone(),
+                event: signed,
+                required_acks: 1,
+            });
+        }
+
+        // 3b. Revalidate locally AFTER signing (external signers such as
+        //     NIP-46/Amber can wait tens of seconds) so a concurrent relay-list
+        //     edit or persisted-health shift during signing aborts before
+        //     publishing.
+        if self.proposal_superseded_by_acknowledged_head(&account.account_id_hex, &proposal) {
+            return Err(AppError::StaleRelayRepairProposal);
+        }
+        let post_sign_plan = self.plan_account_relay_repair(label, proposal.scope, checks)?;
+        if post_sign_plan.proposal.mode != RelayRepairMode::Applicable
+            || post_sign_plan.proposal != proposal
+        {
+            return Err(AppError::StaleRelayRepairProposal);
+        }
+
+        // 3c. Persist signed replacements into any active relay-list
+        //     replication journal under its lock BEFORE publishing so an
+        //     interrupted or post-ack crashed repair never lets maintenance
+        //     resend the superseded pre-repair list (crates/marmot-app/AGENTS.md).
+        let signed_events: Vec<NostrTransportEvent> = requests
+            .iter()
+            .map(|request| request.event.clone())
+            .collect();
+        self.adopt_relay_list_replication_events(label, &signed_events)?;
+
+        // 4. Publish and account per-list confirmation truthfully.
+        let relay_client = self.relay_client_for_account_id(&account.account_id_hex, nostr_signer);
+        let outcomes = relay_client
+            .publish_events_for_account(&account_id, &requests)
+            .await;
+        if outcomes.len() != requests.len() {
+            return Err(AppError::Publish(
+                "relay-repair publication returned incomplete outcomes".into(),
+            ));
+        }
+
+        // Process acknowledged relay outcomes BEFORE touching local directory
+        // storage so a transient local storage read/write error never discards
+        // externally confirmed publications.
+        let mut completion = QuorumCancelledDelivery::new(relay_client.clone(), account_id.clone());
+        let mut status = match self
+            .directory()
+            .account_relay_list_status_for_account_id(&account.account_id_hex)
+        {
+            Ok(fresh_status) => fresh_status,
+            Err(error) => {
+                tracing::warn!(
+                    target: "marmot_app::relay_repair",
+                    method = "apply_account_relay_repair",
+                    error_kind = error.privacy_safe_kind(),
+                    "failed to re-read directory relay lists after publish; falling back to pre-publish snapshot"
+                );
+                cached_status
+            }
+        };
+        let mut confirmed_events: Vec<NostrTransportEvent> = Vec::new();
+        let mut inbox_published = false;
+        let mut nip65_published = false;
+        let mut inbox_event_id = None;
+        let mut nip65_event_id = None;
+        let mut inbox_error: Option<AppError> = None;
+        let mut nip65_error: Option<AppError> = None;
+
+        for ((kind, request), outcome) in publish_kinds.into_iter().zip(requests).zip(outcomes) {
+            match outcome {
+                Ok(publish_outcome) if !publish_outcome.accepted.is_empty() => {
+                    self.record_acknowledged_relay_list_head(&request.event);
+                    completion.add(&request.event, &request.endpoints, &publish_outcome);
+                    if let Some(state) = relay_list_state_from_event(&request.event) {
+                        match kind {
+                            KIND_MARMOT_INBOX_RELAY_LIST => {
+                                status.inbox = state;
+                                inbox_published = true;
+                                inbox_event_id = Some(request.event.id.clone());
+                            }
+                            KIND_NIP65_RELAY_LIST => {
+                                status.nip65 = state;
+                                nip65_published = true;
+                                nip65_event_id = Some(request.event.id.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                    confirmed_events.push(request.event);
+                }
+                Ok(_) => {
+                    let error = AppError::Publish(
+                        "relay acknowledged zero relay-repair list events".to_owned(),
+                    );
+                    if kind == KIND_MARMOT_INBOX_RELAY_LIST {
+                        inbox_error = Some(error);
+                    } else {
+                        nip65_error = Some(error);
+                    }
+                }
+                Err(error) => {
+                    let app_error = AppError::from(error);
+                    if kind == KIND_MARMOT_INBOX_RELAY_LIST {
+                        inbox_error = Some(app_error);
+                    } else {
+                        nip65_error = Some(app_error);
+                    }
+                }
+            }
+        }
+
+        self.spawn_quorum_cancelled_delivery(completion);
+
+        // Rule 4 of multi-step-state-changes.md: zero confirmed publications is
+        // always an error and leaves local directory state untouched.
+        if !inbox_published && !nip65_published {
+            return Err(inbox_error
+                .or(nip65_error)
+                .unwrap_or_else(|| AppError::Publish("relay repair publication failed".into())));
+        }
+
+        push_unique_strings(
+            &mut status.bootstrap_relays,
+            endpoints.iter().map(|endpoint| endpoint.0.clone()),
+        );
+        status.refresh();
+        let cache_persisted = match self
+            .directory()
+            .remember_directory_relay_lists(&account.account_id_hex, &status)
+        {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    target: "marmot_app::relay_repair",
+                    method = "apply_account_relay_repair",
+                    error_kind = error.privacy_safe_kind(),
+                    "failed to persist repaired relay lists after relay acknowledgement"
+                );
+                false
+            }
+        };
+        drop(_edit_guard);
+
+        let declared_relays: Vec<TransportEndpoint> = status
+            .inbox
+            .relays
+            .iter()
+            .chain(&status.nip65.read_relays)
+            .chain(&status.nip65.write_relays)
+            .cloned()
+            .map(TransportEndpoint)
+            .collect();
+        let indexer_relays: Vec<TransportEndpoint> = self
+            .inner
+            .config
+            .deployment
+            .discovery_indexer_relays
+            .iter()
+            .cloned()
+            .map(TransportEndpoint)
+            .collect();
+        let indexer_endpoints = self.public_indexer_publish_endpoints(
+            &indexer_relays,
+            &endpoints,
+            &requested_endpoints,
+            &declared_relays,
+        );
+        if let Some(copy) = PublicIndexerCopy::new(
+            relay_client,
+            account_id,
+            confirmed_events,
+            indexer_endpoints,
+        ) {
+            self.spawn_public_indexer_copy(copy);
+        }
+
+        let health = if cache_persisted {
+            match self.account_relay_health(label, checks) {
+                Ok(health) => health,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "marmot_app::relay_repair",
+                        method = "apply_account_relay_repair",
+                        error_kind = error.privacy_safe_kind(),
+                        "failed to reload account relay health after publish; projecting from confirmed status"
+                    );
+                    self.evaluate_account_relay_health_from_status(label, &status, checks)
+                }
+            }
+        } else {
+            // Directory persistence failed while reads may still return the
+            // stale pre-repair lists; project health directly from the
+            // relay-acknowledged in-memory lists.
+            self.evaluate_account_relay_health_from_status(label, &status, checks)
+        };
+        Ok((
+            RelayRepairApplyOutcome {
+                inbox_published,
+                nip65_published,
+                inbox_event_id,
+                nip65_event_id,
+                inbox_error: inbox_error.map(|err| err.privacy_safe_kind().to_owned()),
+                nip65_error: nip65_error.map(|err| err.privacy_safe_kind().to_owned()),
+                health,
+            },
+            true,
+        ))
     }
 }
 
@@ -1509,7 +2628,7 @@ mod tests {
 
         // Put mixed faults in scrambled order, including multiple faults on one relay.
         let input = RelayRepairInput::from_inbox_relays(&relays, defaults())
-            .with_diagnosis("wss://high-pow.example", RelayRepairReason::HighPow)
+            .with_diagnosis("wss://high-pow.example", RelayRepairReason::RequiresHighPow)
             .with_diagnosis(
                 "wss://restricts.example",
                 RelayRepairReason::RestrictsSenders,
@@ -1518,14 +2637,23 @@ mod tests {
                 "wss://small-limit.example",
                 RelayRepairReason::EventLimitTooSmall,
             )
-            .with_diagnosis("wss://small-limit.example", RelayRepairReason::HighPow)
-            .with_diagnosis("wss://unreachable.example", RelayRepairReason::Unreachable)
+            .with_diagnosis(
+                "wss://small-limit.example",
+                RelayRepairReason::RequiresHighPow,
+            )
+            .with_diagnosis(
+                "wss://unreachable.example",
+                RelayRepairReason::PersistentlyUnreachable,
+            )
             .with_diagnosis(
                 "wss://unreachable.example",
                 RelayRepairReason::RestrictsSenders,
             )
             .with_diagnosis("wss://failing.example", RelayRepairReason::Failing)
-            .with_diagnosis("wss://failing.example", RelayRepairReason::Unreachable)
+            .with_diagnosis(
+                "wss://failing.example",
+                RelayRepairReason::PersistentlyUnreachable,
+            )
             .with_diagnosis("wss://unsafe.example", RelayRepairReason::Unsafe)
             .with_diagnosis("not-a-url", RelayRepairReason::Invalid)
             .with_diagnosis("wss://retired.example", RelayRepairReason::Retired)
@@ -1548,7 +2676,10 @@ mod tests {
                 ("not-a-url", RelayRepairReason::Invalid),
                 ("wss://unsafe.example", RelayRepairReason::Unsafe),
                 ("wss://failing.example", RelayRepairReason::Failing),
-                ("wss://unreachable.example", RelayRepairReason::Unreachable),
+                (
+                    "wss://unreachable.example",
+                    RelayRepairReason::PersistentlyUnreachable
+                ),
                 (
                     "wss://small-limit.example",
                     RelayRepairReason::EventLimitTooSmall
@@ -1557,7 +2688,7 @@ mod tests {
                     "wss://restricts.example",
                     RelayRepairReason::RestrictsSenders
                 ),
-                ("wss://high-pow.example", RelayRepairReason::HighPow),
+                ("wss://high-pow.example", RelayRepairReason::RequiresHighPow),
                 ("wss://healthy-5.example", RelayRepairReason::ExcessCount),
                 ("wss://healthy-4.example", RelayRepairReason::ExcessCount),
             ]
@@ -1612,7 +2743,10 @@ mod tests {
             ],
             defaults(),
         )
-        .with_diagnosis("wss://down.example", RelayRepairReason::Unreachable);
+        .with_diagnosis(
+            "wss://down.example",
+            RelayRepairReason::PersistentlyUnreachable,
+        );
         let proposal = plan_relay_repair(&one_healthy);
         assert_eq!(proposal.relays_to_remove.len(), 1);
         assert_eq!(proposal.relays_to_add.len(), 1);
@@ -1694,8 +2828,11 @@ mod tests {
         )
         .with_diagnosis("wss://retired.example", RelayRepairReason::Retired)
         .with_diagnosis("wss://failing.example", RelayRepairReason::Failing)
-        .with_diagnosis("wss://high-pow.example", RelayRepairReason::HighPow)
-        .with_diagnosis("wss://unreachable.example", RelayRepairReason::Unreachable);
+        .with_diagnosis("wss://high-pow.example", RelayRepairReason::RequiresHighPow)
+        .with_diagnosis(
+            "wss://unreachable.example",
+            RelayRepairReason::PersistentlyUnreachable,
+        );
 
         let proposal = plan_relay_repair(&mixed_no_defaults);
         assert_eq!(proposal.resulting_endpoints, vec!["wss://high-pow.example"]);
@@ -1864,7 +3001,10 @@ mod tests {
             tag(&["relay", "wss://good.example"]),
         ];
         let input = RelayRepairInput::from_signed_tags(RelayListKind::Inbox, dup_tags, defaults())
-            .with_diagnosis("wss://bad.example", RelayRepairReason::Unreachable);
+            .with_diagnosis(
+                "wss://bad.example",
+                RelayRepairReason::PersistentlyUnreachable,
+            );
         let proposal = plan_relay_repair(&input);
         assert_eq!(proposal.relays_to_remove.len(), 1);
         assert_eq!(proposal.relays_to_remove[0].endpoint, "wss://bad.example");
@@ -1930,7 +3070,10 @@ mod tests {
         )
         .with_diagnosis("wss://failing-write.example", RelayRepairReason::Failing)
         .with_diagnosis("wss://retired-write.example", RelayRepairReason::Retired)
-        .with_diagnosis("wss://high-pow-write.example", RelayRepairReason::HighPow);
+        .with_diagnosis(
+            "wss://high-pow-write.example",
+            RelayRepairReason::RequiresHighPow,
+        );
         let proposal = plan_relay_repair(&missing_write);
         assert_eq!(
             proposal.resulting_endpoints,
@@ -2047,5 +3190,789 @@ mod tests {
         assert!(!input_debug.contains("secret-default.example"));
         assert!(!proposal_debug.contains("secret-relay.example"));
         assert!(!proposal_debug.contains("secret-default.example"));
+
+        let public_proposal = RelayRepairProposal {
+            proposal_id: "prop-1".into(),
+            scope: RelayRepairScope::All,
+            mode: RelayRepairMode::Applicable,
+            base_inbox_event_id: Some("ev-inbox".into()),
+            base_nip65_event_id: Some("ev-nip65".into()),
+            base_inbox_created_at: Some(100),
+            base_nip65_created_at: Some(200),
+            inbox_changes: vec![RelayRepairTagChange {
+                disposition: RelayRepairTagDisposition::Removed,
+                raw_fields: vec!["relay".into(), "wss://secret-relay.example".into()],
+                url: Some("wss://secret-relay.example".into()),
+                roles: vec![RelayRole::Inbox],
+                reason: Some(RelayRepairReason::Retired),
+            }],
+            nip65_changes: Vec::new(),
+            adding: vec![RelayRepairEntry {
+                url: "wss://secret-default.example".into(),
+                roles: vec![RelayRole::Inbox],
+                reason: Some(RelayRepairReason::RestoresMinimumRedundancy),
+            }],
+            removing: Vec::new(),
+            retaining: Vec::new(),
+        };
+        let public_debug = format!("{public_proposal:?}");
+        assert!(!public_debug.contains("secret-relay.example"));
+        assert!(!public_debug.contains("secret-default.example"));
+        assert!(!public_debug.contains("ev-inbox"));
+        assert!(!public_debug.contains("ev-nip65"));
+
+        let outcome = RelayRepairApplyOutcome {
+            inbox_published: true,
+            nip65_published: false,
+            inbox_event_id: Some("secret-event-id".into()),
+            nip65_event_id: None,
+            inbox_error: None,
+            nip65_error: Some("publish".into()),
+            health: AccountRelayHealth {
+                inbox_list: crate::RelayListPresence::Published,
+                falls_back_to_defaults: false,
+                highest_severity: None,
+                active_highest_severity: None,
+                rows: Vec::new(),
+                warnings: Vec::new(),
+            },
+        };
+        let outcome_debug = format!("{outcome:?}");
+        assert!(!outcome_debug.contains("secret-event-id"));
+    }
+
+    fn make_list_state(
+        kind: u64,
+        created_at: u64,
+        event_id: &str,
+        raw_tags: Vec<Vec<String>>,
+        content: &str,
+    ) -> AccountRelayListState {
+        let mut relays = Vec::new();
+        let mut read_relays = Vec::new();
+        let mut write_relays = Vec::new();
+        for t in &raw_tags {
+            if kind == KIND_MARMOT_INBOX_RELAY_LIST
+                && t.first().map(String::as_str) == Some("relay")
+                && let Some(url) = t.get(1)
+            {
+                relays.push(url.clone());
+            } else if kind == KIND_NIP65_RELAY_LIST
+                && t.first().map(String::as_str) == Some("r")
+                && let Some(url) = t.get(1)
+            {
+                relays.push(url.clone());
+                match t.get(2).map(String::as_str) {
+                    Some("read") => read_relays.push(url.clone()),
+                    Some("write") => write_relays.push(url.clone()),
+                    _ => {
+                        read_relays.push(url.clone());
+                        write_relays.push(url.clone());
+                    }
+                }
+            }
+        }
+        AccountRelayListState {
+            kind,
+            created_at,
+            relays,
+            read_relays,
+            write_relays,
+            event_id: Some(event_id.to_owned()),
+            raw_tags: Some(raw_tags),
+            content: Some(content.to_owned()),
+            raw_event_truncated: false,
+        }
+    }
+
+    fn healthy_row(url: &str, roles: Vec<RelayRole>) -> RelayHealthRow {
+        RelayHealthRow {
+            url: url.to_owned(),
+            roles,
+            state: RelayHealthState::Healthy,
+            fault: None,
+            liveness: crate::RelayLivenessStatus::Connected,
+            checked_at_unix: Some(1_000),
+            checking: false,
+            last_healthy_unix: Some(1_000),
+            unhealthy_since_unix: None,
+            consecutive_failures: 0,
+        }
+    }
+
+    fn account_plan_health(rows: Vec<RelayHealthRow>) -> AccountRelayHealth {
+        AccountRelayHealth {
+            inbox_list: crate::RelayListPresence::Published,
+            falls_back_to_defaults: false,
+            highest_severity: None,
+            active_highest_severity: None,
+            rows,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn account_planner_nip65_only_succeeds_with_single_inbox_relay() {
+        let mut status = AccountRelayListStatus::empty();
+        status.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-ev-1",
+            vec![tag(&["relay", "wss://single-inbox.example"])],
+            "",
+        );
+        status.nip65 = make_list_state(
+            KIND_NIP65_RELAY_LIST,
+            200,
+            "nip65-ev-1",
+            vec![
+                tag(&["r", "wss://good-nip65.example"]),
+                tag(&["r", "wss://bad-nip65.example", "write"]),
+                tag(&["client", "whitenoise"]),
+            ],
+            "keep-my-content",
+        );
+        let health = account_plan_health(vec![
+            healthy_row("wss://single-inbox.example", vec![RelayRole::Inbox]),
+            healthy_row(
+                "wss://good-nip65.example",
+                vec![RelayRole::Read, RelayRole::Write],
+            ),
+            RelayHealthRow {
+                url: "wss://bad-nip65.example".into(),
+                roles: vec![RelayRole::Write],
+                state: RelayHealthState::NotAllowed,
+                fault: Some(RelayHealthFault::Retired),
+                liveness: crate::RelayLivenessStatus::Offline,
+                checked_at_unix: Some(1_000),
+                checking: false,
+                last_healthy_unix: None,
+                unhealthy_since_unix: Some(100),
+                consecutive_failures: 5,
+            },
+        ]);
+
+        let planned = plan_account_relay_repair(
+            &status,
+            &health,
+            &CheckSnapshot::default(),
+            &[],
+            RelayRepairScope::Nip65Only,
+            2_000,
+        );
+        assert_eq!(planned.proposal.mode, RelayRepairMode::Applicable);
+        assert_eq!(planned.proposal.base_inbox_event_id, None);
+        assert_eq!(
+            planned.proposal.base_nip65_event_id.as_deref(),
+            Some("nip65-ev-1")
+        );
+        assert!(planned.inbox_event.is_none());
+        let nip65 = planned
+            .nip65_event
+            .expect("nip65 replacement should be built");
+        assert_eq!(nip65.content, "keep-my-content");
+        assert_eq!(
+            nip65.tags,
+            vec![
+                tag(&["r", "wss://good-nip65.example"]),
+                tag(&["client", "whitenoise"]),
+            ]
+        );
+        assert_eq!(planned.proposal.removing.len(), 1);
+        assert_eq!(planned.proposal.removing[0].url, "wss://bad-nip65.example");
+        assert_eq!(
+            planned.proposal.removing[0].reason,
+            Some(RelayRepairReason::Retired)
+        );
+    }
+
+    #[test]
+    fn account_planner_enforces_two_inbox_relay_floor_and_falls_back_to_manual_review() {
+        let mut status = AccountRelayListStatus::empty();
+        status.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-ev-1",
+            vec![tag(&["relay", "wss://bad-inbox.example"])],
+            "",
+        );
+        let health = account_plan_health(vec![RelayHealthRow {
+            url: "wss://bad-inbox.example".into(),
+            roles: vec![RelayRole::Inbox],
+            state: RelayHealthState::NotAllowed,
+            fault: Some(RelayHealthFault::Retired),
+            liveness: crate::RelayLivenessStatus::Offline,
+            checked_at_unix: Some(1_000),
+            checking: false,
+            last_healthy_unix: None,
+            unhealthy_since_unix: Some(100),
+            consecutive_failures: 3,
+        }]);
+
+        // Only 1 allowed default -> cannot satisfy >= 2 inbox relay floor -> ManualReview.
+        let one_default = plan_account_relay_repair(
+            &status,
+            &health,
+            &CheckSnapshot::default(),
+            &["wss://default-a.example".into()],
+            RelayRepairScope::InboxOnly,
+            2_000,
+        );
+        assert_eq!(one_default.proposal.mode, RelayRepairMode::ManualReview);
+        assert!(one_default.inbox_event.is_none());
+
+        // With 2 allowed defaults -> Applicable with 2 inbox relays.
+        let two_defaults = plan_account_relay_repair(
+            &status,
+            &health,
+            &CheckSnapshot::default(),
+            &[
+                "wss://default-a.example".into(),
+                "wss://default-b.example".into(),
+            ],
+            RelayRepairScope::InboxOnly,
+            2_000,
+        );
+        assert_eq!(two_defaults.proposal.mode, RelayRepairMode::Applicable);
+        let inbox = two_defaults
+            .inbox_event
+            .expect("inbox replacement should satisfy >= 2 floor");
+        assert_eq!(
+            inbox.tags,
+            vec![
+                tag(&["relay", "wss://default-a.example"]),
+                tag(&["relay", "wss://default-b.example"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn account_planner_requires_manual_review_on_truncated_or_future_dated_events() {
+        let mut status = AccountRelayListStatus::empty();
+        status.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-ev-trunc",
+            vec![tag(&["relay", "wss://bad-inbox.example"])],
+            "",
+        );
+        status.inbox.raw_event_truncated = true;
+        let health = account_plan_health(vec![RelayHealthRow {
+            url: "wss://bad-inbox.example".into(),
+            roles: vec![RelayRole::Inbox],
+            state: RelayHealthState::Failing,
+            fault: Some(RelayHealthFault::PaymentRequired),
+            liveness: crate::RelayLivenessStatus::Offline,
+            checked_at_unix: Some(1_000),
+            checking: false,
+            last_healthy_unix: None,
+            unhealthy_since_unix: Some(100),
+            consecutive_failures: 2,
+        }]);
+        let truncated = plan_account_relay_repair(
+            &status,
+            &health,
+            &CheckSnapshot::default(),
+            &defaults(),
+            RelayRepairScope::InboxOnly,
+            2_000,
+        );
+        assert_eq!(truncated.proposal.mode, RelayRepairMode::ManualReview);
+        assert!(truncated.inbox_event.is_none());
+
+        // Legacy pre-upgrade cache row (created_at > 0, raw_tags == None) must
+        // require ManualReview rather than silently dropping unknown tags/content.
+        let mut legacy_status = AccountRelayListStatus::empty();
+        legacy_status.inbox.created_at = 100;
+        legacy_status.inbox.relays = vec!["wss://bad-inbox.example".into()];
+        let legacy = plan_account_relay_repair(
+            &legacy_status,
+            &health,
+            &CheckSnapshot::default(),
+            &defaults(),
+            RelayRepairScope::InboxOnly,
+            2_000,
+        );
+        assert_eq!(legacy.proposal.mode, RelayRepairMode::ManualReview);
+        assert!(legacy.inbox_event.is_none());
+
+        // Future-dated event boundary: +300s is accepted (Applicable), +301s
+        // requires ManualReview (cannot safely replace within relay limits).
+        status.inbox.raw_event_truncated = false;
+        status.inbox.created_at = 2_000 + 300;
+        let within_skew = plan_account_relay_repair(
+            &status,
+            &health,
+            &CheckSnapshot::default(),
+            &defaults(),
+            RelayRepairScope::InboxOnly,
+            2_000,
+        );
+        assert_eq!(within_skew.proposal.mode, RelayRepairMode::Applicable);
+
+        status.inbox.created_at = 2_000 + 301;
+        let beyond_skew = plan_account_relay_repair(
+            &status,
+            &health,
+            &CheckSnapshot::default(),
+            &defaults(),
+            RelayRepairScope::InboxOnly,
+            2_000,
+        );
+        assert_eq!(beyond_skew.proposal.mode, RelayRepairMode::ManualReview);
+    }
+
+    #[test]
+    fn account_planner_enforces_eight_unique_relay_cap_across_all_scope() {
+        let mut status = AccountRelayListStatus::empty();
+        status.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-ev-cap",
+            vec![
+                tag(&["relay", "wss://inbox-1.example"]),
+                tag(&["relay", "wss://inbox-2.example"]),
+                tag(&["relay", "wss://inbox-3.example"]),
+                tag(&["relay", "wss://inbox-4.example"]),
+            ],
+            "",
+        );
+        status.nip65 = make_list_state(
+            KIND_NIP65_RELAY_LIST,
+            100,
+            "nip65-ev-cap",
+            vec![
+                tag(&["r", "wss://nip65-1.example"]),
+                tag(&["r", "wss://nip65-2.example"]),
+                tag(&["r", "wss://nip65-3.example"]),
+                tag(&["r", "wss://nip65-4.example"]),
+                tag(&["r", "wss://nip65-5.example"]),
+                tag(&["r", "wss://nip65-6.example"]),
+            ],
+            "",
+        );
+        let mut rows = Vec::new();
+        for idx in 1..=4 {
+            rows.push(healthy_row(
+                &format!("wss://inbox-{idx}.example"),
+                vec![RelayRole::Inbox],
+            ));
+        }
+        for idx in 1..=6 {
+            rows.push(healthy_row(
+                &format!("wss://nip65-{idx}.example"),
+                vec![RelayRole::Read, RelayRole::Write],
+            ));
+        }
+        let planned = plan_account_relay_repair(
+            &status,
+            &account_plan_health(rows),
+            &CheckSnapshot::default(),
+            &defaults(),
+            RelayRepairScope::All,
+            2_000,
+        );
+        assert_eq!(planned.proposal.mode, RelayRepairMode::Applicable);
+        let mut unique = BTreeSet::new();
+        if let Some(inbox) = &planned.inbox_event {
+            for t in &inbox.tags {
+                if t.first().map(String::as_str) == Some("relay") {
+                    unique.insert(t[1].clone());
+                }
+            }
+        } else {
+            for r in &status.inbox.relays {
+                unique.insert(r.clone());
+            }
+        }
+        let mut nip65_kept = Vec::new();
+        if let Some(nip65) = &planned.nip65_event {
+            for t in &nip65.tags {
+                if t.first().map(String::as_str) == Some("r") {
+                    unique.insert(t[1].clone());
+                    nip65_kept.push(t[1].clone());
+                }
+            }
+        }
+        assert_eq!(
+            unique.len(),
+            DEFAULT_NIP65_TARGET_MAX,
+            "expected exactly {DEFAULT_NIP65_TARGET_MAX} unique relays, got {}",
+            unique.len()
+        );
+        assert_eq!(
+            nip65_kept,
+            vec![
+                "wss://nip65-1.example".to_string(),
+                "wss://nip65-2.example".to_string(),
+                "wss://nip65-3.example".to_string(),
+                "wss://nip65-4.example".to_string(),
+            ]
+        );
+        for removed in ["wss://nip65-5.example", "wss://nip65-6.example"] {
+            assert!(
+                planned.proposal.removing.iter().any(|entry| {
+                    entry.url == removed && entry.reason == Some(RelayRepairReason::ExcessCount)
+                }),
+                "expected {removed} to be removed as ExcessCount"
+            );
+        }
+    }
+
+    #[test]
+    fn account_planner_all_scope_combined_trim_removes_non_healthy_before_healthy() {
+        let now = 20_000;
+        let base_inbox_tags = vec![
+            tag(&["relay", "wss://inbox-1.example"]),
+            tag(&["relay", "wss://inbox-2.example"]),
+            tag(&["relay", "wss://inbox-3.example"]),
+            tag(&["relay", "wss://inbox-4.example"]),
+        ];
+        let base_inbox_rows: Vec<RelayHealthRow> = (1..=4)
+            .map(|idx| {
+                healthy_row(
+                    &format!("wss://inbox-{idx}.example"),
+                    vec![RelayRole::Inbox],
+                )
+            })
+            .collect();
+
+        // Case 1: 4 healthy inbox + 9 distinct unmarked NIP-65 (8 healthy + 1 unchecked).
+        let mut status_unchecked = AccountRelayListStatus::empty();
+        status_unchecked.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-ev-comb-1",
+            base_inbox_tags.clone(),
+            "",
+        );
+        let mut nip65_tags_1 = vec![tag(&["r", "wss://nip65-0-unchecked.example"])];
+        let mut rows_1 = base_inbox_rows.clone();
+        rows_1.push(RelayHealthRow {
+            url: "wss://nip65-0-unchecked.example".into(),
+            roles: vec![RelayRole::Read, RelayRole::Write],
+            state: RelayHealthState::Unchecked,
+            fault: None,
+            liveness: crate::RelayLivenessStatus::Unknown,
+            checked_at_unix: None,
+            checking: false,
+            last_healthy_unix: None,
+            unhealthy_since_unix: None,
+            consecutive_failures: 0,
+        });
+        for idx in 1..=8 {
+            let url = format!("wss://nip65-{idx}.example");
+            nip65_tags_1.push(tag(&["r", &url]));
+            rows_1.push(healthy_row(&url, vec![RelayRole::Read, RelayRole::Write]));
+        }
+        status_unchecked.nip65 = make_list_state(
+            KIND_NIP65_RELAY_LIST,
+            100,
+            "nip65-ev-comb-1",
+            nip65_tags_1,
+            "",
+        );
+
+        let planned_1 = plan_account_relay_repair(
+            &status_unchecked,
+            &account_plan_health(rows_1),
+            &CheckSnapshot::default(),
+            &defaults(),
+            RelayRepairScope::All,
+            now,
+        );
+        assert_eq!(planned_1.proposal.mode, RelayRepairMode::Applicable);
+        assert!(planned_1.proposal.removing.iter().any(|entry| {
+            entry.url == "wss://nip65-0-unchecked.example"
+                && entry.reason == Some(RelayRepairReason::ExcessCount)
+        }));
+        let kept_1: Vec<String> = planned_1
+            .nip65_event
+            .as_ref()
+            .expect("nip65 event planned")
+            .tags
+            .iter()
+            .filter(|t| t.first().map(String::as_str) == Some("r"))
+            .map(|t| t[1].clone())
+            .collect();
+        assert_eq!(
+            kept_1,
+            vec![
+                "wss://nip65-1.example".to_string(),
+                "wss://nip65-2.example".to_string(),
+                "wss://nip65-3.example".to_string(),
+                "wss://nip65-4.example".to_string(),
+            ]
+        );
+        let unique_1: BTreeSet<String> = status_unchecked
+            .inbox
+            .relays
+            .iter()
+            .cloned()
+            .chain(kept_1.iter().cloned())
+            .collect();
+        assert_eq!(unique_1.len(), DEFAULT_NIP65_TARGET_MAX);
+
+        // Case 2: 4 healthy inbox + 12 distinct unmarked NIP-65 (8 healthy + 4 non-persistent Suspected).
+        let mut status_suspected = AccountRelayListStatus::empty();
+        status_suspected.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-ev-comb-2",
+            base_inbox_tags,
+            "",
+        );
+        let mut nip65_tags_2 = Vec::new();
+        let mut rows_2 = base_inbox_rows;
+        let suspected_urls: Vec<String> = (1..=4)
+            .map(|idx| format!("wss://nip65-0-suspected-{idx}.example"))
+            .collect();
+        for url in &suspected_urls {
+            nip65_tags_2.push(tag(&["r", url]));
+            rows_2.push(RelayHealthRow {
+                url: url.clone(),
+                roles: vec![RelayRole::Read, RelayRole::Write],
+                state: RelayHealthState::Suspected,
+                fault: None,
+                liveness: crate::RelayLivenessStatus::Unknown,
+                checked_at_unix: Some(now - 60),
+                checking: false,
+                last_healthy_unix: Some(now - 3_600),
+                unhealthy_since_unix: Some(now - 600),
+                consecutive_failures: 1,
+            });
+        }
+        for idx in 1..=8 {
+            let url = format!("wss://nip65-{idx}.example");
+            nip65_tags_2.push(tag(&["r", &url]));
+            rows_2.push(healthy_row(&url, vec![RelayRole::Read, RelayRole::Write]));
+        }
+        status_suspected.nip65 = make_list_state(
+            KIND_NIP65_RELAY_LIST,
+            100,
+            "nip65-ev-comb-2",
+            nip65_tags_2,
+            "",
+        );
+
+        let planned_2 = plan_account_relay_repair(
+            &status_suspected,
+            &account_plan_health(rows_2),
+            &CheckSnapshot::default(),
+            &defaults(),
+            RelayRepairScope::All,
+            now,
+        );
+        assert_eq!(planned_2.proposal.mode, RelayRepairMode::Applicable);
+        for url in &suspected_urls {
+            assert!(
+                planned_2.proposal.removing.iter().any(|entry| {
+                    entry.url == *url && entry.reason == Some(RelayRepairReason::ExcessCount)
+                }),
+                "expected suspected relay {url} to be removed as ExcessCount"
+            );
+        }
+        let kept_2: Vec<String> = planned_2
+            .nip65_event
+            .as_ref()
+            .expect("nip65 event planned")
+            .tags
+            .iter()
+            .filter(|t| t.first().map(String::as_str) == Some("r"))
+            .map(|t| t[1].clone())
+            .collect();
+        assert_eq!(
+            kept_2,
+            vec![
+                "wss://nip65-1.example".to_string(),
+                "wss://nip65-2.example".to_string(),
+                "wss://nip65-3.example".to_string(),
+                "wss://nip65-4.example".to_string(),
+            ]
+        );
+        let unique_2: BTreeSet<String> = status_suspected
+            .inbox
+            .relays
+            .iter()
+            .cloned()
+            .chain(kept_2.iter().cloned())
+            .collect();
+        assert_eq!(unique_2.len(), DEFAULT_NIP65_TARGET_MAX);
+    }
+
+    #[test]
+    fn account_planner_all_scope_combined_trim_does_not_restore_unchecked_shared_inbox_relay() {
+        let shared = "wss://shared-unchecked.example";
+        let mut status = AccountRelayListStatus::empty();
+        status.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-ev-shared",
+            vec![
+                tag(&["relay", shared]),
+                tag(&["relay", "wss://inbox-2.example"]),
+                tag(&["relay", "wss://inbox-3.example"]),
+                tag(&["relay", "wss://inbox-4.example"]),
+            ],
+            "",
+        );
+        let mut nip65_tags = vec![tag(&["r", shared])];
+        let mut rows = vec![
+            RelayHealthRow {
+                url: shared.into(),
+                roles: vec![RelayRole::Inbox, RelayRole::Read, RelayRole::Write],
+                state: RelayHealthState::Unchecked,
+                fault: None,
+                liveness: crate::RelayLivenessStatus::Unknown,
+                checked_at_unix: None,
+                checking: false,
+                last_healthy_unix: None,
+                unhealthy_since_unix: None,
+                consecutive_failures: 0,
+            },
+            healthy_row("wss://inbox-2.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://inbox-3.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://inbox-4.example", vec![RelayRole::Inbox]),
+        ];
+        for idx in 1..=8 {
+            let url = format!("wss://nip65-{idx}.example");
+            nip65_tags.push(tag(&["r", &url]));
+            rows.push(healthy_row(&url, vec![RelayRole::Read, RelayRole::Write]));
+        }
+        status.nip65 = make_list_state(
+            KIND_NIP65_RELAY_LIST,
+            100,
+            "nip65-ev-shared",
+            nip65_tags,
+            "",
+        );
+
+        let planned = plan_account_relay_repair(
+            &status,
+            &account_plan_health(rows),
+            &CheckSnapshot::default(),
+            &defaults(),
+            RelayRepairScope::All,
+            2_000,
+        );
+        assert_eq!(planned.proposal.mode, RelayRepairMode::Applicable);
+        let nip65_kept: Vec<String> = planned
+            .nip65_event
+            .as_ref()
+            .expect("nip65 event planned")
+            .tags
+            .iter()
+            .filter(|t| t.first().map(String::as_str) == Some("r"))
+            .map(|t| t[1].clone())
+            .collect();
+        assert!(
+            !nip65_kept.iter().any(|url| url == shared),
+            "unchecked shared inbox relay must not be restored into NIP-65"
+        );
+        assert_eq!(
+            nip65_kept,
+            vec![
+                "wss://nip65-1.example".to_string(),
+                "wss://nip65-2.example".to_string(),
+                "wss://nip65-3.example".to_string(),
+                "wss://nip65-4.example".to_string(),
+            ]
+        );
+        let unique: BTreeSet<String> = status
+            .inbox
+            .relays
+            .iter()
+            .cloned()
+            .chain(nip65_kept.iter().cloned())
+            .collect();
+        assert_eq!(unique.len(), DEFAULT_NIP65_TARGET_MAX);
+    }
+
+    #[test]
+    fn account_planner_excess_trim_prefers_unchecked_default_over_healthy_custom_and_reverse_lex_url()
+     {
+        // 4 confirmed-healthy custom inbox relays + 1 unchecked deployment default:
+        // trimming to 4 must remove the unchecked default, never a healthy custom relay.
+        let mut status = AccountRelayListStatus::empty();
+        status.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-ev-excess-1",
+            vec![
+                tag(&["relay", "wss://default-a.example"]),
+                tag(&["relay", "wss://custom-1.example"]),
+                tag(&["relay", "wss://custom-2.example"]),
+                tag(&["relay", "wss://custom-3.example"]),
+                tag(&["relay", "wss://custom-4.example"]),
+            ],
+            "",
+        );
+        let health = account_plan_health(vec![
+            RelayHealthRow {
+                url: "wss://default-a.example".into(),
+                roles: vec![RelayRole::Inbox],
+                state: RelayHealthState::Unchecked,
+                fault: None,
+                liveness: crate::RelayLivenessStatus::Unknown,
+                checked_at_unix: None,
+                checking: false,
+                last_healthy_unix: None,
+                unhealthy_since_unix: None,
+                consecutive_failures: 0,
+            },
+            healthy_row("wss://custom-1.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://custom-2.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://custom-3.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://custom-4.example", vec![RelayRole::Inbox]),
+        ]);
+        let planned = plan_account_relay_repair(
+            &status,
+            &health,
+            &CheckSnapshot::default(),
+            &defaults(),
+            RelayRepairScope::InboxOnly,
+            2_000,
+        );
+        assert_eq!(planned.proposal.mode, RelayRepairMode::Applicable);
+        assert_eq!(planned.proposal.removing.len(), 1);
+        assert_eq!(planned.proposal.removing[0].url, "wss://default-a.example");
+        assert_eq!(
+            planned.proposal.removing[0].reason,
+            Some(RelayRepairReason::ExcessCount)
+        );
+
+        // When all 5 relays are confirmed healthy, reverse-lexicographical URL
+        // tie-breaking removes `wss://z-first.example` even if declared first.
+        status.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-ev-excess-2",
+            vec![
+                tag(&["relay", "wss://z-first.example"]),
+                tag(&["relay", "wss://a-second.example"]),
+                tag(&["relay", "wss://b-third.example"]),
+                tag(&["relay", "wss://c-fourth.example"]),
+                tag(&["relay", "wss://d-fifth.example"]),
+            ],
+            "",
+        );
+        let all_healthy = account_plan_health(vec![
+            healthy_row("wss://z-first.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://a-second.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://b-third.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://c-fourth.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://d-fifth.example", vec![RelayRole::Inbox]),
+        ]);
+        let tied = plan_account_relay_repair(
+            &status,
+            &all_healthy,
+            &CheckSnapshot::default(),
+            &[],
+            RelayRepairScope::InboxOnly,
+            2_000,
+        );
+        assert_eq!(tied.proposal.mode, RelayRepairMode::Applicable);
+        assert_eq!(tied.proposal.removing.len(), 1);
+        assert_eq!(tied.proposal.removing[0].url, "wss://z-first.example");
     }
 }

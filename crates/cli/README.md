@@ -654,6 +654,7 @@ wn --account <npub-or-hex> relays add <relay-url> --type inbox
 wn --account <npub-or-hex> relays remove <relay-url> --type inbox
 wn --account <npub-or-hex> relays health
 wn --account <npub-or-hex> relays health --check
+wn --account <npub-or-hex> relays repair [--scope all|inbox|nip65] [--apply --proposal-id <id>]
 wn users show <npub-or-hex>
 wn users search <query> --radius 0..2
 wn settings show
@@ -679,6 +680,14 @@ wn usage-diagnostics disable
   `relay_check_running`. With `--json`, `result` contains `account_id`, `npub`, `inbox_list`,
   `falls_back_to_defaults`, `highest_severity`, `rows` (`url`, `roles`, `state`, `fault`, `liveness`,
   `checked_at_unix`, `checking`), and prioritized `warnings` (`kind`, `severity`, `relays`, `actions`).
+- `relays repair` (alias `relay repair`) previews a consent-gated relay-list repair proposal locally without dialing or
+  signing (`--scope all|inbox|nip65`, default `all`), printing its `proposal_id`. Pass `--apply --proposal-id <id>` to
+  bind confirmation to the previewed proposal, revalidate locally (failing with `stale_relay_repair_proposal` if lists
+  or health changed since preview), sign and publish the proposed kind `10050` / `10002` list(s) while preserving
+  unknown tags and original `content`, and report per-list publish outcomes plus updated relay health. With `--json`,
+  `result` contains `account_id`, `npub`, `applied`, `proposal` (`proposal_id`, `scope`, `mode`, staleness guards,
+  `inbox_changes`, `nip65_changes`, `adding`, `removing`, `retaining`), and `outcome` (`null` for preview or
+  non-applicable proposals).
 - `relay-stats` prints device-local relay telemetry: aggregate lifecycle counters, cross-relay arrival spread,
   per-relay first-deliverer and first-event/EOSE timing, and redacted relay health. It reads the live `wnd` runtime
   when a daemon socket exists. Per-relay rows use opaque device-local indices, never relay URLs.

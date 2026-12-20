@@ -2917,3 +2917,154 @@ async fn client_token_send_refuses_older_daemon_without_forwarding_execute() {
         "must refuse older daemon before forwarding Execute"
     );
 }
+
+#[tokio::test]
+async fn daemon_relays_repair_preview_does_not_reconcile_stopped_worker_or_dial_relays() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use clap::Parser;
+    use nostr::prelude::Keys;
+
+    let home = tempfile::tempdir().expect("tempdir");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local tcp listener");
+    let relay_url = format!("ws://{}", listener.local_addr().expect("listener addr"));
+    let dial_count = Arc::new(AtomicUsize::new(0));
+    let dial_counter = dial_count.clone();
+    let listener_task = tokio::spawn(async move {
+        while let Ok((_stream, _)) = listener.accept().await {
+            dial_counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let (mut defaults, _gate) = gated_daemon(home.path());
+    defaults.relay = Some(relay_url.clone());
+
+    let secret_store = crate::resolve_secret_store(defaults.secret_store).expect("secret store");
+    let keychain_service = crate::resolve_keychain_service(defaults.keychain_service.clone());
+    let account_home = crate::open_account_home(&defaults.home, secret_store, &keychain_service)
+        .expect("open account home");
+    let keys = Keys::generate();
+    let account = account_home
+        .import_nostr_account(&keys.secret_key().to_secret_hex())
+        .expect("import account");
+
+    let app = marmot_app::MarmotApp::with_relays_and_config(
+        &defaults.home,
+        vec![relay_url.clone()],
+        marmot_app::MarmotAppConfig::default()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_deployment(marmot_app::MarmotDeployment::neutral()),
+    );
+    let retired = format!(
+        "wss://{}",
+        marmot_app::retired_relay_hosts()
+            .first()
+            .expect("retired relay host")
+    );
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock")
+        .as_secs();
+    let mut lists = marmot_app::AccountRelayListStatus::empty();
+    lists.inbox = marmot_app::AccountRelayListState {
+        kind: 10_050,
+        created_at: now.saturating_sub(60),
+        relays: vec![
+            relay_url.clone(),
+            "wss://second-valid.example".to_owned(),
+            retired.clone(),
+        ],
+        read_relays: Vec::new(),
+        write_relays: Vec::new(),
+        event_id: Some("11".repeat(32)),
+        raw_tags: Some(vec![
+            vec!["relay".to_owned(), relay_url.clone()],
+            vec!["relay".to_owned(), "wss://second-valid.example".to_owned()],
+            vec!["relay".to_owned(), retired],
+        ]),
+        content: Some(String::new()),
+        raw_event_truncated: false,
+    };
+    lists.bootstrap_relays = vec![relay_url];
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .expect("seed relay lists");
+
+    // Install an existing runtime whose eligible account worker is stopped
+    // (never started / reconciled). Preview must dispatch directly against it
+    // without reconciling workers or dialing any relay.
+    let runtime = app.runtime();
+    let workers = SharedDaemonWorkers::default();
+    workers.lock().await.runtime.runtime = Some(runtime.clone());
+    let state = Arc::new(Mutex::new(DaemonState {
+        pid: std::process::id(),
+        started_at: 0,
+        starting: false,
+        last_runtime_activity: None,
+    }));
+    let events = DaemonEventHub::new();
+
+    let cli = crate::Cli::try_parse_from([
+        "wn",
+        "--json",
+        "--account",
+        &account.label,
+        "relays",
+        "repair",
+        "--scope",
+        "inbox",
+    ])
+    .expect("parse relays repair preview cli");
+
+    let output = handle_app_runtime_command_request(&cli, &defaults, state, events, &workers)
+        .await
+        .expect("hosted daemon dispatch should handle relays repair preview");
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    let payload: serde_json::Value =
+        serde_json::from_str(&output.stdout).expect("valid repair preview json");
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["result"]["proposal"]["mode"], "applicable");
+    assert!(
+        payload["result"]["proposal"]["proposal_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "preview must emit a non-empty proposal_id"
+    );
+
+    // Give any accidental background task scheduling turns before asserting.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        dial_count.load(Ordering::SeqCst),
+        0,
+        "daemon relays repair preview must not dial relays"
+    );
+    // Confirm the stopped account worker was never reconciled/started:
+    // `check_account_relays` fails without a running worker and dials nothing.
+    let check_err = runtime
+        .check_account_relays(&account.label)
+        .await
+        .expect_err("account worker must remain stopped after preview");
+    assert!(
+        matches!(
+            check_err,
+            marmot_app::AppError::Transport(cgka_traits::TransportAdapterError::AccountNotActive(
+                _
+            ))
+        ),
+        "expected AccountNotActive for stopped worker, got {check_err:?}"
+    );
+    assert_eq!(
+        dial_count.load(Ordering::SeqCst),
+        0,
+        "relay dial count must remain zero"
+    );
+
+    runtime.shutdown().await;
+    listener_task.abort();
+}

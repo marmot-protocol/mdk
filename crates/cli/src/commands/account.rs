@@ -266,20 +266,8 @@ fn missing_relay_list_status(missing: Vec<MissingRelayListKind>) -> AccountRelay
         missing,
         default_relays: Vec::new(),
         bootstrap_relays: Vec::new(),
-        nip65: marmot_app::AccountRelayListState {
-            kind: 10002,
-            created_at: 0,
-            relays: Vec::new(),
-            read_relays: Vec::new(),
-            write_relays: Vec::new(),
-        },
-        inbox: marmot_app::AccountRelayListState {
-            kind: 10050,
-            created_at: 0,
-            relays: Vec::new(),
-            read_relays: Vec::new(),
-            write_relays: Vec::new(),
-        },
+        nip65: marmot_app::AccountRelayListState::empty_for_kind(10002),
+        inbox: marmot_app::AccountRelayListState::empty_for_kind(10050),
     }
 }
 

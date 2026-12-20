@@ -931,6 +931,15 @@ fn app_error_json(err: &AppError) -> Value {
             "message": err.to_string(),
             "safe_to_retry": false,
         }),
+        AppError::StaleRelayRepairProposal => json!({
+            "code": "stale_relay_repair_proposal",
+            "message": err.to_string(),
+            "safe_to_retry": true,
+            "repair": {
+                "action": "recompute the relay repair proposal before applying",
+                "status": "wn relays repair",
+            },
+        }),
         AppError::AccountWorkerResponseTimedOut => json!({
             "code": "account_worker_response_timed_out",
             "message": err.to_string(),
@@ -1250,6 +1259,11 @@ mod tests {
         assert_eq!(running["code"], "relay_check_running");
         assert_eq!(running["safe_to_retry"], true);
         assert_eq!(running["repair"]["status"], "wn relays health");
+
+        let stale = wn_error_json(&WnError::App(AppError::StaleRelayRepairProposal));
+        assert_eq!(stale["code"], "stale_relay_repair_proposal");
+        assert_eq!(stale["safe_to_retry"], true);
+        assert_eq!(stale["repair"]["status"], "wn relays repair");
     }
 
     #[test]

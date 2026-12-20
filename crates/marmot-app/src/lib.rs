@@ -478,6 +478,10 @@ pub use relay_health::{
     RelayHealthRow, RelayHealthState, RelayListPresence, RelayRepairAction, RelayRole,
     RelayWarningKind, RelayWarningSeverity,
 };
+pub use relay_repair::{
+    RelayRepairApplyOutcome, RelayRepairEntry, RelayRepairMode, RelayRepairProposal,
+    RelayRepairReason, RelayRepairScope, RelayRepairTagChange, RelayRepairTagDisposition,
+};
 pub use storage_sqlite::{
     BackupHistorySource, ChatConversationKind, ChatListAttachmentKind, ChatListAvatar,
     ChatListMessageDeliveryState, ChatListMessagePreview, ChatListQuery, ChatListRow,
@@ -809,9 +813,21 @@ impl TimelineReadPolicy {
     }
 }
 
+type AcknowledgedRelayListHeads = Arc<Mutex<HashMap<(String, u64), (u64, String)>>>;
+
 #[derive(Clone)]
 pub(crate) struct MarmotAppInner {
     pub(crate) block_list_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Per-account serialization lane shared by native relay-list setters,
+    /// bootstrap relay-list publication, and consent-gated relay repairs from
+    /// validation through relay acknowledgement and local directory cache
+    /// persistence.
+    pub(crate) relay_list_edit_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Latest relay-acknowledged `(created_at, event_id)` per `(account_id_hex,
+    /// list_kind)` tracked independently of local directory persistence so a
+    /// stale repair never overwrites an acknowledged manual list edit even if
+    /// `remember_directory_relay_lists` fails.
+    pub(crate) acknowledged_relay_list_heads: AcknowledgedRelayListHeads,
     timeline_read_policies: Arc<Mutex<HashMap<String, Arc<TimelineReadPolicy>>>>,
     pub(crate) moderation_reports: Arc<moderation_reports::ModerationReportState>,
     pub(crate) block_list_updates: Arc<tokio::sync::watch::Sender<HashMap<Vec<u8>, u64>>>,
@@ -1211,7 +1227,7 @@ impl AccountRelayListBootstrap {
 
     fn published_nip65(
         &self,
-        created_at: u64,
+        event: &NostrTransportEvent,
         directional: Option<&NostrNip65RelaySet>,
     ) -> AccountRelayListState {
         let (reads, writes) = match directional {
@@ -1221,21 +1237,23 @@ impl AccountRelayListBootstrap {
         let write_relays = endpoint_strings(writes);
         AccountRelayListState {
             kind: KIND_NIP65_RELAY_LIST,
-            created_at,
+            created_at: event.created_at,
             relays: write_relays.clone(),
             read_relays: endpoint_strings(reads),
             write_relays,
+            ..AccountRelayListState::empty_for_kind(KIND_NIP65_RELAY_LIST)
         }
+        .with_event_metadata(event)
     }
 
-    fn published_inbox(&self, created_at: u64) -> AccountRelayListState {
+    fn published_inbox(&self, event: &NostrTransportEvent) -> AccountRelayListState {
         AccountRelayListState {
             kind: KIND_MARMOT_INBOX_RELAY_LIST,
-            created_at,
+            created_at: event.created_at,
             relays: endpoint_strings(self.inbox_declaration()),
-            read_relays: Vec::new(),
-            write_relays: Vec::new(),
+            ..AccountRelayListState::empty_for_kind(KIND_MARMOT_INBOX_RELAY_LIST)
         }
+        .with_event_metadata(event)
     }
 }
 
@@ -2436,6 +2454,8 @@ impl MarmotApp {
                 unvouched_relay_replies: false,
                 config,
                 block_list_locks: Arc::default(),
+                relay_list_edit_locks: Arc::default(),
+                acknowledged_relay_list_heads: Arc::default(),
                 timeline_read_policies: Arc::default(),
                 moderation_reports: Arc::default(),
                 block_list_updates: Arc::new(tokio::sync::watch::channel(HashMap::new()).0),
@@ -3350,6 +3370,9 @@ impl MarmotApp {
         }
         self.validate_account_relay_list_declarations(&bootstrap, None)?;
         let account = self.account_home().account(label)?;
+        let _relay_list_edit = self
+            .lock_account_relay_list_edit(&account.account_id_hex)
+            .await;
         let signer = self.account_signer_for_summary(&account)?;
         let account_id = MemberId::new(hex::decode(&account.account_id_hex)?);
         // Relay lists and profile metadata are public directory records. Copy
@@ -3480,8 +3503,8 @@ impl MarmotApp {
             missing: Vec::new(),
             default_relays: Vec::new(),
             bootstrap_relays: endpoint_strings(&endpoints),
-            nip65: bootstrap.published_nip65(requests[0].event.created_at, None),
-            inbox: bootstrap.published_inbox(requests[1].event.created_at),
+            nip65: bootstrap.published_nip65(&requests[0].event, None),
+            inbox: bootstrap.published_inbox(&requests[1].event),
         };
         status.refresh();
         self.directory()
@@ -3768,6 +3791,77 @@ impl MarmotApp {
             .await
     }
 
+    pub(crate) async fn lock_account_relay_list_edit(
+        &self,
+        account_id_hex: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self
+                .inner
+                .relay_list_edit_locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            locks.entry(account_id_hex.to_owned()).or_default().clone()
+        };
+        lock.lock_owned().await
+    }
+
+    pub(crate) fn record_acknowledged_relay_list_head(&self, event: &NostrTransportEvent) {
+        if event.kind != KIND_MARMOT_INBOX_RELAY_LIST && event.kind != KIND_NIP65_RELAY_LIST {
+            return;
+        }
+        let mut heads = self
+            .inner
+            .acknowledged_relay_list_heads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (event.pubkey.to_ascii_lowercase(), event.kind);
+        let replace = match heads.get(&key) {
+            None => true,
+            Some((existing_ts, existing_id)) => {
+                event.created_at > *existing_ts
+                    || (event.created_at == *existing_ts && event.id < *existing_id)
+            }
+        };
+        if replace {
+            heads.insert(key, (event.created_at, event.id.clone()));
+        }
+    }
+
+    pub(crate) fn proposal_superseded_by_acknowledged_head(
+        &self,
+        account_id_hex: &str,
+        proposal: &RelayRepairProposal,
+    ) -> bool {
+        let heads = self
+            .inner
+            .acknowledged_relay_list_heads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let account_key = account_id_hex.to_ascii_lowercase();
+        let superseded = |kind: u64, base_ts: Option<u64>, base_id: Option<&str>| -> bool {
+            let Some((ack_ts, ack_id)) = heads.get(&(account_key.clone(), kind)) else {
+                return false;
+            };
+            let base_ts = base_ts.unwrap_or(0);
+            *ack_ts > base_ts || (*ack_ts == base_ts && base_id != Some(ack_id.as_str()))
+        };
+        let check_inbox = proposal.scope != RelayRepairScope::Nip65Only;
+        let check_nip65 = proposal.scope != RelayRepairScope::InboxOnly;
+        (check_inbox
+            && superseded(
+                KIND_MARMOT_INBOX_RELAY_LIST,
+                proposal.base_inbox_created_at,
+                proposal.base_inbox_event_id.as_deref(),
+            ))
+            || (check_nip65
+                && superseded(
+                    KIND_NIP65_RELAY_LIST,
+                    proposal.base_nip65_created_at,
+                    proposal.base_nip65_event_id.as_deref(),
+                ))
+    }
+
     pub async fn set_account_nip65_relays_with_indexers(
         &self,
         label: &str,
@@ -3775,14 +3869,22 @@ impl MarmotApp {
         bootstrap_relays: Vec<TransportEndpoint>,
         indexer_relays: Vec<TransportEndpoint>,
     ) -> Result<AccountRelayListStatus, AppError> {
+        let account = self.account_home().account(label)?;
+        let _edit_guard = self
+            .lock_account_relay_list_edit(&account.account_id_hex)
+            .await;
         let current = self.account_relay_list_status(label)?.nip65;
         let relay_set = nip65_relay_set_preserving_roles(&current, relays);
-        self.publish_account_nip65_relay_set_with_indexers(
+        let relay_set = NostrNip65RelaySet {
+            read_relays: unique_transport_endpoints(relay_set.read_relays),
+            write_relays: unique_transport_endpoints(relay_set.write_relays),
+        };
+        self.publish_selected_account_relay_lists_with_nip65_locked(
             label,
-            relay_set.read_relays,
-            relay_set.write_relays,
-            bootstrap_relays,
-            indexer_relays,
+            AccountRelayListBootstrap::new(relay_set.write_relays.clone(), bootstrap_relays)
+                .with_indexer_relays(indexer_relays),
+            &[NostrAccountRelayListKind::Nip65],
+            Some(&relay_set),
         )
         .await
     }
@@ -3865,6 +3967,33 @@ impl MarmotApp {
     }
 
     async fn publish_selected_account_relay_lists_with_nip65(
+        &self,
+        label: &str,
+        bootstrap: AccountRelayListBootstrap,
+        list_kinds: &[NostrAccountRelayListKind],
+        nip65_relay_set: Option<&NostrNip65RelaySet>,
+    ) -> Result<AccountRelayListStatus, AppError> {
+        let has_directional_nip65_relays = nip65_relay_set.is_some_and(|relays| {
+            !relays.read_relays.is_empty() || !relays.write_relays.is_empty()
+        });
+        if bootstrap.default_relays.is_empty() && !has_directional_nip65_relays {
+            return Err(AppError::MissingDefaultRelays);
+        }
+        self.validate_account_relay_list_declarations(&bootstrap, nip65_relay_set)?;
+        let account = self.account_home().account(label)?;
+        let _edit_guard = self
+            .lock_account_relay_list_edit(&account.account_id_hex)
+            .await;
+        self.publish_selected_account_relay_lists_with_nip65_locked(
+            label,
+            bootstrap,
+            list_kinds,
+            nip65_relay_set,
+        )
+        .await
+    }
+
+    async fn publish_selected_account_relay_lists_with_nip65_locked(
         &self,
         label: &str,
         bootstrap: AccountRelayListBootstrap,
@@ -3974,13 +4103,12 @@ impl MarmotApp {
             .directory()
             .account_relay_list_status_for_account_id(&account_id_hex)?;
         for (list_kind, request) in list_kinds.iter().zip(&requests) {
-            let created_at = request.event.created_at;
             match list_kind {
                 NostrAccountRelayListKind::Nip65 => {
-                    status.nip65 = bootstrap.published_nip65(created_at, nip65_relay_set);
+                    status.nip65 = bootstrap.published_nip65(&request.event, nip65_relay_set);
                 }
                 NostrAccountRelayListKind::Inbox => {
-                    status.inbox = bootstrap.published_inbox(created_at);
+                    status.inbox = bootstrap.published_inbox(&request.event);
                 }
             }
         }
@@ -4018,6 +4146,7 @@ impl MarmotApp {
         for (index, (outcome, request)) in outcomes.into_iter().zip(requests).enumerate() {
             match outcome {
                 Ok(outcome) if !outcome.accepted.is_empty() => {
+                    self.record_acknowledged_relay_list_head(&request.event);
                     completion.add(&request.event, &request.endpoints, &outcome);
                 }
                 Ok(_) => {
@@ -4164,6 +4293,35 @@ impl MarmotApp {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let key = (pubkey.to_owned(), kind);
         self.read_replaceable_identity_floor_locked(&latest, account_ref, &key)
+    }
+
+    /// Reserve a monotonic `created_at` and sign a replaceable identity event
+    /// without adopting it into `relay_list_replication` until publication
+    /// succeeds, preserving typed external-signer errors (`ExternalSignerRejected`,
+    /// etc.) instead of collapsing them to a generic publish error.
+    pub(crate) async fn sign_replaceable_identity_event_unadopted(
+        &self,
+        account_ref: &str,
+        signer: Arc<dyn transport_nostr_peeler::MarmotNostrSigner>,
+        event: &NostrTransportEvent,
+    ) -> Result<NostrTransportEvent, AppError> {
+        let created_at = match self.reserve_replaceable_identity_created_at_within(
+            account_ref,
+            event,
+            u64::MAX,
+        )? {
+            Ok(created_at) | Err(created_at) => created_at,
+        };
+        let unsigned = NostrTransportEvent::new_unsigned_at(
+            event.pubkey.clone(),
+            event.kind,
+            event.tags.clone(),
+            event.content.clone(),
+            created_at,
+        );
+        transport_nostr_adapter::sign_transport_event_for_publish(signer, &unsigned)
+            .await
+            .map_err(AppError::from)
     }
 
     /// Sign a replaceable identity record (kind 0, kind 3, relay lists) with a

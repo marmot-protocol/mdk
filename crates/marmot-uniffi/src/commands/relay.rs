@@ -140,6 +140,42 @@ impl Marmot {
             .into())
     }
 
+    /// Compute a pure local, consent-gated relay repair proposal over cached
+    /// kind `10050` / `10002` events, dial policy, persisted health checks, and
+    /// deployment defaults. Performs zero network I/O and never signs or
+    /// publishes events. Display the returned diff for explicit user
+    /// confirmation before calling `apply_relay_repair`.
+    pub async fn propose_relay_repair(
+        &self,
+        account_ref: String,
+        scope: conversions::RelayRepairScopeFfi,
+    ) -> Result<conversions::RelayRepairProposalFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .propose_relay_repair(&account_ref, scope.into())
+            .await?
+            .into())
+    }
+
+    /// Revalidate, sign, publish, and commit a user-confirmed
+    /// `RelayRepairProposalFfi`. Rejects stale proposals with
+    /// `MarmotKitError::StaleRelayRepairProposal` before signing or publishing
+    /// if cached lists, dial policy, or relay health changed. Survives caller
+    /// cancellation once started so confirmed publications, directory cache,
+    /// routing refresh, and `RelayHealthChanged` stay coherent.
+    #[marmot_uniffi_macros::survives_cancellation]
+    pub async fn apply_relay_repair(
+        &self,
+        account_ref: String,
+        proposal: conversions::RelayRepairProposalFfi,
+    ) -> Result<conversions::RelayRepairApplyOutcomeFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .apply_relay_repair(&account_ref, proposal.into())
+            .await?
+            .into())
+    }
+
     /// Watch complete account-scoped snapshots; slow readers may skip intermediate states.
     pub async fn subscribe_relay_liveness(
         &self,
