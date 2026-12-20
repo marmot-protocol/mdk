@@ -332,16 +332,19 @@ Push only when all of these hold on HEAD:
   stands in for (step 2) keeps the PR a draft until that job passes on HEAD.
 - HEAD merges cleanly against current `origin/master` (`git fetch origin
   master`; `git merge-tree --write-tree origin/master HEAD` succeeds with no
-  conflicts). Rebase onto `origin/master` only if `merge-tree` reports a
-  conflict or if `origin/master` changed shared build inputs; otherwise keep
-  your verified `origin/canary` base so clean pushes never loop on moving
-  `master`.
+  conflicts) and has no crate or shared build-input overlap with commits added
+  to `origin/master` since `$(git merge-base HEAD origin/master)` (`git diff
+  --stat "$(git merge-base HEAD origin/master)" origin/master`). Rebase onto
+  `origin/master` and apply step 3's clean-rebase rule if `merge-tree` reports
+  a conflict, if overlapping crates or shared build inputs changed on
+  `origin/master`, or if the repository ruleset currently requires branches to
+  be up to date (`BEHIND` in step 5).
 - `just pr-trailers-check` passes.
 
 Then push the branch and open a ready (not draft) PR with a description from
 `.agents/skills/gh-create-pr`, including its Verification section (with the
-`<!-- mdk-metrics: {...} -->` timing comment recording build, test, review,
-and total wall seconds), the end-to-end smoke, and every step 2 row you ran or
+`<!-- mdk-metrics: {...} -->` timing comment using measured wall seconds or
+`null` when unmeasured), the end-to-end smoke, and every step 2 row you ran or
 left to a hosted job. Put `Fixes #<n>` below Problem and Fix when there is an
 issue.
 
@@ -361,8 +364,9 @@ and every applicable step 2 row now runs locally on the current head, remove
 ## 5. Make it ready
 
 The PR is ready when its head is the reviewed head (step 3), its required
-checks pass, every stand-in job from step 2 passed on that head, it is up to
-date with `master`, and it has no conflicts. Read its state:
+checks pass, every stand-in job from step 2 passed on that head, it has no
+conflicts, and it satisfies `master`'s branch ruleset (`CLEAN` or `HAS_HOOKS`).
+Read its state:
 
 ```sh
 gh pr view <pr> --json headRefOid,isDraft,mergeable,mergeStateStatus,reviewDecision,latestReviews
@@ -386,7 +390,7 @@ to step 6 or 7 only with `isDraft: false`. Then act on `mergeStateStatus`:
 | --- | --- | --- |
 | `CLEAN`, `HAS_HOOKS` | Checks pass, nothing blocks | Ready: step 6 or 7 |
 | `UNSTABLE` | A non-required check failed | Classify it with the table below; ready once it is not yours |
-| `BEHIND` | Master moved and repository ruleset still enforces strict up-to-date branches | Rebase on `origin/master`. Clean rebase (step 3): if there is no shared build-input or crate overlap, skip redundant full re-tests (just `cargo fmt --all --check` and `just pr-trailers-check`) and push; otherwise rerun step 2 as sized in step 3. After the third `BEHIND` in a row, stop and report instead of rebasing again |
+| `BEHIND` | Master moved and the branch ruleset requires an up-to-date branch | Rebase on `origin/master`. Clean rebase (step 3): rerun step 2 as sized in step 3's clean-rebase rule (no overlap: `cargo fmt --all --check`, `cargo clippy` for your crates, targeted `nextest`, and `just pr-trailers-check`; overlap or shared inputs: full step 2), then push. Otherwise redo steps 2 and 3, push. Check again. After the third `BEHIND` in a row, stop and report instead of rebasing again |
 | `DIRTY` | Conflicts | Rebase and resolve, redo steps 2 and 3 (resolving a conflict is never a clean rebase), push, check again |
 | `BLOCKED` | Required checks pending or failing, or a human review or branch/repository rule blocks merge (`reviewDecision: REVIEW_REQUIRED` or `CHANGES_REQUESTED`, or any `CHANGES_REQUESTED` entry in `latestReviews`). Under `required_approving_review_count: 0`, GitHub leaves `reviewDecision` empty on `CHANGES_REQUESTED` as well as for auto-requested `CODEOWNERS` reviewers | Wait for checks (below). Stop for human review (step 6, in either mode) when `reviewDecision` is `REVIEW_REQUIRED` or `CHANGES_REQUESTED`, or when `latestReviews` contains any `state == "CHANGES_REQUESTED"`. If required checks are green and no blocking review exists while `mergeStateStatus` remains `BLOCKED`, inspect unresolved review threads, unsigned commits, base-branch rules, or pending non-required/rule checks (`gh pr view <pr> --json statusCheckRollup`, `gh pr checks <pr>`, and `gh api graphql -f query='query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:50){nodes{isResolved}}}}}' -f owner=<owner> -f name=<repo> -F number=<pr>`) and stop and report the exact blocker rather than retrying or bypassing |
 | `UNKNOWN` | GitHub is still computing | Check again shortly |
@@ -452,7 +456,8 @@ Stop here and tell the user, in a few lines:
 ```text
 <PR URL> is ready for you to review and merge.
 - Review: <seat> and <seat> both said merge at <short sha>, after <n> round(s).
-- CI: required checks green. Branch up to date with master, no conflicts.
+  (Or on Staff Arbiter override: `<seat> and <seat> reviewed at <short sha>; Staff Arbiter (<arbiter-seat>) approved override-merge.`)
+- CI: required checks green, conflict-free against master (`mergeStateStatus: CLEAN`).
 - <Only if it needs their attention: a finding you rejected and why, a flake
   you filed, a step 2 row a hosted job stood in for, a stated limitation, or
   a human approval still required.>

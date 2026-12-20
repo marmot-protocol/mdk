@@ -104,13 +104,13 @@ no merge queue. The shipping flow is:
    `land-change` Step 7 also checks `origin/tree-state:state.json` before merging, and PRs blocked during a freeze
    need `Re-run all jobs` once `tree-state` returns to `"green"`).
 3. **Squash-merge (default in land mode; report mode when asked):** `master` requires `Required CI`, signed commits,
-   and conflict-free mergeability (`.github/CODEOWNERS` notifies owners only; wait only when `reviewDecision` is
-   `REVIEW_REQUIRED` or `CHANGES_REQUESTED`, or `latestReviews` contains `CHANGES_REQUESTED`). A ready PR can merge a
-   minute after it opens: finish step 1 before opening it. `land-change` defaults to land mode (squash-merging once
-   ready and green) unless asked to stop in report mode (`.agents/skills/land-change`). Unless labelled `tree-fix` or
-   `revert`, confirm `origin/tree-state:state.json` is `"green"` right before merging, confirm `headRefOid` matches the
-   reviewed head, and run `gh pr merge <pr> --squash --match-head-commit <sha>`; never `--auto`, `--admin`, or a direct
-   push.
+   conflict-free mergeability, and an up-to-date branch whenever strict status checks are enabled on the branch ruleset
+   (`.github/CODEOWNERS` notifies owners only; wait only when `reviewDecision` is `REVIEW_REQUIRED` or
+   `CHANGES_REQUESTED`, or `latestReviews` contains `CHANGES_REQUESTED`). A ready PR can merge a minute after it opens:
+   finish step 1 before opening it. `land-change` defaults to land mode (squash-merging once ready and green) unless
+   asked to stop in report mode (`.agents/skills/land-change`). Unless labelled `tree-fix` or `revert`, confirm
+   `origin/tree-state:state.json` is `"green"` right before merging, confirm `headRefOid` matches the reviewed head, and
+   run `gh pr merge <pr> --squash --match-head-commit <sha>`; never `--auto`, `--admin`, or a direct push.
 4. **Post-merge `Canary`, Bisect Agent & daily SemVer RCs:** Bare-metal Linux Canary on `mdk-ci-1` verifies `master`
    every 30 minutes (`fast-ci`, `cargo-audit`, `wasm-check`, `android-check`, `workspace-nextest`, `simulator-smoke`)
    and advances the protected `canary` branch; hourly `.github/workflows/canary.yml` runs the full cross-platform
@@ -224,9 +224,9 @@ just dependents-nextest                                                        #
   (with Canary's test features) plus `cargo check --locked --all-targets` on every reverse-dependent crate, so
   compile/signature breaks fail locally in seconds while post-merge Canary runs the full workspace suite. Pass `--full`
   (`just dependents-nextest --full`) when changing a cross-crate `pub` item or core engine/storage invariants (shared
-  build inputs select the full workspace automatically). Pass an explicit base ref (for example `just dependents-nextest
-  origin/canary`) when branching from `origin/canary`. Record it in `Local-Checks:`: `Required CI` rejects a team PR
-  that changes a crate without it.
+  build inputs select the full workspace automatically). The default `origin/master` base already resolves to the
+  correct merge-base for branches cut from `origin/canary` or `origin/master`. Record `just dependents-nextest` in
+  `Local-Checks:`: `Required CI` rejects a team PR that changes a crate without it.
   `just dependents-nextest` and `just simulator-smoke` build/check first, then run the tests in one of a machine-wide
   pool of slots
   (one per 5 CPUs; `MDK_VERIFY_SLOTS=<n>` overrides it, `MDK_VERIFY_LOCK=0` disables it) at

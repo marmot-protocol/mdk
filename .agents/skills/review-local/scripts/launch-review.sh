@@ -50,12 +50,25 @@ for path in "$checkout" "$input/prompt.md" "$out_dir"; do
   fi
 done
 
+mode="review"
+if [[ -f "$review_dir/.mode" ]]; then
+  mode="$(cat "$review_dir/.mode")"
+fi
+verdict_re='^[[:space:]]*VERDICT: (merge|changes-needed)[[:space:]]*$'
+if [[ "$mode" == "arbiter" ]]; then
+  verdict_re='^[[:space:]]*ARBITER_VERDICT: (override-merge|one-more-round|redesign|escalate-human)[[:space:]]*$'
+fi
+
 rc=0
 case "$seat" in
   codex)
     model=gpt-6.3-astra
+    effort=medium
+    if [[ "$mode" == "arbiter" ]]; then
+      effort=high
+    fi
     # --ignore-user-config also drops model_reasoning_effort, leaving effort none.
-    codex exec --ignore-user-config -c model_reasoning_effort='"medium"' -s read-only -m "$model" \
+    codex exec --ignore-user-config -c model_reasoning_effort="\"$effort\"" -s read-only -m "$model" \
       -C "$checkout" -o "$out_dir/codex.md" - \
       < "$input/prompt.md" > "$out_dir/codex.log" 2>&1 || rc=$?
     ;;
@@ -64,13 +77,21 @@ case "$seat" in
     # Pin the exact id: the `opus` alias tracks the newest Opus.
     # Use -p (print and exit), never --bg, which leaves a session running.
     model=claude-opus-5-5
+    effort=medium
+    if [[ "$mode" == "arbiter" ]]; then
+      effort=max
+    fi
     (cd "$checkout" && claude -p --restricted --tools Read Grep Glob --strict-mcp-config \
-      --add-dir "$input" --model "$model" --effort medium \
+      --add-dir "$input" --model "$model" --effort "$effort" \
       < "$input/prompt.md") > "$out_dir/claude.md" 2> "$out_dir/claude.log" || rc=$?
     ;;
 
   antigravity)
     model=gemini-4-neon
+    effort=medium
+    if [[ "$mode" == "arbiter" ]]; then
+      effort=high
+    fi
     settings_file="$review_dir/antigravity-settings.json"
     cat > "$settings_file" <<'EOF'
 {
@@ -90,7 +111,7 @@ case "$seat" in
   }
 }
 EOF
-    (cd "$checkout" && agy -p "$(cat "$input/prompt.md")" --model "$model" --effort medium \
+    (cd "$checkout" && agy -p "$(cat "$input/prompt.md")" --model "$model" --effort "$effort" \
       --disable-slash-commands --sandbox --settings "$settings_file" --add-dir "$input" \
       --output-format text) < /dev/null > "$out_dir/antigravity.md" 2> "$out_dir/antigravity.log" || rc=$?
     ;;
@@ -150,7 +171,7 @@ EOF
         -m "numes/$model" "$(cat "$input/prompt.md")") \
         < /dev/null > "$out_dir/opencode.md" 2>> "$out_dir/opencode.log" || rc=$?
       if [[ $rc -eq 0 ]] && grep -v '^[[:space:]]*$' "$out_dir/opencode.md" | tail -1 |
-        grep -qE '^[[:space:]]*VERDICT: (merge|changes-needed)[[:space:]]*$'; then
+        grep -qE "$verdict_re"; then
         break
       fi
       echo "=== $model failed (exit $rc or no VERDICT line)" >> "$out_dir/opencode.log"

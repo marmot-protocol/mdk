@@ -23,9 +23,9 @@ import dependents_nextest  # noqa: E402
 from dependents_nextest import TEST_FILTER, nextest_commands  # noqa: E402
 
 
-def nextest_command(files: list[str], metadata: dict, features: list[str]) -> list[str] | None:
+def nextest_command(files: list[str], metadata: dict, features: list[str], *, full: bool = True) -> list[str] | None:
     """The workspace-suite command (the first one), or `None` when nothing is selected."""
-    commands = nextest_commands(files, metadata, features)
+    commands = nextest_commands(files, metadata, features, full=full)
     return commands[0] if commands else None
 
 FEATURES = ["wn-cli/test-policy-overrides", "cgka-engine/test-policy-overrides", "cgka-engine/test-crash-hooks"]
@@ -60,6 +60,7 @@ WORKSPACE = metadata(
         "marmot-app": ("crates/marmot-app", ["marmot-session", "transport-nostr"]),
         "wn-cli": ("crates/cli", ["marmot-app"]),
         "cgka-conformance-simulator": ("crates/cgka-conformance-simulator", ["marmot-app"]),
+        "convergence-campaign-runner": ("crates/convergence-campaign-runner", ["cgka-conformance-simulator"]),
         "marmot-markdown": ("crates/marmot-markdown", []),
         "marmot-app-tests": ("crates/marmot-app/tests", []),
     }
@@ -87,20 +88,20 @@ class DependentsNextestTests(unittest.TestCase):
             ("crates/marmot-c/tests/c_abi/main.rs", ["marmot-c"]),
         ):
             with self.subTest(path=path):
-                command, = nextest_commands([path], graph, FEATURES)
+                command, = nextest_commands([path], graph, FEATURES, full=True)
                 self.assertEqual(packages(command), expected)
 
     def test_a_lower_crate_change_runs_every_crate_that_depends_on_it(self):
         # #3814 changed `transport-nostr` and broke `marmot-app` tests; local checks ran
         # only `transport-nostr`.
-        command = nextest_command(["crates/transport-nostr/src/lib.rs"], WORKSPACE, FEATURES)
-        self.assertEqual(packages(command), ["marmot-app", "transport-nostr", "wn-cli"])
+        command = nextest_command(["crates/transport-nostr/src/lib.rs"], WORKSPACE, FEATURES, full=True)
+        self.assertEqual(packages(command), ["convergence-campaign-runner", "marmot-app", "transport-nostr", "wn-cli"])
         self.assertEqual(command[-2:], ["-E", TEST_FILTER])
 
     def test_a_change_reaching_wn_cli_also_runs_its_cli_journeys(self):
         # #3819 changed `marmot-app` and broke `wn-cli`'s CLI e2e suite, which the workspace
         # run leaves out (CI runs it as its own job so it cannot starve the unit tests).
-        commands = nextest_commands(["crates/marmot-session/src/runtime.rs"], WORKSPACE, FEATURES)
+        commands = nextest_commands(["crates/marmot-session/src/runtime.rs"], WORKSPACE, FEATURES, full=True)
         self.assertEqual(len(commands), 2)
         self.assertEqual(
             commands[1],
@@ -108,42 +109,55 @@ class DependentsNextestTests(unittest.TestCase):
              "--features", "wn-cli/test-policy-overrides", "--test", "cli"],
         )
         self.assertEqual(len(nextest_commands(["crates/cgka-engine/src/lib.rs"], metadata(
-            {"cgka-engine": ("crates/cgka-engine", [])}), FEATURES)), 1)
+            {"cgka-engine": ("crates/cgka-engine", [])}), FEATURES, full=True)), 1)
 
     def test_canary_features_are_kept_only_where_cargo_accepts_them(self):
         # Cargo rejects `pkg/feature` unless `pkg` is selected or a direct dependency of one.
-        session = nextest_command(["crates/marmot-session/src/runtime.rs"], WORKSPACE, FEATURES)
-        self.assertEqual(packages(session), ["marmot-app", "marmot-session", "wn-cli"])
+        session = nextest_command(["crates/marmot-session/src/runtime.rs"], WORKSPACE, FEATURES, full=True)
+        self.assertEqual(packages(session), ["convergence-campaign-runner", "marmot-app", "marmot-session", "wn-cli"])
         self.assertEqual(features(session), FEATURES)
-        nostr = nextest_command(["crates/transport-nostr/src/lib.rs"], WORKSPACE, FEATURES)
+        nostr = nextest_command(["crates/transport-nostr/src/lib.rs"], WORKSPACE, FEATURES, full=True)
         self.assertEqual(features(nostr), ["wn-cli/test-policy-overrides"])
-        markdown = nextest_command(["crates/marmot-markdown/src/lib.rs"], WORKSPACE, FEATURES)
+        markdown = nextest_command(["crates/marmot-markdown/src/lib.rs"], WORKSPACE, FEATURES, full=True)
         self.assertNotIn("--features", markdown)
 
     def test_a_nested_crate_change_belongs_to_the_innermost_crate(self):
-        command = nextest_command(["crates/marmot-app/tests/app/main.rs"], WORKSPACE, FEATURES)
+        command = nextest_command(["crates/marmot-app/tests/app/main.rs"], WORKSPACE, FEATURES, full=True)
         self.assertEqual(packages(command), ["marmot-app-tests"])
 
     def test_shared_build_inputs_select_the_whole_workspace_except_the_simulator(self):
         for shared in ("Cargo.lock", "Cargo.toml", ".cargo/config.toml", "rust-toolchain.toml", ".config/nextest.toml"):
             with self.subTest(shared=shared):
-                command = nextest_command([shared], WORKSPACE, FEATURES)
+                command = nextest_command([shared], WORKSPACE, FEATURES, full=True)
                 self.assertNotIn("cgka-conformance-simulator", packages(command))
-                self.assertEqual(len(packages(command)), 7)
+                self.assertEqual(len(packages(command)), 8)
 
     def test_docs_and_non_crate_changes_select_nothing(self):
         for files in (["crates/marmot-app/AGENTS.md"], ["scripts/dependents_nextest.py"], ["docs/x.md"]):
             with self.subTest(files=files):
-                self.assertIsNone(nextest_command(files, WORKSPACE, FEATURES))
+                self.assertIsNone(nextest_command(files, WORKSPACE, FEATURES, full=True))
 
     def test_executable_markdown_fixtures_select_their_crate(self):
         # `marmot-markdown`'s golden tests parse these `.md` files; skipping them as docs
         # would let a broken fixture through.
-        command = nextest_command(["crates/marmot-markdown/tests/golden/kitchen_sink.md"], WORKSPACE, FEATURES)
+        command = nextest_command(["crates/marmot-markdown/tests/golden/kitchen_sink.md"], WORKSPACE, FEATURES, full=True)
         self.assertEqual(packages(command), ["marmot-markdown"])
 
-    def test_a_simulator_only_change_is_left_to_its_own_smoke(self):
-        self.assertIsNone(nextest_command(["crates/cgka-conformance-simulator/src/lib.rs"], WORKSPACE, FEATURES))
+    def test_a_simulator_only_change_checks_its_reverse_dependents(self):
+        # `convergence-campaign-runner` depends on `cgka-conformance-simulator`: fast mode
+        # still cargo-checks the runner, and full mode runs its nextest suite.
+        checks = dependents_nextest.check_commands(
+            ["crates/cgka-conformance-simulator/src/lib.rs"], WORKSPACE, FEATURES, full=False
+        )
+        self.assertEqual(len(checks), 1)
+        self.assertEqual(packages(checks[0]), ["convergence-campaign-runner"])
+        self.assertIsNone(nextest_command(["crates/cgka-conformance-simulator/src/lib.rs"], WORKSPACE, FEATURES, full=False))
+        full_cmd = nextest_command(["crates/cgka-conformance-simulator/src/lib.rs"], WORKSPACE, FEATURES, full=True)
+        self.assertEqual(packages(full_cmd), ["convergence-campaign-runner"])
+        # A simulator with no reverse dependents selects nothing.
+        solo = metadata({"cgka-conformance-simulator": ("crates/cgka-conformance-simulator", [])})
+        self.assertEqual(dependents_nextest.check_commands(["crates/cgka-conformance-simulator/src/lib.rs"], solo, FEATURES), [])
+        self.assertIsNone(nextest_command(["crates/cgka-conformance-simulator/src/lib.rs"], solo, FEATURES, full=True))
 
     def test_main_does_not_acquire_verify_lock_when_printing_or_empty(self):
         events: list[str] = []
@@ -176,14 +190,14 @@ class DependentsNextestTests(unittest.TestCase):
             self.assertEqual(run_mock.call_count, 1)
 
     def test_build_command_compiles_the_same_targets_without_running(self):
-        command = nextest_commands(["crates/cli/src/main.rs"], WORKSPACE, FEATURES)[-1]
+        command = nextest_commands(["crates/cli/src/main.rs"], WORKSPACE, FEATURES, full=True)[-1]
         build = dependents_nextest.build_command(command)
         self.assertEqual(build[:7], ["nice", "-n", "10", "cargo", "nextest", "run", "--no-run"])
         self.assertNotIn("-E", build)
         self.assertNotIn("--no-fail-fast", build)
         self.assertEqual(build[7:], [arg for arg in command[3:] if arg != "--no-fail-fast"])
 
-        filtered = nextest_command(["crates/marmot-session/src/runtime.rs"], WORKSPACE, FEATURES)
+        filtered = nextest_command(["crates/marmot-session/src/runtime.rs"], WORKSPACE, FEATURES, full=True)
         self.assertNotIn(TEST_FILTER, dependents_nextest.build_command(filtered))
 
     def test_main_builds_before_taking_the_verify_lock(self):
@@ -269,7 +283,7 @@ class DependentsNextestTests(unittest.TestCase):
         )
         self.assertEqual(len(checks), 1)
         self.assertEqual(checks[0][:7], ["nice", "-n", "10", "cargo", "check", "--locked", "--all-targets"])
-        self.assertEqual(packages(checks[0]), ["marmot-app", "wn-cli"])
+        self.assertEqual(packages(checks[0]), ["convergence-campaign-runner", "marmot-app", "wn-cli"])
         self.assertEqual(features(checks[0]), ["wn-cli/test-policy-overrides"])
 
         commands = nextest_commands(["crates/transport-nostr/src/lib.rs"], WORKSPACE, FEATURES, full=False)
@@ -280,8 +294,39 @@ class DependentsNextestTests(unittest.TestCase):
         # Shared build inputs select all workspace crates directly, so fast mode still tests the whole workspace.
         self.assertEqual(dependents_nextest.check_commands(["Cargo.lock"], WORKSPACE, FEATURES, full=False), [])
         shared_cmds = nextest_commands(["Cargo.lock"], WORKSPACE, FEATURES, full=False)
-        self.assertEqual(len(packages(shared_cmds[0])), 7)
+        self.assertEqual(len(packages(shared_cmds[0])), 8)
         self.assertEqual(len(shared_cmds), 2)
+
+    def test_main_propagates_failed_reverse_dependent_check(self):
+        events: list[str] = []
+
+        @contextmanager
+        def fake_lock(label: str):
+            events.append(f"lock:{label}")
+            yield
+
+        def fake_run_command(cmd, cwd=None, **_kwargs):
+            if "check" in cmd:
+                events.append("check:fail")
+                return 1, None
+            events.append("other")
+            return 0, None
+
+        with (
+            mock.patch.dict(
+                sys.modules,
+                {"with_verify_lock": mock.Mock(acquire_verify_lock=fake_lock, run_command=fake_run_command)},
+            ),
+            mock.patch("dependents_nextest.git_changed_files", return_value=["crates/cgka-conformance-simulator/src/lib.rs"]),
+            mock.patch(
+                "dependents_nextest.subprocess.run",
+                return_value=mock.Mock(stdout=json.dumps(WORKSPACE), returncode=0),
+            ),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            self.assertEqual(dependents_nextest.main(["--base", "origin/master"]), 1)
+
+        self.assertEqual(events, ["check:fail"])
 
     def test_main_skips_the_run_of_a_command_whose_build_failed(self):
         events: list[str] = []

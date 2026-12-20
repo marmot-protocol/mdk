@@ -732,6 +732,77 @@ class PrTrailerTests(unittest.TestCase):
         finally:
             tmp.cleanup()
 
+    def test_review_local_arbiter_mode_and_round_cap(self) -> None:
+        prepare = ROOT / ".agents/skills/review-local/scripts/prepare-round.sh"
+        check_seat = ROOT / ".agents/skills/review-local/scripts/check-seat.sh"
+        cleanup = ROOT / ".agents/skills/review-local/scripts/cleanup-round.sh"
+        tmp, repo, _base = self.make_repo()
+        self.addCleanup(tmp.cleanup)
+        notes_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(notes_tmp.cleanup)
+        git(repo, "remote", "add", "origin", str(repo))
+        git(repo, "fetch", "origin")
+        git(repo, "switch", "-c", "topic")
+        self.commit_file(repo, "work.txt", "hello\n", "Change")
+        ext_notes = Path(notes_tmp.name) / "notes.md"
+        ext_notes.write_text("Grouped findings from rounds 1-3\n", encoding="utf-8")
+
+        # Round 4 without approval is refused; round 5 with --arbiter-approved is also refused.
+        r4_denied = subprocess.run(
+            ["bash", str(prepare), "claude", "codex", "--round", "4", "--notes", str(ext_notes), "--base", "origin/master"],
+            cwd=repo, capture_output=True, text=True,
+        )
+        self.assertEqual(r4_denied.returncode, 3)
+        r5_denied = subprocess.run(
+            ["bash", str(prepare), "claude", "codex", "--round", "5", "--arbiter-approved", "--notes", str(ext_notes), "--base", "origin/master"],
+            cwd=repo, capture_output=True, text=True,
+        )
+        self.assertEqual(r5_denied.returncode, 3)
+
+        # Round 4 with --arbiter-approved succeeds.
+        r4_ok = subprocess.run(
+            ["bash", str(prepare), "claude", "--round", "4", "--arbiter-approved", "--notes", str(ext_notes), "--base", "origin/master"],
+            cwd=repo, capture_output=True, text=True,
+        )
+        self.assertEqual(r4_ok.returncode, 0, r4_ok.stderr)
+        kv = dict(line.split("=", 1) for line in r4_ok.stdout.strip().splitlines())
+        subprocess.run(["bash", str(cleanup), kv["REVIEW_DIR"]], cwd=repo, check=True)
+        Path(kv["OUT_DIR"]).rmdir()
+
+        # --arbiter prepares an arbiter prompt and check-seat validates all 4 ARBITER_VERDICT values.
+        arb = subprocess.run(
+            ["bash", str(prepare), "codex", "--round", "3", "--arbiter", "--notes", str(ext_notes), "--base", "origin/master"],
+            cwd=repo, capture_output=True, text=True,
+        )
+        self.assertEqual(arb.returncode, 0, arb.stderr)
+        arb_kv = dict(line.split("=", 1) for line in arb.stdout.strip().splitlines())
+        review_dir = Path(arb_kv["REVIEW_DIR"])
+        out_dir = Path(arb_kv["OUT_DIR"])
+        try:
+            self.assertEqual((review_dir / ".mode").read_text(encoding="utf-8").strip(), "arbiter")
+            prompt_text = (review_dir / "codex-input" / "prompt.md").read_text(encoding="utf-8")
+            self.assertIn("ARBITER_VERDICT: override-merge", prompt_text)
+            for verdict in ("override-merge", "one-more-round", "redesign", "escalate-human"):
+                (out_dir / "codex.md").write_text(f"Reasoning\n\nARBITER_VERDICT: {verdict}\n", encoding="utf-8")
+                chk = subprocess.run(
+                    ["bash", str(check_seat), "codex", str(review_dir), str(out_dir), "0"],
+                    cwd=repo, capture_output=True, text=True,
+                )
+                self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+                self.assertIn(f"ARBITER_VERDICT: {verdict}", chk.stdout)
+            # Ordinary VERDICT is rejected in arbiter mode.
+            (out_dir / "codex.md").write_text("Reasoning\n\nVERDICT: merge\n", encoding="utf-8")
+            bad = subprocess.run(
+                ["bash", str(check_seat), "codex", str(review_dir), str(out_dir), "0"],
+                cwd=repo, capture_output=True, text=True,
+            )
+            self.assertEqual(bad.returncode, 1)
+        finally:
+            subprocess.run(["bash", str(cleanup), str(review_dir)], cwd=repo, check=False)
+            for child in out_dir.iterdir():
+                child.unlink()
+            out_dir.rmdir()
+
 
 if __name__ == "__main__":
     unittest.main()

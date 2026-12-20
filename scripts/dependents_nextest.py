@@ -107,8 +107,8 @@ def check_commands(
     """Return `cargo check` commands for reverse-dependent crates in fast mode; empty in full mode."""
     if full:
         return []
-    direct, dependents_only, deps = _selected_packages(files, metadata)
-    if not direct or not dependents_only:
+    _direct, dependents_only, deps = _selected_packages(files, metadata)
+    if not dependents_only:
         return []
     kept = _kept_features(dependents_only, deps, features)
     command = ["nice", "-n", "10", "cargo", "check", "--locked", "--all-targets"]
@@ -120,7 +120,7 @@ def check_commands(
 
 
 def nextest_commands(
-    files: list[str], metadata: dict, features: list[str], *, full: bool = True
+    files: list[str], metadata: dict, features: list[str], *, full: bool = False
 ) -> list[list[str]]:
     """Return the nextest commands for a change, empty when it touches no testable crate."""
     direct, dependents_only, deps = _selected_packages(files, metadata)
@@ -210,6 +210,12 @@ def main(argv: list[str] | None = None) -> int:
     # Typecheck reverse dependents (fast mode) and compile every test binary before
     # taking a verify slot so holding a slot never idles the machine on compilation.
     failed = False
+    if checks:
+        print(
+            "dependents-nextest: fast mode checks reverse dependents without running their suites "
+            "(pass --full for cross-crate pub or core invariant changes)",
+            flush=True,
+        )
     for check in checks:
         print("dependents-nextest: " + " ".join(check), flush=True)
         rc, cancelled = run_command(check, cwd=ROOT)
@@ -226,15 +232,16 @@ def main(argv: list[str] | None = None) -> int:
         if rc == 0:
             runnable.append(command)
     failed |= len(runnable) != len(commands)
-    if not runnable:
+    if commands and not runnable:
         return 1
-    with acquire_verify_lock("dependents-nextest"):
-        for command in runnable:
-            print("dependents-nextest: " + " ".join(command), flush=True)
-            rc, cancelled = run_command(command, cwd=ROOT)
-            if cancelled is not None:
-                return rc
-            failed |= rc != 0
+    if runnable:
+        with acquire_verify_lock("dependents-nextest"):
+            for command in runnable:
+                print("dependents-nextest: " + " ".join(command), flush=True)
+                rc, cancelled = run_command(command, cwd=ROOT)
+                if cancelled is not None:
+                    return rc
+                failed |= rc != 0
     return 1 if failed else 0
 
 

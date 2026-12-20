@@ -82,7 +82,7 @@ allow rules, so a launch does not stall on a prompt.
 
 | Script | Does |
 | --- | --- |
-| `prepare-round.sh <seat-a> [<seat-b>] --round n [--user-approved \| --arbiter-approved] [--context file] [--notes file] [--base ref]` | Fetches, finds the merge base, and gives each seat a checkout plus read-only copies of the diff, commit series, checklist, guidelines, context, notes, and prompt. Prints `REVIEW_DIR`, `OUT_DIR`, `BASE`, `HEAD_SHA`, `ROUND`. Refuses a round past 3 without `--arbiter-approved` (round 4 only) or `--user-approved` |
+| `prepare-round.sh <seat-a> [<seat-b>] --round n [--user-approved \| --arbiter-approved] [--arbiter] [--context file] [--notes file] [--base ref]` | Fetches, finds the merge base, and gives each seat a checkout plus read-only copies of the diff, commit series, checklist, guidelines, context, notes, and prompt. Prints `REVIEW_DIR`, `OUT_DIR`, `BASE`, `HEAD_SHA`, `ROUND`. Refuses a round past 3 without `--arbiter-approved` (round 4 only) or `--user-approved`. Pass `--arbiter` to prepare a Staff Arbiter escalation round (`launch-review.sh` elevates reasoning effort; `check-seat.sh` validates `ARBITER_VERDICT:` lines) |
 | `launch-review.sh <seat> <review-dir> <out-dir>` | Runs one seat with its restriction flags. Review → `<out-dir>/<seat>.md`, stamped with the seat and model; log → `<out-dir>/<seat>.log` |
 | `check-seat.sh <seat> <review-dir> <out-dir> <exit-code>` | Decides one seat: exit 0, a final `VERDICT:` line, and a checkout with no writes |
 | `cleanup-round.sh <review-dir>` | Removes the round's checkouts and inputs |
@@ -226,12 +226,25 @@ Signs of a flawed design or request:
 ### Staff Arbiter before human escalation
 
 Before interrupting the human on a non-converging review (when no `AGENTS.md`
-invariant would be weakened), invoke a **Staff Arbiter**: 1–2 high-reasoning,
-read-only seat(s) distinct from the author (for example Codex high/max
-reasoning, Gemini Carbon, or Claude Opus max effort). Give the Arbiter the
-original issue/request, the full branch diff, and all findings grouped by root
-cause across rounds. The Arbiter does not edit code; it returns exactly one
-structured verdict line:
+invariant would be weakened), invoke a **Staff Arbiter** through the same
+read-only scripts so every restriction and checkout-write tripwire is enforced.
+Pick 1–2 launchable seat(s) (`codex`, `claude`, `antigravity`, `cursor`, or
+`opencode`) distinct from the author (and, when a third seat is available,
+distinct from the prior reviewers). Put the grouped findings across all rounds
+and your responses in `--notes`, then run:
+
+```sh
+bash /abs/repo/.agents/skills/review-local/scripts/prepare-round.sh <arbiter-seat> [<arbiter-seat-2>] --round <n> --arbiter --context /abs/context.md --notes /abs/arbiter-notes.md
+bash /abs/repo/.agents/skills/review-local/scripts/launch-review.sh <arbiter-seat> /abs/review-dir /abs/out-dir
+bash /abs/repo/.agents/skills/review-local/scripts/check-seat.sh <arbiter-seat> /abs/review-dir /abs/out-dir <exit-code>
+bash /abs/repo/.agents/skills/review-local/scripts/cleanup-round.sh /abs/review-dir
+```
+
+`prepare-round.sh --arbiter` writes a read-only `.mode` marker (`arbiter`) and
+an Arbiter prompt; `launch-review.sh` elevates reasoning effort (`codex` high,
+`claude` max, `antigravity` high) while keeping all read-only tool and MCP
+restrictions; `check-seat.sh` verifies zero checkout writes and requires one of
+four exact final verdict lines (keep `<out-dir>/<seat>.md` as audit evidence):
 
 - `ARBITER_VERDICT: override-merge` — the remaining findings are non-blocking
   nits or false positives and the committed head is safe to ship. Record

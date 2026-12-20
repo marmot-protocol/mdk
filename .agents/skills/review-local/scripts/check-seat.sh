@@ -23,17 +23,32 @@ if [[ "$exit_code" != 0 ]]; then
   failed=1
 fi
 
+mode="review"
+if [[ -f "$review_dir/.mode" ]]; then
+  mode="$(cat "$review_dir/.mode")"
+fi
+
 verdict=""
 if [[ -f "$review" ]]; then
   verdict="$(grep -v '^[[:space:]]*$' "$review" | tail -1 | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' || true)"
 fi
-case "$verdict" in
-  "VERDICT: merge" | "VERDICT: changes-needed") ;;
-  *)
-    echo "FAIL $seat: $review does not end with a VERDICT line"
-    failed=1
-    ;;
-esac
+if [[ "$mode" == "arbiter" ]]; then
+  case "$verdict" in
+    "ARBITER_VERDICT: override-merge" | "ARBITER_VERDICT: one-more-round" | "ARBITER_VERDICT: redesign" | "ARBITER_VERDICT: escalate-human") ;;
+    *)
+      echo "FAIL $seat: $review does not end with an ARBITER_VERDICT line"
+      failed=1
+      ;;
+  esac
+else
+  case "$verdict" in
+    "VERDICT: merge" | "VERDICT: changes-needed") ;;
+    *)
+      echo "FAIL $seat: $review does not end with a VERDICT line"
+      failed=1
+      ;;
+  esac
+fi
 
 # A fresh checkout has no ignored files, so --ignored also catches writes to
 # ignored paths such as build output.

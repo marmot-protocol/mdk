@@ -4,13 +4,17 @@
 # guidelines and the prompt, and an output directory no reviewer is given.
 #
 # usage: prepare-round.sh <seat-a> [<seat-b>] --round n [--user-approved | --arbiter-approved]
-#                         [--context file] [--notes file] [--base ref]
+#                         [--arbiter] [--context file] [--notes file] [--base ref]
 #   seat       codex | claude | antigravity | cursor | opencode; one seat only to replace a
-#              seat that could not run (see SKILL.md)
+#              seat that could not run, or for a single-seat Staff Arbiter (see SKILL.md)
 #   --round    this round's number (SKILL.md says how to count). Rounds after
 #              the first need --notes. Rounds past the limit need
 #              --arbiter-approved (allows round 4 only) or --user-approved:
 #              the Staff Arbiter or user read the stop report and chose to go on
+#   --arbiter  prepare a read-only Staff Arbiter escalation round (requires --notes
+#              with grouped findings from prior rounds; marks the round so
+#              launch-review.sh uses high/max reasoning and check-seat.sh
+#              validates ARBITER_VERDICT lines)
 #   --context  what the change is for: the issue text or the user's request
 #   --notes    later rounds only: previous findings and the author's answers
 #   --base     defaults to the remote's default branch (origin/HEAD)
@@ -23,7 +27,7 @@ set -euo pipefail
 round_limit=3
 
 usage() {
-  echo "usage: prepare-round.sh <seat-a> [<seat-b>] --round n [--user-approved | --arbiter-approved] [--context file] [--notes file] [--base ref]" >&2
+  echo "usage: prepare-round.sh <seat-a> [<seat-b>] --round n [--user-approved | --arbiter-approved] [--arbiter] [--context file] [--notes file] [--base ref]" >&2
   exit 2
 }
 
@@ -39,6 +43,7 @@ base_ref=""
 round=""
 user_approved=0
 arbiter_approved=0
+arbiter_mode=0
 while [[ $# -gt 0 ]]; do
   if [[ $1 == --user-approved ]]; then
     user_approved=1
@@ -47,6 +52,11 @@ while [[ $# -gt 0 ]]; do
   fi
   if [[ $1 == --arbiter-approved ]]; then
     arbiter_approved=1
+    shift
+    continue
+  fi
+  if [[ $1 == --arbiter ]]; then
+    arbiter_mode=1
     shift
     continue
   fi
@@ -65,11 +75,15 @@ if [[ ! $round =~ ^[1-9][0-9]*$ ]]; then
   echo "--round <n> is required: 1 for a change's first round (see SKILL.md)" >&2
   exit 2
 fi
-if [[ $round -gt 1 && -z $notes_file ]]; then
+if [[ $arbiter_mode -eq 1 && -z $notes_file ]]; then
+  echo "--arbiter needs --notes: the grouped findings and author responses from prior rounds" >&2
+  exit 2
+fi
+if [[ $arbiter_mode -eq 0 && $round -gt 1 && -z $notes_file ]]; then
   echo "round $round needs --notes: the previous findings and your answer to each" >&2
   exit 2
 fi
-if [[ $round -gt $round_limit && $user_approved -eq 0 ]]; then
+if [[ $arbiter_mode -eq 0 && $round -gt $round_limit && $user_approved -eq 0 ]]; then
   if [[ $arbiter_approved -eq 1 && $round -eq $((round_limit + 1)) ]]; then
     :
   else
@@ -161,6 +175,13 @@ out_dir="$(cd "$(mktemp -d "$tmp_root/review-out.XXXXXX")" && pwd -P)"
 # under a path nobody was told; remove the partial round.
 trap 'bash "$script_dir/cleanup-round.sh" "$review_dir" >&2; rmdir "$out_dir"' ERR
 
+if [[ $arbiter_mode -eq 1 ]]; then
+  printf 'arbiter\n' > "$review_dir/.mode"
+else
+  printf 'review\n' > "$review_dir/.mode"
+fi
+chmod a-w "$review_dir/.mode"
+
 for seat in "${seats[@]}"; do
   git worktree add --quiet --detach "$review_dir/$seat" "$head_sha"
   input="$review_dir/$seat-input"
@@ -172,18 +193,58 @@ for seat in "${seats[@]}"; do
   if [[ -n "$context_file" ]]; then
     cp "$context_file" "$input/context.md"
   fi
+  if [[ -n "$notes_file" ]]; then
+    cp "$notes_file" "$input/notes.md"
+  fi
 
-  {
-    cat <<EOF
+  if [[ $arbiter_mode -eq 1 ]]; then
+    {
+      cat <<EOF
+You are the read-only Staff Arbiter for a non-converging review of the
+$repo_name repository. Your working directory is a checkout of the head commit.
+The change is the diff in $input/change.diff (base $base, head $head_sha).
+Read $input/commits.txt for the commit series, and read $input/notes.md for the
+grouped review findings and author responses across prior rounds.
+EOF
+      if [[ -n "$context_file" ]]; then
+        echo "What the change is for (the issue or request) is in $input/context.md."
+      fi
+      cat <<EOF
+
+Read $input/review-checks.md, $input/karpathy-guidelines.md, and
+$input/simplicity-guidelines.md. Do not edit files, build or run the reviewed
+code, commit, push, or post anything.
+
+Decide which single action is right for this branch:
+- ARBITER_VERDICT: override-merge — remaining objections are non-blocking nits
+  or false positives and this head is safe to ship without weakening any
+  AGENTS.md invariant.
+- ARBITER_VERDICT: one-more-round — a narrow, well-defined tail remains; give
+  exact surgical instructions for one final round (capped at round 4).
+- ARBITER_VERDICT: redesign — the approach has a structural flaw; state the
+  root cause and the architectural direction to take instead.
+- ARBITER_VERDICT: escalate-human — a genuine product, spec, or invariant
+  trade-off belongs to a human.
+
+Lead with your reasoning and concrete evidence, then end with exactly one line:
+ARBITER_VERDICT: override-merge
+ARBITER_VERDICT: one-more-round
+ARBITER_VERDICT: redesign
+ARBITER_VERDICT: escalate-human
+EOF
+    } > "$input/prompt.md"
+  else
+    {
+      cat <<EOF
 Review a change to the $repo_name repository before it is merged. Your
 working directory is a checkout of the head commit. The change is the diff in
 $input/change.diff (base $base, head $head_sha). Read $input/commits.txt for
 the commit messages and, for a series, the patch for each commit.
 EOF
-    if [[ -n "$context_file" ]]; then
-      echo "What the change is for (the issue or request) is in $input/context.md."
-    fi
-    cat <<EOF
+      if [[ -n "$context_file" ]]; then
+        echo "What the change is for (the issue or request) is in $input/context.md."
+      fi
+      cat <<EOF
 
 Read $input/review-checks.md and apply every relevant check before giving a
 verdict. Read $input/karpathy-guidelines.md and $input/simplicity-guidelines.md
@@ -211,13 +272,13 @@ should-fix remains, even if you list minor findings; minor findings never
 block a merge. Say VERDICT: changes-needed only for a blocker or a
 should-fix.
 EOF
-    if [[ -n "$notes_file" ]]; then
-      printf '\nLater round: use the previous head and findings in %s to recheck the change.\n' \
-        "$input/notes.md"
-      cp "$notes_file" "$input/notes.md"
-    fi
-    printf '\nEnd with exactly one line: VERDICT: merge or VERDICT: changes-needed\n'
-  } > "$input/prompt.md"
+      if [[ -n "$notes_file" ]]; then
+        printf '\nLater round: use the previous head and findings in %s to recheck the change.\n' \
+          "$input/notes.md"
+      fi
+      printf '\nEnd with exactly one line: VERDICT: merge or VERDICT: changes-needed\n'
+    } > "$input/prompt.md"
+  fi
 
   chmod -R a-w "$input"
 done
