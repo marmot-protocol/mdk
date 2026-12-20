@@ -143,7 +143,6 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     ("account_sign_ins", Side::App, TableClass::LocalState),
     ("account_state", Side::App, TableClass::Ledger),
     ("agent_item_expired_targets", Side::App, TableClass::Ledger),
-    ("app_chat_list_write_epoch", Side::App, TableClass::LocalState),
     ("app_emoji_set_entries", Side::App, TableClass::Ledger),
     ("app_emoji_sets", Side::App, TableClass::Ledger),
     ("app_event_imports", Side::App, TableClass::Ledger),

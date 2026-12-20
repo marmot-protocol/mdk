@@ -16,7 +16,6 @@ pub struct SqliteAppStorage {
     pub(crate) connection: SharedConnection,
     pub(crate) notification_revision: Arc<AtomicU64>,
     pub(crate) recovery_fence_revision: Arc<AtomicU64>,
-    pub(crate) group_writes: crate::cross::group_writes::GroupWriteCounter,
 }
 
 impl SqliteAppStorage {

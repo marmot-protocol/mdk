@@ -789,12 +789,11 @@ fn uploaded_prepared_group_image_retry_recovers_from_engine_without_projection()
         // Simulate the narrow crash window: MLS creation is canonical, but
         // consumption fails and the best-effort app projection is absent.
         let path = app.account_storage_path("alice");
-        storage_sqlite::expect_uncounted_writes_for_test(&path);
         let keys = app.account_home().load_signing_keys("alice").unwrap();
         let key = app
             .sqlcipher_key("alice", &keys, &path, SqlcipherDatabaseKind::Session)
             .unwrap();
-        let connection = rusqlite::Connection::open(&path).unwrap();
+        let connection = rusqlite::Connection::open(path).unwrap();
         storage_sqlite::open_hardened_sqlcipher(
             &connection,
             &key,
@@ -12697,8 +12696,8 @@ async fn an_empty_checkpoint_skips_the_write_and_its_chat_list_rebuild() {
         Some(client.checkpointed_transport_timestamp.unwrap_or(0) + 1);
     assert_eq!(
         save(&mut client, &probe),
-        (true, false),
-        "a moved transport cursor is persisted without invalidating the chat list"
+        (true, true),
+        "a moved transport cursor is persisted"
     );
     assert_eq!(
         save(&mut client, &probe),
@@ -12709,26 +12708,14 @@ async fn an_empty_checkpoint_skips_the_write_and_its_chat_list_rebuild() {
     client
         .pending_local_group_deletion_frontier_clears
         .insert("aa".repeat(32), 1);
-    let skips_before_frontier = skips().0;
     assert!(
-        !save(&mut client, &probe).1,
-        "a pending frontier clear must not invalidate the chat list"
-    );
-    assert_eq!(
-        skips().0,
-        skips_before_frontier,
-        "a pending frontier clear runs a real save instead of skipping"
-    );
-    assert!(
-        client
-            .pending_local_group_deletion_frontier_clears
-            .is_empty(),
-        "and is cleared by that save"
+        save(&mut client, &probe).1,
+        "a pending frontier clear is persisted"
     );
     assert_eq!(
         save(&mut client, &probe),
         (false, false),
-        "and the next save skips"
+        "and cleared by that save"
     );
 
     // The clock moved back: a saved cursor beyond the allowed future skew
@@ -12736,23 +12723,9 @@ async fn an_empty_checkpoint_skips_the_write_and_its_chat_list_rebuild() {
     let future = Some(crate::unix_now_seconds() + 3_600);
     client.checkpointed_transport_timestamp = future;
     client.saved_transport_timestamp = future;
-    let skips_before_future = skips().0;
+    assert!(save(&mut client, &probe).1, "a future cursor is clamped");
     assert!(
-        !save(&mut client, &probe).1,
-        "a future cursor is clamped without invalidating the chat list"
-    );
-    assert_eq!(
-        skips().0,
-        skips_before_future,
-        "a future cursor is not skipped"
-    );
-    assert!(
-        !save(&mut client, &probe).1,
-        "and stays non-invalidating on every save until it is in range"
-    );
-    assert_eq!(
-        skips().0,
-        skips_before_future,
+        save(&mut client, &probe).1,
         "on every save until it is in range"
     );
 
@@ -12763,10 +12736,9 @@ async fn an_empty_checkpoint_skips_the_write_and_its_chat_list_rebuild() {
     client.checkpointed_transport_timestamp = in_range;
     client.saved_transport_timestamp = in_range;
     store_future_cursor(&probe);
-    assert_eq!(
-        save(&mut client, &probe),
-        (true, true),
-        "a stored future cursor from a foreign commit is clamped and invalidates the list"
+    assert!(
+        save(&mut client, &probe).1,
+        "a stored future cursor is clamped"
     );
     assert_eq!(
         save(&mut client, &probe),
@@ -12835,21 +12807,9 @@ async fn an_empty_checkpoint_skips_the_write_and_its_chat_list_rebuild() {
         "and the list picks the change up"
     );
 
-    // A clean empty-group real save persists without forcing a full chat-list
-    // rebuild, whereas a foreign commit racing with the save (before the
-    // post-save `foreign_app_write_epoch` sample) invalidates the warmed list
-    // immediately so the next skip stays clean. A subsequent foreign commit
-    // after the save returns still invalidates the next skip.
-    client
-        .pending_local_group_deletion_frontier_clears
-        .insert("ba".repeat(32), 1);
-    let skips_before_clean = skips().0;
-    assert!(
-        !save(&mut client, &probe).1,
-        "a clean empty-group save persists without forcing a full chat-list rebuild"
-    );
-    assert_eq!(skips().0, skips_before_clean, "a real save does not skip");
-
+    // A foreign commit right after a real save, before anything reads the
+    // version again, is still seen by the next skip: the save records the
+    // version from before it.
     client
         .pending_local_group_deletion_frontier_clears
         .insert("bb".repeat(32), 1);
@@ -12860,41 +12820,12 @@ async fn an_empty_checkpoint_skips_the_write_and_its_chat_list_rebuild() {
             .set_group_archived("alice", &racing_group, true)
             .unwrap();
     }));
-    let skips_before_racing = skips().0;
-    assert!(
-        save(&mut client, &probe).1,
-        "a foreign commit racing with a save invalidates the warmed list immediately"
-    );
-    assert_eq!(skips().0, skips_before_racing, "a real save does not skip");
-    assert_eq!(
-        save(&mut client, &probe),
-        (false, false),
-        "after immediate invalidation the next skip sees the recorded version and stays clean"
-    );
-    assert_eq!(
-        archived(&app),
-        Some(true),
-        "warmed list picks up racing archive"
-    );
-
-    MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .set_group_archived("alice", &group_hex, false)
-        .unwrap();
+    assert!(save(&mut client, &probe).1, "a real save");
     assert_eq!(
         save(&mut client, &probe),
         (false, true),
-        "a foreign commit after a save returns still invalidates the next skip"
+        "a commit just after a save still invalidates the next skip"
     );
-    assert_eq!(
-        archived(&app),
-        Some(false),
-        "warmed list picks up post-save unarchive"
-    );
-    MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .set_group_archived("alice", &group_hex, true)
-        .unwrap();
-    assert_eq!(save(&mut client, &probe), (false, true));
-    assert_eq!(archived(&app), Some(true));
 
     // Creating a chat refreshes only its own row. A foreign commit before
     // that save is not covered by it, so the creation's save compares
@@ -12926,290 +12857,6 @@ async fn an_empty_checkpoint_skips_the_write_and_its_chat_list_rebuild() {
         archived(&app),
         Some(false),
         "and the list shows the other runtime's change"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn delta_checkpoint_refreshes_only_dirty_group_without_marking_chat_list_stale() {
-    // mdk#4517: a single-group delta save refreshes that group's chat_list_rows
-    // entry inline and leaves chat_list_projection_stale clean so unrelated
-    // groups are not rebuilt on the next chat-list read.
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let g1 = client
-        .create_group("First Chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("g1");
-    let g2 = client
-        .create_group("Second Chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("g2");
-    let g1_hex = hex::encode(g1.as_slice());
-    let g2_hex = hex::encode(g2.as_slice());
-
-    // Warm the chat list so projection_stale is clean.
-    let initial_rows = app.chat_list("alice", false).unwrap();
-    assert_eq!(initial_rows.len(), 2);
-    assert!(
-        !app.inner
-            .chat_list_projection_stale
-            .lock()
-            .unwrap()
-            .is_stale("alice")
-    );
-
-    // Mutate only g1 directly through AppClient's delta checkpoint path and
-    // verify g1's chat-list row updates inline without marking the full
-    // account chat-list projection stale.
-    client.state.groups.get_hex_mut(&g1_hex).unwrap().archived = true;
-    client.mark_group_projection_dirty(&g1);
-    client
-        .save_state_with_pending_local_group_deletion_frontier_clears()
-        .unwrap();
-    assert!(
-        !app.inner
-            .chat_list_projection_stale
-            .lock()
-            .unwrap()
-            .is_stale("alice"),
-        "AppClient single-group delta save must not invalidate the entire chat list"
-    );
-    assert!(
-        app.chat_list_row("alice", &g1_hex)
-            .unwrap()
-            .expect("g1 row")
-            .archived
-    );
-    assert!(
-        !app.chat_list_row("alice", &g2_hex)
-            .unwrap()
-            .expect("g2 row")
-            .archived
-    );
-
-    // A real engine commit (`update_group_profile` commits an MLS update
-    // through `engine_storage`, advancing `app_storage`'s raw
-    // `PRAGMA data_version`, then checkpoints the dirty group) must STILL leave
-    // the warmed chat list valid (mdk#4517).
-    let app_dv_before_engine = app
-        .account_storage("alice")
-        .unwrap()
-        .app_storage()
-        .foreign_commit_version()
-        .unwrap();
-    client
-        .update_group_profile(&g1, Some("First Chat v2"), None)
-        .await
-        .unwrap();
-    let app_dv_after_engine = app
-        .account_storage("alice")
-        .unwrap()
-        .app_storage()
-        .foreign_commit_version()
-        .unwrap();
-    assert_ne!(
-        app_dv_before_engine, app_dv_after_engine,
-        "updating group profile must commit through engine_storage and advance app_storage data_version"
-    );
-    client
-        .save_state_with_pending_local_group_deletion_frontier_clears()
-        .unwrap();
-    assert!(
-        !app.inner
-            .chat_list_projection_stale
-            .lock()
-            .unwrap()
-            .is_stale("alice"),
-        "a real engine commit before a delta checkpoint must not invalidate the entire chat list"
-    );
-    assert_eq!(
-        app.chat_list_row("alice", &g1_hex)
-            .unwrap()
-            .expect("g1 row after engine commit")
-            .title,
-        "First Chat v2"
-    );
-
-    // A foreign commit on another MarmotApp instance before a non-empty
-    // AppClient delta save must still invalidate the warmed chat list.
-    MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .set_group_archived("alice", &g2_hex, true)
-        .unwrap();
-    client.state.groups.get_hex_mut(&g1_hex).unwrap().archived = false;
-    client.mark_group_projection_dirty(&g1);
-    client
-        .save_state_with_pending_local_group_deletion_frontier_clears()
-        .unwrap();
-    assert!(
-        app.inner
-            .chat_list_projection_stale
-            .lock()
-            .unwrap()
-            .is_stale("alice"),
-        "a foreign commit before a non-empty delta save must still invalidate the chat list"
-    );
-    assert!(
-        app.chat_list_row("alice", &g2_hex)
-            .unwrap()
-            .expect("g2 row")
-            .archived
-    );
-
-    // Interleaved window: re-warm the chat list, then have BOTH our own
-    // `engine_storage` commit (directly on `client.engine_storage`, with NO
-    // intervening checkpoint) AND an external `MarmotApp` runtime commit
-    // (`set_group_archived`) in the exact same checkpoint window before a
-    // single dirty-group delta checkpoint. The engine commit must NEVER mask
-    // the external app commit.
-    let _ = app.chat_list("alice", false).unwrap();
-    assert!(
-        !app.inner
-            .chat_list_projection_stale
-            .lock()
-            .unwrap()
-            .is_stale("alice")
-    );
-    let observed_before = client.observed_commit_version;
-    let app_dv_before_interleaved = app
-        .account_storage("alice")
-        .unwrap()
-        .app_storage()
-        .foreign_commit_version()
-        .unwrap();
-    {
-        use cgka_traits::storage::MessageStorage as _;
-        client
-            .engine_storage
-            .put_ingress_dedup_marker(&cgka_traits::types::MessageId::new([0x5a; 32]))
-            .unwrap();
-    }
-    assert_ne!(
-        app.account_storage("alice")
-            .unwrap()
-            .app_storage()
-            .foreign_commit_version()
-            .unwrap(),
-        app_dv_before_interleaved,
-        "direct engine_storage write must advance app_storage PRAGMA data_version"
-    );
-    assert_eq!(
-        client.observed_commit_version, observed_before,
-        "no intervening checkpoint may advance observed_commit_version"
-    );
-    MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .set_group_archived("alice", &g2_hex, false)
-        .unwrap();
-    client.state.groups.get_hex_mut(&g1_hex).unwrap().archived = true;
-    client.mark_group_projection_dirty(&g1);
-    client
-        .save_state_with_pending_local_group_deletion_frontier_clears()
-        .unwrap();
-    assert!(
-        app.inner
-            .chat_list_projection_stale
-            .lock()
-            .unwrap()
-            .is_stale("alice"),
-        "a concurrent engine commit must never mask an external app commit in the same checkpoint window"
-    );
-    assert!(
-        !app.chat_list_row("alice", &g2_hex)
-            .unwrap()
-            .expect("g2 row after concurrent unarchive")
-            .archived
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn set_group_archived_surfaces_foreign_connection_message_on_next_chat_list_read() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let g1 = client
-        .create_group("Archive Target", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("g1");
-    let g2 = client
-        .create_group("Other Chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("g2");
-    let g1_hex = hex::encode(g1.as_slice());
-    let g2_hex = hex::encode(g2.as_slice());
-    drop(client);
-
-    // Warm the no-worker `app`'s chat list.
-    let initial = app.chat_list("alice", true).unwrap();
-    assert_eq!(initial.len(), 2);
-    assert!(
-        !app.inner
-            .chat_list_projection_stale
-            .lock()
-            .unwrap()
-            .is_stale("alice")
-    );
-
-    // Another connection writes a message into `g2`'s timeline without updating
-    // `chat_list_rows`.
-    let other_app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    other_app
-        .account_storage("alice")
-        .unwrap()
-        .app_storage()
-        .record_app_event(&storage_sqlite::StoredAppEvent {
-            group_id_hex: g2_hex.clone(),
-            message_id_hex: "cc".repeat(32),
-            source_message_id_hex: Some("cc".repeat(32)),
-            direction: "received".to_owned(),
-            sender: "22".repeat(32),
-            plaintext: "written by second connection".to_owned(),
-            kind: cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
-            tags: Vec::new(),
-            recorded_at: 1_700_000_500,
-            received_at: 1_700_000_500,
-            source_epoch: None,
-            origin_commit_id: None,
-            moderation_grant: false,
-        })
-        .unwrap();
-
-    // Archiving `g1` on the no-worker `app` keeps invalidating the account's
-    // chat list so the foreign write on `g2` shows up on the next read.
-    app.set_group_archived("alice", &g1_hex, true).unwrap();
-    assert!(
-        app.inner
-            .chat_list_projection_stale
-            .lock()
-            .unwrap()
-            .is_stale("alice")
-    );
-    let rows = app.chat_list("alice", true).unwrap();
-    let g2_row = rows
-        .into_iter()
-        .find(|row| row.group_id_hex == g2_hex)
-        .expect("g2 row");
-    assert_eq!(
-        g2_row
-            .last_message
-            .as_ref()
-            .map(|msg| msg.plaintext.as_str()),
-        Some("written by second connection")
     );
 }
 

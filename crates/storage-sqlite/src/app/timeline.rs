@@ -2094,10 +2094,10 @@ fn rebuild_message_timeline_for_group_with_recovery_tx(
     let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, group_id_hex)?;
     let head_hex = chain.last().map(String::as_str).unwrap_or(group_id_hex);
     let events = app_events_for_rebuild_chain_tx(tx, &chain, recovery)?;
-    let chat_ids: HashSet<String> = events
+    let chat_ids: Vec<_> = events
         .iter()
         .filter(|event| event.kind == MARMOT_APP_EVENT_KIND_CHAT)
-        .map(|event| event.message_id_hex.clone())
+        .map(|event| (event.group_id_hex.clone(), event.message_id_hex.clone()))
         .collect();
     let removal_targets = removal_validation::targets(tx, head_hex, None)?;
     let expired_agent_items = chain_message_ids_tx(tx, &chain, "agent_item_expired_targets", "")?;
@@ -2120,18 +2120,12 @@ fn rebuild_message_timeline_for_group_with_recovery_tx(
     }
     rows.retain(|row| !is_deleted_failed_send(row));
     let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-    let deleted_rows = tx
-        .prepare_cached(&format!(
-            "DELETE FROM message_timeline WHERE {group_clause}"
-        ))
-        .storage()?
-        .execute(params_from_iter(chain.iter().map(String::as_str)))
-        .storage()?;
-    if deleted_rows > 0 || !rows.is_empty() {
-        crate::app::chat_list::invalidate_chain_head_unread_readiness_if_unprojected_tx(
-            tx, &chain, head_hex,
-        )?;
-    }
+    tx.prepare_cached(&format!(
+        "DELETE FROM message_timeline WHERE {group_clause}"
+    ))
+    .storage()?
+    .execute(params_from_iter(chain.iter().map(String::as_str)))
+    .storage()?;
     let read_marker: Option<String> = tx
         .query_row_cached(
             "SELECT last_read_message_id_hex FROM conversation_read_state WHERE group_id_hex = ?1",
@@ -2147,12 +2141,13 @@ fn rebuild_message_timeline_for_group_with_recovery_tx(
             synchronize_read_marker_tx(tx, &row)?;
         }
     }
-    reports::refresh_chain(tx, &chain, &chat_ids)?;
+    for (origin_group, message_id) in chat_ids {
+        reports::refresh(tx, &origin_group, &message_id)?;
+    }
     for hop in &chain {
         crate::app::attachment_history::refresh_reaction_attachment_sources_tx(tx, hop, None)?;
         crate::app::attachment_acquisition::reconcile_attachment_acquisition_tx(tx, hop, None)?;
     }
-    crate::app::account_projection::bump_chat_list_write_epoch_tx(tx)?;
     Ok(())
 }
 
@@ -2965,19 +2960,12 @@ pub(crate) fn upsert_message_timeline_projection_for_message_tx(
     let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, group_id_hex)?;
     let Some(row) = project_single_message_timeline_tx(tx, &chain, message_id_hex)? else {
         let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-        let deleted_rows = tx
-            .prepare_cached(&format!(
-                "DELETE FROM message_timeline WHERE {group_clause} AND message_id_hex = ?"
-            ))
-            .storage()?
-            .execute(chain_params(&chain, params![message_id_hex]))
-            .storage()?;
-        if deleted_rows > 0 {
-            let head_hex = chain.last().map(String::as_str).unwrap_or(group_id_hex);
-            crate::app::chat_list::invalidate_chain_head_unread_readiness_if_unprojected_tx(
-                tx, &chain, head_hex,
-            )?;
-        }
+        tx.prepare_cached(&format!(
+            "DELETE FROM message_timeline WHERE {group_clause} AND message_id_hex = ?"
+        ))
+        .storage()?
+        .execute(chain_params(&chain, params![message_id_hex]))
+        .storage()?;
         for hop in &chain {
             reports::refresh(tx, hop, message_id_hex)?;
             crate::app::attachment_history::refresh_reaction_attachment_sources_tx(
@@ -3372,10 +3360,6 @@ fn edit_events_targeting_message_in_chain_tx(
 
 fn upsert_message_timeline_row_tx(tx: &Connection, row: &TimelineRow) -> StorageResult<()> {
     write_message_timeline_row_tx(tx, row)?;
-    crate::app::chat_list::invalidate_unprojected_hop_head_unread_readiness_tx(
-        tx,
-        &row.group_id_hex,
-    )?;
     synchronize_read_marker_tx(tx, row)
 }
 
@@ -3884,9 +3868,6 @@ fn modify_message_rows_tx(
             .storage()?;
         affected = affected.saturating_add(changed);
     }
-    if affected > 0 && operation.contains("message_timeline") {
-        crate::app::chat_list::invalidate_unprojected_hop_head_unread_readiness_tx(tx, group)?;
-    }
     Ok(affected)
 }
 
@@ -3909,22 +3890,16 @@ fn scrub_retained_edit_bodies_tx(
     let message_ids = message_ids.iter().collect::<Vec<_>>();
     for chunk in message_ids.chunks(chunk_limit) {
         let placeholders = in_placeholders(chunk.len());
-        let updated_timeline = tx
-            .execute_cached(
-                &format!(
-                    "UPDATE message_timeline
-                     SET plaintext = zeroblob(octet_length(plaintext)), edit_json = NULL
-                     WHERE {group_clause} AND message_id_hex IN ({placeholders})
-                       AND edit_json IS NOT NULL"
-                ),
-                params_from_iter(chain.iter().chain(chunk.iter().copied())),
-            )
-            .storage()?;
-        if updated_timeline > 0 {
-            crate::app::chat_list::invalidate_chain_head_unread_readiness_if_unprojected_tx(
-                tx, chain, head_hex,
-            )?;
-        }
+        tx.execute_cached(
+            &format!(
+                "UPDATE message_timeline
+                 SET plaintext = zeroblob(octet_length(plaintext)), edit_json = NULL
+                 WHERE {group_clause} AND message_id_hex IN ({placeholders})
+                   AND edit_json IS NOT NULL"
+            ),
+            params_from_iter(chain.iter().chain(chunk.iter().copied())),
+        )
+        .storage()?;
         tx.execute_cached(
             &format!(
                 "UPDATE chat_list_rows

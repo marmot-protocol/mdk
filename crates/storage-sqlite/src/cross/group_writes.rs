@@ -78,11 +78,6 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 
 /// The scalar function every trigger calls: `(scope, key_kind, key)`.
 const FUNCTION: &str = "mdk_group_written";
-/// Non-deterministic scalar function returning this connection's current
-/// transaction/commit epoch (`>= 1`) so per-connection chat-list `TEMP`
-/// triggers bump durable `main.app_chat_list_write_epoch` at most once per
-/// transaction (mdk#4517).
-const CHAT_LIST_TX_EPOCH_FN: &str = "mdk_chat_list_tx_epoch";
 
 /// Scopes the triggers pass.
 const STATE: i64 = 0;
@@ -215,11 +210,6 @@ struct Counts {
     /// Writes to the history notices' inputs, as applied, and changes this
     /// counter could not attribute.
     recovery_notices: u64,
-    /// Unattributed file changes detected via `PRAGMA data_version` (e.g., a
-    /// raw non-`SqliteAccountStorage` writer or `VACUUM`), folded into
-    /// [`GroupWriteCounter::foreign_chat_list_writes`] alongside durable
-    /// `app_chat_list_write_epoch` (mdk#4517).
-    unattributed_chat_list_writes: u64,
     /// The path the file was first opened by, under test (see
     /// [`expect_uncounted_writes_for_test`]).
     #[cfg(any(test, feature = "test-support"))]
@@ -262,7 +252,6 @@ impl Counts {
         self.note(Note::Group(None, COMMITTED));
         self.note(Note::KeyPackages);
         self.note(Note::RecoveryNotices);
-        self.unattributed_chat_list_writes += 1;
         self.writes += 1;
     }
 }
@@ -284,11 +273,6 @@ struct ConnectionCounts {
     /// Commits SQLite made on the connection (its commit hook) that have not
     /// joined the file's counts yet.
     commits: AtomicU64,
-    /// Monotonically increasing commit/rollback counter on this connection
-    /// (exposed to SQLite as `load + 1 >= 1`) so per-connection chat-list
-    /// `TEMP` triggers update `main.app_chat_list_write_epoch` at most once
-    /// per transaction (mdk#4517).
-    chat_list_tx_epoch: AtomicU64,
 }
 
 /// One connection's notes that have not joined the file's counts yet.
@@ -399,58 +383,6 @@ impl GroupWriteCounter {
         self.lock().recovery_notices
     }
 
-    /// Durable count of committed writes to chat-list / app-projection inputs
-    /// through any *other* connection or OS process (`main.app_chat_list_write_epoch`
-    /// minus this connection's own `TEMP` bumps, plus any unattributed
-    /// `PRAGMA data_version` fallback bumps). Works both in autocommit (cached
-    /// per `(PRAGMA data_version, unattributed)`) and inside an active
-    /// transaction. Returns `None` once the connection is closed (mdk#4517).
-    pub(crate) fn foreign_chat_list_writes(&self, connection: &SharedConnection) -> Option<u64> {
-        if connection.is_closed() {
-            return None;
-        }
-        let read_durable_foreign = |conn: &Connection| -> Option<u64> {
-            conn.query_row_cached(
-                "SELECT m.generation - t.bumps
-                   FROM main.app_chat_list_write_epoch m,
-                        temp._mdk_own_chat_list_write_epoch t
-                  WHERE m.singleton = 1 AND t.singleton = 1",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .ok()
-            .map(|value| value as u64)
-        };
-        let conn = connection.lock().ok()?;
-        let autocommit = conn.is_autocommit();
-        if autocommit {
-            let data_version: i64 = conn
-                .query_row_cached("PRAGMA data_version", [], |row| row.get(0))
-                .ok()?;
-            let unattributed = self.lock().unattributed_chat_list_writes;
-            if let Some(cached) = connection.cached_app_foreign_epoch(data_version, unattributed) {
-                return Some(cached);
-            }
-            drop(conn);
-            let checked_data_version = self.check_unexplained_commits(connection);
-            let conn = connection.lock().ok()?;
-            let data_version_after: i64 = conn
-                .query_row_cached("PRAGMA data_version", [], |row| row.get(0))
-                .ok()?;
-            let durable_foreign = read_durable_foreign(&conn)?;
-            let unattributed_after = self.lock().unattributed_chat_list_writes;
-            let epoch = durable_foreign.wrapping_add(unattributed_after);
-            if conn.is_autocommit() && checked_data_version == Some(data_version_after) {
-                connection.cache_app_foreign_epoch(data_version_after, unattributed_after, epoch);
-            }
-            Some(epoch)
-        } else {
-            let durable_foreign = read_durable_foreign(&conn)?;
-            let unattributed = self.lock().unattributed_chat_list_writes;
-            Some(durable_foreign.wrapping_add(unattributed))
-        }
-    }
-
     /// The safety net under the triggers: SQLite moves a connection's
     /// `PRAGMA data_version` when any other connection, in this process or
     /// another, commits to the file. A move that no commit by another of this
@@ -484,13 +416,9 @@ impl GroupWriteCounter {
     /// listed them, since that one was not held. A commit counts once SQLite
     /// calls the commit hook, even if the commit then fails: that can explain
     /// a move that did not happen, never flag one that did.
-    /// Returns `Some(data_version)` when the check ran to completion and
-    /// recorded `pending.checked` for that `data_version`, or `None` when it
-    /// deferred (for example because a sibling connection was busy or in a
-    /// transaction).
-    fn check_unexplained_commits(&self, connection: &SharedConnection) -> Option<i64> {
+    fn check_unexplained_commits(&self, connection: &SharedConnection) {
         let Ok(own) = connection.lock() else {
-            return None;
+            return;
         };
         if !own.is_autocommit() {
             // A's publish reads counts only at a quiescent point, outside any
@@ -498,7 +426,7 @@ impl GroupWriteCounter {
             #[cfg(any(test, feature = "test-support"))]
             panic!("the group write count was read inside an open transaction");
             #[cfg(not(any(test, feature = "test-support")))]
-            return None;
+            return;
         }
         let (registered, connections) = {
             let counts = self.lock();
@@ -512,7 +440,7 @@ impl GroupWriteCounter {
                 // Its last handle is gone, but its drop has not closed it:
                 // the rollback that drop notes may already have moved the
                 // value.
-                None if other.is_alive() => return None,
+                None if other.is_alive() => return,
                 None => {}
             }
         }
@@ -520,7 +448,7 @@ impl GroupWriteCounter {
         for other in &others {
             match other.try_lock_idle() {
                 Ok(Some(guard)) if guard.is_autocommit() => held.push(guard),
-                Ok(_) => return None,
+                Ok(_) => return,
                 // Taken by its close, which waits out every guard on it: its
                 // commits were all applied, and it makes no more.
                 Err(_) => {}
@@ -529,7 +457,7 @@ impl GroupWriteCounter {
         let Ok(data_version) =
             own.query_row_cached("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
         else {
-            return None;
+            return;
         };
         let reported = {
             let mut pending = lock(&self.connection.pending);
@@ -537,7 +465,7 @@ impl GroupWriteCounter {
             if counts.registered != registered {
                 // Not held: a connection opened since may have committed
                 // without its release applying the commit yet.
-                return None;
+                return;
             }
             #[cfg(any(test, feature = "test-support"))]
             let declared = has_uncounted_writer(counts.path.as_deref());
@@ -581,7 +509,6 @@ impl GroupWriteCounter {
                  open it through `SqliteAccountStorage` so its writes are counted"
             );
         }
-        Some(data_version)
     }
 
     /// Fold this connection's pending notes, writes and commits into the
@@ -676,35 +603,6 @@ pub(crate) fn install(connection: &SharedConnection) -> StorageResult<GroupWrite
             Ok(0i64)
         })
         .storage()?;
-        // Non-deterministic (intentionally no `SQLITE_DETERMINISTIC`): returns
-        // this connection's current transaction/commit epoch (`>= 1`) so
-        // chat-list TEMP triggers bump durable `app_chat_list_write_epoch` at
-        // most once per transaction while rolling back atomically on
-        // transaction/savepoint rollback.
-        let tx_epoch = Arc::clone(&counter.connection);
-        conn.create_scalar_function(
-            CHAT_LIST_TX_EPOCH_FN,
-            0,
-            FunctionFlags::SQLITE_UTF8,
-            move |_| {
-                Ok(tx_epoch
-                    .chat_list_tx_epoch
-                    .load(Ordering::Relaxed)
-                    .wrapping_add(1) as i64)
-            },
-        )
-        .storage()?;
-        conn.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS _mdk_own_chat_list_write_epoch (
-                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                 bumps INTEGER NOT NULL,
-                 last_bumped_tx INTEGER NOT NULL
-             );
-             INSERT OR IGNORE INTO temp._mdk_own_chat_list_write_epoch (
-                 singleton, bumps, last_bumped_tx
-             ) VALUES (1, 0, 0);",
-        )
-        .storage()?;
         conn.execute_batch(&trigger_sql()).storage()?;
         conn.execute_batch(&replace_trigger_sql(&conn)?).storage()?;
         // After the TEMP triggers, whose creation writes only this
@@ -713,21 +611,14 @@ pub(crate) fn install(connection: &SharedConnection) -> StorageResult<GroupWrite
         let committed = Arc::clone(&counter.connection);
         conn.commit_hook(Some(move || {
             committed.commits.fetch_add(1, Ordering::AcqRel);
-            committed.chat_list_tx_epoch.fetch_add(1, Ordering::AcqRel);
             false
         }))
         .storage()?;
         // SQLite cannot say whether the transaction spilled, or whether it
         // wrote at all, so every rollback counts.
         let rolled_back = counter.clone();
-        conn.rollback_hook(Some(move || {
-            rolled_back
-                .connection
-                .chat_list_tx_epoch
-                .fetch_add(1, Ordering::AcqRel);
-            rolled_back.note_hookless_move(false);
-        }))
-        .storage()?;
+        conn.rollback_hook(Some(move || rolled_back.note_hookless_move(false)))
+            .storage()?;
         counter
     };
     let applied = counter.clone();
@@ -810,70 +701,6 @@ fn key_package_tables() -> [(&'static str, Rows); 2] {
 /// REPLACE deletes goes uncounted.
 fn recovery_notice_tables() -> [&'static str; 2] {
     ["account_recovery_epoch_gaps", "account_recovery_copies"]
-}
-
-/// Every durable non-cache `Side::App` table that feeds `chat_list_rows` and
-/// account projection state (mdk#4517). `TableClass::Cache` tables are excluded
-/// because cache rebuilds drop and recreate them; standalone cache rebuilds and
-/// repairs call [`note_chat_list_input_write_tx`] once per operation instead.
-pub(crate) fn chat_list_input_tables() -> [&'static str; 20] {
-    [
-        "account_groups",
-        "account_group_app_components",
-        "account_state",
-        "agent_item_expired_targets",
-        "app_events",
-        "app_event_imports",
-        "app_group_reinit_continuity",
-        "chat_activity_anchors",
-        "chat_list_rows",
-        "chat_notification_settings",
-        "chat_pin_positions",
-        "content_expired_targets",
-        "content_removal_legacy_holds",
-        "content_removal_validation",
-        "conversation_read_state",
-        "direct_conversation_members",
-        "local_group_deletion_frontiers",
-        "local_message_submissions",
-        "message_modifier_edges",
-        "user_blocks",
-    ]
-}
-
-/// Record at most one durable bump per transaction to
-/// `main.app_chat_list_write_epoch` (and this connection's own `TEMP` counter)
-/// for operations that rebuild or repair `TableClass::Cache` tables directly
-/// without modifying a triggered durable source table (mdk#4517).
-pub(crate) fn note_chat_list_input_write_tx(conn: &Connection) -> StorageResult<()> {
-    let already_bumped: bool = conn
-        .query_row_cached(
-            "SELECT last_bumped_tx = mdk_chat_list_tx_epoch()
-               FROM temp._mdk_own_chat_list_write_epoch
-              WHERE singleton = 1",
-            [],
-            |row| row.get(0),
-        )
-        .storage()?;
-    if already_bumped {
-        return Ok(());
-    }
-    conn.execute_cached(
-        "UPDATE main.app_chat_list_write_epoch
-            SET generation = generation + 1
-          WHERE singleton = 1",
-        [],
-    )
-    .storage()?;
-    conn.execute_cached(
-        "UPDATE temp._mdk_own_chat_list_write_epoch
-            SET bumps = bumps + 1,
-                last_bumped_tx = mdk_chat_list_tx_epoch()
-          WHERE singleton = 1",
-        [],
-    )
-    .storage()?;
-    Ok(())
 }
 
 /// Every table a published group answer reads.
@@ -1289,27 +1116,6 @@ fn trigger_sql() -> String {
         ));
     }
     sql.push_str(&before_triggers);
-
-    // Durable non-cache chat-list / app-projection inputs: bump durable
-    // `main.app_chat_list_write_epoch` and `temp._mdk_own_chat_list_write_epoch`
-    // at most once per transaction so multi-row writes pay O(1) durable writes,
-    // rollbacks/savepoints undo both atomically, protocol-only sibling commits
-    // leave the epoch unchanged, and concurrent external OS-process writes are
-    // never masked (mdk#4517).
-    for table in chat_list_input_tables() {
-        for event in ["INSERT", "UPDATE", "DELETE"] {
-            sql.push_str(&format!(
-                "CREATE TEMP TRIGGER mdk_group_writes_chat_list_{table}_{} \
-                 AFTER {event} ON main.{table} \
-                 WHEN (SELECT last_bumped_tx FROM temp._mdk_own_chat_list_write_epoch WHERE singleton = 1) != {CHAT_LIST_TX_EPOCH_FN}() \
-                 BEGIN \
-                     UPDATE main.app_chat_list_write_epoch SET generation = generation + 1 WHERE singleton = 1; \
-                     UPDATE temp._mdk_own_chat_list_write_epoch SET bumps = bumps + 1, last_bumped_tx = {CHAT_LIST_TX_EPOCH_FN}() WHERE singleton = 1; \
-                 END;\n",
-                event.to_ascii_lowercase()
-            ));
-        }
-    }
 
     sql
 }
@@ -1812,21 +1618,6 @@ mod tests {
                 );
             }
         }
-        let chat_list_tables = super::chat_list_input_tables();
-        for table in chat_list_tables {
-            for event in ["INSERT", "UPDATE", "DELETE"] {
-                let name = format!(
-                    "mdk_group_writes_chat_list_{table}_{} AFTER {event} ON main.{table} WHEN",
-                    event.to_ascii_lowercase()
-                );
-                assert!(
-                    counting
-                        .iter()
-                        .any(|row| row[0] == table && row[1].contains(&name)),
-                    "{table} has no chat-list {event} trigger"
-                );
-            }
-        }
 
         // Which tables write which: foreign-key actions and persistent
         // trigger bodies.
@@ -1892,30 +1683,6 @@ mod tests {
                 assert!(
                     group_column(writer).is_some(),
                     "{writer} writes covered {written} but is not covered"
-                );
-            }
-            if chat_list_tables.contains(&written.as_str()) {
-                let writer_owner = crate::base::table_owners::TABLE_OWNERS
-                    .iter()
-                    .find(|&&(name, _, _)| name == writer);
-                let writer_is_cache = matches!(
-                    writer_owner,
-                    Some(&(_, _, crate::base::table_owners::TableClass::Cache))
-                );
-                // Protocol lifecycle tables (`cgka_leave_requests`,
-                // `cgka_disband_*`) update `chat_list_rows` via persistent
-                // triggers, which fire `chat_list_rows`'s own TEMP trigger
-                // without counting unrelated protocol-only writes.
-                let writer_is_protocol_trigger_into_rows = written == "chat_list_rows"
-                    && matches!(
-                        writer_owner,
-                        Some(&(_, crate::base::table_owners::Side::Protocol, _))
-                    );
-                assert!(
-                    writer_is_cache
-                        || writer_is_protocol_trigger_into_rows
-                        || chat_list_tables.contains(&writer.as_str()),
-                    "{writer} writes chat-list input table {written} but is not in chat_list_input_tables()"
                 );
             }
         }
@@ -2496,188 +2263,5 @@ mod tests {
         let before = generation(&engine, &group);
         engine.write_count();
         assert!(generation(&engine, &group).committed > before.committed);
-    }
-
-    /// Bulk-importing `N = 500` `app_events` and deleting that group must pay
-    /// at most one durable `app_chat_list_write_epoch` update per transaction
-    /// via the `mdk_chat_list_tx_epoch()`-gated `TEMP` trigger (including
-    /// across nested savepoint rollbacks) while still advancing a sibling
-    /// connection's `foreign_app_write_epoch` (mdk#4517).
-    #[test]
-    fn chat_list_input_triggers_stay_cheap_on_bulk_import_and_delete() {
-        use crate::app::timeline::{HistoryImportProvenance, ImportedAppEvent};
-        use crate::base::query_work_test_support::measured;
-        use cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT;
-
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("bulk-chat-list-epoch.sqlite");
-        let writer = open_file(&path);
-        let observer = open_file(&path);
-        let writer_app = writer.app_storage();
-        let observer_app = observer.app_storage();
-        let read_durable_gen = |storage: &SqliteAccountStorage| -> i64 {
-            storage
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT generation FROM app_chat_list_write_epoch WHERE singleton = 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap()
-        };
-        let group_hex = "99".repeat(32);
-        writer
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
-                 VALUES (?1, '', 'member', 100)",
-                [&group_hex],
-            )
-            .unwrap();
-
-        const N: usize = 500;
-        let events: Vec<ImportedAppEvent> = (0..N)
-            .map(|i| ImportedAppEvent {
-                message_id_hex: format!("bulk-{i:04}"),
-                source_epoch: 1,
-                sender: "22".repeat(32),
-                plaintext: format!("message {i}"),
-                kind: MARMOT_APP_EVENT_KIND_CHAT,
-                tags: Vec::new(),
-                created_at: 1_000 + i as u64,
-                retention: None,
-                moderation_grant: None,
-                file_keys: Vec::new(),
-            })
-            .collect();
-        let provenance =
-            HistoryImportProvenance::Backup(crate::app::timeline::BackupHistorySource {
-                recovery_public_key: vec![1; 32],
-                backup_id: [2; 16],
-                head_sha256: [3; 32],
-                written_at: 100,
-            });
-
-        let gen_before_import = read_durable_gen(&writer);
-        let epoch_before_import = observer_app.foreign_app_write_epoch().unwrap();
-        let writer_epoch_before = writer_app.foreign_app_write_epoch().unwrap();
-        let imported = measured(&writer, "bulk import 500 app_events", 1_500_000, || {
-            writer_app
-                .import_app_events_with_provenance(&group_hex, &provenance, &events, 2_000)
-                .unwrap()
-        });
-        assert_eq!(imported.imported, N);
-        assert_eq!(
-            read_durable_gen(&writer),
-            gen_before_import + 1,
-            "500-event bulk import transaction must pay at most 1 durable epoch bump"
-        );
-        assert_eq!(
-            writer_app.foreign_app_write_epoch(),
-            Some(writer_epoch_before),
-            "own bulk import must not advance own foreign_app_write_epoch"
-        );
-        let epoch_after_import = observer_app.foreign_app_write_epoch().unwrap();
-        assert_eq!(
-            epoch_after_import,
-            epoch_before_import + 1,
-            "sibling connection must observe exactly +1 epoch bump for bulk import"
-        );
-
-        // Nested savepoint checks:
-        // (a) An outer write followed by a rolled-back inner savepoint and
-        //     another outer write still bumps durable `generation` exactly once.
-        let gen_before_sp1 = read_durable_gen(&writer);
-        {
-            let conn = writer.lock().unwrap();
-            conn.execute_batch(&format!(
-                "BEGIN IMMEDIATE;
-                 UPDATE account_groups SET profile_name = 'outer-1' WHERE group_id_hex = '{group_hex}';
-                 SAVEPOINT inner_sp;
-                 UPDATE account_groups SET profile_name = 'inner-aborted' WHERE group_id_hex = '{group_hex}';
-                 ROLLBACK TO inner_sp;
-                 RELEASE inner_sp;
-                 UPDATE account_groups SET profile_name = 'outer-2' WHERE group_id_hex = '{group_hex}';
-                 COMMIT;"
-            ))
-            .unwrap();
-        }
-        assert_eq!(
-            read_durable_gen(&writer),
-            gen_before_sp1 + 1,
-            "outer write + rolled-back inner savepoint + outer write must bump generation once"
-        );
-        assert_eq!(
-            writer_app.foreign_app_write_epoch(),
-            Some(writer_epoch_before),
-            "own savepoint transaction must not advance own foreign_app_write_epoch"
-        );
-        assert_eq!(
-            observer_app.foreign_app_write_epoch().unwrap(),
-            epoch_after_import + 1,
-            "sibling must observe +1 for committed savepoint transaction"
-        );
-
-        // (b) When the *first* write occurs inside a rolled-back inner savepoint,
-        //     both `main.generation` and `temp.last_bumped_tx` roll back together
-        //     so a later outer write re-fires the trigger cleanly once.
-        let gen_before_sp2 = read_durable_gen(&writer);
-        let observer_before_sp2 = observer_app.foreign_app_write_epoch().unwrap();
-        {
-            let conn = writer.lock().unwrap();
-            conn.execute_batch(&format!(
-                "BEGIN IMMEDIATE;
-                 SAVEPOINT first_sp;
-                 UPDATE account_groups SET profile_name = 'sp-first-aborted' WHERE group_id_hex = '{group_hex}';
-                 ROLLBACK TO first_sp;
-                 RELEASE first_sp;
-                 UPDATE account_groups SET profile_name = 'outer-after-sp' WHERE group_id_hex = '{group_hex}';
-                 COMMIT;"
-            ))
-            .unwrap();
-        }
-        assert_eq!(
-            read_durable_gen(&writer),
-            gen_before_sp2 + 1,
-            "outer write after rolled-back first-write savepoint must still bump generation once"
-        );
-        assert_eq!(
-            writer_app.foreign_app_write_epoch(),
-            Some(writer_epoch_before),
-            "own second savepoint transaction must not advance own foreign_app_write_epoch"
-        );
-        assert_eq!(
-            observer_app.foreign_app_write_epoch().unwrap(),
-            observer_before_sp2 + 1,
-            "sibling must observe +1 after rolled-back first-write savepoint"
-        );
-
-        let gen_before_delete = read_durable_gen(&writer);
-        let observer_before_delete = observer_app.foreign_app_write_epoch().unwrap();
-        let deleted = measured(
-            &writer,
-            "bulk delete 500-event local group",
-            400_000,
-            || writer.delete_local_group_data(&group_hex).unwrap(),
-        );
-        assert!(deleted.did_delete());
-        assert_eq!(
-            read_durable_gen(&writer),
-            gen_before_delete + 1,
-            "500-event bulk delete transaction must pay at most 1 durable epoch bump"
-        );
-        assert_eq!(
-            writer_app.foreign_app_write_epoch(),
-            Some(writer_epoch_before),
-            "own bulk delete must not advance own foreign_app_write_epoch"
-        );
-        let epoch_after_delete = observer_app.foreign_app_write_epoch().unwrap();
-        assert_eq!(
-            epoch_after_delete,
-            observer_before_delete + 1,
-            "sibling connection must observe exactly +1 epoch bump for bulk group delete"
-        );
     }
 }

@@ -2174,10 +2174,8 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// [`Self::restore_self_remove_auto_commit_schedules_for_group`] over an
-    /// already-fetched horizon-scoped record list, so session-open hydration
-    /// can share one
-    /// [`cgka_traits::storage::MessageStorage::load_group_hydration_messages`]
-    /// read across every work-detection pass (mdk#1161, mdk#4517).
+    /// already-fetched record list, so session-open hydration can share one
+    /// `list_messages` scan across every work-detection pass (mdk#1161).
     pub(crate) fn restore_self_remove_auto_commit_schedules_in_records(
         &mut self,
         group_id: &GroupId,
@@ -2442,7 +2440,23 @@ impl<S: StorageProvider> Engine<S> {
         Ok(self.any_gating_convergence_input(anchor, ceiling, &records))
     }
 
-    pub(crate) fn has_unresolved_non_record_convergence_state(
+    /// [`Self::has_unresolved_convergence_inputs`] over an already-fetched
+    /// full record list, so session-open hydration can share one
+    /// `list_messages` scan across every work-detection pass (mdk#1161).
+    pub(crate) fn has_unresolved_convergence_inputs_in_records(
+        &self,
+        group_id: &GroupId,
+        group: &cgka_traits::group::Group,
+        records: &[MessageRecord],
+    ) -> Result<bool, EngineError> {
+        if self.has_unresolved_non_record_convergence_state(group_id)? {
+            return Ok(true);
+        }
+        let (anchor, ceiling) = self.convergence_gate_horizon(group_id, group)?;
+        Ok(self.any_gating_convergence_input(anchor, ceiling, records))
+    }
+
+    fn has_unresolved_non_record_convergence_state(
         &self,
         group_id: &GroupId,
     ) -> Result<bool, EngineError> {
@@ -2467,7 +2481,7 @@ impl<S: StorageProvider> Engine<S> {
     /// and never given a terminal disposition, permanently gating every send
     /// for the whole group. The row is left in storage (not dropped here), so
     /// it gates again correctly once the tip advances into `[anchor, ceiling]`.
-    pub(crate) fn convergence_gate_horizon(
+    fn convergence_gate_horizon(
         &self,
         group_id: &GroupId,
         group: &cgka_traits::group::Group,
@@ -2489,7 +2503,7 @@ impl<S: StorageProvider> Engine<S> {
         ))
     }
 
-    pub(crate) fn any_gating_convergence_input(
+    fn any_gating_convergence_input(
         &self,
         anchor: u64,
         ceiling: u64,
@@ -2498,14 +2512,13 @@ impl<S: StorageProvider> Engine<S> {
         let mut skipped_non_resolvable: usize = 0;
         let mut classified = Vec::new();
         for record in records {
-            // Below the anchor: callers fetching from `anchor` never produce
-            // such rows; callers that clamp the scan floor to `group.epoch`
-            // (or pass a wider slice) filter here instead.
+            // Below the anchor: callers fetching via `list_messages(anchor)`
+            // never produce such rows; the shared-scan hydration path fetches
+            // from epoch 0 and filters here instead.
             if record.epoch.0 < anchor {
                 continue;
             }
-            // Defensively filter if a caller passes a slice that was not
-            // pre-filtered to `GATE_CLASSIFIER_STATES`.
+            // Hydration also calls this classifier with an unfiltered list.
             if !GATE_CLASSIFIER_STATES.contains(&record.state) {
                 continue;
             }

@@ -6169,16 +6169,14 @@ impl AppClient {
         #[cfg(not(test))]
         let audit_fail_before_commit = false;
         let mut known_not_committed = audit_fail_before_commit;
-        // Sample the durable foreign app write epoch before the save and again
-        // after it commits: any write to app-projection / chat-list tables by
-        // another connection or external process before or during the save
-        // advances the epoch and invalidates the warmed chat list, while our
-        // own app connection's writes and protocol-only engine commits leave
-        // it unchanged (mdk#2923, mdk#4517).
+        // Taken before the save: a foreign commit during or after it stays
+        // visible to the next skip, at the cost of one extra rebuild. A read
+        // after the save could already include a commit the chat list
+        // rebuilt before (mdk#2923).
         let pre_save_commit_version = storage
             .as_ref()
             .ok()
-            .and_then(|storage| storage.app_storage().foreign_app_write_epoch());
+            .and_then(|storage| storage.app_storage().foreign_commit_version().ok());
         let result = (|| {
             #[cfg(test)]
             if audit_fail_before_commit {
@@ -6223,7 +6221,6 @@ impl AppClient {
                     .cloned()
                     .collect(),
             };
-            let local_account_id_hex = hex::encode(self.adapter.account_id().as_slice());
             let created_chat_list_row = if let Some(group_id_hex) = created_group_id_hex {
                 Some(
                     self.app
@@ -6231,7 +6228,6 @@ impl AppClient {
                             &delta,
                             &frontiers_to_clear,
                             &application_event_ids_to_ack,
-                            &local_account_id_hex,
                             group_id_hex,
                         )?,
                 )
@@ -6241,7 +6237,6 @@ impl AppClient {
                     &delta,
                     &frontiers_to_clear,
                     &application_event_ids_to_ack,
-                    Some(&local_account_id_hex),
                 )?;
                 None
             };
@@ -6265,13 +6260,11 @@ impl AppClient {
             }
         }
         if result.is_ok() {
-            // Delta and created-row saves refresh only their touched group rows
-            // (zero rows when `delta.groups` is empty) so they never force a
-            // full-account chat-list rebuild on every checkpoint (mdk#4517).
-            // Compare both pre- and post-save `foreign_app_write_epoch` samples
-            // so any foreign app write before OR during the save invalidates
-            // the warmed list, while our own writes and protocol-only engine
-            // commits leave the epoch unchanged.
+            // A delta save marks the whole chat list stale, so it covers
+            // every foreign commit before it. A created-row save refreshes
+            // only its new row (the whole list only when other groups were
+            // dirty too), so it compares versions as a skip does: a foreign
+            // commit since the last checkpoint invalidates the list here.
             if changed_groups != 0 || created_group_id_hex.is_some() {
                 if storage.as_ref().is_ok_and(|account| {
                     account.app_storage().is_current_thread_transaction_owner()
@@ -6285,18 +6278,13 @@ impl AppClient {
                     self.pending_projection_updates.extend(stitched);
                 }
             }
-            let post_save_commit_version = storage
-                .as_ref()
-                .ok()
-                .and_then(|storage| storage.app_storage().foreign_app_write_epoch());
-            if pre_save_commit_version.is_none()
-                || post_save_commit_version.is_none()
-                || self.observed_commit_version != pre_save_commit_version
-                || post_save_commit_version != pre_save_commit_version
+            if created_group_id_hex.is_some()
+                && (pre_save_commit_version.is_none()
+                    || self.observed_commit_version != pre_save_commit_version)
             {
                 self.app.invalidate_chat_list_projection(&self.state.label);
             }
-            self.observed_commit_version = post_save_commit_version;
+            self.observed_commit_version = pre_save_commit_version;
         }
         if let Some(probe) = &mut self.audit_v5_probe {
             probe.finish_checkpoint(audit_updates, result.is_ok(), audit_fail_before_commit);
@@ -6349,19 +6337,19 @@ impl AppClient {
     }
 
     /// A skipped checkpoint still invalidates the chat list when another
-    /// connection or external process wrote to an app-projection / chat-list
-    /// table since the last checkpoint: the save it replaces marked the list
-    /// stale, and that was how a change another runtime made, such as archiving
-    /// a chat, reached this runtime's warmed list. The first skip after open,
-    /// or after a closed/failed read, has no version to compare and invalidates
-    /// too. Protocol-only engine commits leave `foreign_app_write_epoch`
-    /// unchanged so ordinary sync traffic does not force full chat-list
-    /// rebuilds (mdk#2923, mdk#4517).
+    /// connection committed since the last checkpoint: the save it replaces marked
+    /// the list stale, and that was how a change another runtime made, such
+    /// as archiving a chat, reached this runtime's warmed list. The first
+    /// skip after open, or after a failed read, has no version to compare
+    /// and invalidates too. Commits by this process's engine connection also
+    /// move the version, so this can invalidate more often than needed,
+    /// never less.
     fn invalidate_chat_list_after_foreign_commit(
         &mut self,
         storage: Option<storage_sqlite::SqliteAccountStorage>,
     ) {
-        let version = storage.and_then(|storage| storage.app_storage().foreign_app_write_epoch());
+        let version =
+            storage.and_then(|storage| storage.app_storage().foreign_commit_version().ok());
         // An unknown previous version, the first skip after open or after a
         // failed read, cannot rule out a foreign commit before it, so it
         // invalidates too: at most one extra rebuild per open.

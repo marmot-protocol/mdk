@@ -423,23 +423,6 @@ pub enum OpenMlsContentFilter {
     NoOpenMlsMessage,
 }
 
-/// Retained messages and deferred-peel presence loaded for one group's startup
-/// hydration (`Engine::hydrate_one_stored_group`, mdk#4517).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HydrationMessages {
-    /// Retained rows needed to restore leave requests, convergence-gate inputs,
-    /// and pending canonical application scheduling. Indexed backends return
-    /// only `Sent`/`Processed` commits and proposals within `[scan_floor,
-    /// ceiling]` (plus unclassified rows) and pending
-    /// `Created`/`Retryable`/`ConvergenceDeferred` rows from `EpochId(0)`;
-    /// backends using the single-scan default return all retained rows because
-    /// hydration callers classify each row themselves.
-    pub records: Vec<MessageRecord>,
-    /// Whether the group holds any retained `PeelDeferred` row at or after
-    /// `EpochId(0)`.
-    pub has_deferred_peels: bool,
-}
-
 /// Messages + epoch-scoped snapshot/rollback hooks.
 ///
 /// Snapshots are name-keyed per-group: the engine's `EpochManager` creates
@@ -567,32 +550,6 @@ pub trait MessageStorage {
         _filter: OpenMlsContentFilter,
     ) -> StorageResult<Vec<MessageRecord>> {
         self.list_messages_in_states(group_id, states, at_or_after_epoch)
-    }
-
-    /// Load the retained records and deferred-peel presence needed to hydrate
-    /// `group_id` at startup (mdk#4517).
-    ///
-    /// The default performs a single [`Self::list_messages`] scan from
-    /// `EpochId(0)` so backends without indexed state/content filters pay one
-    /// history read instead of separate scans for settled rows, pending work,
-    /// and deferred peels. Indexed backends (such as SQLite) should override
-    /// this with state- and content-filtered queries bounded by
-    /// `[scan_floor, ceiling]`.
-    fn load_group_hydration_messages(
-        &self,
-        group_id: &GroupId,
-        scan_floor: EpochId,
-        ceiling: EpochId,
-    ) -> StorageResult<HydrationMessages> {
-        let _ = (scan_floor, ceiling);
-        let records = self.list_messages(group_id, EpochId(0))?;
-        let has_deferred_peels = records
-            .iter()
-            .any(|record| record.state == MessageState::PeelDeferred);
-        Ok(HydrationMessages {
-            records,
-            has_deferred_peels,
-        })
     }
 
     /// Visit matching rows in insertion order (see the trait doc), stopping as

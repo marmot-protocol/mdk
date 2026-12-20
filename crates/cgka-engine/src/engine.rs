@@ -4410,40 +4410,15 @@ impl<S: StorageProvider> Engine<S> {
                 });
         }
 
-        // One storage hydration read (mdk#1161, mdk#4517): indexed backends
-        // (SQLite) run one combined indexed snapshot query covering
-        // `Sent`/`Processed` commits and proposals in `[scan_floor, ceiling]`
-        // plus pending `Created`/`Retryable`/`ConvergenceDeferred` OpenMLS rows
-        // from `EpochId(0)` in global insertion order, together with an indexed
-        // `PeelDeferred` existence probe; backends using the `MessageStorage`
-        // trait default pay a single `list_messages` scan. When policy load
-        // fails, fall back to the full `list_messages` scan so groups with
-        // pending non-record convergence state still short-circuit cleanly
-        // without quarantining (preserving pre-PR hydration semantics).
-        let convergence_horizon = self.convergence_gate_horizon(group_id, &group);
-        let (stored_message_records, has_deferred_peels) = match convergence_horizon {
-            Ok((anchor, ceiling)) => {
-                let scan_floor = anchor.min(group.epoch.0);
-                let hydration_messages = self
-                    .storage
-                    .load_group_hydration_messages(group_id, EpochId(scan_floor), EpochId(ceiling))
-                    .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
-                (
-                    hydration_messages.records,
-                    hydration_messages.has_deferred_peels,
-                )
-            }
-            Err(_) => {
-                let records = self
-                    .storage
-                    .list_messages(group_id, EpochId(0))
-                    .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
-                let has_deferred_peels = records
-                    .iter()
-                    .any(|record| record.state == MessageState::PeelDeferred);
-                (records, has_deferred_peels)
-            }
-        };
+        // The one full message scan for this hydration (mdk#1161): the
+        // leave-request probe, the convergence-input gate, the deferred-peel
+        // check, and the self-remove schedule restore below all classify
+        // subsets of the same rows, so they share this fetch instead of each
+        // re-reading the whole group message table.
+        let stored_message_records = self
+            .storage
+            .list_messages(group_id, EpochId(0))
+            .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
 
         let provider = crate::provider::EngineOpenMlsProvider::<S>::new(
             &self.crypto,
@@ -4468,22 +4443,17 @@ impl<S: StorageProvider> Engine<S> {
             .list_queued_outbound_intents(group_id)
             .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
         let has_queued_intents = !queued_intents.is_empty();
-        let has_convergence_inputs = if self
-            .has_unresolved_non_record_convergence_state(group_id)
-            .map_err(|_| {
-            GroupHydrationQuarantineReason::GroupRecordLoadFailed
-        })? {
-            true
-        } else {
-            let (anchor, ceiling) = convergence_horizon
-                .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
-            self.any_gating_convergence_input(anchor, ceiling, &stored_message_records)
-        };
+        let has_convergence_inputs = self
+            .has_unresolved_convergence_inputs_in_records(group_id, &group, &stored_message_records)
+            .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
         let has_canonical_applications = !group.is_terminal()
             && !group.unrecoverable
             && stored_message_records.iter().any(|record| {
                 Self::canonical_application_from_record(record, group.epoch.0).is_some()
             });
+        let has_deferred_peels = stored_message_records
+            .iter()
+            .any(|record| record.state == MessageState::PeelDeferred);
         // The MLS state is final here, and nothing below changes its
         // membership; the roster can still fail closed before any recovered
         // state is exposed. A Disbanded group that has not settled takes its

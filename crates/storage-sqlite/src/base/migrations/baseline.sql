@@ -1942,10 +1942,6 @@ CREATE TABLE cgka_outbound_fanout_pending_welcomes (
              welcome_id BLOB NOT NULL,
              PRIMARY KEY (outbound_message_id, welcome_id)
          ) WITHOUT ROWID;
-CREATE TABLE app_chat_list_write_epoch (
-             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-             generation INTEGER NOT NULL
-         );
 CREATE INDEX idx_cgka_queued_outbound_group
     ON cgka_queued_outbound (group_id, insert_order);
 CREATE UNIQUE INDEX idx_app_events_source_message
@@ -2369,7 +2365,6 @@ CREATE VIEW chat_attachment_history_source AS
 INSERT INTO "account_attachment_history_version" ("id", "revision", "additions") VALUES (1,0,0);
 INSERT INTO "account_recovery_coverage_uncover_state" ("singleton", "generation", "pruned_through") VALUES (1,0,0);
 INSERT INTO "account_recovery_park_revision" ("singleton", "revision") VALUES (1,0);
-INSERT INTO "app_chat_list_write_epoch" ("singleton", "generation") VALUES (1,0);
 INSERT INTO "attachment_body_removal_meta" ("id", "high_water") VALUES (1,0);
 INSERT INTO "attachment_retention_usage" ("id", "byte_count") VALUES (1,0);
 INSERT INTO "avatar_cache_meta" ("id", "access_seq") VALUES (1,0);

@@ -550,8 +550,6 @@ register_migrations! {
     mod migration_0264_binary_group_fanout_records;
     #[path = "migrations/0265_reinit_dismissed_chat_list_scope.rs"]
     mod migration_0265_reinit_dismissed_chat_list_scope;
-    #[path = "migrations/0266_chat_list_write_epoch.rs"]
-    mod migration_0266_chat_list_write_epoch;
 }
 
 /// Run migration 0204's deleted-failed-send settle and drop on an open database,

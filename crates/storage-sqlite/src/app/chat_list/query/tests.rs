@@ -1783,9 +1783,7 @@ fn message_text_filter_matches_reinit_predecessor_events_under_head() {
     seed(&store, &g2, &[]);
 
     record_lineage(&store, &g1, &g2, 2, 100);
-    store
-        .stitch_all_pending_reinit_continuity(200, "", &|_, _| false)
-        .unwrap();
+    store.stitch_all_pending_reinit_continuity(200).unwrap();
 
     event(
         &app,

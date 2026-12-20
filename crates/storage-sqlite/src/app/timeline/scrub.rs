@@ -948,10 +948,6 @@ fn scrub_materialized_row_tx(
         .storage()?
     };
 
-    if updated > 0 {
-        crate::app::chat_list::invalidate_unprojected_hop_head_unread_readiness_tx(tx, group)?;
-    }
-
     tx.execute_cached(
         "DELETE FROM attachment_history
          WHERE group_id_hex = ?1 AND message_id_hex = ?2",
@@ -1848,9 +1844,7 @@ mod tests {
                 authenticated_at: Timestamp(100),
             })
             .unwrap();
-        store
-            .stitch_all_pending_reinit_continuity(110, "", &|_, _| false)
-            .unwrap();
+        store.stitch_all_pending_reinit_continuity(110).unwrap();
 
         let app = store.app_storage();
         let mut g1_msg = chat("g1-m1", ALICE, 3, 100, "g1 predecessor secret");

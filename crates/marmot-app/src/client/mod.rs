@@ -1568,12 +1568,11 @@ pub struct AppClient {
     /// with. A checkpoint with nothing else pending and this cursor unchanged
     /// has nothing to persist and is skipped (mdk#2923).
     pub(crate) saved_transport_timestamp: Option<u64>,
-    /// The durable foreign app-table write epoch (`app_chat_list_write_epoch`
-    /// minus this connection's own bumps) at the last checkpoint, saved or
-    /// skipped. Moves on app-projection / chat-list writes by any other
-    /// connection or external process while ignoring both this connection's
-    /// own writes and protocol-only engine commits (mdk#2923, mdk#4517).
-    pub(crate) observed_commit_version: Option<u64>,
+    /// The storage connection's foreign-commit version at the last
+    /// checkpoint, saved or skipped. A skip that finds it moved invalidates
+    /// the chat list, as a save would have: another runtime may have changed
+    /// the projection (mdk#2923).
+    pub(crate) observed_commit_version: Option<i64>,
     /// The opened database (its [`storage_sqlite::SqliteAppStorage::connection_serial`])
     /// whose content-report backfill this client saw complete. Nothing
     /// reopens it, so maintenance stops asking (mdk#2923 §4).

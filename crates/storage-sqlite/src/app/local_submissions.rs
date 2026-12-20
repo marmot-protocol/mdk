@@ -361,9 +361,7 @@ mod tests {
                 authenticated_at: Timestamp(50),
             })
             .unwrap();
-        store
-            .stitch_all_pending_reinit_continuity(60, "", &|_, _| false)
-            .unwrap();
+        store.stitch_all_pending_reinit_continuity(60).unwrap();
 
         // Querying via head g3 or intermediate g2 resolves g1's submission.
         let found_from_g3 = app.local_submission(&g3, "tok-g1").unwrap().unwrap();

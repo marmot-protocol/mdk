@@ -198,7 +198,6 @@ impl SqliteAccountStorage {
             connection: self.connection.clone(),
             notification_revision: self.notification_revision.clone(),
             recovery_fence_revision: self.recovery_fence_revision.clone(),
-            group_writes: self.group_writes.clone(),
         }
     }
 }
