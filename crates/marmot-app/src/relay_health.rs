@@ -1265,20 +1265,20 @@ pub(crate) fn account_relay_health_with_dismissals(
     }
     // Prune stored dismissals whose warning resolved or whose affected relay
     // set changed once the relevant relay list(s) — and for NIP-11 warnings,
-    // fresh NIP-11 fetch outcomes (`!= Unknown`) — are known, so removing and
-    // later restoring a configuration never resurrects an old snooze while
-    // cold-start expired (`Unknown`) NIP-11 caches never prematurely wipe a
-    // user's 14-day snooze.
+    // fresh `Available` NIP-11 documents — are known, so removing and later
+    // restoring a configuration never resurrects an old snooze while cold-start
+    // expired (`Unknown`) or transiently failed (`Unavailable` / `Malformed`)
+    // NIP-11 fetches never prematurely wipe a user's 14-day snooze.
     let inbox_known = inbox_list == RelayListPresence::Published;
     let nip65_known = lists.nip65.created_at > 0 || !lists.nip65.relays.is_empty();
-    let all_allowed_inbox_nip11_known = inbox
+    let all_allowed_inbox_nip11_available = inbox
         .iter()
         .filter(|row| row.state != RelayHealthState::NotAllowed)
-        .all(|row| row.capabilities.nip11_status != RelayNip11Status::Unknown);
-    let all_allowed_nip11_known = rows
+        .all(|row| row.capabilities.nip11_status == RelayNip11Status::Available);
+    let all_allowed_nip11_available = rows
         .iter()
         .filter(|row| row.state != RelayHealthState::NotAllowed)
-        .all(|row| row.capabilities.nip11_status != RelayNip11Status::Unknown);
+        .all(|row| row.capabilities.nip11_status == RelayNip11Status::Available);
     for (&key, &dismissal) in &active_dismissals {
         if matched_keys.contains(&key) {
             continue;
@@ -1294,14 +1294,14 @@ pub(crate) fn account_relay_health_with_dismissals(
             | RelayWarningKind::InboxRelayUnreachable
             | RelayWarningKind::AllInboxRelaysUnreachable => inbox_known,
             RelayWarningKind::InboxRelayRestrictsSenders => {
-                inbox_known && all_allowed_inbox_nip11_known
+                inbox_known && all_allowed_inbox_nip11_available
             }
             RelayWarningKind::Nip65RelayUnreachable | RelayWarningKind::Nip65RelaysNotAllowed => {
                 nip65_known
             }
             RelayWarningKind::TooManyRelays => inbox_known && nip65_known,
             RelayWarningKind::RelayEventLimitTooSmall | RelayWarningKind::RelayRequiresHighPow => {
-                inbox_known && nip65_known && all_allowed_nip11_known
+                inbox_known && nip65_known && all_allowed_nip11_available
             }
         };
         if relevant_state_known {
@@ -3911,14 +3911,15 @@ mod tests {
             "expired/unwarmed NIP-11 cache must not wipe stored snoozes: {stale:?}"
         );
 
-        // Once fresh NIP-11 outcomes (`Available`, or `Unavailable`/`Malformed`
-        // for relays that don't serve NIP-11) settle cleanly, stale snoozes prune.
-        let (cleared, stale) = account_relay_health_with_dismissals(
+        // Transient fetch failure (`Unavailable` / `Malformed`) on a dismissed
+        // relay must NOT prune its 14-day snooze, so when connectivity returns
+        // with unchanged restrictions the warning stays dismissed.
+        let (transient_unavailable, stale) = account_relay_health_with_dismissals(
             &status,
             |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
             &CheckSnapshot::default(),
             |url| {
-                if url == w {
+                if url == a {
                     RelayCapabilitiesSummary {
                         nip11_status: RelayNip11Status::Unavailable,
                         ..RelayCapabilitiesSummary::default()
@@ -3933,6 +3934,48 @@ mod tests {
             },
             &[dismiss_limit_warning.clone(), dismiss_restricts.clone()],
             5_000,
+        );
+        assert!(transient_unavailable.warnings.is_empty());
+        assert!(
+            stale.is_empty(),
+            "transient Unavailable NIP-11 fetch must not erase stored snoozes: {stale:?}"
+        );
+        // When relay A returns `Available` with the same restrictions, both
+        // preserved snoozes still suppress the warnings.
+        let (recovered, stale) = account_relay_health_with_dismissals(
+            &status,
+            |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
+            &CheckSnapshot::default(),
+            dual_caps,
+            &[dismiss_limit_warning.clone(), dismiss_restricts.clone()],
+            5_500,
+        );
+        assert!(stale.is_empty());
+        assert!(
+            recovered
+                .warnings
+                .iter()
+                .filter(|w| w.relays == vec![a.clone()]
+                    && matches!(w.kind, RelayEventLimitTooSmall | InboxRelayRestrictsSenders))
+                .all(|w| w.dismissed),
+            "warnings on relay A must stay dismissed after Available -> Unavailable -> Available"
+        );
+
+        // Once fresh `Available` NIP-11 proves all relays clean, stale snoozes prune.
+        let (cleared, stale) = account_relay_health_with_dismissals(
+            &status,
+            |urls| RelaySafetyPolicy::default().classify_endpoints(urls),
+            &CheckSnapshot::default(),
+            |url| {
+                let _ = url == w;
+                RelayCapabilitiesSummary {
+                    nip11_status: RelayNip11Status::Available,
+                    effective_max_event_bytes: Some(1024 * 1024),
+                    ..RelayCapabilitiesSummary::default()
+                }
+            },
+            &[dismiss_limit_warning.clone(), dismiss_restricts.clone()],
+            6_000,
         );
         assert!(cleared.warnings.is_empty());
         assert_eq!(stale.len(), 2);
