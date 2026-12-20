@@ -419,12 +419,25 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         account_id_hex: &str,
         bootstrap_relays: Vec<TransportEndpoint>,
     ) -> Result<Option<UserProfileMetadata>, DirectoryError> {
+        self.observe_network_record(
+            "profile",
+            self.fetch_current_user_profile_for_account_id_unobserved(
+                account_id_hex,
+                bootstrap_relays,
+            ),
+        )
+        .await
+    }
+
+    async fn observe_network_record<T>(
+        &self,
+        operation: &'static str,
+        fetch: impl Future<Output = Result<Option<T>, DirectoryError>>,
+    ) -> Result<Option<T>, DirectoryError> {
         let observation =
             self.resources
-                .begin(ObservedFamily::Directory, "profile", ObservedUnit::Attempt);
-        let result = self
-            .fetch_current_user_profile_for_account_id_unobserved(account_id_hex, bootstrap_relays)
-            .await;
+                .begin(ObservedFamily::Directory, operation, ObservedUnit::Attempt);
+        let result = fetch.await;
         if let Some(observation) = observation {
             observation.directory_sample(
                 match &result {
@@ -945,28 +958,14 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         account_id_hex: &str,
         source_relays: Vec<TransportEndpoint>,
     ) -> Result<Option<CurrentFollowList>, DirectoryError> {
-        let observation =
-            self.resources
-                .begin(ObservedFamily::Directory, "follows", ObservedUnit::Attempt);
-        let result = self
-            .fetch_current_follow_list_event_for_account_id_unobserved(
+        self.observe_network_record(
+            "follows",
+            self.fetch_current_follow_list_event_for_account_id_unobserved(
                 account_id_hex,
                 source_relays,
-            )
-            .await;
-        if let Some(observation) = observation {
-            observation.directory_sample(
-                match &result {
-                    Ok(Some(_)) => "success",
-                    Ok(None) => "empty",
-                    Err(_) => "failure",
-                },
-                "network",
-                1,
-            );
-            observation.discard();
-        }
-        result
+            ),
+        )
+        .await
     }
 
     async fn fetch_current_follow_list_event_for_account_id_unobserved(

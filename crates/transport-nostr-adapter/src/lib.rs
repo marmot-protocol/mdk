@@ -69,6 +69,32 @@ fn inbound_wire_metadata(
     }
 }
 
+#[cfg(test)]
+macro_rules! passive_subscriptions {
+    ($client:ty, $($methods:tt)*) => {
+        #[async_trait]
+        impl NostrRelayClient for $client {
+            async fn subscribe(&self, _: NostrSubscription) -> Result<(), TransportAdapterError> {
+                Ok(())
+            }
+
+            async fn unsubscribe(&self, _: NostrSubscription) -> Result<(), TransportAdapterError> {
+                Ok(())
+            }
+
+            async fn unsubscribe_account(
+                &self,
+                _: &MemberId,
+                _: &[NostrSubscription],
+            ) -> Result<(), TransportAdapterError> {
+                Ok(())
+            }
+
+            $($methods)*
+        }
+    };
+}
+
 pub mod compare;
 #[cfg(feature = "sdk")]
 mod finite_req;
@@ -1956,32 +1982,21 @@ impl NostrTransportAdapter {
                 if let Some(routes) = state.accounts.get(&sync.account_id)
                     && routes.activation_committed
                 {
-                    let current_target = routes
-                        .groups
-                        .iter()
-                        .filter(|group| &group.group_id == target_group)
-                        .cloned()
-                        .collect::<Vec<_>>();
                     let desired_target = sync
                         .group_subscriptions
                         .iter()
                         .filter(|group| &group.group_id == target_group)
                         .cloned()
                         .collect::<Vec<_>>();
-                    let (to_add, to_remove) = diff_group_subscriptions(
+                    if target_group_changes(
+                        routes,
                         &sync.account_id,
-                        &current_target,
-                        &routes.group_since,
+                        target_group,
                         &desired_target,
                         sync.since,
-                        routes.attempt,
-                    );
-                    let target_reissue = desired_target.iter().any(|group| {
-                        <[u8; 32]>::try_from(group.transport_group_id.as_slice())
-                            .ok()
-                            .is_some_and(|id| routes.reissue_routes.contains(&id))
-                    });
-                    if to_add.is_empty() && to_remove.is_empty() && !target_reissue {
+                    )
+                    .is_none()
+                    {
                         return Ok(());
                     }
                 }
@@ -2072,33 +2087,20 @@ impl NostrTransportAdapter {
                     }
                 }
                 GroupSyncScope::TargetGroup(target_group) => {
-                    let current_target = routes
-                        .groups
-                        .iter()
-                        .filter(|group| &group.group_id == target_group)
-                        .cloned()
-                        .collect::<Vec<_>>();
                     let desired_target = sync
                         .group_subscriptions
                         .into_iter()
                         .filter(|group| &group.group_id == target_group)
                         .collect::<Vec<_>>();
-                    let (to_add, to_remove) = diff_group_subscriptions(
+                    let Some((to_add, to_remove)) = target_group_changes(
+                        routes,
                         &sync.account_id,
-                        &current_target,
-                        &routes.group_since,
+                        target_group,
                         &desired_target,
                         sync.since,
-                        routes.attempt,
-                    );
-                    let target_reissue = desired_target.iter().any(|group| {
-                        <[u8; 32]>::try_from(group.transport_group_id.as_slice())
-                            .ok()
-                            .is_some_and(|id| routes.reissue_routes.contains(&id))
-                    });
-                    if to_add.is_empty() && to_remove.is_empty() && !target_reissue {
+                    ) else {
                         return Ok(());
-                    }
+                    };
                     let scoped_groups = routes
                         .groups
                         .iter()
@@ -6785,6 +6787,35 @@ fn issued_group_since(
         })
 }
 
+fn target_group_changes(
+    routes: &AccountRoutes,
+    account_id: &MemberId,
+    target_group: &GroupId,
+    desired: &[TransportGroupSubscription],
+    since: Option<Timestamp>,
+) -> Option<(Vec<NostrSubscription>, Vec<NostrSubscription>)> {
+    let current = routes
+        .groups
+        .iter()
+        .filter(|group| &group.group_id == target_group)
+        .cloned()
+        .collect::<Vec<_>>();
+    let (to_add, to_remove) = diff_group_subscriptions(
+        account_id,
+        &current,
+        &routes.group_since,
+        desired,
+        since,
+        routes.attempt,
+    );
+    let reissue = desired.iter().any(|group| {
+        <[u8; 32]>::try_from(group.transport_group_id.as_slice())
+            .ok()
+            .is_some_and(|id| routes.reissue_routes.contains(&id))
+    });
+    (!to_add.is_empty() || !to_remove.is_empty() || reissue).then_some((to_add, to_remove))
+}
+
 fn diff_group_subscriptions(
     account_id: &MemberId,
     current: &[TransportGroupSubscription],
@@ -7998,6 +8029,58 @@ mod batch_tests {
         );
     }
 
+    async fn activate_replay_routes(
+        adapter: &NostrTransportAdapter,
+        account: &MemberId,
+        relay: &TransportEndpoint,
+        group: TransportGroupSubscription,
+        since: u64,
+    ) {
+        adapter
+            .activate_account(TransportAccountActivation {
+                account_id: account.clone(),
+                inbox_endpoints: vec![relay.clone()],
+                group_subscriptions: vec![group],
+                since: Some(Timestamp(since)),
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn observe_connection(
+        adapter: &NostrTransportAdapter,
+        account: &MemberId,
+        relay: &TransportEndpoint,
+        epoch: [u64; 2],
+        since: u64,
+    ) -> bool {
+        adapter
+            .observe_replay_boundary(
+                Some(account),
+                relay,
+                epoch,
+                ReplayRestart::Connection,
+                Some(since),
+            )
+            .await
+    }
+
+    async fn assert_replay_status(
+        adapter: &NostrTransportAdapter,
+        account: &MemberId,
+        relay: &TransportEndpoint,
+        ids: &[String],
+        expected: RelayReplay,
+        reason: &str,
+    ) {
+        let state = adapter.state.read().await;
+        let relay_idx = state.relay_index.existing_index_for(relay).unwrap();
+        let coverage = &state.account_replay_coverage[account];
+        for id in ids {
+            assert_eq!(coverage.subscriptions[id][&relay_idx], expected, "{reason}");
+        }
+    }
+
     /// Reports every REQ on `owing` as owed by that unreachable relay.
     struct OwingRelayClient {
         owing: TransportEndpoint,
@@ -8015,26 +8098,10 @@ mod batch_tests {
         }
     }
 
-    #[async_trait]
-    impl NostrRelayClient for ConnectionRelayClient {
+    passive_subscriptions! {
+        ConnectionRelayClient,
         fn relay_connection(&self, _: &MemberId, _: &TransportEndpoint) -> Option<RelayConnection> {
             *self.connection.lock().unwrap()
-        }
-
-        async fn subscribe(&self, _: NostrSubscription) -> Result<(), TransportAdapterError> {
-            Ok(())
-        }
-
-        async fn unsubscribe(&self, _: NostrSubscription) -> Result<(), TransportAdapterError> {
-            Ok(())
-        }
-
-        async fn unsubscribe_account(
-            &self,
-            _: &MemberId,
-            _: &[NostrSubscription],
-        ) -> Result<(), TransportAdapterError> {
-            Ok(())
         }
 
         async fn publish_event(
@@ -8047,12 +8114,8 @@ mod batch_tests {
         }
     }
 
-    #[async_trait]
-    impl NostrRelayClient for OwingRelayClient {
-        async fn subscribe(&self, _: NostrSubscription) -> Result<(), TransportAdapterError> {
-            Ok(())
-        }
-
+    passive_subscriptions! {
+        OwingRelayClient,
         async fn subscribe_reporting(
             &self,
             subscription: NostrSubscription,
@@ -8061,18 +8124,6 @@ mod batch_tests {
                 owed_relays: usize::from(subscription.endpoints().contains(&self.owing)),
                 refused_relays: 0,
             })
-        }
-
-        async fn unsubscribe(&self, _: NostrSubscription) -> Result<(), TransportAdapterError> {
-            Ok(())
-        }
-
-        async fn unsubscribe_account(
-            &self,
-            _: &MemberId,
-            _: &[NostrSubscription],
-        ) -> Result<(), TransportAdapterError> {
-            Ok(())
         }
 
         async fn publish_event(
@@ -8254,26 +8305,8 @@ mod batch_tests {
             retained_since: None,
         };
 
-        adapter
-            .activate_account(TransportAccountActivation {
-                account_id: account.clone(),
-                inbox_endpoints: vec![relay.clone()],
-                group_subscriptions: vec![group.clone()],
-                since: Some(Timestamp(100)),
-            })
-            .await
-            .unwrap();
-        assert!(
-            adapter
-                .observe_replay_boundary(
-                    Some(&account),
-                    &relay,
-                    [1, 1],
-                    ReplayRestart::Connection,
-                    Some(100),
-                )
-                .await
-        );
+        activate_replay_routes(&adapter, &account, &relay, group.clone(), 100).await;
+        assert!(observe_connection(&adapter, &account, &relay, [1, 1], 100).await);
         let first_ids = adapter
             .state
             .read()
@@ -8286,50 +8319,18 @@ mod batch_tests {
         assert!(adapter.account_subscription_eose(&account).await.complete());
 
         adapter.deactivate_account(&account).await.unwrap();
-        adapter
-            .activate_account(TransportAccountActivation {
-                account_id: account.clone(),
-                inbox_endpoints: vec![relay.clone()],
-                group_subscriptions: vec![group],
-                since: Some(Timestamp(200)),
-            })
-            .await
-            .unwrap();
+        activate_replay_routes(&adapter, &account, &relay, group, 200).await;
 
         assert!(
-            !adapter
-                .observe_replay_boundary(
-                    Some(&account),
-                    &relay,
-                    [1, 0],
-                    ReplayRestart::Connection,
-                    Some(99),
-                )
-                .await,
+            !observe_connection(&adapter, &account, &relay, [1, 0], 99).await,
             "stale frame from deactivated reader must still be rejected"
         );
         assert!(
-            adapter
-                .observe_replay_boundary(
-                    Some(&account),
-                    &relay,
-                    [1, 1],
-                    ReplayRestart::Connection,
-                    Some(100),
-                )
-                .await,
+            observe_connection(&adapter, &account, &relay, [1, 1], 100).await,
             "queued frame at exact deactivated epoch must not re-activate old reader"
         );
         assert!(
-            adapter
-                .observe_replay_boundary(
-                    Some(&account),
-                    &relay,
-                    [2, 2],
-                    ReplayRestart::Connection,
-                    Some(200),
-                )
-                .await,
+            observe_connection(&adapter, &account, &relay, [2, 2], 200).await,
             "fresh reader's first Connection boundary after reactivation must succeed"
         );
 
@@ -8346,29 +8347,16 @@ mod batch_tests {
             !adapter.account_subscription_eose(&account).await.any(),
             "the old REQs cannot complete either replacement REQ"
         );
-        assert!(
-            !adapter
-                .observe_replay_boundary(
-                    Some(&account),
-                    &relay,
-                    [1, 2],
-                    ReplayRestart::Connection,
-                    Some(150),
-                )
-                .await
-        );
-        {
-            let state = adapter.state.read().await;
-            let relay_idx = state.relay_index.existing_index_for(&relay).unwrap();
-            let coverage = &state.account_replay_coverage[&account];
-            for id in &second_ids {
-                assert_eq!(
-                    coverage.subscriptions[id][&relay_idx],
-                    RelayReplay::Awaiting,
-                    "reactivation must keep Inbox and GroupBatch Awaiting, not Incomplete"
-                );
-            }
-        }
+        assert!(!observe_connection(&adapter, &account, &relay, [1, 2], 150).await);
+        assert_replay_status(
+            &adapter,
+            &account,
+            &relay,
+            &second_ids,
+            RelayReplay::Awaiting,
+            "reactivation must keep Inbox and GroupBatch Awaiting, not Incomplete",
+        )
+        .await;
         for id in &second_ids {
             adapter.handle_relay_eose(relay.clone(), id.clone()).await;
         }
@@ -8377,29 +8365,16 @@ mod batch_tests {
             "reactivated account must settle after EOSE"
         );
 
-        assert!(
-            adapter
-                .observe_replay_boundary(
-                    Some(&account),
-                    &relay,
-                    [3, 2],
-                    ReplayRestart::Connection,
-                    Some(300),
-                )
-                .await
-        );
-        {
-            let state = adapter.state.read().await;
-            let relay_idx = state.relay_index.existing_index_for(&relay).unwrap();
-            let coverage = &state.account_replay_coverage[&account];
-            for id in &second_ids {
-                assert_eq!(
-                    coverage.subscriptions[id][&relay_idx],
-                    RelayReplay::Incomplete,
-                    "mid-session reader jump must still classify as ReceiverLoss"
-                );
-            }
-        }
+        assert!(observe_connection(&adapter, &account, &relay, [3, 2], 300).await);
+        assert_replay_status(
+            &adapter,
+            &account,
+            &relay,
+            &second_ids,
+            RelayReplay::Incomplete,
+            "mid-session reader jump must still classify as ReceiverLoss",
+        )
+        .await;
     }
 
     /// A connection boundary observed *before* `activate_account` (when no
@@ -8424,40 +8399,12 @@ mod batch_tests {
             };
 
             // Boundary arrives before account coverage exists.
-            assert!(
-                adapter
-                    .observe_replay_boundary(
-                        Some(&account),
-                        &relay,
-                        [1, 1],
-                        ReplayRestart::Connection,
-                        Some(100),
-                    )
-                    .await
-            );
+            assert!(observe_connection(&adapter, &account, &relay, [1, 1], 100).await);
 
-            adapter
-                .activate_account(TransportAccountActivation {
-                    account_id: account.clone(),
-                    inbox_endpoints: vec![relay.clone()],
-                    group_subscriptions: vec![group],
-                    since: Some(Timestamp(100)),
-                })
-                .await
-                .unwrap();
+            activate_replay_routes(&adapter, &account, &relay, group, 100).await;
 
             if repeat_same_epoch {
-                assert!(
-                    adapter
-                        .observe_replay_boundary(
-                            Some(&account),
-                            &relay,
-                            [1, 1],
-                            ReplayRestart::Connection,
-                            Some(100),
-                        )
-                        .await
-                );
+                assert!(observe_connection(&adapter, &account, &relay, [1, 1], 100).await);
             }
 
             let ids = adapter
@@ -8472,29 +8419,16 @@ mod batch_tests {
 
             // A reconnect on the same reader must restart completed sources so
             // replayed history is staged and ordered (not treated as live).
-            assert!(
-                adapter
-                    .observe_replay_boundary(
-                        Some(&account),
-                        &relay,
-                        [1, 2],
-                        ReplayRestart::Connection,
-                        Some(200),
-                    )
-                    .await
-            );
-            {
-                let state = adapter.state.read().await;
-                let relay_idx = state.relay_index.existing_index_for(&relay).unwrap();
-                let coverage = &state.account_replay_coverage[&account];
-                for id in &ids {
-                    assert_eq!(
-                        coverage.subscriptions[id][&relay_idx],
-                        RelayReplay::Awaiting,
-                        "post-EOSE reconnect must restart completed sources (repeat={repeat_same_epoch})"
-                    );
-                }
-            }
+            assert!(observe_connection(&adapter, &account, &relay, [1, 2], 200).await);
+            assert_replay_status(
+                &adapter,
+                &account,
+                &relay,
+                &ids,
+                RelayReplay::Awaiting,
+                &format!("post-EOSE reconnect must restart completed sources (repeat={repeat_same_epoch})"),
+            )
+            .await;
         }
     }
 
@@ -8515,49 +8449,13 @@ mod batch_tests {
             retained_since: None,
         };
 
-        adapter
-            .activate_account(TransportAccountActivation {
-                account_id: account.clone(),
-                inbox_endpoints: vec![relay.clone()],
-                group_subscriptions: vec![group.clone()],
-                since: Some(Timestamp(100)),
-            })
-            .await
-            .unwrap();
-        assert!(
-            adapter
-                .observe_replay_boundary(
-                    Some(&account),
-                    &relay,
-                    [1, 1],
-                    ReplayRestart::Connection,
-                    Some(100),
-                )
-                .await
-        );
+        activate_replay_routes(&adapter, &account, &relay, group.clone(), 100).await;
+        assert!(observe_connection(&adapter, &account, &relay, [1, 1], 100).await);
         adapter.deactivate_account(&account).await.unwrap();
 
         // Reactivate preserving the same reader/connection `[1, 1]`.
-        adapter
-            .activate_account(TransportAccountActivation {
-                account_id: account.clone(),
-                inbox_endpoints: vec![relay.clone()],
-                group_subscriptions: vec![group],
-                since: Some(Timestamp(150)),
-            })
-            .await
-            .unwrap();
-        assert!(
-            adapter
-                .observe_replay_boundary(
-                    Some(&account),
-                    &relay,
-                    [1, 1],
-                    ReplayRestart::Connection,
-                    Some(150),
-                )
-                .await
-        );
+        activate_replay_routes(&adapter, &account, &relay, group, 150).await;
+        assert!(observe_connection(&adapter, &account, &relay, [1, 1], 150).await);
         let ids = adapter
             .state
             .read()
@@ -8568,56 +8466,30 @@ mod batch_tests {
         }
         assert!(adapter.account_subscription_eose(&account).await.complete());
 
-        assert!(
-            adapter
-                .observe_replay_boundary(
-                    Some(&account),
-                    &relay,
-                    [1, 2],
-                    ReplayRestart::Connection,
-                    Some(200),
-                )
-                .await
-        );
-        {
-            let state = adapter.state.read().await;
-            let relay_idx = state.relay_index.existing_index_for(&relay).unwrap();
-            let coverage = &state.account_replay_coverage[&account];
-            for id in &ids {
-                assert_eq!(
-                    coverage.subscriptions[id][&relay_idx],
-                    RelayReplay::Awaiting,
-                    "same-reader reactivation must still restart completed sources on reconnect"
-                );
-            }
-        }
+        assert!(observe_connection(&adapter, &account, &relay, [1, 2], 200).await);
+        assert_replay_status(
+            &adapter,
+            &account,
+            &relay,
+            &ids,
+            RelayReplay::Awaiting,
+            "same-reader reactivation must still restart completed sources on reconnect",
+        )
+        .await;
         for id in &ids {
             adapter.handle_relay_eose(relay.clone(), id.clone()).await;
         }
 
-        assert!(
-            adapter
-                .observe_replay_boundary(
-                    Some(&account),
-                    &relay,
-                    [2, 2],
-                    ReplayRestart::Connection,
-                    Some(300),
-                )
-                .await
-        );
-        {
-            let state = adapter.state.read().await;
-            let relay_idx = state.relay_index.existing_index_for(&relay).unwrap();
-            let coverage = &state.account_replay_coverage[&account];
-            for id in &ids {
-                assert_eq!(
-                    coverage.subscriptions[id][&relay_idx],
-                    RelayReplay::Incomplete,
-                    "reader jump after same-reader reactivation must classify as ReceiverLoss"
-                );
-            }
-        }
+        assert!(observe_connection(&adapter, &account, &relay, [2, 2], 300).await);
+        assert_replay_status(
+            &adapter,
+            &account,
+            &relay,
+            &ids,
+            RelayReplay::Incomplete,
+            "reader jump after same-reader reactivation must classify as ReceiverLoss",
+        )
+        .await;
     }
 
     #[tokio::test]

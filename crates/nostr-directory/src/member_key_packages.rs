@@ -976,16 +976,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             });
         }
 
-        let observation =
-            self.resources
-                .begin(ObservedFamily::KeyPackage, "lookup", ObservedUnit::Action);
-        let started = tokio::time::Instant::now();
-        let deadline = started + MEMBER_RESOLUTION_DEADLINE;
-        let cut_offs =
-            (policy == MemberResolutionPolicy::Partial).then(|| PartialCutOffs::after(started));
-        let result = self
-            .relay_plane
-            .with_member_lookup(self.resolve_founding_member_key_packages_inner(
+        self.with_member_resolution(policy, |deadline, cut_offs| {
+            self.resolve_founding_member_key_packages_inner(
                 &member_refs,
                 purpose,
                 requirements,
@@ -993,17 +985,9 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 deadline,
                 cut_offs,
                 policy,
-            ))
-            .await;
-        if let Some(observation) = observation {
-            observation.finish(match &result {
-                Ok(_) => "usable",
-                Err(DirectoryError::MissingKeyPackage { .. }) => "absent",
-                Err(DirectoryError::InvalidKeyPackageEvent(_)) => "invalid",
-                Err(_) => "unavailable",
-            });
-        }
-        result
+            )
+        })
+        .await
     }
 
     /// Prewarm group composition without reserving or consuming any package.
@@ -1059,6 +1043,27 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         requirements: Option<&cgka_engine::key_package::KeyPackageRequirements>,
         policy: MemberResolutionPolicy,
     ) -> Result<ResolvedMemberKeyPackages, DirectoryError> {
+        self.with_member_resolution(policy, |deadline, cut_offs| {
+            self.resolve_member_key_packages_inner(
+                &member_refs,
+                purpose,
+                requirements,
+                deadline,
+                cut_offs,
+                policy,
+            )
+        })
+        .await
+    }
+
+    async fn with_member_resolution<T, F>(
+        &self,
+        policy: MemberResolutionPolicy,
+        lookup: impl FnOnce(tokio::time::Instant, Option<PartialCutOffs>) -> F,
+    ) -> Result<T, DirectoryError>
+    where
+        F: Future<Output = Result<T, DirectoryError>>,
+    {
         let observation =
             self.resources
                 .begin(ObservedFamily::KeyPackage, "lookup", ObservedUnit::Action);
@@ -1068,14 +1073,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             (policy == MemberResolutionPolicy::Partial).then(|| PartialCutOffs::after(started));
         let result = self
             .relay_plane
-            .with_member_lookup(self.resolve_member_key_packages_inner(
-                &member_refs,
-                purpose,
-                requirements,
-                deadline,
-                cut_offs,
-                policy,
-            ))
+            .with_member_lookup(lookup(deadline, cut_offs))
             .await;
         if let Some(observation) = observation {
             observation.finish(match &result {
@@ -1133,31 +1131,14 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             {
                 *outcome = Some(Err(error));
             }
-            if purpose == MemberResolutionPurpose::Prewarm {
-                continue;
+            if purpose != MemberResolutionPurpose::Prewarm {
+                self.project_member_outcome(
+                    target,
+                    index,
+                    outcome,
+                    relay_lists_unfinished.as_ref(),
+                )?;
             }
-            if let Some(Ok(selected)) = outcome
-                && !selected.packages.is_empty()
-            {
-                // Open cache handles after the network waits. The projection
-                // fence also removes invalidated devices from the result.
-                match self.project_member_key_packages(
-                    &target.account_id_hex,
-                    &target.relay_lists,
-                    &mut selected.packages,
-                ) {
-                    Ok(()) => {
-                        if selected.packages.is_empty() {
-                            *outcome = Some(Err(DirectoryError::DirectoryLookupIncomplete(
-                                target.account_id_hex.clone(),
-                            )));
-                        }
-                        continue;
-                    }
-                    Err(error) => *outcome = Some(Err(error)),
-                }
-            }
-            self.remember_unresolved_target_relays(target, index, relay_lists_unfinished.as_ref())?;
         }
 
         record_directory_resolution_samples(directory_observation.as_ref(), &outcomes);
@@ -1303,29 +1284,14 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             .collect();
 
         for (index, (target, outcome)) in targets.iter().zip(&mut outcomes).enumerate() {
-            if purpose == MemberResolutionPurpose::Prewarm {
-                continue;
+            if purpose != MemberResolutionPurpose::Prewarm {
+                self.project_member_outcome(
+                    target,
+                    index,
+                    outcome,
+                    relay_lists_unfinished.as_ref(),
+                )?;
             }
-            if let Some(Ok(selected)) = outcome
-                && !selected.packages.is_empty()
-            {
-                match self.project_member_key_packages(
-                    &target.account_id_hex,
-                    &target.relay_lists,
-                    &mut selected.packages,
-                ) {
-                    Ok(()) => {
-                        if selected.packages.is_empty() {
-                            *outcome = Some(Err(DirectoryError::DirectoryLookupIncomplete(
-                                target.account_id_hex.clone(),
-                            )));
-                        }
-                        continue;
-                    }
-                    Err(error) => *outcome = Some(Err(error)),
-                }
-            }
-            self.remember_unresolved_target_relays(target, index, relay_lists_unfinished.as_ref())?;
         }
 
         record_directory_resolution_samples(directory_observation.as_ref(), &outcomes);
@@ -1498,6 +1464,37 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             }
         }
         Ok((outcomes, relay_lists_unfinished))
+    }
+
+    fn project_member_outcome(
+        &self,
+        target: &MemberTarget,
+        index: usize,
+        outcome: &mut Option<Result<MemberSelection, DirectoryError>>,
+        relay_lists_unfinished: Option<&HashSet<usize>>,
+    ) -> Result<(), DirectoryError> {
+        if let Some(Ok(selected)) = outcome
+            && !selected.packages.is_empty()
+        {
+            // Open cache handles after the network waits. The projection
+            // fence also removes invalidated devices from the result.
+            match self.project_member_key_packages(
+                &target.account_id_hex,
+                &target.relay_lists,
+                &mut selected.packages,
+            ) {
+                Ok(()) => {
+                    if selected.packages.is_empty() {
+                        *outcome = Some(Err(DirectoryError::DirectoryLookupIncomplete(
+                            target.account_id_hex.clone(),
+                        )));
+                    }
+                    return Ok(());
+                }
+                Err(error) => *outcome = Some(Err(error)),
+            }
+        }
+        self.remember_unresolved_target_relays(target, index, relay_lists_unfinished)
     }
 
     fn remember_unresolved_target_relays(

@@ -7,16 +7,15 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use nostr::prelude::{
-    EventBuilder, FinalizeEvent, Keys, Kind, PublicKey, Signature, Tag, Timestamp,
-};
+use cgka_traits::transport_adapter::TransportEndpointRejectionCategory;
+use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
 
 use super::*;
+use crate::sweep::model_events::EventFactory;
 
 const GROUP: [u8; 32] = [7; 32];
 const T0: u64 = 1_700_000_000;
 const DAY: u64 = 24 * 60 * 60;
-const GROUP_MESSAGE_KIND: u16 = 445;
 
 fn route() -> SweepRoute {
     SweepRoute::Group {
@@ -28,45 +27,6 @@ fn day() -> SweepRange {
     SweepRange {
         since: T0,
         until: T0 + DAY - 1,
-    }
-}
-
-struct EventFactory {
-    pubkey: PublicKey,
-    next: u64,
-}
-
-impl EventFactory {
-    fn new() -> Self {
-        Self {
-            pubkey: Keys::generate().public_key(),
-            next: 0,
-        }
-    }
-
-    fn event(&mut self, created_at: u64) -> Event {
-        self.next += 1;
-        // Ids not in time order, so id order cannot stand in for age.
-        let mut id = [0u8; 32];
-        id[..8].copy_from_slice(&self.next.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_be_bytes());
-        id[8..16].copy_from_slice(&self.next.to_be_bytes());
-        Event::new(
-            EventId::from_byte_array(id),
-            self.pubkey,
-            Timestamp::from_secs(created_at),
-            Kind::from(GROUP_MESSAGE_KIND),
-            [Tag::parse(["h", &hex::encode(GROUP)]).expect("h tag")],
-            "",
-            Signature::from_byte_array([1; 64]),
-        )
-    }
-
-    /// `count` events spread evenly over `range`.
-    fn spread(&mut self, range: SweepRange, count: u64) -> Vec<Event> {
-        let span = range.until - range.since + 1;
-        (0..count)
-            .map(|index| self.event(range.since + index * span / count))
-            .collect()
     }
 }
 
@@ -314,8 +274,8 @@ fn assert_contiguous(windows: &[CertifiedWindow], since: u64) {
 #[tokio::test(start_paused = true)]
 async fn a_large_difference_is_certified_oldest_first_over_several_calls() {
     let mut factory = EventFactory::new();
-    let held = factory.spread(day(), 1_000);
-    let missing = factory.spread(day(), 5_000);
+    let held = factory.spread(GROUP, day(), 1_000);
+    let missing = factory.spread(GROUP, day(), 5_000);
     let relay = ModelRelay::holding(held.iter().chain(&missing).cloned().collect());
     let mut local_set = local(&held);
     let mut since = day().since;
@@ -371,7 +331,7 @@ async fn a_large_difference_is_certified_oldest_first_over_several_calls() {
 #[tokio::test(start_paused = true)]
 async fn a_window_whose_relay_set_fills_the_limit_halves() {
     let mut factory = EventFactory::new();
-    let events = factory.spread(day(), 300);
+    let events = factory.spread(GROUP, day(), 300);
     let relay = ModelRelay::holding(events.clone());
     let mut policy = policy(2_048);
     policy.set_limit = 100;
@@ -395,7 +355,7 @@ async fn a_window_whose_relay_set_fills_the_limit_halves() {
 #[tokio::test(start_paused = true)]
 async fn a_held_range_certifies_without_fetching() {
     let mut factory = EventFactory::new();
-    let events = factory.spread(day(), 400);
+    let events = factory.spread(GROUP, day(), 400);
     let relay = ModelRelay::holding(events.clone());
 
     let mut policy = policy(2_048);
@@ -434,7 +394,7 @@ async fn a_held_range_certifies_without_fetching() {
 #[tokio::test(start_paused = true)]
 async fn a_withheld_id_leaves_its_window_unproven() {
     let mut factory = EventFactory::new();
-    let events = factory.spread(day(), 40);
+    let events = factory.spread(GROUP, day(), 40);
     let mut relay = ModelRelay::holding(events.clone());
     relay.withheld.insert(events[25].id);
     // Small windows: a set over ten halves.
@@ -463,7 +423,9 @@ async fn a_withheld_id_leaves_its_window_unproven() {
 async fn a_second_over_the_budget_is_taken_in_parts() {
     let mut factory = EventFactory::new();
     let second = T0 + 100;
-    let events = (0..10).map(|_| factory.event(second)).collect::<Vec<_>>();
+    let events = (0..10)
+        .map(|_| factory.event(GROUP, second))
+        .collect::<Vec<_>>();
     let relay = ModelRelay::holding(events);
     let range = SweepRange {
         since: second,
@@ -499,7 +461,7 @@ async fn a_second_over_the_budget_is_taken_in_parts() {
 #[tokio::test(start_paused = true)]
 async fn a_rate_limited_comparison_waits_then_answers() {
     let mut factory = EventFactory::new();
-    let mut relay = ModelRelay::holding(factory.spread(day(), 20));
+    let mut relay = ModelRelay::holding(factory.spread(GROUP, day(), 20));
     relay.limited = [0, 1].into_iter().collect();
 
     let started = Instant::now();
@@ -514,7 +476,7 @@ async fn a_rate_limited_comparison_waits_then_answers() {
 #[tokio::test(start_paused = true)]
 async fn a_relay_that_keeps_rate_limiting_ends_rate_limited() {
     let mut factory = EventFactory::new();
-    let mut relay = ModelRelay::holding(factory.spread(day(), 20));
+    let mut relay = ModelRelay::holding(factory.spread(GROUP, day(), 20));
     relay.limited = (0..100).collect();
 
     let (report, _sink) = compare(&relay, day(), &[], policy(2_048)).await;
@@ -527,7 +489,7 @@ async fn a_relay_that_keeps_rate_limiting_ends_rate_limited() {
 #[tokio::test(start_paused = true)]
 async fn a_relay_without_nip77_ends_unsupported() {
     let mut factory = EventFactory::new();
-    let mut relay = ModelRelay::holding(factory.spread(day(), 20));
+    let mut relay = ModelRelay::holding(factory.spread(GROUP, day(), 20));
     relay.unsupported = true;
 
     let (report, sink) = compare(&relay, day(), &[], policy(2_048)).await;
@@ -539,7 +501,7 @@ async fn a_relay_without_nip77_ends_unsupported() {
 #[tokio::test(start_paused = true)]
 async fn fetches_name_at_most_the_relay_cap() {
     let mut factory = EventFactory::new();
-    let mut relay = ModelRelay::holding(factory.spread(day(), 120));
+    let mut relay = ModelRelay::holding(factory.spread(GROUP, day(), 120));
     relay.max_limit = Some(50);
     let mut wanted = relay
         .events
@@ -565,7 +527,7 @@ async fn fetches_name_at_most_the_relay_cap() {
 async fn the_deadline_pauses_the_call() {
     for cancelled in [false, true] {
         let mut factory = EventFactory::new();
-        let relay = ModelRelay::holding(factory.spread(day(), 20));
+        let relay = ModelRelay::holding(factory.spread(GROUP, day(), 20));
         let mut sink = RecordingSink::default();
         let cancel = CancellationToken::new();
         if cancelled {
@@ -726,7 +688,7 @@ async fn a_cut_fetch_reports_what_it_read() {
             hold_fetches: true,
             read_until_cut: 4_096,
             interruptible,
-            ..ModelRelay::holding(factory.spread(day(), 20))
+            ..ModelRelay::holding(factory.spread(GROUP, day(), 20))
         };
         let mut sink = RecordingSink::default();
         let started = Instant::now();
@@ -1135,7 +1097,7 @@ async fn clustered_difference_in_wide_range_avoids_narrowing_storm_and_certifies
 
     for (label, burst, count, max_events, max_total_requests) in cases {
         let mut factory = EventFactory::new();
-        let missing = factory.spread(burst, count);
+        let missing = factory.spread(GROUP, burst, count);
         let relay = ModelRelay::holding(missing.clone());
         let mut held: Vec<LocalItem> = Vec::new();
         let mut staged = Vec::new();
@@ -1314,6 +1276,7 @@ async fn probe_and_fallback_preserve_no_false_certification_on_stop_paths() {
     {
         let mut factory = EventFactory::new();
         let missing = factory.spread(
+            GROUP,
             SweepRange {
                 since: T0,
                 until: T0 + 100,

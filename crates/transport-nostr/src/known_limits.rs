@@ -601,88 +601,98 @@ fn join_outcome(
 }
 
 /// Only publishes change; everything else is the inner client's.
-#[async_trait]
-impl NostrRelayClient for KnownLimitPublishClient {
-    async fn connect_for_publish(
-        &self,
-        endpoint: &TransportEndpoint,
-    ) -> Result<(), TransportEndpointFailure> {
-        self.inner.connect_for_publish(endpoint).await
-    }
+macro_rules! impl_publish_client {
+    ($client:ty, $($publish:tt)*) => {
+        #[async_trait]
+        impl NostrRelayClient for $client {
+            async fn connect_for_publish(
+                &self,
+                endpoint: &TransportEndpoint,
+            ) -> Result<(), TransportEndpointFailure> {
+                self.inner.connect_for_publish(endpoint).await
+            }
 
-    fn relay_notification_source(&self) -> Option<Arc<dyn NostrRelayNotificationSource>> {
-        self.inner.relay_notification_source()
-    }
+            fn relay_notification_source(&self) -> Option<Arc<dyn NostrRelayNotificationSource>> {
+                self.inner.relay_notification_source()
+            }
 
-    fn relay_connection(
-        &self,
-        account: &MemberId,
-        endpoint: &TransportEndpoint,
-    ) -> Option<RelayConnection> {
-        self.inner.relay_connection(account, endpoint)
-    }
+            fn relay_connection(
+                &self,
+                account: &MemberId,
+                endpoint: &TransportEndpoint,
+            ) -> Option<RelayConnection> {
+                self.inner.relay_connection(account, endpoint)
+            }
 
-    async fn reply_sent_nothing(
-        &self,
-        account: Option<&MemberId>,
-        endpoint: &TransportEndpoint,
-        subscription_id: &str,
-    ) -> bool {
-        self.inner
-            .reply_sent_nothing(account, endpoint, subscription_id)
-            .await
-    }
+            async fn reply_sent_nothing(
+                &self,
+                account: Option<&MemberId>,
+                endpoint: &TransportEndpoint,
+                subscription_id: &str,
+            ) -> bool {
+                self.inner
+                    .reply_sent_nothing(account, endpoint, subscription_id)
+                    .await
+            }
 
-    fn notification_loss(
-        &self,
-    ) -> Result<
-        tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
-        NostrNotificationLossError,
-    > {
-        self.inner.notification_loss()
-    }
+            fn notification_loss(
+                &self,
+            ) -> Result<
+                tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
+                NostrNotificationLossError,
+            > {
+                self.inner.notification_loss()
+            }
 
-    async fn notification_loss_for_account(
-        &self,
-        account_id: &MemberId,
-    ) -> Result<
-        tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
-        NostrNotificationLossError,
-    > {
-        self.inner.notification_loss_for_account(account_id).await
-    }
+            async fn notification_loss_for_account(
+                &self,
+                account_id: &MemberId,
+            ) -> Result<
+                tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
+                NostrNotificationLossError,
+            > {
+                self.inner.notification_loss_for_account(account_id).await
+            }
 
-    async fn subscribe(
-        &self,
-        subscription: NostrSubscription,
-    ) -> Result<(), TransportAdapterError> {
-        self.inner.subscribe(subscription).await
-    }
+            async fn subscribe(
+                &self,
+                subscription: NostrSubscription,
+            ) -> Result<(), TransportAdapterError> {
+                self.inner.subscribe(subscription).await
+            }
 
-    async fn subscribe_reporting(
-        &self,
-        subscription: NostrSubscription,
-    ) -> Result<NostrSubscribeReport, TransportAdapterError> {
-        self.inner.subscribe_reporting(subscription).await
-    }
+            async fn subscribe_reporting(
+                &self,
+                subscription: NostrSubscription,
+            ) -> Result<NostrSubscribeReport, TransportAdapterError> {
+                self.inner.subscribe_reporting(subscription).await
+            }
 
-    async fn unsubscribe(
-        &self,
-        subscription: NostrSubscription,
-    ) -> Result<(), TransportAdapterError> {
-        self.inner.unsubscribe(subscription).await
-    }
+            async fn unsubscribe(
+                &self,
+                subscription: NostrSubscription,
+            ) -> Result<(), TransportAdapterError> {
+                self.inner.unsubscribe(subscription).await
+            }
 
-    async fn unsubscribe_account(
-        &self,
-        account_id: &MemberId,
-        replacements: &[NostrSubscription],
-    ) -> Result<(), TransportAdapterError> {
-        self.inner
-            .unsubscribe_account(account_id, replacements)
-            .await
-    }
+            async fn unsubscribe_account(
+                &self,
+                account_id: &MemberId,
+                replacements: &[NostrSubscription],
+            ) -> Result<(), TransportAdapterError> {
+                self.inner
+                    .unsubscribe_account(account_id, replacements)
+                    .await
+            }
 
+            $($publish)*
+        }
+    };
+}
+pub(super) use impl_publish_client;
+
+impl_publish_client! {
+    KnownLimitPublishClient,
     async fn publish_event(
         &self,
         endpoints: &[TransportEndpoint],

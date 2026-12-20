@@ -1015,33 +1015,21 @@ mod tests {
         (coverage, id)
     }
 
-    fn fixture(raw: &[u8]) -> (Arc<RwLock<AdapterState>>, ReplayIngress, String) {
+    fn ingress_fixture(
+        prepare: impl FnOnce(&mut AccountReplayCoverage, &ReplayIngressState, &str),
+    ) -> (Arc<RwLock<AdapterState>>, ReplayIngress, String) {
         let mut state = AdapterState::default();
         let shared = Arc::new(ReplayIngressState::default());
         shared.queue.lock().unwrap().consumer = Some(1);
         let (mut coverage, id) = coverage(&state, shared.clone());
-        shared.retain(delivery(20, &id));
-        shared.retain(delivery(10, &id));
-        coverage.admit_retained();
-        let (tx, _rx) = mpsc::channel(1);
-        for &at in raw {
-            coverage.record_stored_event(&id, RelayIndex(0), u64::from(at));
-            coverage
-                .stage_delivery(
-                    delivery(at, &id),
-                    Some(RelayIndex(0)),
-                    ReplayInput::History,
-                    &tx,
-                )
-                .unwrap();
-        }
-        coverage.record_eose(&id, RelayIndex(0));
+        prepare(&mut coverage, &shared, &id);
+        let account = MemberId::new(vec![0xA1; 32]);
         state
             .account_replay_coverage
-            .insert(MemberId::new(vec![0xA1; 32]), coverage);
+            .insert(account.clone(), coverage);
         state
             .replay_ingresses
-            .insert(MemberId::new(vec![0xA1; 32]), shared.clone());
+            .insert(account.clone(), shared.clone());
         let state = Arc::new(RwLock::new(state));
         let ingress = ReplayIngress {
             consumer: Arc::new(ReplayConsumer {
@@ -1050,9 +1038,55 @@ mod tests {
             }),
             shared,
             state: Arc::downgrade(&state),
-            account: MemberId::new(vec![0xA1; 32]),
+            account,
         };
         (state, ingress, id)
+    }
+
+    fn stage_history(coverage: &mut AccountReplayCoverage, id: &str, raw: &[u8]) {
+        let (tx, _rx) = mpsc::channel(1);
+        for &at in raw {
+            coverage.record_stored_event(id, RelayIndex(0), u64::from(at));
+            coverage
+                .stage_delivery(
+                    delivery(at, id),
+                    Some(RelayIndex(0)),
+                    ReplayInput::History,
+                    &tx,
+                )
+                .unwrap();
+        }
+        coverage.record_eose(id, RelayIndex(0));
+    }
+
+    fn fixture(raw: &[u8]) -> (Arc<RwLock<AdapterState>>, ReplayIngress, String) {
+        ingress_fixture(|coverage, shared, id| {
+            shared.retain(delivery(20, id));
+            shared.retain(delivery(10, id));
+            coverage.admit_retained();
+            stage_history(coverage, id, raw);
+        })
+    }
+
+    async fn acknowledge_retained_without_loss(
+        state: &RwLock<AdapterState>,
+        ingress: &mut ReplayIngress,
+    ) {
+        let mut batch = ready(ingress).await;
+        for at in [10, 20] {
+            assert_eq!(batch.delivery().unwrap().message.timestamp, Timestamp(at));
+            batch.acknowledge().await;
+        }
+        assert!(
+            state
+                .read()
+                .await
+                .replay_losses
+                .pending
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     async fn ready(ingress: &mut ReplayIngress) -> ReplayBatch {
@@ -1498,21 +1532,7 @@ mod tests {
             .get_mut(&ingress.account)
             .unwrap()
             .record_eose(&id, RelayIndex(0));
-        let mut batch = ready(&mut ingress).await;
-        for at in [10, 20] {
-            assert_eq!(batch.delivery().unwrap().message.timestamp, Timestamp(at));
-            batch.acknowledge().await;
-        }
-        assert!(
-            state
-                .read()
-                .await
-                .replay_losses
-                .pending
-                .lock()
-                .unwrap()
-                .is_empty()
-        );
+        acknowledge_retained_without_loss(&state, &mut ingress).await;
     }
 
     #[tokio::test]
@@ -1672,21 +1692,7 @@ mod tests {
                 "expiry is not history certification"
             );
         }
-        let mut batch = ready(&mut ingress).await;
-        for at in [10, 20] {
-            assert_eq!(batch.delivery().unwrap().message.timestamp, Timestamp(at));
-            batch.acknowledge().await;
-        }
-        assert!(
-            state
-                .read()
-                .await
-                .replay_losses
-                .pending
-                .lock()
-                .unwrap()
-                .is_empty()
-        );
+        acknowledge_retained_without_loss(&state, &mut ingress).await;
     }
 
     #[tokio::test]
@@ -2027,72 +2033,43 @@ mod tests {
         );
     }
 
+    async fn set_fence(
+        state: &RwLock<AdapterState>,
+        account: &MemberId,
+        release_before: Option<u64>,
+    ) {
+        let mut state = state.write().await;
+        let coverage = state.account_replay_coverage.get_mut(account).unwrap();
+        let plan = ReplayFencePlan {
+            ticket: ReplayFenceTicket(coverage.fence_ticket),
+            fences: release_before
+                .map(|release_before| ReplayFence {
+                    route: [0; 32],
+                    release_before,
+                })
+                .into_iter()
+                .collect(),
+        };
+        coverage.apply_fence_plan(&plan);
+    }
+
     /// A fence lets native ingress take a group's frames only up to its
     /// release point, oldest first; the rest wait with their claims, and the
     /// group is not offered again until the fence moves.
     #[tokio::test]
     async fn a_fence_releases_native_input_up_to_its_point() {
-        let mut state = AdapterState::default();
-        let shared = Arc::new(ReplayIngressState::default());
-        shared.queue.lock().unwrap().consumer = Some(1);
-        let (mut coverage, id) = coverage(&state, shared.clone());
-        coverage.fencing = true;
-        let (tx, _rx) = mpsc::channel(1);
-        for at in [30, 40] {
-            coverage.record_stored_event(&id, RelayIndex(0), u64::from(at));
-            coverage
-                .stage_delivery(
-                    delivery(at, &id),
-                    Some(RelayIndex(0)),
-                    ReplayInput::History,
-                    &tx,
-                )
-                .unwrap();
-        }
-        coverage.record_eose(&id, RelayIndex(0));
-        let group = GroupId::new(vec![0; 16]);
-        assert!(!coverage.owner_flushable(&group, &coverage.groups[&group]));
-        let account = MemberId::new(vec![0xA1; 32]);
-        state
-            .account_replay_coverage
-            .insert(account.clone(), coverage);
-        state
-            .replay_ingresses
-            .insert(account.clone(), shared.clone());
-        let state = Arc::new(RwLock::new(state));
-        let mut ingress = ReplayIngress {
-            consumer: Arc::new(ReplayConsumer {
-                shared: Arc::downgrade(&shared),
-                serial: 1,
-            }),
-            shared,
-            state: Arc::downgrade(&state),
-            account: account.clone(),
-        };
-        let fence = |release_before: Option<u64>| {
-            let state = state.clone();
-            let account = account.clone();
-            async move {
-                let mut state = state.write().await;
-                let coverage = state.account_replay_coverage.get_mut(&account).unwrap();
-                let plan = ReplayFencePlan {
-                    ticket: ReplayFenceTicket(coverage.fence_ticket),
-                    fences: release_before
-                        .map(|release_before| ReplayFence {
-                            route: [0; 32],
-                            release_before,
-                        })
-                        .into_iter()
-                        .collect(),
-                };
-                coverage.apply_fence_plan(&plan);
-            }
-        };
+        let (state, mut ingress, _) = ingress_fixture(|coverage, _, id| {
+            coverage.fencing = true;
+            stage_history(coverage, id, &[30, 40]);
+            let group = GroupId::new(vec![0; 16]);
+            assert!(!coverage.owner_flushable(&group, &coverage.groups[&group]));
+        });
+        let account = ingress.account.clone();
         assert!(matches!(
             ingress.take_batch(None).await,
             ReplayBatchTake::Empty
         ));
-        fence(Some(35)).await;
+        set_fence(&state, &account, Some(35)).await;
         let mut batch = ready(&mut ingress).await;
         assert_eq!(batch.delivery().unwrap().message.timestamp, Timestamp(30));
         batch.acknowledge().await;
@@ -2102,7 +2079,7 @@ mod tests {
             ingress.take_batch(None).await,
             ReplayBatchTake::Empty
         ));
-        fence(None).await;
+        set_fence(&state, &account, None).await;
         let mut batch = ready(&mut ingress).await;
         assert_eq!(batch.delivery().unwrap().message.timestamp, Timestamp(40));
         batch.acknowledge().await;
@@ -2116,63 +2093,17 @@ mod tests {
     /// goes on whole as late input, and the fence holds nothing of it.
     #[tokio::test]
     async fn a_fence_leaves_a_batch_native_ingress_already_holds() {
-        let mut state = AdapterState::default();
-        let shared = Arc::new(ReplayIngressState::default());
-        shared.queue.lock().unwrap().consumer = Some(1);
-        let (mut coverage, id) = coverage(&state, shared.clone());
-        let (tx, _rx) = mpsc::channel(1);
-        for at in [30, 40] {
-            coverage.record_stored_event(&id, RelayIndex(0), u64::from(at));
-            coverage
-                .stage_delivery(
-                    delivery(at, &id),
-                    Some(RelayIndex(0)),
-                    ReplayInput::History,
-                    &tx,
-                )
-                .unwrap();
-        }
-        coverage.record_eose(&id, RelayIndex(0));
-        coverage.queue_owner_batches();
         let group = GroupId::new(vec![0; 16]);
-        assert!(shared.queued(&group), "the batch left the buffer");
-        let account = MemberId::new(vec![0xA1; 32]);
-        state
-            .account_replay_coverage
-            .insert(account.clone(), coverage);
-        state
-            .replay_ingresses
-            .insert(account.clone(), shared.clone());
-        let state = Arc::new(RwLock::new(state));
-        let mut ingress = ReplayIngress {
-            consumer: Arc::new(ReplayConsumer {
-                shared: Arc::downgrade(&shared),
-                serial: 1,
-            }),
-            shared,
-            state: Arc::downgrade(&state),
-            account: account.clone(),
-        };
-        let fence = |release_before: u64| {
-            let state = state.clone();
-            let account = account.clone();
-            async move {
-                let mut state = state.write().await;
-                let coverage = state.account_replay_coverage.get_mut(&account).unwrap();
-                let plan = ReplayFencePlan {
-                    ticket: ReplayFenceTicket(coverage.fence_ticket),
-                    fences: vec![ReplayFence {
-                        route: [0; 32],
-                        release_before,
-                    }],
-                };
-                coverage.apply_fence_plan(&plan);
-            }
-        };
-        fence(35).await;
+        let (state, mut ingress, _) = ingress_fixture(|coverage, shared, id| {
+            stage_history(coverage, id, &[30, 40]);
+            coverage.queue_owner_batches();
+            assert!(shared.queued(&group), "the batch left the buffer");
+        });
+        let account = ingress.account.clone();
+        set_fence(&state, &account, Some(35)).await;
         let mut batch = ready(&mut ingress).await;
         assert_eq!(batch.delivery().unwrap().message.timestamp, Timestamp(30));
-        fence(25).await;
+        set_fence(&state, &account, Some(25)).await;
         batch.acknowledge().await;
         assert_eq!(
             batch.delivery().unwrap().message.timestamp,

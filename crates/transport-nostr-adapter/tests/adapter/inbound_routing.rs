@@ -4064,27 +4064,13 @@ async fn account_subscription_eose_requires_the_frozen_relay_coverage() {
         vec![0x44; 32],
         vec![group_a.clone(), group_b.clone()],
     );
-    adapter
-        .activate_account(activation(
-            account_id.clone(),
-            vec![inbox_a.clone(), inbox_b.clone()],
-            vec![group.clone()],
-            None,
-        ))
-        .await
-        .expect("activation succeeds");
-    let attempt = adapter
-        .account_subscription_attempt(&account_id)
-        .await
-        .expect("the account is active");
-    let inbox_id = NostrSubscription::AccountInbox {
-        account_id: account_id.clone(),
-        endpoints: vec![inbox_a.clone(), inbox_b.clone()],
-        since: None,
-        attempt,
-    }
-    .subscription_id();
-    let group_id = group_subscription_id(&adapter, &account_id, &group).await;
+    let (inbox_id, group_id) = activate_inbox_and_group(
+        &adapter,
+        &account_id,
+        vec![inbox_a.clone(), inbox_b.clone()],
+        &group,
+    )
+    .await;
 
     // Relay A is fast but empty. Its EOSE covers neither subscription on B.
     adapter
@@ -5001,27 +4987,14 @@ async fn relay_closed_settles_coverage_without_completing_it() {
         endpoints: vec![group_endpoint.clone()],
         retained_since: None,
     };
-    adapter
-        .activate_account(TransportAccountActivation {
-            account_id: account_id.clone(),
-            inbox_endpoints: vec![inbox_a.clone(), inbox_b.clone()],
-            group_subscriptions: vec![group.clone()],
-            since: None,
-        })
-        .await
-        .expect("activation succeeds");
-    let attempt = adapter
-        .account_subscription_attempt(&account_id)
-        .await
-        .expect("the account is active");
-    let inbox_id = NostrSubscription::AccountInbox {
-        account_id: account_id.clone(),
-        endpoints: vec![inbox_a.clone(), inbox_b.clone()],
-        since: None,
-        attempt,
-    }
-    .subscription_id();
-    let group_id = group_subscription_id(&adapter, &account_id, &group).await;
+    let (inbox_id, group_id) = activate_inbox_and_group(
+        &adapter,
+        &account_id,
+        vec![inbox_a.clone(), inbox_b.clone()],
+        &group,
+    )
+    .await;
+
     adapter
         .handle_relay_eose(inbox_a.clone(), inbox_id.clone())
         .await;
@@ -5556,6 +5529,38 @@ fn group_with_peer(
     let mut other = group.clone();
     other.endpoints.swap(0, 1);
     (group, other)
+}
+
+async fn activate_inbox_and_group(
+    adapter: &NostrTransportAdapter,
+    account_id: &MemberId,
+    inbox: Vec<TransportEndpoint>,
+    group: &TransportGroupSubscription,
+) -> (String, String) {
+    adapter
+        .activate_account(activation(
+            account_id.clone(),
+            inbox.clone(),
+            vec![group.clone()],
+            None,
+        ))
+        .await
+        .expect("activation succeeds");
+    let attempt = adapter
+        .account_subscription_attempt(account_id)
+        .await
+        .expect("the account is active");
+    let inbox_id = NostrSubscription::AccountInbox {
+        account_id: account_id.clone(),
+        endpoints: inbox,
+        since: None,
+        attempt,
+    }
+    .subscription_id();
+    (
+        inbox_id,
+        group_subscription_id(adapter, account_id, group).await,
+    )
 }
 
 /// The id of the live batch REQ carrying `group`'s route.

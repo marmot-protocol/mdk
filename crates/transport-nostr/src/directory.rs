@@ -5692,7 +5692,7 @@ mod tests {
     async fn strict_read_with_discarded_frame(
         stored: Vec<Value>,
         query: DirectoryEventQuery,
-    ) -> (DirectoryFetchOutcome, JoinHandle<()>) {
+    ) -> DirectoryFetchOutcome {
         let (listener, endpoint) = loopback_listener().await;
         let reqs_seen = Arc::new(AtomicUsize::new(0));
         let reqs_seen_server = reqs_seen.clone();
@@ -5731,7 +5731,9 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(reqs_seen.load(Ordering::Relaxed), 1);
-        (outcome, server)
+        server.abort();
+        let _ = server.await;
+        outcome
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5748,7 +5750,7 @@ mod tests {
         assert_eq!(deletion.tags.len(), 2001);
         let query =
             DirectoryEventQuery::deletion_reference(&keys.public_key().to_hex(), 'e', target, None);
-        let (outcome, server) =
+        let outcome =
             strict_read_with_discarded_frame(vec![serde_json::to_value(deletion).unwrap()], query)
                 .await;
         assert!(
@@ -5759,8 +5761,6 @@ mod tests {
             !outcome.complete,
             "a discarded signed deletion cannot become complete empty evidence"
         );
-        server.abort();
-        let _ = server.await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5771,7 +5771,7 @@ mod tests {
         forged["content"] = Value::String(r#"{"name":"tampered"}"#.to_owned());
 
         let query = DirectoryEventQuery::new(0, vec![keys.public_key().to_hex()], 4);
-        let (outcome, server) = strict_read_with_discarded_frame(
+        let outcome = strict_read_with_discarded_frame(
             vec![serde_json::to_value(valid).unwrap(), forged],
             query,
         )
@@ -5782,8 +5782,6 @@ mod tests {
             "an invalid-signature EVENT frame must prevent establishing absence"
         );
         assert!(outcome.complete_endpoints.is_empty());
-        server.abort();
-        let _ = server.await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
