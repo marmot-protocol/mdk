@@ -759,7 +759,7 @@ Open first unread/latest or an explicit message. No implicit mark-read. Zero tim
 
 **Current.**
 
-Submit exactly the selected draft revision. Prepared media must match its descriptors. Clears only on durable acceptance; do not clear again in the host after delivery.
+Submit exactly the selected draft revision. Prepared media must match the selected draft attachments in order—filename, media type, and `plaintext_sha256` against the stored draft bytes—or the call fails with `InvalidMessageDraft` and leaves the draft intact. Hosts that transcode a draft attachment before uploading must save the final upload bytes as a new draft revision before uploading. Clears only on durable acceptance; do not clear again in the host after delivery.
 
 ### `Marmot::selected_message_draft`
 
@@ -1516,7 +1516,7 @@ Demote the current account and return detailed operation outcome.
 
 **Current.**
 
-Current MLS state (`GroupLifecycleStateFfi`, epoch, member count, required components) for the conversation developer/debug view. `GroupLifecycleStateFfi::Reinitialized` denotes a superseded predecessor pending successor join or continuity stitch; hide the message composer whenever `AppGroupRecordFfi::reinitialized` is set or `lifecycle_state` is `GroupLifecycleStateFfi::Reinitialized`.
+Current MLS state (`GroupLifecycleStateFfi`, epoch, member count, required components, and `encryption_status`) for the conversation view. `encryption_status` (`GroupEncryptionStatusFfi`) classifies the group's active MLS ciphersuite using the engine's suite table (`PostQuantum` for active post-quantum chats and successors, `Classical` for active classical chats, and `Unavailable` for terminal records — removed, disbanded, or reinitialized — or when no live, recognized MLS ciphersuite is present). `GroupLifecycleStateFfi::Reinitialized` denotes a superseded predecessor pending successor join or continuity stitch; hide the message composer whenever `AppGroupRecordFfi::reinitialized` is set or `lifecycle_state` is `GroupLifecycleStateFfi::Reinitialized`.
 
 ### `Marmot::quarantined_groups`
 
@@ -3191,8 +3191,12 @@ and token returns the same identity; changed requests are rejected. See [local s
 ### `Marmot::send_message_draft_with_client_token`
 
 Atomically consume exactly the supplied draft revision and retain its token-bound
-message. Prepared attachments must match selected descriptors. Returns local
-acceptance, not delivery; never clear a newer composer on completion. See [local sends](LOCAL-SENDS.md).
+message. Prepared attachments must match the selected draft attachments in order—
+filename, media type, and `plaintext_sha256` against the stored draft bytes—or the
+call fails with `InvalidMessageDraft` and leaves the draft intact. Hosts that
+transcode a draft attachment before uploading must save the final upload bytes as a
+new draft revision before uploading. Returns local acceptance, not delivery; never
+clear a newer composer on completion. See [local sends](LOCAL-SENDS.md).
 
 ### `Marmot::send_prepared_media_with_client_token`
 

@@ -4,8 +4,7 @@ CommonMark and Nostr-aware display parser for Marmot app messages. It turns plai
 serde-friendly AST that CLI and mobile renderers draw from. It does not define wire format, persistence, or CGKA
 engine behavior.
 
-The parser is implemented in pure, safe Rust (`#![forbid(unsafe_code)]`) with `marmot-markdown-ast` (and its `serde`
-dependency) as its only runtime dependency. Block parsing and inline tokenization remain separate passes; a zero-AST
+The parser is implemented in pure, safe Rust (`#![forbid(unsafe_code)]`) with `serde` as its only runtime dependency. Block parsing and inline tokenization remain separate passes; a zero-AST
 visitor (`for_each_inline_nostr_entity`) reuses the exact same passes to extract inline Nostr entities without building
 an AST.
 
@@ -19,7 +18,7 @@ an AST.
 - Parses local-time timestamps into `Inline::Timestamp` with Unix seconds and a typed display style.
 - Does not parse general HTML. Tag-like sequences stay literal text; only autolinks, timestamps and the `<details>` extension get
   structured treatment.
-- Keeps dependencies minimal (`marmot-markdown-ast` / `serde` only in normal builds) and forbids `unsafe` code.
+- Keeps dependencies minimal (`serde` only in normal builds) and forbids `unsafe` code.
 
 ## Usage
 
@@ -138,20 +137,5 @@ cargo test -p marmot-markdown
 
 Golden fixtures under `tests/golden/` lock parser output. After an intentional output change, regenerate them with
 `MARMOT_MD_UPDATE_GOLDEN=1 cargo test -p marmot-markdown --test markdown golden::`, review the diff, and re-run without the variable.
-
-## Benchmarking
-
-Compare two checkouts of `crates/marmot-markdown` with the isolated measurement runner (requires Linux, Bun, a working
-systemd user manager, and >8 GiB `MemAvailable` so the cgroup can reserve 8 GiB + 512 MiB for the host):
-
-```sh
-bun crates/marmot-markdown/measure.ts --baseline /path/to/baseline/crates/marmot-markdown --candidate crates/marmot-markdown --output /tmp/marmot-markdown-measurements
-```
-
-The runner uses matching isolated manifests and toolchains, reports every corpus case and a geometric mean, and includes
-AST allocation and destruction in runtime samples. It reports release clean, debug clean, incremental, and no-op build
-timings separately, rebuilding both `marmot-markdown-ast` and `marmot-markdown` on every clean sample. When comparing
-against a historical pre-migration Odin baseline, that baseline still executes its `build.rs` and requires the pinned
-Odin compiler on `PATH` or via `ODIN`.
 
 See [`AGENTS.md`](AGENTS.md) for scope and invariants.

@@ -98,15 +98,15 @@ source claims. Released live duplicates also skip conversion. A historical refet
 held is admitted again through the original REQ gates rather than suppressed by SDK seen-state.
 
 The SDK client retains idle WRITE-only publication connections for up to 60 seconds.
-History acquisition on the same client adds READ capability to a retained connection
+Finite read-back on the same client adds READ capability to a retained connection
 before issuing its request. The promoted connection keeps WRITE capability and is no
-longer eligible for idle publication eviction; request subscriptions still close when
-the acquisition finishes or is cancelled. Both publication paths preserve typed SDK
+longer eligible for idle publication eviction; finite request subscriptions still close when
+the request finishes or is cancelled. Both publication paths preserve typed SDK
 acknowledgements, including the distinction between affirmative and duplicate ACKs.
 
 Subscription-created connections close when their last subscription ends. An active
 publication keeps a shared connection open until its lease ends. Externally supplied
-connections and connections promoted for history acquisition keep their existing
+connections and connections promoted for finite reads keep their existing
 pool lifetime. Subscription-owned connections do not consume the idle WRITE-only
 publication allowance, either while subscribed or while awaiting removal. Missing
 subscription connections do not prevent other idle sockets from expiring.
@@ -174,7 +174,7 @@ boundaries. Every queued payload carries reader/connection epochs. A warm reconn
 the SDK restores the same REQ IDs; old queued EOSE cannot satisfy the new generation. Authentication alone
 does not change the connection epoch. Receiver loss abandons the source's open streams without adapter IO: they
 stay incomplete, and the recovery runner owes the window. Only transport-owned REQ payloads enter
-this frontier; acquisition replies stay with their request-local collectors. Direct SDK subscribers and the
+this frontier; finite-request replies stay with their request-local collectors. Direct SDK subscribers and the
 directory client keep their independent Client streams.
 
 The recovery runner keeps unresolved windows as coverage-ledger debt. Borrowed
@@ -250,32 +250,11 @@ An unfloored plane query, including one caused by an untrusted future cursor or 
 stays unfloored; the app does not replace it with a recent-tail fallback.
 Ordinary comparison acquisition is unchanged.
 
-## Recovery maintenance sessions
-
-`install_group_maintenance_recovery_subscription` accepts the account recovery owner's durable attempt serial and
-a history floor, and returns an opaque wire id. The app floors the session at the Welcome that installed the joined
-copy, less a clock-skew allowance, so a notification lag while it is live stays bounded; `None` requests the
-group's full history. A replacement session must use a fresh serial, including after cancellation or reopen.
-Reusing a serial joins only a live session without resetting its EOSE. After failure, cancellation or removal, the adapter
-requires a strictly greater serial for that account/group, even across account activation. Its lifetime high-water map
-retains one scalar per account/group that used this API. Remove the session with
-`remove_group_maintenance_recovery_subscription` and its returned id. Failed or cancelled teardown retains retry intent.
-
-`subscription_endpoint_eose` reports EOSE only for the caller-supplied endpoint in that subscription's captured
-membership (`None` means unknown subscription or endpoint). EOSE can satisfy a maintenance first-boundary prerequisite;
-it does not establish exhaustive historical coverage or durable admission.
-
-Injected `NostrRelayClient` implementations opt in with `supports_scoped_subscriptions` and implement both
-`subscribe_scoped` and `unsubscribe_scoped` using the exact supplied wire id. `NostrSdkRelayClient` supports this. The
-default (`false`) rejects recovery sessions before staging routes or teardown work. Existing `GroupMaintenance` values
-and legacy installation/removal APIs retain their shape and ids.
-
 ## Raw page evidence
 
-Bounded acquisition sends each endpoint's request as a finite request, as the sweep does (below), so its replies
-never pass through the SDK's reader or notification queue; a client built with `NostrSdkRelayClient::new` returns
-`Unsupported`. It reports `raw_received_items` before any check: shape, signature, filter, admission policy, deletions
-and duplicates.
+Finite requests (`FiniteRequests::fetch`) bypass the SDK's reader and notification queue; a client built with
+`NostrSdkRelayClient::new` has no finite-request runner (`finite_requests()` returns `None`). Each reply reports
+`raw_items` before any check: shape, signature, filter, admission policy, deletions, and duplicates.
 A short validated event list does not establish a short relay page, and neither the raw count nor
 end of stored events certifies durable history coverage.
 The byte allowance counts validated serialized event JSON, not rejected wire bytes or process memory.

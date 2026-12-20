@@ -37,6 +37,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_column, query_value};
     use crate::base::migrations::{MIGRATIONS, run};
     use rusqlite::Connection;
 
@@ -56,13 +57,10 @@ mod tests {
         )
         .unwrap();
         run(&mut conn, &MIGRATIONS[..=before]).unwrap();
-        let states: Vec<i64> = conn
-            .prepare("SELECT route_state FROM account_delivery_loss_evidence ORDER BY marker_token")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let states: Vec<i64> = query_column(
+            &conn,
+            "SELECT route_state FROM account_delivery_loss_evidence ORDER BY marker_token",
+        );
         assert_eq!(states, vec![0, 0]);
         conn.execute(
             "INSERT INTO account_delivery_loss_evidence_routes VALUES ('alice', 0, 7, 0, x'', 5)",
@@ -71,13 +69,10 @@ mod tests {
         .unwrap();
         conn.execute("DELETE FROM account_delivery_loss_evidence", [])
             .unwrap();
-        let routes: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM account_delivery_loss_evidence_routes",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let routes: i64 = query_value(
+            &conn,
+            "SELECT COUNT(*) FROM account_delivery_loss_evidence_routes",
+        );
         assert_eq!(routes, 0);
     }
 }

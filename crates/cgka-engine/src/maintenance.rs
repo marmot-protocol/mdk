@@ -613,27 +613,21 @@ impl<S: StorageProvider> Engine<S> {
                 .as_slice(),
         )
         .into();
+        let unknown = || EngineError::UnknownMember {
+            group_id: group_id.clone(),
+            member: member.clone(),
+        };
         let (leaf_index, leaf) = crate::app_components::group_tree_leaves(group)
             .find(|(_, leaf)| {
                 <[u8; 32]>::from(Sha256::digest(leaf.signature_key().as_slice()))
                     == *device_key_hash
             })
             .map(|(index, leaf)| (index.u32(), leaf))
-            .ok_or_else(|| EngineError::UnknownMember {
-                group_id: group_id.clone(),
-                member: member.clone(),
-            })?;
-        if crate::identity::validated_member_id_of_leaf(leaf)? != *member {
-            return Err(EngineError::UnknownMember {
-                group_id: group_id.clone(),
-                member: member.clone(),
-            });
-        }
-        if leaf_index == group.own_leaf_index().u32() {
-            return Err(EngineError::UnknownMember {
-                group_id: group_id.clone(),
-                member: member.clone(),
-            });
+            .ok_or_else(unknown)?;
+        if crate::identity::validated_member_id_of_leaf(leaf)? != *member
+            || leaf_index == group.own_leaf_index().u32()
+        {
+            return Err(unknown());
         }
         let bytes = leaf
             .tls_serialize_detached()

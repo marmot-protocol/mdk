@@ -29,17 +29,15 @@ impl Marmot {
             .into());
         }
         let group = group_id_from_hex(&group_id_hex)?;
-        Ok(self
-            .runtime
-            .attachment_local_assets(
-                &account_ref,
-                &group,
-                targets.into_iter().map(Into::into).collect(),
-            )
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(
+            self.runtime
+                .attachment_local_assets(
+                    &account_ref,
+                    &group,
+                    targets.into_iter().map(Into::into).collect(),
+                )
+                .await,
+        )
     }
     /// Read 1..=1048576 bytes at an offset from an opaque local asset reference.
     /// Unavailable is distinct from available/empty EOF. Every call rechecks
@@ -108,19 +106,10 @@ impl Marmot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use marmot_account::AccountHome;
-    use marmot_app::MarmotApp;
+    use crate::commands::test_support as support;
     #[tokio::test]
     async fn attachment_local_native_missing_validation_and_shutdown() {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
+        let (_dir, kit) = support::offline_alice();
         let target = AttachmentLocalTargetFfi {
             message_id_hex: "aa".repeat(32),
             source_message_id_hex: "bb".repeat(32),

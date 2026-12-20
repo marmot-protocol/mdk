@@ -2,7 +2,14 @@ mod directory_search;
 mod error;
 mod migrations;
 mod presentation;
+mod relay_nip11;
 pub use presentation::{DirectoryPresentation, DirectoryPresentationChanges};
+pub use relay_nip11::{
+    CachedRelayNip11, CachedRelayNip11Document, LearnedRelayLimits, LearnedRelayMaxEventBytes,
+    LearnedRelayMinPowDifficulty, RELAY_NIP11_CACHE_MAX_ENTRIES, RELAY_NIP11_MAX_NAME_BYTES,
+    RELAY_NIP11_MAX_SOFTWARE_BYTES, RELAY_NIP11_MAX_SUPPORTED_NIPS, RELAY_NIP11_MAX_URL_BYTES,
+    RELAY_NIP11_MAX_VERSION_BYTES, RelayNip11Status,
+};
 
 use error::SharedSqliteResultExt;
 
@@ -39,10 +46,9 @@ const SHARED_WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 1024 * 1024;
 /// Defensive upper bound on how many public-directory users
 /// [`SqliteSharedStorage::public_directory_users`] materializes at once (#761).
 /// The public directory is populated from network data, so without a cap a
-/// hostile or simply large cache could be loaded unboundedly into memory. Set
-/// well above the app-layer directory-search reachability
-/// (`USER_DIRECTORY_SEARCH_MAX_VISITED` == 8192) so it never truncates a
-/// realistic result set; a warn fires if it is ever hit.
+/// hostile or simply large cache could be loaded unboundedly into memory. This
+/// cap bounds full-directory materialization without truncating a realistic
+/// directory cache; a warn fires if it is ever hit.
 const PUBLIC_DIRECTORY_USERS_MAX: usize = 10_000;
 
 type SearchProfile = (PublicDirectoryProfileRecord, Option<u64>, u8);
@@ -496,28 +502,16 @@ impl SqliteSharedStorage {
         conn: &Connection,
         account_id_hex: &str,
     ) -> StorageResult<Vec<PublicKeyPackageReplacementRecord>> {
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT account_id_hex, key_package_id, event_id_hex,
+        evidence_rows(
+            conn,
+            "SELECT account_id_hex, key_package_id, event_id_hex,
                         event_created_at, observed_at
                  FROM directory_key_package_replacements
                  WHERE account_id_hex = ?1
                  ORDER BY key_package_id",
-            )
-            .storage()?;
-        statement
-            .query_map(params![account_id_hex], |row| {
-                Ok(PublicKeyPackageReplacementRecord {
-                    account_id_hex: row.get(0)?,
-                    key_package_id: row.get(1)?,
-                    event_id_hex: row.get(2)?,
-                    event_created_at: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-                    observed_at: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-                })
-            })
-            .storage()?
-            .map(|row| row.storage())
-            .collect()
+            params![account_id_hex],
+            replacement_from_row,
+        )
     }
 
     pub fn key_package_evidence_revision(&self, account_id_hex: &str) -> StorageResult<i64> {
@@ -574,20 +568,16 @@ impl SqliteSharedStorage {
         conn: &Connection,
         account_id_hex: &str,
     ) -> StorageResult<Vec<PublicKeyPackageBarrierRecord>> {
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT account_id_hex, key_package_id, event_id_hex,
+        evidence_rows(
+            conn,
+            "SELECT account_id_hex, key_package_id, event_id_hex,
                         deleted_event_id, event_created_at, observed_at, kind
                  FROM public_key_package_barriers
                  WHERE account_id_hex = ?1
                  ORDER BY key_package_id, deleted_event_id",
-            )
-            .storage()?;
-        statement
-            .query_map(params![account_id_hex], key_package_barrier_from_row)
-            .storage()?
-            .map(|row| row.storage())
-            .collect()
+            params![account_id_hex],
+            key_package_barrier_from_row,
+        )
     }
 
     /// Latest retained observation, falling back to account or global eviction metadata.
@@ -740,20 +730,7 @@ impl SqliteSharedStorage {
                  FROM directory_users
                  WHERE account_id_hex = ?1",
                 params![account_id_hex],
-                |row| {
-                    Ok(PublicDirectoryUserRecord {
-                        account_id_hex: row.get(0)?,
-                        npub: row.get(1)?,
-                        profile_json: row.get(2)?,
-                        relay_lists_json: row.get(3)?,
-                        key_package_json: row.get(4)?,
-                        event_id_hex: row.get(5)?,
-                        event_kind: optional_i64_to_u64(row.get::<_, Option<i64>>(6)?),
-                        event_created_at: optional_i64_to_u64(row.get::<_, Option<i64>>(7)?),
-                        follows: Vec::new(),
-                        follows_created_at: u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
-                    })
-                },
+                directory_user_from_row,
             )
             .optional()
             .storage()?
@@ -975,20 +952,7 @@ impl SqliteSharedStorage {
             )
             .storage()?;
         let records = stmt
-            .query_map(params![cap], |row| {
-                Ok(PublicDirectoryUserRecord {
-                    account_id_hex: row.get(0)?,
-                    npub: row.get(1)?,
-                    profile_json: row.get(2)?,
-                    relay_lists_json: row.get(3)?,
-                    key_package_json: row.get(4)?,
-                    event_id_hex: row.get(5)?,
-                    event_kind: optional_i64_to_u64(row.get::<_, Option<i64>>(6)?),
-                    event_created_at: optional_i64_to_u64(row.get::<_, Option<i64>>(7)?),
-                    follows: Vec::new(),
-                    follows_created_at: u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
-                })
-            })
+            .query_map(params![cap], directory_user_from_row)
             .storage()?
             .collect::<Result<Vec<_>, _>>()
             .storage()?;
@@ -1193,6 +1157,21 @@ impl SqliteSharedStorage {
     }
 }
 
+fn directory_user_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PublicDirectoryUserRecord> {
+    Ok(PublicDirectoryUserRecord {
+        account_id_hex: row.get(0)?,
+        npub: row.get(1)?,
+        profile_json: row.get(2)?,
+        relay_lists_json: row.get(3)?,
+        key_package_json: row.get(4)?,
+        event_id_hex: row.get(5)?,
+        event_kind: optional_i64_to_u64(row.get::<_, Option<i64>>(6)?),
+        event_created_at: optional_i64_to_u64(row.get::<_, Option<i64>>(7)?),
+        follows: Vec::new(),
+        follows_created_at: u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
+    })
+}
+
 fn key_package_barrier_kind_from_str(kind: &str) -> rusqlite::Result<PublicKeyPackageBarrierKind> {
     match kind {
         "replacement" => Ok(PublicKeyPackageBarrierKind::Replacement),
@@ -1320,71 +1299,76 @@ fn prune_key_package_replacements(
     now: i64,
     run_stale_sweep: bool,
 ) -> StorageResult<ReplacementPruneOutcome> {
-    let stale_deleted = if run_stale_sweep {
-        prune_stale_key_package_replacements(tx, now)?
-    } else {
-        false
-    };
+    let stale_deleted = run_stale_sweep && prune_stale_key_package_replacements(tx, now)?;
     let mut promoted_barrier_accounts = BTreeSet::new();
-    let per_account_pruned = collect_evicted_replacements(
+    promote_evicted_replacements_to_barriers(
         tx,
         SQL_PRUNE_REPLACEMENTS_PER_ACCOUNT,
         params![affected_account_id_hex, KEY_PACKAGE_REPLACEMENT_CAP],
+        &mut promoted_barrier_accounts,
     )?;
     promote_evicted_replacements_to_barriers(
         tx,
-        per_account_pruned,
-        &mut promoted_barrier_accounts,
-    )?;
-    let global_pruned = collect_evicted_replacements(
-        tx,
         SQL_PRUNE_REPLACEMENTS_GLOBAL,
         params![KEY_PACKAGE_REPLACEMENT_GLOBAL_CAP],
+        &mut promoted_barrier_accounts,
     )?;
-    promote_evicted_replacements_to_barriers(tx, global_pruned, &mut promoted_barrier_accounts)?;
     Ok(ReplacementPruneOutcome {
         stale_deleted,
         promoted_barrier_accounts,
     })
 }
 
-fn collect_evicted_replacements<P: rusqlite::Params>(
-    tx: &Transaction<'_>,
+fn evidence_rows<T>(
+    conn: &Connection,
     query: &str,
-    bind_params: P,
-) -> StorageResult<Vec<PublicKeyPackageBarrierRecord>> {
-    let mut statement = tx.prepare_cached(query).storage()?;
-    statement
-        .query_map(bind_params, |row| {
-            Ok(PublicKeyPackageBarrierRecord {
-                account_id_hex: row.get(0)?,
-                key_package_id: row.get(1)?,
-                event_id_hex: row.get(2)?,
-                deleted_event_id: None,
-                event_created_at: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-                observed_at: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-                kind: PublicKeyPackageBarrierKind::Replacement,
-            })
-        })
+    params: impl rusqlite::Params,
+    read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> StorageResult<Vec<T>> {
+    conn.prepare_cached(query)
+        .storage()?
+        .query_map(params, read)
         .storage()?
         .map(|row| row.storage())
         .collect()
 }
 
+fn replacement_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<PublicKeyPackageReplacementRecord> {
+    Ok(PublicKeyPackageReplacementRecord {
+        account_id_hex: row.get(0)?,
+        key_package_id: row.get(1)?,
+        event_id_hex: row.get(2)?,
+        event_created_at: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+        observed_at: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+    })
+}
+
 fn promote_evicted_replacements_to_barriers(
     tx: &Transaction<'_>,
-    pruned: Vec<PublicKeyPackageBarrierRecord>,
+    query: &str,
+    params: impl rusqlite::Params,
     promoted_barrier_accounts: &mut BTreeSet<String>,
 ) -> StorageResult<()> {
-    for record in pruned {
+    for replacement in evidence_rows(tx, query, params, replacement_from_row)? {
+        let record = PublicKeyPackageBarrierRecord {
+            account_id_hex: replacement.account_id_hex,
+            key_package_id: replacement.key_package_id,
+            event_id_hex: replacement.event_id_hex,
+            deleted_event_id: None,
+            event_created_at: replacement.event_created_at,
+            observed_at: replacement.observed_at,
+            kind: PublicKeyPackageBarrierKind::Replacement,
+        };
         write_key_package_barrier(tx, &record)?;
-        promoted_barrier_accounts.insert(record.account_id_hex.clone());
         tx.execute_cached(
             "DELETE FROM directory_key_package_replacements
              WHERE account_id_hex = ?1 AND key_package_id = ?2",
             params![&record.account_id_hex, &record.key_package_id],
         )
         .storage()?;
+        promoted_barrier_accounts.insert(record.account_id_hex);
     }
     Ok(())
 }
@@ -1425,13 +1409,15 @@ fn prune_key_package_barriers<'a>(
 
     let unique_accounts: BTreeSet<&'a str> = affected_accounts.into_iter().collect();
     for account_id_hex in unique_accounts {
-        let per_account_pruned =
-            collect_evicted_barriers(tx, SQL_PRUNE_BARRIERS_PER_ACCOUNT, params![account_id_hex])?;
-        deleted_any |= promote_evicted_barriers_to_watermarks(tx, now, per_account_pruned)?;
+        deleted_any |= promote_evicted_barriers_to_watermarks(
+            tx,
+            now,
+            SQL_PRUNE_BARRIERS_PER_ACCOUNT,
+            params![account_id_hex],
+        )?;
     }
 
-    let global_pruned = collect_evicted_barriers(tx, SQL_PRUNE_BARRIERS_GLOBAL, [])?;
-    deleted_any |= promote_evicted_barriers_to_watermarks(tx, now, global_pruned)?;
+    deleted_any |= promote_evicted_barriers_to_watermarks(tx, now, SQL_PRUNE_BARRIERS_GLOBAL, [])?;
 
     deleted_any |= prune_evicted_watermarks_to_fallback(tx)?;
 
@@ -1441,31 +1427,20 @@ fn prune_key_package_barriers<'a>(
     Ok(())
 }
 
-fn collect_evicted_barriers<P: rusqlite::Params>(
-    tx: &Transaction<'_>,
-    query: &str,
-    bind_params: P,
-) -> StorageResult<Vec<PublicKeyPackageBarrierRecord>> {
-    let mut statement = tx.prepare_cached(query).storage()?;
-    statement
-        .query_map(bind_params, key_package_barrier_from_row)
-        .storage()?
-        .map(|row| row.storage())
-        .collect()
-}
-
 fn promote_evicted_barriers_to_watermarks(
     tx: &Transaction<'_>,
     now: i64,
-    pruned: Vec<PublicKeyPackageBarrierRecord>,
+    query: &str,
+    params: impl rusqlite::Params,
 ) -> StorageResult<bool> {
+    let pruned = evidence_rows(tx, query, params, key_package_barrier_from_row)?;
     let promoted = !pruned.is_empty();
     for record in pruned {
         let (watermark_kind, watermark_deleted_event_id) = match record.kind {
             PublicKeyPackageBarrierKind::Deletion if record.deleted_event_id.is_some() => {
                 (PublicKeyPackageBarrierKind::ExactDeletion, None)
             }
-            _ => (record.kind, record.deleted_event_id.clone()),
+            _ => (record.kind, record.deleted_event_id.as_deref()),
         };
         tx.execute_cached(
             "INSERT INTO public_key_package_eviction_watermarks (
@@ -1524,36 +1499,21 @@ fn promote_evicted_barriers_to_watermarks(
 }
 
 fn prune_evicted_watermarks_to_fallback(tx: &Transaction<'_>) -> StorageResult<bool> {
-    let evicted = {
-        let mut statement = tx.prepare_cached(SQL_PRUNE_WATERMARKS_GLOBAL).storage()?;
-        statement
-            .query_map([], |row| {
-                let kind: String = row.get(4)?;
-                Ok(EvictedWatermark {
-                    account_id_hex: row.get(0)?,
-                    event_id_hex: row.get(1)?,
-                    event_created_at: row.get(2)?,
-                    evicted_at: row.get(3)?,
-                    kind: key_package_barrier_kind_from_str(&kind)?,
-                })
-            })
-            .storage()?
-            .map(|row| row.storage())
-            .collect::<StorageResult<Vec<_>>>()?
-    };
+    let evicted = evidence_rows(tx, SQL_PRUNE_WATERMARKS_GLOBAL, [], |row| {
+        let kind: String = row.get(4)?;
+        Ok(EvictedWatermark {
+            account_id_hex: row.get(0)?,
+            event_id_hex: row.get(1)?,
+            event_created_at: row.get(2)?,
+            evicted_at: row.get(3)?,
+            kind: key_package_barrier_kind_from_str(&kind)?,
+        })
+    })?;
     let Some(winner) = evicted.iter().min_by_key(|watermark| {
         (
-            if watermark.kind == PublicKeyPackageBarrierKind::ExactDeletion {
-                0_u8
-            } else {
-                1_u8
-            },
+            watermark.kind != PublicKeyPackageBarrierKind::ExactDeletion,
             Reverse(watermark.event_created_at),
-            if watermark.kind == PublicKeyPackageBarrierKind::Deletion {
-                0_u8
-            } else {
-                1_u8
-            },
+            watermark.kind != PublicKeyPackageBarrierKind::Deletion,
             watermark.event_id_hex.as_str(),
             Reverse(watermark.evicted_at),
         )
@@ -1937,16 +1897,11 @@ mod tests {
     fn public_directory_profiles_do_not_read_follow_edges_or_unrelated_json() {
         let storage = SqliteSharedStorage::in_memory().unwrap();
         let record = PublicDirectoryUserRecord {
-            account_id_hex: "aa".repeat(32),
             npub: "npub1test".into(),
             profile_json: Some(r#"{"name":"Alice"}"#.into()),
             relay_lists_json: "not parsed by profile projection".into(),
             key_package_json: Some("also not parsed".into()),
-            event_id_hex: None,
-            event_kind: None,
-            event_created_at: None,
-            follows: vec!["bb".repeat(32)],
-            follows_created_at: 0,
+            ..directory_user("aa", &["bb"])
         };
         storage.put_public_directory_user(&record).unwrap();
         storage
@@ -1971,18 +1926,8 @@ mod tests {
     #[test]
     fn public_directory_profile_search_ranks_fields_and_preserves_nonmatching_winners() {
         let storage = SqliteSharedStorage::in_memory().unwrap();
-        let mut record = PublicDirectoryUserRecord {
-            account_id_hex: "aa".repeat(32),
-            npub: "npub1unrelated".into(),
-            profile_json: None,
-            relay_lists_json: "{}".into(),
-            key_package_json: None,
-            event_id_hex: None,
-            event_kind: None,
-            event_created_at: None,
-            follows: Vec::new(),
-            follows_created_at: 0,
-        };
+        let mut record = directory_user("aa", &[]);
+        record.npub = "npub1unrelated".into();
         for (field, rank) in [("name", 0), ("nip05", 1), ("display_name", 2), ("about", 3)] {
             record.profile_json = Some(format!(r#"{{"{field}":"ÉCOLE %_","created_at":42}}"#));
             storage.put_public_directory_user(&record).unwrap();
@@ -2089,58 +2034,41 @@ mod tests {
     #[test]
     fn public_directory_profiles_tolerates_malformed_created_at_or_json() {
         let storage = SqliteSharedStorage::in_memory().unwrap();
-        let valid_id = "11".repeat(32);
-        let null_profile_id = "12".repeat(32);
-        let negative_id = "21".repeat(32);
-        let string_id = "22".repeat(32);
-        let null_ts_id = "23".repeat(32);
-        let float_id = "24".repeat(32);
-        let broken_json_id = "25".repeat(32);
-
-        let put = |account_id_hex: &str, npub: &str, profile_json: Option<&str>| {
-            storage
-                .put_public_directory_user(&PublicDirectoryUserRecord {
-                    account_id_hex: account_id_hex.to_owned(),
-                    npub: npub.to_owned(),
-                    profile_json: profile_json.map(str::to_owned),
-                    relay_lists_json: "{}".into(),
-                    key_package_json: None,
-                    event_id_hex: None,
-                    event_kind: None,
-                    event_created_at: None,
-                    follows: Vec::new(),
-                    follows_created_at: 0,
-                })
-                .unwrap();
-        };
-
-        put(
-            &valid_id,
-            "npub1valid",
-            Some(r#"{"name":"Alice","created_at":42}"#),
-        );
-        put(&null_profile_id, "npub1alice", None);
-        put(
-            &negative_id,
-            "npub1neg",
-            Some(r#"{"name":"Alice Neg","created_at":-1}"#),
-        );
-        put(
-            &string_id,
-            "npub1str",
-            Some(r#"{"name":"Alice Str","created_at":"bad"}"#),
-        );
-        put(
-            &null_ts_id,
-            "npub1null",
-            Some(r#"{"name":"Alice Null","created_at":null}"#),
-        );
-        put(
-            &float_id,
-            "npub1flt",
-            Some(r#"{"name":"Alice Flt","created_at":1.5}"#),
-        );
-        put(&broken_json_id, "npub1alicebroken", Some("{not valid json"));
+        let valid_profile = r#"{"name":"Alice","created_at":42}"#;
+        let profiles = [
+            ("11", "npub1valid", Some(valid_profile)),
+            ("12", "npub1alice", None),
+            (
+                "21",
+                "npub1neg",
+                Some(r#"{"name":"Alice Neg","created_at":-1}"#),
+            ),
+            (
+                "22",
+                "npub1str",
+                Some(r#"{"name":"Alice Str","created_at":"bad"}"#),
+            ),
+            (
+                "23",
+                "npub1null",
+                Some(r#"{"name":"Alice Null","created_at":null}"#),
+            ),
+            (
+                "24",
+                "npub1flt",
+                Some(r#"{"name":"Alice Flt","created_at":1.5}"#),
+            ),
+            ("25", "npub1alicebroken", Some("{not valid json")),
+        ];
+        let ids = profiles.map(|(prefix, npub, profile_json)| {
+            let user = PublicDirectoryUserRecord {
+                npub: npub.into(),
+                profile_json: profile_json.map(str::to_owned),
+                ..directory_user(prefix, &[])
+            };
+            storage.put_public_directory_user(&user).unwrap();
+            user.account_id_hex
+        });
 
         // Unscoped scan returns valid matches plus malformed-profile users
         // whose `npub` still matches (with `profile_json: None, created_at: None`),
@@ -2151,16 +2079,16 @@ mod tests {
             vec![
                 (
                     PublicDirectoryProfileRecord {
-                        account_id_hex: valid_id.clone(),
+                        account_id_hex: ids[0].clone(),
                         npub: "npub1valid".into(),
-                        profile_json: Some(r#"{"name":"Alice","created_at":42}"#.into()),
+                        profile_json: Some(valid_profile.into()),
                     },
                     Some(42),
                     0
                 ),
                 (
                     PublicDirectoryProfileRecord {
-                        account_id_hex: null_profile_id.clone(),
+                        account_id_hex: ids[1].clone(),
                         npub: "npub1alice".into(),
                         profile_json: None,
                     },
@@ -2169,7 +2097,7 @@ mod tests {
                 ),
                 (
                     PublicDirectoryProfileRecord {
-                        account_id_hex: broken_json_id.clone(),
+                        account_id_hex: ids[6].clone(),
                         npub: "npub1alicebroken".into(),
                         profile_json: None,
                     },
@@ -2182,15 +2110,6 @@ mod tests {
         // Explicit ID lookup keeps every requested user row, degrading
         // malformed profiles to `profile_json: None, created_at: None` with
         // identity-only rank so a valid copy in another cache still wins.
-        let ids = vec![
-            valid_id.clone(),
-            null_profile_id.clone(),
-            negative_id.clone(),
-            string_id.clone(),
-            null_ts_id.clone(),
-            float_id.clone(),
-            broken_json_id.clone(),
-        ];
         let mut by_ids = storage.public_directory_profiles("alice", &ids).unwrap();
         by_ids.sort_by(|a, b| a.0.account_id_hex.cmp(&b.0.account_id_hex));
         assert_eq!(by_ids.len(), 7);
@@ -2204,7 +2123,7 @@ mod tests {
                 "only discarded JSON matched: {degraded:?}"
             );
         }
-        assert_eq!(by_ids[6].0.account_id_hex, broken_json_id);
+        assert_eq!(by_ids[6].0.account_id_hex, ids[6]);
         assert_eq!(by_ids[6].0.profile_json, None);
         assert_eq!(by_ids[6].1, None);
         assert_eq!(by_ids[6].2, 16);
@@ -2280,16 +2199,8 @@ mod tests {
         for (i, prefix) in ["01", "02", "03"].iter().enumerate() {
             storage
                 .put_public_directory_user(&PublicDirectoryUserRecord {
-                    account_id_hex: prefix.repeat(32),
                     npub: format!("npub{i}"),
-                    profile_json: None,
-                    relay_lists_json: "{}".to_owned(),
-                    key_package_json: None,
-                    event_id_hex: None,
-                    event_kind: None,
-                    event_created_at: None,
-                    follows: vec!["ff".repeat(32)],
-                    follows_created_at: 0,
+                    ..directory_user(prefix, &["ff"])
                 })
                 .unwrap();
         }
@@ -2337,6 +2248,74 @@ mod tests {
             [directory_user("01", &[]), record],
             "the interleaved write committed"
         );
+    }
+
+    fn replacement(
+        account: &str,
+        slot: &str,
+        event_byte: &str,
+        event_created_at: u64,
+        observed_at: u64,
+    ) -> PublicKeyPackageReplacementRecord {
+        PublicKeyPackageReplacementRecord {
+            account_id_hex: account.into(),
+            key_package_id: slot.into(),
+            event_id_hex: event_byte.repeat(32),
+            event_created_at,
+            observed_at,
+        }
+    }
+
+    fn fill_replacements(storage: &SqliteSharedStorage, account: &str, count: u64) {
+        for index in 0..count {
+            let barrier = key_package_barrier(account, index);
+            storage
+                .put_public_key_package_replacement(&PublicKeyPackageReplacementRecord {
+                    account_id_hex: barrier.account_id_hex,
+                    key_package_id: barrier.key_package_id,
+                    event_id_hex: barrier.event_id_hex,
+                    event_created_at: barrier.event_created_at,
+                    observed_at: barrier.observed_at,
+                })
+                .unwrap();
+        }
+    }
+
+    fn fill_barriers(storage: &SqliteSharedStorage, account: &str) {
+        for index in 0..500 {
+            let timestamp = fresh_timestamp(1_000 + index);
+            storage
+                .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
+                    event_created_at: timestamp,
+                    observed_at: timestamp,
+                    ..key_package_barrier(account, index)
+                })
+                .unwrap();
+        }
+    }
+
+    fn read_watermark(
+        storage: &SqliteSharedStorage,
+        account: &str,
+    ) -> Option<PublicKeyPackageBarrierRecord> {
+        storage
+            .public_key_package_eviction_watermark(account)
+            .unwrap()
+    }
+
+    fn replacements(
+        storage: &SqliteSharedStorage,
+        account: &str,
+    ) -> Vec<PublicKeyPackageReplacementRecord> {
+        storage.public_key_package_replacements(account).unwrap()
+    }
+
+    fn row_count(storage: &SqliteSharedStorage, sql: &str) -> i64 {
+        storage
+            .lock()
+            .unwrap()
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap()
     }
 
     fn fresh_timestamp(offset: u64) -> u64 {
@@ -2414,13 +2393,7 @@ mod tests {
         let storage = SqliteSharedStorage::in_memory().unwrap();
         let first = "aa".repeat(32);
         let second = "bb".repeat(32);
-        let replacement = PublicKeyPackageReplacementRecord {
-            account_id_hex: first.clone(),
-            key_package_id: "slot".into(),
-            event_id_hex: "cc".repeat(32),
-            event_created_at: fresh_timestamp(0),
-            observed_at: fresh_timestamp(0),
-        };
+        let replacement = replacement(&first, "slot", "cc", fresh_timestamp(0), fresh_timestamp(0));
         let invalid = PublicKeyPackageBarrierRecord {
             event_created_at: u64::MAX,
             ..key_package_barrier(&second, 0)
@@ -2562,23 +2535,8 @@ mod tests {
                 })
                 .unwrap();
         }
-        for index in 0..500_u64 {
-            storage
-                .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
-                    account_id_hex: account.clone(),
-                    key_package_id: format!("slot-{index:04}"),
-                    event_id_hex: format!("{index:064x}"),
-                    deleted_event_id: None,
-                    event_created_at: fresh_timestamp(1_000 + index),
-                    observed_at: fresh_timestamp(1_000 + index),
-                    kind: PublicKeyPackageBarrierKind::Replacement,
-                })
-                .unwrap();
-        }
-        let watermark = storage
-            .public_key_package_eviction_watermark(&account)
-            .unwrap()
-            .unwrap();
+        fill_barriers(&storage, &account);
+        let watermark = read_watermark(&storage, &account).unwrap();
         assert_eq!(watermark.kind, PublicKeyPackageBarrierKind::ExactDeletion);
         assert_eq!(watermark.deleted_event_id, None);
         assert_eq!(watermark.event_created_at, fresh_timestamp(200));
@@ -2615,23 +2573,8 @@ mod tests {
                 for record in records {
                     storage.put_public_key_package_barrier(&record).unwrap();
                 }
-                for index in 0..500_u64 {
-                    storage
-                        .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
-                            account_id_hex: account.clone(),
-                            key_package_id: format!("slot-{index:04}"),
-                            event_id_hex: format!("{index:064x}"),
-                            deleted_event_id: None,
-                            event_created_at: fresh_timestamp(1_000 + index),
-                            observed_at: fresh_timestamp(1_000 + index),
-                            kind: PublicKeyPackageBarrierKind::Replacement,
-                        })
-                        .unwrap();
-                }
-                let watermark = storage
-                    .public_key_package_eviction_watermark(&account)
-                    .unwrap()
-                    .unwrap();
+                fill_barriers(&storage, &account);
+                let watermark = read_watermark(&storage, &account).unwrap();
                 assert_eq!(watermark.kind, PublicKeyPackageBarrierKind::ExactDeletion);
                 assert_eq!(watermark.deleted_event_id, None);
             }
@@ -2644,109 +2587,52 @@ mod tests {
     /// or lower-id replacement evicted in the same prune.
     #[test]
     fn key_package_watermark_fallback_preserves_dominant_barrier_in_batch_eviction() {
-        // Case 1: `exact_deletion` dominates a higher-timestamp `replacement`
-        // evicted in the same prune batch.
-        {
+        use PublicKeyPackageBarrierKind::{Deletion, ExactDeletion};
+        for (raw_kind, kind, deletion, replacement) in [
+            // An exact deletion dominates a newer replacement with a smaller event id.
+            ("exact_deletion", ExactDeletion, (500, 100), (50, 200)),
+            // At equal creation times a deletion beats the smaller replacement id.
+            ("deletion", Deletion, (200, 150), (200, 100)),
+        ] {
             let storage = SqliteSharedStorage::in_memory().unwrap();
             let now = unix_now_seconds_i64();
             {
                 let conn = storage.lock().unwrap();
-                for index in 0..1_000_i64 {
-                    conn.execute(
-                        "INSERT INTO public_key_package_eviction_watermarks (
+                let insert =
+                    |account: &str, event: &str, (created, evicted): (i64, i64), kind: &str| {
+                        conn.execute(
+                            "INSERT INTO public_key_package_eviction_watermarks (
                             account_id_hex, key_package_id, event_id_hex, deleted_event_id,
                             event_created_at, evicted_at, kind
-                         ) VALUES (?1, 'slot', ?2, NULL, ?3, ?4, 'replacement')",
-                        params![
-                            format!("{:064x}", index + 10),
-                            format!("{:064x}", index + 10),
-                            now - 10,
-                            now,
-                        ],
-                    )
-                    .unwrap();
+                         ) VALUES (?1, 'slot', ?2, NULL, ?3, ?4, ?5)",
+                            params![account, event, now - created, now - evicted, kind],
+                        )
+                        .unwrap();
+                    };
+                for index in 0..1_000_i64 {
+                    let id = format!("{:064x}", index + 10);
+                    insert(&id, &id, (10, 0), "replacement");
                 }
-                // Evicted exact_deletion with older created_at and larger event_id.
-                conn.execute(
-                    "INSERT INTO public_key_package_eviction_watermarks (
-                        account_id_hex, key_package_id, event_id_hex, deleted_event_id,
-                        event_created_at, evicted_at, kind
-                     ) VALUES (?1, 'slot', ?2, NULL, ?3, ?4, 'exact_deletion')",
-                    params!["01".repeat(32), "ff".repeat(32), now - 500, now - 100],
-                )
-                .unwrap();
-                // Evicted replacement in the same batch with newer created_at and smaller event_id.
-                conn.execute(
-                    "INSERT INTO public_key_package_eviction_watermarks (
-                        account_id_hex, key_package_id, event_id_hex, deleted_event_id,
-                        event_created_at, evicted_at, kind
-                     ) VALUES (?1, 'slot', ?2, NULL, ?3, ?4, 'replacement')",
-                    params!["02".repeat(32), "00".repeat(32), now - 50, now - 200],
-                )
-                .unwrap();
+                insert(&"01".repeat(32), &"ff".repeat(32), deletion, raw_kind);
+                insert(
+                    &"02".repeat(32),
+                    &"00".repeat(32),
+                    replacement,
+                    "replacement",
+                );
             }
             // Trigger `prune_key_package_barriers`.
             storage
                 .put_public_key_package_barrier(&key_package_barrier(&"aa".repeat(32), 0))
                 .unwrap();
-
             let fallback = storage
                 .key_package_global_eviction()
                 .unwrap()
                 .expect("global fallback watermark must survive batch eviction");
-            assert_eq!(fallback.kind, PublicKeyPackageBarrierKind::ExactDeletion);
-            assert_eq!(fallback.observed_at, (now - 100) as u64);
-        }
-
-        // Case 2: at equal `event_created_at`, `deletion` dominates a
-        // `replacement` even when the replacement has a smaller `event_id_hex`.
-        {
-            let storage = SqliteSharedStorage::in_memory().unwrap();
-            let now = unix_now_seconds_i64();
-            {
-                let conn = storage.lock().unwrap();
-                for index in 0..1_000_i64 {
-                    conn.execute(
-                        "INSERT INTO public_key_package_eviction_watermarks (
-                            account_id_hex, key_package_id, event_id_hex, deleted_event_id,
-                            event_created_at, evicted_at, kind
-                         ) VALUES (?1, 'slot', ?2, NULL, ?3, ?4, 'replacement')",
-                        params![
-                            format!("{:064x}", index + 10),
-                            format!("{:064x}", index + 10),
-                            now - 10,
-                            now,
-                        ],
-                    )
-                    .unwrap();
-                }
-                conn.execute(
-                    "INSERT INTO public_key_package_eviction_watermarks (
-                        account_id_hex, key_package_id, event_id_hex, deleted_event_id,
-                        event_created_at, evicted_at, kind
-                     ) VALUES (?1, 'slot', ?2, NULL, ?3, ?4, 'deletion')",
-                    params!["01".repeat(32), "ff".repeat(32), now - 200, now - 150],
-                )
-                .unwrap();
-                conn.execute(
-                    "INSERT INTO public_key_package_eviction_watermarks (
-                        account_id_hex, key_package_id, event_id_hex, deleted_event_id,
-                        event_created_at, evicted_at, kind
-                     ) VALUES (?1, 'slot', ?2, NULL, ?3, ?4, 'replacement')",
-                    params!["02".repeat(32), "00".repeat(32), now - 200, now - 100],
-                )
-                .unwrap();
+            assert_eq!(fallback.kind, kind);
+            if kind == Deletion {
+                assert_eq!(fallback.event_created_at, (now - 200) as u64);
             }
-            storage
-                .put_public_key_package_barrier(&key_package_barrier(&"aa".repeat(32), 0))
-                .unwrap();
-
-            let fallback = storage
-                .key_package_global_eviction()
-                .unwrap()
-                .expect("global fallback watermark must survive batch eviction");
-            assert_eq!(fallback.kind, PublicKeyPackageBarrierKind::Deletion);
-            assert_eq!(fallback.event_created_at, (now - 200) as u64);
             assert_eq!(fallback.observed_at, (now - 100) as u64);
         }
     }
@@ -2771,10 +2657,7 @@ mod tests {
         let retained = storage.public_key_package_barriers(&account).unwrap();
         assert_eq!(retained.len(), 500);
         assert_eq!(retained.first().unwrap().key_package_id, "slot-0003");
-        let watermark = storage
-            .public_key_package_eviction_watermark(&account)
-            .unwrap()
-            .unwrap();
+        let watermark = read_watermark(&storage, &account).unwrap();
         assert_eq!(watermark.key_package_id, "slot-0001");
         assert_eq!(watermark.event_id_hex, "aa".repeat(32));
         assert_eq!(watermark.deleted_event_id, Some(format!("{:064x}", 1)));
@@ -2791,10 +2674,7 @@ mod tests {
             ..key_package_barrier(&account, 503)
         };
         storage.put_public_key_package_barrier(&older).unwrap();
-        let observed_watermark = storage
-            .public_key_package_eviction_watermark(&account)
-            .unwrap()
-            .unwrap();
+        let observed_watermark = read_watermark(&storage, &account).unwrap();
         assert!(observed_watermark.observed_at >= watermark.observed_at);
         assert_eq!(
             observed_watermark,
@@ -2819,12 +2699,7 @@ mod tests {
             storage.public_key_package_barriers(&account).unwrap(),
             retained
         );
-        assert_eq!(
-            storage
-                .public_key_package_eviction_watermark(&account)
-                .unwrap(),
-            Some(watermark)
-        );
+        assert_eq!(read_watermark(&storage, &account), Some(watermark));
     }
 
     #[test]
@@ -2856,10 +2731,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        let watermark = storage
-            .public_key_package_eviction_watermark(&account)
-            .unwrap()
-            .unwrap();
+        let watermark = read_watermark(&storage, &account).unwrap();
         assert_eq!(watermark.event_created_at, fresh_timestamp(2_000));
         assert_eq!(
             storage.public_key_package_evicted_at(&account).unwrap(),
@@ -2877,22 +2749,9 @@ mod tests {
             ..key_package_barrier(&account, 0)
         };
         storage.put_public_key_package_barrier(&recreated).unwrap();
+        assert_eq!(read_watermark(&storage, &account), Some(watermark));
         assert_eq!(
-            storage
-                .public_key_package_eviction_watermark(&account)
-                .unwrap(),
-            Some(watermark)
-        );
-        assert_eq!(
-            storage
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT COUNT(*) FROM public_key_package_barriers",
-                    [],
-                    |row| row.get::<_, i64>(0)
-                )
-                .unwrap(),
+            row_count(&storage, "SELECT COUNT(*) FROM public_key_package_barriers"),
             1000
         );
 
@@ -2910,26 +2769,16 @@ mod tests {
             )
             .unwrap();
         storage.put_public_key_package_barrier(&recreated).unwrap();
-        assert_eq!(
-            storage
-                .public_key_package_eviction_watermark("wm-0999")
-                .unwrap(),
-            None
-        );
+        assert_eq!(read_watermark(&storage, "wm-0999"), None);
         assert_eq!(
             storage.public_key_package_evicted_at("wm-0999").unwrap(),
             Some(1)
         );
         assert_eq!(
-            storage
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT COUNT(*) FROM public_key_package_eviction_watermarks",
-                    [],
-                    |row| row.get::<_, i64>(0)
-                )
-                .unwrap(),
+            row_count(
+                &storage,
+                "SELECT COUNT(*) FROM public_key_package_eviction_watermarks"
+            ),
             1000
         );
         storage
@@ -2942,12 +2791,7 @@ mod tests {
             )
             .unwrap();
         storage.put_public_key_package_barrier(&recreated).unwrap();
-        assert_eq!(
-            storage
-                .public_key_package_eviction_watermark("older")
-                .unwrap(),
-            None
-        );
+        assert_eq!(read_watermark(&storage, "older"), None);
         assert_eq!(
             storage.public_key_package_evicted_at("older").unwrap(),
             Some(1)
@@ -2958,18 +2802,9 @@ mod tests {
             storage.public_key_package_evicted_at("older").unwrap(),
             Some(1)
         );
+        assert_eq!(read_watermark(&storage, "older"), None);
         assert_eq!(
-            storage
-                .public_key_package_eviction_watermark("older")
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            storage
-                .public_key_package_eviction_watermark(&account)
-                .unwrap()
-                .unwrap()
-                .event_created_at,
+            read_watermark(&storage, &account).unwrap().event_created_at,
             fresh_timestamp(2_000)
         );
         assert_eq!(
@@ -2983,13 +2818,7 @@ mod tests {
         let storage = SqliteSharedStorage::in_memory().unwrap();
         let account_id_hex = "aa".repeat(32);
         let base = fresh_timestamp(0);
-        let mut winner = PublicKeyPackageReplacementRecord {
-            account_id_hex: account_id_hex.clone(),
-            key_package_id: "slot-b".into(),
-            event_id_hex: "bb".repeat(32),
-            event_created_at: base + 20,
-            observed_at: 2,
-        };
+        let mut winner = replacement(&account_id_hex, "slot-b", "bb", base + 20, 2);
         storage
             .put_public_key_package_replacement(&PublicKeyPackageReplacementRecord {
                 event_id_hex: "dd".repeat(32),
@@ -3013,12 +2842,7 @@ mod tests {
             },
         ] {
             storage.put_public_key_package_replacement(&loser).unwrap();
-            assert_eq!(
-                storage
-                    .public_key_package_replacements(&account_id_hex)
-                    .unwrap(),
-                [winner.clone()]
-            );
+            assert_eq!(replacements(&storage, &account_id_hex), [winner.clone()]);
         }
 
         winner.event_id_hex = "aa".repeat(32);
@@ -3052,15 +2876,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            storage
-                .public_key_package_replacements(&account_id_hex)
-                .unwrap(),
+            replacements(&storage, &account_id_hex),
             [other_slot, winner]
         );
         assert_eq!(
-            storage
-                .public_key_package_replacements(&other_account.account_id_hex)
-                .unwrap(),
+            replacements(&storage, &other_account.account_id_hex),
             [other_account]
         );
     }
@@ -3070,20 +2890,9 @@ mod tests {
         let storage = SqliteSharedStorage::in_memory().unwrap();
         let account = "aa".repeat(32);
         storage
-            .put_public_key_package_replacement(&PublicKeyPackageReplacementRecord {
-                account_id_hex: account.clone(),
-                key_package_id: "stale".into(),
-                event_id_hex: "bb".repeat(32),
-                event_created_at: 0,
-                observed_at: 0,
-            })
+            .put_public_key_package_replacement(&replacement(&account, "stale", "bb", 0, 0))
             .unwrap();
-        assert!(
-            storage
-                .public_key_package_replacements(&account)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(replacements(&storage, &account).is_empty());
         storage
             .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
                 account_id_hex: account.clone(),
@@ -3101,12 +2910,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(
-            storage
-                .public_key_package_eviction_watermark(&account)
-                .unwrap(),
-            None
-        );
+        assert_eq!(read_watermark(&storage, &account), None);
 
         let event_account = "ee".repeat(32);
         let event_barrier = PublicKeyPackageBarrierRecord {
@@ -3142,10 +2946,7 @@ mod tests {
         storage
             .put_public_key_package_barrier(&key_package_barrier(&exact_account, 1))
             .unwrap();
-        let exact = storage
-            .public_key_package_eviction_watermark(&exact_account)
-            .unwrap()
-            .unwrap();
+        let exact = read_watermark(&storage, &exact_account).unwrap();
         assert_eq!(exact.kind, PublicKeyPackageBarrierKind::ExactDeletion);
         assert_eq!(exact.observed_at, evicted_at as u64);
     }
@@ -3154,20 +2955,12 @@ mod tests {
     fn key_package_replacements_are_bounded_per_account() {
         let storage = SqliteSharedStorage::in_memory().unwrap();
         let account_id_hex = "aa".repeat(32);
-        for index in 0..=KEY_PACKAGE_REPLACEMENT_CAP as u64 {
-            storage
-                .put_public_key_package_replacement(&PublicKeyPackageReplacementRecord {
-                    account_id_hex: account_id_hex.clone(),
-                    key_package_id: format!("slot-{index:04}"),
-                    event_id_hex: format!("{index:064x}"),
-                    event_created_at: fresh_timestamp(index),
-                    observed_at: index,
-                })
-                .unwrap();
-        }
-        let records = storage
-            .public_key_package_replacements(&account_id_hex)
-            .unwrap();
+        fill_replacements(
+            &storage,
+            &account_id_hex,
+            KEY_PACKAGE_REPLACEMENT_CAP as u64 + 1,
+        );
+        let records = replacements(&storage, &account_id_hex);
         assert!(
             storage
                 .public_key_package_replacement_evicted_at(&account_id_hex)
@@ -3191,17 +2984,7 @@ mod tests {
     fn key_package_replacements_are_globally_bounded() {
         let storage = SqliteSharedStorage::in_memory().unwrap();
         for account in ["aa".repeat(32), "bb".repeat(32)] {
-            for index in 0..KEY_PACKAGE_REPLACEMENT_CAP as u64 {
-                storage
-                    .put_public_key_package_replacement(&PublicKeyPackageReplacementRecord {
-                        account_id_hex: account.clone(),
-                        key_package_id: format!("slot-{index:04}"),
-                        event_id_hex: format!("{index:064x}"),
-                        event_created_at: fresh_timestamp(index),
-                        observed_at: index,
-                    })
-                    .unwrap();
-            }
+            fill_replacements(&storage, &account, KEY_PACKAGE_REPLACEMENT_CAP as u64);
         }
         storage
             .put_public_key_package_replacement(&PublicKeyPackageReplacementRecord {
@@ -3212,15 +2995,10 @@ mod tests {
                 observed_at: 1_000,
             })
             .unwrap();
-        let count: i64 = storage
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM directory_key_package_replacements",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let count = row_count(
+            &storage,
+            "SELECT count(*) FROM directory_key_package_replacements",
+        );
         assert_eq!(count, KEY_PACKAGE_REPLACEMENT_GLOBAL_CAP);
         let first_evicted = storage
             .public_key_package_replacement_evicted_at(&"aa".repeat(32))
@@ -3237,25 +3015,8 @@ mod tests {
     fn key_package_replacement_retention_converts_account_and_global_evictions_to_barriers() {
         let storage = SqliteSharedStorage::in_memory().unwrap();
         let account = "aa".repeat(32);
-        for index in 0..501 {
-            let barrier = key_package_barrier(&account, index);
-            storage
-                .put_public_key_package_replacement(&PublicKeyPackageReplacementRecord {
-                    account_id_hex: barrier.account_id_hex,
-                    key_package_id: barrier.key_package_id,
-                    event_id_hex: barrier.event_id_hex,
-                    event_created_at: barrier.event_created_at,
-                    observed_at: barrier.observed_at,
-                })
-                .unwrap();
-        }
-        assert_eq!(
-            storage
-                .public_key_package_replacements(&account)
-                .unwrap()
-                .len(),
-            500
-        );
+        fill_replacements(&storage, &account, 501);
+        assert_eq!(replacements(&storage, &account).len(), 500);
         assert_eq!(
             storage.public_key_package_barriers(&account).unwrap(),
             [key_package_barrier(&account, 0)]
@@ -3282,35 +3043,17 @@ mod tests {
             .unwrap();
         let final_account = "cc".repeat(32);
         storage
-            .put_public_key_package_replacement(&PublicKeyPackageReplacementRecord {
-                account_id_hex: final_account.clone(),
-                key_package_id: "slot".into(),
-                event_id_hex: "ff".repeat(32),
-                event_created_at: fresh_timestamp(2_000),
-                observed_at: 2000,
-            })
+            .put_public_key_package_replacement(&replacement(
+                &final_account,
+                "slot",
+                "ff",
+                fresh_timestamp(2_000),
+                2000,
+            ))
             .unwrap();
-        assert_eq!(
-            storage
-                .public_key_package_replacements(&account)
-                .unwrap()
-                .len(),
-            499
-        );
-        assert_eq!(
-            storage
-                .public_key_package_replacements(&other_account)
-                .unwrap()
-                .len(),
-            500
-        );
-        assert_eq!(
-            storage
-                .public_key_package_replacements(&final_account)
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(replacements(&storage, &account).len(), 499);
+        assert_eq!(replacements(&storage, &other_account).len(), 500);
+        assert_eq!(replacements(&storage, &final_account).len(), 1);
         assert_eq!(
             storage.public_key_package_barriers(&account).unwrap(),
             [
@@ -3349,13 +3092,7 @@ mod tests {
         let account = "aa".repeat(32);
         let base = fresh_timestamp(0);
         storage
-            .put_public_key_package_replacement(&PublicKeyPackageReplacementRecord {
-                account_id_hex: account.clone(),
-                key_package_id: "slot".into(),
-                event_id_hex: "bb".repeat(32),
-                event_created_at: base + 20,
-                observed_at: 30,
-            })
+            .put_public_key_package_replacement(&replacement(&account, "slot", "bb", base + 20, 30))
             .unwrap();
         interleave(
             &storage,
@@ -3385,13 +3122,7 @@ mod tests {
         let path = dir.path().join("shared.sqlite3");
         let storage = SqliteSharedStorage::open(&path).unwrap();
         let base = fresh_timestamp(0);
-        let record = PublicKeyPackageReplacementRecord {
-            account_id_hex: "aa".repeat(32),
-            key_package_id: "slot".into(),
-            event_id_hex: "bb".repeat(32),
-            event_created_at: base + 20,
-            observed_at: 30,
-        };
+        let record = replacement(&"aa".repeat(32), "slot", "bb", base + 20, 30);
         storage.put_public_key_package_replacement(&record).unwrap();
         let barrier = PublicKeyPackageBarrierRecord {
             account_id_hex: record.account_id_hex.clone(),
@@ -3406,12 +3137,7 @@ mod tests {
         storage.close().unwrap();
 
         let storage = SqliteSharedStorage::open(&path).unwrap();
-        assert_eq!(
-            storage
-                .public_key_package_replacements(&record.account_id_hex)
-                .unwrap(),
-            [record]
-        );
+        assert_eq!(replacements(&storage, &record.account_id_hex), [record]);
         assert_eq!(
             storage.table_columns("directory_key_package_replacements"),
             [
@@ -3672,40 +3398,43 @@ mod tests {
         }
     }
 
+    thread_local! {
+        static STATEMENTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn trace_stmts(storage: &SqliteSharedStorage) {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        STATEMENTS.with_borrow_mut(Vec::clear);
+        storage
+            .trace_queries_for_test(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        STATEMENTS.with_borrow_mut(|stmts| stmts.push(sql.to_owned()));
+                    }
+                }),
+            )
+            .unwrap();
+    }
+
+    fn take_traced(storage: &SqliteSharedStorage) -> Vec<String> {
+        storage
+            .trace_queries_for_test(rusqlite::trace::TraceEventCodes::empty(), None)
+            .unwrap();
+        STATEMENTS.take()
+    }
+
     #[test]
     fn duplicate_key_package_replacement_write_skips_pruning() {
-        use rusqlite::trace::{TraceEvent, TraceEventCodes};
-        use std::cell::RefCell;
-        thread_local! {
-            static STMTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-        }
         let storage = SqliteSharedStorage::in_memory().unwrap();
-        let record = PublicKeyPackageReplacementRecord {
-            account_id_hex: "aa".repeat(32),
-            key_package_id: "slot-1".into(),
-            event_id_hex: "55".repeat(32),
-            event_created_at: fresh_timestamp(10),
-            observed_at: 100,
-        };
+        let record = replacement(&"aa".repeat(32), "slot-1", "55", fresh_timestamp(10), 100);
         storage.put_public_key_package_replacement(&record).unwrap();
         // Pin past the wall-clock second so same-cutoff replays stay on the fast path.
         storage
             .last_stale_prune_at
             .store(unix_now_seconds_i64() + 60, Ordering::Relaxed);
 
-        storage
-            .lock()
-            .unwrap()
-            .trace_v2(
-                TraceEventCodes::SQLITE_TRACE_STMT,
-                Some(|event: TraceEvent<'_>| {
-                    if let TraceEvent::Stmt(_, sql) = event {
-                        STMTS.with(|stmts| stmts.borrow_mut().push(sql.to_owned()));
-                    }
-                }),
-            )
-            .unwrap();
-        STMTS.with(|stmts| stmts.borrow_mut().clear());
+        trace_stmts(&storage);
 
         // 1. Exact duplicate replay
         storage.put_public_key_package_replacement(&record).unwrap();
@@ -3727,13 +3456,7 @@ mod tests {
             })
             .unwrap();
 
-        storage
-            .lock()
-            .unwrap()
-            .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
-            .unwrap();
-
-        let executed = STMTS.with(|stmts| stmts.take());
+        let executed = take_traced(&storage);
         let selects: Vec<_> = executed
             .iter()
             .filter(|sql| sql.trim_start().starts_with("SELECT"))
@@ -3762,47 +3485,12 @@ mod tests {
 
     #[test]
     fn key_package_stale_expiry_runs_across_replays_non_evicting_writes_and_barriers() {
-        use rusqlite::trace::{TraceEvent, TraceEventCodes};
-        use std::cell::RefCell;
-        thread_local! {
-            static STMTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-        }
-        let trace_stmts = |storage: &SqliteSharedStorage| {
-            STMTS.with(|stmts| stmts.borrow_mut().clear());
-            storage
-                .lock()
-                .unwrap()
-                .trace_v2(
-                    TraceEventCodes::SQLITE_TRACE_STMT,
-                    Some(|event: TraceEvent<'_>| {
-                        if let TraceEvent::Stmt(_, sql) = event {
-                            STMTS.with(|stmts| stmts.borrow_mut().push(sql.to_owned()));
-                        }
-                    }),
-                )
-                .unwrap();
-        };
-        let take_traced = |storage: &SqliteSharedStorage| {
-            storage
-                .lock()
-                .unwrap()
-                .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
-                .unwrap();
-            STMTS.with(|stmts| stmts.take())
-        };
-
         let storage = SqliteSharedStorage::in_memory().unwrap();
         let now = unix_now_seconds_i64();
         let expired_ts = key_package_evidence_stale_before(now) - 10;
         let account_a = "aa".repeat(32);
         let account_b = "bb".repeat(32);
-        let repl_b = PublicKeyPackageReplacementRecord {
-            account_id_hex: account_b.clone(),
-            key_package_id: "slot-b".into(),
-            event_id_hex: "22".repeat(32),
-            event_created_at: fresh_timestamp(20),
-            observed_at: now as u64,
-        };
+        let repl_b = replacement(&account_b, "slot-b", "22", fresh_timestamp(20), now as u64);
         storage.put_public_key_package_replacement(&repl_b).unwrap();
 
         // 1. Cutoff-advanced no-op replay expires stale replacement + orphan revision without cap SELECTs.
@@ -3837,10 +3525,7 @@ mod tests {
             "cutoff-advanced replay must not run cap-prune SELECTs: {selects:?}"
         );
         assert!(
-            storage
-                .public_key_package_replacements(&account_a)
-                .unwrap()
-                .is_empty(),
+            replacements(&storage, &account_a).is_empty(),
             "cutoff-advanced replay must expire stale replacements"
         );
         assert_eq!(
@@ -3942,10 +3627,7 @@ mod tests {
             "barrier-only write must not run replacement cap SELECTs: {replacement_selects:?}"
         );
         assert!(
-            storage
-                .public_key_package_replacements(&account_a)
-                .unwrap()
-                .is_empty(),
+            replacements(&storage, &account_a).is_empty(),
             "barrier-only write must expire stale replacements"
         );
         assert_eq!(
@@ -3956,43 +3638,14 @@ mod tests {
 
     #[test]
     fn put_key_package_evidence_batches_multiple_groups_in_one_transaction() {
-        use rusqlite::trace::{TraceEvent, TraceEventCodes};
-        use std::cell::RefCell;
-        thread_local! {
-            static STMTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-        }
         let storage = SqliteSharedStorage::in_memory().unwrap();
-        storage
-            .lock()
-            .unwrap()
-            .trace_v2(
-                TraceEventCodes::SQLITE_TRACE_STMT,
-                Some(|event: TraceEvent<'_>| {
-                    if let TraceEvent::Stmt(_, sql) = event {
-                        STMTS.with(|stmts| stmts.borrow_mut().push(sql.to_owned()));
-                    }
-                }),
-            )
-            .unwrap();
-        STMTS.with(|stmts| stmts.borrow_mut().clear());
+        trace_stmts(&storage);
 
         let account_a = "aa".repeat(32);
         let account_b = "bb".repeat(32);
         let account_c = "cc".repeat(32);
-        let repl_a = PublicKeyPackageReplacementRecord {
-            account_id_hex: account_a.clone(),
-            key_package_id: "slot-a".into(),
-            event_id_hex: "11".repeat(32),
-            event_created_at: fresh_timestamp(10),
-            observed_at: 100,
-        };
-        let repl_b = PublicKeyPackageReplacementRecord {
-            account_id_hex: account_b.clone(),
-            key_package_id: "slot-b".into(),
-            event_id_hex: "22".repeat(32),
-            event_created_at: fresh_timestamp(20),
-            observed_at: 101,
-        };
+        let repl_a = replacement(&account_a, "slot-a", "11", fresh_timestamp(10), 100);
+        let repl_b = replacement(&account_b, "slot-b", "22", fresh_timestamp(20), 101);
         let barrier_c = PublicKeyPackageBarrierRecord {
             account_id_hex: account_c.clone(),
             key_package_id: String::new(),
@@ -4010,13 +3663,7 @@ mod tests {
             ])
             .unwrap();
 
-        storage
-            .lock()
-            .unwrap()
-            .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
-            .unwrap();
-
-        let executed = STMTS.with(|stmts| stmts.take());
+        let executed = take_traced(&storage);
         let begins = executed
             .iter()
             .filter(|sql| sql.trim().eq_ignore_ascii_case("BEGIN IMMEDIATE"))
@@ -4025,14 +3672,8 @@ mod tests {
             begins, 1,
             "batched put_key_package_evidence must commit in one transaction: {executed:?}"
         );
-        assert_eq!(
-            storage.public_key_package_replacements(&account_a).unwrap(),
-            [repl_a]
-        );
-        assert_eq!(
-            storage.public_key_package_replacements(&account_b).unwrap(),
-            [repl_b]
-        );
+        assert_eq!(replacements(&storage, &account_a), [repl_a]);
+        assert_eq!(replacements(&storage, &account_b), [repl_b]);
         assert_eq!(
             storage.public_key_package_barriers(&account_c).unwrap(),
             [barrier_c]
@@ -4056,7 +3697,7 @@ mod migration_contract_tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(row, (7, "0007_key_package_evidence_indexes".into()));
+        assert_eq!(row, (8, "0008_relay_nip11_cache".into()));
     }
 
     #[test]

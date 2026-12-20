@@ -784,6 +784,31 @@ mod tests {
         hex::decode(TAG_PUBLIC_KEY).unwrap()
     }
 
+    fn roster_with_rejection(reason: RejectedSlotReasonV1, key: Vec<u8>) -> DeviceRosterV1 {
+        let mut roster = DeviceRosterV1 {
+            leaf_tag_key: LEAF_TAG_KEY.into(),
+            ..Default::default()
+        };
+        roster.rejected_slots.insert(
+            SLOT,
+            RejectedSlotV1 {
+                reason,
+                rejected_at: 1,
+                tag_signature_key: Some(key),
+            },
+        );
+        roster
+    }
+
+    fn read_spec_tag(roster: &DeviceRosterV1) -> DeviceTagClaim {
+        read_entry(
+            &spec_tag(),
+            &LEAF_SIGNATURE_KEY,
+            roster,
+            SignatureScheme::ED25519,
+        )
+    }
+
     /// device-tag-v1.md, "Test vectors".
     #[test]
     fn sealing_reproduces_the_spec_vector() {
@@ -822,15 +847,7 @@ mod tests {
     #[test]
     fn a_tag_reads_as_the_device_whose_key_verifies_it() {
         let roster = roster_with_device(Some(tag_public_key()));
-        assert_eq!(
-            read_entry(
-                &spec_tag(),
-                &LEAF_SIGNATURE_KEY,
-                &roster,
-                SignatureScheme::ED25519
-            ),
-            DeviceTagClaim::Device(SLOT)
-        );
+        assert_eq!(read_spec_tag(&roster), DeviceTagClaim::Device(SLOT));
         let other_leaf_key = [0x67; 32];
         let rekeyed = seal_device_tag(
             &new_crypto(),
@@ -859,25 +876,8 @@ mod tests {
 
     #[test]
     fn a_removed_slot_that_keeps_its_key_reads_as_rejected() {
-        let mut roster = roster_with_device(None);
-        roster.devices.clear();
-        roster.rejected_slots.insert(
-            SLOT,
-            RejectedSlotV1 {
-                reason: RejectedSlotReasonV1::Removed,
-                rejected_at: 1,
-                tag_signature_key: Some(tag_public_key()),
-            },
-        );
-        assert_eq!(
-            read_entry(
-                &spec_tag(),
-                &LEAF_SIGNATURE_KEY,
-                &roster,
-                SignatureScheme::ED25519
-            ),
-            DeviceTagClaim::RejectedSlot(SLOT)
-        );
+        let mut roster = roster_with_rejection(RejectedSlotReasonV1::Removed, tag_public_key());
+        assert_eq!(read_spec_tag(&roster), DeviceTagClaim::RejectedSlot(SLOT));
 
         // A dropped record, or one that kept no key, leaves the leaf unclaimed.
         roster
@@ -885,15 +885,7 @@ mod tests {
             .get_mut(&SLOT)
             .unwrap()
             .tag_signature_key = None;
-        assert_eq!(
-            read_entry(
-                &spec_tag(),
-                &LEAF_SIGNATURE_KEY,
-                &roster,
-                SignatureScheme::ED25519
-            ),
-            DeviceTagClaim::Unclaimed
-        );
+        assert_eq!(read_spec_tag(&roster), DeviceTagClaim::Unclaimed);
     }
 
     /// A remembered key reads a leaf as its slot with no roster at all; a
@@ -979,25 +971,8 @@ mod tests {
     fn a_not_me_record_never_claims_a_leaf() {
         // A valid roster never gives a not-me record a key; reading still
         // refuses one rather than trusting validation upstream.
-        let mut roster = roster_with_device(None);
-        roster.devices.clear();
-        roster.rejected_slots.insert(
-            SLOT,
-            RejectedSlotV1 {
-                reason: RejectedSlotReasonV1::NotMe,
-                rejected_at: 1,
-                tag_signature_key: Some(tag_public_key()),
-            },
-        );
-        assert_eq!(
-            read_entry(
-                &spec_tag(),
-                &LEAF_SIGNATURE_KEY,
-                &roster,
-                SignatureScheme::ED25519
-            ),
-            DeviceTagClaim::Unclaimed
-        );
+        let roster = roster_with_rejection(RejectedSlotReasonV1::NotMe, tag_public_key());
+        assert_eq!(read_spec_tag(&roster), DeviceTagClaim::Unclaimed);
     }
 
     #[test]
@@ -1005,13 +980,10 @@ mod tests {
         let signer = tag_signer();
         let mut roster = roster_with_device(Some(tag_public_key()));
         roster.devices.insert([0x12; 32], DeviceEntryV1::default());
-        let own = OwnDeviceTag::find(
-            roster.clone(),
-            Some(SLOT),
-            crate::DEFAULT_CIPHERSUITE,
-            signer.public(),
-        )
-        .unwrap();
+        let find = |roster, slot| {
+            OwnDeviceTag::find(roster, slot, crate::DEFAULT_CIPHERSUITE, signer.public())
+        };
+        let own = find(roster.clone(), Some(SLOT)).unwrap();
         assert_eq!(own.slot, SLOT);
         // Its MLS key signs the tag and is also the leaf's signature key.
         let tag = own
@@ -1021,29 +993,11 @@ mod tests {
             read_entry(&tag, signer.public(), &roster, SignatureScheme::ED25519),
             DeviceTagClaim::Device(SLOT)
         );
-        assert!(
-            OwnDeviceTag::find(
-                roster_with_device(None),
-                Some(SLOT),
-                crate::DEFAULT_CIPHERSUITE,
-                signer.public()
-            )
-            .is_none()
-        );
+        assert!(find(roster_with_device(None), Some(SLOT)).is_none());
         // Another entry carrying its key is not its own, and neither is any
         // entry while it has no slot.
-        assert!(
-            OwnDeviceTag::find(
-                roster.clone(),
-                Some([0x12; 32]),
-                crate::DEFAULT_CIPHERSUITE,
-                signer.public()
-            )
-            .is_none()
-        );
-        assert!(
-            OwnDeviceTag::find(roster, None, crate::DEFAULT_CIPHERSUITE, signer.public()).is_none()
-        );
+        assert!(find(roster.clone(), Some([0x12; 32])).is_none());
+        assert!(find(roster, None).is_none());
     }
 
     #[test]
@@ -1071,7 +1025,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "pq-ciphersuites-experimental")]
     #[test]
     fn pq_device_group_signs_and_finds_own_mldsa44_tag() {
         let crypto = new_crypto();
@@ -1115,39 +1068,15 @@ mod tests {
                 tag_signature_key: kp.public().to_vec(),
                 held_as_removed: false,
             }];
-            assert_eq!(
-                entry_reads_as_one_of(
-                    &tag,
-                    leaf_key,
-                    &LEAF_TAG_KEY,
-                    &remembered,
-                    SignatureScheme::MLDSA44,
-                ),
-                Some(SLOT)
-            );
-            assert_eq!(
-                entry_reads_as_one_of(
-                    &tag,
-                    leaf_key,
-                    &LEAF_TAG_KEY,
-                    &remembered,
-                    SignatureScheme::ED25519,
-                ),
-                None
-            );
+            let reads =
+                |scheme| entry_reads_as_one_of(&tag, leaf_key, &LEAF_TAG_KEY, &remembered, scheme);
+            assert_eq!(reads(SignatureScheme::MLDSA44), Some(SLOT));
+            assert_eq!(reads(SignatureScheme::ED25519), None);
         }
 
         // Removed PQ slot still reads as RejectedSlot under MLDSA44.
-        let mut removed_roster = roster_with_device(None);
-        removed_roster.devices.clear();
-        removed_roster.rejected_slots.insert(
-            SLOT,
-            RejectedSlotV1 {
-                reason: RejectedSlotReasonV1::Removed,
-                rejected_at: 1,
-                tag_signature_key: Some(kp.public().to_vec()),
-            },
-        );
+        let removed_roster =
+            roster_with_rejection(RejectedSlotReasonV1::Removed, kp.public().to_vec());
         let pq_tag = own
             .seal_for_leaf(&crypto, &signer, &LEAF_SIGNATURE_KEY)
             .unwrap();

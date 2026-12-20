@@ -972,7 +972,6 @@ impl<S: StorageProvider> Engine<S> {
         payload: Vec<u8>,
         processed_transport_id: Option<&MessageId>,
     ) -> Result<(), EngineError> {
-        let id_hex = hex::encode(id.as_slice());
         let previous = match self.storage.get_message(&id) {
             Ok(record) => Some(record),
             Err(StorageError::NotFound) => None,
@@ -1051,7 +1050,7 @@ impl<S: StorageProvider> Engine<S> {
         self.audit_group(
             group_id,
             crate::audit_helpers::message_state_transition_event(
-                id_hex,
+                hex::encode(record.id.as_slice()),
                 previous_state,
                 state,
                 Some(epochs.reported),
@@ -1286,6 +1285,15 @@ impl<S: StorageProvider> Engine<S> {
         raw_msg_id: &MessageId,
         reason: &str,
     ) -> Result<(), EngineError> {
+        self.retire_retryable_transport(raw_msg_id, MessageState::Failed, reason)
+    }
+
+    fn retire_retryable_transport(
+        &mut self,
+        raw_msg_id: &MessageId,
+        state: MessageState,
+        reason: &str,
+    ) -> Result<(), EngineError> {
         match self.storage.get_message(raw_msg_id) {
             Ok(record)
                 if matches!(
@@ -1293,14 +1301,13 @@ impl<S: StorageProvider> Engine<S> {
                     MessageState::PeelDeferred | MessageState::Retryable
                 ) =>
             {
-                self.storage
-                    .update_message_state(raw_msg_id, MessageState::Failed)?;
+                self.storage.update_message_state(raw_msg_id, state)?;
                 self.audit_group(
                     &record.group_id,
                     crate::audit_helpers::message_state_transition_event(
                         hex::encode(raw_msg_id.as_slice()),
                         Some(record.state),
-                        MessageState::Failed,
+                        state,
                         Some(record.epoch),
                         reason,
                     ),
@@ -1341,49 +1348,7 @@ impl<S: StorageProvider> Engine<S> {
         if raw_msg_id == content_msg_id {
             return Ok(());
         }
-        self.mark_raw_transport_message_processed_if_awaiting_retry(raw_msg_id, reason)
-    }
-
-    /// Retire a raw transport wrapper whose content-derived row is now the
-    /// durably buffered convergence witness. Mirrors
-    /// [`Self::mark_raw_transport_message_failed_if_awaiting_retry`], but the
-    /// verdict is `Processed`: the wrapper's job is done and it must leave
-    /// the retry lifecycle instead of being re-peeled on every later
-    /// publish-cycle replay. A no-op on the direct path where no separate
-    /// raw row exists.
-    pub(crate) fn mark_raw_transport_message_processed_if_awaiting_retry(
-        &mut self,
-        raw_msg_id: &MessageId,
-        reason: &str,
-    ) -> Result<(), EngineError> {
-        match self.storage.get_message(raw_msg_id) {
-            Ok(record)
-                if matches!(
-                    record.state,
-                    MessageState::PeelDeferred | MessageState::Retryable
-                ) =>
-            {
-                self.storage
-                    .update_message_state(raw_msg_id, MessageState::Processed)?;
-                self.audit_group(
-                    &record.group_id,
-                    crate::audit_helpers::message_state_transition_event(
-                        hex::encode(raw_msg_id.as_slice()),
-                        Some(record.state),
-                        MessageState::Processed,
-                        Some(record.epoch),
-                        reason,
-                    ),
-                );
-                // Only a `PeelDeferred` row holds a flood-cap slot (mdk#339).
-                if record.state == MessageState::PeelDeferred {
-                    self.note_peel_deferred_row_retired(&record);
-                }
-                Ok(())
-            }
-            Ok(_) | Err(StorageError::NotFound) => Ok(()),
-            Err(err) => Err(EngineError::Storage(err)),
-        }
+        self.retire_retryable_transport(raw_msg_id, MessageState::Processed, reason)
     }
 }
 
@@ -1394,8 +1359,8 @@ impl<S: StorageProvider> Engine<S> {
 )]
 mod tests {
     use super::RowEpochs;
-    use crate::account_identity_proof::{AccountIdentityProofRequest, AccountIdentityProofSigner};
     use crate::engine::EngineBuilder;
+    use crate::engine::test_support::{SeedProofSigner, signing_key};
     use cgka_traits::error::PeelerError;
     use cgka_traits::group_context::GroupContextSnapshot;
     use cgka_traits::ingest::PeeledMessage;
@@ -1406,8 +1371,6 @@ mod tests {
         EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
     };
     use cgka_traits::types::{EpochId, GroupId, MessageId};
-    use k256::schnorr::{SigningKey, signature::hazmat::PrehashSigner};
-    use sha2::{Digest, Sha256};
     use std::sync::Arc;
     use storage_sqlite::SqliteAccountStorage;
 
@@ -1431,36 +1394,6 @@ mod tests {
         }
     }
 
-    struct TestProofSigner(SigningKey);
-
-    impl AccountIdentityProofSigner for TestProofSigner {
-        fn sign_account_identity_proof(
-            &self,
-            request: &AccountIdentityProofRequest,
-        ) -> Result<[u8; 64], String> {
-            let signature = self
-                .0
-                .sign_prehash(&request.proof_event_id()?)
-                .map_err(|e| e.to_string())?;
-            Ok(signature.to_bytes())
-        }
-    }
-
-    fn test_signing_key() -> SigningKey {
-        let mut counter = 0u64;
-        loop {
-            let mut material = [0u8; 32];
-            let mut hasher = Sha256::new();
-            hasher.update(b"cgka-engine-store-test-identity-v1");
-            hasher.update(counter.to_be_bytes());
-            material.copy_from_slice(&hasher.finalize());
-            if let Ok(sk) = SigningKey::from_slice(&material) {
-                return sk;
-            }
-            counter += 1;
-        }
-    }
-
     fn transport_message(id: &[u8], payload: &[u8]) -> TransportMessage {
         TransportMessage {
             id: MessageId::new(id.to_vec()),
@@ -1480,12 +1413,12 @@ mod tests {
         GroupId,
     ) {
         let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-        let signing_key = test_signing_key();
+        let signing_key = signing_key(b"store-test");
         let identity = signing_key.verifying_key().to_bytes().to_vec();
         let engine = EngineBuilder::new(storage.clone())
             .legacy_compatibility_profile()
             .identity(identity)
-            .account_identity_proof_signer(Arc::new(TestProofSigner(signing_key)))
+            .account_identity_proof_signer(Arc::new(SeedProofSigner(signing_key)))
             .peeler(Box::new(UnreachablePeeler))
             .build()
             .unwrap();

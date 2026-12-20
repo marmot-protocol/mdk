@@ -22,9 +22,13 @@ fn position(event: &BundledEvent) -> ChatPosition {
 }
 
 fn bundle_of(events: Vec<BundledEvent>) -> HistoryBundle {
+    bundle_with_lineage(events, &[])
+}
+
+fn bundle_with_lineage(events: Vec<BundledEvent>, lineage: &[ReInitLink]) -> HistoryBundle {
     let mut bundle = HistoryBundle::new(
         &CHAT,
-        &[],
+        lineage,
         position(events.first().unwrap()),
         position(events.last().unwrap()),
     );
@@ -127,41 +131,44 @@ fn a_sealed_bundle_opens_only_with_its_key_and_hash() {
 
 #[test]
 fn a_bundle_that_breaks_the_format_is_refused_whole() {
-    let good = String::from_utf8(bundle_of(vec![bundled(1, 1, "a")]).encode().unwrap()).unwrap();
-    let id = bundled(1, 1, "a").event.id;
+    let bundle = bundle_of(vec![bundled(1, 1, "a")]);
+    let good = String::from_utf8(bundle.encode().unwrap()).unwrap();
+    let id = &bundle.events[0].event.id;
     let chat = hex::encode(CHAT);
+    let add_event_field = |field: &str| {
+        let prefix = r#""content":"a"},"epoch":1"#;
+        good.replacen(prefix, &format!("{prefix},{field}"), 1)
+    };
+    let epoch = |value: &str| {
+        good.replacen(
+            r#""epoch":1,"at":1,"#,
+            &format!(r#""epoch":{value},"at":1,"#),
+            1,
+        )
+    };
+    let event_id = |value: &str| {
+        good.replacen(
+            &format!(r#"{{"id":"{id}","pubkey""#),
+            &format!(r#"{{"id":"{value}","pubkey""#),
+            1,
+        )
+    };
     let broken = [
         // Unknown members, at each level.
         good.replacen(r#"{"v":1,"#, r#"{"v":1,"x":0,"#, 1),
         good.replacen(r#""epoch":1,"at":1,"#, r#""epoch":1,"x":0,"at":1,"#, 1),
         good.replacen(r#""content":"a"}"#, r#""content":"a","sig":"00"}"#, 1),
-        good.replacen(
-            r#""content":"a"},"epoch":1"#,
-            r#""content":"a"},"epoch":1,"x":0"#,
-            1,
-        ),
+        add_event_field(r#""x":0"#),
         // A repeated member.
         good.replacen(r#"{"v":1,"#, r#"{"v":1,"v":1,"#, 1),
         // An optional member written as null.
-        good.replacen(
-            r#""content":"a"},"epoch":1"#,
-            r#""content":"a"},"epoch":1,"retention":null"#,
-            1,
-        ),
+        add_event_field(r#""retention":null"#),
         // Numbers outside the integer range, or not integers.
-        good.replacen(
-            r#""epoch":1,"at":1,"#,
-            r#""epoch":9007199254740992,"at":1,"#,
-            1,
-        ),
-        good.replacen(
-            r#""content":"a"},"epoch":1"#,
-            r#""content":"a"},"epoch":1,"retention":9007199254740992"#,
-            1,
-        ),
-        good.replacen(r#""epoch":1,"at":1,"#, r#""epoch":1.0,"at":1,"#, 1),
-        good.replacen(r#""epoch":1,"at":1,"#, r#""epoch":-1,"at":1,"#, 1),
-        good.replacen(r#""epoch":1,"at":1,"#, r#""epoch":01,"at":1,"#, 1),
+        epoch("9007199254740992"),
+        add_event_field(r#""retention":9007199254740992"#),
+        epoch("1.0"),
+        epoch("-1"),
+        epoch("01"),
         // Hexadecimal in the wrong case or length.
         good.replacen(&chat, &chat.to_uppercase(), 1),
         good.replacen(&chat, &chat[1..], 1),
@@ -172,31 +179,15 @@ fn a_bundle_that_breaks_the_format_is_refused_whole() {
             &format!(r#""at":1,"id":"{}""#, id.to_uppercase()),
             1,
         ),
-        good.replacen(
-            &format!(r#"{{"id":"{id}","pubkey""#),
-            &format!(r#"{{"id":"{}","pubkey""#, id.to_uppercase()),
-            1,
-        ),
-        good.replacen(
-            &format!(r#"{{"id":"{id}","pubkey""#),
-            &format!(r#"{{"id":"{}","pubkey""#, &id[2..]),
-            1,
-        ),
+        event_id(&id.to_uppercase()),
+        event_id(&id[2..]),
         good.replacen(&"bb".repeat(32), &"bb".repeat(31), 1),
         // An attachment key list that is empty or holds a short key.
-        good.replacen(
-            r#""content":"a"},"epoch":1"#,
-            r#""content":"a"},"epoch":1,"keys":[]"#,
-            1,
-        ),
-        good.replacen(
-            r#""content":"a"},"epoch":1"#,
-            &format!(
-                r#""content":"a"}},"epoch":1,"keys":[{{"ciphertext_sha256":"{}","key":"00"}}]"#,
-                "cc".repeat(32)
-            ),
-            1,
-        ),
+        add_event_field(r#""keys":[]"#),
+        add_event_field(&format!(
+            r#""keys":[{{"ciphertext_sha256":"{}","key":"00"}}]"#,
+            "cc".repeat(32)
+        )),
     ];
     for bytes in &broken {
         assert_ne!(bytes, &good, "each case changes the bundle");
@@ -230,11 +221,7 @@ fn a_bundle_that_breaks_the_format_is_refused_whole() {
 #[test]
 fn an_event_outside_the_stretch_or_with_a_misplaced_verdict_is_dropped_alone() {
     let inside = bundled(2, 5, "inside");
-    let mut bundle = bundle_of(vec![
-        bundled(2, 1, "from"),
-        inside.clone(),
-        bundled(3, 1, "to"),
-    ]);
+    let mut bundle = bundle_of(vec![bundled(2, 1, "from"), inside, bundled(3, 1, "to")]);
     bundle.events.push(bundled(1, 9, "before"));
     bundle.events.push(bundled(3, 2, "after"));
     let mut misplaced = bundled(2, 6, "a chat message takes no verdict");
@@ -382,13 +369,7 @@ fn a_predecessor_bundle_carries_its_lineage_and_a_broken_one_is_refused() {
     let chat = hex::encode(CHAT);
     let (middle, newest) = ("6b".repeat(16), "7c".repeat(16));
     let lineage = vec![link(&chat, &middle), link(&middle, &newest)];
-    let mut bundle = HistoryBundle::new(
-        &CHAT,
-        &lineage,
-        position(&bundled(1, 1, "a")),
-        position(&bundled(1, 1, "a")),
-    );
-    bundle.events = vec![bundled(1, 1, "a")];
+    let bundle = bundle_with_lineage(vec![bundled(1, 1, "a")], &lineage);
     let encoded = String::from_utf8(bundle.encode().unwrap()).unwrap();
     assert!(encoded.starts_with(r#"{"v":2,"#), "{encoded}");
     assert!(
@@ -444,7 +425,7 @@ fn a_predecessor_bundle_carries_its_lineage_and_a_broken_one_is_refused() {
         );
     }
     for (case, v, lineage) in [
-        ("v1 with lineage", 1, Some(lineage.clone())),
+        ("v1 with lineage", 1, Some(lineage)),
         ("v2 without lineage", 2, None),
         ("v2 with no links", 2, Some(Vec::new())),
     ] {

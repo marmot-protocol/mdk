@@ -27,16 +27,34 @@ impl Signer {
         self.keys.public_key().to_bytes().to_vec()
     }
     fn open(&self, store: &SqliteAccountStorage) -> Result<Identity, String> {
-        Identity::load_or_generate(
-            SUITE,
-            self.identity(),
-            store,
-            &RustCrypto::default(),
-            ProtocolProfile::Current,
-            OPENED_AT,
-            self,
-        )
+        open_current(store, SUITE, self.identity(), self)
     }
+}
+
+fn open_current(
+    store: &SqliteAccountStorage,
+    suite: Ciphersuite,
+    identity: Vec<u8>,
+    signer: &dyn AccountIdentityProofSigner,
+) -> Result<Identity, String> {
+    Identity::load_or_generate(
+        suite,
+        identity,
+        store,
+        &RustCrypto::default(),
+        ProtocolProfile::Current,
+        OPENED_AT,
+        signer,
+    )
+}
+
+fn sign_proof(keys: &Keys, request: &AccountIdentityProofRequest) -> Result<[u8; 64], String> {
+    Ok(request
+        .proof_event()?
+        .finalize(keys)
+        .map_err(|e| e.to_string())?
+        .sig
+        .to_bytes())
 }
 
 impl AccountIdentityProofSigner for Signer {
@@ -48,12 +66,7 @@ impl AccountIdentityProofSigner for Signer {
         if self.reject {
             return Err("cancelled".into());
         }
-        Ok(request
-            .proof_event()?
-            .finalize(&self.keys)
-            .map_err(|e| e.to_string())?
-            .sig
-            .to_bytes())
+        sign_proof(&self.keys, request)
     }
 }
 
@@ -222,18 +235,7 @@ fn invalid_new_signature_is_never_persisted_or_returned() {
     }
     let store = SqliteAccountStorage::in_memory().unwrap();
     let identity = Signer::new().identity();
-    assert!(
-        Identity::load_or_generate(
-            SUITE,
-            identity.clone(),
-            &store,
-            &RustCrypto::default(),
-            ProtocolProfile::Current,
-            OPENED_AT,
-            &InvalidSigner,
-        )
-        .is_err()
-    );
+    assert!(open_current(&store, SUITE, identity.clone(), &InvalidSigner).is_err());
     let binding = store
         .account_device_signer(&MemberId::new(identity))
         .unwrap()
@@ -259,18 +261,15 @@ fn failed_proof_persistence_reopens_with_the_same_key_and_retries_acquisition() 
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("account.sqlite");
-    let key = SqlCipherKey::new("proof persistence failure test").unwrap();
+    let key = SqlCipherKey::raw([0x11; 32]);
     let signer = Signer::new();
     {
         let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         assert!(
-            Identity::load_or_generate(
+            open_current(
+                &store,
                 SUITE,
                 signer.identity(),
-                &store,
-                &RustCrypto::default(),
-                ProtocolProfile::Current,
-                OPENED_AT,
                 &ClosingSigner {
                     inner: &signer,
                     store: &store
@@ -373,7 +372,7 @@ fn openmls_value_row_count(conn: &rusqlite::Connection) -> i64 {
 fn opening_default_ciphersuite_is_strictly_lazy_for_unused_schemes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lazy.sqlite");
-    let key = SqlCipherKey::new("lazy openmls test").unwrap();
+    let key = SqlCipherKey::raw([0x12; 32]);
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let reader = open_reader(&path, &key);
     let signer = Signer::new();
@@ -427,7 +426,7 @@ fn pq_schemes_generate_lazily_on_demand_persist_sign_and_survive_default_open() 
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pq-lazy.sqlite");
-    let key = SqlCipherKey::new("pq lazy persist test").unwrap();
+    let key = SqlCipherKey::raw([0x13; 32]);
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let reader = open_reader(&path, &key);
     let crypto = RustCrypto::default();
@@ -545,7 +544,7 @@ fn pq_schemes_generate_lazily_on_demand_persist_sign_and_survive_default_open() 
 fn shared_signature_scheme_reuses_keypair_with_distinct_per_suite_proofs() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("shared-scheme.sqlite");
-    let key = SqlCipherKey::new("shared scheme test").unwrap();
+    let key = SqlCipherKey::raw([0x14; 32]);
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let reader = open_reader(&path, &key);
     let crypto = RustCrypto::default();
@@ -619,7 +618,7 @@ fn cancelled_pq_proof_preserves_generated_pq_keypair_and_retry_reuses_it() {
 fn legacy_binding_json_upgrades_to_multi_suite_without_losing_classical_key_or_proof() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("legacy-upgrade.sqlite");
-    let key = SqlCipherKey::new("legacy upgrade test").unwrap();
+    let key = SqlCipherKey::raw([0x15; 32]);
     let crypto = RustCrypto::default();
     let signer = Signer::new();
     let id = MemberId::new(signer.identity());
@@ -720,12 +719,7 @@ fn concurrent_initialization_of_distinct_ciphersuites_preserves_both_signers_and
         ) -> Result<[u8; 64], String> {
             self.started.send(()).unwrap();
             self.proceed.lock().unwrap().recv().unwrap();
-            Ok(request
-                .proof_event()?
-                .finalize(&self.keys)
-                .map_err(|e| e.to_string())?
-                .sig
-                .to_bytes())
+            sign_proof(&self.keys, request)
         }
     }
 
@@ -745,33 +739,15 @@ fn concurrent_initialization_of_distinct_ciphersuites_preserves_both_signers_and
 
     let store_a = store.clone();
     let account_a = account_bytes.clone();
-    let handle_a = std::thread::spawn(move || {
-        Identity::load_or_generate(
-            SUITE,
-            account_a,
-            &store_a,
-            &RustCrypto::default(),
-            ProtocolProfile::Current,
-            OPENED_AT,
-            &blocking_a,
-        )
-    });
+    let handle_a =
+        std::thread::spawn(move || open_current(&store_a, SUITE, account_a, &blocking_a));
 
     // Wait until initializer A is paused in its external proof-signing callback
     // (after committing Ed25519's key binding).
     started_rx.recv().unwrap();
 
     // Concurrently initialize the PQ ciphersuite end to end and persist it.
-    let identity_b = Identity::load_or_generate(
-        pq_suite,
-        account_bytes,
-        &store,
-        &RustCrypto::default(),
-        ProtocolProfile::Current,
-        OPENED_AT,
-        &signer_b,
-    )
-    .unwrap();
+    let identity_b = open_current(&store, pq_suite, account_bytes, &signer_b).unwrap();
     let pq_pk = identity_b
         .signer_for_ciphersuite(pq_suite)
         .unwrap()
@@ -805,7 +781,7 @@ fn concurrent_initialization_of_distinct_ciphersuites_preserves_both_signers_and
 
     // Reopening both suites reuses the exact original signers & proofs with 0 signer calls.
     let count_before = signer_b.requests.lock().unwrap().len();
-    let mut reject_signer = Signer {
+    let reject_signer = Signer {
         keys: signer_b.keys,
         requests: Mutex::new(Vec::new()),
         reject: true,
@@ -823,7 +799,6 @@ fn concurrent_initialization_of_distinct_ciphersuites_preserves_both_signers_and
     .unwrap();
     assert_eq!(count_before, 1);
     assert!(reject_signer.requests.lock().unwrap().is_empty());
-    reject_signer.reject = false;
     assert_eq!(reopened.signer().to_public_vec(), ed_pk);
     assert_eq!(
         reopened

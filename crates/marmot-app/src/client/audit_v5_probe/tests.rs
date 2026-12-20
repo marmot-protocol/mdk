@@ -2418,6 +2418,73 @@ async fn ambiguous_nip59_decrypt_error_is_failed_without_inner_refs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn validated_reinit_welcome_without_key_package_event_id_records_welcome_unwrapped() {
+    let sender = nostr::prelude::Keys::generate();
+    let recipient = nostr::prelude::Keys::generate();
+    let clock = Arc::new(SystemWallClock);
+    let message = NostrInboxSealer::new(Arc::new(sender), clock.clone())
+        .seal_welcome(&OutboundWelcome {
+            local_id: MessageId::new(Vec::new()),
+            recipient: MemberId::new(recipient.public_key().to_bytes().to_vec()),
+            payload: EncryptedPayload {
+                ciphertext: b"synthetic ReInit MLS bytes".to_vec(),
+                aad: Vec::new(),
+            },
+            metadata: Some(WelcomeMetadata::reinit_offer(
+                vec![0x55; 32],
+                vec![cgka_traits::TransportEndpoint("wss://group.example".into())],
+            )),
+        })
+        .await
+        .unwrap();
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(PeelSlot::default()));
+    let id: [u8; 32] = message.id.as_slice().try_into().unwrap();
+    slot.lock().unwrap().arm(
+        &message,
+        (
+            "44".repeat(16).try_into().unwrap(),
+            NostrEventRef::from_validated_event_id(&id),
+        ),
+    );
+    let sealer = ProbeSealer {
+        inner: NostrInboxSealer::new(Arc::new(recipient), clock),
+        slot: slot.clone(),
+        storage: storage_sqlite::SqliteAccountStorage::in_memory_for_test()
+            .unwrap()
+            .app_storage(),
+        account_storage: None,
+        pairing: None,
+    };
+    let _peeled = sealer.unseal(&message).await.unwrap();
+    let (is_recovery, completion) = slot.lock().unwrap().take();
+    assert!(!is_recovery);
+    let completion = completion.unwrap();
+    assert_eq!(completion.result, UnwrapResult::Validated);
+    assert_eq!(completion.reason, None);
+    let provenance = completion.provenance.as_ref().unwrap();
+    assert_eq!(provenance.key_package_event_id, None);
+    assert_eq!(
+        provenance.key_package_ref.as_deref(),
+        Some([0x55; 32].as_slice())
+    );
+
+    let mut capture = probe();
+    capture.unwrapped(completion);
+    assert_eq!(capture.invalid, 0);
+    assert!(matches!(
+        capture.rows[0].fields().event,
+        Event::WelcomeObserved(_)
+    ));
+    let Event::WelcomeUnwrapped(row) = &capture.rows[1].fields().event else {
+        panic!("expected unwrap row")
+    };
+    assert_eq!(row.result, UnwrapResult::Validated);
+    assert!(row.rumor_event_ref.is_some());
+    assert!(row.key_package_event_ref.is_none());
+    assert_eq!(row.reason, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn engine_join_survives_app_checkpoint_failure_without_false_success() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let mut scenario = Scenario::new().await;

@@ -31,7 +31,6 @@ def load(name: str, path: Path):
 
 profile_json = load("release_profile_json", HERE / "release-profile-json.py")
 archive = load("release_profile_archive", HERE / "release-profile-archive.py")
-measure = load("measure_release_profile", HERE / "measure-release-profile.py")
 
 CANONICAL = {
     "opt_level": "3",
@@ -214,31 +213,6 @@ def macho32(little: bool, segname: bytes) -> bytes:
     return header + command
 
 
-def write_criterion_estimates(root: Path, point_estimate: float) -> Path:
-    estimates = (
-        root
-        / "criterion"
-        / "create_group"
-        / "1 invitees, retention disabled"
-        / "new"
-        / "estimates.json"
-    )
-    estimates.parent.mkdir(parents=True, exist_ok=True)
-    estimates.write_text(
-        json.dumps(
-            {
-                "mean": {
-                    "point_estimate": point_estimate,
-                    "confidence_interval": {
-                        "lower_bound": point_estimate - 1,
-                        "upper_bound": point_estimate + 1,
-                    },
-                }
-            }
-        )
-    )
-    return estimates
-
 
 def write_executable(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -285,13 +259,19 @@ class ReleaseProfileTests(unittest.TestCase):
         env_text = (HERE / "marmotkit-release-profile.env").read_text()
         self.assertIn("strip=none", env_text)
         self.assertIn("Android target builds", env_text)
-        for script in ("kotlin-bindings.sh", "xcframework.sh", "xcframework-macos.sh"):
+        for script in ("kotlin-bindings.sh", "apple-xcframework.sh"):
             text = (HERE / script).read_text()
             self.assertIn('source "$TOOL_DIR/marmotkit-release-profile.env"', text)
+        for wrapper in ("xcframework.sh", "xcframework-macos.sh"):
+            self.assertIn("apple-xcframework.sh", (HERE / wrapper).read_text())
         kotlin = (HERE / "kotlin-bindings.sh").read_text()
         self.assertIn("CARGO_PROFILE_RELEASE_STRIP=symbols", kotlin)
         self.assertIn("host dylib must keep its symbol table", kotlin)
-        apple = (HERE / "xcframework.sh").read_text() + (HERE / "xcframework-macos.sh").read_text()
+        apple = (
+            (HERE / "xcframework.sh").read_text()
+            + (HERE / "xcframework-macos.sh").read_text()
+            + (HERE / "apple-xcframework.sh").read_text()
+        )
         self.assertNotIn("CARGO_PROFILE_RELEASE_STRIP=symbols", apple)
         self.assertIn("embed-bitcode=no", apple)
         self.assertIn("release-profile-archive.py\" --sanitize", apple)
@@ -334,9 +314,10 @@ class ReleaseProfileTests(unittest.TestCase):
 
     def test_package_scripts_use_shared_serializer(self):
         for name in ("package-ios-artifacts.sh", "package-macos-artifacts.sh"):
-            text = (HERE / name).read_text()
-            self.assertIn("release-profile-json.py", text)
-            self.assertNotIn("lto\": $CARGO_PROFILE_RELEASE_LTO", text)
+            self.assertIn("apple-package-artifacts.sh", (HERE / name).read_text())
+        text = (HERE / "apple-package-artifacts.sh").read_text()
+        self.assertIn("release-profile-json.py", text)
+        self.assertNotIn("lto\": $CARGO_PROFILE_RELEASE_LTO", text)
 
     def test_archive_rejects_bitcode_and_keeps_duplicate_names(self):
         native = self.root / "native.a"
@@ -416,14 +397,6 @@ class ReleaseProfileTests(unittest.TestCase):
             archive.sanitize_archive(path)
         with self.assertRaises(archive.ArchiveError):
             archive.check_archive(path)
-
-    def test_measurement_applies_apple_embed_bitcode_flag(self):
-        env = measure.apply_apple_native_archive_rustflags(
-            {"CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS": "-C link-arg=-something"},
-            "aarch64-apple-ios",
-        )
-        self.assertIn("embed-bitcode=no", env["CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS"])
-        self.assertIn("link-arg=-something", env["CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS"])
 
     def test_clang_llvm_bitcode_archive_rejected_without_otool(self):
         clang = shutil.which("clang")
@@ -798,290 +771,15 @@ class ReleaseProfileTests(unittest.TestCase):
         self.assertNotIn("test-native-archive.py", ios_package)
 
     def test_profile_workflows_are_non_publishing_and_diagnostic_rich(self):
-        for workflow in ("bindings-profile.yml", "bindings-profile-measurement.yml"):
-            with self.subTest(workflow=workflow):
-                text = (ROOT / ".github/workflows" / workflow).read_text()
-                self.assertIn("persist-credentials: false", text)
-                self.assertIn("contents: read", text)
-                self.assertNotIn("pull_request_target", text)
-                self.assertNotIn("secrets.", text)
-                self.assertNotIn("softprops/action-gh-release", text)
-                self.assertNotIn("upload-to-github-release", text)
-                self.assertGreaterEqual(text.count("if: always()"), 2)
-                self.assertIn("xcodebuild -version", text)
-
-    def test_comparative_measurement_is_manual_and_complete(self):
-        text = (ROOT / ".github/workflows/bindings-profile-measurement.yml").read_text()
-        trigger = text.split("permissions:", 1)[0]
-        self.assertIn("workflow_dispatch:", trigger)
-        self.assertIn("source_sha:", trigger)
-        self.assertNotIn("pull_request:", trigger)
-        self.assertNotIn("push:", trigger)
-        self.assertIn("--host --android --cpu", text)
-        self.assertIn("--apple", text)
-        self.assertGreaterEqual(text.count("--source-sha \"$SOURCE_SHA\""), 2)
-        self.assertGreaterEqual(text.count("--builder-sha \"$SOURCE_SHA\""), 2)
-        self.assertIn("cpu-${variant}/criterion", text)
-        self.assertIn("target/release-profile-measure/logs", text)
-        self.assertNotIn("Swatinem/rust-cache", text)
-
-    def test_measurement_policy_requires_explicit_evidence_for_policy_changes(self):
-        guidance = (HERE / "AGENTS.md").read_text()
-        self.assertIn(
-            "must dispatch and link completed comparative evidence before merge",
-            " ".join(guidance.split()),
-        )
-
-    def test_measurement_stage_identifies_unsanitized_apple_archives(self):
-        baseline = self.root / "baseline.a"
-        candidate = self.root / "candidate.a"
-        baseline.write_bytes(b"baseline")
-        candidate.write_bytes(b"candidate")
-        for triple in measure.APPLE_SLICES:
-            with self.subTest(target=triple):
-                row = measure.artifact_row(
-                    triple, "apple_static_archive", "none", baseline, candidate
-                )
-                self.assertEqual(row["measurement_stage"], "pre-sanitization Cargo archive")
-                self.assertEqual(row["candidate_sha256"], measure.sha256_file(candidate))
-                markdown = measure.render_markdown({
-                    "schema_version": 1,
-                    "source_sha": "a" * 40,
-                    "builder_sha": "b" * 40,
-                    "artifacts": [row],
-                    "cpu_runs": [],
-                })
-                self.assertIn("| Measurement stage |", markdown)
-                self.assertIn("| pre-sanitization Cargo archive |", markdown)
-        android = measure.artifact_row(
-            "aarch64-linux-android", "android_jni_so", "symbols", baseline, candidate
-        )
-        self.assertEqual(android["measurement_stage"], "Cargo build output")
-        missing = measure.artifact_row(
-            "aarch64-apple-ios", "apple_static_archive", "none", None, None
-        )
-        self.assertEqual(missing["measurement_stage"], "pre-sanitization Cargo archive")
-        self.assertEqual(missing["availability"], "unavailable")
-
-    def test_unavailable_measurements_are_not_zero(self):
-        row = measure.artifact_row(
-            "aarch64-linux-android",
-            "android_jni_so",
-            "symbols",
-            None,
-            None,
-            "Android NDK or Rust target unavailable",
-        )
-        self.assertIsNone(row["baseline_bytes"])
-        self.assertIsNone(row["candidate_bytes"])
-        self.assertIsNone(row["delta_bytes"])
-        self.assertEqual(row["availability"], "unavailable")
-        self.assertNotEqual(row["baseline_bytes"], 0)
-        self.assertNotEqual(row["candidate_bytes"], 0)
-
-    def test_missing_artifact_paths_are_unavailable(self):
-        missing = self.root / "missing.so"
-        row = measure.artifact_row(
-            "host",
-            "host_generation_library",
-            "none",
-            missing,
-            missing,
-        )
-        self.assertEqual(row["availability"], "unavailable")
-        self.assertEqual(row["reason"], "artifact files missing")
-        self.assertIsNone(row["baseline_bytes"])
-        self.assertIsNone(row["candidate_bytes"])
-
-    def test_android_reduction_gate_requires_measured_shrink(self):
-        missing = [
-            {
-                "target": "aarch64-linux-android",
-                "availability": "unavailable",
-                "reason": "Android NDK or Rust target unavailable",
-            }
-        ]
-        self.assertTrue(measure.android_reduction_failures(missing))
-        grown = [
-            {
-                "target": "aarch64-linux-android",
-                "availability": "measured",
-                "baseline_bytes": 10,
-                "candidate_bytes": 12,
-                "delta_bytes": 2,
-            },
-            {
-                "target": "armv7-linux-androideabi",
-                "availability": "measured",
-                "baseline_bytes": 8,
-                "candidate_bytes": 7,
-                "delta_bytes": -1,
-            },
-        ]
-        failures = measure.android_reduction_failures(grown)
-        self.assertEqual(len(failures), 1)
-        self.assertIn("aarch64-linux-android", failures[0])
-        shrunk = [
-            {
-                "target": "aarch64-linux-android",
-                "availability": "measured",
-                "baseline_bytes": 10,
-                "candidate_bytes": 8,
-                "delta_bytes": -2,
-            },
-            {
-                "target": "armv7-linux-androideabi",
-                "availability": "measured",
-                "baseline_bytes": 8,
-                "candidate_bytes": 7,
-                "delta_bytes": -1,
-            },
-            {
-                "target": "x86_64-linux-android",
-                "availability": "measured",
-                "baseline_bytes": 9,
-                "candidate_bytes": 11,
-                "delta_bytes": 2,
-            },
-        ]
-        self.assertEqual(measure.android_reduction_failures(shrunk), [])
-
-    def test_measurement_overrides_only_lto_and_codegen(self):
-        base = {"PATH": "/bin"}
-        env = measure.profile_env(base, "baseline", "symbols")
-        self.assertEqual(env["CARGO_PROFILE_RELEASE_LTO"], "false")
-        self.assertEqual(env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"], "16")
-        self.assertEqual(env["CARGO_PROFILE_RELEASE_STRIP"], "symbols")
-        self.assertEqual(env["CARGO_PROFILE_RELEASE_OPT_LEVEL"], "3")
-        self.assertEqual(env["CARGO_PROFILE_RELEASE_DEBUG"], "0")
-        self.assertEqual(env["CARGO_PROFILE_RELEASE_PANIC"], "unwind")
-        candidate = measure.profile_env(base, "candidate", "none")
-        self.assertEqual(candidate["CARGO_PROFILE_RELEASE_LTO"], "thin")
-        self.assertEqual(candidate["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"], "1")
-        self.assertEqual(candidate["CARGO_PROFILE_RELEASE_STRIP"], "none")
-
-    def test_committed_measurements_are_schema_one(self):
-        report = json.loads((HERE / "release-profile-measurements.json").read_text())
-        self.assertEqual(report["schema_version"], 1)
-        self.assertRegex(report["source_sha"], r"^[0-9a-f]{40}$")
-        self.assertRegex(report["builder_sha"], r"^[0-9a-f]{40}$")
-        self.assertRegex(report["lock_sha256"], r"^[0-9a-f]{64}$")
-        host = next(
-            row
-            for row in report["artifacts"]
-            if row["kind"] == "host_generation_library"
-        )
-        self.assertEqual(host["availability"], "measured")
-        self.assertLess(host["candidate_bytes"], host["baseline_bytes"])
-        self.assertIsInstance(host["delta_bytes"], int)
-        self.assertNotEqual(host["baseline_bytes"], 0)
-        for row in report["artifacts"]:
-            if row["availability"] == "unavailable":
-                self.assertIsNone(row["baseline_bytes"])
-                self.assertIsNone(row["candidate_bytes"])
-                self.assertIsNone(row["delta_bytes"])
-                self.assertTrue(row["reason"])
-        self.assertGreaterEqual(len(report["cpu_runs"]), 2)
-        for row in report["cpu_runs"]:
-            if row.get("availability") == "unavailable":
-                self.assertIsNone(row.get("point_estimate"))
-                self.assertTrue(row.get("reason"))
-            else:
-                self.assertIsNotNone(row.get("point_estimate"))
-
-    def test_failed_cpu_does_not_publish_stale_or_missing_estimates(self):
-        stale = write_criterion_estimates(self.root / "cpu-baseline", 12345.0)
-        self.assertTrue(stale.is_file())
-        isolate = self.root / "empty-target"
-        isolate.mkdir()
-        measure.isolate_criterion_dir(isolate)
-        leftover = write_criterion_estimates(isolate, 999.0)
-        measure.isolate_criterion_dir(isolate)
-        self.assertFalse(leftover.exists())
-
-        published = measure.cpu_rows_from_successful_run(
-            "baseline",
-            measure.BASELINE_PROFILE,
-            measure.collect_cpu(self.root / "cpu-baseline"),
-        )
-        self.assertEqual(len(published), 1)
-        self.assertEqual(published[0]["point_estimate"], 12345.0)
-
-        failed = measure.unavailable_cpu_row(
-            "baseline",
-            measure.BASELINE_PROFILE,
-            "cpu-baseline failed with 2; see logs/cpu-baseline.stderr",
-        )
-        self.assertIsNone(failed["point_estimate"])
-        self.assertEqual(failed["availability"], "unavailable")
-        markdown = measure.render_markdown(
-            {
-                "schema_version": 1,
-                "source_sha": "a" * 40,
-                "builder_sha": "b" * 40,
-                "artifacts": [],
-                "cpu_runs": [failed],
-                "cpu_collection_error": failed["reason"],
-            }
-        )
-        self.assertIn("unavailable", markdown)
-        self.assertNotIn("12345", markdown)
-        self.assertIn("CPU collection failed", markdown)
-
-    def test_cpu_measurement_gate_fails_with_and_without_stale_estimates(self):
-        for label, seed_stale in (("without-stale", False), ("with-stale", True)):
-            with self.subTest(label=label):
-                work = self.root / label
-                work.mkdir()
-                measure_dir = work / "measure"
-                if seed_stale:
-                    write_criterion_estimates(measure_dir / "cpu-baseline", 4242.0)
-                    write_criterion_estimates(measure_dir / "cpu-candidate", 4343.0)
-                bin_dir = work / "bin"
-                write_executable(
-                    bin_dir / "cargo",
-                    "#!/usr/bin/env python3\n"
-                    "import sys\n"
-                    "if sys.argv[1:2] == ['--version']:\n"
-                    "    print('cargo 1.97.1')\n"
-                    "    raise SystemExit(0)\n"
-                    "raise SystemExit(2)\n",
-                )
-                env = os.environ.copy()
-                env["PATH"] = f"{bin_dir}:{env['PATH']}"
-                output = work / "report.json"
-                markdown = work / "report.md"
-                completed = subprocess.run(
-                    [
-                        sys.executable,
-                        str(HERE / "measure-release-profile.py"),
-                        "--source-sha",
-                        "a" * 40,
-                        "--builder-sha",
-                        "b" * 40,
-                        "--cpu",
-                        "--work-dir",
-                        str(measure_dir),
-                        "--output",
-                        str(output),
-                        "--markdown",
-                        str(markdown),
-                    ],
-                    env=env,
-                    cwd=ROOT,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertNotEqual(completed.returncode, 0)
-                report = json.loads(output.read_text())
-                for row in report["cpu_runs"]:
-                    self.assertIsNone(row.get("point_estimate"))
-                    self.assertEqual(row.get("availability"), "unavailable")
-                    self.assertTrue(row.get("reason"))
-                rendered = markdown.read_text()
-                self.assertNotIn("4242", rendered)
-                self.assertNotIn("4343", rendered)
-                self.assertIn("unavailable", rendered)
+        text = (ROOT / ".github/workflows/bindings-profile.yml").read_text()
+        self.assertIn("persist-credentials: false", text)
+        self.assertIn("contents: read", text)
+        self.assertNotIn("pull_request_target", text)
+        self.assertNotIn("secrets.", text)
+        self.assertNotIn("softprops/action-gh-release", text)
+        self.assertNotIn("upload-to-github-release", text)
+        self.assertGreaterEqual(text.count("if: always()"), 2)
+        self.assertIn("xcodebuild -version", text)
 
 
 if __name__ == "__main__":

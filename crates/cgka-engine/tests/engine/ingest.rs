@@ -9,6 +9,7 @@ use cgka_traits::app_components::{
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, GroupEvent, SendIntent, SendResult};
+use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::error::{EngineError, PeelerError};
 use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::{
@@ -20,7 +21,7 @@ use cgka_traits::storage::{MessageStorage, StorageError};
 use cgka_traits::transport::{
     EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
 };
-use cgka_traits::types::{EpochId, MemberId, MessageId};
+use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use storage_sqlite::{SqlCipherKey, SqliteAccountStorage};
@@ -348,11 +349,7 @@ fn selfremove_registry() -> FeatureRegistry {
 }
 
 fn build_client(id: &[u8]) -> Engine<SqliteAccountStorage> {
-    build_client_with_storage_and_peeler(
-        SqliteAccountStorage::in_memory_for_test().unwrap(),
-        id,
-        Box::new(MockPeeler),
-    )
+    build_client_with_peeler(id, Box::new(MockPeeler))
 }
 
 fn build_client_with_peeler(
@@ -388,8 +385,105 @@ fn build_client_with_storage_and_peeler(
         .unwrap()
 }
 
-fn app_payload_for(engine: &Engine<SqliteAccountStorage>, payload: impl AsRef<[u8]>) -> Vec<u8> {
-    let content = String::from_utf8(payload.as_ref().to_vec()).expect("test app payload is utf8");
+fn create_pair(
+    alice: &mut Engine<SqliteAccountStorage>,
+    bob: &mut Engine<SqliteAccountStorage>,
+    name: &str,
+) -> (GroupId, PendingStateRef, Vec<OutboundWelcome>) {
+    let (group_id, created) = alice
+        .create_group(CreateGroupRequest {
+            name: name.into(),
+            description: String::new(),
+            members: vec![bob.fresh_key_package().unwrap()],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .unwrap();
+    let SendResult::GroupCreated { pending, welcomes } = created else {
+        panic!("expected group create, got {created:?}");
+    };
+    (group_id, pending, welcomes)
+}
+
+fn published_welcome(
+    alice: &mut Engine<SqliteAccountStorage>,
+    bob: &mut Engine<SqliteAccountStorage>,
+    name: &str,
+) -> (GroupId, TransportMessage) {
+    let (group_id, pending, welcomes) = create_pair(alice, bob, name);
+    let welcome = seal_and_bind(alice, &welcomes).remove(0);
+    alice.confirm_published(pending).unwrap();
+    (group_id, welcome)
+}
+
+fn join_pair(
+    alice: &mut Engine<SqliteAccountStorage>,
+    bob: &mut Engine<SqliteAccountStorage>,
+    name: &str,
+) -> GroupId {
+    let (group_id, welcome) = published_welcome(alice, bob, name);
+    join_raw(bob, welcome).unwrap();
+    group_id
+}
+
+fn group_envelope(group_id: &GroupId) -> TransportEnvelope {
+    TransportEnvelope::GroupMessage {
+        transport_group_id: group_id.as_slice().to_vec(),
+    }
+}
+
+fn group_message(group_id: &GroupId, tag: &[u8], payload: Vec<u8>) -> TransportMessage {
+    TransportMessage {
+        id: hash_id(tag),
+        payload,
+        timestamp: Timestamp(0),
+        causal_deps: vec![],
+        source: TransportSource("mock".into()),
+        envelope: group_envelope(group_id),
+    }
+}
+
+fn join_with_retained_anchor(
+    alice: &mut Engine<SqliteAccountStorage>,
+    bob: &mut Engine<SqliteAccountStorage>,
+    carol: &mut Engine<SqliteAccountStorage>,
+    live_epoch: u64,
+) -> GroupId {
+    let group_id = join_pair(alice, bob, "");
+    let invite = alice
+        .send(SendIntent::Invite {
+            group_id: group_id.clone(),
+            key_packages: vec![carol.fresh_key_package().unwrap()],
+            initial_admins: vec![],
+        })
+        .unwrap();
+    let SendResult::GroupEvolution {
+        mut msg, pending, ..
+    } = invite
+    else {
+        panic!("expected invite commit, got {invite:?}");
+    };
+    alice.confirm_published(pending).unwrap();
+    msg.envelope = group_envelope(&group_id);
+
+    // Convergence settles a peer commit only after its quiescence window has
+    // elapsed, so buffer at one instant and converge at a later one (mirroring
+    // the retained-anchor convergence tests) to apply the commit and retain the
+    // pre-commit epoch anchor.
+    bob.buffer_openmls_convergence_message_at(&group_id, msg, 1_000)
+        .expect("invite commit buffered");
+    bob.converge_stored_openmls_messages_at(&group_id, 1_000_000)
+        .expect("invite commit applies and retains the pre-commit anchor");
+    assert_eq!(
+        bob.epoch(&group_id).unwrap(),
+        EpochId(live_epoch),
+        "Bob must advance to the live epoch so an older retained anchor exists"
+    );
+    group_id
+}
+
+fn app_payload_for(engine: &Engine<SqliteAccountStorage>, content: &str) -> Vec<u8> {
     MarmotAppEvent::new(
         hex::encode(engine.self_id().as_slice()),
         1_700_000_000,
@@ -399,6 +493,64 @@ fn app_payload_for(engine: &Engine<SqliteAccountStorage>, payload: impl AsRef<[u
     )
     .encode()
     .expect("test app event encodes")
+}
+
+fn send_app(
+    sender: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    content: &str,
+) -> TransportMessage {
+    let sent = sender
+        .send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            payload: app_payload_for(sender, content),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .unwrap();
+    let SendResult::ApplicationMessage { msg, .. } = sent else {
+        panic!("expected application message, got {sent:?}");
+    };
+    msg
+}
+
+fn routed_app(
+    sender: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    content: &str,
+) -> TransportMessage {
+    let mut msg = send_app(sender, group_id, content);
+    msg.envelope = group_envelope(group_id);
+    msg
+}
+
+fn stage_rename(
+    engine: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    name: &str,
+) -> PendingStateRef {
+    let staged = engine
+        .send(SendIntent::UpdateGroupData {
+            group_id: group_id.clone(),
+            name: Some(name.into()),
+            description: None,
+        })
+        .unwrap();
+    let SendResult::GroupEvolution { pending, .. } = staged else {
+        panic!("expected group evolution, got {staged:?}");
+    };
+    pending
+}
+
+fn drain_app_contents(engine: &mut Engine<SqliteAccountStorage>) -> Vec<Vec<u8>> {
+    engine
+        .drain_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            GroupEvent::MessageReceived { payload, .. } => Some(app_content(&payload)),
+            _ => None,
+        })
+        .collect()
 }
 
 fn app_content(payload: &[u8]) -> Vec<u8> {
@@ -444,7 +596,7 @@ fn send_app_message_passes_retention_metadata_to_peeler() {
     };
     alice.confirm_published(pending).unwrap();
 
-    let payload = app_payload_for(&alice, b"expiring hello");
+    let payload = app_payload_for(&alice, "expiring hello");
     let sent = alice
         .send(SendIntent::AppMessage {
             group_id,
@@ -561,25 +713,7 @@ fn malformed_peeled_welcome_is_terminal_and_restart_deduplicated() {
 fn rewrapped_identical_welcome_uses_content_dedup() {
     let mut alice = build_client(b"alice-welcome-content-dedup");
     let mut bob = build_client(b"bob-welcome-content-dedup");
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (_group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "content dedup".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome = match created {
-        SendResult::GroupCreated { welcomes, pending } => {
-            let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-            alice.confirm_published(pending).unwrap();
-            welcome
-        }
-        other => panic!("expected group create, got {other:?}"),
-    };
+    let (_, welcome) = published_welcome(&mut alice, &mut bob, "content dedup");
 
     assert!(matches!(
         ingest_raw(&mut bob, welcome.clone()).unwrap(),
@@ -608,44 +742,9 @@ fn rewrapped_identical_welcome_uses_content_dedup() {
 fn peel_deferred_message_retries_instead_of_short_circuiting() {
     let mut alice = build_client(b"alice");
     let mut bob = build_client_with_peeler(b"bob", Box::new(FailOncePeeler::new()));
-    let bob_kp = bob.fresh_key_package().unwrap();
+    let group_id = join_pair(&mut alice, &mut bob, "");
 
-    let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, bob_welcome) = match result {
-        SendResult::GroupCreated { pending, welcomes } => {
-            (pending, seal_and_bind(&mut alice, &welcomes).remove(0))
-        }
-        _ => unreachable!(),
-    };
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, bob_welcome).unwrap();
-
-    let msg = match alice
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&alice, b"retry after peel"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .unwrap()
-    {
-        SendResult::ApplicationMessage { msg, .. } => TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        },
-        _ => unreachable!(),
-    };
+    let msg = routed_app(&mut alice, &group_id, "retry after peel");
 
     let first = bob.ingest(msg.clone()).unwrap();
     assert!(matches!(first, IngestOutcome::TransportDeferred { .. }));
@@ -670,41 +769,13 @@ fn malformed_group_message_is_rejected_and_does_not_wedge_ingest() {
         b"bob",
         Box::new(MalformedShortPayloadPeeler),
     );
-    let bob_kp = bob.fresh_key_package().unwrap();
-
-    let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, bob_welcome) = match result {
-        SendResult::GroupCreated { pending, welcomes } => {
-            (pending, seal_and_bind(&mut alice, &welcomes).remove(0))
-        }
-        _ => unreachable!(),
-    };
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, bob_welcome).unwrap();
+    let group_id = join_pair(&mut alice, &mut bob, "");
 
     // Anyone can publish to a group's cleartext routing tag without being a
     // member, so structurally-invalid content is ordinary hostile input. It
     // must classify as invalid encoding — never abort ingest, or one garbage event
     // starves every message queued behind it in a transport drain.
-    let garbage = TransportMessage {
-        id: hash_id(b"malformed garbage"),
-        payload: b"too short".to_vec(),
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("mock".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    };
+    let garbage = group_message(&group_id, b"malformed garbage", b"too short".to_vec());
     let garbage_id = garbage.id.clone();
     let outcome = bob
         .ingest(garbage)
@@ -727,23 +798,7 @@ fn malformed_group_message_is_rejected_and_does_not_wedge_ingest() {
         "attacker-controlled group wrappers must not churn the bounded exceptional marker pool"
     );
 
-    let msg = match alice
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&alice, b"after the garbage"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .unwrap()
-    {
-        SendResult::ApplicationMessage { msg, .. } => TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        },
-        _ => unreachable!(),
-    };
+    let msg = routed_app(&mut alice, &group_id, "after the garbage");
     let after = bob.ingest(msg).unwrap();
     assert!(matches!(after, IngestOutcome::Processed));
     let events = bob.drain_events();
@@ -767,37 +822,13 @@ fn assert_typed_terminal_transport_rejection(
             path: BoundaryRejectionPath::Direct,
         }),
     );
-    let bob_kp = bob.fresh_key_package().unwrap();
+    let group_id = join_pair(&mut alice, &mut bob, "");
 
-    let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: String::new(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, bob_welcome) = match result {
-        SendResult::GroupCreated { pending, welcomes } => {
-            (pending, seal_and_bind(&mut alice, &welcomes).remove(0))
-        }
-        other => panic!("expected group create, got {other:?}"),
-    };
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, bob_welcome).unwrap();
-
-    let rejected = TransportMessage {
-        id: hash_id(b"terminal transport rejection"),
-        payload: BOUNDARY_REJECTION_PAYLOAD.to_vec(),
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("mock".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    };
+    let rejected = group_message(
+        &group_id,
+        b"terminal transport rejection",
+        BOUNDARY_REJECTION_PAYLOAD.to_vec(),
+    );
     let outcome = bob
         .ingest(rejected.clone())
         .expect("boundary rejection is terminal input, not a drain failure");
@@ -832,63 +863,13 @@ fn assert_snapshot_fallback_terminal_transport_rejection(
         }),
     );
     let mut carol = build_client(b"carol-snapshot-boundary-rejection");
-    let bob_kp = bob.fresh_key_package().unwrap();
+    let group_id = join_with_retained_anchor(&mut alice, &mut bob, &mut carol, live_epoch);
 
-    let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: String::new(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, bob_welcome) = match result {
-        SendResult::GroupCreated { pending, welcomes } => {
-            (pending, seal_and_bind(&mut alice, &welcomes).remove(0))
-        }
-        other => panic!("expected group create, got {other:?}"),
-    };
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, bob_welcome).unwrap();
-
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let invite = match alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![carol_kp],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).unwrap();
-            TransportMessage {
-                envelope: TransportEnvelope::GroupMessage {
-                    transport_group_id: group_id.as_slice().to_vec(),
-                },
-                ..msg
-            }
-        }
-        other => panic!("expected invite commit, got {other:?}"),
-    };
-    bob.buffer_openmls_convergence_message_at(&group_id, invite, 1_000)
-        .expect("invite commit buffered");
-    bob.converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .expect("invite commit applies and retains the pre-commit anchor");
-    assert_eq!(bob.epoch(&group_id).unwrap(), EpochId(live_epoch));
-
-    let rejected = TransportMessage {
-        id: hash_id(b"snapshot fallback terminal transport rejection"),
-        payload: BOUNDARY_REJECTION_PAYLOAD.to_vec(),
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("mock".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    };
+    let rejected = group_message(
+        &group_id,
+        b"snapshot fallback terminal transport rejection",
+        BOUNDARY_REJECTION_PAYLOAD.to_vec(),
+    );
     let outcome = bob
         .ingest(rejected.clone())
         .expect("snapshot-fallback boundary rejection is terminal, not a drain failure");
@@ -964,20 +945,7 @@ fn wrong_transport_welcome_recipient_is_typed_terminal_input() {
 fn welcome_ingest_stops_before_unsealing() {
     let mut alice = build_client(b"sealed-inbox-alice");
     let mut bob = build_client(b"sealed-inbox-bob");
-    let key_package = bob.fresh_key_package().unwrap();
-    let (_, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "sealed inbox".into(),
-            description: String::new(),
-            members: vec![key_package],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = created else {
-        panic!("expected legacy group creation")
-    };
+    let (_, pending, welcomes) = create_pair(&mut alice, &mut bob, "sealed inbox");
     let message = seal_and_bind(&mut alice, &welcomes).remove(0);
     alice.confirm_published(pending).unwrap();
 
@@ -1094,40 +1062,16 @@ fn post_peel_invalid_mls_inputs_are_terminal_and_restart_deduplicated() {
     let mut alice = build_client(b"alice-post-peel");
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut bob = build_client_with_storage(storage.clone(), b"bob-post-peel");
-    let bob_kp = bob.fresh_key_package().unwrap();
-
-    let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: String::new(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, bob_welcome) = match result {
-        SendResult::GroupCreated { pending, welcomes } => {
-            (pending, seal_and_bind(&mut alice, &welcomes).remove(0))
-        }
-        other => panic!("expected group create, got {other:?}"),
-    };
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, bob_welcome).unwrap();
+    let group_id = join_pair(&mut alice, &mut bob, "");
 
     // The pass-through test peeler represents a valid authenticated wrapper;
     // only the carried MLS bytes are malformed. This must be a per-message
     // terminal disposition, not an engine error that aborts the relay drain.
-    let garbage = TransportMessage {
-        id: hash_id(b"authenticated wrapper with malformed MLS bytes"),
-        payload: b"not an MLS message".to_vec(),
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("mock".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    };
+    let garbage = group_message(
+        &group_id,
+        b"authenticated wrapper with malformed MLS bytes",
+        b"not an MLS message".to_vec(),
+    );
     let garbage_transport_id = garbage.id.clone();
     let garbage_content_id = content_id(&garbage);
     let outcome = bob
@@ -1155,16 +1099,11 @@ fn post_peel_invalid_mls_inputs_are_terminal_and_restart_deduplicated() {
     // separate terminal branch. Its exact wrapper needs the same durable alias
     // because replay cannot rely on historical peel context after restart.
     let key_package = bob.fresh_key_package().unwrap();
-    let unsupported = TransportMessage {
-        id: hash_id(b"authenticated wrapper with unsupported MLS body"),
-        payload: key_package.bytes,
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("mock".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    };
+    let unsupported = group_message(
+        &group_id,
+        b"authenticated wrapper with unsupported MLS body",
+        key_package.bytes,
+    );
     let unsupported_transport_id = unsupported.id.clone();
     let unsupported_content_id = content_id(&unsupported);
     let unsupported_outcome = bob
@@ -1187,23 +1126,7 @@ fn post_peel_invalid_mls_inputs_are_terminal_and_restart_deduplicated() {
         "a successfully peeled unsupported body must retain its exact wrapper id"
     );
 
-    let msg = match alice
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&alice, b"after post-peel garbage"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .unwrap()
-    {
-        SendResult::ApplicationMessage { msg, .. } => TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        },
-        other => panic!("expected app message, got {other:?}"),
-    };
+    let msg = routed_app(&mut alice, &group_id, "after post-peel garbage");
     assert!(matches!(bob.ingest(msg).unwrap(), IngestOutcome::Processed));
     assert!(bob.drain_events().iter().any(
         |event| matches!(event, GroupEvent::MessageReceived { payload, .. } if app_content(payload) == b"after post-peel garbage")
@@ -1230,49 +1153,19 @@ fn malformed_message_buffered_during_pending_publish_lands_terminal_after_rollba
         Box::new(MalformedShortPayloadPeeler),
     );
     let mut bob = build_client(b"bob-pending");
-    let bob_kp = bob.fresh_key_package().unwrap();
-
-    let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "original".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match result {
-        SendResult::GroupCreated { pending, .. } => pending,
-        _ => unreachable!(),
-    };
+    let (group_id, pending, _) = create_pair(&mut alice, &mut bob, "original");
     alice.confirm_published(pending).unwrap();
 
     // Stage a commit so the group sits in PendingPublish — the window where
     // inbound input is persisted `Retryable` for replay BEFORE the peeler
     // ever classifies it.
-    let staged = match alice
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("doomed".into()),
-            description: None,
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { pending, .. } => pending,
-        _ => unreachable!(),
-    };
+    let staged = stage_rename(&mut alice, &group_id, "doomed");
 
-    let garbage = TransportMessage {
-        id: hash_id(b"malformed garbage during pending publish"),
-        payload: b"too short".to_vec(),
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("mock".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    };
+    let garbage = group_message(
+        &group_id,
+        b"malformed garbage during pending publish",
+        b"too short".to_vec(),
+    );
     let buffered = alice.ingest(garbage.clone()).unwrap();
     assert!(
         matches!(buffered, IngestOutcome::Buffered { .. }),
@@ -1326,77 +1219,16 @@ fn malformed_via_snapshot_fallback_is_rejected_and_does_not_wedge_ingest() {
         }),
     );
     let mut carol = build_client(b"carol");
-    let bob_kp = bob.fresh_key_package().unwrap();
-
-    let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, bob_welcome) = match result {
-        SendResult::GroupCreated { pending, welcomes } => {
-            (pending, seal_and_bind(&mut alice, &welcomes).remove(0))
-        }
-        _ => unreachable!(),
-    };
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, bob_welcome).unwrap();
-
-    // Alice invites Carol so a commit advances the group and Bob retains an
-    // anchor snapshot at the pre-commit epoch — the snapshot the fallback rolls
-    // back to and peels against below.
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let invite = match alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![carol_kp],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).unwrap();
-            TransportMessage {
-                envelope: TransportEnvelope::GroupMessage {
-                    transport_group_id: group_id.as_slice().to_vec(),
-                },
-                ..msg
-            }
-        }
-        _ => unreachable!(),
-    };
-    // Convergence settles a peer commit only after its quiescence window has
-    // elapsed, so buffer at one instant and converge at a later one (mirroring
-    // the retained-anchor convergence tests) to apply the commit and retain the
-    // pre-commit epoch anchor.
-    bob.buffer_openmls_convergence_message_at(&group_id, invite, 1_000)
-        .expect("invite commit buffered");
-    bob.converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .expect("invite commit applies and retains the pre-commit anchor");
-    assert_eq!(
-        bob.epoch(&group_id).unwrap(),
-        EpochId(live_epoch),
-        "Bob must advance to the live epoch so an older retained anchor exists"
-    );
+    let group_id = join_with_retained_anchor(&mut alice, &mut bob, &mut carol, live_epoch);
 
     // Garbage arrives: direct peel `DecryptFailed` -> snapshot fallback peels
     // `Malformed`. The terminal contract must hold on this seam too — classify
     // invalid encoding, do not abort the drain.
-    let garbage = TransportMessage {
-        id: hash_id(b"malformed via snapshot fallback"),
-        payload: SNAPSHOT_FALLBACK_GARBAGE.to_vec(),
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("mock".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    };
+    let garbage = group_message(
+        &group_id,
+        b"malformed via snapshot fallback",
+        SNAPSHOT_FALLBACK_GARBAGE.to_vec(),
+    );
     let outcome = bob
         .ingest(garbage)
         .expect("malformed snapshot-fallback peel must classify, not abort ingest");
@@ -1412,23 +1244,7 @@ fn malformed_via_snapshot_fallback_is_rejected_and_does_not_wedge_ingest() {
 
     // The drain is not wedged: a well-formed message queued behind the garbage
     // still processes.
-    let msg = match alice
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&alice, b"after the snapshot garbage"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .unwrap()
-    {
-        SendResult::ApplicationMessage { msg, .. } => TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        },
-        _ => unreachable!(),
-    };
+    let msg = routed_app(&mut alice, &group_id, "after the snapshot garbage");
     let after = bob.ingest(msg).unwrap();
     assert!(matches!(after, IngestOutcome::Processed));
     let events = bob.drain_events();
@@ -1447,44 +1263,10 @@ fn ingest_own_created_message_returns_own_echo() {
     // this as OwnEcho via the sent_message_ids set.
     let mut alice = build_client(b"alice");
     let mut bob = build_client(b"bob");
-    let bob_kp = bob.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "x".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match &create {
-        SendResult::GroupCreated { pending, .. } => *pending,
-        _ => unreachable!(),
-    };
+    let (group_id, pending, _) = create_pair(&mut alice, &mut bob, "x");
     alice.confirm_published(pending).unwrap();
 
-    let app_msg = match alice
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&alice, b"hi"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .unwrap()
-    {
-        SendResult::ApplicationMessage { msg, .. } => msg,
-        _ => unreachable!(),
-    };
-
-    // Re-route so the envelope resolves to alice's group.
-    let routed = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..app_msg
-    };
+    let routed = routed_app(&mut alice, &group_id, "hi");
     let outcome = alice.ingest(routed).unwrap();
     assert!(matches!(
         outcome,
@@ -1492,7 +1274,6 @@ fn ingest_own_created_message_returns_own_echo() {
             category: InputRejectionCategory::OwnEcho
         }
     ));
-    let _ = (bob, create);
 }
 
 /// A database created before durable sent-content markers existed can still
@@ -1504,42 +1285,12 @@ fn buffered_legacy_own_echo_retires_raw_retry_row() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut alice = build_client_with_storage(storage.clone(), b"alice-legacy-own-echo");
     let mut bob = build_client(b"bob-legacy-own-echo");
-    let bob_kp = bob.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "legacy own echo".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome).unwrap();
-
+    let group_id = join_pair(&mut alice, &mut bob, "legacy own echo");
     // Roll the local store back across the send to model a legacy database
     // that has the MLS group state but no durable sent-content marker.
     const SNAPSHOT: &str = "before-legacy-own-echo";
     storage.create_group_snapshot(&group_id, SNAPSHOT).unwrap();
-    let own_message = match alice
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&alice, b"legacy own echo"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .unwrap()
-    {
-        SendResult::ApplicationMessage { msg, .. } => msg,
-        other => panic!("expected ApplicationMessage, got {other:?}"),
-    };
+    let own_message = send_app(&mut alice, &group_id, "legacy own echo");
     let own_content_id = content_id(&own_message);
     assert_eq!(
         storage.get_message(&own_content_id).unwrap().state,
@@ -1564,23 +1315,11 @@ fn buffered_legacy_own_echo_retires_raw_retry_row() {
     alice.hydrate_all_stored_groups().unwrap();
 
     // Buffer the echo before peeling while a local commit awaits publication.
-    let staged = match alice
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("pending".into()),
-            description: None,
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { pending, .. } => pending,
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
+    let staged = stage_rename(&mut alice, &group_id, "pending");
     let raw_id = MessageId::new(b"legacy-own-echo-wrapper".to_vec());
     let echoed = TransportMessage {
         id: raw_id.clone(),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
+        envelope: group_envelope(&group_id),
         ..own_message
     };
     assert!(
@@ -1631,37 +1370,11 @@ fn rewrapped_own_openmls_message_after_restart_returns_own_echo() {
         let alice_store = SqliteAccountStorage::open_encrypted(&alice_path, &key).unwrap();
         let mut alice = build_client_with_storage(alice_store, b"alice-own-restart");
         let mut bob = build_client(b"bob-own-restart");
-        let bob_kp = bob.fresh_key_package().unwrap();
-
-        let (gid, create) = alice
-            .create_group(CreateGroupRequest {
-                name: "x".into(),
-                description: "".into(),
-                members: vec![bob_kp],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        group_id = gid.clone();
-        let pending = match create {
-            SendResult::GroupCreated { pending, .. } => pending,
-            _ => unreachable!(),
-        };
+        let (gid, pending, _) = create_pair(&mut alice, &mut bob, "x");
+        group_id = gid;
         alice.confirm_published(pending).unwrap();
 
-        app_msg = match alice
-            .send(SendIntent::AppMessage {
-                group_id: group_id.clone(),
-                payload: app_payload_for(&alice, b"durable own echo"),
-                expected_epoch: None,
-                only_to_members: None,
-            })
-            .unwrap()
-        {
-            SendResult::ApplicationMessage { msg, .. } => msg,
-            _ => unreachable!(),
-        };
+        app_msg = send_app(&mut alice, &group_id, "durable own echo");
     }
 
     let sent_content_id = content_id(&app_msg);
@@ -1676,9 +1389,7 @@ fn rewrapped_own_openmls_message_after_restart_returns_own_echo() {
     let rewrapped = TransportMessage {
         id: MessageId::new(b"fresh-own-echo-transport-id".to_vec()),
         timestamp: Timestamp(app_msg.timestamp.0 + 1),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
+        envelope: group_envelope(&group_id),
         ..app_msg
     };
 
@@ -1745,26 +1456,7 @@ fn welcome_before_commit_yields_already_at_epoch() {
     let mut alice = build_client(b"alice");
     let mut bob = build_client(b"bob");
     let mut carol = build_client(b"carol");
-    let bob_kp = bob.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "x".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (create_pending, bob_welcome) = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            (pending, seal_and_bind(&mut alice, &welcomes).remove(0))
-        }
-        _ => unreachable!(),
-    };
-    alice.confirm_published(create_pending).unwrap();
-    join_raw(&mut bob, bob_welcome).unwrap();
+    let group_id = join_pair(&mut alice, &mut bob, "x");
 
     let carol_kp = carol.fresh_key_package().unwrap();
     let invite = alice
@@ -1791,9 +1483,7 @@ fn welcome_before_commit_yields_already_at_epoch() {
     // at epoch 2, so process_message returns WrongEpoch, which we classify
     // as AlreadyAtEpoch.
     let routed = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
+        envelope: group_envelope(&group_id),
         ..invite_commit
     };
     let outcome = carol.ingest(routed).unwrap();
@@ -1812,54 +1502,9 @@ fn welcome_before_commit_yields_already_at_epoch() {
 
 #[test]
 fn send_app_message_round_trips_to_another_client() {
-    let mut alice = build_client(b"alice");
-    let mut bob = build_client(b"bob");
-    let bob_kp = bob.fresh_key_package().unwrap();
+    let (mut alice, mut bob, group_id) = alice_bob_in_group();
 
-    let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match &result {
-        SendResult::GroupCreated { pending, .. } => *pending,
-        _ => unreachable!(),
-    };
-    let welcome = match result {
-        SendResult::GroupCreated { welcomes, .. } => seal_and_bind(&mut alice, &welcomes).remove(0),
-        _ => unreachable!(),
-    };
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome).unwrap();
-    bob.drain_events();
-
-    // Alice sends an app message.
-    let send_res = alice
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&alice, b"hello bob"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .unwrap();
-
-    let msg = match send_res {
-        SendResult::ApplicationMessage { msg, .. } => msg,
-        _ => panic!("expected ApplicationMessage"),
-    };
-
-    // Re-route the transport_group_id so bob resolves it.
-    let routed = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..msg
-    };
+    let routed = routed_app(&mut alice, &group_id, "hello bob");
 
     let outcome = bob.ingest(routed).unwrap();
     assert!(matches!(outcome, IngestOutcome::Processed));
@@ -1880,25 +1525,7 @@ fn pending_application_delivery_replays_after_restart_until_acknowledged() {
     let mut alice = build_client(b"alice-outbox");
     let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut bob = build_client_with_storage(bob_storage.clone(), b"bob-outbox");
-    let bob_kp = bob.fresh_key_package().unwrap();
-
-    let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcome) = match result {
-        SendResult::GroupCreated { pending, welcomes } => {
-            (pending, seal_and_bind(&mut alice, &welcomes).remove(0))
-        }
-        _ => unreachable!(),
-    };
-    alice.confirm_published(pending).unwrap();
+    let (group_id, welcome) = published_welcome(&mut alice, &mut bob, "");
     let welcome_id = welcome.id.clone();
     join_raw(&mut bob, welcome).unwrap();
     bob.drain_events();
@@ -1906,23 +1533,7 @@ fn pending_application_delivery_replays_after_restart_until_acknowledged() {
         .delete_pending_application_events(&[welcome_id])
         .unwrap();
 
-    let msg = match alice
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&alice, b"survive the projection crash"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .unwrap()
-    {
-        SendResult::ApplicationMessage { msg, .. } => TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        },
-        _ => unreachable!(),
-    };
+    let msg = routed_app(&mut alice, &group_id, "survive the projection crash");
 
     assert!(matches!(bob.ingest(msg).unwrap(), IngestOutcome::Processed));
     let pending_events = bob_storage.list_pending_application_events().unwrap();
@@ -1961,25 +1572,7 @@ fn pending_group_join_replays_after_restart_until_acknowledged() {
     let mut alice = build_client(b"alice-join-outbox");
     let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut bob = build_client_with_storage(bob_storage.clone(), b"bob-join-outbox");
-    let bob_kp = bob.fresh_key_package().unwrap();
-
-    let (_, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcome) = match result {
-        SendResult::GroupCreated { pending, welcomes } => {
-            (pending, seal_and_bind(&mut alice, &welcomes).remove(0))
-        }
-        _ => unreachable!(),
-    };
-    alice.confirm_published(pending).unwrap();
+    let (_, welcome) = published_welcome(&mut alice, &mut bob, "");
     let welcome_id = welcome.id.clone();
     join_raw(&mut bob, welcome).unwrap();
     assert!(bob.drain_events().iter().any(
@@ -2013,46 +1606,11 @@ fn inbound_group_message_during_pending_publish_replays_after_rollback() {
     let mut alice = build_client(b"alice");
     let mut bob = build_client(b"bob");
     let mut carol = build_client(b"carol");
-    let bob_kp = bob.fresh_key_package().unwrap();
-
-    let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (create_pending, bob_welcome) = match result {
-        SendResult::GroupCreated { pending, welcomes } => {
-            (pending, seal_and_bind(&mut alice, &welcomes).remove(0))
-        }
-        _ => unreachable!(),
-    };
-    alice.confirm_published(create_pending).unwrap();
-    join_raw(&mut bob, bob_welcome).unwrap();
+    let group_id = join_pair(&mut alice, &mut bob, "");
     alice.drain_events();
     bob.drain_events();
 
-    let bob_msg = match bob
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&bob, b"arrived while alice was pending"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .unwrap()
-    {
-        SendResult::ApplicationMessage { msg, .. } => TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        },
-        _ => unreachable!(),
-    };
+    let bob_msg = routed_app(&mut bob, &group_id, "arrived while alice was pending");
 
     let carol_kp = carol.fresh_key_package().unwrap();
     let invite_pending = match alice
@@ -2110,60 +1668,15 @@ fn buffered_retryable_peer_message_is_retired_terminal_after_replay() {
         }),
     );
     let mut bob = build_client(b"bob-buffered-retire");
-    let bob_kp = bob.fresh_key_package().unwrap();
-
-    let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (create_pending, bob_welcome) = match result {
-        SendResult::GroupCreated { pending, welcomes } => {
-            (pending, seal_and_bind(&mut alice, &welcomes).remove(0))
-        }
-        _ => unreachable!(),
-    };
-    alice.confirm_published(create_pending).unwrap();
-    join_raw(&mut bob, bob_welcome).unwrap();
+    let group_id = join_pair(&mut alice, &mut bob, "");
     alice.drain_events();
     bob.drain_events();
 
-    let bob_msg = match bob
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&bob, b"arrived while alice was pending"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .unwrap()
-    {
-        SendResult::ApplicationMessage { msg, .. } => TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        },
-        _ => unreachable!(),
-    };
+    let bob_msg = routed_app(&mut bob, &group_id, "arrived while alice was pending");
     let raw_id = bob_msg.id.clone();
 
     // ── Cycle 1: buffer during PendingPublish, then replay on rollback. ──
-    let staged = match alice
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("pending".into()),
-            description: None,
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { pending, .. } => pending,
-        _ => unreachable!(),
-    };
+    let staged = stage_rename(&mut alice, &group_id, "pending");
 
     let buffered = alice.ingest(bob_msg).unwrap();
     assert!(
@@ -2201,17 +1714,7 @@ fn buffered_retryable_peer_message_is_retired_terminal_after_replay() {
     );
 
     // ── Cycle 2: a second publish cycle must not re-peel the retired row. ──
-    let staged_again = match alice
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("pending-again".into()),
-            description: None,
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { pending, .. } => pending,
-        _ => unreachable!(),
-    };
+    let staged_again = stage_rename(&mut alice, &group_id, "pending-again");
     alice.publish_failed(staged_again).unwrap();
     assert_eq!(
         *peels.lock().unwrap(),
@@ -2233,30 +1736,11 @@ fn buffered_retryable_peer_message_is_retired_terminal_after_replay() {
 fn alice_bob_in_group() -> (
     Engine<SqliteAccountStorage>,
     Engine<SqliteAccountStorage>,
-    cgka_traits::types::GroupId,
+    GroupId,
 ) {
     let mut alice = build_client(b"alice");
     let mut bob = build_client(b"bob");
-    let bob_kp = bob.fresh_key_package().unwrap();
-
-    let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcome) = match result {
-        SendResult::GroupCreated { pending, welcomes } => {
-            (pending, seal_and_bind(&mut alice, &welcomes).remove(0))
-        }
-        _ => unreachable!(),
-    };
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome).unwrap();
+    let group_id = join_pair(&mut alice, &mut bob, "");
     bob.drain_events();
     (alice, bob, group_id)
 }
@@ -2271,28 +1755,9 @@ fn alice_bob_in_group() -> (
 fn rewrapped_mls_message_with_new_transport_id_is_a_duplicate() {
     let (mut alice, mut bob, group_id) = alice_bob_in_group();
 
-    let msg = match alice
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&alice, b"only once"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .unwrap()
-    {
-        SendResult::ApplicationMessage { msg, .. } => msg,
-        _ => unreachable!(),
-    };
-
-    // First delivery: re-route so bob resolves the group. Applied once.
-    let first = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..msg.clone()
-    };
+    let msg = routed_app(&mut alice, &group_id, "only once");
     assert!(matches!(
-        bob.ingest(first).unwrap(),
+        bob.ingest(msg.clone()).unwrap(),
         IngestOutcome::Processed
     ));
     let delivered = bob
@@ -2314,9 +1779,6 @@ fn rewrapped_mls_message_with_new_transport_id_is_a_duplicate() {
     let rewrapped = TransportMessage {
         id: MessageId::new(b"a-completely-different-transport-event-id".to_vec()),
         timestamp: Timestamp(msg.timestamp.0 + 999),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
         ..msg
     };
     assert!(
@@ -2344,39 +1806,15 @@ fn rewrapped_mls_message_with_new_transport_id_is_a_duplicate() {
 fn distinct_mls_messages_are_not_collapsed_by_content_dedup() {
     let (mut alice, mut bob, group_id) = alice_bob_in_group();
 
-    for body in [b"first distinct".as_slice(), b"second distinct".as_slice()] {
-        let msg = match alice
-            .send(SendIntent::AppMessage {
-                group_id: group_id.clone(),
-                payload: app_payload_for(&alice, body),
-                expected_epoch: None,
-                only_to_members: None,
-            })
-            .unwrap()
-        {
-            SendResult::ApplicationMessage { msg, .. } => msg,
-            _ => unreachable!(),
-        };
-        let routed = TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        };
+    for body in ["first distinct", "second distinct"] {
+        let routed = routed_app(&mut alice, &group_id, body);
         assert!(
             matches!(bob.ingest(routed).unwrap(), IngestOutcome::Processed),
             "distinct message {body:?} must be applied, not deduped",
         );
     }
 
-    let delivered: Vec<Vec<u8>> = bob
-        .drain_events()
-        .into_iter()
-        .filter_map(|e| match e {
-            GroupEvent::MessageReceived { payload, .. } => Some(app_content(&payload)),
-            _ => None,
-        })
-        .collect();
+    let delivered = drain_app_contents(&mut bob);
     assert!(
         delivered.iter().any(|p| p == b"first distinct")
             && delivered.iter().any(|p| p == b"second distinct"),
@@ -2393,37 +1831,13 @@ fn oversized_drain_preserves_order_and_continues_delivering() {
     const BACKLOG: usize = 256;
 
     for i in 0..=BACKLOG {
-        let body = format!("m{i}");
-        let SendResult::ApplicationMessage { msg, .. } = alice
-            .send(SendIntent::AppMessage {
-                group_id: group_id.clone(),
-                payload: app_payload_for(&alice, body.as_bytes()),
-                expected_epoch: None,
-                only_to_members: None,
-            })
-            .unwrap()
-        else {
-            unreachable!();
-        };
-        let routed = TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        };
+        let routed = routed_app(&mut alice, &group_id, &format!("m{i}"));
         assert!(matches!(
             bob.ingest(routed).unwrap(),
             IngestOutcome::Processed
         ));
         if i == BACKLOG - 1 {
-            let drained: Vec<Vec<u8>> = bob
-                .drain_events()
-                .into_iter()
-                .filter_map(|e| match e {
-                    GroupEvent::MessageReceived { payload, .. } => Some(app_content(&payload)),
-                    _ => None,
-                })
-                .collect();
+            let drained = drain_app_contents(&mut bob);
             let expected: Vec<Vec<u8>> =
                 (0..BACKLOG).map(|n| format!("m{n}").into_bytes()).collect();
             assert_eq!(drained, expected);
@@ -2431,14 +1845,7 @@ fn oversized_drain_preserves_order_and_continues_delivering() {
         }
     }
 
-    let after: Vec<Vec<u8>> = bob
-        .drain_events()
-        .into_iter()
-        .filter_map(|e| match e {
-            GroupEvent::MessageReceived { payload, .. } => Some(app_content(&payload)),
-            _ => None,
-        })
-        .collect();
+    let after = drain_app_contents(&mut bob);
     assert_eq!(after, vec![format!("m{BACKLOG}").into_bytes()]);
     assert!(bob.drain_events().is_empty());
 }
@@ -2455,22 +1862,12 @@ fn corrupted_openmls_application_ciphertext_is_terminalized_without_backend_erro
 
     let (mut alice, mut bob, group_id) = alice_bob_in_group();
 
-    let SendResult::ApplicationMessage { msg: valid_msg, .. } = alice
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&alice, b"tamper-me"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .unwrap()
-    else {
-        unreachable!();
-    };
+    let valid_msg = routed_app(&mut alice, &group_id, "tamper-me");
 
     // Flip the last byte of the TLS-encoded MLS PrivateMessage so it stays a
     // structurally valid `PrivateMessage` with `ContentType::Application` at
     // epoch 1, but fails OpenMLS AEAD decryption (`UnableToDecrypt(AeadError)`).
-    let mut corrupted_bytes = valid_msg.payload.clone();
+    let mut corrupted_bytes = valid_msg.payload;
     *corrupted_bytes
         .last_mut()
         .expect("MLS PrivateMessage has ciphertext bytes") ^= 0xFF;
@@ -2486,10 +1883,7 @@ fn corrupted_openmls_application_ciphertext_is_terminalized_without_backend_erro
     let corrupted_msg = TransportMessage {
         id: hash_id(&corrupted_bytes),
         payload: corrupted_bytes,
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..valid_msg.clone()
+        ..valid_msg
     };
 
     let outcome = bob
@@ -2514,35 +1908,12 @@ fn corrupted_openmls_application_ciphertext_is_terminalized_without_backend_erro
     );
 
     // Subsequent valid application traffic in the same group still succeeds.
-    let SendResult::ApplicationMessage { msg: followup, .. } = alice
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&alice, b"healthy-after-bad"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .unwrap()
-    else {
-        unreachable!();
-    };
-    let routed_followup = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..followup
-    };
+    let routed_followup = routed_app(&mut alice, &group_id, "healthy-after-bad");
     assert_eq!(
         bob.ingest(routed_followup).unwrap(),
         IngestOutcome::Processed
     );
-    let delivered: Vec<Vec<u8>> = bob
-        .drain_events()
-        .into_iter()
-        .filter_map(|e| match e {
-            GroupEvent::MessageReceived { payload, .. } => Some(app_content(&payload)),
-            _ => None,
-        })
-        .collect();
+    let delivered = drain_app_contents(&mut bob);
     assert_eq!(delivered, vec![b"healthy-after-bad".to_vec()]);
 }
 
@@ -2557,23 +1928,7 @@ fn out_of_order_application_beyond_forward_distance_remains_retryable_and_eventu
     // messages puts generation 1001 past the forward window from generation 0.
     let mut sent = Vec::with_capacity(1002);
     for idx in 0..1002usize {
-        let SendResult::ApplicationMessage { msg, .. } = alice
-            .send(SendIntent::AppMessage {
-                group_id: group_id.clone(),
-                payload: app_payload_for(&alice, format!("gen-{idx}").as_bytes()),
-                expected_epoch: None,
-                only_to_members: None,
-            })
-            .unwrap()
-        else {
-            unreachable!();
-        };
-        sent.push(TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        });
+        sent.push(routed_app(&mut alice, &group_id, &format!("gen-{idx}")));
     }
 
     let far_future = sent[1001].clone();
@@ -2594,13 +1949,6 @@ fn out_of_order_application_beyond_forward_distance_remains_retryable_and_eventu
     );
     bob.advance_convergence(&group_id).unwrap();
 
-    let delivered: Vec<Vec<u8>> = bob
-        .drain_events()
-        .into_iter()
-        .filter_map(|e| match e {
-            GroupEvent::MessageReceived { payload, .. } => Some(app_content(&payload)),
-            _ => None,
-        })
-        .collect();
+    let delivered = drain_app_contents(&mut bob);
     assert_eq!(delivered, vec![b"gen-10".to_vec(), b"gen-1001".to_vec()]);
 }

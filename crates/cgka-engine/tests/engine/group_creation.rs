@@ -3071,7 +3071,7 @@ fn a_legacy_engine_refuses_a_chosen_group_id() {
 #[test]
 fn missing_welcome_key_package() {
     use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory};
-    use marmot_forensics::{AuditEvent, AuditEventKind, JsonlRecorder};
+    use marmot_forensics::AuditEventKind;
 
     let mut alice = build_current_client(b"alice");
     let mut bob = build_current_client(b"bob");
@@ -3102,9 +3102,10 @@ fn missing_welcome_key_package() {
         .identity(pad32(b"bob"))
         .account_identity_proof_signer(proof_signer(b"bob"))
         .peeler(Box::new(MockPeeler))
-        .recorder(Box::new(
-            JsonlRecorder::open(&path, "missing-kp".into()).unwrap(),
-        ))
+        .recorder(Box::new(crate::support::open_test_audit_recorder(
+            &path,
+            "missing-kp",
+        )))
         .build()
         .unwrap();
     assert!(matches!(
@@ -3116,10 +3117,9 @@ fn missing_welcome_key_package() {
     assert!(storage.list_groups().unwrap().is_empty());
     assert!(storage.has_ingress_dedup_marker(&welcome.id).unwrap());
     drop(missing);
-    let audit = std::fs::read_to_string(path).unwrap();
-    assert!(audit.lines().any(|line| {
-        let event: AuditEvent = serde_json::from_str(line).unwrap();
-        matches!(event.kind, AuditEventKind::IngestOutcome { stale_reason: Some(reason), .. }
+    let audit = crate::support::read_operational_audit_rows(&path);
+    assert!(audit.iter().any(|event| {
+        matches!(&event.kind, AuditEventKind::IngestOutcome { stale_reason: Some(reason), .. }
             if reason == "missing_welcome_key_package")
     }));
 
@@ -4177,12 +4177,11 @@ fn join_welcome_rejects_wrong_recipient() {
 fn audit_log_records_welcome_recipient_expectation() {
     // Requirement #9: a welcome targets only the added member, and the
     // create_group outcome carries the welcome in its outbound inventory.
-    use marmot_forensics::{AuditEvent, AuditEventKind, MessageArtifactKind, RecipientScope};
+    use marmot_forensics::{AuditEventKind, MessageArtifactKind, RecipientScope};
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("audit.jsonl");
-    let recorder =
-        marmot_forensics::JsonlRecorder::open(&path, "test-engine-recip".to_string()).unwrap();
+    let recorder = crate::support::open_test_audit_recorder(&path, "test-engine-recip");
 
     let mut alice = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
         .legacy_compatibility_profile()
@@ -4231,11 +4230,7 @@ fn audit_log_records_welcome_recipient_expectation() {
         .expect("send app message");
     drop(alice);
 
-    let events: Vec<AuditEvent> = std::fs::read_to_string(&path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let events = crate::support::read_operational_audit_rows(&path);
 
     // The create_group outcome inventory holds exactly the welcome.
     let outbound = events
@@ -4292,12 +4287,11 @@ fn audit_log_records_welcome_recipient_expectation() {
 /// ref appears once and the count is of accounts, not leaves.
 #[test]
 fn audit_log_recipient_expectation_counts_each_account_once() {
-    use marmot_forensics::{AuditEvent, AuditEventKind, MessageArtifactKind};
+    use marmot_forensics::{AuditEventKind, MessageArtifactKind};
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("audit.jsonl");
-    let recorder =
-        marmot_forensics::JsonlRecorder::open(&path, "test-engine-devices".to_string()).unwrap();
+    let recorder = crate::support::open_test_audit_recorder(&path, "test-engine-devices");
     let mut alice = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
         .legacy_compatibility_profile()
         .identity(pad32(b"alice"))
@@ -4343,11 +4337,7 @@ fn audit_log_recipient_expectation_counts_each_account_once() {
         .expect("send app message");
     drop(alice);
 
-    let events: Vec<AuditEvent> = std::fs::read_to_string(&path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let events = crate::support::read_operational_audit_rows(&path);
     let expectations: Vec<_> = events
         .iter()
         .filter_map(|e| match &e.kind {
@@ -4890,7 +4880,7 @@ fn encrypted_engine_reopen_reuses_identity_proof_in_fresh_key_packages() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("account.sqlite");
-    let key = SqlCipherKey::new("engine proof reopen test").unwrap();
+    let key = SqlCipherKey::raw([0x33; 32]);
     let seed = b"proof-reopen";
     let signer = Arc::new(SignOnce {
         inner: proof_signer(seed),

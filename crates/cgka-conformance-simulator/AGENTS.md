@@ -61,9 +61,6 @@ command matrix beside durable evidence.
   virtual-time schedule, derives per-action capabilities, and preflights the whole schedule before the subject runs
   anything. `SCENARIO_IR_V3_ONLY_STEP_KINDS` lists post-v2 actions; v2 documents that use them fail to compile. JSON
   contracts: `schemas/scenario-ir.v2.schema.json`, `schemas/scenario-ir.v3.schema.json`.
-- **`src/scenario_authoring.rs`** — Authoring-only repeat, deterministic parallel, rate, burst, and barrier expansion,
-  lowered to canonical IR before execution. Adapters never interpret authoring control flow. Contract:
-  `SCENARIO_IR.md`, `schemas/scenario-authoring.v1.schema.json`.
 - **`src/topology.rs`** — Adapter-neutral accounts, devices, processes, groups, relays, roles, and binary/policy
   versions. Resolves old client-only vectors to an explicit deterministic topology.
 - **`src/scenario_faults.rs`, `src/scenario_assertions.rs`** — Semantic message selectors and declared
@@ -90,9 +87,6 @@ command matrix beside durable evidence.
   subscriptions, incremental/since/full/set queries, EOSE, cursors, relay-local visibility/order/duplicates, and an
   explicit completeness claim per query. Quiet EOSE is never proof of complete history. Offline recovery tests must use
   this adapter rather than clearing a packet-bus partition.
-- **`src/reference_subject.rs`** — Independent symbolic-memory `ConvergenceSubject`. Does not call the production
-  selector/canonicalizer and omits exact-MLS and adversarial-transport capabilities; rely on preflight to keep
-  unsupported scenarios from partially executing.
 - **`src/bus.rs`** — `TransportBus`: delivery policy, queue, partition state, and the `MemberId` → `ClientId` address
   book for Welcome routing.
 - **`src/client.rs`** — `HarnessClient` + `ClientBuilder`. Wraps `Engine<SqliteAccountStorage>`, a real
@@ -119,7 +113,7 @@ command matrix beside durable evidence.
   processes with private SQLCipher roots and a separate real local relay. `process_backend.rs` bridges public app
   calls; `process_io.rs` owns bounded RPC, build-policy matching, and child cleanup; `process_relay.rs` owns
   relay/history/fault commands; `process_server.rs` dispatches node service modes; `strfry_process_scale.rs` is the
-  manual real-strfry scale probe. `new_in_process_stress` is a diagnostic control. Gates and journeys:
+  manual real-strfry scale probe. Gates and journeys:
   [`APP_SCENARIO_INVENTORY.md`](APP_SCENARIO_INVENTORY.md).
 - **`src/process_orchestrator.rs`** — Multi-process executor for canonical IR (`cgka-conformance-process`). Shares the
   relay child while keeping its own capability-declared participant protocol.
@@ -212,8 +206,6 @@ command matrix beside durable evidence.
   family exposes direct case-index generation so workers never regenerate the earlier prefix.
 - **`src/bin/cgka-conformance-process.rs`, `src/bin/cgka-conformance-node.rs`** — Process orchestrator and participant
   child.
-- **`src/bin/cgka-conformance-app-inventory.rs`** — Enumerates existing generated cases for `--adapter app-runtime`
-  replay without rewriting actions or assertions.
 - **`src/bin/cgka-policy-casegen.rs`** — Reads `formal/tamarin/policy_cases.json`; `just policy-casegen`.
 
 ## Bus model
@@ -272,7 +264,7 @@ More rules: [`vectors/AGENTS.md`](vectors/AGENTS.md).
 ## How to add a new proptest invariant
 
 1. New `proptest!` block in `tests/proptest_invariants.rs`.
-2. If you need new intent kinds, extend `HarnessIntent` in `src/proptest_support.rs` and the matching strategy fn.
+2. For new intent kinds, extend `HarnessIntent` and the matching strategy in `tests/support/proptest_support.rs`.
 3. Encode the invariant with `prop_assert(actual, expected, msg)` when comparing model values; the helper panics with
    useful context so shrinking keeps the original failure visible.
 4. Use one config per `proptest!` block. Harness-heavy properties default to smaller case counts; pure

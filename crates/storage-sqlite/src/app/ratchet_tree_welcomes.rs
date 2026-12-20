@@ -364,20 +364,16 @@ impl SqliteAppStorage {
     /// receipt time, then delivery id.
     pub fn list_held_ratchet_tree_welcomes(&self) -> StorageResult<Vec<HeldRatchetTreeWelcome>> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT delivery_id_hex, kind, transport_sender_hex, blob_sha256_hex,
+        let rows = crate::app::query_rows(
+            &conn,
+            "SELECT delivery_id_hex, kind, transport_sender_hex, blob_sha256_hex,
                         blob_size, available_until, received_at, next_attempt_at,
                         attempts, payload_json, awaiting_consent
                  FROM held_ratchet_tree_welcomes
                  ORDER BY next_attempt_at ASC, received_at ASC, delivery_id_hex ASC",
-            )
-            .storage()?;
-        let rows = stmt
-            .query_map([], decode_held_row)
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
+            [],
+            decode_held_row,
+        )?;
         rows.into_iter().collect()
     }
 
@@ -387,21 +383,17 @@ impl SqliteAppStorage {
         &self,
     ) -> StorageResult<Vec<HeldRatchetTreeWelcome>> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT delivery_id_hex, kind, transport_sender_hex, blob_sha256_hex,
+        let rows = crate::app::query_rows(
+            &conn,
+            "SELECT delivery_id_hex, kind, transport_sender_hex, blob_sha256_hex,
                         blob_size, available_until, received_at, next_attempt_at,
                         attempts, payload_json, awaiting_consent
                  FROM held_ratchet_tree_welcomes
                  WHERE awaiting_consent = 1
                  ORDER BY received_at ASC, delivery_id_hex ASC",
-            )
-            .storage()?;
-        let rows = stmt
-            .query_map([], decode_held_row)
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
+            [],
+            decode_held_row,
+        )?;
         rows.into_iter().collect()
     }
 
@@ -1215,72 +1207,49 @@ mod tests {
         };
 
         // Per-sender cap = 2, per-account cap = 3, max_age = 100.
-        assert!(
+        let record = |id, sender, at| {
+            assert!(
+                store
+                    .record_expired_ratchet_tree_invite(&make(id, sender, at), 2, 3, 100)
+                    .unwrap()
+            );
+        };
+        let ids = || {
             store
-                .record_expired_ratchet_tree_invite(&make(1, &alice, 100), 2, 3, 100)
+                .list_expired_ratchet_tree_invites(true)
                 .unwrap()
-        );
-        assert!(
-            store
-                .record_expired_ratchet_tree_invite(&make(2, &alice, 110), 2, 3, 100)
-                .unwrap()
-        );
+                .into_iter()
+                .map(|r| r.delivery_id_hex)
+                .collect::<Vec<_>>()
+        };
+        record(1, &alice, 100);
+        record(2, &alice, 110);
         assert!(
             store
                 .dismiss_expired_ratchet_tree_invite(&format!("{:064x}", 2))
                 .unwrap()
         );
         // Adding a 3rd from alice evicts dismissed row 2 before active row 1.
-        assert!(
-            store
-                .record_expired_ratchet_tree_invite(&make(3, &alice, 120), 2, 3, 100)
-                .unwrap()
-        );
-        let all = store.list_expired_ratchet_tree_invites(true).unwrap();
-        assert_eq!(
-            all.iter()
-                .map(|r| r.delivery_id_hex.clone())
-                .collect::<Vec<_>>(),
-            vec![format!("{:064x}", 1), format!("{:064x}", 3)]
-        );
+        record(3, &alice, 120);
+        assert_eq!(ids(), [format!("{:064x}", 1), format!("{:064x}", 3)]);
 
         // Two from bob hit per-account cap 3, evicting oldest alice row 1.
-        assert!(
-            store
-                .record_expired_ratchet_tree_invite(&make(4, &bob, 130), 2, 3, 100)
-                .unwrap()
-        );
-        assert!(
-            store
-                .record_expired_ratchet_tree_invite(&make(5, &bob, 140), 2, 3, 100)
-                .unwrap()
-        );
-        let all = store.list_expired_ratchet_tree_invites(true).unwrap();
+        record(4, &bob, 130);
+        record(5, &bob, 140);
+        let all = ids();
         assert_eq!(all.len(), 3);
         assert_eq!(
-            all.iter()
-                .map(|r| r.delivery_id_hex.clone())
-                .collect::<Vec<_>>(),
-            vec![
+            all,
+            [
                 format!("{:064x}", 3),
                 format!("{:064x}", 4),
-                format!("{:064x}", 5),
+                format!("{:064x}", 5)
             ]
         );
 
         // Age pruning removes rows with expired_at < now - 100 when a newer notice arrives.
-        assert!(
-            store
-                .record_expired_ratchet_tree_invite(&make(6, &bob, 235), 2, 3, 100)
-                .unwrap()
-        );
-        let all = store.list_expired_ratchet_tree_invites(true).unwrap();
-        assert_eq!(
-            all.iter()
-                .map(|r| r.delivery_id_hex.clone())
-                .collect::<Vec<_>>(),
-            vec![format!("{:064x}", 5), format!("{:064x}", 6)]
-        );
+        record(6, &bob, 235);
+        assert_eq!(ids(), [format!("{:064x}", 5), format!("{:064x}", 6)]);
     }
 
     #[test]
@@ -1288,50 +1257,17 @@ mod tests {
         let store = SqliteAccountStorage::in_memory_for_test().unwrap();
         let app = store.app_storage();
 
-        let seed_rows = || {
-            app.upsert_held_ratchet_tree_welcome(
-                &held_row(
-                    1,
-                    &"aa".repeat(32),
-                    10,
-                    10,
-                    HeldRatchetTreeWelcomeKind::Sibling,
-                ),
-                10,
-                10,
-            )
-            .unwrap();
-            app.upsert_held_ratchet_tree_welcome(
-                &held_row(
-                    2,
-                    &"aa".repeat(32),
-                    11,
-                    11,
-                    HeldRatchetTreeWelcomeKind::External,
-                ),
-                10,
-                10,
-            )
-            .unwrap();
+        use HeldRatchetTreeWelcomeKind::{External, Sibling};
+        let hold = |id, sender, at, kind| {
+            app.upsert_held_ratchet_tree_welcome(&held_row(id, sender, at, at, kind), 10, 10)
+                .unwrap();
+        };
+        let expire = |id: usize, sender: &str, kind| {
             app.record_expired_ratchet_tree_invite(
                 &ExpiredRatchetTreeInvite {
-                    delivery_id_hex: format!("{:064x}", 10),
-                    kind: HeldRatchetTreeWelcomeKind::Sibling,
-                    transport_sender_hex: "aa".repeat(32),
-                    available_until: 1,
-                    expired_at: 2,
-                    dismissed: false,
-                },
-                8,
-                64,
-                30 * 86_400,
-            )
-            .unwrap();
-            app.record_expired_ratchet_tree_invite(
-                &ExpiredRatchetTreeInvite {
-                    delivery_id_hex: format!("{:064x}", 11),
-                    kind: HeldRatchetTreeWelcomeKind::External,
-                    transport_sender_hex: "aa".repeat(32),
+                    delivery_id_hex: format!("{id:064x}"),
+                    kind,
+                    transport_sender_hex: sender.to_owned(),
                     available_until: 1,
                     expired_at: 2,
                     dismissed: false,
@@ -1342,103 +1278,69 @@ mod tests {
             )
             .unwrap();
         };
+        let trust = |group: &GroupId, key: &str, now| {
+            let group_id_hex = hex::encode(group.as_slice());
+            app.insert_device_group(&DeviceGroupRecord {
+                group_id_hex: group_id_hex.clone(),
+                trust: DeviceGroupTrust::Creating,
+                key_package_ref_hex: Some(key.into()),
+                recorded_at: now,
+            })
+            .unwrap();
+            app.trust_device_group(
+                &group_id_hex,
+                DeviceGroupTrust::Creating,
+                DeviceGroupTrust::Created,
+                None,
+                now,
+                &FirstTrustedRoster {
+                    own: &[],
+                    roster: &[],
+                    now,
+                },
+            )
+            .unwrap();
+        };
+        let assert_only_external = || {
+            assert_eq!(
+                app.list_held_ratchet_tree_welcomes()
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.kind)
+                    .collect::<Vec<_>>(),
+                [External]
+            );
+            assert_eq!(
+                app.list_expired_ratchet_tree_invites(false)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.kind)
+                    .collect::<Vec<_>>(),
+                [External]
+            );
+        };
 
         // Case 1: forgetting an active trusted device group retires only sibling rows.
-        seed_rows();
+        let alice = "aa".repeat(32);
+        hold(1, &alice, 10, Sibling);
+        hold(2, &alice, 11, External);
+        expire(10, &alice, Sibling);
+        expire(11, &alice, External);
         let dg1 = GroupId::new(vec![1; 16]);
-        let dg1_hex = hex::encode(dg1.as_slice());
         store
             .put_group(&crate::base::test_support::sample_group(dg1.clone(), 1, 0))
             .unwrap();
-        app.insert_device_group(&DeviceGroupRecord {
-            group_id_hex: dg1_hex.clone(),
-            trust: DeviceGroupTrust::Creating,
-            key_package_ref_hex: Some("01".into()),
-            recorded_at: 1,
-        })
-        .unwrap();
-        app.trust_device_group(
-            &dg1_hex,
-            DeviceGroupTrust::Creating,
-            DeviceGroupTrust::Created,
-            None,
-            1,
-            &FirstTrustedRoster {
-                own: &[],
-                roster: &[],
-                now: 1,
-            },
-        )
-        .unwrap();
+        trust(&dg1, "01", 1);
         store
             .forget_group_local(&dg1, cgka_traits::Timestamp(100))
             .unwrap();
-        assert_eq!(
-            app.list_held_ratchet_tree_welcomes()
-                .unwrap()
-                .into_iter()
-                .map(|r| r.kind)
-                .collect::<Vec<_>>(),
-            vec![HeldRatchetTreeWelcomeKind::External]
-        );
-        assert_eq!(
-            app.list_expired_ratchet_tree_invites(false)
-                .unwrap()
-                .into_iter()
-                .map(|r| r.kind)
-                .collect::<Vec<_>>(),
-            vec![HeldRatchetTreeWelcomeKind::External]
-        );
+        assert_only_external();
 
         // Case 2: committing a device-group move clears only sibling rows.
-        app.upsert_held_ratchet_tree_welcome(
-            &held_row(
-                21,
-                &"bb".repeat(32),
-                20,
-                20,
-                HeldRatchetTreeWelcomeKind::Sibling,
-            ),
-            10,
-            10,
-        )
-        .unwrap();
-        app.record_expired_ratchet_tree_invite(
-            &ExpiredRatchetTreeInvite {
-                delivery_id_hex: format!("{:064x}", 22),
-                kind: HeldRatchetTreeWelcomeKind::Sibling,
-                transport_sender_hex: "bb".repeat(32),
-                available_until: 1,
-                expired_at: 2,
-                dismissed: false,
-            },
-            8,
-            64,
-            30 * 86_400,
-        )
-        .unwrap();
-        let dg2 = GroupId::new(vec![2; 16]);
-        let dg2_hex = hex::encode(dg2.as_slice());
-        app.insert_device_group(&DeviceGroupRecord {
-            group_id_hex: dg2_hex.clone(),
-            trust: DeviceGroupTrust::Creating,
-            key_package_ref_hex: Some("02".into()),
-            recorded_at: 2,
-        })
-        .unwrap();
-        app.trust_device_group(
-            &dg2_hex,
-            DeviceGroupTrust::Creating,
-            DeviceGroupTrust::Created,
-            None,
-            2,
-            &FirstTrustedRoster {
-                own: &[],
-                roster: &[],
-                now: 2,
-            },
-        )
-        .unwrap();
+        let bob = "bb".repeat(32);
+        hold(21, &bob, 20, Sibling);
+        expire(22, &bob, Sibling);
+        trust(&GroupId::new(vec![2; 16]), "02", 2);
         let expected = DeviceGroupWelcomeExpectation {
             group_id: GroupId::new(vec![3; 16]),
             sender_signature_key: vec![3; 32],
@@ -1465,22 +1367,7 @@ mod tests {
                 .commit_device_group_move_made(&movement, &roster, &roster, 5)
                 .unwrap()
         );
-        assert_eq!(
-            app.list_held_ratchet_tree_welcomes()
-                .unwrap()
-                .into_iter()
-                .map(|r| r.kind)
-                .collect::<Vec<_>>(),
-            vec![HeldRatchetTreeWelcomeKind::External]
-        );
-        assert_eq!(
-            app.list_expired_ratchet_tree_invites(false)
-                .unwrap()
-                .into_iter()
-                .map(|r| r.kind)
-                .collect::<Vec<_>>(),
-            vec![HeldRatchetTreeWelcomeKind::External]
-        );
+        assert_only_external();
     }
 
     #[test]

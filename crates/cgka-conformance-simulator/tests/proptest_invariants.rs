@@ -31,6 +31,9 @@
 //! - **(k) Restart equivalence**: stored convergence input produces the same
 //!   result before and after rebuilding an engine over the same storage.
 
+#[path = "support/proptest_support.rs"]
+mod proptest_support;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use cgka_conformance_simulator::bus::DeliveryPolicy;
@@ -42,10 +45,6 @@ use cgka_conformance_simulator::canonicalization::{
 };
 use cgka_conformance_simulator::convergence::{
     AppWitness, BranchCandidate, ConvergencePolicy, is_branch_eligible, select_canonical_branch,
-};
-use cgka_conformance_simulator::proptest_support::{
-    ConfirmOutcome, DeliveryProfile, HarnessIntent, confirm_outcome, delivery_profile, intent_seq,
-    multi_device_intent_seq,
 };
 use cgka_conformance_simulator::{
     ClientBuilder, HarnessClient, POST_QUANTUM_CIPHERSUITE, TransportBus,
@@ -65,6 +64,10 @@ use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::types::{MemberId, MessageId};
 use cgka_traits::{CgkaEngine, CommitOrderingPriority, EngineError, GroupStorage};
 use proptest::prelude::*;
+use proptest_support::{
+    ConfirmOutcome, DeliveryProfile, HarnessIntent, confirm_outcome, delivery_profile, intent_seq,
+    multi_device_intent_seq,
+};
 
 const REACTIONS_PROPOSAL: u16 = 0xF210;
 const PROP_FEATURE: Feature = Feature("prop-generated-feature");

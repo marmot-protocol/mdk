@@ -76,30 +76,27 @@ fn relay_event_id_cmp(left: &AccountKeyPackageRecord, right: &AccountKeyPackageR
             && right.key_package_event_id < left.key_package_event_id)
 }
 
-/// Deduplicate validated relay rows by exact event ID and union their
-/// endpoint observations. Package fields stay with the event that owns them.
-fn deduplicate_relay_key_package_records(
-    records: impl IntoIterator<Item = AccountKeyPackageRecord>,
-) -> Vec<AccountKeyPackageRecord> {
-    let mut records = records.into_iter().collect::<Vec<_>>();
-    for record in &mut records {
+fn sort_by_identity(records: &mut [AccountKeyPackageRecord]) {
+    for record in &mut *records {
         record.source_relays.sort();
         record.source_relays.dedup();
     }
     records.sort_by(record_identity_cmp);
-    let mut deduped = Vec::<AccountKeyPackageRecord>::new();
-    for record in records {
-        if let Some(existing) = deduped.iter_mut().find(|existing| {
-            !record.key_package_event_id.is_empty()
-                && record.key_package_event_id == existing.key_package_event_id
-        }) {
-            push_unique_strings(&mut existing.source_relays, record.source_relays);
-            existing.source_relays.sort();
-        } else {
-            deduped.push(record);
+}
+
+/// Deduplicate validated relay rows by exact event ID and union their
+/// endpoint observations. Package fields stay with the event that owns them.
+fn deduplicate_sorted_relays(records: &mut Vec<AccountKeyPackageRecord>) {
+    records.dedup_by(|later, first| {
+        if later.key_package_event_id.is_empty()
+            || later.key_package_event_id != first.key_package_event_id
+        {
+            return false;
         }
-    }
-    deduped
+        push_unique_strings(&mut first.source_relays, later.source_relays.drain(..));
+        first.source_relays.sort();
+        true
+    });
 }
 
 fn current_relay_event_ids(
@@ -144,8 +141,9 @@ fn relay_history_sort(
 pub(crate) fn account_key_package_relay_events_from_records(
     records: impl IntoIterator<Item = AccountKeyPackageRecord>,
 ) -> Vec<AccountKeyPackageRelayEvent> {
-    let relay_records =
-        deduplicate_relay_key_package_records(records.into_iter().filter(|record| record.relay));
+    let mut relay_records: Vec<_> = records.into_iter().filter(|record| record.relay).collect();
+    sort_by_identity(&mut relay_records);
+    deduplicate_sorted_relays(&mut relay_records);
     let current_ids = current_relay_event_ids(&relay_records);
     let mut events = relay_records
         .into_iter()
@@ -164,38 +162,25 @@ pub(crate) fn account_key_package_relay_events_from_records(
     events
 }
 
-fn current_relay_key_package_records(
-    records: impl IntoIterator<Item = AccountKeyPackageRecord>,
-) -> Vec<AccountKeyPackageRecord> {
-    let relay_records = deduplicate_relay_key_package_records(records);
-    let current_ids = current_relay_event_ids(&relay_records);
-    relay_records
-        .into_iter()
-        .filter(|record| {
-            current_ids.contains(&record.key_package_event_id)
-                || record.key_package_event_id.is_empty()
-        })
-        .collect()
-}
-
 fn overlay_local_key_package_records(
     mut merged: Vec<AccountKeyPackageRecord>,
     locals: impl IntoIterator<Item = AccountKeyPackageRecord>,
 ) -> Vec<AccountKeyPackageRecord> {
     for record in locals {
-        let matching_relay_indexes = merged
-            .iter()
-            .enumerate()
-            .filter_map(|(index, existing)| {
-                ((!record.key_package_event_id.is_empty()
-                    && record.key_package_event_id == existing.key_package_event_id)
-                    || (record.key_package_event_id.is_empty()
-                        && !record.key_package_ref_hex.is_empty()
-                        && record.key_package_ref_hex == existing.key_package_ref_hex))
-                    .then_some(index)
-            })
-            .collect::<Vec<_>>();
-        if matching_relay_indexes.is_empty() {
+        let mut matched = false;
+        for existing in &mut merged {
+            let same = if record.key_package_event_id.is_empty() {
+                !record.key_package_ref_hex.is_empty()
+                    && record.key_package_ref_hex == existing.key_package_ref_hex
+            } else {
+                record.key_package_event_id == existing.key_package_event_id
+            };
+            if same {
+                merge_record_fields(existing, &record);
+                matched = true;
+            }
+        }
+        if !matched {
             if let Some(existing) = merged.iter_mut().find(|existing| {
                 existing.local
                     && !existing.relay
@@ -210,10 +195,6 @@ fn overlay_local_key_package_records(
                 merge_record_fields(existing, &record);
             } else {
                 merged.push(record);
-            }
-        } else {
-            for index in matching_relay_indexes {
-                merge_record_fields(&mut merged[index], &record);
             }
         }
     }
@@ -308,19 +289,19 @@ pub(crate) fn merge_key_package_records(
     // published timestamps. Matching by KeyPackageRef is deliberately not a
     // general equivalence relation: distinct slots stay separate even when they
     // advertise the same usable package.
-    for record in &mut records {
-        record.source_relays.sort();
-        record.source_relays.dedup();
-    }
-    records.sort_by(record_identity_cmp);
+    sort_by_identity(&mut records);
     let locals = records
         .iter()
         .filter(|record| record.local)
         .cloned()
         .collect::<Vec<_>>();
-    let mut merged =
-        current_relay_key_package_records(records.into_iter().filter(|record| record.relay));
-    merged = overlay_local_key_package_records(merged, locals);
+    records.retain(|record| record.relay);
+    deduplicate_sorted_relays(&mut records);
+    let current_ids = current_relay_event_ids(&records);
+    records.retain(|record| {
+        record.key_package_event_id.is_empty() || current_ids.contains(&record.key_package_event_id)
+    });
+    let mut merged = overlay_local_key_package_records(records, locals);
     sort_inventory_records(&mut merged);
     merged
 }
@@ -384,52 +365,55 @@ pub(crate) fn publish_endpoints_from_bootstrap(
 }
 
 #[cfg(test)]
+fn slot_record(
+    account: &str,
+    slot: &str,
+    event: &str,
+    reference: &str,
+    published_at: u64,
+    relay_hosts: &[&str],
+) -> AccountKeyPackageRecord {
+    let local = relay_hosts.is_empty();
+    AccountKeyPackageRecord {
+        account_label: local.then(|| "device".to_owned()),
+        account_id_hex: account.to_owned(),
+        key_package_id: slot.to_owned(),
+        key_package_ref_hex: reference.to_owned(),
+        key_package_event_id: event.to_owned(),
+        published_at,
+        key_package_bytes: 123,
+        source_relays: relay_hosts
+            .iter()
+            .map(|host| format!("wss://{host}.example"))
+            .collect(),
+        local,
+        relay: !local,
+    }
+}
+
+#[cfg(test)]
+fn record(event: &str, reference: &str, relay_hosts: &[&str]) -> AccountKeyPackageRecord {
+    slot_record(
+        "account",
+        &format!("slot-{event}-{reference}"),
+        event,
+        reference,
+        event.len() as u64,
+        relay_hosts,
+    )
+}
+
+#[cfg(test)]
 mod merge_tests {
     use super::*;
 
-    fn record(event: &str, reference: &str, local: bool, relay: bool) -> AccountKeyPackageRecord {
-        record_on_slot(
-            "account",
-            &format!("slot-{event}-{reference}"),
-            event,
-            reference,
-            event.len() as u64,
-            local,
-            relay,
-            if relay {
-                vec!["wss://relay.example".to_owned()]
-            } else {
-                Vec::new()
-            },
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each input is a distinct column of the slot record it writes"
-    )]
-    fn record_on_slot(
-        account: &str,
-        slot: &str,
+    fn stable_slot(
         event: &str,
         reference: &str,
-        published_at: u64,
-        local: bool,
-        relay: bool,
-        source_relays: Vec<String>,
+        at: u64,
+        relays: &[&str],
     ) -> AccountKeyPackageRecord {
-        AccountKeyPackageRecord {
-            account_label: local.then(|| "device".to_owned()),
-            account_id_hex: account.to_owned(),
-            key_package_id: slot.to_owned(),
-            key_package_ref_hex: reference.to_owned(),
-            key_package_event_id: event.to_owned(),
-            published_at,
-            key_package_bytes: 123,
-            source_relays,
-            local,
-            relay,
-        }
+        slot_record("account", "stable-slot", event, reference, at, relays)
     }
 
     fn event_ids(records: &[AccountKeyPackageRecord]) -> BTreeSet<&str> {
@@ -442,9 +426,9 @@ mod merge_tests {
     #[test]
     fn local_and_relay_copy_merge_without_losing_distinct_relay_events() {
         let input = vec![
-            record("", "ref", true, false),
-            record("event-b", "ref", false, true),
-            record("event-a", "ref", false, true),
+            record("", "ref", &[]),
+            record("event-b", "ref", &["relay"]),
+            record("event-a", "ref", &["relay"]),
         ];
 
         for input in [input.clone(), input.into_iter().rev().collect()] {
@@ -471,36 +455,9 @@ mod merge_tests {
     #[test]
     fn same_ref_distinct_slots_remain_separate() {
         let records = merge_key_package_records(vec![
-            record_on_slot(
-                "account",
-                "slot-a",
-                "event-a",
-                "shared-ref",
-                10,
-                false,
-                true,
-                vec!["wss://relay.example".to_owned()],
-            ),
-            record_on_slot(
-                "account",
-                "slot-b",
-                "event-b",
-                "shared-ref",
-                11,
-                false,
-                true,
-                vec!["wss://relay.example".to_owned()],
-            ),
-            record_on_slot(
-                "account",
-                "local-slot",
-                "",
-                "shared-ref",
-                1,
-                true,
-                false,
-                Vec::new(),
-            ),
+            slot_record("account", "slot-a", "event-a", "shared-ref", 10, &["relay"]),
+            slot_record("account", "slot-b", "event-b", "shared-ref", 11, &["relay"]),
+            slot_record("account", "local-slot", "", "shared-ref", 1, &[]),
         ]);
         assert_eq!(records.len(), 2);
         assert!(records.iter().all(|record| record.local && record.relay));
@@ -510,25 +467,21 @@ mod merge_tests {
     #[test]
     fn same_slot_text_for_different_authors_does_not_coalesce() {
         let records = merge_key_package_records(vec![
-            record_on_slot(
+            slot_record(
                 "author-a",
                 "shared-slot",
                 "event-a",
                 "ref-a",
                 10,
-                false,
-                true,
-                vec!["wss://relay.example".to_owned()],
+                &["relay"],
             ),
-            record_on_slot(
+            slot_record(
                 "author-b",
                 "shared-slot",
                 "event-b",
                 "ref-b",
                 11,
-                false,
-                true,
-                vec!["wss://relay.example".to_owned()],
+                &["relay"],
             ),
         ]);
         assert_eq!(records.len(), 2);
@@ -537,36 +490,9 @@ mod merge_tests {
 
     #[test]
     fn same_slot_newest_valid_relay_event_wins() {
-        let older = record_on_slot(
-            "account",
-            "stable-slot",
-            "event-old",
-            "ref-old",
-            10,
-            false,
-            true,
-            vec!["wss://older.example".to_owned()],
-        );
-        let newer_same_ref = record_on_slot(
-            "account",
-            "stable-slot",
-            "event-new",
-            "ref-old",
-            20,
-            false,
-            true,
-            vec!["wss://newer.example".to_owned()],
-        );
-        let newer_other_ref = record_on_slot(
-            "account",
-            "stable-slot",
-            "event-new-other",
-            "ref-new",
-            21,
-            false,
-            true,
-            vec!["wss://newer-other.example".to_owned()],
-        );
+        let older = stable_slot("event-old", "ref-old", 10, &["older"]);
+        let newer_same_ref = stable_slot("event-new", "ref-old", 20, &["newer"]);
+        let newer_other_ref = stable_slot("event-new-other", "ref-new", 21, &["newer-other"]);
         for input in [
             vec![older.clone(), newer_same_ref.clone()],
             vec![newer_same_ref.clone(), older.clone()],
@@ -598,36 +524,9 @@ mod merge_tests {
 
     #[test]
     fn same_slot_equal_timestamp_uses_lower_event_id() {
-        let higher = record_on_slot(
-            "account",
-            "stable-slot",
-            "ffff",
-            "ref-high",
-            42,
-            false,
-            true,
-            vec!["wss://b.example".to_owned(), "wss://a.example".to_owned()],
-        );
-        let lower = record_on_slot(
-            "account",
-            "stable-slot",
-            "0000",
-            "ref-low",
-            42,
-            false,
-            true,
-            vec!["wss://c.example".to_owned()],
-        );
-        let newer = record_on_slot(
-            "account",
-            "stable-slot",
-            "eeee",
-            "ref-newer",
-            43,
-            false,
-            true,
-            vec!["wss://d.example".to_owned()],
-        );
+        let higher = stable_slot("ffff", "ref-high", 42, &["b", "a"]);
+        let lower = stable_slot("0000", "ref-low", 42, &["c"]);
+        let newer = stable_slot("eeee", "ref-newer", 43, &["d"]);
         for input in [
             vec![higher.clone(), lower.clone()],
             vec![lower.clone(), higher.clone()],
@@ -664,85 +563,22 @@ mod merge_tests {
 
     #[test]
     fn local_overlay_does_not_change_slot_selection() {
-        let older = record_on_slot(
-            "account",
-            "stable-slot",
-            "event-old",
-            "ref-old",
-            10,
-            false,
-            true,
-            vec!["wss://older.example".to_owned()],
-        );
-        let newer = record_on_slot(
-            "account",
-            "stable-slot",
-            "event-new",
-            "ref-new",
-            20,
-            false,
-            true,
-            vec!["wss://newer.example".to_owned()],
-        );
-        let high_local_old = record_on_slot(
-            "account",
-            "stable-slot",
-            "event-old",
-            "ref-old",
-            99,
-            true,
-            false,
-            Vec::new(),
-        );
-        let idless_winner_ref = record_on_slot(
-            "account",
-            "other-slot",
-            "",
-            "ref-new",
-            5,
-            true,
-            false,
-            Vec::new(),
-        );
-        let retained_other_ref = record_on_slot(
-            "account",
-            "stable-slot",
-            "",
-            "ref-retained",
-            8,
-            true,
-            false,
-            Vec::new(),
-        );
-        let empty_identity_local = record_on_slot("", "", "", "", 1, true, false, Vec::new());
-        let empty_identity_relay = record_on_slot(
-            "",
-            "",
-            "",
-            "",
-            2,
-            false,
-            true,
-            vec!["wss://empty.example".to_owned()],
-        );
-        let duplicate_newer = record_on_slot(
-            "account",
-            "stable-slot",
-            "event-new",
-            "ref-new",
-            20,
-            false,
-            true,
-            vec!["wss://newer-b.example".to_owned()],
-        );
+        let older = stable_slot("event-old", "ref-old", 10, &["older"]);
+        let newer = stable_slot("event-new", "ref-new", 20, &["newer"]);
+        let high_local_old = stable_slot("event-old", "ref-old", 99, &[]);
+        let idless_winner_ref = slot_record("account", "other-slot", "", "ref-new", 5, &[]);
+        let retained_other_ref = stable_slot("", "ref-retained", 8, &[]);
+        let empty_identity_local = slot_record("", "", "", "", 1, &[]);
+        let empty_identity_relay = slot_record("", "", "", "", 2, &["empty"]);
+        let duplicate_newer = stable_slot("event-new", "ref-new", 20, &["newer-b"]);
 
         let input = vec![
             older.clone(),
             newer.clone(),
-            high_local_old.clone(),
-            idless_winner_ref.clone(),
-            retained_other_ref.clone(),
-            empty_identity_local.clone(),
+            high_local_old,
+            idless_winner_ref,
+            retained_other_ref,
+            empty_identity_local,
             empty_identity_relay.clone(),
             duplicate_newer.clone(),
         ];
@@ -812,10 +648,8 @@ mod merge_tests {
 
     #[test]
     fn empty_identity_records_only_merge_by_stable_slot() {
-        let records = merge_key_package_records(vec![
-            record("", "", true, false),
-            record("", "", false, true),
-        ]);
+        let records =
+            merge_key_package_records(vec![record("", "", &[]), record("", "", &["relay"])]);
         assert_eq!(records.len(), 2);
     }
 
@@ -867,35 +701,18 @@ mod tests {
         Timestamp,
     };
 
-    fn entry(
+    use AccountKeyPackageLocalState::{
+        Current, NotLocal, OtherOwned, PendingReplacement, RetainedPrivateMaterial,
+    };
+
+    fn local_entry(
         event: &str,
         reference: &str,
-        local: bool,
-        relay: bool,
         local_state: AccountKeyPackageLocalState,
     ) -> AccountKeyPackageInventoryEntry {
         AccountKeyPackageInventoryEntry {
-            record: record(event, reference, local, relay),
+            record: record(event, reference, &[]),
             local_state,
-        }
-    }
-
-    fn record(event: &str, reference: &str, local: bool, relay: bool) -> AccountKeyPackageRecord {
-        AccountKeyPackageRecord {
-            account_label: local.then(|| "device".to_owned()),
-            account_id_hex: "account".to_owned(),
-            key_package_id: format!("slot-{event}-{reference}"),
-            key_package_ref_hex: reference.to_owned(),
-            key_package_event_id: event.to_owned(),
-            published_at: event.len() as u64,
-            key_package_bytes: 123,
-            source_relays: if relay {
-                vec!["wss://relay.example".to_owned()]
-            } else {
-                Vec::new()
-            },
-            local,
-            relay,
         }
     }
 
@@ -931,121 +748,70 @@ mod tests {
             awaiting_confirmed_replacement: false,
         }];
 
-        assert_eq!(
-            owned_key_package_local_state(&current, Some(&lifecycle)),
-            AccountKeyPackageLocalState::Current
-        );
-        assert_eq!(
-            owned_key_package_local_state(&pending, Some(&lifecycle)),
-            AccountKeyPackageLocalState::PendingReplacement
-        );
-        assert_eq!(
-            owned_key_package_local_state(&retained, Some(&lifecycle)),
-            AccountKeyPackageLocalState::RetainedPrivateMaterial
-        );
-        assert_eq!(
-            owned_key_package_local_state(&other, Some(&lifecycle)),
-            AccountKeyPackageLocalState::OtherOwned
-        );
-        assert_eq!(
-            owned_key_package_local_state(&current, None),
-            AccountKeyPackageLocalState::OtherOwned
-        );
+        for (reference, state, expected) in [
+            (&current, Some(&lifecycle), Current),
+            (&pending, Some(&lifecycle), PendingReplacement),
+            (&retained, Some(&lifecycle), RetainedPrivateMaterial),
+            (&other, Some(&lifecycle), OtherOwned),
+            (&current, None, OtherOwned),
+        ] {
+            assert_eq!(owned_key_package_local_state(reference, state), expected);
+        }
     }
 
     #[test]
     fn typed_merge_keeps_current_echo_retained_and_relay_only_states() {
         let locals = vec![
-            entry(
-                "event-current",
-                "ref-current",
-                true,
-                false,
-                AccountKeyPackageLocalState::Current,
-            ),
-            entry(
-                "",
-                "ref-retained",
-                true,
-                false,
-                AccountKeyPackageLocalState::RetainedPrivateMaterial,
-            ),
-            entry(
-                "",
-                "ref-other",
-                true,
-                false,
-                AccountKeyPackageLocalState::OtherOwned,
-            ),
+            local_entry("event-current", "ref-current", Current),
+            local_entry("", "ref-retained", RetainedPrivateMaterial),
+            local_entry("", "ref-other", OtherOwned),
         ];
         let relays = vec![
-            record("event-current", "ref-current", false, true),
-            record("event-foreign", "ref-foreign", false, true),
+            record("event-current", "ref-current", &["relay"]),
+            record("event-foreign", "ref-foreign", &["relay"]),
         ];
         let merged = merge_key_package_inventory(locals, relays);
-        let by_ref = merged
-            .iter()
-            .map(|entry| {
-                (
-                    entry.record.key_package_ref_hex.as_str(),
-                    entry.local_state,
-                    entry.record.local,
-                    entry.record.relay,
-                )
-            })
-            .collect::<Vec<_>>();
-        assert!(by_ref.contains(&(
-            "ref-current",
-            AccountKeyPackageLocalState::Current,
-            true,
-            true
-        )));
-        assert!(by_ref.contains(&(
-            "ref-retained",
-            AccountKeyPackageLocalState::RetainedPrivateMaterial,
-            true,
-            false
-        )));
-        assert!(by_ref.contains(&(
-            "ref-other",
-            AccountKeyPackageLocalState::OtherOwned,
-            true,
-            false
-        )));
-        assert!(by_ref.contains(&(
-            "ref-foreign",
-            AccountKeyPackageLocalState::NotLocal,
-            false,
-            true
-        )));
-        assert!(!merged.iter().any(|entry| entry.local_state
-            == AccountKeyPackageLocalState::NotLocal
-            && entry.record.local));
-        assert!(!merged.iter().any(|entry| {
-            entry.local_state == AccountKeyPackageLocalState::RetainedPrivateMaterial
-                && entry.record.relay
-        }));
+        for expected in [
+            ("ref-current", Current, true, true),
+            ("ref-retained", RetainedPrivateMaterial, true, false),
+            ("ref-other", OtherOwned, true, false),
+            ("ref-foreign", NotLocal, false, true),
+        ] {
+            assert!(
+                merged.iter().any(|entry| {
+                    let record = &entry.record;
+                    (
+                        record.key_package_ref_hex.as_str(),
+                        entry.local_state,
+                        record.local,
+                        record.relay,
+                    ) == expected
+                }),
+                "missing {expected:?}"
+            );
+        }
+        assert!(
+            !merged
+                .iter()
+                .any(|entry| entry.local_state == NotLocal && entry.record.local)
+        );
+        assert!(
+            !merged
+                .iter()
+                .any(|entry| entry.local_state == RetainedPrivateMaterial && entry.record.relay)
+        );
     }
 
     #[test]
     fn observed_retained_material_keeps_retained_state_and_relay_fact() {
-        let locals = vec![entry(
-            "",
-            "ref-retained",
-            true,
-            false,
-            AccountKeyPackageLocalState::RetainedPrivateMaterial,
-        )];
-        let relays = vec![record("event-retained", "ref-retained", false, true)];
+        let locals = vec![local_entry("", "ref-retained", RetainedPrivateMaterial)];
+        let relays = vec![record("event-retained", "ref-retained", &["relay"])];
         let merged = merge_key_package_inventory(locals, relays);
         let retained = merged
             .iter()
             .find(|entry| entry.record.key_package_ref_hex == "ref-retained")
             .expect("retained row remains");
-        assert_eq!(
-            retained.local_state,
-            AccountKeyPackageLocalState::RetainedPrivateMaterial
-        );
+        assert_eq!(retained.local_state, RetainedPrivateMaterial);
         assert!(retained.record.local);
         assert!(retained.record.relay);
         assert_eq!(retained.record.key_package_event_id, "event-retained");
@@ -1053,19 +819,10 @@ mod tests {
 
     #[test]
     fn unsigned_pending_stays_pending_and_does_not_claim_publication() {
-        let pending = entry(
-            "",
-            "ref-pending",
-            true,
-            false,
-            AccountKeyPackageLocalState::PendingReplacement,
-        );
+        let pending = local_entry("", "ref-pending", PendingReplacement);
         let merged = merge_key_package_inventory(vec![pending], Vec::new());
         assert_eq!(merged.len(), 1);
-        assert_eq!(
-            merged[0].local_state,
-            AccountKeyPackageLocalState::PendingReplacement
-        );
+        assert_eq!(merged[0].local_state, PendingReplacement);
         assert!(merged[0].record.local);
         assert!(!merged[0].record.relay);
         assert!(merged[0].record.key_package_event_id.is_empty());

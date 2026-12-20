@@ -152,22 +152,13 @@ impl Marmot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use marmot_account::AccountHome;
-    use marmot_app::MarmotApp;
+    use crate::commands::test_support as support;
 
     /// An account with nothing retained reports zeros and empty pages;
     /// invalid limits and group ids are refused.
     #[tokio::test]
     async fn an_empty_account_reports_nothing_and_inputs_are_checked() {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
+        let (_dir, kit) = support::offline_alice();
         let usage = kit.attachment_storage_usage("alice".into()).await.unwrap();
         assert_eq!(
             (

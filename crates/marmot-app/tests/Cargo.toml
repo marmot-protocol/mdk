@@ -40,13 +40,11 @@ hex.workspace = true
 keyring-core.workspace = true
 marmot-account.workspace = true
 marmot-forensics.workspace = true
-marmot-observability = { workspace = true, features = ["test-support"] }
 marmot-session = { workspace = true, features = ["test-support"] }
-media-store = { workspace = true, features = ["catalog-conformance", "test-support"] }
 nostr.workspace = true
 nostr-directory = { workspace = true, features = ["test-support"] }
 nostr-memory.workspace = true
-nostr-sdk.workspace = true
+nostr-sdk = { workspace = true, features = ["local-relay"] }
 opentelemetry-proto.workspace = true
 prost.workspace = true
 rusqlite.workspace = true
@@ -57,7 +55,6 @@ storage-sqlite = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "net", "io-util", "test-util"] }
 tokio-tungstenite.workspace = true
-transport-nostr = { workspace = true, features = ["test-support"] }
 transport-nostr-adapter = { workspace = true, features = ["sdk"] }
 transport-nostr-peeler.workspace = true
 url.workspace = true

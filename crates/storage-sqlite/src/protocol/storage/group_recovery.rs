@@ -7,7 +7,7 @@ use cgka_traits::group_recovery::GroupRecoveryMessage;
 use cgka_traits::storage::{StorageError, StorageResult};
 use cgka_traits::transport::TransportMessage;
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 /// Maximum retained coordinator jobs in one account-device database.
@@ -118,6 +118,21 @@ fn decode(bytes: &[u8]) -> StorageResult<GroupRecoveryRecord> {
     Ok(stored.record)
 }
 
+fn read_recovery(
+    conn: &rusqlite::Connection,
+    group_id: &GroupId,
+    role: GroupRecoveryRole,
+    request_id: &[u8; 32],
+) -> StorageResult<Option<GroupRecoveryRecord>> {
+    super::read_record(
+        conn,
+        "SELECT record FROM cgka_group_rejoin
+             WHERE group_id = ?1 AND role = ?2 AND request_id = ?3",
+        params![group_id.as_slice(), role.as_sql(), request_id.as_slice()],
+        decode,
+    )
+}
+
 impl SqliteAccountStorage {
     /// Insert or replace one recovery job atomically with capacity admission.
     ///
@@ -138,21 +153,12 @@ impl SqliteAccountStorage {
         let bytes = serialize(&StoredRecoveryRef { version: 1, record })?;
         self.connection.with_transaction(|| {
             let connection = self.lock()?;
-            let existing: Option<Vec<u8>> = connection
-                .query_row_cached(
-                    "SELECT record FROM cgka_group_rejoin
-                 WHERE group_id = ?1 AND role = ?2 AND request_id = ?3",
-                    params![
-                        record.group_id.as_slice(),
-                        record.role.as_sql(),
-                        record.request_id.as_slice()
-                    ],
-                    |row| row.get(0),
-                )
-                .optional()
-                .storage()?;
-            if let Some(existing) = existing {
-                let existing = decode(&existing)?;
+            if let Some(existing) = read_recovery(
+                &connection,
+                &record.group_id,
+                record.role,
+                &record.request_id,
+            )? {
                 if existing.peer != record.peer
                     || (record.role == GroupRecoveryRole::Recipient
                         && existing.local_state_token != record.local_state_token)
@@ -218,17 +224,7 @@ impl SqliteAccountStorage {
         role: GroupRecoveryRole,
         request_id: &[u8; 32],
     ) -> StorageResult<Option<GroupRecoveryRecord>> {
-        self.lock()?
-            .query_row_cached(
-                "SELECT record FROM cgka_group_rejoin
-             WHERE group_id = ?1 AND role = ?2 AND request_id = ?3",
-                params![group_id.as_slice(), role.as_sql(), request_id.as_slice()],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()
-            .storage()?
-            .map(|bytes| decode(&bytes))
-            .transpose()
+        read_recovery(&*self.lock()?, group_id, role, request_id)
     }
 
     /// List retained jobs deterministically, without expiring or rescheduling them.
@@ -320,7 +316,7 @@ mod tests {
     fn group_recovery_reopen() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("recovery.sqlite");
-        let key = SqlCipherKey::new("group recovery persistence test key").unwrap();
+        let key = SqlCipherKey::raw([0x81; 32]);
         let mut expected = record(1, 1, GroupRecoveryRole::Recipient);
         let source = GroupRecoverySource {
             epoch: EpochId(23),
@@ -546,7 +542,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("concurrent-recovery.sqlite");
-        let key = SqlCipherKey::new("concurrent group recovery test key").unwrap();
+        let key = SqlCipherKey::raw([0x82; 32]);
         let first = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         let second = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         first.put_group(&sample_group(gid(1), 0, 0)).unwrap();

@@ -346,12 +346,24 @@ fn fcm_token_encryption_uses_platform_byte_0x02() {
 
 #[test]
 fn push_key_derivation_uses_raw_shared_point_x_coordinate() {
+    let secp = Secp256k1::new();
     let server_secret = SecretKey::from_slice(&[0x11; 32]).unwrap();
+    let server_public = SecpPublicKey::from_secret_key(&secp, &server_secret);
     let peer_secret = SecretKey::from_slice(&[0x22; 32]).unwrap();
-    let peer_public = SecpPublicKey::from_secret_key(&Secp256k1::new(), &peer_secret);
+    let peer_public = SecpPublicKey::from_secret_key(&secp, &peer_secret);
 
     let shared_x = secp256k1_ecdh_x(&peer_public, &server_secret);
+    assert_eq!(
+        hex::encode(shared_x),
+        "77e0510d5042e2f5e9e59c977b81eeed590cf7d20c1c51da451a8eaa9fdc45ff"
+    );
+    assert_eq!(secp256k1_ecdh_x(&server_public, &peer_secret), shared_x);
+
     let raw_x_key = push_encryption_key(&shared_x).unwrap();
+    assert_eq!(
+        hex::encode(raw_x_key),
+        "34110cc8dea4cfa89652aea4868499fc2761a0f672ba5b0f4d81c920f800048e"
+    );
 
     let hashed_shared = SharedSecret::new(&peer_public, &server_secret).secret_bytes();
     let hashed_helper_key = push_encryption_key(&hashed_shared).unwrap();

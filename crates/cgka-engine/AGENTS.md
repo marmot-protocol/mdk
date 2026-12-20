@@ -40,7 +40,7 @@ Each module's top-level rustdoc is the source of truth; this is an index.
 | --- | --- |
 | `engine.rs` | `Engine<S>`, `EngineBuilder`, `CgkaEngine` impl, `drain_events` / `drain_auto_publish` / `drain_auto_proposals` queues, and `SystemMonotonicClock`. Re-exports `SystemWallClock` and `OsEntropy` from `cgka_traits`. |
 | `identity.rs` | Local signer + credential bundle; `member_id_of_processed_message` / `member_id_of_sender` chokepoints |
-| `provider.rs` | Single internal OpenMLS crypto boundary (`EngineCrypto` = `openmls_rust_crypto::RustCrypto`, `new_crypto()`), ad-hoc `OpenMlsProvider` adapter composed from crypto + storage, and `engine_supports_ciphersuite`. Its `MARMOT_CIPHERSUITES` table, named by OpenMLS variant, is the only place that says which suites this build operates and how they rank: `ciphersuite_security_rank` (ReInit upgrades and creator preference), `is_post_quantum_ciphersuite(_id)` (push policy, the account PQ seed, history-delivery budgets) and `known_secondary_ciphersuite_ids` (with `RETIRED_SECONDARY_CIPHERSUITE_IDS`, for derived-slot scans after a codepoint moves) read it; never classify a suite by raw codepoint elsewhere (#4234). Production retains `RustCrypto` (Config A) because `openmls_libcrux_crypto` currently uses non-strict `hacl::ed25519::verify` without weak/small-order public-key or `R` checks. `openmls_libcrux_crypto` remains dev-only for cross-provider PQ KATs; PQ ciphersuites are built by the `pq-ciphersuites-experimental` feature, a default feature since `#3973`; `EngineBuilder` still operates only `[0x0001]` (`[DEFAULT_CIPHERSUITE]`) unless a caller opts in via `EngineBuilder::supported_ciphersuites` (`#3974`), as `MarmotAppConfig::white_noise()` does with `[0x0001, 0x0020]`. |
+| `provider.rs` | Single internal OpenMLS crypto boundary (`EngineCrypto` = `openmls_rust_crypto::RustCrypto`, `new_crypto()`), ad-hoc `OpenMlsProvider` adapter composed from crypto + storage, and `engine_supports_ciphersuite`. Its `MARMOT_CIPHERSUITES` table, named by OpenMLS variant, is the only place that says which suites this build operates and how they rank: `ciphersuite_security_rank` (ReInit upgrades and creator preference), `is_post_quantum_ciphersuite(_id)` (push policy, the account PQ seed, history-delivery budgets) and `known_secondary_ciphersuite_ids` (with `RETIRED_SECONDARY_CIPHERSUITE_IDS`, for derived-slot scans after a codepoint moves) read it; never classify a suite by raw codepoint elsewhere (#4234). Production retains `RustCrypto` (Config A) because `openmls_libcrux_crypto` currently uses non-strict `hacl::ed25519::verify` without weak/small-order public-key or `R` checks. `openmls_libcrux_crypto` remains dev-only for cross-provider PQ KATs; PQ ciphersuites (`0x0020`) are built unconditionally; `EngineBuilder` still operates only `[0x0001]` (`[DEFAULT_CIPHERSUITE]`) unless a caller opts in via `EngineBuilder::supported_ciphersuites` (`#3974`), as `MarmotAppConfig::white_noise()` does with `[0x0001, 0x0020]`. |
 | `feature_registry.rs` | Runtime feature → capability-requirement registry |
 | `capabilities.rs` | `cgka_traits::Capability` ↔ OpenMLS `Capabilities` translation, full-list `effective_leaf_ciphersuites`, and `leaf_node_advertises_ciphersuite` |
 | `capability_manager.rs` | `feature_status`, `upgradeable_capabilities` (read from every current leaf), own-leaf and added-leaf profile checks |
@@ -98,7 +98,7 @@ Each module's top-level rustdoc is the source of truth; this is an index.
 | `conformance_snapshot.rs` | Feature `test-conformance-snapshot` only: privacy-safe canonical-state and aggregate pending-work projections for the simulator. Structural progress counts completed distinct-context attempts; terminal equality excludes device-local authorship metadata. Never feeds protocol selection or production telemetry |
 | `test_crash_hooks.rs` | Feature `test-crash-hooks` only: subprocess pause points selected by `MDK_CGKA_TEST_CRASH_POINT` |
 
-Features (`Cargo.toml`): `pq-ciphersuites-experimental` is a default feature since `#3973`: every build that depends on the engine (bindings, CLI, WASM) operates the `draft-08` `0x0020` suite next to `0x0001`, and `default-features = false` leaves a classical-only engine that no shipped artifact uses. The `marmot-session`, `marmot-app` and simulator features of that name are backwards-compatible forwarding no-ops (their PQ tests run unconditionally); `test-policy-overrides`, `test-crash-hooks`, `test-conformance-snapshot` are test-only and production/app consumers must not enable them. Device-group support has no feature: every build may advertise the adopted roster.
+Features (`Cargo.toml`): `0x0020` post-quantum support is built unconditionally (no feature flag). `test-policy-overrides`, `test-crash-hooks`, `test-conformance-snapshot` are test-only and production/app consumers must not enable them. Device-group support has no feature: every build may advertise the adopted roster.
 
 ## Design deviations
 
@@ -123,7 +123,7 @@ Load-bearing departures from the original plan; each is also documented at its s
    in GroupContext `app_components`, and reads admin/profile state from component bytes.
 6. **Test identities are 32 bytes via `pad32`.** Admin-policy pubkeys MUST be 32-byte x-only secp256k1; the engine
    strict-fails non-32-byte member identities at admin-set time.
-7. **Two-layer addressing.** `StaleReason::NotForThisClient` is engine-layer identity filtering as well as transport
+7. **Two-layer addressing.** `IngestOutcome::Ignored { category: WrongRecipient }` is engine-layer identity filtering as well as transport
    defense.
 8. **Advertise only what the engine implements.** `EngineBuilder::build` refuses a protocol-owned component id outside
    `ADVERTISABLE_PROTOCOL_APP_COMPONENTS`. A component joins that list only once the engine enforces every rule of it,
@@ -748,7 +748,7 @@ Deliberately deferred: **H2** (AAD-binding transport wraps to group_id + epoch) 
 cargo test -p cgka-engine
 cargo test -p cgka-engine --features test-policy-overrides   # suites that install custom policies
 just test-convergence-policy-pin                            # default-build v1 policy pin; never with overrides
-just check-engine-no-default-features                       # classical-only engine build without default features
+just check-engine-no-default-features                       # engine build without optional features (PQ 0x0020 stays enabled)
 ```
 
 For convergence, delivery, branch-selection, group-data, or multi-client changes, also run the simulator's Canary smoke

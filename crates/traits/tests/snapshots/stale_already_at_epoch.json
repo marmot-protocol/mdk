@@ -1,0 +1,10 @@
+{
+  "Stale": {
+    "reason": {
+      "AlreadyAtEpoch": {
+        "current": 2,
+        "msg_epoch": 1
+      }
+    }
+  }
+}

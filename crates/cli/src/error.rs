@@ -49,6 +49,20 @@ pub(crate) enum WnError {
     MissingGroupId,
     #[error("--reply-to must come before the message text; it was read as literal text here")]
     ReplyToAfterMessageText,
+    #[error("--client-token must come before the message text; it was read as literal text here")]
+    ClientTokenAfterMessageText,
+    #[error(
+        "--text-stdin must come before the group and the text; it was read as literal text here"
+    )]
+    TextStdinAfterMessageText,
+    #[error("--text-stdin reads the message text from stdin; remove the text arguments")]
+    TextStdinWithMessageText,
+    #[error("the message sent with this client token was rejected and will not be sent")]
+    SendRejected,
+    #[error(
+        "running wnd does not support --client-token; restart the daemon before sending with a client token"
+    )]
+    DaemonUnsupportedClientToken,
     #[error("custom event kind {0} is reserved for Marmot protocol use")]
     ReservedAppEventKind(u64),
     #[error("invalid --tag value (expected a JSON array of strings): {0}")]
@@ -506,6 +520,38 @@ pub(crate) fn wn_error_json(err: &WnError) -> Value {
                 "reorder": "put --reply-to before the text: wn messages send --group <group> --reply-to <message-id> <text>",
             },
         }),
+        WnError::ClientTokenAfterMessageText => json!({
+            "code": "client_token_after_message_text",
+            "message": err.to_string(),
+            "repair": {
+                "reorder": "put --client-token before the text: wn messages send --group <group> --client-token <token> <text>",
+            },
+        }),
+        WnError::TextStdinAfterMessageText => json!({
+            "code": "text_stdin_after_message_text",
+            "message": err.to_string(),
+            "repair": {
+                "reorder": "put --text-stdin first: wn messages send --text-stdin --group <group> < text",
+            },
+        }),
+        WnError::TextStdinWithMessageText => json!({
+            "code": "text_stdin_with_message_text",
+            "message": err.to_string(),
+        }),
+        WnError::SendRejected => json!({
+            "code": "send_rejected",
+            "message": err.to_string(),
+            "repair": {
+                "action": "send again with a new --client-token",
+            },
+        }),
+        WnError::DaemonUnsupportedClientToken => json!({
+            "code": "daemon_unsupported_client_token",
+            "message": err.to_string(),
+            "repair": {
+                "restart": "wn daemon stop && wn daemon start",
+            },
+        }),
         WnError::EmptyRelayUrl => json!({
             "code": "empty_relay_url",
             "message": err.to_string(),
@@ -872,6 +918,14 @@ fn app_error_json(err: &AppError) -> Value {
             "message": err.to_string(),
             "safe_to_retry": true,
         }),
+        AppError::RelayCheckRunning => json!({
+            "code": "relay_check_running",
+            "message": err.to_string(),
+            "safe_to_retry": true,
+            "repair": {
+                "status": "wn relays health",
+            },
+        }),
         AppError::AccountWorkerResponseTimedOut => json!({
             "code": "account_worker_response_timed_out",
             "message": err.to_string(),
@@ -1183,6 +1237,14 @@ mod tests {
             timed_out["repair"]["action"],
             "refresh authoritative state before retrying"
         );
+    }
+
+    #[test]
+    fn relay_check_running_error_has_typed_code_and_status_guidance() {
+        let running = wn_error_json(&WnError::App(AppError::RelayCheckRunning));
+        assert_eq!(running["code"], "relay_check_running");
+        assert_eq!(running["safe_to_retry"], true);
+        assert_eq!(running["repair"]["status"], "wn relays health");
     }
 
     #[test]

@@ -152,7 +152,5 @@ transport/app-runtime layer.
 
 ## See also
 
-- Deep reference: [`../further-context/target-architecture.md`](../further-context/target-architecture.md)
-- CGKA engine trait specifics: [`../further-context/cgka-engine-design.md`](../further-context/cgka-engine-design.md)
 - Canonicalization contract:
   [`../cgka-engine-canonicalization-contract.md`](../cgka-engine-canonicalization-contract.md)

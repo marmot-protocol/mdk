@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 use crate::node_protocol::{
@@ -20,7 +19,7 @@ use crate::node_protocol::{
     NodeCommandV1, NodeErrorV1, NodeFailureCapsuleV1, NodeObservationV1, NodeRequestV1,
     NodeResponseBodyV1, NodeResponseV1,
 };
-use crate::relay_control::{RELAY_ACTION_PUBLICATION_TIMEOUT, RelayActionEvents};
+use crate::relay_control::RELAY_ACTION_PUBLICATION_TIMEOUT;
 use crate::{
     CompiledScenarioV2, ResolvedScenarioInputV1, ScenarioActionScheduleV2,
     ScenarioInputProvenanceV1, ScenarioRelaySyncModeV2, ScenarioSpec, ScenarioStep,
@@ -129,21 +128,14 @@ pub trait ProcessRelayControl: Send + Sync {
 
 struct LocalProcessRelayControl {
     control: RelayBackend,
-    action_events: Mutex<RelayActionEvents>,
 }
 
 impl LocalProcessRelayControl {
     async fn new() -> Result<(Self, String), ProcessOrchestratorError> {
-        let (control, _proxy, _relay, url) = RelayBackend::start(true)
+        let (control, _proxy, url) = RelayBackend::start()
             .await
             .map_err(|e| ProcessOrchestratorError::new(e.code, e.message))?;
-        Ok((
-            Self {
-                control,
-                action_events: Mutex::new(BTreeMap::new()),
-            },
-            url,
-        ))
+        Ok((Self { control }, url))
     }
 }
 
@@ -178,15 +170,8 @@ impl ProcessRelayControl for LocalProcessRelayControl {
         include_welcomes: bool,
         tokens: &BTreeSet<String>,
     ) -> Result<(), ProcessRelayControlError> {
-        let mut action_events = self.action_events.lock().await;
         self.control
-            .record_action_publication_ids(
-                &mut action_events,
-                action_id,
-                before,
-                include_welcomes,
-                tokens,
-            )
+            .record_action_publication_ids(action_id, before, include_welcomes, tokens)
             .await
             .map(|_| ())
             .map_err(process_relay_control_error_value)
@@ -197,9 +182,8 @@ impl ProcessRelayControl for LocalProcessRelayControl {
         selector: &crate::ScenarioMessageSelectorV2,
         visible: bool,
     ) -> Result<(), ProcessRelayControlError> {
-        let action_events = self.action_events.lock().await;
         self.control
-            .set_action_event_visibility(&action_events, selector, visible)
+            .set_action_event_visibility(selector, visible)
             .await
             .map_err(process_relay_control_error_value)
     }
@@ -967,9 +951,29 @@ impl ProcessOrchestrator {
             failure_capsules: Vec::new(),
             completed: false,
         };
+        let mut observe_maintenance_paused: Option<String> = None;
         for action in &compiled.actions {
             let action_id = action.schedule.action_id.clone();
-            match self.execute_action(action, &mut report, hook).await {
+            let is_observe = is_observe_step(&action.step);
+            let step_result = async {
+                if is_observe && observe_maintenance_paused.is_none() {
+                    // Pause unrelated background account maintenance (e.g.
+                    // jittered post-Welcome KeyPackage replacements or startup
+                    // own-slot directory reads) across consecutive observations
+                    // so terminal checkpoint telemetry compares protocol/app
+                    // settlement cleanly.
+                    self.set_all_maintenance_paused(&action_id, true).await?;
+                    observe_maintenance_paused = Some(action_id.clone());
+                } else if !is_observe
+                    && let Some(paused_action_id) = observe_maintenance_paused.take()
+                {
+                    self.set_all_maintenance_paused(&paused_action_id, false)
+                        .await?;
+                }
+                self.execute_action(action, &mut report, hook).await
+            }
+            .await;
+            match step_result {
                 Ok((participants, status)) => report.actions.push(ProcessActionResultV1 {
                     action_id,
                     action_type: action.schedule.action_type.clone(),
@@ -977,6 +981,11 @@ impl ProcessOrchestrator {
                     status,
                 }),
                 Err((participant, error)) => {
+                    if let Some(paused_action_id) = observe_maintenance_paused.take() {
+                        let _ = self
+                            .set_all_maintenance_paused(&paused_action_id, false)
+                            .await;
+                    }
                     report.actions.push(ProcessActionResultV1 {
                         action_id: action_id.clone(),
                         action_type: action.schedule.action_type.clone(),
@@ -996,6 +1005,16 @@ impl ProcessOrchestrator {
                     return Ok(report);
                 }
             }
+        }
+        if let Some(paused_action_id) = observe_maintenance_paused.take()
+            && let Err((_, error)) = self
+                .set_all_maintenance_paused(&paused_action_id, false)
+                .await
+        {
+            return Err(ProcessOrchestratorError::new(
+                error.code,
+                format!("{} (action {paused_action_id})", error.message),
+            ));
         }
         report.lifecycle = self.lifecycle.clone();
         report.completed = true;
@@ -2668,6 +2687,16 @@ fn action_participant(step: &ScenarioStep) -> Option<String> {
     }
 }
 
+fn is_observe_step(step: &ScenarioStep) -> bool {
+    match step {
+        ScenarioStep::InGroup { action, .. } => is_observe_step(action),
+        ScenarioStep::Observe { .. }
+        | ScenarioStep::ObserveExact { .. }
+        | ScenarioStep::ObserveAdminPolicy { .. } => true,
+        _ => false,
+    }
+}
+
 /// App-process capsules are participant-attributed node evidence. Quiescence
 /// timeouts and relay waits belong to the orchestrator and must not be recorded
 /// as if a named process produced them.
@@ -2850,13 +2879,41 @@ mod tests {
 
     #[test]
     fn process_report_round_trip_preserves_canonical_schedule() {
+        use crate::{ScenarioInputFormatV1, SubjectCapability};
+
         let report = ProcessScenarioReportV1 {
             schema_version: PROCESS_SCENARIO_REPORT_SCHEMA_VERSION.into(),
             scenario_name: "round-trip".into(),
-            input_provenance: None,
-            executed_scenario_ir_sha256: None,
+            input_provenance: Some(ScenarioInputProvenanceV1 {
+                schema_version: "1".into(),
+                format: ScenarioInputFormatV1::CanonicalScenarioIr,
+                source_sha256: "11".repeat(32),
+                canonical_ir_sha256: "22".repeat(32),
+                generated: None,
+            }),
+            executed_scenario_ir_sha256: Some("22".repeat(32)),
             expected_outcomes: Vec::new(),
-            canonical_schedule: Vec::new(),
+            canonical_schedule: vec![
+                ScenarioActionScheduleV2 {
+                    action_id: "create".into(),
+                    source_step_index: 0,
+                    action_type: "create_group".into(),
+                    scenario_group: Some("main".into()),
+                    declared_virtual_time_ms: 0,
+                    required_capabilities: BTreeSet::from([SubjectCapability::GroupMutation]),
+                },
+                ScenarioActionScheduleV2 {
+                    action_id: "send".into(),
+                    source_step_index: 2,
+                    action_type: "send_application".into(),
+                    scenario_group: None,
+                    declared_virtual_time_ms: 1_500,
+                    required_capabilities: BTreeSet::from([
+                        SubjectCapability::ApplicationMessaging,
+                        SubjectCapability::VirtualTime,
+                    ]),
+                },
+            ],
             actions: Vec::new(),
             observations: Vec::new(),
             assertion_observations: Vec::new(),
@@ -2864,13 +2921,41 @@ mod tests {
             failure_capsules: Vec::new(),
             completed: true,
         };
-        assert_eq!(
-            serde_json::from_slice::<ProcessScenarioReportV1>(
-                &serde_json::to_vec(&report).unwrap()
-            )
-            .unwrap(),
-            report
-        );
+
+        let encoded = serde_json::to_vec(&report).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        let schedule = json["canonical_schedule"].as_array().unwrap();
+        assert_eq!(schedule.len(), 2);
+        assert_eq!(schedule[0]["action_id"], "create");
+        assert_eq!(schedule[0]["scenario_group"], "main");
+        assert_eq!(schedule[1]["action_id"], "send");
+        assert_eq!(schedule[1]["declared_virtual_time_ms"], 1_500);
+        assert!(schedule[1].get("scenario_group").is_none());
+        assert!(json.get("expected_outcomes").is_none());
+        assert!(json.get("assertion_observations").is_none());
+
+        let decoded: ProcessScenarioReportV1 = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, report);
+
+        // Minimal report without optional skip_serializing_if keys defaults cleanly.
+        let minimal_json = serde_json::json!({
+            "schema_version": PROCESS_SCENARIO_REPORT_SCHEMA_VERSION,
+            "scenario_name": "minimal",
+            "canonical_schedule": [],
+            "actions": [],
+            "observations": [],
+            "lifecycle": [],
+            "failure_capsules": [],
+            "completed": true
+        });
+        let minimal: ProcessScenarioReportV1 = serde_json::from_value(minimal_json).unwrap();
+        assert!(minimal.input_provenance.is_none());
+        assert!(minimal.executed_scenario_ir_sha256.is_none());
+        assert!(minimal.expected_outcomes.is_empty());
+        assert!(minimal.assertion_observations.is_empty());
+        let minimal_encoded = serde_json::to_value(&minimal).unwrap();
+        assert!(minimal_encoded.get("input_provenance").is_none());
+        assert!(minimal_encoded.get("executed_scenario_ir_sha256").is_none());
     }
 
     #[test]

@@ -33,7 +33,7 @@ use cgka_traits::engine::{
 };
 use cgka_traits::error::EngineError;
 use cgka_traits::group::{
-    Group, GroupReInitLineage, GroupReInitLineageEdge, Member, ProtocolProfile,
+    Group, GroupReInitLineage, GroupReInitLineageEdge, Member, ProtocolProfile, ReInitTombstone,
 };
 use cgka_traits::maintenance::{
     GroupMaintenanceState, KeyPackageLifecycleState, MaintenanceObligation, MaintenancePhase,
@@ -53,9 +53,10 @@ use cgka_traits::welcome::{DeferredReInitWelcome, PendingWelcome};
 use marmot_forensics::AuditEventKind;
 use openmls::group::{MlsGroup, MlsGroupCreateConfig, ReInitInfo, StagedWelcome};
 use openmls::messages::proposals::{AppDataUpdateProposal, Proposal};
+use openmls::prelude::hash_ref::KeyPackageRef;
 use openmls::prelude::{
     BasicCredential, CreationFromExternalError, Extension, Extensions, KeyPackageBundle,
-    MlsMessageBodyIn, MlsMessageIn, RatchetTreeIn, ResumptionPskUsage, WelcomeError,
+    MlsMessageBodyIn, MlsMessageIn, RatchetTreeIn, ResumptionPskUsage, Welcome, WelcomeError,
 };
 use openmls_traits::OpenMlsProvider as _;
 use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
@@ -397,15 +398,34 @@ pub(crate) struct ChosenGroup {
     pub(crate) welcome_deliver_until: Option<Timestamp>,
 }
 
-struct WelcomeRouteAuthInput<'a> {
-    welcome_id: &'a MessageId,
-    welcome_ciphersuite: Ciphersuite,
+#[derive(Clone, Copy)]
+struct WelcomeClaims<'a> {
+    bytes: &'a [u8],
+    created_at: Option<Timestamp>,
     key_package_claim: Option<&'a MessageId>,
     key_package_ref_claim: Option<&'a [u8]>,
     pq_welcome: Option<&'a cgka_traits::ingest::PqWelcomeProvenance>,
+    ratchet_tree_reference: Option<&'a RatchetTreeReference>,
     welcome_digest: [u8; 32],
-    matched_key_package_ref: Option<Vec<u8>>,
-    route: &'a WelcomeRoute,
+    welcome_ciphersuite: Ciphersuite,
+}
+
+impl WelcomeClaims<'_> {
+    fn reset_time<S: StorageProvider>(
+        &self,
+        storage: &S,
+        consumed: &[u8],
+    ) -> Result<Option<Timestamp>, EngineError> {
+        // A PQ delivery's rumor timestamp is randomized. Only the local wrap key's
+        // creation time can date it for reset and history, not for ReInit or UI.
+        if self.pq_welcome.is_some() {
+            Ok(storage
+                .welcome_wrap_key(consumed)?
+                .map(|key| key.created_at))
+        } else {
+            Ok(self.created_at)
+        }
+    }
 }
 
 struct AuthorizedWelcomeRoute {
@@ -554,6 +574,15 @@ struct FoundingCapabilitySetup {
     ordinary_member_count: usize,
 }
 
+struct StagedFounding<S: StorageProvider> {
+    mls_group: MlsGroup,
+    group_id: GroupId,
+    split_welcome: Option<crate::welcome_split::SplitWelcome>,
+    new_group_guard: NewGroupCleanupGuard<S>,
+    siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+    sibling_plan: Option<crate::own_account_devices::SiblingWelcomePlan>,
+}
+
 enum DryFoundingMeasureExit {
     Measured(FoundingInlineMeasurement),
     Storage(StorageError),
@@ -567,6 +596,51 @@ impl From<StorageError> for DryFoundingMeasureExit {
 }
 
 impl<S: StorageProvider> Engine<S> {
+    fn founding_key_package(
+        &self,
+        kp: &KeyPackage,
+        ciphersuite: Ciphersuite,
+        required_caps: &GroupCapabilities,
+        required_role_caps: &GroupCapabilities,
+        mandatory_components: &AppComponentSet,
+    ) -> Result<(openmls::prelude::KeyPackage, GroupCapabilities), EngineError> {
+        let parsed = self.parse_key_package(kp)?;
+        if parsed.ciphersuite() != ciphersuite {
+            return Err(EngineError::UnsupportedCiphersuite {
+                got: u16::from(parsed.ciphersuite()),
+                required: u16::from(ciphersuite),
+            });
+        }
+        if kp.protocol_profile != self.new_protocol_profile {
+            return Err(EngineError::InvalidAccountIdentityProof(format!(
+                "cannot create a {:?} group from a {:?} KeyPackage",
+                self.new_protocol_profile, kp.protocol_profile
+            )));
+        }
+        let had = capabilities_of_key_package(&parsed);
+        for required in [required_caps, required_role_caps] {
+            if !required.missing_from(&had).is_empty() {
+                return Err(EngineError::MissingRequiredCapabilities {
+                    required: Box::new(required.clone()),
+                    had: Box::new(had),
+                });
+            }
+        }
+        if !mandatory_components
+            .missing_from(&had.app_components)
+            .is_empty()
+        {
+            return Err(EngineError::MissingRequiredCapabilities {
+                required: Box::new(GroupCapabilities {
+                    app_components: mandatory_components.clone(),
+                    ..GroupCapabilities::default()
+                }),
+                had: Box::new(had),
+            });
+        }
+        Ok((parsed, had))
+    }
+
     fn build_founding_capability_setup(
         &self,
         req: &CreateGroupRequest,
@@ -635,44 +709,13 @@ impl<S: StorageProvider> Engine<S> {
         let mut all_carry_v2 = self_proofs.v2;
         let mut all_carry_v3 = self_proofs.v3;
         for kp in &req.members {
-            let parsed = self.parse_key_package(kp)?;
-            if parsed.ciphersuite() != ciphersuite {
-                return Err(EngineError::UnsupportedCiphersuite {
-                    got: u16::from(parsed.ciphersuite()),
-                    required: u16::from(ciphersuite),
-                });
-            }
-            if kp.protocol_profile != self.new_protocol_profile {
-                return Err(EngineError::InvalidAccountIdentityProof(format!(
-                    "cannot create a {:?} group from a {:?} KeyPackage",
-                    self.new_protocol_profile, kp.protocol_profile
-                )));
-            }
-            let had = capabilities_of_key_package(&parsed);
-            let missing = required_caps.missing_from(&had);
-            if !missing.is_empty() {
-                return Err(EngineError::MissingRequiredCapabilities {
-                    required: Box::new(required_caps),
-                    had: Box::new(had),
-                });
-            }
-            let role_missing = required_role_caps.missing_from(&had);
-            if !role_missing.is_empty() {
-                return Err(EngineError::MissingRequiredCapabilities {
-                    required: Box::new(required_role_caps),
-                    had: Box::new(had),
-                });
-            }
-            let mandatory_missing = mandatory_components.missing_from(&had.app_components);
-            if !mandatory_missing.is_empty() {
-                return Err(EngineError::MissingRequiredCapabilities {
-                    required: Box::new(GroupCapabilities {
-                        app_components: mandatory_components,
-                        ..GroupCapabilities::default()
-                    }),
-                    had: Box::new(had),
-                });
-            }
+            let (parsed, had) = self.founding_key_package(
+                kp,
+                ciphersuite,
+                &required_caps,
+                &required_role_caps,
+                &mandatory_components,
+            )?;
             if self.new_protocol_profile == ProtocolProfile::Current {
                 let (_, kp_proofs) =
                     crate::account_identity_proof::validate_leaf_account_identity_proof_details(
@@ -932,24 +975,20 @@ impl<S: StorageProvider> Engine<S> {
         crate::identity::validate_credential_identity(self.identity.self_id().as_slice())?;
         let creator_pubkey =
             crate::app_components::admin_pubkey_from_member_id(self.identity.self_id())?;
-        let mut all_account_keys = BTreeSet::new();
-        all_account_keys.insert(creator_pubkey);
 
         let mut founding_req = full_req.clone();
         founding_req.members = founding_members.to_vec();
-        let mut capable_accounts = BTreeSet::new();
-        capable_accounts.insert(creator_pubkey);
+        let mut all_account_keys = BTreeSet::from([creator_pubkey]);
         for kp in founding_members {
             let parsed = self.parse_key_package(kp)?;
             let member_id = member_id_of_key_package(&parsed)?;
             let pk = crate::app_components::admin_pubkey_from_member_id(&member_id)?;
-            capable_accounts.insert(pk);
             all_account_keys.insert(pk);
         }
         founding_req.initial_admins.retain(|admin| {
             crate::identity::validate_credential_identity(admin.as_slice()).is_ok()
                 && crate::app_components::admin_pubkey_from_member_id(admin)
-                    .is_ok_and(|pk| capable_accounts.contains(&pk))
+                    .is_ok_and(|pk| all_account_keys.contains(&pk))
         });
         let setup = self.build_founding_capability_setup(
             &founding_req,
@@ -959,45 +998,13 @@ impl<S: StorageProvider> Engine<S> {
             None,
         )?;
         for kp in legacy_members {
-            let parsed = self.parse_key_package(kp)?;
-            if parsed.ciphersuite() != ciphersuite {
-                return Err(EngineError::UnsupportedCiphersuite {
-                    got: u16::from(parsed.ciphersuite()),
-                    required: u16::from(ciphersuite),
-                });
-            }
-            if kp.protocol_profile != self.new_protocol_profile {
-                return Err(EngineError::InvalidAccountIdentityProof(format!(
-                    "cannot create a {:?} group from a {:?} KeyPackage",
-                    self.new_protocol_profile, kp.protocol_profile
-                )));
-            }
-            let had = capabilities_of_key_package(&parsed);
-            if !setup.required_caps.missing_from(&had).is_empty() {
-                return Err(EngineError::MissingRequiredCapabilities {
-                    required: Box::new(setup.required_caps),
-                    had: Box::new(had),
-                });
-            }
-            if !setup.required_role_caps.missing_from(&had).is_empty() {
-                return Err(EngineError::MissingRequiredCapabilities {
-                    required: Box::new(setup.required_role_caps),
-                    had: Box::new(had),
-                });
-            }
-            if !setup
-                .mandatory_components
-                .missing_from(&had.app_components)
-                .is_empty()
-            {
-                return Err(EngineError::MissingRequiredCapabilities {
-                    required: Box::new(GroupCapabilities {
-                        app_components: setup.mandatory_components,
-                        ..GroupCapabilities::default()
-                    }),
-                    had: Box::new(had),
-                });
-            }
+            let (parsed, _) = self.founding_key_package(
+                kp,
+                ciphersuite,
+                &setup.required_caps,
+                &setup.required_role_caps,
+                &setup.mandatory_components,
+            )?;
             let member_id = member_id_of_key_package(&parsed)?;
             let pk = crate::app_components::admin_pubkey_from_member_id(&member_id)?;
             all_account_keys.insert(pk);
@@ -1073,44 +1080,36 @@ impl<S: StorageProvider> Engine<S> {
             chosen.as_ref(),
         )?;
 
-        let (mls_group, group_id, split_welcome, new_group_guard, siblings, sibling_plan) =
-            if chosen.is_some() {
-                let mls_group = self.storage.with_transaction(|storage| {
-                    self.create_initial_mls_group(storage, &setup, ciphersuite, chosen.as_ref())
-                })?;
-                self.stage_founding_add(
-                    self.storage.as_ref(),
-                    mls_group,
-                    &mut setup,
-                    ciphersuite,
-                    true,
-                )?
-            } else {
-                self.storage.with_transaction(|storage| {
-                    let mls_group =
-                        self.create_initial_mls_group(storage, &setup, ciphersuite, None)?;
-                    self.stage_founding_add(storage, mls_group, &mut setup, ciphersuite, true)
-                })?
-            };
-
-        self.finish_do_create_group(
-            req,
-            setup,
-            mls_group,
-            group_id,
-            split_welcome,
-            new_group_guard,
-            siblings,
-            sibling_plan,
-            chosen,
-            welcome_check,
-        )
+        let staged = self.stage_founding_group(&mut setup, ciphersuite, chosen.as_ref(), true)?;
+        self.finish_do_create_group(req, setup, staged, chosen, welcome_check)
     }
 
-    #[expect(
-        clippy::type_complexity,
-        reason = "returns all staged founding group artifacts prior to commit or dry measurement rollback"
-    )]
+    fn stage_founding_group(
+        &self,
+        setup: &mut FoundingCapabilitySetup,
+        ciphersuite: Ciphersuite,
+        chosen: Option<&ChosenGroup>,
+        include_ratchet_tree: bool,
+    ) -> Result<StagedFounding<S>, EngineError> {
+        if chosen.is_some() {
+            let group = self.storage.with_transaction(|storage| {
+                self.create_initial_mls_group(storage, setup, ciphersuite, chosen)
+            })?;
+            self.stage_founding_add(
+                self.storage.as_ref(),
+                group,
+                setup,
+                ciphersuite,
+                include_ratchet_tree,
+            )
+        } else {
+            self.storage.with_transaction(|storage| {
+                let group = self.create_initial_mls_group(storage, setup, ciphersuite, None)?;
+                self.stage_founding_add(storage, group, setup, ciphersuite, include_ratchet_tree)
+            })
+        }
+    }
+
     fn stage_founding_add(
         &self,
         storage: &S,
@@ -1118,17 +1117,7 @@ impl<S: StorageProvider> Engine<S> {
         setup: &mut FoundingCapabilitySetup,
         ciphersuite: Ciphersuite,
         include_ratchet_tree: bool,
-    ) -> Result<
-        (
-            MlsGroup,
-            GroupId,
-            Option<crate::welcome_split::SplitWelcome>,
-            NewGroupCleanupGuard<S>,
-            Vec<cgka_traits::engine::SiblingKeyPackage>,
-            Option<crate::own_account_devices::SiblingWelcomePlan>,
-        ),
-        EngineError,
-    > {
+    ) -> Result<StagedFounding<S>, EngineError> {
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
         let group_id = GroupId::new(mls_group.group_id().as_slice().to_vec());
         let new_group_guard = NewGroupCleanupGuard::arm(
@@ -1271,14 +1260,14 @@ impl<S: StorageProvider> Engine<S> {
                 &welcome_out,
             )?)
         };
-        Ok((
+        Ok(StagedFounding {
             mls_group,
             group_id,
             split_welcome,
             new_group_guard,
             siblings,
             sibling_plan,
-        ))
+        })
     }
 
     fn build_founding_group_record(
@@ -1568,23 +1557,32 @@ impl<S: StorageProvider> Engine<S> {
         Ok((group_id, SendResult::FoundingGroupCreated { welcomes }))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "finalizes founding group creation across both legacy and current protocol profiles"
-    )]
+    fn founding_generation(&self, group: &MlsGroup) -> Result<[u8; 32], EngineError> {
+        match group.pending_commit() {
+            Some(staged) => crate::invitation_admission::invitation_generation(
+                self.identity.self_id(),
+                staged.group_context(),
+            ),
+            None => self.local_invitation_generation(group),
+        }
+    }
+
     fn finish_do_create_group(
         &mut self,
         req: CreateGroupRequest,
         setup: FoundingCapabilitySetup,
-        mls_group: MlsGroup,
-        group_id: GroupId,
-        split_welcome: Option<crate::welcome_split::SplitWelcome>,
-        mut new_group_guard: NewGroupCleanupGuard<S>,
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
-        mut sibling_plan: Option<crate::own_account_devices::SiblingWelcomePlan>,
+        staged: StagedFounding<S>,
         chosen: Option<ChosenGroup>,
         welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
     ) -> Result<(GroupId, SendResult), EngineError> {
+        let StagedFounding {
+            mls_group,
+            group_id,
+            split_welcome,
+            mut new_group_guard,
+            siblings,
+            mut sibling_plan,
+        } = staged;
         let group_record = self.build_founding_group_record(&req, &setup, &mls_group, &group_id)?;
         let welcomes = Self::build_founding_welcomes(
             &mls_group,
@@ -1602,13 +1600,7 @@ impl<S: StorageProvider> Engine<S> {
             });
         }
 
-        let founding_generation = match mls_group.pending_commit() {
-            Some(staged) => crate::invitation_admission::invitation_generation(
-                self.identity.self_id(),
-                staged.group_context(),
-            )?,
-            None => self.local_invitation_generation(&mls_group)?,
-        };
+        let founding_generation = self.founding_generation(&mls_group)?;
         if let Some(plan) = sibling_plan.as_mut() {
             plan.invitation_generation = Some(founding_generation);
         }
@@ -1748,14 +1740,14 @@ impl<S: StorageProvider> Engine<S> {
                     let mls_group = self
                         .create_initial_mls_group(storage, &setup, ciphersuite, None)
                         .map_err(DryFoundingMeasureExit::Engine)?;
-                    let (
+                    let StagedFounding {
                         mut mls_group,
                         group_id,
                         split_welcome,
                         mut new_group_guard,
-                        selected_siblings,
+                        siblings: selected_siblings,
                         mut sibling_plan,
-                    ) = self
+                    } = self
                         .stage_founding_add(storage, mls_group, &mut setup, ciphersuite, true)
                         .map_err(DryFoundingMeasureExit::Engine)?;
                     new_group_guard.disarm();
@@ -1769,16 +1761,9 @@ impl<S: StorageProvider> Engine<S> {
                     .map_err(DryFoundingMeasureExit::Engine)?;
                     let mut max_sibling_welcome_bytes = 0usize;
                     if let (Some(plan), Some(split)) = (&mut sibling_plan, &split_welcome) {
-                        let founding_generation = match mls_group.pending_commit() {
-                            Some(staged) => crate::invitation_admission::invitation_generation(
-                                self.identity.self_id(),
-                                staged.group_context(),
-                            )
-                            .map_err(DryFoundingMeasureExit::Engine)?,
-                            None => self
-                                .local_invitation_generation(&mls_group)
-                                .map_err(DryFoundingMeasureExit::Engine)?,
-                        };
+                        let founding_generation = self
+                            .founding_generation(&mls_group)
+                            .map_err(DryFoundingMeasureExit::Engine)?;
                         plan.invitation_generation = Some(founding_generation);
                         let built_siblings =
                             crate::own_account_devices::build_sibling_welcomes_with_ref(
@@ -1796,14 +1781,12 @@ impl<S: StorageProvider> Engine<S> {
                             .max()
                             .unwrap_or(0);
                     }
-                    let all_ordinary_support_ratchet_tree_ref = setup.parsed_kps
-                [..setup.ordinary_member_count]
-                .iter()
-                .all(crate::ratchet_tree_custody::mls_key_package_supports_ratchet_tree_reference);
-                    let all_added_support_ratchet_tree_ref = setup
-                .parsed_kps
-                .iter()
-                .all(crate::ratchet_tree_custody::mls_key_package_supports_ratchet_tree_reference);
+                    let (ordinary, siblings) =
+                        setup.parsed_kps.split_at(setup.ordinary_member_count);
+                    use crate::ratchet_tree_custody::mls_key_package_supports_ratchet_tree_reference as supports;
+                    let all_ordinary_support_ratchet_tree_ref = ordinary.iter().all(supports);
+                    let all_added_support_ratchet_tree_ref =
+                        all_ordinary_support_ratchet_tree_ref && siblings.iter().all(supports);
                     let selected_sibling_slots = selected_siblings
                         .iter()
                         .map(|sibling| sibling.slot)
@@ -1880,31 +1863,14 @@ impl<S: StorageProvider> Engine<S> {
             siblings,
             chosen.as_ref(),
         )?;
-        let (
+        let StagedFounding {
             mls_group,
             group_id,
-            split_welcome_opt,
+            split_welcome: split_welcome_opt,
             new_group_guard,
-            selected_siblings,
+            siblings: selected_siblings,
             mut sibling_plan,
-        ) = if chosen.is_some() {
-            let mls_group = self.storage.with_transaction(|storage| {
-                self.create_initial_mls_group(storage, &setup, ciphersuite, chosen.as_ref())
-            })?;
-            self.stage_founding_add(
-                self.storage.as_ref(),
-                mls_group,
-                &mut setup,
-                ciphersuite,
-                false,
-            )?
-        } else {
-            self.storage.with_transaction(|storage| {
-                let mls_group =
-                    self.create_initial_mls_group(storage, &setup, ciphersuite, None)?;
-                self.stage_founding_add(storage, mls_group, &mut setup, ciphersuite, false)
-            })?
-        };
+        } = self.stage_founding_group(&mut setup, ciphersuite, chosen.as_ref(), false)?;
         let split_welcome = split_welcome_opt.ok_or_else(|| {
             EngineError::Backend("external founding create produced no Welcome".into())
         })?;
@@ -2573,28 +2539,114 @@ impl<S: StorageProvider> Engine<S> {
         )
     }
 
+    fn parse_welcome<'a>(
+        &self,
+        peeled: &'a cgka_traits::ingest::PeeledMessage,
+        for_tree_fetch: bool,
+    ) -> Result<(Welcome, WelcomeClaims<'a>), EngineError> {
+        let cgka_traits::ingest::PeeledContent::Welcome {
+            bytes: welcome_bytes,
+            created_at,
+            key_package_event_id,
+            key_package_ref,
+            ratchet_tree_reference,
+            pq_welcome,
+        } = &peeled.content
+        else {
+            return Err(EngineError::Peeler(
+                cgka_traits::error::PeelerError::Malformed(
+                    "peeled content was not a Welcome".into(),
+                ),
+            ));
+        };
+        if (key_package_event_id.is_some() && key_package_ref.is_some())
+            || (pq_welcome.is_some()
+                && (key_package_event_id.is_some() || key_package_ref.is_some()))
+        {
+            return Err(EngineError::InvalidWelcome);
+        }
+        if for_tree_fetch
+            && ratchet_tree_reference
+                .as_ref()
+                .is_none_or(|r| r.validate().is_err())
+        {
+            return Err(EngineError::InvalidWelcome);
+        }
+        let msg_in = MlsMessageIn::tls_deserialize_exact(welcome_bytes)
+            .map_err(|e| EngineError::Serialize(format!("welcome deserialize: {e:?}")))?;
+        let welcome = match msg_in.extract() {
+            MlsMessageBodyIn::Welcome(w) => w,
+            _ => {
+                return Err(EngineError::Serialize(
+                    "MLS message did not carry a Welcome".into(),
+                ));
+            }
+        };
+        let welcome_ciphersuite = welcome.ciphersuite();
+        self.ensure_ciphersuite_supported(welcome_ciphersuite)?;
+        // Rule R11: external-tree Welcomes must carry exactly one secret entry.
+        if let Some(reference) = ratchet_tree_reference
+            && ((!for_tree_fetch && reference.validate().is_err()) || welcome.secrets().len() != 1)
+        {
+            return Err(EngineError::InvalidWelcome);
+        }
+        Ok((
+            welcome,
+            WelcomeClaims {
+                bytes: welcome_bytes,
+                created_at: *created_at,
+                key_package_claim: key_package_event_id.as_ref(),
+                key_package_ref_claim: key_package_ref.as_deref(),
+                pq_welcome: pq_welcome.as_ref(),
+                ratchet_tree_reference: ratchet_tree_reference.as_ref(),
+                welcome_digest: Sha256::digest(welcome_bytes).into(),
+                welcome_ciphersuite,
+            },
+        ))
+    }
+
+    fn first_held_key_package(
+        storage: &S,
+        welcome: &Welcome,
+    ) -> Result<Option<(KeyPackageRef, KeyPackageBundle)>, EngineError> {
+        // Match in the same order OpenMLS uses: the first Welcome
+        // KeyPackageRef for which this account-device has a private
+        // bundle. Transport tags are deliberately outside this
+        // selection; the delivery's KeyPackage claim only decides
+        // below whether it is addressed to this device. Point-query
+        // per candidate ref — the same lookup
+        // `ProcessedWelcome::new_from_welcome` performs internally —
+        // rather than enumerating, JSON-decoding, and re-hashing
+        // every stored bundle on each join.
+        for secret in welcome.secrets() {
+            let reference = secret.new_member();
+            if let Some(bundle) =
+                OpenMlsStorageProvider::key_package(storage.mls_storage(), &reference).map_err(
+                    |error| EngineError::Backend(format!("key_package lookup: {error:?}")),
+                )?
+            {
+                return Ok(Some((reference, bundle)));
+            }
+        }
+        Ok(None)
+    }
+
     fn authorize_welcome_key_package_and_route(
         &self,
         storage: &S,
-        input: WelcomeRouteAuthInput<'_>,
+        welcome_id: &MessageId,
+        claims: &WelcomeClaims<'_>,
+        matched_key_package_ref: Option<Vec<u8>>,
+        route: &WelcomeRoute,
     ) -> Result<AuthorizedWelcomeRoute, EngineError> {
-        let WelcomeRouteAuthInput {
-            welcome_id,
+        let WelcomeClaims {
             welcome_ciphersuite,
             key_package_claim,
             key_package_ref_claim,
             pq_welcome,
             welcome_digest,
-            matched_key_package_ref,
-            route,
-        } = input;
-        if key_package_claim.is_some() && key_package_ref_claim.is_some() {
-            return Err(EngineError::InvalidWelcome);
-        }
-        if pq_welcome.is_some() && (key_package_claim.is_some() || key_package_ref_claim.is_some())
-        {
-            return Err(EngineError::InvalidWelcome);
-        }
+            ..
+        } = *claims;
         if pq_welcome.is_some() && !matches!(route, WelcomeRoute::Delivery) {
             return Err(EngineError::InvalidWelcome);
         }
@@ -2916,6 +2968,72 @@ impl<S: StorageProvider> Engine<S> {
         Ok(accepted_device_group)
     }
 
+    fn reinit_predecessor(
+        &self,
+        storage: &S,
+        offer: &cgka_traits::storage::IssuedPrivateKeyPackage,
+        psk_old_group_id: &GroupId,
+        psk_old_epoch: EpochId,
+        welcome_digest: [u8; 32],
+    ) -> Result<(ReInitTombstone, ReInitInfo), EngineError> {
+        if !matches!(
+            &offer.kind,
+            PrivateKeyPackageKind::ReInitOffer { old_group_id, .. } if old_group_id == psk_old_group_id
+        ) {
+            return Err(EngineError::ReInitPredecessorMismatch);
+        }
+        let old_group = match self.live_group_record_in(storage, psk_old_group_id) {
+            Ok(group) => group,
+            Err(EngineError::Storage(StorageError::NotFound)) => {
+                return Err(EngineError::ReInitPredecessorMismatch);
+            }
+            Err(err) => return Err(err),
+        };
+        if old_group.disbanded.is_some() || old_group.unrecoverable {
+            return Err(EngineError::ReInitPredecessorMismatch);
+        }
+
+        let Some(tombstone) = old_group.reinitialized else {
+            let old_state = self.epoch_manager.state(psk_old_group_id);
+            let maintenance_pending = storage
+                .maintenance_storage()
+                .and_then(|m| m.group_maintenance(psk_old_group_id).ok().flatten())
+                .is_some_and(|st| st.reinit_request.is_some() || !st.reinit_candidates.is_empty());
+            let transient_state = maintenance_pending
+                || old_state.is_some_and(|state| {
+                    !state.is_stable()
+                        && !state.is_unrecoverable()
+                        && !state.is_disbanded()
+                        && !state.is_reinitialized()
+                });
+            let reinit_source_epoch = psk_old_epoch.0.saturating_sub(1);
+            let in_horizon = psk_old_epoch.0 > old_group.epoch.0
+                || old_group.epoch.0.saturating_sub(reinit_source_epoch)
+                    <= self.convergence_policy.convergence.max_rewind_commits;
+            return Err(if transient_state || in_horizon {
+                EngineError::ReInitDeferred
+            } else {
+                EngineError::ReInitPredecessorMismatch
+            });
+        };
+        if tombstone
+            .accepted_reinit_welcomes
+            .iter()
+            .any(|w| w.welcome_digest == welcome_digest)
+        {
+            return Err(EngineError::WelcomeAlreadyProcessed);
+        }
+        if tombstone.old_group_epoch != psk_old_epoch || tombstone.resumption_psk_erased {
+            return Err(EngineError::ReInitPredecessorMismatch);
+        }
+        let Some(info_blob) = tombstone.openmls_reinit_info.as_ref() else {
+            return Err(EngineError::ReInitPredecessorMismatch);
+        };
+        let reinit_info: ReInitInfo = serde_json::from_slice(info_blob.as_slice())
+            .map_err(|_| EngineError::ReInitPredecessorMismatch)?;
+        Ok((tombstone, reinit_info))
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "welcome inspection carries decoded welcome metadata, key-package claim, and predecessor expectation"
@@ -2932,23 +3050,13 @@ impl<S: StorageProvider> Engine<S> {
         inspect_at: Timestamp,
     ) -> Result<RatchetTreeFetchInspection, EngineError> {
         // Rule R1: reject deliveries that carry both a reference and an inline tree.
-        if processed
-            .unverified_group_info()
-            .extensions()
-            .ratchet_tree()
-            .is_some()
-        {
+        let info = processed.unverified_group_info();
+        if info.extensions().ratchet_tree().is_some() {
             return Ok(RatchetTreeFetchInspection::Rejected(
                 EngineError::InvalidWelcome,
             ));
         }
-        let group_id = GroupId::new(
-            processed
-                .unverified_group_info()
-                .group_id()
-                .as_slice()
-                .to_vec(),
-        );
+        let group_id = GroupId::new(info.group_id().as_slice().to_vec());
         if let Some(reinit) = &reinit
             && &group_id != reinit.successor
         {
@@ -2956,14 +3064,8 @@ impl<S: StorageProvider> Engine<S> {
                 EngineError::ReInitPredecessorMismatch,
             ));
         }
-        let group_info_app_data = processed
-            .unverified_group_info()
-            .extensions()
-            .app_data_dictionary();
-        let group_context_exts = processed
-            .unverified_group_info()
-            .group_context()
-            .extensions();
+        let group_info_app_data = info.extensions().app_data_dictionary();
+        let group_context_exts = info.group_context().extensions();
         if let Err(error) = self.check_pre_join_reset_and_quarantine(
             storage,
             &group_id,
@@ -3081,18 +3183,12 @@ impl<S: StorageProvider> Engine<S> {
         } else {
             self.check_welcome_delivery(welcome_msg)
         };
-        match delivery_check {
-            Ok(()) => {}
-            Err(EngineError::WelcomeAlreadyProcessed) => {
-                let not_addressed_to_this_device =
-                    self.joined_welcome_names_another_key_package(Some(&content_id), Some(peeled))?;
-                return Ok(RatchetTreeFetchInspection::AlreadyProcessed {
-                    not_addressed_to_this_device,
-                });
-            }
+        let already_processed = match delivery_check {
+            Ok(()) => content_id.is_settled(self.storage.as_ref())?,
+            Err(EngineError::WelcomeAlreadyProcessed) => true,
             Err(error) => return Ok(RatchetTreeFetchInspection::Rejected(error)),
-        }
-        if content_id.is_settled(self.storage.as_ref())? {
+        };
+        if already_processed {
             let not_addressed_to_this_device =
                 self.joined_welcome_names_another_key_package(Some(&content_id), Some(peeled))?;
             return Ok(RatchetTreeFetchInspection::AlreadyProcessed {
@@ -3100,118 +3196,27 @@ impl<S: StorageProvider> Engine<S> {
             });
         }
 
-        let (
-            welcome_bytes,
-            welcome_created_at,
-            key_package_claim,
-            key_package_ref_claim,
-            ratchet_tree_reference,
-            pq_welcome,
-        ) = match &peeled.content {
-            cgka_traits::ingest::PeeledContent::Welcome {
-                bytes,
-                created_at,
-                key_package_event_id,
-                key_package_ref,
-                ratchet_tree_reference,
-                pq_welcome,
-            } => (
-                bytes.as_slice(),
-                *created_at,
-                key_package_event_id.as_ref(),
-                key_package_ref.as_deref(),
-                ratchet_tree_reference.as_ref(),
-                pq_welcome.as_ref(),
-            ),
-            _ => {
-                return Ok(RatchetTreeFetchInspection::Rejected(EngineError::Peeler(
-                    cgka_traits::error::PeelerError::Malformed(
-                        "peeled content was not a Welcome".into(),
-                    ),
-                )));
-            }
+        let (welcome, claims) = match self.parse_welcome(peeled, true) {
+            Ok(parsed) => parsed,
+            Err(error) => return Ok(RatchetTreeFetchInspection::Rejected(error)),
         };
-        if (key_package_claim.is_some() && key_package_ref_claim.is_some())
-            || (pq_welcome.is_some()
-                && (key_package_claim.is_some() || key_package_ref_claim.is_some()))
-        {
-            return Ok(RatchetTreeFetchInspection::Rejected(
-                EngineError::InvalidWelcome,
-            ));
-        }
-        let Some(reference) = ratchet_tree_reference else {
-            return Ok(RatchetTreeFetchInspection::Rejected(
-                EngineError::InvalidWelcome,
-            ));
-        };
-        if reference.validate().is_err() {
-            return Ok(RatchetTreeFetchInspection::Rejected(
-                EngineError::InvalidWelcome,
-            ));
-        }
-
-        let msg_in = match MlsMessageIn::tls_deserialize_exact(welcome_bytes) {
-            Ok(msg) => msg,
-            Err(e) => {
-                return Ok(RatchetTreeFetchInspection::Rejected(
-                    EngineError::Serialize(format!("welcome deserialize: {e:?}")),
-                ));
-            }
-        };
-        let welcome = match msg_in.extract() {
-            MlsMessageBodyIn::Welcome(w) => w,
-            _ => {
-                return Ok(RatchetTreeFetchInspection::Rejected(
-                    EngineError::Serialize("MLS message did not carry a Welcome".into()),
-                ));
-            }
-        };
-        let welcome_ciphersuite = welcome.ciphersuite();
-        if let Err(error) = self.ensure_ciphersuite_supported(welcome_ciphersuite) {
-            return Ok(RatchetTreeFetchInspection::Rejected(error));
-        }
-        // Rule R11: external-tree Welcomes must carry exactly one secret entry.
-        if welcome.secrets().len() != 1 {
-            return Ok(RatchetTreeFetchInspection::Rejected(
-                EngineError::InvalidWelcome,
-            ));
-        }
-
-        let welcome_digest: [u8; 32] = Sha256::digest(welcome_bytes).into();
+        let welcome_ciphersuite = claims.welcome_ciphersuite;
         let join_config = join_config(self.max_past_epochs);
         let inspect_at = self.wall_clock.now();
         self.storage.with_read_snapshot(|storage| {
-            let mut matched: Option<(openmls::prelude::hash_ref::KeyPackageRef, KeyPackageBundle)> =
-                None;
-            for secret in welcome.secrets() {
-                let reference = secret.new_member();
-                let bundle: Option<KeyPackageBundle> =
-                    OpenMlsStorageProvider::key_package(storage.mls_storage(), &reference)
-                        .map_err(|error| {
-                            EngineError::Backend(format!("key_package lookup: {error:?}"))
-                        })?;
-                if let Some(bundle) = bundle {
-                    matched = Some((reference, bundle));
-                    break;
-                }
-            }
-            let first_held = matched.as_ref().map(|(r, _)| r.as_slice().to_vec());
+            let matched = Self::first_held_key_package(storage, &welcome)?;
             let AuthorizedWelcomeRoute {
                 consumed_key_package_ref,
                 sibling_record,
                 reinit_offer_record,
             } = match self.authorize_welcome_key_package_and_route(
                 storage,
-                WelcomeRouteAuthInput {
-                    welcome_id,
-                    welcome_ciphersuite,
-                    key_package_claim,
-                    key_package_ref_claim,
-                    pq_welcome,
-                    welcome_digest,
-                    matched_key_package_ref: first_held,
-                    route: &route,
-                },
+                welcome_id,
+                &claims,
+                matched
+                    .as_ref()
+                    .map(|(reference, _)| reference.as_slice().to_vec()),
+                &route,
             ) {
                 Ok(resolved) => resolved,
                 Err(EngineError::WelcomeAlreadyProcessed) => {
@@ -3222,16 +3227,8 @@ impl<S: StorageProvider> Engine<S> {
                 Err(storage_err @ EngineError::Storage(_)) => return Err(storage_err),
                 Err(error) => return Ok(RatchetTreeFetchInspection::Rejected(error)),
             };
-            // For PQ Welcomes, `reset_cutoff` is checked against the local
-            // wrap key's creation time rather than the randomized NIP-59 rumor
-            // timestamp; transport-level UI/reinit timestamps stay distinct.
-            let reset_cutoff_welcome_time = if pq_welcome.is_some() {
-                storage
-                    .welcome_wrap_key(&consumed_key_package_ref)?
-                    .map(|wrap_key| wrap_key.created_at)
-            } else {
-                welcome_created_at
-            };
+            let reset_cutoff_welcome_time =
+                claims.reset_time(storage, &consumed_key_package_ref)?;
             let Some((matched_ref, matched_bundle)) = matched else {
                 return Ok(RatchetTreeFetchInspection::Rejected(
                     EngineError::MissingWelcomeKeyPackage,
@@ -3263,98 +3260,29 @@ impl<S: StorageProvider> Engine<S> {
                     RatchetTreeFetchInspection::Rejected(EngineError::InvalidWelcome),
                 ),
                 Some(psk) if psk.usage() == ResumptionPskUsage::Reinit => {
-                    if !matches!(route, WelcomeRoute::Delivery) {
-                        return Ok(RatchetTreeFetchInspection::Rejected(
-                            EngineError::ReInitPredecessorMismatch,
-                        ));
-                    }
-                    let Some(offer_record) = &reinit_offer_record else {
-                        return Ok(RatchetTreeFetchInspection::Rejected(
-                            EngineError::ReInitPredecessorMismatch,
-                        ));
-                    };
-                    let PrivateKeyPackageKind::ReInitOffer {
-                        old_group_id: offer_old_gid,
-                        ..
-                    } = &offer_record.kind
-                    else {
+                    let Some(offer) = &reinit_offer_record else {
                         return Ok(RatchetTreeFetchInspection::Rejected(
                             EngineError::ReInitPredecessorMismatch,
                         ));
                     };
                     let psk_old_group_id = GroupId::new(psk.psk_group_id().as_slice().to_vec());
-                    let psk_old_epoch = EpochId(psk.psk_epoch().as_u64());
-                    if offer_old_gid != &psk_old_group_id {
-                        return Ok(RatchetTreeFetchInspection::Rejected(
-                            EngineError::ReInitPredecessorMismatch,
-                        ));
-                    }
-                    let old_group = match self.live_group_record_in(storage, &psk_old_group_id) {
-                        Ok(group) => group,
-                        Err(EngineError::Storage(StorageError::NotFound)) => {
-                            return Ok(RatchetTreeFetchInspection::Rejected(
-                                EngineError::ReInitPredecessorMismatch,
-                            ));
-                        }
-                        Err(err) => return Err(err),
-                    };
-                    if old_group.disbanded.is_some() || old_group.unrecoverable {
-                        return Ok(RatchetTreeFetchInspection::Rejected(
-                            EngineError::ReInitPredecessorMismatch,
-                        ));
-                    }
-                    let Some(tombstone) = old_group.reinitialized.clone() else {
-                        let old_state = self.epoch_manager.state(&psk_old_group_id);
-                        let maintenance_pending = storage
-                            .maintenance_storage()
-                            .and_then(|m| m.group_maintenance(&psk_old_group_id).ok().flatten())
-                            .is_some_and(|st| {
-                                st.reinit_request.is_some() || !st.reinit_candidates.is_empty()
+                    let (tombstone, reinit_info) = match self.reinit_predecessor(
+                        storage,
+                        offer,
+                        &psk_old_group_id,
+                        EpochId(psk.psk_epoch().as_u64()),
+                        claims.welcome_digest,
+                    ) {
+                        Ok(predecessor) => predecessor,
+                        Err(EngineError::WelcomeAlreadyProcessed) => {
+                            return Ok(RatchetTreeFetchInspection::AlreadyProcessed {
+                                not_addressed_to_this_device: false,
                             });
-                        let transient_state = maintenance_pending
-                            || old_state.is_some_and(|state| {
-                                !state.is_stable()
-                                    && !state.is_unrecoverable()
-                                    && !state.is_disbanded()
-                                    && !state.is_reinitialized()
-                            });
-                        let reinit_source_epoch = psk_old_epoch.0.saturating_sub(1);
-                        let in_horizon = psk_old_epoch.0 > old_group.epoch.0
-                            || old_group.epoch.0.saturating_sub(reinit_source_epoch)
-                                <= self.convergence_policy.convergence.max_rewind_commits;
-                        if transient_state || in_horizon {
-                            return Err(EngineError::ReInitDeferred);
                         }
-                        return Ok(RatchetTreeFetchInspection::Rejected(
-                            EngineError::ReInitPredecessorMismatch,
-                        ));
-                    };
-                    if tombstone
-                        .accepted_reinit_welcomes
-                        .iter()
-                        .any(|w| w.welcome_digest == welcome_digest)
-                    {
-                        return Ok(RatchetTreeFetchInspection::AlreadyProcessed {
-                            not_addressed_to_this_device: false,
-                        });
-                    }
-                    if tombstone.old_group_epoch != psk_old_epoch || tombstone.resumption_psk_erased
-                    {
-                        return Ok(RatchetTreeFetchInspection::Rejected(
-                            EngineError::ReInitPredecessorMismatch,
-                        ));
-                    }
-                    let Some(info_blob) = tombstone.openmls_reinit_info.as_ref() else {
-                        return Ok(RatchetTreeFetchInspection::Rejected(
-                            EngineError::ReInitPredecessorMismatch,
-                        ));
-                    };
-                    let Ok(reinit_info) =
-                        serde_json::from_slice::<ReInitInfo>(info_blob.as_slice())
-                    else {
-                        return Ok(RatchetTreeFetchInspection::Rejected(
-                            EngineError::ReInitPredecessorMismatch,
-                        ));
+                        Err(error @ EngineError::ReInitPredecessorMismatch) => {
+                            return Ok(RatchetTreeFetchInspection::Rejected(error));
+                        }
+                        Err(error) => return Err(error),
                     };
                     let join_builder = match pending.build_from_reinit(&temp_provider, reinit_info)
                     {
@@ -3437,63 +3365,17 @@ impl<S: StorageProvider> Engine<S> {
             WelcomeRoute::Delivery => Default::default(),
         };
         let own_account = self.identity.self_id().clone();
-        let (
-            welcome_bytes,
-            welcome_created_at,
+        let (welcome, claims) = self.parse_welcome(peeled, false)?;
+        let WelcomeClaims {
+            bytes: welcome_bytes,
+            created_at: welcome_created_at,
             key_package_claim,
             key_package_ref_claim,
             ratchet_tree_reference,
             pq_welcome,
-        ) = match &peeled.content {
-            cgka_traits::ingest::PeeledContent::Welcome {
-                bytes,
-                created_at,
-                key_package_event_id,
-                key_package_ref,
-                ratchet_tree_reference,
-                pq_welcome,
-            } => (
-                bytes.as_slice(),
-                *created_at,
-                key_package_event_id.as_ref(),
-                key_package_ref.as_deref(),
-                ratchet_tree_reference.as_ref(),
-                pq_welcome.as_ref(),
-            ),
-            _ => {
-                return Err(EngineError::Peeler(
-                    cgka_traits::error::PeelerError::Malformed(
-                        "peeled content was not a Welcome".into(),
-                    ),
-                ));
-            }
-        };
-        if (key_package_claim.is_some() && key_package_ref_claim.is_some())
-            || (pq_welcome.is_some()
-                && (key_package_claim.is_some() || key_package_ref_claim.is_some()))
-        {
-            return Err(EngineError::InvalidWelcome);
-        }
-        let welcome_digest: [u8; 32] = Sha256::digest(welcome_bytes).into();
-
-        // 4. Deserialize.
-        let msg_in = MlsMessageIn::tls_deserialize_exact(welcome_bytes)
-            .map_err(|e| EngineError::Serialize(format!("welcome deserialize: {e:?}")))?;
-        let welcome = match msg_in.extract() {
-            MlsMessageBodyIn::Welcome(w) => w,
-            _ => {
-                return Err(EngineError::Serialize(
-                    "MLS message did not carry a Welcome".into(),
-                ));
-            }
-        };
-        let welcome_ciphersuite = welcome.ciphersuite();
-        self.ensure_ciphersuite_supported(welcome_ciphersuite)?;
-        if let Some(reference) = ratchet_tree_reference
-            && (reference.validate().is_err() || welcome.secrets().len() != 1)
-        {
-            return Err(EngineError::InvalidWelcome);
-        }
+            welcome_digest,
+            ..
+        } = claims;
 
         // 5. Stage + land.
         //
@@ -3516,55 +3398,20 @@ impl<S: StorageProvider> Engine<S> {
         let guard_groups_cache = self.reinit_guard_groups.clone();
         let result = self.storage.with_transaction(|storage| {
             let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
-            // Match in the same order OpenMLS uses: the first Welcome
-            // KeyPackageRef for which this account-device has a private
-            // bundle. Transport tags are deliberately outside this
-            // selection; the delivery's KeyPackage claim only decides
-            // below whether it is addressed to this device. Point-query
-            // per candidate ref — the same lookup
-            // `ProcessedWelcome::new_from_welcome` performs internally —
-            // rather than enumerating, JSON-decoding, and re-hashing
-            // every stored bundle on each join.
-            let mut first_held = None;
-            for secret in welcome.secrets() {
-                let reference = secret.new_member();
-                let bundle: Option<KeyPackageBundle> =
-                    OpenMlsStorageProvider::key_package(provider.storage(), &reference).map_err(
-                        |error| EngineError::Backend(format!("key_package lookup: {error:?}")),
-                    )?;
-                if bundle.is_some() {
-                    first_held = Some(reference.as_slice().to_vec());
-                    break;
-                }
-            }
+            let first_held = Self::first_held_key_package(storage, &welcome)?
+                .map(|(reference, _)| reference.as_slice().to_vec());
             let AuthorizedWelcomeRoute {
                 consumed_key_package_ref,
                 sibling_record,
                 reinit_offer_record,
             } = self.authorize_welcome_key_package_and_route(
                 storage,
-                WelcomeRouteAuthInput {
-                    welcome_id: &welcome_id,
-                    welcome_ciphersuite,
-                    key_package_claim,
-                    key_package_ref_claim,
-                    pq_welcome,
-                    welcome_digest,
-                    matched_key_package_ref: first_held,
-                    route: &route,
-                },
+                &welcome_id,
+                &claims,
+                first_held,
+                &route,
             )?;
-            // `reset_cutoff_welcome_time` anchors the local reset cutoff check
-            // (and conservative lower-bound history floor) to the `wrap_sk`
-            // creation time on `kind 442` Welcomes, while keeping exact
-            // transport timestamps separate for deferred ReInit & UI rows.
-            let reset_cutoff_welcome_time = if pq_welcome.is_some() {
-                storage
-                    .welcome_wrap_key(&consumed_key_package_ref)?
-                    .map(|wrap_key| wrap_key.created_at)
-            } else {
-                welcome_created_at
-            };
+            let reset_cutoff_welcome_time = claims.reset_time(storage, &consumed_key_package_ref)?;
 
             let pending = StagedWelcome::process_resuming_welcome(&provider, &join_config, welcome)
                 .map_err(classify_openmls_reinit_welcome_error)?;
@@ -3582,132 +3429,97 @@ impl<S: StorageProvider> Engine<S> {
                 repaired_unrecoverable: bool,
                 discarded: Option<Group>,
                 confirmation_token: Option<Vec<u8>>,
-                superseded: Vec<(MessageId, EpochId)>,
                 reinit_origin: Option<GroupReInitLineage>,
                 predecessors_to_settle: Vec<GroupId>,
                 is_reinit_epoch1: bool,
                 verified_sibling_reinit_edge: Option<GroupReInitLineageEdge>,
             }
 
+            let mut defer = |old_group_id: GroupId,
+                             psk_epoch: Option<EpochId>,
+                             key_package_not_after| -> Result<_, EngineError> {
+                pending_reinit_deferred = Some(PendingWelcome {
+                    message_id: welcome_id.clone(),
+                    group_id: old_group_id.clone(),
+                    welcome_bytes: serde_json::to_vec(&welcome_msg)
+                        .map_err(|e| EngineError::Serialize(e.to_string()))?,
+                    rejoin: None,
+                    reinit_deferred: Some(DeferredReInitWelcome {
+                        old_group_id,
+                        is_reinit_welcome: psk_epoch.is_some(),
+                        psk_epoch,
+                        key_package_not_after,
+                        unsealed_welcome_bytes: welcome_bytes.to_vec(),
+                        created_at: welcome_created_at,
+                        sender: peeled.sender.clone(),
+                        key_package_event_id: key_package_claim.cloned(),
+                        key_package_ref: key_package_ref_claim.map(|r| r.to_vec()),
+                        ratchet_tree: ratchet_tree.map(|b| b.to_vec()),
+                        pq_welcome: pq_welcome.cloned(),
+                    }),
+                });
+                Err(EngineError::ReInitDeferred)
+            };
+            let target = |processed: &openmls::group::ProcessedWelcome| {
+                let info = processed.unverified_group_info();
+                let inline = info.extensions().ratchet_tree().is_some();
+                if ratchet_tree_reference.is_some() && inline {
+                    return Err(EngineError::InvalidWelcome);
+                }
+                let tree = resolve_welcome_ratchet_tree(inline, ratchet_tree)?;
+                Ok((GroupId::new(info.group_id().as_slice().to_vec()), tree))
+            };
+            let sender = |staged: &StagedWelcome, dated_reset: bool| {
+                let welcome_sender = staged
+                    .welcome_sender()
+                    .map_err(|_| EngineError::InvalidWelcome)?;
+                let welcome_sender_id =
+                    crate::identity::validated_member_id_of_leaf(welcome_sender)?;
+                // A kind 442 Welcome hides its author from the transport,
+                // so the sealer cannot apply the block list; check it here.
+                if pq_welcome.is_some()
+                    && let Some(checker) = &self.welcome_author_block_checker
+                    && checker.is_welcome_author_blocked(&welcome_sender_id)?
+                {
+                    return Err(EngineError::WelcomeAuthorBlocked);
+                }
+                let welcome_sender_key = welcome_sender.signature_key().as_slice().to_vec();
+                if dated_reset
+                    && pq_welcome.is_none()
+                    && peeled.sender.as_ref() != Some(&welcome_sender_id)
+                {
+                    return Err(EngineError::InvalidWelcome);
+                }
+                Ok((welcome_sender_id, welcome_sender_key))
+            };
             let prepared_join = match resumption_psk {
                 Some(psk) if psk.usage() == ResumptionPskUsage::Branch => {
                     return Err(EngineError::InvalidWelcome);
                 }
                 Some(psk) if psk.usage() == ResumptionPskUsage::Reinit => {
-                    if !matches!(route, WelcomeRoute::Delivery) {
-                        return Err(EngineError::ReInitPredecessorMismatch);
-                    }
-                    let Some(offer_record) = &reinit_offer_record else {
-                        return Err(EngineError::ReInitPredecessorMismatch);
-                    };
-                    let PrivateKeyPackageKind::ReInitOffer {
-                        old_group_id: offer_old_gid,
-                        ..
-                    } = &offer_record.kind
-                    else {
-                        return Err(EngineError::ReInitPredecessorMismatch);
-                    };
+                    let offer = reinit_offer_record
+                        .as_ref()
+                        .ok_or(EngineError::ReInitPredecessorMismatch)?;
                     let psk_old_group_id = GroupId::new(psk.psk_group_id().as_slice().to_vec());
                     let psk_old_epoch = EpochId(psk.psk_epoch().as_u64());
-                    if offer_old_gid != &psk_old_group_id {
-                        return Err(EngineError::ReInitPredecessorMismatch);
-                    }
-
-                    let old_group = match self.live_group_record_in(storage, &psk_old_group_id) {
-                        Ok(group) => group,
-                        Err(EngineError::Storage(StorageError::NotFound)) => {
-                            return Err(EngineError::ReInitPredecessorMismatch);
+                    let (tombstone, reinit_info) = match self.reinit_predecessor(
+                        storage,
+                        offer,
+                        &psk_old_group_id,
+                        psk_old_epoch,
+                        welcome_digest,
+                    ) {
+                        Err(EngineError::ReInitDeferred) => {
+                            return defer(psk_old_group_id, Some(psk_old_epoch), offer.not_after);
                         }
-                        Err(err) => return Err(err),
+                        other => other?,
                     };
-                    if old_group.disbanded.is_some() || old_group.unrecoverable {
-                        return Err(EngineError::ReInitPredecessorMismatch);
-                    }
-
-                    let Some(tombstone) = old_group.reinitialized.clone() else {
-                        let old_state = self.epoch_manager.state(&psk_old_group_id);
-                        let maintenance_pending = storage
-                            .maintenance_storage()
-                            .and_then(|m| m.group_maintenance(&psk_old_group_id).ok().flatten())
-                            .is_some_and(|st| {
-                                st.reinit_request.is_some() || !st.reinit_candidates.is_empty()
-                            });
-                        let transient_state = maintenance_pending
-                            || old_state.is_some_and(|state| {
-                                !state.is_stable()
-                                    && !state.is_unrecoverable()
-                                    && !state.is_disbanded()
-                                    && !state.is_reinitialized()
-                            });
-                        let reinit_source_epoch = psk_old_epoch.0.saturating_sub(1);
-                        let in_horizon = psk_old_epoch.0 > old_group.epoch.0
-                            || old_group.epoch.0.saturating_sub(reinit_source_epoch)
-                                <= self.convergence_policy.convergence.max_rewind_commits;
-                        if transient_state || in_horizon {
-                            pending_reinit_deferred = Some(PendingWelcome {
-                                message_id: welcome_id.clone(),
-                                group_id: psk_old_group_id.clone(),
-                                welcome_bytes: serde_json::to_vec(&welcome_msg)
-                                    .map_err(|e| EngineError::Serialize(e.to_string()))?,
-                                rejoin: None,
-                                reinit_deferred: Some(DeferredReInitWelcome {
-                                    old_group_id: psk_old_group_id,
-                                    is_reinit_welcome: true,
-                                    psk_epoch: Some(psk_old_epoch),
-                                    key_package_not_after: offer_record.not_after,
-                                    unsealed_welcome_bytes: welcome_bytes.to_vec(),
-                                    created_at: welcome_created_at,
-                                    sender: peeled.sender.clone(),
-                                    key_package_event_id: key_package_claim.cloned(),
-                                    key_package_ref: key_package_ref_claim.map(|r| r.to_vec()),
-                                    ratchet_tree: ratchet_tree.map(|b| b.to_vec()),
-                                    pq_welcome: pq_welcome.cloned(),
-                                }),
-                            });
-                            return Err(EngineError::ReInitDeferred);
-                        }
-                        return Err(EngineError::ReInitPredecessorMismatch);
-                    };
-
-                    if tombstone
-                        .accepted_reinit_welcomes
-                        .iter()
-                        .any(|w| w.welcome_digest == welcome_digest)
-                    {
-                        return Err(EngineError::WelcomeAlreadyProcessed);
-                    }
-                    if tombstone.old_group_epoch != psk_old_epoch || tombstone.resumption_psk_erased
-                    {
-                        return Err(EngineError::ReInitPredecessorMismatch);
-                    }
-                    let Some(info_blob) = tombstone.openmls_reinit_info.as_ref() else {
-                        return Err(EngineError::ReInitPredecessorMismatch);
-                    };
-                    let reinit_info: ReInitInfo = serde_json::from_slice(info_blob.as_slice())
-                        .map_err(|_| EngineError::ReInitPredecessorMismatch)?;
 
                     let join_builder = pending
                         .build_from_reinit(&provider, reinit_info)
                         .map_err(classify_openmls_reinit_welcome_error)?;
-                    let has_inline_ratchet_tree = join_builder
-                        .processed_welcome()
-                        .unverified_group_info()
-                        .extensions()
-                        .ratchet_tree()
-                        .is_some();
-                    if ratchet_tree_reference.is_some() && has_inline_ratchet_tree {
-                        return Err(EngineError::InvalidWelcome);
-                    }
-                    let supplied_ratchet_tree =
-                        resolve_welcome_ratchet_tree(has_inline_ratchet_tree, ratchet_tree)?;
-                    let group_id = GroupId::new(
-                        join_builder
-                            .processed_welcome()
-                            .unverified_group_info()
-                            .group_id()
-                            .as_slice()
-                            .to_vec(),
-                    );
+                    let (group_id, supplied_ratchet_tree) =
+                        target(join_builder.processed_welcome())?;
                     if group_id != tombstone.new_group_id {
                         return Err(EngineError::ReInitPredecessorMismatch);
                     }
@@ -3742,29 +3554,10 @@ impl<S: StorageProvider> Engine<S> {
                         jb = jb.with_ratchet_tree(rt);
                     }
                     let staged = jb.build().map_err(classify_openmls_reinit_welcome_error)?;
-                    let welcome_sender = staged
-                        .welcome_sender()
-                        .map_err(|_| EngineError::InvalidWelcome)?;
-                    let welcome_sender_id =
-                        crate::identity::validated_member_id_of_leaf(welcome_sender)?;
-                    // A kind 442 Welcome hides its author from the transport,
-                    // so the sealer cannot apply the block list; check it here.
-                    if pq_welcome.is_some()
-                        && let Some(checker) = &self.welcome_author_block_checker
-                        && checker.is_welcome_author_blocked(&welcome_sender_id)?
-                    {
-                        return Err(EngineError::WelcomeAuthorBlocked);
-                    }
-                    let welcome_sender_key = welcome_sender.signature_key().as_slice().to_vec();
-                    if reset_cutoff.is_some()
-                        && pq_welcome.is_none()
-                        && peeled.sender.as_ref() != Some(&welcome_sender_id)
-                    {
-                        return Err(EngineError::InvalidWelcome);
-                    }
+                    let (welcome_sender_id, welcome_sender_key) =
+                        sender(&staged, reset_cutoff.is_some())?;
                     let admission_context = staged.group_context().clone();
                     let welcome_sender_index = staged.welcome_sender_index();
-                    let mut leaves_vec = Vec::new();
                     let mls_group = staged
                         .into_group(&provider)
                         .map_err(classify_openmls_reinit_welcome_error)?;
@@ -3786,9 +3579,8 @@ impl<S: StorageProvider> Engine<S> {
                     }
                     // Extract welcome_sender leaf node from installed tree to verify GroupInfo.signer
                     // and exact 1-to-1 leaf continuity / ReInitLeafProofV1 signatures.
-                    for (idx, leaf) in crate::app_components::group_tree_leaves(&mls_group) {
-                        leaves_vec.push((idx, leaf));
-                    }
+                    let leaves_vec: Vec<_> =
+                        crate::app_components::group_tree_leaves(&mls_group).collect();
                     let sender_leaf = leaves_vec
                         .iter()
                         .find(|(idx, leaf)| {
@@ -3817,7 +3609,6 @@ impl<S: StorageProvider> Engine<S> {
                         repaired_unrecoverable: false,
                         discarded: None,
                         confirmation_token: None,
-                        superseded: Vec::new(),
                         reinit_origin: Some(GroupReInitLineage {
                             old_group_id: psk_old_group_id.clone(),
                             old_group_epoch: tombstone.old_group_epoch,
@@ -3837,23 +3628,7 @@ impl<S: StorageProvider> Engine<S> {
                     let processed = pending
                         .build(&provider)
                         .map_err(classify_openmls_welcome_error)?;
-                    let has_inline_ratchet_tree = processed
-                        .unverified_group_info()
-                        .extensions()
-                        .ratchet_tree()
-                        .is_some();
-                    if ratchet_tree_reference.is_some() && has_inline_ratchet_tree {
-                        return Err(EngineError::InvalidWelcome);
-                    }
-                    let supplied_ratchet_tree =
-                        resolve_welcome_ratchet_tree(has_inline_ratchet_tree, ratchet_tree)?;
-                    let group_id = GroupId::new(
-                        processed
-                            .unverified_group_info()
-                            .group_id()
-                            .as_slice()
-                            .to_vec(),
-                    );
+                    let (group_id, supplied_ratchet_tree) = target(&processed)?;
                     let group_info_app_data = processed
                         .unverified_group_info()
                         .extensions()
@@ -3879,7 +3654,6 @@ impl<S: StorageProvider> Engine<S> {
                         sibling_record.is_some(),
                     )?;
 
-                    let superseded: Vec<(MessageId, EpochId)> = Vec::new();
                     let mut confirmation_token = None;
                     #[expect(
                         clippy::disallowed_methods,
@@ -3959,24 +3733,8 @@ impl<S: StorageProvider> Engine<S> {
                     let staged = join_builder
                         .build()
                         .map_err(classify_openmls_welcome_error)?;
-                    let welcome_sender = staged
-                        .welcome_sender()
-                        .map_err(|_| EngineError::InvalidWelcome)?;
-                    let welcome_sender_id =
-                        crate::identity::validated_member_id_of_leaf(welcome_sender)?;
-                    if pq_welcome.is_some()
-                        && let Some(checker) = &self.welcome_author_block_checker
-                        && checker.is_welcome_author_blocked(&welcome_sender_id)?
-                    {
-                        return Err(EngineError::WelcomeAuthorBlocked);
-                    }
-                    let welcome_sender_key = welcome_sender.signature_key().as_slice().to_vec();
-                    if dated_reset.is_some()
-                        && pq_welcome.is_none()
-                        && peeled.sender.as_ref() != Some(&welcome_sender_id)
-                    {
-                        return Err(EngineError::InvalidWelcome);
-                    }
+                    let (welcome_sender_id, welcome_sender_key) =
+                        sender(&staged, dated_reset.is_some())?;
                     let admission_context = staged.group_context().clone();
                     let mls_group = staged
                         .into_group(&provider)
@@ -4040,30 +3798,10 @@ impl<S: StorageProvider> Engine<S> {
                                             c.new_group_id == group_id || matches_origin
                                         })
                                     {
-                                        pending_reinit_deferred = Some(PendingWelcome {
-                                            message_id: welcome_id.clone(),
-                                            group_id: old.id.clone(),
-                                            welcome_bytes: serde_json::to_vec(&welcome_msg)
-                                                .map_err(|e| EngineError::Serialize(e.to_string()))?,
-                                            rejoin: None,
-                                            reinit_deferred: Some(DeferredReInitWelcome {
-                                                old_group_id: old.id.clone(),
-                                                is_reinit_welcome: false,
-                                                psk_epoch: None,
-                                                key_package_not_after: joined_at.0.saturating_add(
-                                                    cgka_traits::app_components::REINIT_MAX_OFFER_LIFETIME_SECS,
-                                                ),
-                                                unsealed_welcome_bytes: welcome_bytes.to_vec(),
-                                                created_at: welcome_created_at,
-                                                sender: peeled.sender.clone(),
-                                                key_package_event_id: key_package_claim.cloned(),
-                                                key_package_ref: key_package_ref_claim
-                                                    .map(|r| r.to_vec()),
-                                                ratchet_tree: ratchet_tree.map(|b| b.to_vec()),
-                                                pq_welcome: pq_welcome.cloned(),
-                                            }),
-                                        });
-                                        return Err(EngineError::ReInitDeferred);
+                                        let not_after = joined_at.0.saturating_add(
+                                            cgka_traits::app_components::REINIT_MAX_OFFER_LIFETIME_SECS,
+                                        );
+                                        return defer(old.id.clone(), None, not_after);
                                     }
                                 }
                             }
@@ -4127,7 +3865,6 @@ impl<S: StorageProvider> Engine<S> {
                         repaired_unrecoverable,
                         discarded,
                         confirmation_token,
-                        superseded,
                         reinit_origin,
                         predecessors_to_settle,
                         is_reinit_epoch1: false,
@@ -4148,7 +3885,6 @@ impl<S: StorageProvider> Engine<S> {
                 repaired_unrecoverable,
                 discarded,
                 confirmation_token,
-                mut superseded,
                 reinit_origin,
                 predecessors_to_settle,
                 is_reinit_epoch1,
@@ -4355,7 +4091,7 @@ impl<S: StorageProvider> Engine<S> {
             crate::roster_tag_keys::record_roster_tag_keys(
                 storage, &group_id, &mls_group, joined_at,
             )?;
-            if local_state_is_stale {
+            let superseded = if local_state_is_stale {
                 if consent.is_some() {
                     for snapshot in storage.list_group_snapshots(&group_id)? {
                         storage.release_group_snapshot(&group_id, &snapshot)?;
@@ -4363,18 +4099,19 @@ impl<S: StorageProvider> Engine<S> {
                 }
                 storage.delete_convergence_pass(&group_id)?;
                 storage.delete_deferred_peel_generation(&group_id)?;
-                superseded =
-                    crate::openmls_projection::retire_commits_superseded_by_replacement_welcome(
-                        storage,
-                        &group_id,
-                        if consent.is_some() {
-                            u64::MAX
-                        } else {
-                            mls_group.epoch().as_u64()
-                        },
-                        self.wall_clock.now().0,
-                    )?;
-            }
+                crate::openmls_projection::retire_commits_superseded_by_replacement_welcome(
+                    storage,
+                    &group_id,
+                    if consent.is_some() {
+                        u64::MAX
+                    } else {
+                        mls_group.epoch().as_u64()
+                    },
+                    self.wall_clock.now().0,
+                )?
+            } else {
+                Vec::new()
+            };
             crate::capability_manager::check_own_leaf(
                 &mls_group,
                 self.identity.self_id(),

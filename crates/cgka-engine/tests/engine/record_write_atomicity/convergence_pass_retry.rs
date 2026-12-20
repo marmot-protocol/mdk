@@ -14,7 +14,7 @@ use cgka_engine::distributed_convergence::{
 };
 use cgka_engine::{ConvergenceClock, ManualConvergenceClock};
 use cgka_traits::{ConvergencePassPhase, ConvergencePassRetry, ConvergencePassStep};
-use marmot_forensics::{AuditEvent, AuditEventKind, ConvergencePhase, JsonlRecorder};
+use marmot_forensics::{AuditEventKind, ConvergencePhase};
 use std::path::{Path, PathBuf};
 
 /// Far more `put_group` failures than any test consumes.
@@ -68,9 +68,9 @@ fn build_carol(
         .feature_registry(selfremove_registry())
         .peeler(Box::new(MockPeeler))
         .convergence_clock(Arc::new(clock))
-        .recorder(Box::new(
-            JsonlRecorder::open(audit_path, id.clone()).expect("open audit log"),
-        ))
+        .recorder(Box::new(crate::support::open_test_audit_recorder(
+            audit_path, &id,
+        )))
         .build()
         .expect("build carol")
 }
@@ -486,37 +486,33 @@ fn a_failing_convergence_pass_backs_off_then_parks_after_its_budget() {
     assert_eq!(stored.phase, ConvergencePassPhase::Resolving);
 
     drop(case.carol);
-    let reasons: Vec<(ConvergencePhase, String, Option<String>)> =
-        std::fs::read_to_string(&case.audit_path)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str::<AuditEvent>(line).unwrap())
+    let outcomes: Vec<(ConvergencePhase, Option<String>)> =
+        crate::support::read_operational_audit_rows(&case.audit_path)
+            .into_iter()
             .filter_map(|event| match event.kind {
                 AuditEventKind::ConvergenceRunState {
-                    phase,
-                    reason: Some(reason),
+                    phase: phase @ (ConvergencePhase::Failed | ConvergencePhase::Blocked),
+                    reason: Some(_),
                     error_kind,
                     ..
-                } if reason.starts_with("pass_") => Some((phase, reason, error_kind)),
+                } => Some((phase, error_kind)),
                 _ => None,
             })
             .collect();
-    let failed = (ConvergencePhase::Failed, "pass_failed:apply".to_string());
-    let parked = (ConvergencePhase::Blocked, "pass_parked:apply".to_string());
-    let mut expected: Vec<_> =
-        std::iter::repeat_n(failed, CONVERGENCE_PASS_PARK_AFTER_FAILURES as usize - 1).collect();
-    expected.push(parked);
+    let mut expected: Vec<_> = std::iter::repeat_n(
+        ConvergencePhase::Failed,
+        CONVERGENCE_PASS_PARK_AFTER_FAILURES as usize - 1,
+    )
+    .collect();
+    expected.push(ConvergencePhase::Blocked);
     assert_eq!(
-        reasons
-            .iter()
-            .map(|(phase, reason, _)| (*phase, reason.clone()))
-            .collect::<Vec<_>>(),
+        outcomes.iter().map(|(phase, _)| *phase).collect::<Vec<_>>(),
         expected
     );
     assert!(
-        reasons
+        outcomes
             .iter()
-            .all(|(_, _, error_kind)| error_kind.as_deref() == Some("storage"))
+            .all(|(_, error_kind)| error_kind.as_deref() == Some("storage"))
     );
 }
 

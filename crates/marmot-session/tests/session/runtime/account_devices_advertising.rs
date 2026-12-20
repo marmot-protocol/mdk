@@ -29,7 +29,7 @@ fn account_devices_config(
     }
     SessionConfig::new(
         path,
-        SqlCipherKey::new(key.as_secret_str()).unwrap(),
+        duplicate_test_key(key),
         pad32(account),
         Box::new(MockPeeler),
         Arc::new(MockSealer),
@@ -69,7 +69,7 @@ impl EntropySource for FiveMinuteRandom {
 async fn an_upgrade_replaces_the_published_key_package_with_one_advertising_account_devices() {
     use cgka_traits::app_components::ACCOUNT_DEVICES_COMPONENT_ID;
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp slot account-devices upgrade").unwrap();
+    let key = raw_test_key("kp slot account-devices upgrade");
     let database = dir.path().join("alice.sqlite");
     // KeyPackage lifetimes come from the system clock.
     let wall = Arc::new(TestWallClock::new(unix_now()));
@@ -135,7 +135,7 @@ async fn an_upgrade_refreshes_each_existing_leaf_at_its_own_random_time() {
     use cgka_traits::app_components::ACCOUNT_DEVICES_COMPONENT_ID;
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("leaf refresh account-devices upgrade").unwrap();
+    let key = raw_test_key("leaf refresh account-devices upgrade");
     let alice_database = dir.path().join("alice.sqlite");
     // Bob is already on the new build; Alice made both groups before she was.
     let mut bob = account_devices_session(dir.path().join("bob.sqlite"), &key, b"bob", true);
@@ -288,7 +288,7 @@ async fn an_upgrade_refreshes_each_existing_leaf_at_its_own_random_time() {
 async fn a_device_that_does_not_advertise_account_devices_still_joins() {
     use cgka_traits::app_components::ACCOUNT_DEVICES_COMPONENT_ID;
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("account-devices mixed join").unwrap();
+    let key = raw_test_key("account-devices mixed join");
     let mut alice = account_devices_session(dir.path().join("alice.sqlite"), &key, b"alice", true);
     let mut carol = account_devices_session(dir.path().join("carol.sqlite"), &key, b"carol", false);
     let carol_kp = carol.fresh_key_package().await.unwrap();
@@ -359,7 +359,7 @@ async fn an_admin_turns_account_devices_on_once_every_leaf_advertises_it() {
     use cgka_traits::error::AccountDevicesActivationRefusal as Refusal;
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("account-devices activation").unwrap();
+    let key = raw_test_key("account-devices activation");
     let alice_database = dir.path().join("alice.sqlite");
     let mut bob = account_devices_session(dir.path().join("bob.sqlite"), &key, b"bob", true);
     let mut alice = account_devices_session(&alice_database, &key, b"alice", false);

@@ -246,7 +246,7 @@ impl AccountReplayCoverage {
     /// One that does not fence retires the endpoint's earlier counts that are
     /// no fact.
     pub(super) fn arm_fence(&mut self, id: &str, relay: RelayIndex) {
-        if !self.fencing || self.maintenance.contains(id) {
+        if !self.fencing {
             return;
         }
         let Some(endpoint) = self

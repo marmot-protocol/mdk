@@ -864,9 +864,9 @@ impl SqliteAppStorage {
             let mut affected_message_ids = new_affected_message_ids.clone();
             affected_message_ids.extend(existing_affected_message_ids.iter().cloned());
             let confirmed_before =
-                recipient_confirmed_ids_tx(&conn, &event.group_id_hex, &affected_message_ids)?;
+                timeline_presence_tx(&conn, &event.group_id_hex, &affected_message_ids, " AND recipient_confirmed = 1")?;
             let materialized_before =
-                materialized_timeline_ids_tx(&conn, &event.group_id_hex, &affected_message_ids)?;
+                timeline_presence_tx(&conn, &event.group_id_hex, &affected_message_ids, "")?;
             let late_edit_for_scrubbed_target = event.kind == MARMOT_APP_EVENT_KIND_EDIT
                 && scrub::edit_target_is_scrubbed_tx(&conn, &event.group_id_hex, &event.tags)?;
             let stored_plaintext = if late_edit_for_scrubbed_target {
@@ -1197,16 +1197,8 @@ impl SqliteAppStorage {
             rebuild_message_timeline_for_group_tx(&conn, group_id_hex)?;
             let head_hex =
                 crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, group_id_hex)?;
-            let messages =
-                timeline_records_by_ids_tx(&conn, group_id_hex, affected_message_ids.clone())?;
-            let event = InvalidationEvents {
-                primary: InvalidationEvent {
-                    message_id_hex,
-                    kind,
-                    tags: &tags,
-                },
-                others: Vec::new(),
-            };
+            let messages = timeline_records_by_ids_tx(&conn, group_id_hex, affected_message_ids)?;
+            let event = InvalidationEvents::single(message_id_hex, kind, &tags);
             let mut changes =
                 timeline_changes_for_invalidation(&conn, |_| Some(&event), &before, &messages)?;
             // Only the revived row's own delivery state changed. Rows it merely
@@ -1243,107 +1235,18 @@ impl SqliteAppStorage {
         origin_commit_id: &str,
         reason: &str,
     ) -> StorageResult<Option<TimelineProjectionUpdate>> {
-        self.connection.with_transaction(|| {
-            let conn = self.lock()?;
-            // Fetch all rows the commit synthesized. They all share one group (a
-            // commit belongs to a single group), so one rebuild + change set covers
-            // them. `origin_commit_id` is non-unique by design (multi-row-per-commit).
-            // Already-invalidated rows are excluded so a replayed or duplicate
-            // withdrawal event is a no-op: it neither rewrites the recorded
-            // invalidation reason nor produces a redundant projection update.
-            let rows: Vec<_> = {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT group_id_hex, message_id_hex, kind, tags_json
-                         FROM app_events
-                         WHERE origin_commit_id = ?1 AND invalidated = 0",
-                    )
-                    .storage()?;
-                stmt.query_map(params![origin_commit_id], |row| {
-                    let kind: u64 = row.get::<_, i64>(2)?.try_into().unwrap_or_default();
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        kind,
-                        decode_app_event_tags(row, 3)?,
-                    ))
-                })
-                .storage()?
-                .collect::<Result<Vec<_>, _>>()
-                .storage()?
-            };
-            let Some(group_id_hex) = rows.first().map(|(group_id_hex, ..)| group_id_hex.clone())
-            else {
-                return Ok(None);
-            };
-            let tags_damaged = rows.iter().any(|(.., tags)| tags.is_none());
-            let rows = rows
-                .into_iter()
-                .map(|(row_group_id_hex, message_id_hex, kind, tags)| {
-                    let tags = decoded_or_recovered_tags_tx(
-                        &conn,
-                        &row_group_id_hex,
-                        &message_id_hex,
-                        tags,
-                    )?;
-                    Ok((row_group_id_hex, message_id_hex, kind, tags))
-                })
-                .collect::<StorageResult<Vec<_>>>()?;
-            // Collect the set of timeline message ids affected across all matched
-            // rows so we can diff before/after for the change set.
-            let mut invalidation_events = BTreeMap::new();
-            for (row_group_id_hex, message_id_hex, kind, tags) in &rows {
-                let ids = affected_timeline_message_ids_for_parts_tx(
-                    &conn,
-                    row_group_id_hex,
-                    message_id_hex,
-                    *kind,
-                    tags,
-                )?;
-                add_invalidation_event(
-                    &mut invalidation_events,
-                    ids,
-                    InvalidationEvent {
-                        message_id_hex,
-                        kind: *kind,
-                        tags,
-                    },
-                );
-            }
-            let mut affected_message_ids =
-                invalidation_events.keys().cloned().collect::<BTreeSet<_>>();
-            if tags_damaged {
-                affected_message_ids.extend(group_timeline_message_ids_tx(&conn, &group_id_hex)?);
-            }
-            let before =
-                timeline_records_by_ids_tx(&conn, &group_id_hex, affected_message_ids.clone())?;
-            conn.execute_cached(
-                "UPDATE app_events
-                 SET invalidated = 1, invalidation_reason = ?2
-                 WHERE origin_commit_id = ?1 AND invalidated = 0",
-                params![origin_commit_id, reason],
-            )
-            .storage()?;
-            rebuild_message_timeline_for_group_tx(&conn, &group_id_hex)?;
-            let head_hex =
-                crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, &group_id_hex)?;
-            let mut messages =
-                timeline_records_by_ids_tx(&conn, &group_id_hex, affected_message_ids.clone())?;
-            let changes = timeline_changes_for_invalidation(
-                &conn,
-                |row| invalidation_events.get(&row.message_id_hex),
-                &before,
-                &messages,
-            )?;
-            if tags_damaged {
-                retain_changed_messages(&mut messages, &changes);
-            }
-            Ok(Some(TimelineProjectionUpdate {
-                group_id_hex: head_hex,
-                messages,
-                changes,
-            }))
-        })
+        // A replay must not replace an earlier reason or emit another update.
+        self.update_invalidations(
+            None,
+            "SELECT group_id_hex, message_id_hex, kind, tags_json
+             FROM app_events
+             WHERE origin_commit_id = ?1 AND invalidated = 0",
+            "UPDATE app_events
+             SET invalidated = 1, invalidation_reason = ?2
+             WHERE origin_commit_id = ?1 AND invalidated = 0",
+            params![origin_commit_id],
+            params![origin_commit_id, reason],
+        )
     }
 
     /// Exact inverse of [`Self::invalidate_app_events_by_origin_commit`] for
@@ -1397,37 +1300,54 @@ impl SqliteAppStorage {
         &self,
         origin_commit_id: &str,
     ) -> StorageResult<Option<TimelineProjectionUpdate>> {
+        let lookup = params![origin_commit_id, BRANCH_SELECTION_WITHDRAWAL_REASON];
+        self.update_invalidations(
+            None,
+            "SELECT group_id_hex, message_id_hex, kind, tags_json
+             FROM app_events
+             WHERE origin_commit_id = ?1 AND invalidated = 1 AND invalidation_reason = ?2",
+            "UPDATE app_events
+             SET invalidated = 0, invalidation_reason = NULL
+             WHERE origin_commit_id = ?1 AND invalidated = 1 AND invalidation_reason = ?2",
+            lookup,
+            lookup,
+        )
+    }
+
+    fn update_invalidations(
+        &self,
+        group: Option<&str>,
+        select_sql: &str,
+        update_sql: &str,
+        select_params: &[&dyn rusqlite::ToSql],
+        update_params: &[&dyn rusqlite::ToSql],
+    ) -> StorageResult<Option<TimelineProjectionUpdate>> {
+        use std::borrow::Cow;
+
+        let id_col = usize::from(group.is_none());
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            let rows: Vec<_> = {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT group_id_hex, message_id_hex, kind, tags_json
-                         FROM app_events
-                         WHERE origin_commit_id = ?1
-                           AND invalidated = 1
-                           AND invalidation_reason = ?2",
-                    )
-                    .storage()?;
-                stmt.query_map(
-                    params![origin_commit_id, BRANCH_SELECTION_WITHDRAWAL_REASON],
-                    |row| {
-                        let kind: u64 = row.get::<_, i64>(2)?.try_into().unwrap_or_default();
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            kind,
-                            decode_app_event_tags(row, 3)?,
-                        ))
-                    },
-                )
+            let rows = {
+                let mut stmt = conn.prepare_cached(select_sql).storage()?;
+                stmt.query_map(select_params, |row| {
+                    let kind: u64 = row
+                        .get::<_, i64>(id_col + 1)?
+                        .try_into()
+                        .unwrap_or_default();
+                    let origin = match group {
+                        Some(group) => Cow::Borrowed(group),
+                        None => Cow::Owned(row.get::<_, String>(0)?),
+                    };
+                    Ok((
+                        origin,
+                        row.get::<_, String>(id_col)?,
+                        kind,
+                        decode_app_event_tags(row, id_col + 2)?,
+                    ))
+                })
                 .storage()?
                 .collect::<Result<Vec<_>, _>>()
                 .storage()?
-            };
-            let Some(group_id_hex) = rows.first().map(|(group_id_hex, ..)| group_id_hex.clone())
-            else {
-                return Ok(None);
             };
             let tags_damaged = rows.iter().any(|(.., tags)| tags.is_none());
             let rows = rows
@@ -1442,6 +1362,10 @@ impl SqliteAppStorage {
                     Ok((row_group_id_hex, message_id_hex, kind, tags))
                 })
                 .collect::<StorageResult<Vec<_>>>()?;
+            // A commit belongs to one group, so one rebuild covers all its rows.
+            let Some((group_id_hex, ..)) = rows.first() else {
+                return Ok(None);
+            };
             let mut invalidation_events = BTreeMap::new();
             for (row_group_id_hex, message_id_hex, kind, tags) in &rows {
                 let ids = affected_timeline_message_ids_for_parts_tx(
@@ -1464,24 +1388,16 @@ impl SqliteAppStorage {
             let mut affected_message_ids =
                 invalidation_events.keys().cloned().collect::<BTreeSet<_>>();
             if tags_damaged {
-                affected_message_ids.extend(group_timeline_message_ids_tx(&conn, &group_id_hex)?);
+                affected_message_ids.extend(group_timeline_message_ids_tx(&conn, group_id_hex)?);
             }
             let before =
-                timeline_records_by_ids_tx(&conn, &group_id_hex, affected_message_ids.clone())?;
-            conn.execute_cached(
-                "UPDATE app_events
-                 SET invalidated = 0, invalidation_reason = NULL
-                 WHERE origin_commit_id = ?1
-                   AND invalidated = 1
-                   AND invalidation_reason = ?2",
-                params![origin_commit_id, BRANCH_SELECTION_WITHDRAWAL_REASON],
-            )
-            .storage()?;
-            rebuild_message_timeline_for_group_tx(&conn, &group_id_hex)?;
+                timeline_records_by_ids_tx(&conn, group_id_hex, affected_message_ids.clone())?;
+            conn.execute_cached(update_sql, update_params).storage()?;
+            rebuild_message_timeline_for_group_tx(&conn, group_id_hex)?;
             let head_hex =
-                crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, &group_id_hex)?;
+                crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, group_id_hex)?;
             let mut messages =
-                timeline_records_by_ids_tx(&conn, &group_id_hex, affected_message_ids.clone())?;
+                timeline_records_by_ids_tx(&conn, group_id_hex, affected_message_ids)?;
             let changes = timeline_changes_for_invalidation(
                 &conn,
                 |row| invalidation_events.get(&row.message_id_hex),
@@ -1546,29 +1462,24 @@ impl SqliteAppStorage {
         // magic numbers stay at one call site with the mapping named beside it.
         let processed = crate::base::codec::message_state_to_i64(MessageState::Processed);
         let deferred = crate::base::codec::message_state_to_i64(MessageState::ConvergenceDeferred);
-        let collect =
-            |sql: &str, binds: Vec<rusqlite::types::Value>| -> StorageResult<Vec<String>> {
-                let mut stmt = conn.prepare_cached(sql).storage()?;
-                let rows = stmt
-                    .query_map(params_from_iter(binds), |row| row.get(0))
-                    .storage()?
-                    .collect::<Result<Vec<String>, _>>()
-                    .storage()?;
-                Ok(rows)
-            };
+        let collect = |sql: &str, binds: &[&dyn rusqlite::ToSql]| {
+            conn.prepare_cached(sql)
+                .storage()?
+                .query_map(binds, |row| row.get(0))
+                .storage()?
+                .collect::<Result<Vec<String>, _>>()
+                .storage()
+        };
         // Start with origin-linked rows; ordinary chat history has no origin.
         // Decode the text id to use the existing binary id index. Keep the
         // original comparison so noncanonical hex still does not match.
         let to_withdraw = collect(
             crate::cross::views::BRANCH_WITHDRAWAL_ORIGINS_SQL,
-            vec![deferred.into()],
+            params![deferred],
         )?;
         let to_revive = collect(
             crate::cross::views::BRANCH_REVIVAL_ORIGINS_SQL,
-            vec![
-                processed.into(),
-                BRANCH_SELECTION_WITHDRAWAL_REASON.to_owned().into(),
-            ],
+            params![processed, BRANCH_SELECTION_WITHDRAWAL_REASON],
         )?;
         Ok(BranchSelectionWithdrawalDivergence {
             to_withdraw,
@@ -1632,95 +1543,21 @@ impl SqliteAppStorage {
     ) -> StorageResult<Option<TimelineProjectionUpdate>> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
         let group_id_hex = group_id_hex.as_ref();
-        self.connection.with_transaction(|| {
-            let conn = self.lock()?;
-            let rows: Vec<_> = {
-                let mut stmt = conn
-                    .prepare_cached(&format!(
-                        "SELECT message_id_hex, kind, tags_json
-                         FROM app_events
-                         WHERE group_id_hex = ?1 AND invalidated = 0 AND {predicate}"
-                    ))
-                    .storage()?;
-                stmt.query_map(params![group_id_hex], |row| {
-                    let kind: u64 = row.get::<_, i64>(1)?.try_into().unwrap_or_default();
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        kind,
-                        decode_app_event_tags(row, 2)?,
-                    ))
-                })
-                .storage()?
-                .collect::<Result<Vec<_>, _>>()
-                .storage()?
-            };
-            if rows.is_empty() {
-                return Ok(None);
-            }
-            let tags_damaged = rows.iter().any(|(.., tags)| tags.is_none());
-            let rows = rows
-                .into_iter()
-                .map(|(message_id_hex, kind, tags)| {
-                    let tags =
-                        decoded_or_recovered_tags_tx(&conn, group_id_hex, &message_id_hex, tags)?;
-                    Ok((message_id_hex, kind, tags))
-                })
-                .collect::<StorageResult<Vec<_>>>()?;
-            let mut invalidation_events = BTreeMap::new();
-            for (message_id_hex, kind, tags) in &rows {
-                let ids = affected_timeline_message_ids_for_parts_tx(
-                    &conn,
-                    group_id_hex,
-                    message_id_hex,
-                    *kind,
-                    tags,
-                )?;
-                add_invalidation_event(
-                    &mut invalidation_events,
-                    ids,
-                    InvalidationEvent {
-                        message_id_hex,
-                        kind: *kind,
-                        tags,
-                    },
-                );
-            }
-            let mut affected_message_ids =
-                invalidation_events.keys().cloned().collect::<BTreeSet<_>>();
-            if tags_damaged {
-                affected_message_ids.extend(group_timeline_message_ids_tx(&conn, group_id_hex)?);
-            }
-            let before =
-                timeline_records_by_ids_tx(&conn, group_id_hex, affected_message_ids.clone())?;
-            conn.execute_cached(
-                &format!(
-                    "UPDATE app_events
-                     SET invalidated = 1, invalidation_reason = ?2
-                     WHERE group_id_hex = ?1 AND invalidated = 0 AND {predicate}"
-                ),
-                params![group_id_hex, reason],
-            )
-            .storage()?;
-            rebuild_message_timeline_for_group_tx(&conn, group_id_hex)?;
-            let head_hex =
-                crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, group_id_hex)?;
-            let mut messages =
-                timeline_records_by_ids_tx(&conn, group_id_hex, affected_message_ids.clone())?;
-            let changes = timeline_changes_for_invalidation(
-                &conn,
-                |row| invalidation_events.get(&row.message_id_hex),
-                &before,
-                &messages,
-            )?;
-            if tags_damaged {
-                retain_changed_messages(&mut messages, &changes);
-            }
-            Ok(Some(TimelineProjectionUpdate {
-                group_id_hex: head_hex,
-                messages,
-                changes,
-            }))
-        })
+        self.update_invalidations(
+            Some(group_id_hex),
+            &format!(
+                "SELECT message_id_hex, kind, tags_json
+                 FROM app_events
+                 WHERE group_id_hex = ?1 AND invalidated = 0 AND {predicate}"
+            ),
+            &format!(
+                "UPDATE app_events
+                 SET invalidated = 1, invalidation_reason = ?2
+                 WHERE group_id_hex = ?1 AND invalidated = 0 AND {predicate}"
+            ),
+            params![group_id_hex],
+            params![group_id_hex, reason],
+        )
     }
 
     /// Invalidate the single app-event row addressed by `lookup_params`.
@@ -1775,23 +1612,18 @@ impl SqliteAppStorage {
             let before =
                 timeline_records_by_ids_tx(&conn, &group_id_hex, affected_message_ids.clone())?;
             // The UPDATE shares the lookup predicate and appends `reason` last.
-            let mut update_params: Vec<&dyn rusqlite::ToSql> = lookup_params.to_vec();
-            update_params.push(&reason);
-            conn.execute_cached(update_sql, update_params.as_slice())
+            let update_params = lookup_params
+                .iter()
+                .copied()
+                .chain([&reason as &dyn rusqlite::ToSql]);
+            conn.execute_cached(update_sql, params_from_iter(update_params))
                 .storage()?;
             rebuild_message_timeline_for_group_tx(&conn, &group_id_hex)?;
             let head_hex =
                 crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, &group_id_hex)?;
             let mut messages =
-                timeline_records_by_ids_tx(&conn, &group_id_hex, affected_message_ids.clone())?;
-            let event = InvalidationEvents {
-                primary: InvalidationEvent {
-                    message_id_hex: &message_id_hex,
-                    kind,
-                    tags: &tags,
-                },
-                others: Vec::new(),
-            };
+                timeline_records_by_ids_tx(&conn, &group_id_hex, affected_message_ids)?;
+            let event = InvalidationEvents::single(&message_id_hex, kind, &tags);
             let changes =
                 timeline_changes_for_invalidation(&conn, |_| Some(&event), &before, &messages)?;
             if tags_damaged {
@@ -2196,19 +2028,8 @@ impl SqliteAppStorage {
                 conn,
                 group_id_hex.as_ref(),
             )?;
-            let group_clause =
-                crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-            let mut query_params: Vec<rusqlite::types::Value> = chain
-                .iter()
-                .cloned()
-                .map(rusqlite::types::Value::Text)
-                .collect();
-            query_params.push(rusqlite::types::Value::Text(message_id_hex.to_owned()));
-            let hop_order = crate::app::reinit_lineage::hop_order_desc_clause(
-                &chain,
-                "group_id_hex",
-                &mut query_params,
-            );
+            let (group_clause, hop_order, query_params) =
+                latest_hop_lookup(&chain, "group_id_hex", &[message_id_hex]);
             conn.prepare_cached(&format!(
                 "SELECT sender, plaintext, kind, deleted, invalidation_status,
                         reply_to_message_id_hex IS NOT NULL
@@ -2279,7 +2100,7 @@ fn rebuild_message_timeline_for_group_with_recovery_tx(
         .map(|event| (event.group_id_hex.clone(), event.message_id_hex.clone()))
         .collect();
     let removal_targets = removal_validation::targets(tx, head_hex, None)?;
-    let expired_agent_items = expired_agent_items_chain_tx(tx, &chain)?;
+    let expired_agent_items = chain_message_ids_tx(tx, &chain, "agent_item_expired_targets", "")?;
     let chain_set: HashSet<&str> = chain.iter().map(String::as_str).collect();
     let mut rows = project_group_events_in_chain(
         events,
@@ -2287,17 +2108,14 @@ fn rebuild_message_timeline_for_group_with_recovery_tx(
         &expired_agent_items,
         (chain.len() > 1).then_some(&chain_set),
     );
-    let kept_receipts = kept_recipient_receipts_chain_tx(tx, &chain)?;
-    let scrubbed_ids = scrubbed_app_event_ids_chain_tx(tx, &chain)?;
+    let kept_receipts = chain_message_ids_tx(tx, &chain, "kept_recipient_receipts", "")?;
+    let scrubbed_ids =
+        chain_message_ids_tx(tx, &chain, "app_events", " AND content_scrubbed != 0")?;
     for row in &mut rows {
         let receipt_kept = kept_receipts.contains(&row.message_id_hex);
         settle_recipient_confirmed_send(row, receipt_kept);
         if !row.deleted && scrubbed_ids.contains(&row.message_id_hex) {
-            row.deleted = true;
-            row.plaintext.clear();
-            row.edit = None;
-            row.media = None;
-            row.reactions = TimelineReactionSummary::default();
+            clear_deleted_content(row);
         }
     }
     rows.retain(|row| !is_deleted_failed_send(row));
@@ -2350,6 +2168,33 @@ pub(super) fn stamp_lineage_head(messages: &mut [TimelineMessageRecord], chain: 
     }
 }
 
+fn chain_params<'a>(
+    chain: &'a [String],
+    tail: &'a [&'a dyn rusqlite::ToSql],
+) -> impl rusqlite::Params + 'a {
+    let groups = chain.iter().map(|hop| hop as &dyn rusqlite::ToSql);
+    params_from_iter(groups.chain(tail.iter().copied()))
+}
+
+fn latest_hop_lookup(
+    chain: &[String],
+    column: &str,
+    filters: &[&str],
+) -> (String, String, Vec<rusqlite::types::Value>) {
+    let groups = crate::app::reinit_lineage::group_in_clause(column, chain.len());
+    let mut values = Vec::with_capacity(
+        chain.len() + filters.len() + if chain.len() > 1 { chain.len() } else { 0 },
+    );
+    values.extend(chain.iter().cloned().map(rusqlite::types::Value::Text));
+    values.extend(
+        filters
+            .iter()
+            .map(|value| rusqlite::types::Value::Text((*value).to_owned())),
+    );
+    let order = crate::app::reinit_lineage::hop_order_desc_clause(chain, column, &mut values);
+    (groups, order, values)
+}
+
 fn raw_app_event_chain_tx(
     tx: &Connection,
     chain: &[String],
@@ -2358,15 +2203,8 @@ fn raw_app_event_chain_tx(
     if chain.is_empty() {
         return Ok(None);
     }
-    let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-    let mut values: Vec<rusqlite::types::Value> = chain
-        .iter()
-        .cloned()
-        .map(rusqlite::types::Value::Text)
-        .collect();
-    values.push(rusqlite::types::Value::Text(message_id_hex.to_owned()));
-    let hop_order =
-        crate::app::reinit_lineage::hop_order_desc_clause(chain, "group_id_hex", &mut values);
+    let (group_clause, hop_order, values) =
+        latest_hop_lookup(chain, "group_id_hex", &[message_id_hex]);
     tx.prepare_cached(&format!(
         "SELECT group_id_hex, message_id_hex, source_message_id_hex, source_epoch, direction, sender,
                 plaintext, kind, tags_json, recorded_at, received_at,
@@ -2393,14 +2231,6 @@ fn app_events_targeting_message_chain_tx(
     }
     let group_clause =
         crate::app::reinit_lineage::group_in_clause("edges.group_id_hex", chain.len());
-    let mut values: Vec<rusqlite::types::Value> = chain
-        .iter()
-        .cloned()
-        .map(rusqlite::types::Value::Text)
-        .collect();
-    values.push(rusqlite::types::Value::Text(
-        target_message_id_hex.to_owned(),
-    ));
     let mut stmt = tx
         .prepare_cached(&format!(
             "SELECT app_events.group_id_hex, app_events.message_id_hex, app_events.source_message_id_hex,
@@ -2421,10 +2251,13 @@ fn app_events_targeting_message_chain_tx(
             u64_to_i64(kind)?
         ))
         .storage()?;
-    stmt.query_map(params_from_iter(values.iter()), raw_event_from_row)
-        .storage()?
-        .collect::<Result<Vec<_>, _>>()
-        .storage()
+    stmt.query_map(
+        chain_params(chain, params![target_message_id_hex]),
+        raw_event_from_row,
+    )
+    .storage()?
+    .collect::<Result<Vec<_>, _>>()
+    .storage()
 }
 
 fn deleted_reaction_ids_for_target_chain_tx(
@@ -2455,16 +2288,12 @@ fn deleted_reaction_ids_for_target_chain_tx(
                AND app_events.invalidated = 0
                AND edges.target_message_id_hex IN ({placeholders})"
         );
-        let mut values = Vec::<rusqlite::types::Value>::with_capacity(chain.len() + chunk.len());
-        values.extend(chain.iter().cloned().map(rusqlite::types::Value::Text));
-        values.extend(
-            chunk
-                .iter()
-                .map(|reaction| rusqlite::types::Value::Text(reaction.message_id_hex.clone())),
-        );
+        let values = chain
+            .iter()
+            .chain(chunk.iter().map(|reaction| &reaction.message_id_hex));
         let mut stmt = tx.prepare_cached(&sql).storage()?;
         let chunk_pairs = stmt
-            .query_map(params_from_iter(values.iter()), |row| {
+            .query_map(params_from_iter(values), |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .storage()?
@@ -2501,15 +2330,8 @@ fn app_event_projection_parts_chain_tx(
     if chain.is_empty() {
         return Ok(None);
     }
-    let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-    let mut values: Vec<rusqlite::types::Value> = chain
-        .iter()
-        .cloned()
-        .map(rusqlite::types::Value::Text)
-        .collect();
-    values.push(rusqlite::types::Value::Text(message_id_hex.to_owned()));
-    let hop_order =
-        crate::app::reinit_lineage::hop_order_desc_clause(chain, "group_id_hex", &mut values);
+    let (group_clause, hop_order, values) =
+        latest_hop_lookup(chain, "group_id_hex", &[message_id_hex]);
     let row = tx
         .prepare_cached(&format!(
             "SELECT group_id_hex, kind, tags_json
@@ -2533,95 +2355,41 @@ fn app_event_projection_parts_chain_tx(
     Ok(Some(AppEventProjectionParts { kind, tags }))
 }
 
-fn expired_agent_items_chain_tx(
+fn chain_message_ids_tx(
     tx: &Connection,
     chain: &[String],
+    table: &str,
+    condition: &str,
 ) -> StorageResult<HashSet<String>> {
     if chain.is_empty() {
         return Ok(HashSet::new());
     }
-    let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-    let mut stmt = tx
-        .prepare_cached(&format!(
-            "SELECT message_id_hex FROM agent_item_expired_targets WHERE {group_clause}"
-        ))
-        .storage()?;
-    stmt.query_map(params_from_iter(chain.iter().map(String::as_str)), |row| {
-        row.get(0)
-    })
-    .storage()?
-    .collect::<Result<_, _>>()
-    .storage()
-}
-
-fn agent_item_expired_chain_tx(
-    tx: &Connection,
-    chain: &[String],
-    message_id_hex: &str,
-) -> StorageResult<bool> {
-    if chain.is_empty() {
-        return Ok(false);
-    }
-    let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-    let mut values: Vec<rusqlite::types::Value> = chain
-        .iter()
-        .cloned()
-        .map(rusqlite::types::Value::Text)
-        .collect();
-    values.push(rusqlite::types::Value::Text(message_id_hex.to_owned()));
+    let groups = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
     tx.prepare_cached(&format!(
-        "SELECT EXISTS (SELECT 1 FROM agent_item_expired_targets
-                        WHERE {group_clause} AND message_id_hex = ?)"
+        "SELECT message_id_hex FROM {table} WHERE {groups}{condition}"
     ))
     .storage()?
-    .query_row(params_from_iter(values.iter()), |row| row.get(0))
-    .storage()
-}
-
-fn kept_recipient_receipts_chain_tx(
-    tx: &Connection,
-    chain: &[String],
-) -> StorageResult<HashSet<String>> {
-    if chain.is_empty() {
-        return Ok(HashSet::new());
-    }
-    let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-    let mut stmt = tx
-        .prepare_cached(&format!(
-            "SELECT message_id_hex FROM kept_recipient_receipts WHERE {group_clause}"
-        ))
-        .storage()?;
-    stmt.query_map(params_from_iter(chain.iter().map(String::as_str)), |row| {
-        row.get::<_, String>(0)
-    })
+    .query_map(params_from_iter(chain), |row| row.get(0))
     .storage()?
     .collect::<Result<HashSet<_>, _>>()
     .storage()
 }
 
-fn recipient_receipt_kept_chain_tx(
+fn chain_contains_message_tx(
     tx: &Connection,
     chain: &[String],
-    message_id_hex: &str,
+    table: &str,
+    message_id: &str,
 ) -> StorageResult<bool> {
     if chain.is_empty() {
         return Ok(false);
     }
-    let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-    let mut values: Vec<rusqlite::types::Value> = chain
-        .iter()
-        .cloned()
-        .map(rusqlite::types::Value::Text)
-        .collect();
-    values.push(rusqlite::types::Value::Text(message_id_hex.to_owned()));
+    let groups = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
     tx.prepare_cached(&format!(
-        "SELECT EXISTS(
-             SELECT 1 FROM kept_recipient_receipts
-             WHERE {group_clause} AND message_id_hex = ?
-         )"
+        "SELECT EXISTS (SELECT 1 FROM {table} WHERE {groups} AND message_id_hex = ?)"
     ))
     .storage()?
-    .query_row(params_from_iter(values.iter()), |row| row.get(0))
+    .query_row(chain_params(chain, params![message_id]), |row| row.get(0))
     .storage()
 }
 
@@ -2729,21 +2497,10 @@ pub(crate) fn discard_failed_send_tx(
     let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, group_id_hex)?;
     // The timeline row carries the verdict a host shows: a peer's reaction
     // clears `local_publish_failed` there while `app_events` keeps it.
-    let group_clause =
-        crate::app::reinit_lineage::group_in_clause("timeline.group_id_hex", chain.len());
-    let mut values: Vec<rusqlite::types::Value> = chain
-        .iter()
-        .cloned()
-        .map(rusqlite::types::Value::Text)
-        .collect();
-    values.push(rusqlite::types::Value::Text(message_id_hex.to_owned()));
-    values.push(rusqlite::types::Value::Text(
-        LOCAL_PUBLISH_FAILED_REASON.to_owned(),
-    ));
-    let hop_order = crate::app::reinit_lineage::hop_order_desc_clause(
+    let (group_clause, hop_order, values) = latest_hop_lookup(
         &chain,
         "timeline.group_id_hex",
-        &mut values,
+        &[message_id_hex, LOCAL_PUBLISH_FAILED_REASON],
     );
     let found = tx
         .prepare_cached(&format!(
@@ -2793,14 +2550,7 @@ pub(crate) fn discard_failed_send_tx(
         mention_classifier,
     )?;
     let messages = timeline_records_by_ids_tx(tx, &origin_group_id_hex, affected_message_ids)?;
-    let cause = InvalidationEvents {
-        primary: InvalidationEvent {
-            message_id_hex: &event.message_id_hex,
-            kind: event.kind,
-            tags: &event.tags,
-        },
-        others: Vec::new(),
-    };
+    let cause = InvalidationEvents::single(&event.message_id_hex, event.kind, &event.tags);
     let mut changes = timeline_changes_for_invalidation(tx, |_| Some(&cause), &before, &messages)?;
     for change in &mut changes {
         if let TimelineMessageChange::Remove { reason, .. } = change {
@@ -2918,18 +2668,17 @@ fn secure_prune_selected_app_events_tx(
             reports::retain_expired_target(tx, group_id_hex, &event.message_id_hex)?;
         }
     }
-    keep_receipts_of_pruned_reactions_tx(
-        tx,
-        group_id_hex,
-        &pruned_events,
-        &all_pruned_message_ids,
-    )?;
+    keep_receipts_of_pruned_reactions_tx(tx, &chain, &pruned_events, &all_pruned_message_ids)?;
     retain_pruned_chat_activity_tx(tx, group_id_hex, &pruned_message_ids)?;
+    let pruned_by_group = pruned_by_group
+        .into_iter()
+        .map(|(hop, ids)| (hop, ids.into_iter().collect::<Vec<_>>()))
+        .collect::<Vec<_>>();
     for (hop_hex, hop_ids) in &pruned_by_group {
-        scrub_app_event_rows_by_ids_tx(tx, hop_hex, hop_ids)?;
+        modify_message_rows_tx(tx, hop_hex, hop_ids, SCRUB_APP_EVENT)?;
         // `message_timeline.plaintext` is indexed for search; overwriting it
         // under `secure_delete` before DELETE also rewrites the old index key.
-        scrub_timeline_projection_rows_by_ids_tx(tx, hop_hex, hop_ids)?;
+        modify_message_rows_tx(tx, hop_hex, hop_ids, SCRUB_TIMELINE_ROW)?;
     }
     retained_edit_targets.retain(|id| !all_pruned_message_ids.contains(id));
     scrub_retained_edit_bodies_tx(tx, &chain, head_hex, &retained_edit_targets)?;
@@ -2939,8 +2688,13 @@ fn secure_prune_selected_app_events_tx(
     // foreign keys.
     let mut pruned = 0usize;
     for (hop_hex, hop_ids) in &pruned_by_group {
-        pruned = pruned.saturating_add(delete_app_event_rows_by_ids_tx(tx, hop_hex, hop_ids)?);
-        delete_timeline_projection_rows_by_ids_tx(tx, hop_hex, hop_ids)?;
+        pruned = pruned.saturating_add(modify_message_rows_tx(
+            tx,
+            hop_hex,
+            hop_ids,
+            "DELETE FROM app_events",
+        )?);
+        modify_message_rows_tx(tx, hop_hex, hop_ids, "DELETE FROM message_timeline")?;
         // Reactions have no timeline row themselves. Losing a target must still
         // revoke their slots, even when retention omits that target from reprojection.
         for message_id in hop_ids {
@@ -2971,14 +2725,13 @@ fn secure_prune_selected_app_events_tx(
          )"
     );
     for message_id in &item_rows {
-        let mut values = Vec::<rusqlite::types::Value>::with_capacity(chain.len() + 3);
-        values.push(rusqlite::types::Value::Text(group_id_hex.to_owned()));
-        values.push(rusqlite::types::Value::Text(message_id.clone()));
-        values.extend(chain.iter().cloned().map(rusqlite::types::Value::Text));
-        values.push(rusqlite::types::Value::Text(message_id.clone()));
+        let values = [group_id_hex, message_id.as_str()]
+            .into_iter()
+            .chain(chain.iter().map(String::as_str))
+            .chain([message_id.as_str()]);
         tx.prepare_cached(&sql)
             .storage()?
-            .execute(params_from_iter(values.iter()))
+            .execute(params_from_iter(values))
             .storage()?;
     }
     refresh_chat_list_last_message_after_secure_prune_tx(tx, group_id_hex)?;
@@ -3207,17 +2960,11 @@ pub(crate) fn upsert_message_timeline_projection_for_message_tx(
     let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, group_id_hex)?;
     let Some(row) = project_single_message_timeline_tx(tx, &chain, message_id_hex)? else {
         let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-        let mut values: Vec<rusqlite::types::Value> = chain
-            .iter()
-            .cloned()
-            .map(rusqlite::types::Value::Text)
-            .collect();
-        values.push(rusqlite::types::Value::Text(message_id_hex.to_owned()));
         tx.prepare_cached(&format!(
             "DELETE FROM message_timeline WHERE {group_clause} AND message_id_hex = ?"
         ))
         .storage()?
-        .execute(params_from_iter(values.iter()))
+        .execute(chain_params(&chain, params![message_id_hex]))
         .storage()?;
         for hop in &chain {
             reports::refresh(tx, hop, message_id_hex)?;
@@ -3315,14 +3062,8 @@ fn agent_item_rows_chain_tx(
         .storage()?;
     let mut rows = BTreeSet::new();
     for id in candidates {
-        let mut values: Vec<rusqlite::types::Value> = chain
-            .iter()
-            .cloned()
-            .map(rusqlite::types::Value::Text)
-            .collect();
-        values.push(rusqlite::types::Value::Text(id.clone()));
         let is_item: bool = stmt
-            .query_row(params_from_iter(values.iter()), |row| row.get(0))
+            .query_row(chain_params(chain, params![&id]), |row| row.get(0))
             .storage()?;
         if is_item {
             rows.insert(id);
@@ -3339,7 +3080,7 @@ fn project_single_message_timeline_tx(
     let chain_set: HashSet<&str> = chain.iter().map(String::as_str).collect();
     let chain_set_opt = (chain.len() > 1).then_some(&chain_set);
     let Some(event) = raw_app_event_chain_tx(tx, chain, message_id_hex)? else {
-        if agent_item_expired_chain_tx(tx, chain, message_id_hex)? {
+        if chain_contains_message_tx(tx, chain, "agent_item_expired_targets", message_id_hex)? {
             return Ok(None);
         }
         let held = app_events_targeting_message_chain_tx(
@@ -3359,33 +3100,12 @@ fn project_single_message_timeline_tx(
         return Ok(Some(row));
     };
 
-    let mut row = match event.kind {
-        MARMOT_APP_EVENT_KIND_CHAT | MARMOT_APP_EVENT_KIND_POLL => timeline_row_from_chat(&event),
-        MARMOT_APP_EVENT_KIND_AGENT_ITEM | MARMOT_APP_EVENT_KIND_GROUP_SYSTEM => {
-            timeline_row_from_app_event(&event)
-        }
-        // Modifier kinds never get a row of their own: reactions aggregate onto
-        // their target and deletes tombstone it. The retired agent stream
-        // start has no row either, nor an answer or a control sent to an
-        // agent (D-027). Every other kind — including app-defined custom
-        // kinds — projects a generic row.
-        MARMOT_APP_EVENT_KIND_AGENT_STREAM_START
-        | MARMOT_APP_EVENT_KIND_AGENT_REQUEST
-        | MARMOT_APP_EVENT_KIND_REACTION
-        | MARMOT_APP_EVENT_KIND_POLL_RESPONSE
-        | MARMOT_APP_EVENT_KIND_DELETE
-        | MARMOT_APP_EVENT_KIND_EDIT
-        | MARMOT_APP_EVENT_KIND_REPORT
-        | MARMOT_APP_EVENT_KIND_REVIEW
-        | MARMOT_APP_EVENT_KIND_REMOVE => return Ok(None),
-        _ => timeline_row_from_custom_event(&event),
+    let Some(mut row) = projected_event_row(&event) else {
+        return Ok(None);
     };
-
-    if event.invalidated {
-        row.invalidation_status = Some(invalidation_status(&event));
-    }
     apply_targeted_modifiers_in_chain_tx(tx, chain, &mut row)?;
-    let receipt_kept = recipient_receipt_kept_chain_tx(tx, chain, message_id_hex)?;
+    let receipt_kept =
+        chain_contains_message_tx(tx, chain, "kept_recipient_receipts", message_id_hex)?;
     settle_recipient_confirmed_send(&mut row, receipt_kept);
     if is_deleted_failed_send(&row) {
         return Ok(None);
@@ -3483,14 +3203,23 @@ fn apply_reactions_and_removals_in_chain_tx(
         {
             continue;
         }
-        row.reactions.user_reactions.push(TimelineUserReaction {
-            reaction_message_id_hex: reaction.message_id_hex.clone(),
-            target_message_id_hex: row.message_id_hex.clone(),
-            sender: reaction.sender.clone(),
-            emoji: reaction.plaintext.clone(),
-            reacted_at: reaction.recorded_at,
-        });
+        add_reaction(row, &reaction);
     }
+    summarize_reactions(row);
+    apply_message_removals_in_chain_tx(tx, chain, row)
+}
+
+fn add_reaction(row: &mut TimelineRow, reaction: &RawAppEvent) {
+    row.reactions.user_reactions.push(TimelineUserReaction {
+        reaction_message_id_hex: reaction.message_id_hex.clone(),
+        target_message_id_hex: row.message_id_hex.clone(),
+        sender: reaction.sender.clone(),
+        emoji: reaction.plaintext.clone(),
+        reacted_at: reaction.recorded_at,
+    });
+}
+
+fn summarize_reactions(row: &mut TimelineRow) {
     row.reactions.user_reactions.sort_by(|a, b| {
         a.reacted_at
             .cmp(&b.reacted_at)
@@ -3507,8 +3236,6 @@ fn apply_reactions_and_removals_in_chain_tx(
         .into_iter()
         .map(|(emoji, senders)| (emoji, senders.into_iter().collect()))
         .collect();
-
-    apply_message_removals_in_chain_tx(tx, chain, row)
 }
 
 fn apply_message_removals_in_chain_tx(
@@ -3531,19 +3258,12 @@ fn apply_message_removals_in_chain_tx(
         // source tag JSON, like raw_event_from_row; do not decode target tags.
         let chat_kind = u64_to_i64(MARMOT_APP_EVENT_KIND_CHAT)?;
         let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-        let mut values: Vec<rusqlite::types::Value> = chain
-            .iter()
-            .cloned()
-            .map(rusqlite::types::Value::Text)
-            .collect();
-        values.push(rusqlite::types::Value::Text(target.to_owned()));
-        values.push(rusqlite::types::Value::Integer(chat_kind));
         let root_is_chat: bool = tx
             .prepare_cached(&format!(
                 "SELECT EXISTS(SELECT 1 FROM app_events WHERE {group_clause} AND message_id_hex=? AND kind=?)"
             ))
             .storage()?
-            .query_row(params_from_iter(values.iter()), |r| r.get(0))
+            .query_row(chain_params(chain, params![target, chat_kind]), |r| r.get(0))
             .storage()?;
         if root_is_chat {
             let head_hex = chain
@@ -3570,24 +3290,10 @@ fn apply_message_removals_in_chain_tx(
         {
             continue;
         }
-        row.deleted = true;
-        row.deletion_source =
-            DeletionSource::from_accepted(delete.kind, &delete.sender, &row.sender);
-        row.deleted_by_message_id_hex = Some(delete.message_id_hex.clone());
-        row.plaintext.clear();
-        row.edit = None;
-        row.media = None;
-        row.deleted_peer_reaction |= peer_reacted(row);
-        row.reactions = TimelineReactionSummary::default();
+        apply_deletion(row, &delete);
     }
     if !row.deleted && row.plaintext.is_empty() && !chain.is_empty() {
         let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-        let mut values: Vec<rusqlite::types::Value> = chain
-            .iter()
-            .cloned()
-            .map(rusqlite::types::Value::Text)
-            .collect();
-        values.push(rusqlite::types::Value::Text(row.message_id_hex.clone()));
         let scrubbed: bool = tx
             .prepare_cached(&format!(
                 "SELECT EXISTS(
@@ -3598,17 +3304,30 @@ fn apply_message_removals_in_chain_tx(
                  )"
             ))
             .storage()?
-            .query_row(params_from_iter(values.iter()), |r| r.get(0))
+            .query_row(chain_params(chain, params![&row.message_id_hex]), |r| {
+                r.get(0)
+            })
             .storage()?;
         if scrubbed {
-            row.deleted = true;
-            row.plaintext.clear();
-            row.edit = None;
-            row.media = None;
-            row.reactions = TimelineReactionSummary::default();
+            clear_deleted_content(row);
         }
     }
     Ok(())
+}
+
+fn apply_deletion(row: &mut TimelineRow, delete: &RawAppEvent) {
+    row.deletion_source = DeletionSource::from_accepted(delete.kind, &delete.sender, &row.sender);
+    row.deleted_by_message_id_hex = Some(delete.message_id_hex.clone());
+    row.deleted_peer_reaction |= peer_reacted(row);
+    clear_deleted_content(row);
+}
+
+fn clear_deleted_content(row: &mut TimelineRow) {
+    row.deleted = true;
+    row.plaintext.clear();
+    row.edit = None;
+    row.media = None;
+    row.reactions = TimelineReactionSummary::default();
 }
 
 fn edit_events_targeting_message_in_chain_tx(
@@ -3621,14 +3340,6 @@ fn edit_events_targeting_message_in_chain_tx(
     }
     let group_clause =
         crate::app::reinit_lineage::group_in_clause("edges.group_id_hex", chain.len());
-    let mut values: Vec<rusqlite::types::Value> = chain
-        .iter()
-        .cloned()
-        .map(rusqlite::types::Value::Text)
-        .collect();
-    values.push(rusqlite::types::Value::Text(
-        target_message_id_hex.to_owned(),
-    ));
     let mut stmt = tx
         .prepare_cached(&format!(
             "SELECT edges.group_id_hex, edges.modifier_message_id_hex
@@ -3639,7 +3350,7 @@ fn edit_events_targeting_message_in_chain_tx(
             u64_to_i64(MARMOT_APP_EVENT_KIND_EDIT)?
         ))
         .storage()?;
-    stmt.query_map(params_from_iter(values.iter()), |row| {
+    stmt.query_map(chain_params(chain, params![target_message_id_hex]), |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })
     .storage()?
@@ -4106,65 +3817,58 @@ fn pruned_app_event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Pruned
     })
 }
 
-fn scrub_app_event_rows_by_ids_tx(
-    tx: &Connection,
-    group_id_hex: &str,
-    message_ids: &BTreeSet<String>,
-) -> StorageResult<()> {
-    let message_ids = message_ids.iter().collect::<Vec<_>>();
-    for chunk in message_ids.chunks(SQLITE_BIND_PARAMETER_CHUNK) {
-        let placeholders = std::iter::repeat_n("?", chunk.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let values = group_and_message_id_values(group_id_hex, chunk);
-        tx.execute_cached(
-            &format!(
-                "UPDATE app_events
-                 SET source_message_id_hex = NULL,
-                     source_epoch = NULL,
-                     direction = '',
-                     sender = '',
-                     plaintext = zeroblob(octet_length(plaintext)),
-                     tags_json = zeroblob(octet_length(tags_json)),
-                     invalidation_reason = NULL,
-                     origin_commit_id = NULL,
-                     retention_seconds = NULL,
-                     retention_expires_at = NULL
-                 WHERE group_id_hex = ?
-                   AND message_id_hex IN ({placeholders})"
-            ),
-            params_from_iter(values.iter()),
-        )
-        .storage()?;
-    }
-    Ok(())
-}
+const SCRUB_APP_EVENT: &str = "UPDATE app_events
+ SET source_message_id_hex = NULL,
+     source_epoch = NULL,
+     direction = '',
+     sender = '',
+     plaintext = zeroblob(octet_length(plaintext)),
+     tags_json = zeroblob(octet_length(tags_json)),
+     invalidation_reason = NULL,
+     origin_commit_id = NULL,
+     retention_seconds = NULL,
+     retention_expires_at = NULL";
 
-fn delete_app_event_rows_by_ids_tx(
+const SCRUB_TIMELINE_ROW: &str = "UPDATE message_timeline
+ SET source_message_id_hex = NULL,
+     source_epoch = NULL,
+     direction = '',
+     sender = '',
+     plaintext = zeroblob(octet_length(plaintext)),
+     tags_json = zeroblob(octet_length(tags_json)),
+     reply_to_message_id_hex = NULL,
+     media_json = CASE
+         WHEN media_json IS NULL THEN NULL
+         ELSE zeroblob(octet_length(media_json))
+     END,
+     reactions_json = zeroblob(octet_length(reactions_json)),
+     edit_json = NULL,
+     deleted_by_message_id_hex = NULL,
+     deletion_source = 'unknown',
+     invalidation_status = NULL,
+     recipient_confirmed = 0";
+
+fn modify_message_rows_tx(
     tx: &Connection,
-    group_id_hex: &str,
-    message_ids: &BTreeSet<String>,
+    group: &str,
+    ids: &[String],
+    operation: &str,
 ) -> StorageResult<usize> {
-    let message_ids = message_ids.iter().collect::<Vec<_>>();
-    let mut deleted = 0usize;
-    for chunk in message_ids.chunks(SQLITE_BIND_PARAMETER_CHUNK) {
-        let placeholders = std::iter::repeat_n("?", chunk.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let values = group_and_message_id_values(group_id_hex, chunk);
-        deleted = deleted.saturating_add(
-            tx.execute_cached(
+    let mut affected = 0usize;
+    for chunk in ids.chunks(SQLITE_BIND_PARAMETER_CHUNK) {
+        let placeholders = in_placeholders(chunk.len());
+        let values = std::iter::once(group).chain(chunk.iter().map(String::as_str));
+        let changed = tx
+            .execute_cached(
                 &format!(
-                    "DELETE FROM app_events
-                     WHERE group_id_hex = ?
-                       AND message_id_hex IN ({placeholders})"
+                    "{operation} WHERE group_id_hex = ? AND message_id_hex IN ({placeholders})"
                 ),
-                params_from_iter(values.iter()),
+                params_from_iter(values),
             )
-            .storage()?,
-        );
+            .storage()?;
+        affected = affected.saturating_add(changed);
     }
-    Ok(deleted)
+    Ok(affected)
 }
 
 /// Edit bodies also live on retained target rows and in selected chat previews.
@@ -4186,13 +3890,6 @@ fn scrub_retained_edit_bodies_tx(
     let message_ids = message_ids.iter().collect::<Vec<_>>();
     for chunk in message_ids.chunks(chunk_limit) {
         let placeholders = in_placeholders(chunk.len());
-        let mut values = Vec::<rusqlite::types::Value>::with_capacity(chain.len() + chunk.len());
-        values.extend(chain.iter().cloned().map(rusqlite::types::Value::Text));
-        values.extend(
-            chunk
-                .iter()
-                .map(|id| rusqlite::types::Value::Text((*id).clone())),
-        );
         tx.execute_cached(
             &format!(
                 "UPDATE message_timeline
@@ -4200,79 +3897,20 @@ fn scrub_retained_edit_bodies_tx(
                  WHERE {group_clause} AND message_id_hex IN ({placeholders})
                    AND edit_json IS NOT NULL"
             ),
-            params_from_iter(values.iter()),
+            params_from_iter(chain.iter().chain(chunk.iter().copied())),
         )
         .storage()?;
-        let chat_list_values = group_and_message_id_values(head_hex, chunk);
         tx.execute_cached(
             &format!(
                 "UPDATE chat_list_rows
                  SET last_message_preview = zeroblob(octet_length(last_message_preview))
                  WHERE group_id_hex = ? AND last_message_id_hex IN ({placeholders})"
             ),
-            params_from_iter(chat_list_values.iter()),
+            params_from_iter(std::iter::once(head_hex).chain(chunk.iter().map(|id| id.as_str()))),
         )
         .storage()?;
     }
     Ok(())
-}
-
-fn scrub_timeline_projection_rows_by_ids_tx(
-    tx: &Connection,
-    group_id_hex: &str,
-    message_ids: &BTreeSet<String>,
-) -> StorageResult<()> {
-    if message_ids.is_empty() {
-        return Ok(());
-    }
-    let message_ids = message_ids.iter().collect::<Vec<_>>();
-    for chunk in message_ids.chunks(SQLITE_BIND_PARAMETER_CHUNK) {
-        let placeholders = std::iter::repeat_n("?", chunk.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let values = group_and_message_id_values(group_id_hex, chunk);
-        tx.execute_cached(
-            &format!(
-                "UPDATE message_timeline
-                 SET source_message_id_hex = NULL,
-                     source_epoch = NULL,
-                     direction = '',
-                     sender = '',
-                     plaintext = zeroblob(octet_length(plaintext)),
-                     tags_json = zeroblob(octet_length(tags_json)),
-                     reply_to_message_id_hex = NULL,
-                     media_json = CASE
-                         WHEN media_json IS NULL THEN NULL
-                         ELSE zeroblob(octet_length(media_json))
-                     END,
-                     reactions_json = zeroblob(octet_length(reactions_json)),
-                     edit_json = NULL,
-                     deleted_by_message_id_hex = NULL,
-                     deletion_source = 'unknown',
-                     invalidation_status = NULL,
-                     recipient_confirmed = 0
-                 WHERE group_id_hex = ?
-                   AND message_id_hex IN ({placeholders})"
-            ),
-            params_from_iter(values.iter()),
-        )
-        .storage()?;
-    }
-    Ok(())
-}
-
-fn group_and_message_id_values(
-    group_id_hex: &str,
-    message_ids: &[&String],
-) -> Vec<rusqlite::types::Value> {
-    let mut values = Vec::<rusqlite::types::Value>::with_capacity(message_ids.len() + 1);
-    values.push(rusqlite::types::Value::Text(group_id_hex.to_owned()));
-    values.extend(
-        message_ids
-            .iter()
-            .map(|message_id| rusqlite::types::Value::Text((*message_id).clone())),
-    );
-    values
 }
 
 fn collect_media_ciphertext_hashes(tags: &[Vec<String>], out: &mut BTreeSet<String>) {
@@ -4301,33 +3939,6 @@ fn collect_media_ciphertext_hashes(tags: &[Vec<String>], out: &mut BTreeSet<Stri
             "ignored malformed media hashes during secure prune"
         );
     }
-}
-
-fn delete_timeline_projection_rows_by_ids_tx(
-    tx: &Connection,
-    group_id_hex: &str,
-    message_ids: &BTreeSet<String>,
-) -> StorageResult<()> {
-    if message_ids.is_empty() {
-        return Ok(());
-    }
-    let message_ids = message_ids.iter().collect::<Vec<_>>();
-    for chunk in message_ids.chunks(SQLITE_BIND_PARAMETER_CHUNK) {
-        let placeholders = std::iter::repeat_n("?", chunk.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let values = group_and_message_id_values(group_id_hex, chunk);
-        tx.execute_cached(
-            &format!(
-                "DELETE FROM message_timeline
-                 WHERE group_id_hex = ?
-                   AND message_id_hex IN ({placeholders})"
-            ),
-            params_from_iter(values.iter()),
-        )
-        .storage()?;
-    }
-    Ok(())
 }
 
 fn affected_timeline_message_ids_tx(
@@ -4592,7 +4203,18 @@ struct InvalidationEvents<'a> {
     others: Vec<InvalidationEvent<'a>>,
 }
 
-impl InvalidationEvents<'_> {
+impl<'a> InvalidationEvents<'a> {
+    fn single(message_id_hex: &'a str, kind: u64, tags: &'a [Vec<String>]) -> Self {
+        Self {
+            primary: InvalidationEvent {
+                message_id_hex,
+                kind,
+                tags,
+            },
+            others: Vec::new(),
+        }
+    }
+
     fn names_row(&self, row_id: &str) -> bool {
         self.primary.names_row(row_id) || self.others.iter().any(|event| event.names_row(row_id))
     }
@@ -4629,17 +4251,12 @@ fn add_invalidation_event<'a>(
     // One row may change in several ways. Keep every cause so a narrow trigger
     // cannot hide another change to its content, reactions, or quoted preview.
     for id in ids {
-        match events.entry(id) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(InvalidationEvents {
-                    primary: event,
-                    others: Vec::new(),
-                });
-            }
-            std::collections::btree_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().others.push(event);
-            }
-        }
+        events
+            .entry(id)
+            .and_modify(|causes| causes.others.push(event))
+            .or_insert_with(|| {
+                InvalidationEvents::single(event.message_id_hex, event.kind, event.tags)
+            });
     }
 }
 
@@ -4898,12 +4515,11 @@ fn reply_message_ids_for_targets_tx(
              WHERE {group_predicate}
                AND reply_to_message_id_hex IN ({placeholders})"
         );
-        let mut values = Vec::<rusqlite::types::Value>::with_capacity(chain.len() + chunk.len());
-        values.extend(chain.iter().cloned().map(rusqlite::types::Value::Text));
-        values.extend(chunk.iter().cloned().map(rusqlite::types::Value::Text));
         let mut stmt = tx.prepare_cached(&sql).storage()?;
         let chunk_ids = stmt
-            .query_map(params_from_iter(values.iter()), |row| row.get(0))
+            .query_map(params_from_iter(chain.iter().chain(chunk)), |row| {
+                row.get(0)
+            })
             .storage()?
             .collect::<Result<Vec<String>, _>>()
             .storage()?;
@@ -4926,15 +4542,8 @@ fn modifier_target_message_ids_tx(
         tags: Option<Vec<Vec<String>>>,
     }
     let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, group_id_hex)?;
-    let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-    let mut values: Vec<rusqlite::types::Value> = chain
-        .iter()
-        .cloned()
-        .map(rusqlite::types::Value::Text)
-        .collect();
-    values.push(rusqlite::types::Value::Text(message_id_hex.to_owned()));
-    let hop_order =
-        crate::app::reinit_lineage::hop_order_desc_clause(&chain, "group_id_hex", &mut values);
+    let (group_clause, hop_order, values) =
+        latest_hop_lookup(&chain, "group_id_hex", &[message_id_hex]);
     let row = tx
         .prepare_cached(&format!(
             "SELECT group_id_hex, kind, tags_json
@@ -4998,55 +4607,32 @@ fn timeline_records_by_ids_tx(
     let mut messages = Vec::new();
     for chunk in message_ids.chunks(chunk_limit) {
         let placeholders = in_placeholders(chunk.len());
-        let sql = format!(
-            "SELECT timeline.message_id_hex, timeline.source_message_id_hex, timeline.source_epoch,
-                    source.retention_seconds, source.retention_expires_at,
-                    timeline.direction, timeline.group_id_hex, timeline.sender,
-                    timeline.plaintext, timeline.kind, timeline.tags_json, timeline.timeline_at,
-                    timeline.received_at, timeline.reply_to_message_id_hex, timeline.media_json,
-                    timeline.reactions_json, timeline.deleted,
-                    timeline.deleted_by_message_id_hex, timeline.invalidation_status, timeline.edit_json, timeline.deletion_source, timeline.recipient_confirmed, timeline.timeline_order_seq,
-                    {AUTHENTICATED_TIMELINE_SYSTEM_SQL} AS authenticated_group_system,
-                    (SELECT local.client_token FROM local_message_submissions local WHERE local.group_id_hex=timeline.group_id_hex AND local.message_id_hex=timeline.message_id_hex) AS client_token,
-                    {TIMELINE_IMPORT_PROVENANCE_SQL},
-                    {TIMELINE_IMPORT_LABEL_SQL} AS imported_source_label
-             FROM message_timeline AS timeline
-             LEFT JOIN app_events AS source
-               ON source.group_id_hex = timeline.group_id_hex
-              AND source.message_id_hex = timeline.message_id_hex
-             LEFT JOIN app_event_imports AS imported
-               ON imported.group_id_hex = timeline.group_id_hex
-              AND imported.message_id_hex = timeline.message_id_hex
-             WHERE {group_predicate}
-               AND timeline.message_id_hex IN ({placeholders})"
+        let sql = timeline_record_sql(
+            false,
+            format_args!("WHERE {group_predicate} AND timeline.message_id_hex IN ({placeholders})"),
         );
-        let mut params = Vec::<rusqlite::types::Value>::with_capacity(chain.len() + chunk.len());
-        params.extend(chain.iter().cloned().map(rusqlite::types::Value::Text));
-        params.extend(chunk.iter().cloned().map(rusqlite::types::Value::Text));
         let mut stmt = tx.prepare_cached(&sql).storage()?;
         let chunk_messages = stmt
-            .query_map(params_from_iter(params.iter()), timeline_record_from_row)
+            .query_map(
+                params_from_iter(chain.iter().chain(chunk)),
+                timeline_record_from_row,
+            )
             .storage()?
             .collect::<Result<Vec<_>, _>>()
             .storage()?;
         messages.extend(chunk_messages);
     }
-    if chain.len() <= 1 {
-        messages
-            .sort_by(|left, right| left.canonical_order_key().cmp(&right.canonical_order_key()));
-        hydrate_timeline_presentation(tx, &mut messages)?;
-    } else {
+    if chain.len() > 1 {
         let hop_index_of = |g: &str| {
             u32::try_from(chain.iter().position(|c| c == g).unwrap_or(0)).unwrap_or(u32::MAX)
         };
         for message in &mut messages {
             message.lineage_hop_index = hop_index_of(&message.group_id_hex);
         }
-        messages
-            .sort_by(|left, right| left.canonical_order_key().cmp(&right.canonical_order_key()));
-        hydrate_timeline_presentation(tx, &mut messages)?;
-        stamp_lineage_head(&mut messages, &chain);
     }
+    messages.sort_by(|left, right| left.canonical_order_key().cmp(&right.canonical_order_key()));
+    hydrate_timeline_presentation(tx, &mut messages)?;
+    stamp_lineage_head(&mut messages, &chain);
     Ok(messages)
 }
 
@@ -5089,21 +4675,11 @@ fn select_timeline_rows_tx(
         let chain =
             crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, canonical.as_ref())?;
         if chain.len() > 1 {
-            let placeholders = in_placeholders(chain.len());
-            let mut values: Vec<rusqlite::types::Value> = chain
-                .iter()
-                .cloned()
-                .map(rusqlite::types::Value::Text)
-                .collect();
-            values.push(rusqlite::types::Value::Text(cursor_mid.to_owned()));
-            let hop_order = crate::app::reinit_lineage::hop_order_desc_clause(
-                &chain,
-                "group_id_hex",
-                &mut values,
-            );
+            let (group_clause, hop_order, values) =
+                latest_hop_lookup(&chain, "group_id_hex", &[cursor_mid]);
             conn.prepare_cached(&format!(
                 "SELECT group_id_hex FROM message_timeline
-                 WHERE group_id_hex IN ({placeholders}) AND message_id_hex = ?
+                 WHERE {group_clause} AND message_id_hex = ?
                  {hop_order}
                  LIMIT 1"
             ))
@@ -5156,15 +4732,8 @@ fn timeline_order_cursor_tx(
             crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, canonical.as_ref())?;
         &owned_chain
     };
-    let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-    let mut values: Vec<rusqlite::types::Value> = chain
-        .iter()
-        .cloned()
-        .map(rusqlite::types::Value::Text)
-        .collect();
-    values.push(rusqlite::types::Value::Text(message_id_hex.to_owned()));
-    let hop_order =
-        crate::app::reinit_lineage::hop_order_desc_clause(chain, "group_id_hex", &mut values);
+    let (group_clause, hop_order, values) =
+        latest_hop_lookup(chain, "group_id_hex", &[message_id_hex]);
     let row = tx
         .prepare_cached(&format!(
             "SELECT group_id_hex, source_message_id_hex, source_epoch, invalidation_status,
@@ -5302,11 +4871,6 @@ fn timeline_query_sql(
     search_cursor_group: Option<&str>,
     origins_json: Option<String>,
 ) -> StorageResult<(String, Vec<rusqlite::types::Value>)> {
-    let source = if hide_blocked {
-        "visible_message_timeline"
-    } else {
-        "message_timeline"
-    };
     let mut clauses = Vec::new();
     let mut params = Vec::new();
     let multi_hop_chain = group_chain.filter(|chain| chain.len() > 1);
@@ -5544,28 +5108,9 @@ fn timeline_query_sql(
         i64::try_from(pagination.limit + 1).unwrap_or(i64::MAX),
     ));
     Ok((
-        format!(
-            "SELECT timeline.message_id_hex, timeline.source_message_id_hex, timeline.source_epoch,
-                    source.retention_seconds, source.retention_expires_at,
-                    timeline.direction, timeline.group_id_hex, timeline.sender,
-                    timeline.plaintext, timeline.kind, timeline.tags_json, timeline.timeline_at,
-                    timeline.received_at, timeline.reply_to_message_id_hex, timeline.media_json,
-                    timeline.reactions_json, timeline.deleted,
-                    timeline.deleted_by_message_id_hex, timeline.invalidation_status, timeline.edit_json, timeline.deletion_source, timeline.recipient_confirmed, timeline.timeline_order_seq,
-                    {AUTHENTICATED_TIMELINE_SYSTEM_SQL} AS authenticated_group_system,
-                    (SELECT local.client_token FROM local_message_submissions local WHERE local.group_id_hex=timeline.group_id_hex AND local.message_id_hex=timeline.message_id_hex) AS client_token,
-                    {TIMELINE_IMPORT_PROVENANCE_SQL},
-                    {TIMELINE_IMPORT_LABEL_SQL} AS imported_source_label
-             FROM {source} AS timeline
-             LEFT JOIN app_events AS source
-               ON source.group_id_hex = timeline.group_id_hex
-              AND source.message_id_hex = timeline.message_id_hex
-             LEFT JOIN app_event_imports AS imported
-               ON imported.group_id_hex = timeline.group_id_hex
-              AND imported.message_id_hex = timeline.message_id_hex
-             {where_sql}
-             {order_sql}
-             LIMIT ?"
+        timeline_record_sql(
+            hide_blocked,
+            format_args!("{where_sql} {order_sql} LIMIT ?"),
         ),
         params,
     ))
@@ -5619,43 +5164,15 @@ fn project_group_events_in_chain(
 
     for event in &events {
         match event.kind {
-            MARMOT_APP_EVENT_KIND_CHAT | MARMOT_APP_EVENT_KIND_POLL => {
-                let mut row = timeline_row_from_chat(event);
-                if event.invalidated {
-                    row.invalidation_status = Some(invalidation_status(event));
-                }
-                timeline.insert(event.message_id_hex.clone(), row);
-            }
-            MARMOT_APP_EVENT_KIND_AGENT_ITEM | MARMOT_APP_EVENT_KIND_GROUP_SYSTEM => {
-                let mut row = timeline_row_from_app_event(event);
-                if event.invalidated {
-                    row.invalidation_status = Some(invalidation_status(event));
-                }
-                timeline.insert(event.message_id_hex.clone(), row);
-            }
             // Invalidated modifier events landed on a losing branch and MUST NOT
             // mutate canonical content, so they are skipped entirely.
-            MARMOT_APP_EVENT_KIND_REACTION if !event.invalidated => reactions.push(event.clone()),
-            MARMOT_APP_EVENT_KIND_DELETE if !event.invalidated => deletes.push(event.clone()),
-            MARMOT_APP_EVENT_KIND_REMOVE if !event.invalidated => deletes.push(event.clone()),
-            // Modifier kinds, the retired agent stream start and an answer
-            // or a control never get a row of their own. Every other kind —
-            // including app-defined custom kinds — projects a generic row.
-            MARMOT_APP_EVENT_KIND_AGENT_STREAM_START
-            | MARMOT_APP_EVENT_KIND_AGENT_REQUEST
-            | MARMOT_APP_EVENT_KIND_REACTION
-            | MARMOT_APP_EVENT_KIND_POLL_RESPONSE
-            | MARMOT_APP_EVENT_KIND_DELETE
-            | MARMOT_APP_EVENT_KIND_EDIT
-            | MARMOT_APP_EVENT_KIND_REPORT
-            | MARMOT_APP_EVENT_KIND_REVIEW
-            | MARMOT_APP_EVENT_KIND_REMOVE => {}
+            MARMOT_APP_EVENT_KIND_REACTION if !event.invalidated => reactions.push(event),
+            MARMOT_APP_EVENT_KIND_DELETE if !event.invalidated => deletes.push(event),
+            MARMOT_APP_EVENT_KIND_REMOVE if !event.invalidated => deletes.push(event),
             _ => {
-                let mut row = timeline_row_from_custom_event(event);
-                if event.invalidated {
-                    row.invalidation_status = Some(invalidation_status(event));
+                if let Some(row) = projected_event_row(event) {
+                    timeline.insert(event.message_id_hex.clone(), row);
                 }
-                timeline.insert(event.message_id_hex.clone(), row);
             }
         }
     }
@@ -5691,32 +5208,10 @@ fn project_group_events_in_chain(
         let Some(row) = timeline.get_mut(target) else {
             continue;
         };
-        let reaction_record = TimelineUserReaction {
-            reaction_message_id_hex: reaction.message_id_hex.clone(),
-            target_message_id_hex: target.to_owned(),
-            sender: reaction.sender.clone(),
-            emoji: reaction.plaintext.clone(),
-            reacted_at: reaction.recorded_at,
-        };
-        row.reactions.user_reactions.push(reaction_record);
+        add_reaction(row, reaction);
     }
     for row in timeline.values_mut() {
-        row.reactions.user_reactions.sort_by(|a, b| {
-            a.reacted_at
-                .cmp(&b.reacted_at)
-                .then_with(|| a.reaction_message_id_hex.cmp(&b.reaction_message_id_hex))
-        });
-        let mut by_emoji = BTreeMap::<String, BTreeSet<String>>::new();
-        for reaction in &row.reactions.user_reactions {
-            by_emoji
-                .entry(reaction.emoji.clone())
-                .or_default()
-                .insert(reaction.sender.clone());
-        }
-        row.reactions.by_emoji = by_emoji
-            .into_iter()
-            .map(|(emoji, senders)| (emoji, senders.into_iter().collect()))
-            .collect();
+        summarize_reactions(row);
     }
 
     deletes.sort_by(|a, b| {
@@ -5744,15 +5239,7 @@ fn project_group_events_in_chain(
             } else if row.sender != delete.sender && !delete.moderation_grant {
                 continue;
             }
-            row.deleted = true;
-            row.deletion_source =
-                DeletionSource::from_accepted(delete.kind, &delete.sender, &row.sender);
-            row.deleted_by_message_id_hex = Some(delete.message_id_hex.clone());
-            row.plaintext.clear();
-            row.edit = None;
-            row.media = None;
-            row.deleted_peer_reaction |= peer_reacted(row);
-            row.reactions = TimelineReactionSummary::default();
+            apply_deletion(row, delete);
         }
     }
 
@@ -5763,30 +5250,6 @@ fn project_group_events_in_chain(
             .then_with(|| a.message_id_hex.cmp(&b.message_id_hex))
     });
     rows
-}
-
-fn scrubbed_app_event_ids_chain_tx(
-    tx: &Connection,
-    chain: &[String],
-) -> StorageResult<HashSet<String>> {
-    if chain.is_empty() {
-        return Ok(HashSet::new());
-    }
-    let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-    let mut stmt = tx
-        .prepare_cached(&format!(
-            "SELECT message_id_hex
-             FROM app_events
-             WHERE {group_clause}
-               AND content_scrubbed != 0"
-        ))
-        .storage()?;
-    stmt.query_map(params_from_iter(chain.iter().map(String::as_str)), |row| {
-        row.get::<_, String>(0)
-    })
-    .storage()?
-    .collect::<Result<HashSet<_>, _>>()
-    .storage()
 }
 
 /// Whether `message_id_hex` is an own send that failed and no relay accepted,
@@ -5800,15 +5263,6 @@ fn failed_unaccepted_send_chain_tx(
         return Ok(false);
     }
     let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-    let mut values: Vec<rusqlite::types::Value> = chain
-        .iter()
-        .cloned()
-        .map(rusqlite::types::Value::Text)
-        .collect();
-    values.push(rusqlite::types::Value::Text(message_id_hex.to_owned()));
-    values.push(rusqlite::types::Value::Text(
-        LOCAL_PUBLISH_FAILED_REASON.to_owned(),
-    ));
     tx.prepare_cached(&format!(
         "SELECT EXISTS(
              SELECT 1 FROM app_events
@@ -5818,73 +5272,40 @@ fn failed_unaccepted_send_chain_tx(
          )"
     ))
     .storage()?
-    .query_row(params_from_iter(values.iter()), |row| row.get(0))
+    .query_row(
+        chain_params(chain, params![message_id_hex, LOCAL_PUBLISH_FAILED_REASON]),
+        |row| row.get(0),
+    )
     .storage()
 }
 
 /// The rows among `message_ids` whose projection is recipient-confirmed, read
 /// before a write so [`mark_recipient_confirmation_changes`] can tell which
 /// rows the write confirmed or unconfirmed.
-/// The ids among `message_ids` that have a timeline row.
-fn materialized_timeline_ids_tx(
+/// With an empty filter, return all ids with a timeline row.
+fn timeline_presence_tx(
     conn: &Connection,
     group_id_hex: &str,
     message_ids: &BTreeSet<String>,
+    filter: &str,
 ) -> StorageResult<BTreeSet<String>> {
     if message_ids.is_empty() {
         return Ok(BTreeSet::new());
     }
     let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group_id_hex)?;
-    let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
+    let groups = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
     let mut stmt = conn
         .prepare_cached(&format!(
-            "SELECT 1 FROM message_timeline WHERE {group_clause} AND message_id_hex = ?"
+            "SELECT 1 FROM message_timeline WHERE {groups} AND message_id_hex = ?{filter}"
         ))
         .storage()?;
     let mut present = BTreeSet::new();
-    for message_id_hex in message_ids {
-        let mut values: Vec<rusqlite::types::Value> = chain
-            .iter()
-            .cloned()
-            .map(rusqlite::types::Value::Text)
-            .collect();
-        values.push(rusqlite::types::Value::Text(message_id_hex.clone()));
-        if stmt.exists(params_from_iter(values.iter())).storage()? {
-            present.insert(message_id_hex.clone());
+    for id in message_ids {
+        if stmt.exists(chain_params(&chain, params![id])).storage()? {
+            present.insert(id.clone());
         }
     }
     Ok(present)
-}
-
-fn recipient_confirmed_ids_tx(
-    conn: &Connection,
-    group_id_hex: &str,
-    message_ids: &BTreeSet<String>,
-) -> StorageResult<BTreeSet<String>> {
-    if message_ids.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group_id_hex)?;
-    let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-    let mut stmt = conn
-        .prepare_cached(&format!(
-            "SELECT 1 FROM message_timeline
-             WHERE {group_clause} AND message_id_hex = ? AND recipient_confirmed = 1"
-        ))
-        .storage()?;
-    let mut confirmed = BTreeSet::new();
-    for message_id_hex in message_ids {
-        let mut values: Vec<rusqlite::types::Value> = chain
-            .iter()
-            .cloned()
-            .map(rusqlite::types::Value::Text)
-            .collect();
-        values.push(rusqlite::types::Value::Text(message_id_hex.clone()));
-        if stmt.exists(params_from_iter(values.iter())).storage()? {
-            confirmed.insert(message_id_hex.clone());
-        }
-    }
-    Ok(confirmed)
 }
 
 /// Report a row whose recipient confirmation changed as a delivery update.
@@ -5986,11 +5407,10 @@ fn peer_reacted(row: &TimelineRow) -> bool {
 /// deleted with the send.
 fn keep_receipts_of_pruned_reactions_tx(
     tx: &Connection,
-    group_id_hex: &str,
+    chain: &[String],
     pruned_events: &[PrunedAppEvent],
     pruned_message_ids: &BTreeSet<String>,
 ) -> StorageResult<()> {
-    let mut chain_cache = None::<Vec<String>>;
     for event in pruned_events
         .iter()
         .filter(|event| event.kind == MARMOT_APP_EVENT_KIND_REACTION)
@@ -5999,25 +5419,11 @@ fn keep_receipts_of_pruned_reactions_tx(
             if pruned_message_ids.contains(target) {
                 continue;
             }
-            let chain = if let Some(chain) = chain_cache.as_ref() {
-                chain
-            } else {
-                let resolved =
-                    crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, group_id_hex)?;
-                chain_cache.insert(resolved)
-            };
             // Only a reaction the projection counted as the peer's evidence
             // keeps a receipt: not the account's own, and not one retracted
             // or invalidated, which the projection already left out.
             let group_clause =
                 crate::app::reinit_lineage::group_in_clause("t.group_id_hex", chain.len());
-            let mut values: Vec<rusqlite::types::Value> = chain
-                .iter()
-                .cloned()
-                .map(rusqlite::types::Value::Text)
-                .collect();
-            values.push(rusqlite::types::Value::Text(target.to_owned()));
-            values.push(rusqlite::types::Value::Text(event.message_id_hex.clone()));
             tx.prepare_cached(&format!(
                 "INSERT OR IGNORE INTO kept_recipient_receipts (group_id_hex, message_id_hex)
                  SELECT t.group_id_hex, t.message_id_hex FROM message_timeline AS t
@@ -6031,7 +5437,7 @@ fn keep_receipts_of_pruned_reactions_tx(
                    )"
             ))
             .storage()?
-            .execute(params_from_iter(values.iter()))
+            .execute(chain_params(chain, params![target, &event.message_id_hex]))
             .storage()?;
         }
     }
@@ -6044,6 +5450,31 @@ fn is_editable_message(kind: u64, tags: &[Vec<String>]) -> bool {
         || is_nip22_comment(kind, tags)
 }
 
+fn projected_event_row(event: &RawAppEvent) -> Option<TimelineRow> {
+    let mut row = match event.kind {
+        MARMOT_APP_EVENT_KIND_CHAT | MARMOT_APP_EVENT_KIND_POLL => timeline_row_from_chat(event),
+        MARMOT_APP_EVENT_KIND_AGENT_ITEM | MARMOT_APP_EVENT_KIND_GROUP_SYSTEM => {
+            timeline_row_from_app_event(event)
+        }
+        // Modifiers aggregate onto their targets. The retired agent stream start,
+        // answers and controls have no row either (D-027).
+        MARMOT_APP_EVENT_KIND_AGENT_STREAM_START
+        | MARMOT_APP_EVENT_KIND_AGENT_REQUEST
+        | MARMOT_APP_EVENT_KIND_REACTION
+        | MARMOT_APP_EVENT_KIND_POLL_RESPONSE
+        | MARMOT_APP_EVENT_KIND_DELETE
+        | MARMOT_APP_EVENT_KIND_EDIT
+        | MARMOT_APP_EVENT_KIND_REPORT
+        | MARMOT_APP_EVENT_KIND_REVIEW
+        | MARMOT_APP_EVENT_KIND_REMOVE => return None,
+        _ => timeline_row_from_custom_event(event),
+    };
+    if event.invalidated {
+        row.invalidation_status = Some(invalidation_status(event));
+    }
+    Some(row)
+}
+
 fn timeline_row_from_chat(event: &RawAppEvent) -> TimelineRow {
     let media = if event.kind == MARMOT_APP_EVENT_KIND_CHAT {
         media_metadata(&event.tags)
@@ -6051,34 +5482,28 @@ fn timeline_row_from_chat(event: &RawAppEvent) -> TimelineRow {
         None
     };
     TimelineRow {
-        message_id_hex: event.message_id_hex.clone(),
-        source_message_id_hex: event.source_message_id_hex.clone(),
-        source_epoch: event.source_epoch,
-        direction: event.direction.clone(),
-        group_id_hex: event.group_id_hex.clone(),
-        sender: event.sender.clone(),
-        plaintext: event.plaintext.clone(),
-        kind: event.kind,
-        tags: event.tags.clone(),
-        timeline_at: event.recorded_at,
-        received_at: event.received_at,
         reply_to_message_id_hex: tag_value(&event.tags, QUOTE_REF_TAG)
             .or_else(|| tag_value(&event.tags, EVENT_REF_TAG))
             .map(ToOwned::to_owned),
         media,
-        reactions: TimelineReactionSummary::default(),
-        edit: None,
-        deleted: false,
-        deletion_source: Default::default(),
-        deleted_by_message_id_hex: None,
-        invalidation_status: None,
-        recipient_confirmed: false,
-        deleted_peer_reaction: false,
-        order_seq: 0,
+        ..base_timeline_row(event)
     }
 }
 
 fn timeline_row_from_app_event(event: &RawAppEvent) -> TimelineRow {
+    TimelineRow {
+        reply_to_message_id_hex: if event.kind == MARMOT_APP_EVENT_KIND_AGENT_ITEM {
+            // A turn names the chat message that started it, and an item in
+            // a thread its parent; an unreadable item names nothing.
+            cgka_traits::agent_item_reply_target(&event.tags)
+        } else {
+            tag_value(&event.tags, EVENT_REF_TAG).map(ToOwned::to_owned)
+        },
+        ..base_timeline_row(event)
+    }
+}
+
+fn base_timeline_row(event: &RawAppEvent) -> TimelineRow {
     TimelineRow {
         message_id_hex: event.message_id_hex.clone(),
         source_message_id_hex: event.source_message_id_hex.clone(),
@@ -6091,13 +5516,7 @@ fn timeline_row_from_app_event(event: &RawAppEvent) -> TimelineRow {
         tags: event.tags.clone(),
         timeline_at: event.recorded_at,
         received_at: event.received_at,
-        reply_to_message_id_hex: if event.kind == MARMOT_APP_EVENT_KIND_AGENT_ITEM {
-            // A turn names the chat message that started it, and an item in
-            // a thread its parent; an unreadable item names nothing.
-            cgka_traits::agent_item_reply_target(&event.tags)
-        } else {
-            tag_value(&event.tags, EVENT_REF_TAG).map(ToOwned::to_owned)
-        },
+        reply_to_message_id_hex: None,
         media: None,
         reactions: TimelineReactionSummary::default(),
         edit: None,
@@ -6122,10 +5541,7 @@ fn timeline_row_from_custom_event(event: &RawAppEvent) -> TimelineRow {
             ..timeline_row_from_app_event(event)
         };
     }
-    TimelineRow {
-        reply_to_message_id_hex: None,
-        ..timeline_row_from_app_event(event)
-    }
+    base_timeline_row(event)
 }
 
 /// The projected invalidation status for an invalidated event: the engine
@@ -6214,47 +5630,49 @@ fn visible_timeline_record(
     let group_id_hex = canonical_group_id_hex(group_id_hex);
     let chain =
         crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group_id_hex.as_ref())?;
-    let group_clause =
-        crate::app::reinit_lineage::group_in_clause("timeline.group_id_hex", chain.len());
-    let mut values: Vec<rusqlite::types::Value> = chain
-        .iter()
-        .cloned()
-        .map(rusqlite::types::Value::Text)
-        .collect();
-    values.push(rusqlite::types::Value::Text(message_id_hex.to_owned()));
-    let hop_order = crate::app::reinit_lineage::hop_order_desc_clause(
-        &chain,
-        "timeline.group_id_hex",
-        &mut values,
+    let (group_clause, hop_order, values) =
+        latest_hop_lookup(&chain, "timeline.group_id_hex", &[message_id_hex]);
+    let sql = timeline_record_sql(
+        true,
+        format_args!("WHERE {group_clause} AND timeline.message_id_hex = ? {hop_order} LIMIT 1"),
     );
-    conn.prepare_cached(&format!(
+    conn.prepare_cached(&sql)
+        .storage()?
+        .query_row(params_from_iter(values.iter()), timeline_record_from_row)
+        .optional()
+        .storage()
+}
+
+fn timeline_record_sql(hide_blocked: bool, suffix: std::fmt::Arguments<'_>) -> String {
+    let source = if hide_blocked {
+        "visible_message_timeline"
+    } else {
+        "message_timeline"
+    };
+    format!(
         "SELECT timeline.message_id_hex, timeline.source_message_id_hex, timeline.source_epoch,
                 source.retention_seconds, source.retention_expires_at,
                 timeline.direction, timeline.group_id_hex, timeline.sender,
                 timeline.plaintext, timeline.kind, timeline.tags_json, timeline.timeline_at,
                 timeline.received_at, timeline.reply_to_message_id_hex, timeline.media_json,
                 timeline.reactions_json, timeline.deleted,
-                timeline.deleted_by_message_id_hex, timeline.invalidation_status, timeline.edit_json, timeline.deletion_source, timeline.recipient_confirmed, timeline.timeline_order_seq,
-            {AUTHENTICATED_TIMELINE_SYSTEM_SQL} AS authenticated_group_system,
-            (SELECT local.client_token FROM local_message_submissions local WHERE local.group_id_hex=timeline.group_id_hex AND local.message_id_hex=timeline.message_id_hex) AS client_token,
+                timeline.deleted_by_message_id_hex, timeline.invalidation_status, timeline.edit_json,
+                timeline.deletion_source, timeline.recipient_confirmed, timeline.timeline_order_seq,
+                {AUTHENTICATED_TIMELINE_SYSTEM_SQL} AS authenticated_group_system,
+                (SELECT local.client_token FROM local_message_submissions local
+                 WHERE local.group_id_hex = timeline.group_id_hex
+                   AND local.message_id_hex = timeline.message_id_hex) AS client_token,
                 {TIMELINE_IMPORT_PROVENANCE_SQL},
                 {TIMELINE_IMPORT_LABEL_SQL} AS imported_source_label
-         FROM visible_message_timeline AS timeline
+         FROM {source} AS timeline
          LEFT JOIN app_events AS source
            ON source.group_id_hex = timeline.group_id_hex
           AND source.message_id_hex = timeline.message_id_hex
          LEFT JOIN app_event_imports AS imported
            ON imported.group_id_hex = timeline.group_id_hex
           AND imported.message_id_hex = timeline.message_id_hex
-         WHERE {group_clause}
-           AND timeline.message_id_hex = ?
-         {hop_order}
-         LIMIT 1"
-    ))
-    .storage()?
-    .query_row(params_from_iter(values.iter()), timeline_record_from_row)
-    .optional()
-    .storage()
+         {suffix}"
+    )
 }
 
 fn timeline_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineMessageRecord> {

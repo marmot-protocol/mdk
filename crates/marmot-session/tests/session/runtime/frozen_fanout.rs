@@ -1,7 +1,7 @@
 #[tokio::test]
 async fn retained_welcome_retry_cutoff() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("retained Welcome scheduling key").unwrap();
+    let key = raw_test_key("retained Welcome scheduling key");
     let path = dir.path().join("alice.sqlite");
     let mut alice = session(&path, &key, b"welcome-retry-alice");
     let mut bob = session(dir.path().join("bob.sqlite"), &key, b"welcome-retry-bob");
@@ -204,7 +204,7 @@ async fn retained_welcome_retry_cutoff() {
 async fn mixed_welcome_retry_cutoff() {
     for welcome_first in [true, false] {
         let dir = relaxed_storage_dir().unwrap();
-        let key = SqlCipherKey::new("mixed Welcome scheduling key").unwrap();
+        let key = raw_test_key("mixed Welcome scheduling key");
         let path = dir.path().join("alice.sqlite");
         let mut alice = session(&path, &key, b"mixed-retry-alice");
         let mut bob = session(dir.path().join("bob.sqlite"), &key, b"mixed-retry-bob");
@@ -462,7 +462,7 @@ async fn assert_frozen_fanout_case(
     expect_unresolved: bool,
 ) {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot fanout matrix key").unwrap();
+    let key = raw_test_key("marmot fanout matrix key");
     let mut alice = session(
         dir.path().join("alice.sqlite"),
         &key,
@@ -652,7 +652,7 @@ async fn terminal_application_fanout_replays_failure_after_restart_before_delete
         ),
     ] {
         let dir = relaxed_storage_dir().unwrap();
-        let key = SqlCipherKey::new("marmot terminal app fanout key").unwrap();
+        let key = raw_test_key("marmot terminal app fanout key");
         let database = dir.path().join("alice.sqlite");
         let mut alice = session(&database, &key, b"alice-terminal-app-fanout");
         let created = alice
@@ -775,7 +775,7 @@ async fn terminal_application_fanout_replays_failure_after_restart_before_delete
 #[tokio::test]
 async fn terminally_failed_queued_app_message_is_retired_instead_of_rearmed() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot terminal queued app key").unwrap();
+    let key = raw_test_key("marmot terminal queued app key");
     let mut alice = session(
         dir.path().join("alice.sqlite"),
         &key,
@@ -847,7 +847,7 @@ async fn terminally_failed_queued_app_message_is_retired_instead_of_rearmed() {
 #[tokio::test]
 async fn queued_app_message_with_missing_route_remains_retryable() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot queued app missing route key").unwrap();
+    let key = raw_test_key("marmot queued app missing route key");
     let mut alice = session(
         dir.path().join("alice.sqlite"),
         &key,
@@ -900,7 +900,7 @@ async fn queued_app_message_with_missing_route_remains_retryable() {
 #[tokio::test]
 async fn deferred_fanout_blocks_newer_sends_but_not_convergence_settlement() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot ordered fanout key").unwrap();
+    let key = raw_test_key("marmot ordered fanout key");
     let mut alice = session(
         dir.path().join("alice.sqlite"),
         &key,
@@ -1111,7 +1111,7 @@ async fn met_quorum_tail_does_not_hide_newer_unmet_quorum_fanout() {
 /// Exercise both replication-only debt and an unsafe publication hidden behind it.
 async fn assert_met_quorum_secondary_retry(newer_below_quorum: bool) {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot met quorum ordered fanout key").unwrap();
+    let key = raw_test_key("marmot met quorum ordered fanout key");
     let alice_path = dir.path().join("alice.sqlite");
     let audit_path = dir.path().join("application-audit.jsonl");
     let open_alice = || {
@@ -1470,7 +1470,7 @@ async fn ambiguous_commit_retries_exact_event_after_restart_and_peer_can_advance
     let dir = relaxed_storage_dir().unwrap();
     let alice_path = dir.path().join("alice-unknown-retry.sqlite");
     let key_text = "marmot unknown retry key";
-    let key = SqlCipherKey::new(key_text).unwrap();
+    let key = raw_test_key(key_text);
     let mut alice = session(&alice_path, &key, b"alice-unknown-retry");
     let mut bob = session(
         dir.path().join("bob-unknown-retry.sqlite"),
@@ -1561,7 +1561,7 @@ async fn ambiguous_commit_retries_exact_event_after_restart_and_peer_can_advance
     adapter.error_for_endpoints(Vec::new());
     let reopened = session(
         &alice_path,
-        &SqlCipherKey::new(key_text).unwrap(),
+        &raw_test_key(key_text),
         b"alice-unknown-retry",
     );
     let mut restarted = AccountDeviceRuntime::new(
@@ -1598,7 +1598,7 @@ async fn ambiguous_commit_retries_exact_event_after_restart_and_peer_can_advance
 #[tokio::test]
 async fn ambiguous_application_publish_is_retained_without_definite_failure() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot unknown app message key").unwrap();
+    let key = raw_test_key("marmot unknown app message key");
     let mut alice = session(
         dir.path().join("alice-unknown-app.sqlite"),
         &key,
@@ -1685,7 +1685,7 @@ async fn ambiguous_application_publish_is_retained_without_definite_failure() {
 #[tokio::test]
 async fn legacy_create_seal_refusal_reopens_as_a_solo_group() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot refused create key").unwrap();
+    let key = raw_test_key("marmot refused create key");
     let alice_path = dir.path().join("alice-refused-create.sqlite");
     let alice_identity = b"alice-refused-create";
     let sealer = Arc::new(SwitchableSealer::default());
@@ -1788,7 +1788,7 @@ async fn ambiguous_legacy_create_welcome_confirms_after_restart_with_exact_retry
     let dir = relaxed_storage_dir().unwrap();
     let alice_path = dir.path().join("alice-create-unknown.sqlite");
     let key_text = "marmot unknown create key";
-    let key = SqlCipherKey::new(key_text).unwrap();
+    let key = raw_test_key(key_text);
     let alice = session(&alice_path, &key, b"alice-create-unknown");
     let mut bob = session(
         dir.path().join("bob-create-unknown.sqlite"),
@@ -1840,7 +1840,7 @@ async fn ambiguous_legacy_create_welcome_confirms_after_restart_with_exact_retry
     adapter.fail_endpoints_as(Vec::new(), TransportEndpointFailureKind::PossiblyExposed);
     let reopened = session(
         &alice_path,
-        &SqlCipherKey::new(key_text).unwrap(),
+        &raw_test_key(key_text),
         b"alice-create-unknown",
     );
     let mut restarted = AccountDeviceRuntime::new(
@@ -1879,7 +1879,7 @@ async fn ambiguous_invite_commit_recovery_publishes_its_frozen_welcome() {
     let dir = relaxed_storage_dir().unwrap();
     let alice_path = dir.path().join("alice-invite-unknown.sqlite");
     let key_text = "marmot unknown invite key";
-    let key = SqlCipherKey::new(key_text).unwrap();
+    let key = raw_test_key(key_text);
     let mut alice = session(&alice_path, &key, b"alice-invite-unknown");
     let mut bob = session(
         dir.path().join("bob-invite-unknown.sqlite"),
@@ -1954,7 +1954,7 @@ async fn ambiguous_invite_commit_recovery_publishes_its_frozen_welcome() {
     adapter.accept_only_endpoints(vec![group_endpoint, inbox_endpoint]);
     let reopened = session(
         &alice_path,
-        &SqlCipherKey::new(key_text).unwrap(),
+        &raw_test_key(key_text),
         b"alice-invite-unknown",
     );
     let mut restarted = AccountDeviceRuntime::new(
@@ -1997,7 +1997,7 @@ async fn ambiguous_disband_recovery_preserves_terminal_pending_kind() {
     let dir = relaxed_storage_dir().unwrap();
     let alice_path = dir.path().join("alice-disband-unknown.sqlite");
     let key_text = "marmot unknown disband key";
-    let key = SqlCipherKey::new(key_text).unwrap();
+    let key = raw_test_key(key_text);
     let mut alice = current_session(&alice_path, &key, b"alice-disband-unknown");
     let created = alice
         .create_group(CreateGroupRequest {
@@ -2052,7 +2052,7 @@ async fn ambiguous_disband_recovery_preserves_terminal_pending_kind() {
     adapter.accept_only_endpoints(vec![endpoint]);
     let reopened = current_session(
         &alice_path,
-        &SqlCipherKey::new(key_text).unwrap(),
+        &raw_test_key(key_text),
         b"alice-disband-unknown",
     );
     let mut restarted = AccountDeviceRuntime::new(
@@ -2120,7 +2120,7 @@ async fn assert_frozen_fanout_restart_edge(
     let dir = relaxed_storage_dir().unwrap();
     let alice_path = dir.path().join("alice-restart-edge.sqlite");
     let key_text = "marmot fanout restart edge key";
-    let key = SqlCipherKey::new(key_text).unwrap();
+    let key = raw_test_key(key_text);
     let mut alice = session(&alice_path, &key, b"alice-fanout-restart-edge");
     let mut bob = session(
         dir.path().join("bob-restart-edge.sqlite"),
@@ -2205,13 +2205,13 @@ async fn assert_frozen_fanout_restart_edge(
     let reopened = if resume_via_deferred_advance {
         deferred_session(
             &alice_path,
-            &SqlCipherKey::new(key_text).unwrap(),
+            &raw_test_key(key_text),
             b"alice-fanout-restart-edge",
         )
     } else {
         session(
             &alice_path,
-            &SqlCipherKey::new(key_text).unwrap(),
+            &raw_test_key(key_text),
             b"alice-fanout-restart-edge",
         )
     };
@@ -2276,7 +2276,7 @@ async fn frozen_fanout_survives_crash_and_ignores_changed_routing_on_resume() {
     let dir = relaxed_storage_dir().unwrap();
     let alice_path = dir.path().join("alice-frozen-fanout.sqlite");
     let key_text = "marmot frozen fanout key";
-    let key = SqlCipherKey::new(key_text).unwrap();
+    let key = raw_test_key(key_text);
     let mut alice = session(&alice_path, &key, b"alice-frozen-fanout");
     let mut bob = session(
         dir.path().join("bob-frozen-fanout.sqlite"),
@@ -2347,7 +2347,7 @@ async fn frozen_fanout_survives_crash_and_ignores_changed_routing_on_resume() {
     {
         let stored = SqliteAccountStorage::open_encrypted(
             &alice_path,
-            &SqlCipherKey::new(key_text).unwrap(),
+            &raw_test_key(key_text),
         )
         .unwrap();
         let fanouts = stored.list_outbound_fanouts().unwrap();
@@ -2368,7 +2368,7 @@ async fn frozen_fanout_survives_crash_and_ignores_changed_routing_on_resume() {
 
     let reopened = session(
         &alice_path,
-        &SqlCipherKey::new(key_text).unwrap(),
+        &raw_test_key(key_text),
         b"alice-frozen-fanout",
     );
     let replacement_endpoints = vec![TransportEndpoint("wss://replacement.example".into())];
@@ -2534,7 +2534,7 @@ async fn wait_for_publish_count<F: std::future::Future>(
 async fn invite_quorum_survives_restart() {
     for required_acks in [0, 1, 2] {
         let dir = relaxed_storage_dir().unwrap();
-        let key = SqlCipherKey::new("invite quorum test key").unwrap();
+        let key = raw_test_key("invite quorum test key");
         let alice_path = dir.path().join("alice.sqlite");
         let mut alice = session(&alice_path, &key, b"invite-quorum-alice");
         let mut bob = session(dir.path().join("bob.sqlite"), &key, b"invite-quorum-bob");
@@ -2723,7 +2723,7 @@ async fn invite_quorum_survives_restart() {
 async fn secondary_retry_yield_preserves_exact_fanout_and_required_quorum() {
     for required_acks in [1, 2] {
         let dir = relaxed_storage_dir().unwrap();
-        let key = SqlCipherKey::new("secondary retry yield key").unwrap();
+        let key = raw_test_key("secondary retry yield key");
         let path = dir.path().join("alice.sqlite");
         let mut alice = session(&path, &key, b"secondary-yield-alice");
         let mut bob = session(dir.path().join("bob.sqlite"), &key, b"secondary-yield-bob");
@@ -2953,7 +2953,7 @@ async fn recovery_live_cancel_resume() {
 #[tokio::test]
 async fn recovery_one_admin_device() {
     let mut peers = recovery_peers(0).await;
-    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+    let key = raw_test_key("live recovery cancellation key");
     let mut sibling = Device::open(
         peers._dir.path().join("admin-sibling.sqlite"),
         &key,
@@ -3463,7 +3463,7 @@ async fn recovery_peers_in(extra_updates: u32, ciphersuite: u16) -> RecoveryPeer
     use cgka_traits::storage::GroupStorage;
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+    let key = raw_test_key("live recovery cancellation key");
     let bob_path = dir.path().join("bob.sqlite");
     let mut bob_device = recovery_device(bob_path.clone(), &key, b"cancel-bob", ciphersuite).await;
     let filler = recovery_device(
@@ -3519,7 +3519,7 @@ async fn recovery_peers_in(extra_updates: u32, ciphersuite: u16) -> RecoveryPeer
     drop(bob_device);
     let store = storage_sqlite::SqliteAccountStorage::open_encrypted(
         &bob_path,
-        &SqlCipherKey::new(key.as_secret_str()).unwrap(),
+        &key,
     )
     .unwrap();
     let mut frozen = store.get_group(&group).unwrap();
@@ -3772,7 +3772,7 @@ async fn a_recovery_job_makes_session_maintenance_due() {
     let after = peers.coordinator.maintenance_due(&[]).unwrap();
     let storage = SqliteAccountStorage::open_encrypted(
         peers._dir.path().join("alice.sqlite"),
-        &SqlCipherKey::new("live recovery cancellation key").unwrap(),
+        &raw_test_key("live recovery cancellation key"),
     )
     .unwrap();
     let retry_at = storage
@@ -3799,7 +3799,7 @@ async fn quorum_met_secondary_relay_finishes_in_detached_tail_without_cancellati
     use cgka_traits::FanoutTargetStatus;
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("detached quorum secondary key").unwrap();
+    let key = raw_test_key("detached quorum secondary key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"detach-alice");
     let created = alice
         .create_group(CreateGroupRequest {
@@ -3921,7 +3921,7 @@ async fn quorum_met_secondary_relay_finishes_in_detached_tail_without_cancellati
 #[tokio::test]
 async fn a_detached_send_takes_its_turn_before_the_host_adopts_its_tail() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("detached tail lock key").unwrap();
+    let key = raw_test_key("detached tail lock key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"detach-lock-alice");
     let mut groups = Vec::new();
     for name in ["shared relays", "slow relay only"] {
@@ -4032,7 +4032,7 @@ async fn abandoned_detached_fanout_tail_leaves_attempting_target_retryable() {
     use cgka_traits::FanoutTargetStatus;
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("abandoned detached tail key").unwrap();
+    let key = raw_test_key("abandoned detached tail key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"abandon-alice");
     let created = alice
         .create_group(CreateGroupRequest {
@@ -4126,7 +4126,7 @@ async fn abandoned_detached_fanout_tail_leaves_attempting_target_retryable() {
 #[tokio::test]
 async fn detached_fanout_tail_records_real_secondary_failure_for_backoff() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("failed detached tail key").unwrap();
+    let key = raw_test_key("failed detached tail key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"fail-tail-alice");
     let created = alice
         .create_group(CreateGroupRequest {
@@ -4209,7 +4209,7 @@ async fn confirmed_secondary_retry_yields_into_detached_tail() {
     use cgka_traits::FanoutTargetStatus;
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("yield detached tail key").unwrap();
+    let key = raw_test_key("yield detached tail key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"yield-tail-alice");
     let created = alice
         .create_group(CreateGroupRequest {
@@ -4342,7 +4342,7 @@ async fn confirmed_secondary_retry_yields_into_detached_tail() {
 #[tokio::test]
 async fn detached_fanout_tail_terminal_rejection_ends_target_and_retires_fanout() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("terminal rejected detached tail key").unwrap();
+    let key = raw_test_key("terminal rejected detached tail key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"term-rej-alice");
     let created = alice
         .create_group(CreateGroupRequest {
@@ -4440,7 +4440,7 @@ async fn detached_fanout_tail_terminal_rejection_ends_target_and_retires_fanout(
 #[tokio::test]
 async fn retryable_unavailable_backs_off_exponentially_to_one_hour() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("exponential unavailable backoff key").unwrap();
+    let key = raw_test_key("exponential unavailable backoff key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"exp-unavail-alice");
     let created = alice
         .create_group(CreateGroupRequest {
@@ -4565,7 +4565,7 @@ async fn retryable_unavailable_backs_off_exponentially_to_one_hour() {
 async fn secondary_relays_expire_after_24h_on_confirmed_commit_and_accepted_app_message_while_pending_commit_never_expires()
 {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("secondary ttl key").unwrap();
+    let key = raw_test_key("secondary ttl key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"sec-ttl-alice");
     let sender = hex::encode(alice.self_id().as_slice());
     let created = alice
@@ -4856,7 +4856,7 @@ impl TransportAdapter for ClockAdvancingFailureAdapter {
 #[tokio::test]
 async fn offline_slow_pending_fanout_failure_schedules_full_cooldown_without_spin() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("offline slow spin key").unwrap();
+    let key = raw_test_key("offline slow spin key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"offline-spin-alice");
     let created = alice
         .create_group(CreateGroupRequest {
@@ -4968,7 +4968,7 @@ async fn offline_slow_pending_fanout_failure_schedules_full_cooldown_without_spi
 #[tokio::test]
 async fn subsecond_frozen_fanout_retry_fires_once_at_due_ms_without_spin() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("subsecond precision key").unwrap();
+    let key = raw_test_key("subsecond precision key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"subsec-alice");
     let created = alice
         .create_group(CreateGroupRequest {
@@ -5092,7 +5092,7 @@ async fn subsecond_frozen_fanout_retry_fires_once_at_due_ms_without_spin() {
 #[tokio::test]
 async fn detached_fanout_tail_excludes_reserved_targets_from_has_pending_outbound_fanouts() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("detached tail pending check key").unwrap();
+    let key = raw_test_key("detached tail pending check key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"tail-pend-alice");
     let created = alice
         .create_group(CreateGroupRequest {
@@ -5172,7 +5172,7 @@ async fn detached_fanout_tail_excludes_reserved_targets_from_has_pending_outboun
 #[tokio::test]
 async fn maintenance_effects_preserve_outbound_fanout_outcomes() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("maintenance fanout outcomes key").unwrap();
+    let key = raw_test_key("maintenance fanout outcomes key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"maint-fanout-alice");
     let created = alice
         .create_group(CreateGroupRequest {

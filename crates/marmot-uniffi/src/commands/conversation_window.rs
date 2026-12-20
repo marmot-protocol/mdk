@@ -48,7 +48,7 @@ impl Marmot {
         })
         .await
     }
-    /// Submit exactly the selected draft revision. Prepared media must match its descriptors.
+    /// Submit exactly the selected draft revision. Prepared media must match its attachments in order, including `plaintext_sha256` (save transcoded upload bytes as a new draft revision before uploading).
     /// Clears only on durable acceptance; do not clear again in the host after delivery.
     pub async fn send_message_draft(
         &self,
@@ -240,40 +240,16 @@ impl Marmot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cgka_traits::TransportEndpoint;
-    use marmot_app::{AccountSetupRequest, MarmotApp};
-    use nostr_sdk::local_relay::MockRelay;
+    use crate::commands::test_support as support;
     use std::time::Duration;
     #[tokio::test]
     async fn conversation_native_window_round_trip_commands_drafts_and_close() {
-        let relay = MockRelay::run().await.unwrap();
-        let url = relay.url().await.to_string();
-        let dir = tempfile::tempdir().unwrap();
-        let app = MarmotApp::with_relays(dir.path(), vec![url.clone()]);
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
-        let endpoint = TransportEndpoint(url);
-        let account = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..Default::default()
-            })
+        let (_relay, _dir, kit, url) = support::mock_kit().await;
+        let account = support::create_identity(&kit, url)
             .await
-            .unwrap()
             .account
             .account_id_hex;
-        let group = kit
-            .create_group(account.clone(), "native window".into(), vec![], None)
-            .await
-            .unwrap()
-            .group_id_hex
-            .expect("selected members create a group");
+        let group = support::create_group(&kit, &account, "native window", vec![]).await;
         assert_eq!(hex::decode(&group).unwrap().len(), 16);
         for i in 0..6 {
             kit.send_text(
@@ -305,15 +281,10 @@ mod tests {
                 }],
             )
             .unwrap();
-        let window = kit
-            .open_conversation_window(
-                account.clone(),
-                group.clone(),
-                ConversationOpenModeFfi::Latest,
-                None,
-                Some(2),
-                0,
-            )
+        let open = |mode, target, rows| {
+            kit.open_conversation_window(account.clone(), group.clone(), mode, target, rows, 0)
+        };
+        let window = open(ConversationOpenModeFfi::Latest, None, Some(2))
             .await
             .unwrap();
         let mut initial = window.snapshot().unwrap();
@@ -372,13 +343,10 @@ mod tests {
         ));
         let missing = "00".repeat(32);
         assert!(matches!(
-            kit.open_conversation_window(
-                account.clone(),
-                group.clone(),
+            open(
                 ConversationOpenModeFfi::Message,
                 Some(missing.clone()),
-                Some(2),
-                0
+                Some(2)
             )
             .await,
             Err(MarmotKitError::ConversationWindowMessageNotRetained)
@@ -443,17 +411,13 @@ mod tests {
             target
         );
         // Exercise the remaining target choices against the same retained rows.
-        let explicit = kit
-            .open_conversation_window(
-                account.clone(),
-                group.clone(),
-                ConversationOpenModeFfi::Message,
-                Some(target.clone()),
-                Some(2),
-                0,
-            )
-            .await
-            .unwrap();
+        let explicit = open(
+            ConversationOpenModeFfi::Message,
+            Some(target.clone()),
+            Some(2),
+        )
+        .await
+        .unwrap();
         let opened = explicit.snapshot().unwrap();
         assert!(matches!(
             opened.anchor.kind,
@@ -466,15 +430,7 @@ mod tests {
             target
         );
         explicit.cancel().await;
-        let automatic = kit
-            .open_conversation_window(
-                account.clone(),
-                group.clone(),
-                ConversationOpenModeFfi::Automatic,
-                None,
-                Some(2),
-                0,
-            )
+        let automatic = open(ConversationOpenModeFfi::Automatic, None, Some(2))
             .await
             .unwrap();
         // Cancel before taking its genuine initial snapshot: no snapshot survives.
@@ -487,52 +443,20 @@ mod tests {
             ConversationOpenModeFfi::Latest,
         ] {
             assert!(matches!(
-                kit.open_conversation_window(
-                    account.clone(),
-                    group.clone(),
-                    mode,
-                    Some(target.clone()),
-                    Some(2),
-                    0,
-                )
-                .await,
+                open(mode, Some(target.clone()), Some(2)).await,
                 Err(MarmotKitError::ConversationWindowInvalidTarget)
             ));
         }
         assert!(matches!(
-            kit.open_conversation_window(
-                account.clone(),
-                group.clone(),
-                ConversationOpenModeFfi::Message,
-                Some(" ".into()),
-                Some(2),
-                0,
-            )
-            .await,
+            open(ConversationOpenModeFfi::Message, Some(" ".into()), Some(2)).await,
             Err(MarmotKitError::ConversationWindowInvalidTarget)
         ));
         assert!(matches!(
-            kit.open_conversation_window(
-                account.clone(),
-                group.clone(),
-                ConversationOpenModeFfi::Message,
-                Some("zz".into()),
-                Some(2),
-                0,
-            )
-            .await,
+            open(ConversationOpenModeFfi::Message, Some("zz".into()), Some(2)).await,
             Err(MarmotKitError::InvalidHex { .. })
         ));
         assert!(matches!(
-            kit.open_conversation_window(
-                account.clone(),
-                group.clone(),
-                ConversationOpenModeFfi::Latest,
-                None,
-                Some(0),
-                0,
-            )
-            .await,
+            open(ConversationOpenModeFfi::Latest, None, Some(0)).await,
             Err(MarmotKitError::ConversationWindowInvalidLimit)
         ));
         assert!(matches!(
@@ -657,15 +581,7 @@ mod tests {
             Err(MarmotKitError::ConversationWindowClosed)
         ));
         assert!(matches!(
-            kit.open_conversation_window(
-                account.clone(),
-                group.clone(),
-                ConversationOpenModeFfi::Message,
-                None,
-                None,
-                0
-            )
-            .await,
+            open(ConversationOpenModeFfi::Message, None, None).await,
             Err(MarmotKitError::ConversationWindowInvalidTarget)
         ));
         assert!(matches!(

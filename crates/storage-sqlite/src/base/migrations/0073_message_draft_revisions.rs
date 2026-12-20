@@ -49,6 +49,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::query_value;
     use crate::base::migrations::{MIGRATIONS, run};
 
     #[test]
@@ -60,29 +61,15 @@ mod tests {
             INSERT INTO message_drafts VALUES ('group','saved text',NULL,1,1);
             INSERT INTO message_draft_attachments VALUES ('group',0,'attachment','file','audio/mp4',x'010203',NULL,NULL,2.5,'[0.5]');").unwrap();
         run(&mut conn, MIGRATIONS).unwrap();
-        let bytes: Vec<u8> = conn
-            .query_row("SELECT plaintext FROM message_draft_attachments", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let bytes: Vec<u8> = query_value(&conn, "SELECT plaintext FROM message_draft_attachments");
         assert_eq!(bytes, [1, 2, 3]);
-        let text: String = conn
-            .query_row("SELECT content FROM message_drafts", [], |r| r.get(0))
-            .unwrap();
+        let text: String = query_value(&conn, "SELECT content FROM message_drafts");
         assert_eq!(text, "saved text");
-        let revision: i64 = conn
-            .query_row("SELECT revision FROM message_draft_revisions", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let revision: i64 = query_value(&conn, "SELECT revision FROM message_draft_revisions");
         assert!(revision > 0);
         conn.execute_batch("UPDATE message_drafts SET updated_at_ms=1")
             .unwrap();
-        let next: i64 = conn
-            .query_row("SELECT revision FROM message_draft_revisions", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let next: i64 = query_value(&conn, "SELECT revision FROM message_draft_revisions");
         assert!(next > revision);
     }
 }

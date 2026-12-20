@@ -148,19 +148,18 @@ impl Marmot {
         group_id_hex: String,
     ) -> Result<Vec<BackupHistoryAvailabilityFfi>, MarmotKitError> {
         let group = group_id_from_hex(&group_id_hex)?;
-        Ok(self
-            .runtime
-            .backup_history_availability(&account_ref, &group)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(
+            self.runtime
+                .backup_history_availability(&account_ref, &group)
+                .await,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::test_support as support;
     use nostr_sdk::local_relay::LocalRelay;
     use nostr_sdk::local_relay::{QueryPolicy, QueryPolicyResult};
     use std::future::Future;
@@ -251,10 +250,7 @@ mod tests {
                 .with_directory_relay_urls(vec![relay_url])
                 .with_device_groups(true),
         );
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
+        let kit = support::kit(app);
         kit.set_runtime_backup_background_conditions(false, false)
             .await
             .unwrap();

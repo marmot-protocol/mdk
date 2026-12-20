@@ -22,7 +22,7 @@ const DETACHED_KEY: &str = "marmot detached wave key";
 
 /// Alice's session, opened from her database in `dir`.
 fn alice_session(dir: &std::path::Path) -> AccountDeviceSession {
-    let key = SqlCipherKey::new(DETACHED_KEY).unwrap();
+    let key = raw_test_key(DETACHED_KEY);
     current_session(dir.join("alice.sqlite"), &key, b"alice-detached")
 }
 
@@ -49,7 +49,7 @@ fn detached_runtime(
 }
 
 async fn detached_invite(dir: &std::path::Path) -> DetachedInvite {
-    let key = SqlCipherKey::new(DETACHED_KEY).unwrap();
+    let key = raw_test_key(DETACHED_KEY);
     let mut alice = alice_session(dir);
     let mut carol = current_session(dir.join("carol.sqlite"), &key, b"carol-detached");
     let mut dave = current_session(dir.join("dave.sqlite"), &key, b"dave-detached");
@@ -331,7 +331,7 @@ async fn a_wave_run_writes_no_counted_input() {
     let DetachedInvite { mut runtime, .. } = detached_invite(dir.path()).await;
     let storage = SqliteAccountStorage::open_encrypted(
         dir.path().join("alice.sqlite"),
-        &SqlCipherKey::new(DETACHED_KEY).unwrap(),
+        &raw_test_key(DETACHED_KEY),
     )
     .unwrap();
     let counts = || {
@@ -463,7 +463,7 @@ async fn an_interrupted_maintenance_release_stays_owed() {
         .finish_welcome_publish_task(invite.run().await)
         .await
         .unwrap();
-    let key = SqlCipherKey::new(DETACHED_KEY).unwrap();
+    let key = raw_test_key(DETACHED_KEY);
     let mut routed = policy.clone();
     let mut unrouted = Vec::new();
     for name in ["frank", "grace"] {
@@ -603,7 +603,7 @@ async fn two_inbox_invite(dir: &std::path::Path) -> TwoInboxInvite {
 
 /// [`two_inbox_invite`] with carol's inbox relays `inboxes`.
 async fn inbox_invite(dir: &std::path::Path, inboxes: &[&str]) -> TwoInboxInvite {
-    let key = SqlCipherKey::new(DETACHED_KEY).unwrap();
+    let key = raw_test_key(DETACHED_KEY);
     let mut alice =
         current_nostr_welcome_session(dir.join("alice.sqlite"), &key, b"alice-two-inbox");
     let mut carol = current_session(dir.join("carol.sqlite"), &key, b"carol-two-inbox");

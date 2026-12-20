@@ -7,7 +7,13 @@
 
 use marmot_markdown::{Alignment, AutolinkKind, Block, Document, Inline, ListKind, TimestampStyle};
 
-pub fn render(doc: &Document) -> String {
+#[track_caller]
+pub fn check(md: &str, expected: &str) {
+    let got = render(&marmot_markdown::parse(md));
+    assert_eq!(got, expected, "input: {md:?}");
+}
+
+fn render(doc: &Document) -> String {
     let mut out = String::new();
     render_blocks(&doc.blocks, &mut out);
     out
@@ -155,6 +161,12 @@ fn render_inlines(inlines: &[Inline], out: &mut String) {
     }
 }
 
+fn title_attr(title: Option<&str>) -> String {
+    title
+        .map(|t| format!(" title=\"{}\"", escape(t)))
+        .unwrap_or_default()
+}
+
 fn render_inline(i: &Inline, out: &mut String) {
     match i {
         Inline::Text(s) => out.push_str(&escape(s)),
@@ -186,10 +198,7 @@ fn render_inline(i: &Inline, out: &mut String) {
             children,
             ..
         } => {
-            let title_attr = title
-                .as_deref()
-                .map(|t| format!(" title=\"{}\"", escape(t)))
-                .unwrap_or_default();
+            let title_attr = title_attr(title.as_deref());
             out.push_str(&format!("<a href=\"{}\"{}>", escape_attr(dest), title_attr));
             render_inlines(children, out);
             out.push_str("</a>");
@@ -197,12 +206,9 @@ fn render_inline(i: &Inline, out: &mut String) {
         Inline::Image {
             dest, title, alt, ..
         } => {
-            let title_attr = title
-                .as_deref()
-                .map(|t| format!(" title=\"{}\"", escape(t)))
-                .unwrap_or_default();
+            let title_attr = title_attr(title.as_deref());
             let mut alt_text = String::new();
-            collect_text(alt, &mut alt_text);
+            collect_text(alt, &mut alt_text, ' ');
             out.push_str(&format!(
                 "<img src=\"{}\" alt=\"{}\"{} />",
                 escape_attr(dest),
@@ -225,18 +231,15 @@ fn render_inline(i: &Inline, out: &mut String) {
             out.push_str(&escape(s));
             out.push_str("</span>");
         }
-        Inline::NostrMention(e) => {
+        Inline::NostrMention(e) | Inline::NostrUri(e) => {
+            let prefix = if matches!(i, Inline::NostrMention(_)) {
+                "@"
+            } else {
+                ""
+            };
+            let token = escape(&e.bech32);
             out.push_str(&format!(
-                "<a class=\"nostr\" href=\"nostr:{}\">@{}</a>",
-                escape_attr(&e.bech32),
-                escape(&e.bech32)
-            ));
-        }
-        Inline::NostrUri(e) => {
-            out.push_str(&format!(
-                "<a class=\"nostr\" href=\"nostr:{}\">{}</a>",
-                escape_attr(&e.bech32),
-                escape(&e.bech32)
+                "<a class=\"nostr\" href=\"nostr:{token}\">{prefix}{token}</a>"
             ));
         }
         Inline::Timestamp {
@@ -248,7 +251,7 @@ fn render_inline(i: &Inline, out: &mut String) {
     }
 }
 
-fn collect_text(inlines: &[Inline], out: &mut String) {
+pub fn collect_text(inlines: &[Inline], out: &mut String, line_break: char) {
     for i in inlines {
         match i {
             Inline::Text(s) => out.push_str(s),
@@ -256,9 +259,9 @@ fn collect_text(inlines: &[Inline], out: &mut String) {
             Inline::Emph(c)
             | Inline::Strong(c)
             | Inline::Strikethrough(c)
-            | Inline::Link { children: c, .. } => collect_text(c, out),
-            Inline::Image { alt: c, .. } => collect_text(c, out),
-            Inline::SoftBreak | Inline::HardBreak => out.push(' '),
+            | Inline::Link { children: c, .. } => collect_text(c, out, line_break),
+            Inline::Image { alt: c, .. } => collect_text(c, out, line_break),
+            Inline::SoftBreak | Inline::HardBreak => out.push(line_break),
             Inline::Autolink { url, .. } => out.push_str(url),
             Inline::Math(s) => out.push_str(s),
             Inline::NostrMention(e) | Inline::NostrUri(e) => out.push_str(&e.bech32),
@@ -274,7 +277,7 @@ fn collect_text(inlines: &[Inline], out: &mut String) {
 
 // The CommonMark oracle is static; preserve a canonical token rather than
 // capturing this test machine's clock, timezone or locale.
-pub fn timestamp_text(seconds: i64, style: TimestampStyle) -> String {
+fn timestamp_text(seconds: i64, style: TimestampStyle) -> String {
     let suffix = match style {
         TimestampStyle::ShortTime => 't',
         TimestampStyle::LongTime => 'T',

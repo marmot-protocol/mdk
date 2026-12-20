@@ -428,44 +428,6 @@ The later consolidation applies the 2,048-row mitigation to the broader WIP chec
 is under `target/app-hardening-20260906/`; the earlier `target/app-path-20260906/` results below used the 512-row cap.
 The original and cap-only worktrees were preserved; PR #1711 records their consolidation.
 
-### Inventory existing generated families before expanding execution
-
-`cgka-conformance-app-inventory` checks the actual app adapter's action capabilities against a bounded selection
-from the twelve original families and six public journey families. It defaults to seeds 7, 42 and 17001; explicit seed arguments replace them.
-It saves unchanged generated inputs only for action-compatible cases and records every rejected case with its missing
-capabilities. This is preflight coverage, not a test pass: each selected case must still pass its strict runtime oracle.
-
-```sh
-cargo run --release --locked -p cgka-conformance-simulator --bin cgka-conformance-app-inventory -- \
-  target/app-inventory-run-1 7 42 17001 --vectors crates/cgka-conformance-simulator/vectors
-```
-
-The optional `--vectors DIR` recursively inventories fixture and saved-generated-input JSON under `fixed_vectors`,
-recording input kinds, relative filenames, source hashes, compiler errors, required-capability gaps and whether each
-fixture has an exact expected trace. Catalog manifests, byte fixtures and schemas are listed separately as
-`non_scenario_documents`; they are not engine scenario failures.
-Those rows are port-planning evidence only: the original fixture and its oracle are unchanged and unexecuted.
-In particular, an engine receive-event trace can differ from the app's persisted local-and-remote timeline even
-when every action passes capability preflight. An app command that already published also cannot satisfy an
-engine-only request to roll that publication back; capability matching alone does not establish semantic compatibility.
-
-Replay a saved compatible input with `cgka-conformance-simulator-report --generated-input INPUT --adapter app-runtime
---storage file --strict-oracle --out FRESH_DIRECTORY`. Preserve the input, execution adapter and report together.
-Start with one canary per compatible family, then expand seeds and case indices for passing families. Distinguish
-unsupported actions, incomplete oracle coverage, environment/setup failures and semantic failures. Do not rewrite
-the inputs to remove private engine assertions; those cases remain explicit gaps until a deliberate public companion
-exists. Cross-route restart cases already have such a companion family.
-
-The first inventory covered the 12 engine-era families (408 sampled cases across seeds 7, 42, and 17001), where
-36 passed action preflight (all from `cross-route-restart-permutations/v1`) and 372 (91.2%) were attrited at
-capability preflight on `AppRuntimeHarness` because they require exact engine observations, virtual time, private
-transport faults, or internal progress checks. Across the current 25-family inventory (`cgka-conformance-app-inventory`
-at those same three seeds, 606 sampled cases total: 408 across the 12 engine-era families plus 198 across the 13
-`public-app-*` families), 234 of 606 cases pass capability preflight while 372 remain preflight-attrited. This is a
-capability preflight gap (not 372 failed product executions), and capability preflight compatibility alone is not a
-runtime pass. The inventory is bounded by the case counts in the tool; it is not an exhaustive enumeration of every arm
-in every family.
-
 ### Maintained acceptance tests
 
 Historical result, before the recovery fix: the first local release execution on the broader WIP checkout passed all six basic tests in 107.86 seconds. The
@@ -888,4 +850,4 @@ policy, scenario inputs, or the semantic oracle.
 
 ## Default app execution layout
 
-All `AppRuntimeHarness` acceptance constructors now launch one participant process per encrypted account-device root and a separate real relay process. The action and assertion API is shared with the explicit `new_in_process_stress` diagnostic. See [the app scenario inventory](APP_SCENARIO_INVENTORY.md) for catalog counts, lifecycle semantics, helper builds and evidence receipts.
+All `AppRuntimeHarness` acceptance constructors launch one participant process per encrypted account-device root and a separate real relay process. See [the app scenario inventory](APP_SCENARIO_INVENTORY.md) for catalog counts, lifecycle semantics, helper builds and evidence receipts.

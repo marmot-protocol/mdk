@@ -41,10 +41,11 @@ C_WORKSPACE_CRATES = {
     "marmot-account",
     "marmot-app",
     "marmot-c",
+    "marmot-c-bindgen",
+    "marmot-ffi-runtime",
     "marmot-forensics",
     "marmot-markdown",
     "marmot-observability",
-    "marmot-markdown-ast",
     "marmot-pairing",
     "marmot-session",
     "nostr-directory",
@@ -68,10 +69,14 @@ C_PRECHECK_PATHS = {
     "rust-toolchain.toml",
     "scripts/check_binding_docs.py",
     "scripts/check_c_binding_parity.py",
+    "scripts/c_record_parity.py",
+    "scripts/c_binding_inventory.py",
+    "scripts/test_generated_c_records.py",
+    "scripts/agent_rules/g6_bindings_cli.py",
     "scripts/classify_ci_changes.py",
     "scripts/classify_release_impact.py",
 }
-C_PRECHECK_CRATES = {"marmot-c", "marmot-uniffi", "marmot-uniffi-macros"}
+C_PRECHECK_CRATES = {"marmot-c", "marmot-c-bindgen", "marmot-ffi-runtime", "marmot-uniffi", "marmot-uniffi-macros"}
 
 CONFORMANCE_WORKSPACE_CRATES = {
     "cgka-conformance-simulator",
@@ -84,7 +89,6 @@ CONFORMANCE_WORKSPACE_CRATES = {
     "marmot-forensics",
     "marmot-markdown",
     "marmot-observability",
-    "marmot-markdown-ast",
     "marmot-pairing",
     "marmot-session",
     "nostr-directory",
@@ -121,7 +125,6 @@ CLASSIFIED_WORKSPACE_CRATES = (
 SPECIALIST_EXACT_PATHS = {
     ".github/workflows/bindings.yaml",
     ".github/workflows/bindings-profile.yml",
-    ".github/workflows/bindings-profile-measurement.yml",
     ".github/workflows/convergence-hardening.yml",
     ".github/workflows/fuzz-nightly.yml",
     ".github/workflows/sanitizers-nightly.yml",
@@ -223,7 +226,6 @@ def classify(paths: list[str], *, force_all: bool = False) -> dict[str, bool]:
         in {
             ".github/workflows/bindings.yaml",
             ".github/workflows/bindings-profile.yml",
-            ".github/workflows/bindings-profile-measurement.yml",
         }
         for path in normalized
     )

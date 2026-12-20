@@ -26,8 +26,6 @@ pub struct DistributedExecutionPlanV1 {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub faults: BTreeMap<String, Vec<PlannedFaultV1>>,
     pub cleanup: Vec<PlannedCommandV1>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vm_driver: Option<PlannedCommandV1>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,51 +86,8 @@ pub fn build_execution_plan(
     manifest: &DistributedCampaignManifestV1,
 ) -> Result<DistributedExecutionPlanV1, RunnerError> {
     manifest.validate()?;
-    match &manifest.backend {
-        DistributedBackendV1::Container(container) => container_plan(manifest, container),
-        DistributedBackendV1::VirtualMachine(vm) => {
-            let normalized_manifest = manifest.output_dir.join("normalized-manifest.json");
-            let normalized_manifest = utf8_path(&normalized_manifest, "normalized_manifest")?;
-            let scenario_path = manifest.output_dir.join("canonical-scenario.json");
-            let scenario = utf8_path(&scenario_path, "scenario")?;
-            let output_dir = utf8_path(&manifest.output_dir, "output_dir")?;
-            let driver = utf8_path(&vm.driver, "vm_driver")?;
-            let render_args = |args: &[String]| {
-                args.iter()
-                    .map(|argument| {
-                        argument
-                            .replace("{manifest}", normalized_manifest)
-                            .replace("{scenario}", scenario)
-                            .replace("{output_dir}", output_dir)
-                            .replace("{campaign_id}", &manifest.campaign_id)
-                            .replace(
-                                "{participant_count}",
-                                &manifest.participants.len().to_string(),
-                            )
-                    })
-                    .collect()
-            };
-            let args = render_args(&vm.driver_args);
-            let cleanup_args = render_args(&vm.cleanup_args);
-            Ok(DistributedExecutionPlanV1 {
-                schema_version: DISTRIBUTED_EXECUTION_PLAN_VERSION.into(),
-                campaign_id: manifest.campaign_id.clone(),
-                backend: "virtual_machine".into(),
-                setup: Vec::new(),
-                faults: BTreeMap::new(),
-                cleanup: vec![PlannedCommandV1::exact(
-                    "cleanup_external_vm_campaign",
-                    driver,
-                    cleanup_args,
-                )],
-                vm_driver: Some(PlannedCommandV1::exact(
-                    "run_external_vm_campaign",
-                    driver,
-                    args,
-                )),
-            })
-        }
-    }
+    let DistributedBackendV1::Container(container) = &manifest.backend;
+    container_plan(manifest, container)
 }
 
 fn container_plan(
@@ -231,7 +186,6 @@ fn container_plan(
         setup,
         faults,
         cleanup,
-        vm_driver: None,
     })
 }
 
@@ -251,12 +205,7 @@ pub fn container_node_launch(
             "container resource token must use 1-64 alphanumeric or hyphen characters",
         ));
     }
-    let DistributedBackendV1::Container(container) = &manifest.backend else {
-        return Err(RunnerError::validation(
-            "container_backend_required",
-            "container node launch is unavailable for VM manifests",
-        ));
-    };
+    let DistributedBackendV1::Container(container) = &manifest.backend;
     let runtime = container.runtime.executable();
     let network = format!("{}-{resource_token}-network", container.namespace);
     let participant_user = participant_container_user()?;
@@ -466,7 +415,6 @@ fn container_fault_commands(
                 vec![0, 1],
             )]
         }
-        DistributedFaultV1::SlowBlockDevice { .. } => Vec::new(),
     }
 }
 
@@ -854,15 +802,6 @@ fn peer_container(peer: &FaultPeerV1, relay: &str) -> String {
 fn partition_chain(participant: &str, peer: &str) -> String {
     let digest = Sha256::digest(format!("{participant}\0{peer}"));
     format!("MARMOT_{}", hex::encode(&digest[..8]).to_ascii_uppercase())
-}
-
-fn utf8_path<'a>(path: &'a std::path::Path, field: &str) -> Result<&'a str, RunnerError> {
-    path.to_str().ok_or_else(|| {
-        RunnerError::validation(
-            "non_utf8_path",
-            format!("{field} must be representable as UTF-8 argv"),
-        )
-    })
 }
 
 fn format_basis_points(value: u16) -> String {

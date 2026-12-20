@@ -125,7 +125,7 @@ checkout-hygiene-contract:
 # passed iterations. Iterations run one after another, so load the machine
 # by widening the filter and raising FLAKE_STRESS_THREADS (default num-cpus);
 # the test groups in .config/nextest.toml still cap their binaries.
-flake-stress package filter count="40" *args:
+flake-stress package filter count="40" *args="":
     cargo nextest run -p {{quote(package)}} -E {{quote(filter)}} --stress-count {{quote(count)}} --retries 0 --no-fail-fast --test-threads "${FLAKE_STRESS_THREADS:-num-cpus}" {{args}}
 
 # Test every crate changed since `base` and every crate depending on one, with the Canary's test features.
@@ -354,10 +354,6 @@ convergence-verification-ci:
 convergence-lane-policy:
     cargo nextest run -p convergence-campaign-runner --test campaign --locked -E 'test(/^lane_policy::/)'
 
-convergence-failure-corpus:
-    cargo nextest run -p convergence-campaign-runner --test campaign --locked -E 'test(/^failure_corpus::/)'
-    cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked -E 'test(/^semantic_reduction::/)'
-
 # Run each post-fix regression through an independent exact selector. Nextest
 # exits nonzero when a selector matches no tests, so renames and deletions fail
 # closed instead of silently reporting a zero-test success.
@@ -372,7 +368,8 @@ focused-convergence-regressions:
 
 # Capability-level entry points used by the scheduled workflows. PR checks
 # remain split into separately named steps for useful failure attribution.
-convergence-nightly-lane: convergence-lane-policy convergence-failure-corpus simulator-full simulator-fast-maintenance simulator-pq-auto-upgrade adversarial-reliability-ci convergence-verification-ci
+convergence-nightly-lane: convergence-lane-policy simulator-full simulator-fast-maintenance simulator-pq-auto-upgrade adversarial-reliability-ci convergence-verification-ci
+    cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked -E 'test(/^semantic_reduction::/)'
     cargo nextest run -p cgka-conformance-simulator --test process_orchestrator --locked
     cargo nextest run -p convergence-campaign-runner --locked
 
@@ -579,10 +576,23 @@ uniffi-projections-smoke language="swift":
 uniffi-reference-smoke language="swift":
     ./crates/marmot-uniffi/reference-smoke.sh {{quote(language)}}
 
+# Generate C wrappers for inspection without compiling the C crate.
+c-generate:
+    python3 scripts/check_c_binding_parity.py --print-dir
+
 # Keep the C ABI covering the same marmot-uniffi command surface Swift and
 # Kotlin get; deliberate omissions live in the script's allowlist.
 c-parity-gate:
     python3 scripts/check_c_binding_parity.py
+    cargo test --locked -p marmot-c-bindgen
+    python3 -B -m unittest discover -s scripts -p 'test_*c_binding*.py'
+    python3 scripts/test_generated_c_records.py
+    python3 scripts/c_binding_inventory.py
+
+# During a mechanical C migration, reject any diff from the pre-migration ABI.
+c-migration-check base: c-parity-gate binding-docs-gate
+    git diff --exit-code {{quote(base)}} -- crates/marmot-c/abi.json
+    cargo test --locked -p marmot-c --features alloc-audit
 
 # Generate both complete API references and test the generator.
 binding-docs-gate: c-header
@@ -640,8 +650,7 @@ campaign-toolchain-gate:
 test-convergence-policy-pin:
     bash scripts/test_convergence_policy_pin.sh
 
-# Check that `cgka-engine` still compiles cleanly without default features
-# (classical-only build with `pq-ciphersuites-experimental` disabled).
+# Check that `cgka-engine` still compiles cleanly without optional features.
 check-engine-no-default-features:
     cargo check -p cgka-engine --no-default-features --all-targets --locked
 

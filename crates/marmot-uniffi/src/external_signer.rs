@@ -141,6 +141,31 @@ impl Drop for HostReturn {
 }
 
 impl ExternalAccountSignerAdapter {
+    fn crypt<'a>(
+        &'a self,
+        public_key: &PublicKey,
+        payload: &str,
+        operation: impl FnOnce(
+            &dyn ExternalAccountSignerFfi,
+            String,
+            String,
+        ) -> Result<String, MarmotKitError>
+        + Send
+        + 'static,
+    ) -> SignerFuture<'a, Result<String, MarmotSignerError>> {
+        let public_key = public_key.to_hex();
+        let payload = payload.to_owned();
+        Box::pin(self.call(false, move |signer| operation(signer, public_key, payload)))
+    }
+
+    fn sign_proof(&self, unsigned_event_json: String) -> Result<Event, String> {
+        let signed_event_json = self
+            .signer
+            .sign_event(unsigned_event_json)
+            .map_err(callback_proof_signer_error)?;
+        Event::from_json(signed_event_json).map_err(|err| err.to_string())
+    }
+
     pub(crate) fn new(signer: Arc<dyn ExternalAccountSignerFfi>) -> Self {
         Self {
             signer,
@@ -245,13 +270,8 @@ impl MarmotNostrSigner for ExternalAccountSignerAdapter {
         public_key: &'a PublicKey,
         content: &'a str,
     ) -> SignerFuture<'a, Result<String, MarmotSignerError>> {
-        let public_key = public_key.to_hex();
-        let content = content.to_owned();
-        Box::pin(async move {
-            self.call(false, move |signer| {
-                signer.nip04_encrypt(public_key, content)
-            })
-            .await
+        self.crypt(public_key, content, |signer, peer, data| {
+            signer.nip04_encrypt(peer, data)
         })
     }
 
@@ -260,13 +280,8 @@ impl MarmotNostrSigner for ExternalAccountSignerAdapter {
         public_key: &'a PublicKey,
         encrypted_content: &'a str,
     ) -> SignerFuture<'a, Result<String, MarmotSignerError>> {
-        let public_key = public_key.to_hex();
-        let encrypted_content = encrypted_content.to_owned();
-        Box::pin(async move {
-            self.call(false, move |signer| {
-                signer.nip04_decrypt(public_key, encrypted_content)
-            })
-            .await
+        self.crypt(public_key, encrypted_content, |signer, peer, data| {
+            signer.nip04_decrypt(peer, data)
         })
     }
 
@@ -275,13 +290,8 @@ impl MarmotNostrSigner for ExternalAccountSignerAdapter {
         public_key: &'a PublicKey,
         content: &'a str,
     ) -> SignerFuture<'a, Result<String, MarmotSignerError>> {
-        let public_key = public_key.to_hex();
-        let content = content.to_owned();
-        Box::pin(async move {
-            self.call(false, move |signer| {
-                signer.nip44_encrypt(public_key, content)
-            })
-            .await
+        self.crypt(public_key, content, |signer, peer, data| {
+            signer.nip44_encrypt(peer, data)
         })
     }
 
@@ -290,13 +300,8 @@ impl MarmotNostrSigner for ExternalAccountSignerAdapter {
         public_key: &'a PublicKey,
         payload: &'a str,
     ) -> SignerFuture<'a, Result<String, MarmotSignerError>> {
-        let public_key = public_key.to_hex();
-        let payload = payload.to_owned();
-        Box::pin(async move {
-            self.call(false, move |signer| {
-                signer.nip44_decrypt(public_key, payload)
-            })
-            .await
+        self.crypt(public_key, payload, |signer, peer, data| {
+            signer.nip44_decrypt(peer, data)
         })
     }
 }
@@ -318,13 +323,7 @@ impl AccountIdentityProofSigner for ExternalAccountSignerAdapter {
         // map it to the `EXTERNAL_SIGNER_REJECTED` sentinel — mirroring
         // `callback_signer_error` — so the app layer can recover
         // `AppError::ExternalSignerRejected` end to end.
-        let unsigned_event_json = request.proof_event_json()?;
-        let signed_event_json = self
-            .signer
-            .sign_event(unsigned_event_json)
-            .map_err(callback_proof_signer_error)?;
-        let signed_event = Event::from_json(signed_event_json).map_err(|err| err.to_string())?;
-        request.signature_from_signed_event(signed_event)
+        request.signature_from_signed_event(self.sign_proof(request.proof_event_json()?)?)
     }
 }
 
@@ -333,13 +332,7 @@ impl AccountIdentityProofV3ClassicalSigner for ExternalAccountSignerAdapter {
         &self,
         request: &AccountIdentityProofV3Request,
     ) -> Result<[u8; 64], String> {
-        let unsigned_event_json = request.proof_event_json()?;
-        let signed_event_json = self
-            .signer
-            .sign_event(unsigned_event_json)
-            .map_err(callback_proof_signer_error)?;
-        let signed_event = Event::from_json(signed_event_json).map_err(|err| err.to_string())?;
-        request.signature_from_signed_event(signed_event)
+        request.signature_from_signed_event(self.sign_proof(request.proof_event_json()?)?)
     }
 }
 

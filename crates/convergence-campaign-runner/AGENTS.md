@@ -9,15 +9,14 @@ before designing a large matrix.
 
 ## Agent operating workflow
 
-1. Confirm that the scenario already passes the smallest subject capable of its oracle. Containers and VMs add
+1. Confirm that the scenario already passes the smallest subject capable of its oracle. Containers add
    environment evidence; they do not repair an invalid scenario or oracle.
 2. Resolve and verify the exact scenario/generated-input bytes, source revision, participant images, adapter
    capabilities, and output root. Preserve selected and executed IR digests.
 3. Run `validate`, `plan`, and `doctor` before `run`. Inspect argv, image assignment, namespace/resource token, faults,
    cleanup, deadlines, and artifact paths. Manifests never contain shell fragments.
 4. Use containers for sockets, network namespaces, real transport lifecycle, participant image separation, and
-   supported network/disk faults. Use the external VM backend only for a named kernel, filesystem, block-device,
-   reboot, or stronger host-isolation hypothesis.
+   supported network/disk faults.
 5. Keep broad seed discovery in the simulator's isolated worker runner. Promote only representative saved inputs,
    failures, slow/resource boundaries, and mixed-build cases to this crate.
 6. On any setup, mutation, timeout, or cleanup failure, retain every receipt and fail closed. Never manually delete
@@ -31,8 +30,7 @@ before designing a large matrix.
 
 This crate owns operating-system-level convergence campaigns: OCI containers,
 network namespaces and fault injection, process/host restart, disk pressure,
-mixed participant images, artifact receipts, and delegation to an external VM
-driver. It consumes canonical scenarios and the versioned JSONL node protocol
+mixed participant images, and artifact receipts. It consumes canonical scenarios and the versioned JSONL node protocol
 from `cgka-conformance-simulator`; it must not define a second scenario language
 or convergence oracle.
 
@@ -47,19 +45,18 @@ rejecting public or loopback addresses.
 ## Code map
 
 - `src/main.rs` — `cgka-distributed-campaign` clap CLI; dispatch only.
-- `src/manifest.rs` — `DistributedCampaignManifestV1`, backends (container/VM), participants, and validation.
+- `src/manifest.rs` — `DistributedCampaignManifestV1`, container backend, participants, and validation.
 - `src/plan.rs` — `DistributedExecutionPlanV1`: argv commands, faults, and container node launch.
 - `src/runner.rs` — Execution, resource leases, cleanup, scenario-byte validation, and run/command receipts.
 - `src/lane.rs`, `lanes/*.v1.json` — Reviewed lane policies and budgets (`CampaignLaneV1`).
 - `src/lane_observation.rs` — `observe-step` / `collect-observation` evidence.
 - `src/evidence.rs`, `src/release_evidence.rs`, `release-claims/` — Evidence bundle schema, release campaign
   materialization, assembly, and verification.
-- `src/failure_corpus.rs` — Failure corpus entries, four-way classification, and capsule promotion.
 - `src/relay_file_control.rs` — Owner-only file-based relay visibility control.
 - `src/bin/cgka-conformance-node.rs`, `src/bin/cgka-conformance-relay.rs` — Container participant node and
   campaign-only relay/loopback proxy.
 - `tests/campaign/distributed_runner.rs` (command construction, process boundary), `tests/campaign/lane_policy.rs`,
-  `tests/campaign/failure_corpus.rs`, `tests/campaign/container_runtime.rs` (ignored; real OCI runtime).
+  `tests/campaign/container_runtime.rs` (ignored; real OCI runtime).
 
 ## Invariants
 
@@ -91,6 +88,6 @@ cargo test -p convergence-campaign-runner --locked
 cargo clippy -p convergence-campaign-runner --all-targets --locked -- -D warnings
 ```
 
-Lane policy or evidence changes: `just convergence-lane-policy`; failure-corpus changes: `just convergence-failure-corpus`.
+Lane policy or evidence changes: `just convergence-lane-policy`.
 The ignored real-container tests additionally require a prebuilt Linux image and a Docker or Podman daemon; see
 [`README.md#real-container-tests`](README.md#real-container-tests) for the exact commands.

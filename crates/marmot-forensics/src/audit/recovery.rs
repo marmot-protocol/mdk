@@ -6,8 +6,7 @@
 //! breaker (`recovery_runner_paused`), each quantum it settles
 //! (`recovery_runner_fetched`), the begins it abandons
 //! (`recovery_runner_raced`) and its unit and route state changes
-//! (`recovery_runner_changed`). These kinds exist only in audit v5; a v4
-//! recorder drops them (see `AuditEventKind::is_v5_only`).
+//! (`recovery_runner_changed`).
 //!
 //! Each enum mirrors a name the recovery code already uses, so a reader can
 //! grep from a row value to its producer.
@@ -669,34 +668,6 @@ mod tests {
                 .is_none(),
             "an empty list is omitted"
         );
-    }
-
-    #[test]
-    fn v4_recorder_drops_v5_only_kinds_without_counting_a_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("audit.jsonl");
-        let recorder = JsonlRecorder::open_with_account_ref(&path, "e".repeat(32), None).unwrap();
-        recorder.record(AuditRecord::new(None, started(1, 1, false)));
-        let mut native = started(1, 1, false);
-        if let AuditEventKind::RecoveryAttemptStarted { causes, .. } = &mut native {
-            *causes = vec![RecoveryObligationCause::SubscriptionReplay];
-        }
-        recorder.record(AuditRecord::new(None, native));
-        recorder.record(AuditRecord::new(
-            None,
-            AuditEventKind::SyncDrain {
-                duration_ms: 1,
-                deliveries: 0,
-                skipped: None,
-                refused: None,
-                cursor_before_secs: None,
-                cursor_after_secs: None,
-            },
-        ));
-        let body = std::fs::read_to_string(&path).unwrap();
-        assert!(!body.contains("recovery_attempt_started"));
-        assert!(body.contains("sync_drain"), "later v4 rows still record");
-        assert_eq!(recorder.health_snapshot(), Default::default());
     }
 
     #[test]

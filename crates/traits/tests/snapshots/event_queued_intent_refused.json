@@ -1,0 +1,18 @@
+{
+  "QueuedIntentRefused": {
+    "group_id": [
+      170,
+      170,
+      170,
+      170
+    ],
+    "intent_id": [
+      187,
+      187,
+      187,
+      187
+    ],
+    "intent_kind": "update_group_data",
+    "reason": "not_group_admin"
+  }
+}

@@ -1,7 +1,6 @@
 #[path = "../support/offline_catchup.rs"]
 mod offline_catchup;
 
-mod app_history_repair_diagnostic;
 mod app_large_group;
 mod app_recovery_expansion;
 mod asymmetric_relay_release;

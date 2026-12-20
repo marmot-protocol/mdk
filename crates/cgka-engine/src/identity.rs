@@ -153,15 +153,8 @@ impl Identity {
             account_identity_proofs: BTreeMap::new(),
             account_identity_proofs_v3: BTreeMap::new(),
         };
-        identity.ensure_ciphersuite_with_v3(
-            default_ciphersuite,
-            storage,
-            crypto,
-            created_at,
-            proof_signer,
-            v3_signer,
-        )?;
-        for &suite in extra_ciphersuites {
+        let default_suite = std::iter::once(&default_ciphersuite);
+        for &suite in default_suite.chain(extra_ciphersuites) {
             identity.ensure_ciphersuite_with_v3(
                 suite,
                 storage,

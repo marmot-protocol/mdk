@@ -55,7 +55,7 @@ fn forget_activity(reader: &mut AppClient, device: &AppClient, now: u64) {
     storage.track_device_activity(&[entry], now).unwrap();
 }
 
-fn group_messages_since(relay: &ScriptedPushRelayClient, since: usize) -> usize {
+pub(super) fn group_messages_since(relay: &ScriptedPushRelayClient, since: usize) -> usize {
     published_kinds(relay, since)
         .into_iter()
         .filter(|kind| *kind == transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE)

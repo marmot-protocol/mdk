@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import sys
 import tempfile
 import unittest
@@ -74,27 +73,22 @@ def clean_tree(root: Path) -> None:
             "}\n"
         ),
     }
-    for name in rules.FROZEN_AUDIT_SCHEMAS:
-        files[f"{rules.FORENSICS}/schema/{name}"] = name
     for rel, content in files.items():
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
-    pins = {name: hashlib.sha256(name.encode()).hexdigest() for name in rules.FROZEN_AUDIT_SCHEMAS}
-    return pins
 
 
 class G5RulesTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        pins = clean_tree(self.root)
-        self._saved = (rules.FROZEN_AUDIT_SCHEMAS, rules.LEGACY_UNGREPPABLE_SCENARIOS)
-        rules.FROZEN_AUDIT_SCHEMAS = pins
+        clean_tree(self.root)
+        self._saved = rules.LEGACY_UNGREPPABLE_SCENARIOS
         rules.LEGACY_UNGREPPABLE_SCENARIOS = frozenset()
 
     def tearDown(self):
-        rules.FROZEN_AUDIT_SCHEMAS, rules.LEGACY_UNGREPPABLE_SCENARIOS = self._saved
+        rules.LEGACY_UNGREPPABLE_SCENARIOS = self._saved
         self._tmp.cleanup()
 
     def write(self, rel: str, content: str) -> None:
@@ -174,10 +168,6 @@ class G5RulesTest(unittest.TestCase):
     def test_forensics_deps(self):
         self.write("crates/marmot-forensics/Cargo.toml", "[dependencies]\ncgka-engine.workspace = true\n")
         self.assert_flags("forensics-deps")
-
-    def test_forensics_frozen_schema(self):
-        self.write(f"{rules.FORENSICS}/schema/audit-log-event.v4.schema.json", "changed")
-        self.assert_flags("forensics-frozen-schema")
 
     def test_observability_deps(self):
         self.write("crates/marmot-observability/Cargo.toml", "[package]\nversion.workspace = true\n[dependencies]\nfs-private.workspace = true\n")

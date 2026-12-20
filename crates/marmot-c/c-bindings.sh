@@ -44,6 +44,7 @@ LIB_BASENAME="marmot_c"
 
 cd "$WORKSPACE_DIR"
 
+python3 scripts/check_c_binding_parity.py
 echo "==> Generating C header"
 bash "$CRATE_DIR/c-header.sh"
 python3 scripts/check_binding_docs.py --with-c
@@ -79,7 +80,7 @@ cp "$TARGET_DIR/release/lib$LIB_BASENAME.$DYLIB_EXT" "$OUT_DIR/lib/"
 cp "$TARGET_DIR/release/lib$LIB_BASENAME.a" "$OUT_DIR/lib/"
 cp "$CRATE_DIR/include/marmot.h" "$OUT_DIR/include/"
 mkdir -p "$OUT_DIR/references/marmot-c" "$OUT_DIR/references/marmot-uniffi"
-sed 's|^\[Header contract\](include/marmot\.h#L|[Header contract](../../include/marmot.h#L|' \
+sed 's|^\[Header contract\](include/marmot\.h)$|[Header contract](../../include/marmot.h)|' \
   "$CRATE_DIR/API-REFERENCE.md" > "$OUT_DIR/references/marmot-c/API-REFERENCE.md"
 cp crates/marmot-uniffi/API-REFERENCE.md "$OUT_DIR/references/marmot-uniffi/"
 

@@ -779,6 +779,31 @@ mod tests {
         tracked_deferred_bytes
     }
 
+    fn has_host_change(engine: &Engine<SqliteAccountStorage>, id: &GroupId) -> bool {
+        engine
+            .host_change_by_pending
+            .values()
+            .any(|(group, _)| group == id)
+    }
+
+    fn assert_queue_state(engine: &Engine<SqliteAccountStorage>, id: &GroupId, present: bool) {
+        assert_eq!(
+            engine
+                .queued_intent_by_message
+                .values()
+                .any(|(group, _)| group == id),
+            present
+        );
+        assert_eq!(
+            engine
+                .queued_intent_by_pending
+                .values()
+                .any(|(group, _)| group == id),
+            present
+        );
+        assert_eq!(has_host_change(engine, id), present);
+    }
+
     #[test]
     fn disband_settlement_clears_group_runtime_shadow_state_without_touching_sibling_groups() {
         let (mut engine, storage, clock) = test_engine(b"disband-shadow-state");
@@ -803,40 +828,32 @@ mod tests {
             populate_shadow_state_for_group(&mut engine, &storage, &disbanded_group, 1, 128);
         let sibling_deferred_bytes =
             populate_shadow_state_for_group(&mut engine, &storage, &sibling_group, 2, 256);
-        assert!(
-            engine
-                .unfinished_staging_cleanups
-                .pending_refs(&disbanded_group)
-                .is_some()
-        );
-        assert!(engine.canonical_replays.contains_key(&disbanded_group));
-        assert!(engine.peel_replays.contains_key(&disbanded_group));
-        assert!(
-            engine
-                .unfinished_staging_cleanups
-                .pending_refs(&sibling_group)
-                .is_some()
-        );
-        assert!(engine.canonical_replays.contains_key(&sibling_group));
-        assert!(engine.peel_replays.contains_key(&sibling_group));
+        for id in [&disbanded_group, &sibling_group] {
+            assert!(
+                engine
+                    .unfinished_staging_cleanups
+                    .pending_refs(id)
+                    .is_some()
+            );
+            assert!(engine.canonical_replays.contains_key(id));
+            assert!(engine.peel_replays.contains_key(id));
+        }
         assert_eq!(
             engine.deferred_peel_account.tracked_bytes(),
             disbanded_deferred_bytes + sibling_deferred_bytes
         );
 
-        assert!(
-            engine
-                .advance_convergence(&disbanded_group)
-                .unwrap()
-                .is_empty()
-        );
+        let mut advance = || {
+            assert!(
+                engine
+                    .advance_convergence(&disbanded_group)
+                    .unwrap()
+                    .is_empty()
+            )
+        };
+        advance();
         clock.advance_ms(1_000);
-        assert!(
-            engine
-                .advance_convergence(&disbanded_group)
-                .unwrap()
-                .is_empty()
-        );
+        advance();
         assert!(matches!(
             engine.epoch_state(&disbanded_group),
             Some(EpochState::Disbanded(_))
@@ -861,106 +878,42 @@ mod tests {
         );
 
         // Every runtime shadow entry for disbanded_group must be cleared.
-        assert!(!engine.mls_group_cache.contains_group(&disbanded_group));
-        assert!(
-            !engine
-                .transport_group_id_index
-                .values()
-                .any(|mapped| mapped == &disbanded_group)
-        );
-        assert!(!engine.route_backfill_pending.contains(&disbanded_group));
-        assert!(!engine.pending_convergence_groups.contains(&disbanded_group));
-        assert!(
-            !engine
-                .pending_confirmation_replays
-                .contains(&disbanded_group)
-        );
-        assert!(
-            engine
-                .unfinished_staging_cleanups
-                .pending_refs(&disbanded_group)
-                .is_none()
-        );
-        assert!(!engine.leaving_groups.contains(&disbanded_group));
-        assert!(!engine.leave_requests.contains_key(&disbanded_group));
-        assert!(!engine.valid_proposal_groups.contains(&disbanded_group));
-        assert!(
-            !engine
-                .scheduled_self_remove_auto_commits
-                .values()
-                .any(|entry| entry.group_id == disbanded_group)
-        );
-        assert!(!engine.deferred_peel.contains_key(&disbanded_group));
-        assert!(!engine.canonical_replays.contains_key(&disbanded_group));
-        assert!(!engine.peel_replays.contains_key(&disbanded_group));
-        assert!(!engine.engine_metrics.has_group_state(&disbanded_group));
-        assert!(
-            !engine
-                .queued_intent_by_message
-                .values()
-                .any(|(group, _)| group == &disbanded_group)
-        );
-        assert!(
-            !engine
-                .queued_intent_by_pending
-                .values()
-                .any(|(group, _)| group == &disbanded_group)
-        );
-        assert!(
-            !engine
-                .host_change_by_pending
-                .values()
-                .any(|(group, _)| group == &disbanded_group)
-        );
-
         // Sibling group's shadow state must remain untouched.
-        assert!(engine.mls_group_cache.contains_group(&sibling_group));
-        assert!(
-            engine
-                .transport_group_id_index
-                .values()
-                .any(|mapped| mapped == &sibling_group)
-        );
-        assert!(engine.route_backfill_pending.contains(&sibling_group));
-        assert!(engine.pending_convergence_groups.contains(&sibling_group));
-        assert!(engine.pending_confirmation_replays.contains(&sibling_group));
-        assert!(
-            engine
-                .unfinished_staging_cleanups
-                .pending_refs(&sibling_group)
-                .is_some()
-        );
-        assert!(engine.leaving_groups.contains(&sibling_group));
-        assert!(engine.leave_requests.contains_key(&sibling_group));
-        assert!(engine.valid_proposal_groups.contains(&sibling_group));
-        assert!(
-            engine
-                .scheduled_self_remove_auto_commits
-                .values()
-                .any(|entry| entry.group_id == sibling_group)
-        );
-        assert!(engine.deferred_peel.contains_key(&sibling_group));
-        assert!(engine.canonical_replays.contains_key(&sibling_group));
-        assert!(engine.peel_replays.contains_key(&sibling_group));
-        assert!(engine.engine_metrics.has_group_state(&sibling_group));
-        assert!(
-            engine
-                .queued_intent_by_message
-                .values()
-                .any(|(group, _)| group == &sibling_group)
-        );
-        assert!(
-            engine
-                .queued_intent_by_pending
-                .values()
-                .any(|(group, _)| group == &sibling_group)
-        );
-        assert!(
-            engine
-                .host_change_by_pending
-                .values()
-                .any(|(group, _)| group == &sibling_group)
-        );
+        for (id, present) in [(&disbanded_group, false), (&sibling_group, true)] {
+            assert_eq!(engine.mls_group_cache.contains_group(id), present);
+            assert_eq!(
+                engine
+                    .transport_group_id_index
+                    .values()
+                    .any(|mapped| mapped == id),
+                present
+            );
+            assert_eq!(engine.route_backfill_pending.contains(id), present);
+            assert_eq!(engine.pending_convergence_groups.contains(id), present);
+            assert_eq!(engine.pending_confirmation_replays.contains(id), present);
+            assert_eq!(
+                engine
+                    .unfinished_staging_cleanups
+                    .pending_refs(id)
+                    .is_some(),
+                present
+            );
+            assert_eq!(engine.leaving_groups.contains(id), present);
+            assert_eq!(engine.leave_requests.contains_key(id), present);
+            assert_eq!(engine.valid_proposal_groups.contains(id), present);
+            assert_eq!(
+                engine
+                    .scheduled_self_remove_auto_commits
+                    .values()
+                    .any(|entry| &entry.group_id == id),
+                present
+            );
+            assert_eq!(engine.deferred_peel.contains_key(id), present);
+            assert_eq!(engine.canonical_replays.contains_key(id), present);
+            assert_eq!(engine.peel_replays.contains_key(id), present);
+            assert_eq!(engine.engine_metrics.has_group_state(id), present);
+            assert_queue_state(&engine, id, present);
+        }
     }
 
     #[test]
@@ -986,10 +939,7 @@ mod tests {
             .record(group_unblocked.clone(), vec![]);
         engine.do_request_disband(group_unblocked.clone()).unwrap();
         assert!(
-            !engine
-                .host_change_by_pending
-                .values()
-                .any(|(group, _)| group == &group_unblocked),
+            !has_host_change(&engine, &group_unblocked),
             "disband request must drop stale host_change_by_pending when no publish is preserved"
         );
         assert!(
@@ -999,12 +949,7 @@ mod tests {
                 .is_some(),
             "disband request must keep unfinished_staging_cleanups for prepare_pending_disband"
         );
-        assert!(
-            engine
-                .host_change_by_pending
-                .values()
-                .any(|(group, _)| group == &sibling_group)
-        );
+        assert!(has_host_change(&engine, &sibling_group));
 
         // 2. do_request_disband with preserve_staged_publish keeps the live staged PendingPublish's host change.
         let staged = engine
@@ -1053,24 +998,7 @@ mod tests {
             .unwrap();
 
         assert!(!engine.valid_proposal_groups.contains(&group_terminated));
-        assert!(
-            !engine
-                .queued_intent_by_message
-                .values()
-                .any(|(group, _)| group == &group_terminated)
-        );
-        assert!(
-            !engine
-                .queued_intent_by_pending
-                .values()
-                .any(|(group, _)| group == &group_terminated)
-        );
-        assert!(
-            !engine
-                .host_change_by_pending
-                .values()
-                .any(|(group, _)| group == &group_terminated)
-        );
+        assert_queue_state(&engine, &group_terminated, false);
         assert!(engine.valid_proposal_groups.contains(&sibling_group));
         assert!(
             engine.mls_group_cache.contains_group(&group_terminated),

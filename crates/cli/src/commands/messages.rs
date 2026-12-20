@@ -1,7 +1,7 @@
 //! `messages` command namespace handlers (incl. the `timeline` subgroup) and message output helpers.
 
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cgka_traits::{
     GroupId,
@@ -15,9 +15,9 @@ use cgka_traits::{
 };
 use marmot_account::AccountHome;
 use marmot_app::{
-    AppMessageQuery, AppMessageRecord, MarmotApp, MarmotAppRuntime, RetentionSweepReport,
-    RetentionSweepStatus, TimelineAttachmentType, TimelineMessageQuery, TimelineMessageRecord,
-    TimelinePage, TimelinePagination, group_system_event_from_message,
+    AppMessageQuery, AppMessageRecord, LocalSendStatus, MarmotApp, MarmotAppRuntime,
+    RetentionSweepReport, RetentionSweepStatus, TimelineAttachmentType, TimelineMessageQuery,
+    TimelineMessageRecord, TimelinePage, TimelinePagination, group_system_event_from_message,
 };
 use serde_json::{Value, json};
 
@@ -28,7 +28,7 @@ use crate::{
     parse_public_key, resolve_account, terminal_safe_text,
 };
 
-fn message_target_and_text(
+pub(crate) fn message_target_and_text(
     group_flag: Option<String>,
     mut args: Vec<String>,
 ) -> Result<(String, Vec<String>), WnError> {
@@ -68,6 +68,152 @@ pub(crate) fn reject_misplaced_reply_to(
     Ok(())
 }
 
+/// As [`reject_misplaced_reply_to`], for `--client-token`: text that swallowed
+/// the flag would be sent without the at-most-once guarantee the caller asked
+/// for, and with the flag and the token in its body.
+pub(crate) fn reject_misplaced_client_token(
+    client_token: Option<&str>,
+    text: &[String],
+) -> Result<(), WnError> {
+    let has_stray_flag = text
+        .iter()
+        .any(|token| token == "--client-token" || token.starts_with("--client-token="));
+    if client_token.is_none() && has_stray_flag {
+        return Err(WnError::ClientTokenAfterMessageText);
+    }
+    Ok(())
+}
+
+/// As [`reject_misplaced_reply_to`], for `--text-stdin`: text that swallowed
+/// the flag would be sent as the message, and what waits on stdin dropped.
+pub(crate) fn reject_misplaced_text_stdin(text: &[String]) -> Result<(), WnError> {
+    if text.iter().any(|token| token == "--text-stdin") {
+        return Err(WnError::TextStdinAfterMessageText);
+    }
+    Ok(())
+}
+
+/// The text of `messages send --text-stdin`, as read from the caller's stdin:
+/// taken as it is, less one line ending at its end.
+pub(crate) fn message_text_from_stdin(mut read: String) -> String {
+    if read.ends_with('\n') {
+        read.pop();
+        if read.ends_with('\r') {
+            read.pop();
+        }
+    }
+    read
+}
+
+/// How long `messages send --client-token` waits for its send to complete
+/// before it reports the send as still held. The send stays durable either
+/// way; a running `wnd`, or a repeat of the command, goes on with it.
+const CLIENT_TOKEN_SEND_WAIT: Duration = Duration::from_secs(30);
+const CLIENT_TOKEN_SEND_POLL: Duration = Duration::from_millis(50);
+
+/// What became of a token send, in `messages send`'s fields. `published`,
+/// `message_ids` and `maintenance_disposition` keep their meaning there and
+/// are zero, empty and `null` unless the send completed while MDK watched it.
+fn local_send_output(
+    status: Option<&LocalSendStatus>,
+    account: &marmot_account::AccountSummary,
+    group_id_hex: &str,
+    client_token: &str,
+) -> Result<CommandOutput, WnError> {
+    let (state, message_id) = match status {
+        None => ("unknown", None),
+        Some(LocalSendStatus::Queued { message_id_hex }) => ("queued", Some(message_id_hex)),
+        Some(LocalSendStatus::EngineOwned { message_id_hex }) => {
+            ("engine_owned", Some(message_id_hex))
+        }
+        Some(LocalSendStatus::Completed(summary)) => ("completed", summary.message_ids.first()),
+        Some(LocalSendStatus::Rejected | LocalSendStatus::RefusedNewMembers) => ("rejected", None),
+    };
+    let summary = match status {
+        Some(LocalSendStatus::Completed(summary)) => Some(summary),
+        _ => None,
+    };
+    let published = summary.map_or(0, |summary| summary.published);
+    Ok(CommandOutput {
+        plain: format!("send {state} published={published}"),
+        json: json!({
+            "account_id": account.account_id_hex,
+            "npub": npub_for_account_id(&account.account_id_hex)?,
+            "group_id": group_id_hex,
+            "client_token": client_token,
+            "status": state,
+            "message_id": message_id,
+            "published": published,
+            "message_ids": summary.map_or(&[][..], |summary| &summary.message_ids),
+            "maintenance_disposition": summary.map(|summary| summary.maintenance_disposition),
+        }),
+    })
+}
+
+/// Hand `text` to the runtime under `client_token` and wait, up to
+/// [`CLIENT_TOKEN_SEND_WAIT`], for the send to complete. The same token with
+/// the same request is the same send: nothing is sent a second time.
+async fn send_with_client_token(
+    runtime: &MarmotAppRuntime,
+    account: &str,
+    group_id: &GroupId,
+    reply_to: Option<&str>,
+    text: String,
+    client_token: &str,
+) -> Result<LocalSendStatus, WnError> {
+    // What an earlier process left of this send. Admission would refuse a
+    // rejected token as if its request had changed, so answer for it here.
+    let earlier = runtime.local_send_status(account, group_id, client_token)?;
+    if matches!(
+        earlier,
+        Some(LocalSendStatus::Rejected | LocalSendStatus::RefusedNewMembers)
+    ) {
+        return Err(WnError::SendRejected);
+    }
+    let accepted = match reply_to {
+        Some(reply_to) => {
+            runtime
+                .submit_reply(
+                    account,
+                    group_id,
+                    reply_to.to_owned(),
+                    text,
+                    client_token.to_owned(),
+                )
+                .await?
+        }
+        None => {
+            runtime
+                .submit_text(account, group_id, text, client_token.to_owned())
+                .await?
+        }
+    };
+    // The engine took this send under an earlier process, which did not live
+    // to record how it went. The engine delivers it; its record stays as is.
+    if let Some(status @ LocalSendStatus::EngineOwned { .. }) = earlier {
+        return Ok(status);
+    }
+    let deadline = tokio::time::Instant::now() + CLIENT_TOKEN_SEND_WAIT;
+    loop {
+        let status = runtime
+            .local_send_status(account, group_id, client_token)?
+            .unwrap_or_else(|| LocalSendStatus::Queued {
+                message_id_hex: accepted.message_id_hex.clone(),
+            });
+        match status {
+            LocalSendStatus::Rejected | LocalSendStatus::RefusedNewMembers => {
+                return Err(WnError::SendRejected);
+            }
+            LocalSendStatus::Queued { .. } | LocalSendStatus::EngineOwned { .. }
+                if tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(CLIENT_TOKEN_SEND_POLL).await;
+            }
+            status => return Ok(status),
+        }
+    }
+}
+
 pub(crate) async fn message_command(
     account_home: &AccountHome,
     app: &MarmotApp,
@@ -94,19 +240,44 @@ pub(crate) async fn message_command_with_runtime(
         MessageCommand::Send {
             group_flag,
             reply_to,
+            client_token,
+            text_stdin,
+            stdin_text,
             args,
         } => {
             let (group, text) = message_target_and_text(group_flag, args)?;
-            if text.is_empty() {
+            let payload = if text_stdin {
+                if !text.is_empty() {
+                    return Err(WnError::TextStdinWithMessageText);
+                }
+                // Not argv: text from stdin cannot have swallowed a flag.
+                stdin_text.unwrap_or_default()
+            } else {
+                reject_misplaced_reply_to(reply_to.as_deref(), &text)?;
+                reject_misplaced_client_token(client_token.as_deref(), &text)?;
+                reject_misplaced_text_stdin(&text)?;
+                text.join(" ")
+            };
+            if payload.is_empty() {
                 return Err(WnError::EmptyMessage);
             }
-            reject_misplaced_reply_to(reply_to.as_deref(), &text)?;
             let account = resolve_account(account_home, account_flag)?;
             ensure_signing_ready(runtime, &account).await?;
             app.status(&account.label)?;
             let group_id_hex = normalize_group_id_hex(&group)?;
             let group_id = GroupId::new(hex::decode(&group_id_hex)?);
-            let payload = text.join(" ");
+            if let Some(client_token) = client_token {
+                let status = send_with_client_token(
+                    runtime,
+                    &account.label,
+                    &group_id,
+                    reply_to.as_deref(),
+                    payload,
+                    &client_token,
+                )
+                .await?;
+                return local_send_output(Some(&status), &account, &group_id_hex, &client_token);
+            }
             // A `--reply-to` send routes through the reply-capable runtime API,
             // which emits a kind-9 chat carrying `q`/`e` reference tags to the
             // parent. That is the exact wire format timeline ingest parses back
@@ -178,6 +349,16 @@ pub(crate) async fn message_command_with_runtime(
                     "maintenance_disposition": summary.maintenance_disposition,
                 }),
             })
+        }
+        MessageCommand::SendStatus {
+            group_id,
+            client_token,
+        } => {
+            let account = resolve_account(account_home, account_flag)?;
+            let group_id_hex = normalize_group_id_hex(&group_id)?;
+            let group_id = GroupId::new(hex::decode(&group_id_hex)?);
+            let status = runtime.local_send_status(&account.label, &group_id, &client_token)?;
+            local_send_output(status.as_ref(), &account, &group_id_hex, &client_token)
         }
         MessageCommand::Edit {
             group_id,
@@ -1396,6 +1577,9 @@ mod tests {
             MessageCommand::Send {
                 group_flag: Some(group_id),
                 reply_to: None,
+                client_token: None,
+                text_stdin: false,
+                stdin_text: None,
                 args: vec!["hello".into()],
             },
             Some(alice.clone()),
@@ -1407,6 +1591,234 @@ mod tests {
         assert!(opened.load(Ordering::SeqCst) > opened_before);
         assert!(all_closed().await, "a worker outlived the one-shot command");
         proxy.abort();
+        relay.shutdown();
+    }
+
+    /// A script that cannot tell whether its send went out sends it again
+    /// under the same token: one message, and the same answer both times.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_send_repeated_under_its_client_token_is_one_message() {
+        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let account_home = AccountHome::open(home.path());
+        let alice = account_home.create_account("alice").unwrap().account_id_hex;
+        let config =
+            marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+        let app =
+            MarmotApp::with_relay_and_config(home.path(), relay.url().await.to_string(), config);
+        let created = crate::commands::groups::group_command(
+            &account_home,
+            &app,
+            crate::GroupCommand::Create {
+                name: "alerts".into(),
+                members: Vec::new(),
+                description: None,
+            },
+            Some(alice.clone()),
+            crate::commands::groups::AcceptedGroupChangeRisks::default(),
+        )
+        .await
+        .unwrap();
+        let group_id = created.json["group_id"].as_str().unwrap().to_owned();
+        let send_as = |token: &str, reply_to: Option<&str>, text: &str| {
+            message_command(
+                &account_home,
+                &app,
+                MessageCommand::Send {
+                    group_flag: Some(group_id.clone()),
+                    reply_to: reply_to.map(str::to_owned),
+                    client_token: Some(token.into()),
+                    text_stdin: false,
+                    stdin_text: None,
+                    args: vec![text.into()],
+                },
+                Some(alice.clone()),
+            )
+        };
+        let send = |text: &str| send_as("alert-1", None, text);
+        let status = |token: &str| {
+            message_command(
+                &account_home,
+                &app,
+                MessageCommand::SendStatus {
+                    group_id: group_id.clone(),
+                    client_token: token.into(),
+                },
+                Some(alice.clone()),
+            )
+        };
+
+        let first = send("nginx is down").await.unwrap().json;
+        assert_eq!(first["status"], "completed");
+        assert_eq!(first["client_token"], "alert-1");
+        assert_eq!(first["message_ids"], json!([first["message_id"]]));
+        let again = send("nginx is down").await.unwrap().json;
+        assert_eq!(again, first);
+        let read = status("alert-1").await.unwrap().json;
+        assert_eq!(read["status"], "completed");
+        assert_eq!(read["message_id"], first["message_id"]);
+        assert_eq!(status("alert-2").await.unwrap().json["status"], "unknown");
+
+        // Other text under the same token is another request, not a retry.
+        let changed = send("nginx is up").await.unwrap_err();
+        assert_eq!(
+            crate::wn_error_json(&changed)["code"],
+            "invalid_app_message_payload"
+        );
+
+        // A reply is held under its token like any other send, and the same
+        // text under another token is another message.
+        let parent = first["message_id"].as_str().unwrap();
+        let reply = send_as("reply-1", Some(parent), "looking into it")
+            .await
+            .unwrap()
+            .json;
+        assert_eq!(reply["status"], "completed");
+        let reply_again = send_as("reply-1", Some(parent), "looking into it")
+            .await
+            .unwrap()
+            .json;
+        assert_eq!(reply_again, reply);
+        let twin = send_as("alert-2", None, "nginx is down")
+            .await
+            .unwrap()
+            .json;
+        assert_eq!(twin["status"], "completed");
+        assert_ne!(twin["message_id"], first["message_id"]);
+
+        let listed = message_command(
+            &account_home,
+            &app,
+            MessageCommand::List {
+                group_id: Some(group_id.clone()),
+                group: None,
+                kinds: vec![9],
+                before: None,
+                before_message_id: None,
+                after: None,
+                after_message_id: None,
+                limit: None,
+            },
+            Some(alice),
+        )
+        .await
+        .unwrap();
+        let mut texts = listed.json["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["plaintext"].as_str().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>();
+        texts.sort();
+        assert_eq!(texts, ["looking into it", "nginx is down", "nginx is down"]);
+        relay.shutdown();
+    }
+
+    #[test]
+    fn a_client_token_flag_swallowed_by_the_text_is_refused() {
+        let text = |tokens: &[&str]| tokens.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
+        for swallowed in [
+            text(&["hello", "--client-token", "alert-1"]),
+            text(&["hello", "--client-token=alert-1"]),
+        ] {
+            let err = reject_misplaced_client_token(None, &swallowed).unwrap_err();
+            assert_eq!(
+                crate::wn_error_json(&err)["code"],
+                "client_token_after_message_text"
+            );
+        }
+        assert!(reject_misplaced_client_token(Some("alert-1"), &text(&["hello"])).is_ok());
+        assert!(reject_misplaced_client_token(None, &text(&["hello"])).is_ok());
+    }
+
+    /// Text on stdin is the message as given: nothing in it is read as a
+    /// flag, and only the line ending a shell adds is dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn text_from_stdin_is_sent_as_given() {
+        assert_eq!(message_text_from_stdin("two\nlines\n".into()), "two\nlines");
+        assert_eq!(message_text_from_stdin("dos\r\n".into()), "dos");
+        assert_eq!(message_text_from_stdin("kept\n\n".into()), "kept\n");
+        assert_eq!(message_text_from_stdin(" as is ".into()), " as is ");
+
+        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let account_home = AccountHome::open(home.path());
+        let alice = account_home.create_account("alice").unwrap().account_id_hex;
+        let config =
+            marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+        let app =
+            MarmotApp::with_relay_and_config(home.path(), relay.url().await.to_string(), config);
+        let created = crate::commands::groups::group_command(
+            &account_home,
+            &app,
+            crate::GroupCommand::Create {
+                name: "alerts".into(),
+                members: Vec::new(),
+                description: None,
+            },
+            Some(alice.clone()),
+            crate::commands::groups::AcceptedGroupChangeRisks::default(),
+        )
+        .await
+        .unwrap();
+        let group_id = created.json["group_id"].as_str().unwrap().to_owned();
+        let send = |stdin_text: Option<&str>, args: &[&str]| {
+            message_command(
+                &account_home,
+                &app,
+                MessageCommand::Send {
+                    group_flag: Some(group_id.clone()),
+                    reply_to: None,
+                    client_token: None,
+                    text_stdin: true,
+                    stdin_text: stdin_text.map(str::to_owned),
+                    args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+                },
+                Some(alice.clone()),
+            )
+        };
+        let code = |err: WnError| crate::wn_error_json(&err)["code"].clone();
+
+        let flag_like = "--reply-to=nothing --client-token x\n-- second line";
+        let sent = send(Some(flag_like), &[]).await.unwrap();
+        assert_eq!(sent.json["message_ids"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            code(send(Some(""), &[]).await.unwrap_err()),
+            "empty_message"
+        );
+        assert_eq!(
+            code(send(Some("stdin"), &["argv"]).await.unwrap_err()),
+            "text_stdin_with_message_text"
+        );
+        assert_eq!(
+            code(reject_misplaced_text_stdin(&["hi".into(), "--text-stdin".into()]).unwrap_err()),
+            "text_stdin_after_message_text"
+        );
+
+        let listed = message_command(
+            &account_home,
+            &app,
+            MessageCommand::List {
+                group_id: Some(group_id.clone()),
+                group: None,
+                kinds: vec![9],
+                before: None,
+                before_message_id: None,
+                after: None,
+                after_message_id: None,
+                limit: None,
+            },
+            Some(alice),
+        )
+        .await
+        .unwrap();
+        let texts = listed.json["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["plaintext"].as_str().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(texts, [flag_like]);
         relay.shutdown();
     }
 }

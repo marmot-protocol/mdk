@@ -3,7 +3,7 @@
 use marmot_markdown::{Block, Inline, parse};
 
 use crate::common;
-use common::{em, paragraph, strong, t};
+use common::{list_items, paragraph, paragraph_inlines, quote_parts, t};
 
 fn details_only(md: &str) -> (bool, Vec<Inline>, Vec<Block>, Vec<u8>) {
     let doc = parse(md);
@@ -12,18 +12,13 @@ fn details_only(md: &str) -> (bool, Vec<Inline>, Vec<Block>, Vec<u8>) {
         1,
         "expected a single top-level block: {doc:?}"
     );
-    match &doc.blocks[0] {
+    match doc.blocks.into_iter().next().unwrap() {
         Block::Details {
             summary,
             open,
             body,
             blank_lines_before,
-        } => (
-            *open,
-            summary.clone(),
-            body.clone(),
-            blank_lines_before.clone(),
-        ),
+        } => (open, summary, body, blank_lines_before),
         other => panic!("expected Details, got {other:?}"),
     }
 }
@@ -31,10 +26,10 @@ fn details_only(md: &str) -> (bool, Vec<Inline>, Vec<Block>, Vec<u8>) {
 fn no_delimiter_text(inlines: &[Inline]) -> bool {
     !inlines.iter().any(|inline| match inline {
         Inline::Text(s) => {
-            s.to_ascii_lowercase().contains("<details")
-                || s.to_ascii_lowercase().contains("</details")
-                || s.to_ascii_lowercase().contains("<summary")
-                || s.to_ascii_lowercase().contains("</summary")
+            let text = s.to_ascii_lowercase();
+            ["<details", "</details", "<summary", "</summary"]
+                .iter()
+                .any(|tag| text.contains(tag))
         }
         Inline::Emph(c) | Inline::Strong(c) | Inline::Strikethrough(c) => !no_delimiter_text(c),
         Inline::Link { children, .. } => !no_delimiter_text(children),
@@ -50,9 +45,7 @@ fn issue_input_without_blank_lines() {
     assert_eq!(summary, vec![t("Tap to expand")]);
     assert_eq!(body.len(), 1);
     assert_eq!(gaps, vec![0]);
-    let Block::Paragraph { inlines } = &body[0] else {
-        panic!("expected body paragraph");
-    };
+    let inlines = paragraph_inlines(&body[0]);
     assert_eq!(inlines[0], t("Hidden body "));
     assert!(matches!(inlines[1], Inline::Strong(_)));
     assert!(no_delimiter_text(inlines));
@@ -158,13 +151,9 @@ fn quoted_and_list_nesting() {
         "> <details>\n> <summary>Q</summary>\n> quoted\n> </details>\n\n- <details>\n  listed\n  </details>",
     );
     assert_eq!(doc.blocks.len(), 2);
-    let Block::BlockQuote { blocks, .. } = &doc.blocks[0] else {
-        panic!("quote");
-    };
+    let (blocks, _) = quote_parts(&doc.blocks[0]);
     assert!(matches!(blocks[0], Block::Details { .. }));
-    let Block::List { items, .. } = &doc.blocks[1] else {
-        panic!("list");
-    };
+    let items = list_items(&doc.blocks[1]);
     assert!(matches!(items[0].blocks[0], Block::Details { .. }));
 }
 
@@ -198,9 +187,7 @@ fn escaped_and_entity_and_code_stay_literal() {
             .any(|b| matches!(b, Block::Details { .. }))
     );
     let doc = parse("`<details>`\n");
-    let Block::Paragraph { inlines } = &doc.blocks[0] else {
-        panic!("para");
-    };
+    let inlines = paragraph_inlines(&doc.blocks[0]);
     assert!(matches!(inlines[0], Inline::Code(_)));
 }
 
@@ -228,9 +215,7 @@ fn unmatched_and_malformed_fallback() {
 #[test]
 fn closer_outside_quote_does_not_steal() {
     let doc = parse("> <details>\n> hello\n</details>");
-    let Block::BlockQuote { blocks, .. } = &doc.blocks[0] else {
-        panic!("quote");
-    };
+    let (blocks, _) = quote_parts(&doc.blocks[0]);
     assert!(!blocks.iter().any(|b| matches!(b, Block::Details { .. })));
     assert_eq!(doc.blocks[1], paragraph("</details>"));
 }
@@ -260,14 +245,11 @@ fn shared_and_forward_references() {
     let Block::Details { summary, body, .. } = &doc.blocks[0] else {
         panic!("details");
     };
-    let (summary, body) = (summary.clone(), body.clone());
     assert!(matches!(
         summary[0],
         Inline::Link { ref dest, .. } if dest == "/url"
     ));
-    let Block::Paragraph { inlines } = &body[0] else {
-        panic!("body");
-    };
+    let inlines = paragraph_inlines(&body[0]);
     assert!(matches!(
         inlines[1],
         Inline::Link { ref dest, .. } if dest == "/url"
@@ -318,14 +300,4 @@ fn code_span_protects_summary_close() {
         summary,
         vec![t("use "), common::code("</summary>"), t(" here")]
     );
-}
-
-#[test]
-fn strong_in_body() {
-    let (_, _, body, _) = details_only("<details>\nHidden body **bold**\n</details>");
-    let Block::Paragraph { inlines } = &body[0] else {
-        panic!("para");
-    };
-    assert!(inlines.iter().any(|i| matches!(i, Inline::Strong(_))));
-    let _ = (em(vec![]), strong(vec![]));
 }

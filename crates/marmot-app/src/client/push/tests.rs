@@ -10,7 +10,7 @@ use nostr_sdk::local_relay::{RateLimit, WritePolicy, WritePolicyResult};
 use nostr_sdk::prelude::{Client, Event, Filter, Keys, Kind, MachineReadablePrefix};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Clone, Copy)]
 enum PushRelay {
@@ -44,16 +44,48 @@ impl WritePolicy for RejectFirstPush {
     }
 }
 
+fn push_group<'a>(
+    url: &'a str,
+    name: &'a str,
+) -> impl Future<Output = (tempfile::TempDir, MarmotApp, AppClient, GroupId, String)> + 'a {
+    crate::client::boxed(|| async move {
+        let home = tempfile::tempdir().unwrap();
+        let alice = AccountHome::open(home.path())
+            .create_account("alice")
+            .unwrap();
+        let app = MarmotApp::with_relays_and_config(
+            home.path(),
+            vec![url.to_owned()],
+            MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+        );
+        let mut client = app.client("alice").await.unwrap();
+        let group = client
+            .create_group(name, &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        (home, app, client, group, alice.account_id_hex)
+    })
+}
+
+fn wait_for_push_relay(client: &AppClient) -> impl Future<Output = ()> + '_ {
+    crate::client::boxed(|| async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client.relay_plane.relay_health().await.connected != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    })
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "the test dials local relays directly"
 )]
-async fn push_batch_case(
-    tokens: usize,
-    mode: PushRelay,
-    repeats: usize,
-    endpoint: Option<&str>,
-) -> Vec<f64> {
+async fn push_batch_case(tokens: usize, mode: PushRelay, repeats: usize) {
     let rejection = RejectFirstPush::default();
     let builder = crate::tests::limited_relay::app_relay_builder().rate_limit(RateLimit {
         notes_per_minute: 10_000,
@@ -65,29 +97,11 @@ async fn push_batch_case(
     };
     let relay = builder.build();
     relay.run().await.unwrap();
-    let url = match endpoint {
-        Some(url) => url.to_owned(),
-        None => relay.url().await.to_string(),
-    };
+    let url = relay.url().await.to_string();
     // Accept TCP but never finish a WebSocket handshake.
     let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let stalled_url = format!("ws://{}", stalled.local_addr().unwrap());
-    let home = tempfile::tempdir().unwrap();
-    AccountHome::open(home.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relays_and_config(
-        home.path(),
-        vec![url.clone()],
-        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-    );
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("push batch", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_home, app, client, group, _) = push_group(&url, "push batch").await;
     let group_hex = hex::encode(group.as_slice());
     let server = Keys::generate();
     let mut expected = std::collections::BTreeSet::new();
@@ -119,13 +133,7 @@ async fn push_batch_case(
         )
         .unwrap();
     }
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while client.relay_plane.relay_health().await.connected != 1 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_push_relay(&client).await;
     if matches!(mode, PushRelay::StoppedSubscriptions) {
         client.relay_plane.shutdown().await;
     }
@@ -137,9 +145,7 @@ async fn push_batch_case(
     let stored_tokens = app.group_push_tokens("alice", &group_hex).unwrap();
     let mut known = std::collections::HashSet::new();
     let mut contents = std::collections::HashSet::new();
-    let mut samples = Vec::with_capacity(repeats);
     for _ in 0..repeats {
-        let started = Instant::now();
         let deadline = if matches!(mode, PushRelay::MixedEndpoints) {
             3
         } else {
@@ -151,7 +157,6 @@ async fn push_batch_case(
         )
         .await
         .expect("notification publication exceeded its deadline");
-        samples.push(started.elapsed().as_secs_f64() * 1000.0);
         let mut expected = expected.clone();
         let mut expected_chunks = tokens.div_ceil(18);
         if matches!(mode, PushRelay::RejectFirstChunk) {
@@ -223,54 +228,38 @@ async fn push_batch_case(
     }
     reader.shutdown().await;
     client.relay_plane.shutdown().await;
-    samples
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn push_batch_delivery() {
     for tokens in [0, 18, 19, 128] {
-        push_batch_case(tokens, PushRelay::LiveSubscriptions, 1, None).await;
+        push_batch_case(tokens, PushRelay::LiveSubscriptions, 1).await;
     }
-    push_batch_case(128, PushRelay::StoppedSubscriptions, 1, None).await;
+    push_batch_case(128, PushRelay::StoppedSubscriptions, 1).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn push_repeat_triggers_differ() {
     for tokens in [1, 19] {
-        push_batch_case(tokens, PushRelay::LiveSubscriptions, 2, None).await;
+        push_batch_case(tokens, PushRelay::LiveSubscriptions, 2).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn push_batch_ignores_slow_hint() {
-    push_batch_case(128, PushRelay::MixedEndpoints, 1, None).await;
+    push_batch_case(128, PushRelay::MixedEndpoints, 1).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn push_drains_after_rejection() {
-    push_batch_case(128, PushRelay::RejectFirstChunk, 1, None).await;
+    push_batch_case(128, PushRelay::RejectFirstChunk, 1).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn push_trigger_wakes_each_sibling_device_once() {
     let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
-    let home = tempfile::tempdir().unwrap();
-    AccountHome::open(home.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relays_and_config(
-        home.path(),
-        vec![url.clone()],
-        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-    );
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("siblings", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_home, app, client, group, _) = push_group(&url, "siblings").await;
     let alice = app.account_home().account("alice").unwrap().account_id_hex;
     let bob = "bb".repeat(32);
     let server = Keys::generate();
@@ -317,13 +306,7 @@ async fn push_trigger_wakes_each_sibling_device_once() {
         )
         .unwrap();
     }
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while client.relay_plane.relay_health().await.connected != 1 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_push_relay(&client).await;
     // Bob's devices hold no leaf here, so drive the delivery layer directly.
     let stored_tokens = app
         .group_push_tokens("alice", &hex::encode(group.as_slice()))
@@ -367,34 +350,6 @@ async fn push_trigger_wakes_each_sibling_device_once() {
     );
     reader.shutdown().await;
     client.relay_plane.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "notification publication scaling diagnostic; PUSH_RELAY selects an external relay"]
-async fn push_batch_scaling() {
-    let endpoint = std::env::var("PUSH_RELAY").ok();
-    let environment = if endpoint.is_some() {
-        "configured_endpoint"
-    } else {
-        "local_loopback"
-    };
-    for (label, mode) in [
-        ("live_subscriptions", PushRelay::LiveSubscriptions),
-        ("stopped_subscriptions", PushRelay::StoppedSubscriptions),
-    ] {
-        for tokens in [0, 18, 19, 32, 33, 128, 512] {
-            let samples = push_batch_case(tokens, mode, 9, endpoint.as_deref()).await;
-            let mut measured = samples[1..].to_vec();
-            measured.sort_by(f64::total_cmp);
-            eprintln!(
-                "push_batch environment={environment} mode={label} tokens={tokens} samples={} mean_ms={:.3} median_ms={:.3} max_ms={:.3}",
-                measured.len(),
-                measured.iter().sum::<f64>() / measured.len() as f64,
-                (measured[3] + measured[4]) / 2.0,
-                measured.last().unwrap()
-            );
-        }
-    }
 }
 
 /// The sent event decides the wake, the same on a send and on its resumption
@@ -593,22 +548,8 @@ async fn push_triggers_never_authenticate_on_auth_required_relay() {
     let (auth_url, received_events, received_auth_pubkeys, auth_server) =
         spawn_auth_required_push_relay().await;
 
-    let home = tempfile::tempdir().unwrap();
-    let alice = AccountHome::open(home.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relays_and_config(
-        home.path(),
-        vec![public_url.clone()],
-        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-    );
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("push auth regression", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_home, _app, client, group, alice_id) =
+        push_group(&public_url, "push auth regression").await;
     let group_hex = hex::encode(group.as_slice());
     let server_pubkey_hex = Keys::generate().public_key().to_hex();
 
@@ -633,7 +574,7 @@ async fn push_triggers_never_authenticate_on_auth_required_relay() {
     .await
     .expect("v1 push trigger must finish within deadline")
     .expect_err("auth-required push relay must be refused, not authenticated");
-    match &v1_err {
+    let assert_auth_required = |error: &AppError| match error {
         AppError::Transport(cgka_traits::TransportAdapterError::PublishEndpoints(failure)) => {
             assert!(
                 failure.endpoint_failures.iter().any(|endpoint_failure| {
@@ -644,7 +585,8 @@ async fn push_triggers_never_authenticate_on_auth_required_relay() {
             );
         }
         other => panic!("expected PublishEndpoints(AuthRequired), got: {other:?}"),
-    }
+    };
+    assert_auth_required(&v1_err);
 
     // 2. Push v2 trigger to an auth-required peer relay_hint alone.
     let v2_auth_only = vec![notifications::StoredGroupPushTokenV2 {
@@ -674,18 +616,7 @@ async fn push_triggers_never_authenticate_on_auth_required_relay() {
     .await
     .expect("v2 push trigger must finish within deadline")
     .expect_err("auth-required push v2 relay must be refused, not authenticated");
-    match &v2_err {
-        AppError::Transport(cgka_traits::TransportAdapterError::PublishEndpoints(failure)) => {
-            assert!(
-                failure.endpoint_failures.iter().any(|endpoint_failure| {
-                    endpoint_failure.rejection_category
-                        == Some(cgka_traits::TransportEndpointRejectionCategory::AuthRequired)
-                }),
-                "expected typed AuthRequired refusal, got: {failure:?}"
-            );
-        }
-        other => panic!("expected PublishEndpoints(AuthRequired), got: {other:?}"),
-    }
+    assert_auth_required(&v2_err);
 
     // 3. Mixed peer relay hints [auth_url, public_url]: succeeds on public_url
     // without authenticating to auth_url.
@@ -715,7 +646,7 @@ async fn push_triggers_never_authenticate_on_auth_required_relay() {
     assert!(
         auth_pubkeys.is_empty(),
         "push trigger publishes must never send NIP-42 AUTH (saw pubkeys: {auth_pubkeys:?}, account={})",
-        alice.account_id_hex
+        alice_id
     );
 
     client.relay_plane.shutdown().await;

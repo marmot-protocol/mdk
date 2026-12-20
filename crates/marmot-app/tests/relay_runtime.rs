@@ -31,7 +31,7 @@ use marmot_app::{
     MediaUploadAttachmentRequest, MediaUploadRequest, MissingRelayListKind, NotificationTrigger,
     NotificationWakeSource, PushPlatform, RetentionSweepStatus, RuntimeMessageUpdate,
     RuntimeNotificationsSubscription, SelfMembership, SignOutOptions, TimelineMessageQuery,
-    TimelinePagination, UserDirectorySearch, UserProfileMetadata, tag_value,
+    TimelinePagination, UserProfileMetadata, tag_value,
 };
 use marmot_forensics::v5::{EndpointRef, Record as V5Record};
 use nostr_sdk::local_relay::{
@@ -550,6 +550,9 @@ async fn publish_socket_isolation() {
     );
 }
 
+#[path = "support/sticker_pack.rs"]
+mod sticker_pack;
+
 #[path = "support/limited_relay.rs"]
 mod limited_relay;
 use limited_relay::{TestRelay, app_relay_builder, mock_relay};
@@ -703,20 +706,24 @@ async fn create_network_ready_identity(
     runtime.create_identity(request).await.unwrap()
 }
 
-async fn group_message_blocking_app(
-    dir: &tempfile::TempDir,
-    gate: BlockNextGroupMessages,
-) -> (LocalRelay, MarmotApp, String) {
-    storage_sqlite::relax_storage_for_test_process();
-    let relay = app_relay_builder().write_policy(gate).build();
-    relay.run().await.unwrap();
-    let url = relay.url().await.to_string();
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        url.clone(),
-        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-    );
-    (relay, app, url)
+fn relay_setup(url: &str) -> AccountSetupRequest {
+    AccountSetupRequest {
+        default_relays: vec![endpoint(url)],
+        bootstrap_relays: vec![endpoint(url)],
+        publish_initial_key_package: true,
+        ..AccountSetupRequest::default()
+    }
+}
+
+fn create_pair<'a>(
+    runtime: &'a MarmotAppRuntime,
+    url: &'a str,
+) -> BoxFuture<'a, (AccountSetupResult, AccountSetupResult)> {
+    Box::pin(async move {
+        let alice = create_network_ready_identity(runtime, relay_setup(url)).await;
+        let bob = create_network_ready_identity(runtime, relay_setup(url)).await;
+        (alice, bob)
+    })
 }
 
 fn install_mock_keyring() {
@@ -840,16 +847,18 @@ struct BlockKeyPackagesWhileArmed {
 }
 
 #[derive(Clone, Debug)]
-struct BlockNextGroupMessages {
+struct BlockNextEvents {
+    kind: Kind,
     remaining: Arc<AtomicUsize>,
     blocked: Arc<AtomicUsize>,
     entered: Arc<Notify>,
     release: Arc<Notify>,
 }
 
-impl BlockNextGroupMessages {
-    fn new() -> Self {
+impl BlockNextEvents {
+    fn new(kind: Kind) -> Self {
         Self {
+            kind,
             remaining: Arc::new(AtomicUsize::new(0)),
             blocked: Arc::new(AtomicUsize::new(0)),
             entered: Arc::new(Notify::new()),
@@ -873,14 +882,14 @@ impl BlockNextGroupMessages {
     }
 }
 
-impl WritePolicy for BlockNextGroupMessages {
+impl WritePolicy for BlockNextEvents {
     fn admit_event<'a>(
         &'a self,
         event: &'a Event,
         _addr: &'a SocketAddr,
     ) -> BoxFuture<'a, WritePolicyResult> {
         Box::pin(async move {
-            let should_block = event.kind == Kind::MlsGroupMessage
+            let should_block = event.kind == self.kind
                 && self
                     .remaining
                     .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
@@ -900,91 +909,31 @@ impl WritePolicy for BlockNextGroupMessages {
     }
 }
 
-/// Holds NIP-59 gift-wrap (Welcome) publishes until [`Self::release`].
-#[derive(Clone, Debug)]
-struct BlockNextGiftWraps {
-    remaining: Arc<AtomicUsize>,
-    blocked: Arc<AtomicUsize>,
-    entered: Arc<Notify>,
-    release: Arc<Notify>,
-}
-
-impl BlockNextGiftWraps {
-    fn new() -> Self {
-        Self {
-            remaining: Arc::new(AtomicUsize::new(0)),
-            blocked: Arc::new(AtomicUsize::new(0)),
-            entered: Arc::new(Notify::new()),
-            release: Arc::new(Notify::new()),
-        }
-    }
-
-    fn arm(&self, count: usize) {
-        self.blocked.store(0, Ordering::SeqCst);
-        self.remaining.store(count, Ordering::SeqCst);
-    }
-
-    async fn wait_for_blocked(&self, count: usize) {
-        while self.blocked.load(Ordering::SeqCst) < count {
-            self.entered.notified().await;
-        }
-    }
-
-    fn release(&self) {
-        self.release.notify_waiters();
-    }
-}
-
-impl WritePolicy for BlockNextGiftWraps {
-    fn admit_event<'a>(
-        &'a self,
-        event: &'a Event,
-        _addr: &'a SocketAddr,
-    ) -> BoxFuture<'a, WritePolicyResult> {
-        Box::pin(async move {
-            let should_block = event.kind == Kind::GiftWrap
-                && self
-                    .remaining
-                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                        remaining.checked_sub(1)
-                    })
-                    .is_ok();
-            if should_block {
-                let released = self.release.notified();
-                tokio::pin!(released);
-                released.as_mut().enable();
-                self.blocked.fetch_add(1, Ordering::SeqCst);
-                self.entered.notify_one();
-                released.await;
-            }
-            WritePolicyResult::Accept
-        })
-    }
-}
-
-async fn gift_wrap_blocking_app(
+fn blocking_app(
     dir: &tempfile::TempDir,
-    gate: BlockNextGiftWraps,
-) -> (LocalRelay, MarmotApp, String) {
-    gift_wrap_blocking_app_with_config(
+    kind: Kind,
+) -> BoxFuture<'_, (LocalRelay, BlockNextEvents, MarmotApp, String)> {
+    blocking_app_with_config(
         dir,
-        gate,
+        kind,
         MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
     )
-    .await
 }
 
-async fn gift_wrap_blocking_app_with_config(
+fn blocking_app_with_config(
     dir: &tempfile::TempDir,
-    gate: BlockNextGiftWraps,
+    kind: Kind,
     config: MarmotAppConfig,
-) -> (LocalRelay, MarmotApp, String) {
-    storage_sqlite::relax_storage_for_test_process();
-    let relay = app_relay_builder().write_policy(gate).build();
-    relay.run().await.unwrap();
-    let url = relay.url().await.to_string();
-    let app = MarmotApp::with_relay_and_config(dir.path(), url.clone(), config);
-    (relay, app, url)
+) -> BoxFuture<'_, (LocalRelay, BlockNextEvents, MarmotApp, String)> {
+    Box::pin(async move {
+        storage_sqlite::relax_storage_for_test_process();
+        let gate = BlockNextEvents::new(kind);
+        let relay = app_relay_builder().write_policy(gate.clone()).build();
+        relay.run().await.unwrap();
+        let url = relay.url().await.to_string();
+        let app = MarmotApp::with_relay_and_config(dir.path(), url.clone(), config);
+        (relay, gate, app, url)
+    })
 }
 
 #[derive(Debug)]
@@ -1490,52 +1439,20 @@ fn device_key_package_slots(primary_hex: &str) -> Vec<String> {
     ]
 }
 
+#[path = "support/external_account_signer.rs"]
+mod external_account_signer;
+
 #[derive(Clone, Debug)]
-// Mirrors `src/tests.rs::TestExternalAccountSigner`; keep both shims aligned
-// when the `NostrSigner` or account-identity-proof signer traits change.
 struct TestExternalAccountSigner {
     keys: nostr::prelude::Keys,
 }
 
-impl transport_nostr_peeler::MarmotNostrSigner for TestExternalAccountSigner {
-    fn get_public_key(
-        &self,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<nostr::prelude::PublicKey, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::get_public_key(&self.keys)
+impl TestExternalAccountSigner {
+    fn signing_keys(&self) -> &Keys {
+        &self.keys
     }
-    fn sign_event(
-        &self,
-        unsigned: nostr::prelude::UnsignedEvent,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<nostr::prelude::Event, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::sign_event(&self.keys, unsigned)
-    }
-    fn nip04_encrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        content: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::nip04_encrypt(&self.keys, public_key, content)
-    }
-    fn nip04_decrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::nip04_decrypt(&self.keys, public_key, payload)
-    }
-    fn nip44_encrypt<'a>(
+
+    fn encrypt_nip44<'a>(
         &'a self,
         public_key: &'a nostr::prelude::PublicKey,
         content: &'a str,
@@ -1544,48 +1461,6 @@ impl transport_nostr_peeler::MarmotNostrSigner for TestExternalAccountSigner {
         Result<String, transport_nostr_peeler::MarmotSignerError>,
     > {
         transport_nostr_peeler::MarmotNostrSigner::nip44_encrypt(&self.keys, public_key, content)
-    }
-    fn nip44_decrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::nip44_decrypt(&self.keys, public_key, payload)
-    }
-}
-
-impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for TestExternalAccountSigner {
-    fn sign_account_identity_proof(
-        &self,
-        request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
-    ) -> Result<[u8; 64], String> {
-        if self.keys.public_key().to_bytes().as_slice() != request.account_identity.as_slice() {
-            return Err("request account identity does not match test signer".into());
-        }
-        let event = request
-            .proof_event()
-            .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
-        request.signature_from_signed_event(event)
-    }
-}
-
-impl cgka_engine::account_identity_proof::AccountIdentityProofV3ClassicalSigner
-    for TestExternalAccountSigner
-{
-    fn sign_account_identity_proof_v3(
-        &self,
-        request: &cgka_engine::account_identity_proof::AccountIdentityProofV3Request,
-    ) -> Result<[u8; 64], String> {
-        if self.keys.public_key().to_bytes().as_slice() != request.account_identity.as_slice() {
-            return Err("request account identity does not match test signer".into());
-        }
-        let event = request
-            .proof_event()
-            .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
-        request.signature_from_signed_event(event)
     }
 }
 
@@ -2512,12 +2387,7 @@ async fn app_runtime_create_identity_bootstraps_managed_account_and_key_package(
     let runtime = MarmotAppRuntime::new(app.clone());
 
     let created = runtime
-        .create_identity_local_ready(AccountSetupRequest {
-            default_relays: vec![endpoint(&url)],
-            bootstrap_relays: vec![endpoint(&url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        })
+        .create_identity_local_ready(relay_setup(&url))
         .await
         .unwrap();
 
@@ -2583,12 +2453,13 @@ async fn app_runtime_create_identity_bootstraps_managed_account_and_key_package(
     );
     assert_eq!(
         app.directory()
-            .fetch_current_follow_list_for_account_id(
+            .fetch_current_follow_list_event_for_account_id(
                 &created.account.account_id_hex,
                 vec![endpoint(&url)],
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .map(|current| current.follow_list.follows),
         Some(Vec::new()),
         "a new identity should publish a kind-3 event with no p tags"
     );
@@ -2817,16 +2688,7 @@ async fn app_runtime_republish_key_package_resends_exact_current_event() {
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
 
-    let created = create_network_ready_identity(
-        &runtime,
-        AccountSetupRequest {
-            default_relays: vec![endpoint(&url)],
-            bootstrap_relays: vec![endpoint(&url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        },
-    )
-    .await;
+    let created = create_network_ready_identity(&runtime, relay_setup(&url)).await;
     let first =
         fetch_primary_key_package(&app, &created.account.account_id_hex, vec![endpoint(&url)])
             .await;
@@ -3013,16 +2875,7 @@ async fn key_package_fetch_rejects_future_event_and_keeps_cached_package() {
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
 
-    let created = create_network_ready_identity(
-        &runtime,
-        AccountSetupRequest {
-            default_relays: vec![endpoint(&url)],
-            bootstrap_relays: vec![endpoint(&url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        },
-    )
-    .await;
+    let created = create_network_ready_identity(&runtime, relay_setup(&url)).await;
     let cached = app
         .directory()
         .fetch_latest_key_package_for_account_id(
@@ -3068,16 +2921,7 @@ async fn app_runtime_can_rotate_key_package_on_request() {
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
 
-    let created = create_network_ready_identity(
-        &runtime,
-        AccountSetupRequest {
-            default_relays: vec![endpoint(&url)],
-            bootstrap_relays: vec![endpoint(&url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        },
-    )
-    .await;
+    let created = create_network_ready_identity(&runtime, relay_setup(&url)).await;
     let first =
         fetch_primary_key_package(&app, &created.account.account_id_hex, vec![endpoint(&url)])
             .await;
@@ -3404,16 +3248,7 @@ async fn app_runtime_ignores_invalid_legacy_json_cache_when_publishing() {
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
 
-    let created = create_network_ready_identity(
-        &runtime,
-        AccountSetupRequest {
-            default_relays: vec![endpoint(&url)],
-            bootstrap_relays: vec![endpoint(&url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        },
-    )
-    .await;
+    let created = create_network_ready_identity(&runtime, relay_setup(&url)).await;
     // Identity creation now returns at local readiness. Use a worker mutation
     // as a barrier so the asynchronous startup sync and open maintenance have
     // completed before this test injects a synthetic legacy cache file.
@@ -3465,14 +3300,7 @@ async fn app_runtime_executes_group_and_message_intents_on_managed_accounts() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let bob_id = bob.account.account_id_hex.clone();
     let mut events = runtime.subscribe();
 
@@ -3628,12 +3456,7 @@ async fn app_component_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
+    let setup = relay_setup(&url);
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only())
         .await
         .account
@@ -3830,14 +3653,7 @@ async fn app_runtime_custom_events_roundtrip_and_filter_by_kind() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let alice_id = alice.account.account_id_hex.clone();
     let bob_id = bob.account.account_id_hex.clone();
     let bob_label = bob.account.label.clone();
@@ -3962,16 +3778,8 @@ async fn tagged_poll_sticker_peer() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, gate, app, url) = durable_send_relay(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..Default::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only())
-        .await
-        .account;
-    let bob = create_network_ready_identity(&runtime, setup).await.account;
+    let (alice, bob) = create_pair(&runtime, &url).await;
+    let (alice, bob) = (alice.account, bob.account);
     let a = &alice.account_id_hex;
     let b = &bob.account_id_hex;
     let mut events = runtime.subscribe();
@@ -4129,39 +3937,10 @@ async fn tagged_poll_sticker_peer() {
     }
 
     // Fetch a signed pack through the public path so sticker authorization is real.
-    use sonar_stickers::{PackAddress, Sticker, StickerPack, build_pack_tags};
     let author = Keys::generate();
     let coordinate = format!("30031:{}:context", author.public_key().to_hex());
     let hash = "11".repeat(32);
-    let pack = StickerPack::new(
-        PackAddress::new(author.public_key().to_hex(), "context").unwrap(),
-        "Context",
-        None,
-        None,
-        vec![
-            Sticker::new(
-                "wave",
-                format!("https://cdn.example/{hash}.png"),
-                hash.clone(),
-                "image/png",
-                Some(32),
-                Some(32),
-                None,
-                None,
-            )
-            .unwrap(),
-        ],
-        None,
-    )
-    .unwrap();
-    let pack_tags = build_pack_tags(&pack)
-        .into_iter()
-        .map(|tag| {
-            let fields: Vec<String> =
-                serde_json::from_str(&serde_json::to_string(&tag).unwrap()).unwrap();
-            Tag::parse(fields).unwrap()
-        })
-        .collect::<Vec<_>>();
+    let pack_tags = sticker_pack::pack_tags("context", "Context", "wave");
     let signed = EventBuilder::new(Kind::Custom(30031), "")
         .tags(pack_tags)
         .finalize(&author)
@@ -4300,16 +4079,16 @@ async fn tagged_poll_sticker_peer() {
 
 async fn durable_send_relay(
     dir: &tempfile::TempDir,
-) -> (TestRelay, BlockNextGroupMessages, MarmotApp, String) {
+) -> (TestRelay, BlockNextEvents, MarmotApp, String) {
     durable_send_relay_with(dir, |config| config).await
 }
 
 async fn durable_send_relay_with(
     dir: &tempfile::TempDir,
     configure: impl FnOnce(MarmotAppConfig) -> MarmotAppConfig,
-) -> (TestRelay, BlockNextGroupMessages, MarmotApp, String) {
+) -> (TestRelay, BlockNextEvents, MarmotApp, String) {
     storage_sqlite::relax_storage_for_test_process();
-    let gate = BlockNextGroupMessages::new();
+    let gate = BlockNextEvents::new(Kind::MlsGroupMessage);
     let (relay, url) = limited_relay::relay_publishing_with(
         app_relay_builder().write_policy(gate.clone()),
         Some(500),
@@ -4398,14 +4177,7 @@ async fn app_runtime_delete_group_local_removes_projection_without_publishing_le
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let alice_id = alice.account.account_id_hex.clone();
     let bob_id = bob.account.account_id_hex.clone();
     let bob_label = bob.account.label.clone();
@@ -4701,14 +4473,7 @@ async fn app_runtime_serves_member_reads_during_scheduled_convergence() {
             .with_dev_settlement_quiescence_ms(100),
     );
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let alice_id = alice.account.account_id_hex;
     let bob_id = bob.account.account_id_hex;
     let mut events = runtime.subscribe();
@@ -4802,14 +4567,7 @@ async fn app_runtime_serves_member_reads_before_initial_catch_up_completes() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let alice_id = alice.account.account_id_hex.clone();
     let bob_id = bob.account.account_id_hex.clone();
     let mut events = runtime.subscribe();
@@ -5011,14 +4769,7 @@ async fn group_roster_reports_left_after_local_leave_without_worker_restart() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let alice_id = alice.account.account_id_hex.clone();
     let bob_id = bob.account.account_id_hex.clone();
     let mut events = runtime.subscribe();
@@ -5070,14 +4821,7 @@ async fn group_roster_reports_removed_after_admin_eviction_without_worker_restar
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let alice_id = alice.account.account_id_hex.clone();
     let bob_id = bob.account.account_id_hex.clone();
     let mut events = runtime.subscribe();
@@ -5152,14 +4896,7 @@ async fn app_runtime_schedules_audit_tracker_update_after_managed_send() {
     app.set_audit_log_settings(AuditLogSettings { enabled: true })
         .unwrap();
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let group_id = runtime
         .create_group(
             &alice.account.account_id_hex,
@@ -5224,14 +4961,7 @@ async fn app_runtime_schedules_audit_tracker_update_after_create_group_welcome()
     app.set_audit_log_settings(AuditLogSettings { enabled: true })
         .unwrap();
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -5469,17 +5199,9 @@ async fn push_registration_settings_accept_apns_fcm_and_redact_tokens() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let account = create_network_ready_identity(
-        &runtime,
-        AccountSetupRequest {
-            default_relays: vec![endpoint(&url)],
-            bootstrap_relays: vec![endpoint(&url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        },
-    )
-    .await
-    .account;
+    let account = create_network_ready_identity(&runtime, relay_setup(&url))
+        .await
+        .account;
     let server_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
 
     let settings = app
@@ -5605,14 +5327,7 @@ async fn push_token_gossip_register_replace_and_remove_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app_with(&dir, push_v1_classical).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let group_id = runtime
         .create_group(
             &alice.account.account_id_hex,
@@ -5738,14 +5453,7 @@ async fn push_registration_before_join_is_automatically_shared_without_catch_up(
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app_with(&dir, push_v1_classical).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     // Settle initial account startup before creating any group so the no-op
     // share below cannot be deferred until after the Welcome arrives.
     runtime.catch_up_accounts().await.unwrap();
@@ -5861,12 +5569,7 @@ async fn removed_member_triggers_local_push_token_cleanup() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app_with(&dir, push_v1_classical).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
+    let setup = relay_setup(&url);
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let carol = create_network_ready_identity(&runtime, setup).await;
@@ -6008,12 +5711,7 @@ async fn push_debug_info_reads_real_leaves_after_a_removal() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app_with(&dir, push_v1_classical).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
+    let setup = relay_setup(&url);
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let carol = create_network_ready_identity(&runtime, setup).await;
@@ -6094,14 +5792,7 @@ async fn eviction_projects_removed_from_group_notification() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let group_id = runtime
         .create_group(
             &alice.account.account_id_hex,
@@ -6148,14 +5839,7 @@ async fn admin_grant_projects_made_admin_notification() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let group_id = runtime
         .create_group(
             &alice.account.account_id_hex,
@@ -6193,14 +5877,7 @@ async fn admin_revoke_projects_removed_as_admin_notification() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let group_id = runtime
         .create_group(
             &alice.account.account_id_hex,
@@ -6254,12 +5931,7 @@ async fn remove_members_sends_context_free_wake_from_snapshotted_tokens() {
     let gate = CountGiftWraps::new();
     let (_relay, app, url) = gift_wrap_counting_app(&dir, gate.clone(), push_v1_classical).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
+    let setup = relay_setup(&url);
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let carol = create_network_ready_identity(&runtime, setup).await;
@@ -6345,14 +6017,7 @@ async fn remove_members_succeeds_when_wake_publish_fails() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app_with(&dir, push_v1_classical).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let group_id = runtime
         .create_group(
             &alice.account.account_id_hex,
@@ -6416,14 +6081,7 @@ async fn unauthorized_remove_and_self_demotion_send_no_wake() {
     let gate = CountGiftWraps::new();
     let (_relay, app, url) = gift_wrap_counting_app(&dir, gate.clone(), push_v1_classical).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let group_id = runtime
         .create_group(
             &alice.account.account_id_hex,
@@ -6522,14 +6180,7 @@ async fn live_muted_chat_notifies_direct_mentions_but_not_ordinary_messages() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let alice_id = alice.account.account_id_hex;
     let bob_id = bob.account.account_id_hex;
     let group_id = runtime
@@ -6674,14 +6325,7 @@ async fn concurrent_wake_collection_and_foreground_subscription_share_notificati
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let group_id = runtime
         .create_group(
             &alice.account.account_id_hex,
@@ -6790,14 +6434,7 @@ async fn message_send_succeeds_when_notification_trigger_publish_fails() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let group_id = runtime
         .create_group(
             &alice.account.account_id_hex,
@@ -6844,17 +6481,9 @@ async fn message_send_succeeds_when_notification_trigger_publish_fails() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn overlapping_reciprocal_invites_deliver_both_incoming_welcomes() {
     let dir = tempfile::tempdir().unwrap();
-    let gate = BlockNextGroupMessages::new();
-    let (_relay, app, url) = group_message_blocking_app(&dir, gate.clone()).await;
+    let (_relay, gate, app, url) = blocking_app(&dir, Kind::MlsGroupMessage).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = || AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup()).await;
-    let bob = create_network_ready_identity(&runtime, setup()).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let alice_id = alice.account.account_id_hex.clone();
     let bob_id = bob.account.account_id_hex.clone();
     let alice_group = runtime
@@ -6933,17 +6562,9 @@ async fn overlapping_reciprocal_invites_deliver_both_incoming_welcomes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn successful_invite_delivers_while_overlapping_invite_fails() {
     let dir = tempfile::tempdir().unwrap();
-    let gate = BlockNextGroupMessages::new();
-    let (_relay, app, url) = group_message_blocking_app(&dir, gate.clone()).await;
+    let (_relay, gate, app, url) = blocking_app(&dir, Kind::MlsGroupMessage).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = || AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup().relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup()).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let missing_key_package_member = nostr::prelude::Keys::generate().public_key().to_hex();
     let alice_id = alice.account.account_id_hex.clone();
     let bob_id = bob.account.account_id_hex.clone();
@@ -7016,14 +6637,7 @@ async fn app_runtime_marks_welcome_joined_groups_pending_until_accepted() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let bob_id = bob.account.account_id_hex.clone();
     let bob_label = bob.account.label.clone();
     let mut events = runtime.subscribe();
@@ -7114,14 +6728,7 @@ async fn app_runtime_readd_after_remove_resurfaces_removed_member_group() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let alice_id = alice.account.account_id_hex.clone();
     let bob_id = bob.account.account_id_hex.clone();
     let alice_label = alice.account.label.clone();
@@ -7384,14 +6991,7 @@ async fn app_runtime_archive_survives_subsequent_inbound_delivery() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let bob_id = bob.account.account_id_hex.clone();
     let bob_label = bob.account.label.clone();
     let mut events = runtime.subscribe();
@@ -7484,14 +7084,7 @@ async fn app_runtime_archive_does_not_direct_write_when_worker_unavailable() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let bob_id = bob.account.account_id_hex.clone();
     let bob_label = bob.account.label.clone();
     assert!(
@@ -7591,16 +7184,7 @@ async fn external_signer_archive_survives_an_inbound_commit() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let alice = create_network_ready_identity(
-        &runtime,
-        AccountSetupRequest {
-            default_relays: vec![endpoint(&url)],
-            bootstrap_relays: vec![endpoint(&url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        },
-    )
-    .await;
+    let alice = create_network_ready_identity(&runtime, relay_setup(&url)).await;
     let alice_id = alice.account.account_id_hex.clone();
     let bob = login_external_signer_with_worker(&runtime, &url).await;
     let bob_id = bob.account.account_id_hex.clone();
@@ -7791,14 +7375,7 @@ async fn app_runtime_declines_pending_invite_by_leaving_and_archiving() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let bob_id = bob.account.account_id_hex.clone();
     let bob_label = bob.account.label.clone();
     let mut events = runtime.subscribe();
@@ -8136,16 +7713,7 @@ async fn app_runtime_starts_directory_subscriptions_for_known_users() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app);
-    create_network_ready_identity(
-        &runtime,
-        AccountSetupRequest {
-            default_relays: vec![endpoint(&url)],
-            bootstrap_relays: vec![endpoint(&url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        },
-    )
-    .await;
+    create_network_ready_identity(&runtime, relay_setup(&url)).await;
 
     runtime.start().await.unwrap();
 
@@ -8175,16 +7743,7 @@ async fn directory_sync_worker_ingests_profile_metadata_events() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = create_network_ready_identity(
-        &runtime,
-        AccountSetupRequest {
-            default_relays: vec![endpoint(&url)],
-            bootstrap_relays: vec![endpoint(&url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        },
-    )
-    .await;
+    let setup = create_network_ready_identity(&runtime, relay_setup(&url)).await;
 
     runtime.start().await.unwrap();
     // `create_identity` publishes a default profile (kind-0) for this account at
@@ -8228,16 +7787,7 @@ async fn directory_sync_worker_caches_follow_edges_without_promoting_follows() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = create_network_ready_identity(
-        &runtime,
-        AccountSetupRequest {
-            default_relays: vec![endpoint(&url)],
-            bootstrap_relays: vec![endpoint(&url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        },
-    )
-    .await;
+    let setup = create_network_ready_identity(&runtime, relay_setup(&url)).await;
     let followed = format!("{:064x}", 77);
 
     runtime.start().await.unwrap();
@@ -8292,14 +7842,7 @@ async fn app_runtime_message_subscription_returns_snapshot_then_live_updates() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let bob_id = bob.account.account_id_hex.clone();
     let mut events = runtime.subscribe();
 
@@ -8384,14 +7927,7 @@ async fn app_runtime_message_subscription_kinds_filter_applies_to_live_updates()
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let bob_id = bob.account.account_id_hex.clone();
     let mut events = runtime.subscribe();
 
@@ -8575,14 +8111,7 @@ async fn app_runtime_chat_and_group_state_subscriptions_stream_projection_update
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
 
     let mut bob_chats = runtime
         .subscribe_chats(&bob.account.account_id_hex, false)
@@ -8650,94 +8179,15 @@ async fn group_state_subscription_observes_rename_applied_during_interleaved_sen
     storage_sqlite::relax_storage_for_test_process();
     let dir = tempfile::tempdir().unwrap();
     let (_relay, url) = mock_relay().await;
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        url.clone(),
-        MarmotAppConfig::default()
-            .with_allow_loopback_blob_endpoints(true)
-            .with_allow_loopback_relay_endpoints(true)
-            .with_dev_settlement_quiescence_ms(100)
-            .with_dev_scheduled_convergence_delay_ms(60_000),
-    );
-    let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
-    let alice_id = alice.account.account_id_hex.clone();
-    let bob_id = bob.account.account_id_hex.clone();
-    let mut events = runtime.subscribe();
-
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "interleaved send",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined, .. }
-                if account_id_hex == &bob_id && joined == &group_id
-        )
-    })
+    assert_retained_rename_during_send(
+        &dir,
+        url,
+        "interleaved send",
+        "renamed during retained send",
+        b"bob interleaved",
+        None,
+    )
     .await;
-    let group_id_hex = hex::encode(group_id.as_slice());
-
-    let mut group_state = runtime
-        .subscribe_group_state(&bob_id, &group_id_hex)
-        .await
-        .unwrap();
-
-    let source_epoch = runtime
-        .group_mls_state(&bob_id, &group_id)
-        .await
-        .unwrap()
-        .epoch;
-    let renamed = "renamed during retained send".to_owned();
-    let rename_summary = runtime
-        .update_group_profile(&alice_id, &group_id, Some(renamed.clone()), None)
-        .await
-        .unwrap();
-    assert!(rename_summary.published > 0, "the rename must be published");
-    wait_for_retained_commit_cutoff(&app, &bob.account.label, &group_id, source_epoch).await;
-    assert_ne!(
-        row_title(&app, &bob.account.label, &group_id_hex).as_deref(),
-        Some(renamed.as_str()),
-        "the test scheduler delay must hold the post-cutoff rename"
-    );
-
-    let summary = runtime
-        .send_message(&bob_id, &group_id, b"bob interleaved".to_vec())
-        .await
-        .unwrap();
-    assert!(
-        summary.published > 0,
-        "the interleaved send must publish rather than queue"
-    );
-    assert_eq!(
-        row_title(&app, &bob.account.label, &group_id_hex).as_deref(),
-        Some(renamed.as_str()),
-        "the send must synchronously fold the retained rename"
-    );
-
-    // After a witnessed fold the retained input is consumed, so scheduled
-    // convergence has nothing left to broadcast for this rename: only the
-    // send-path observe/broadcast can satisfy this assertion.
-    let updated =
-        wait_for_group_state_update(&mut group_state, |group| group.profile.name == renamed).await;
-    assert_eq!(updated.group_id_hex, group_id_hex);
-
-    runtime.shutdown().await;
 }
 
 /// Same interleaving as
@@ -8766,95 +8216,102 @@ async fn group_state_subscription_observes_rename_applied_during_failed_send() {
         Some(500),
     )
     .await;
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        url.clone(),
-        MarmotAppConfig::default()
-            .with_allow_loopback_blob_endpoints(true)
-            .with_allow_loopback_relay_endpoints(true)
-            .with_dev_settlement_quiescence_ms(100)
-            .with_dev_scheduled_convergence_delay_ms(60_000),
-    );
-    let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
-    let alice_id = alice.account.account_id_hex.clone();
-    let bob_id = bob.account.account_id_hex.clone();
-    let mut events = runtime.subscribe();
-
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "failed send fold",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined, .. }
-                if account_id_hex == &bob_id && joined == &group_id
-        )
-    })
+    assert_retained_rename_during_send(
+        &dir,
+        url,
+        "failed send fold",
+        "renamed during rejected send",
+        b"bob rejected",
+        Some(&reject_armed),
+    )
     .await;
-    let group_id_hex = hex::encode(group_id.as_slice());
+}
 
-    let mut group_state = runtime
-        .subscribe_group_state(&bob_id, &group_id_hex)
-        .await
-        .unwrap();
+#[cfg(marmot_app_feature = "test-policy-overrides")]
+fn assert_retained_rename_during_send<'a>(
+    dir: &'a tempfile::TempDir,
+    url: String,
+    name: &'a str,
+    renamed: &'a str,
+    message: &'a [u8],
+    reject_armed: Option<&'a AtomicBool>,
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let app = MarmotApp::with_relay_and_config(
+            dir.path(),
+            url.clone(),
+            MarmotAppConfig::default()
+                .with_allow_loopback_blob_endpoints(true)
+                .with_allow_loopback_relay_endpoints(true)
+                .with_dev_settlement_quiescence_ms(100)
+                .with_dev_scheduled_convergence_delay_ms(60_000),
+        );
+        let runtime = MarmotAppRuntime::new(app.clone());
+        let (alice, bob) = create_pair(&runtime, &url).await;
+        let (group_id, _events) = create_joined_group(&runtime, name, &alice, &bob).await;
+        let alice_id = alice.account.account_id_hex;
+        let bob_id = bob.account.account_id_hex;
+        let group_id_hex = hex::encode(group_id.as_slice());
 
-    let source_epoch = runtime
-        .group_mls_state(&bob_id, &group_id)
-        .await
-        .unwrap()
-        .epoch;
-    let renamed = "renamed during rejected send".to_owned();
-    let rename_summary = runtime
-        .update_group_profile(&alice_id, &group_id, Some(renamed.clone()), None)
-        .await
-        .unwrap();
-    assert!(rename_summary.published > 0, "the rename must be published");
-    wait_for_retained_commit_cutoff(&app, &bob.account.label, &group_id, source_epoch).await;
-    assert_ne!(
-        row_title(&app, &bob.account.label, &group_id_hex).as_deref(),
-        Some(renamed.as_str()),
-        "the test scheduler delay must hold the post-cutoff rename"
-    );
+        let mut group_state = runtime
+            .subscribe_group_state(&bob_id, &group_id_hex)
+            .await
+            .unwrap();
 
-    reject_armed.store(true, Ordering::Relaxed);
-    let send_result = runtime
-        .send_message(&bob_id, &group_id, b"bob rejected".to_vec())
-        .await;
-    assert!(
-        matches!(send_result, Err(AppError::Publish(_))),
-        "the folded send must reach the injected hard-publish failure"
-    );
-    assert_eq!(
-        row_title(&app, &bob.account.label, &group_id_hex).as_deref(),
-        Some(renamed.as_str()),
-        "the failed send must still synchronously fold the retained rename"
-    );
+        let source_epoch = runtime
+            .group_mls_state(&bob_id, &group_id)
+            .await
+            .unwrap()
+            .epoch;
+        let rename_summary = runtime
+            .update_group_profile(&alice_id, &group_id, Some(renamed.to_owned()), None)
+            .await
+            .unwrap();
+        assert!(rename_summary.published > 0, "the rename must be published");
+        wait_for_retained_commit_cutoff(&app, &bob.account.label, &group_id, source_epoch).await;
+        assert_ne!(
+            row_title(&app, &bob.account.label, &group_id_hex).as_deref(),
+            Some(renamed),
+            "the test scheduler delay must hold the post-cutoff rename"
+        );
 
-    // The relay still rejects bob's publishes here, so the queued-drain seam
-    // cannot rescue the rename: only the send-path observe/broadcast of the
-    // failed send can satisfy this assertion.
-    let updated =
-        wait_for_group_state_update(&mut group_state, |group| group.profile.name == renamed).await;
-    assert_eq!(updated.group_id_hex, group_id_hex);
-    reject_armed.store(false, Ordering::Relaxed);
+        if let Some(armed) = reject_armed {
+            armed.store(true, Ordering::Relaxed);
+        }
+        let send_result = runtime
+            .send_message(&bob_id, &group_id, message.to_vec())
+            .await;
+        let fold_message = if reject_armed.is_some() {
+            assert!(
+                matches!(send_result, Err(AppError::Publish(_))),
+                "the folded send must reach the injected hard-publish failure"
+            );
+            "the failed send must still synchronously fold the retained rename"
+        } else {
+            let summary = send_result.unwrap();
+            assert!(
+                summary.published > 0,
+                "the interleaved send must publish rather than queue"
+            );
+            "the send must synchronously fold the retained rename"
+        };
+        assert_eq!(
+            row_title(&app, &bob.account.label, &group_id_hex).as_deref(),
+            Some(renamed),
+            "{fold_message}"
+        );
 
-    runtime.shutdown().await;
+        // The fold consumed the retained commit. Keep rejection armed through
+        // the update so a queued send cannot broadcast the rename instead.
+        let updated =
+            wait_for_group_state_update(&mut group_state, |group| group.profile.name == renamed)
+                .await;
+        assert_eq!(updated.group_id_hex, group_id_hex);
+        if let Some(armed) = reject_armed {
+            armed.store(false, Ordering::Relaxed);
+        }
+        runtime.shutdown().await;
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8862,14 +8319,7 @@ async fn app_runtime_timeline_subscription_reopen_keeps_local_sent_message() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let alice_id = alice.account.account_id_hex.clone();
 
     let group_id = runtime
@@ -8935,14 +8385,7 @@ async fn app_runtime_timeline_subscription_paginates_backwards_through_real_stor
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let alice_id = alice.account.account_id_hex.clone();
 
     let group_id = runtime
@@ -9131,14 +8574,7 @@ async fn accepted_disband_finishes_for_both_members_without_followup_commands() 
             .with_dev_settlement_quiescence_ms(100),
     );
     let runtime = MarmotAppRuntime::new(app);
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let alice_id = alice.account.account_id_hex;
     let bob_id = bob.account.account_id_hex;
     let mut events = runtime.subscribe();
@@ -10405,16 +9841,8 @@ async fn download_media_refuses_a_blocked_senders_message() {
     })
     .await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..Default::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only())
-        .await
-        .account;
-    let bob = create_network_ready_identity(&runtime, setup).await.account;
+    let (alice, bob) = create_pair(&runtime, &url).await;
+    let (alice, bob) = (alice.account, bob.account);
     let a = &alice.account_id_hex;
     let b = &bob.account_id_hex;
     let mut events = runtime.subscribe();
@@ -10571,16 +9999,8 @@ async fn tagged_upload_and_text_reach_peer() {
     })
     .await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..Default::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only())
-        .await
-        .account;
-    let bob = create_network_ready_identity(&runtime, setup).await.account;
+    let (alice, bob) = create_pair(&runtime, &url).await;
+    let (alice, bob) = (alice.account, bob.account);
     let a = &alice.account_id_hex;
     let b = &bob.account_id_hex;
     let mut events = runtime.subscribe();
@@ -12260,16 +11680,7 @@ async fn remote_key_package_fetch_falls_back_when_published_outbox_is_retired() 
     let publisher_home = AccountHome::open(publisher_dir.path());
     let (_relay, publisher_app, relay_url) = mock_app(&publisher_dir).await;
     let publisher_runtime = MarmotAppRuntime::new(publisher_app.clone());
-    let created = create_network_ready_identity(
-        &publisher_runtime,
-        AccountSetupRequest {
-            default_relays: vec![endpoint(&relay_url)],
-            bootstrap_relays: vec![endpoint(&relay_url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        },
-    )
-    .await;
+    let created = create_network_ready_identity(&publisher_runtime, relay_setup(&relay_url)).await;
     publish_account_relay_lists_at(
         &publisher_home,
         &created.account.label,
@@ -12621,16 +12032,8 @@ async fn nip30_emoji_media_and_reaction_reach_peer() {
             }),
     );
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..Default::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only())
-        .await
-        .account;
-    let bob = create_network_ready_identity(&runtime, setup).await.account;
+    let (alice, bob) = create_pair(&runtime, &url).await;
+    let (alice, bob) = (alice.account, bob.account);
     let a = &alice.account_id_hex;
     let b = &bob.account_id_hex;
     for account in [a, b] {
@@ -13110,43 +12513,44 @@ async fn user_directory_refresh_precaches_follows_profiles_and_searches_by_radiu
         Some("Bob Builder")
     );
 
-    let bob_results = app
-        .directory()
-        .search_user_directory(UserDirectorySearch {
-            searcher_account_id_hex: alice_id.clone(),
-            query: "builder".into(),
-            radius_start: 0,
-            radius_end: 1,
-            limit: None,
-        })
-        .unwrap();
-    assert_eq!(bob_results[0].account_id_hex, bob_id);
-    assert_eq!(bob_results[0].radius, 1);
+    async fn collect_search(
+        app: &MarmotApp,
+        searcher_account_id_hex: String,
+        query: &str,
+        radius_end: u8,
+    ) -> std::collections::HashMap<String, marmot_app::UserDirectorySearchResult> {
+        let mut sub = app
+            .directory()
+            .search_users(marmot_app::UserSearchParams {
+                searcher_account_id_hex,
+                query: query.into(),
+                radius_start: 0,
+                radius_end,
+                radius_one_seeds: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let mut results = std::collections::HashMap::new();
+        while let Some(update) = sub.next_update().await {
+            for item in update.new_results.into_iter().chain(update.updated_results) {
+                results.insert(item.account_id_hex.clone(), item);
+            }
+        }
+        results
+    }
 
-    let carol_too_close = app
-        .directory()
-        .search_user_directory(UserDirectorySearch {
-            searcher_account_id_hex: alice_id.clone(),
-            query: "carol".into(),
-            radius_start: 0,
-            radius_end: 1,
-            limit: None,
-        })
-        .unwrap();
-    assert!(carol_too_close.is_empty());
+    let bob_results = collect_search(&app, alice_id.clone(), "builder", 1).await;
+    assert_eq!(bob_results[&bob_id].radius, 1);
 
-    let carol_results = app
-        .directory()
-        .search_user_directory(UserDirectorySearch {
-            searcher_account_id_hex: alice_id,
-            query: "carol".into(),
-            radius_start: 0,
-            radius_end: 2,
-            limit: None,
-        })
-        .unwrap();
-    assert_eq!(carol_results[0].account_id_hex, carol_id);
-    assert_eq!(carol_results[0].radius, 2);
+    let carol_too_close = collect_search(&app, alice_id.clone(), "carol", 1).await;
+    assert!(
+        carol_too_close
+            .get(&carol_id)
+            .is_none_or(|result| result.radius == marmot_app::OFF_GRAPH_SEARCH_RADIUS)
+    );
+
+    let carol_results = collect_search(&app, alice_id, "carol", 2).await;
+    assert_eq!(carol_results[&carol_id].radius, 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13331,16 +12735,7 @@ async fn account_publishes_route_to_own_nip65_not_bootstrap() {
     let runtime = MarmotAppRuntime::new(app.clone());
 
     // The account's NIP-65 write relay is the home relay.
-    let created = create_network_ready_identity(
-        &runtime,
-        AccountSetupRequest {
-            default_relays: vec![endpoint(&home_url)],
-            bootstrap_relays: vec![endpoint(&home_url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        },
-    )
-    .await;
+    let created = create_network_ready_identity(&runtime, relay_setup(&home_url)).await;
     let id = created.account.account_id_hex.clone();
     let label = created.account.label.clone();
 
@@ -13502,21 +12897,11 @@ async fn account_owned_profile_publish_uses_the_selected_accounts_relay_configur
     let runtime = MarmotAppRuntime::new(app.clone());
 
     let alice = runtime
-        .create_identity(AccountSetupRequest {
-            default_relays: vec![endpoint(&alice_relay_url)],
-            bootstrap_relays: vec![endpoint(&alice_relay_url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        })
+        .create_identity(relay_setup(&alice_relay_url))
         .await
         .unwrap();
     let bob = runtime
-        .create_identity(AccountSetupRequest {
-            default_relays: vec![endpoint(&bob_relay_url)],
-            bootstrap_relays: vec![endpoint(&bob_relay_url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        })
+        .create_identity(relay_setup(&bob_relay_url))
         .await
         .unwrap();
 
@@ -13563,16 +12948,7 @@ async fn app_runtime_sign_out_and_wipe_removes_account_and_deletes_key_package()
     let home = AccountHome::open(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
 
-    let created = create_network_ready_identity(
-        &runtime,
-        AccountSetupRequest {
-            default_relays: vec![endpoint(&url)],
-            bootstrap_relays: vec![endpoint(&url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        },
-    )
-    .await;
+    let created = create_network_ready_identity(&runtime, relay_setup(&url)).await;
     let account_id = created.account.account_id_hex.clone();
 
     // The initial KeyPackage was published to the relay during setup, so the
@@ -13635,16 +13011,7 @@ async fn app_runtime_delete_key_package_event_nip09_succeeds_and_clears_matching
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let created = create_network_ready_identity(
-        &runtime,
-        AccountSetupRequest {
-            default_relays: vec![endpoint(&url)],
-            bootstrap_relays: vec![endpoint(&url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        },
-    )
-    .await;
+    let created = create_network_ready_identity(&runtime, relay_setup(&url)).await;
     let packages = runtime
         .account_key_packages(&created.account.account_id_hex, vec![endpoint(&url)])
         .await
@@ -13701,16 +13068,7 @@ async fn app_runtime_wipe_reports_deletion_failure_and_still_removes_local_accou
     let (_relay, app, url) = deletion_rejecting_app(&dir).await;
     let home = AccountHome::open(dir.path());
     let runtime = MarmotAppRuntime::new(app);
-    let created = create_network_ready_identity(
-        &runtime,
-        AccountSetupRequest {
-            default_relays: vec![endpoint(&url)],
-            bootstrap_relays: vec![endpoint(&url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        },
-    )
-    .await;
+    let created = create_network_ready_identity(&runtime, relay_setup(&url)).await;
     let account_id = created.account.account_id_hex;
 
     let outcome = runtime.sign_out_and_wipe(&account_id).await.unwrap();
@@ -13737,14 +13095,7 @@ async fn app_runtime_sign_out_and_wipe_leaves_pending_confirmation_groups() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let bob_id = bob.account.account_id_hex.clone();
     let bob_label = bob.account.label.clone();
     let mut events = runtime.subscribe();
@@ -14106,9 +13457,7 @@ async fn signing_out_one_device_deletes_only_its_own_key_package_slot() {
     let mut remaining_slots = remaining.iter().filter_map(slot_of).collect::<Vec<_>>();
     remaining_slots.sort();
     assert_eq!(remaining_slots, slots_b);
-    let resolved = inviter
-        .directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
+    let resolved = test_resolve_member_key_packages(&inviter.directory(), &[account_id.as_str()])
         .await
         .unwrap();
     let published_b = inviter
@@ -14157,16 +13506,7 @@ async fn app_runtime_sign_out_deletes_key_packages_but_keeps_local_state() {
     let home = AccountHome::open(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
 
-    let created = create_network_ready_identity(
-        &runtime,
-        AccountSetupRequest {
-            default_relays: vec![endpoint(&url)],
-            bootstrap_relays: vec![endpoint(&url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        },
-    )
-    .await;
+    let created = create_network_ready_identity(&runtime, relay_setup(&url)).await;
     let account_id = created.account.account_id_hex.clone();
 
     // Setup published a KeyPackage to the relay, so the sign-out deletes this
@@ -14266,16 +13606,7 @@ async fn app_runtime_sign_out_reports_deletion_failure_and_keeps_local_state() {
     let (_relay, app, url) = deletion_rejecting_app(&dir).await;
     let home = AccountHome::open(dir.path());
     let runtime = MarmotAppRuntime::new(app);
-    let created = create_network_ready_identity(
-        &runtime,
-        AccountSetupRequest {
-            default_relays: vec![endpoint(&url)],
-            bootstrap_relays: vec![endpoint(&url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        },
-    )
-    .await;
+    let created = create_network_ready_identity(&runtime, relay_setup(&url)).await;
     let account_id = created.account.account_id_hex;
     let before = runtime
         .key_package_maintenance_status(&account_id)
@@ -14317,16 +13648,7 @@ async fn app_runtime_sign_out_skips_key_package_deletion_when_disabled() {
     let home = AccountHome::open(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
 
-    let created = create_network_ready_identity(
-        &runtime,
-        AccountSetupRequest {
-            default_relays: vec![endpoint(&url)],
-            bootstrap_relays: vec![endpoint(&url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        },
-    )
-    .await;
+    let created = create_network_ready_identity(&runtime, relay_setup(&url)).await;
     let account_id = created.account.account_id_hex.clone();
 
     // Confirm a relay key package exists before signing out.
@@ -14383,16 +13705,7 @@ async fn wiping_a_signed_out_account_deletes_its_key_package_slot() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app);
-    let created = create_network_ready_identity(
-        &runtime,
-        AccountSetupRequest {
-            default_relays: vec![endpoint(&url)],
-            bootstrap_relays: vec![endpoint(&url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        },
-    )
-    .await;
+    let created = create_network_ready_identity(&runtime, relay_setup(&url)).await;
     let account_id = created.account.account_id_hex;
     let slot = runtime
         .key_package_maintenance_status(&account_id)
@@ -14598,13 +13911,7 @@ async fn runtime_sync_emits_subscription_rebuild_and_sync_drain_audit_rows() {
         .unwrap();
 
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup).await;
+    let alice = create_network_ready_identity(&runtime, relay_setup(&url)).await;
     // Force a completed sync so the rebuild + drain rows are flushed to disk.
     runtime.catch_up_accounts().await.unwrap();
 
@@ -14677,14 +13984,7 @@ async fn runtime_records_app_checkpoint_and_separate_broadcast_outcomes_for_rece
     app.set_audit_log_settings(AuditLogSettings { enabled: true })
         .unwrap();
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let mut events = runtime.subscribe();
     let group_id = runtime
         .create_group(
@@ -14853,16 +14153,7 @@ async fn explicit_shutdown_during_initial_sync_records_clean_audit_stop() {
     app.set_audit_log_settings(AuditLogSettings { enabled: true })
         .unwrap();
     let runtime = MarmotAppRuntime::new(app.clone());
-    let account = create_network_ready_identity(
-        &runtime,
-        AccountSetupRequest {
-            default_relays: vec![endpoint(&url)],
-            bootstrap_relays: vec![endpoint(&url)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        },
-    )
-    .await;
+    let account = create_network_ready_identity(&runtime, relay_setup(&url)).await;
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     runtime
         .shared_services()
@@ -14955,17 +14246,9 @@ async fn explicit_shutdown_during_startup_hydration_records_clean_audit_stop() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_group_returns_before_blocked_founding_welcome() {
     let dir = tempfile::tempdir().unwrap();
-    let gate = BlockNextGiftWraps::new();
-    let (_relay, app, url) = gift_wrap_blocking_app(&dir, gate.clone()).await;
+    let (_relay, gate, app, url) = blocking_app(&dir, Kind::GiftWrap).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let bob_id = bob.account.account_id_hex.clone();
     let mut events = runtime.subscribe();
 
@@ -15067,17 +14350,9 @@ async fn direct_start_is_shared() {
     use std::task::Poll;
 
     let dir = tempfile::tempdir().unwrap();
-    let gate = BlockNextGiftWraps::new();
-    let (_relay, app, url) = gift_wrap_blocking_app(&dir, gate.clone()).await;
+    let (_relay, gate, app, url) = blocking_app(&dir, Kind::GiftWrap).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let alice_id = &alice.account.account_id_hex;
     let bob_id = &bob.account.account_id_hex;
     let bob_npub = marmot_app::npub_for_account_id(bob_id).unwrap();
@@ -15183,14 +14458,7 @@ async fn direct_reuse_preserves_roles() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let alice_id = &alice.account.account_id_hex;
     let bob_id = &bob.account.account_id_hex;
     let mut events = runtime.subscribe();
@@ -15276,14 +14544,7 @@ async fn direct_retry_survives_restart() {
         .with_dev_fail_create_local_projection(true);
     let app = MarmotApp::with_relay_and_config(dir.path(), url.clone(), config);
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let alice_id = &alice.account.account_id_hex;
     let bob_id = &bob.account.account_id_hex;
     let expected =
@@ -15424,20 +14685,9 @@ async fn direct_retry_survives_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_group_detailed_returns_durable_emitted_chat_list_row() {
     let dir = tempfile::tempdir().unwrap();
-    let gate = BlockNextGiftWraps::new();
-    let (_relay, app, url) = gift_wrap_blocking_app(&dir, gate.clone()).await;
+    let (_relay, gate, app, url) = blocking_app(&dir, Kind::GiftWrap).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = runtime
-        .create_identity(setup.relay_options_only())
-        .await
-        .unwrap();
-    let bob = runtime.create_identity(setup).await.unwrap();
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let mut events = runtime.subscribe();
 
     gate.arm(1);
@@ -15527,12 +14777,7 @@ async fn create_group_post_canonical_projection_crash_recovers_visibility_and_we
         .with_dev_fail_create_local_projection(true);
     let app = MarmotApp::with_relay_and_config(dir.path(), url.clone(), config);
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
+    let setup = relay_setup(&url);
     let alice = runtime
         .create_identity(setup.relay_options_only())
         .await
@@ -15606,54 +14851,104 @@ async fn create_group_post_canonical_projection_crash_recovers_visibility_and_we
     restarted.shutdown().await;
 }
 
+async fn wait_for_group_join(
+    events: &mut tokio::sync::broadcast::Receiver<MarmotAppEvent>,
+    account_id: &str,
+    group_id: &GroupId,
+) {
+    wait_for_event(events, |event| {
+        matches!(
+            event,
+            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined, .. }
+                if account_id_hex == account_id && joined == group_id
+        )
+    })
+    .await;
+}
+
+fn create_joined_group<'a>(
+    runtime: &'a MarmotAppRuntime,
+    name: &'a str,
+    alice: &'a AccountSetupResult,
+    bob: &'a AccountSetupResult,
+) -> BoxFuture<'a, (GroupId, tokio::sync::broadcast::Receiver<MarmotAppEvent>)> {
+    Box::pin(async move {
+        let mut events = runtime.subscribe();
+        let group_id = runtime
+            .create_group(
+                &alice.account.account_id_hex,
+                name,
+                std::slice::from_ref(&bob.account.account_id_hex),
+                None,
+            )
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        wait_for_group_join(&mut events, &bob.account.account_id_hex, &group_id).await;
+        (group_id, events)
+    })
+}
+
+struct InviteGroup {
+    alice_id: String,
+    alice_label: String,
+    bob_id: String,
+    carol_id: String,
+    group_id: GroupId,
+    events: tokio::sync::broadcast::Receiver<MarmotAppEvent>,
+}
+
+impl InviteGroup {
+    fn new<'a>(runtime: &'a MarmotAppRuntime, url: &'a str, name: &'a str) -> BoxFuture<'a, Self> {
+        Box::pin(async move {
+            let (alice, bob) = create_pair(runtime, url).await;
+            let carol = create_network_ready_identity(runtime, relay_setup(url)).await;
+            Self::from_accounts(runtime, name, alice, bob, carol).await
+        })
+    }
+
+    fn from_accounts<'a>(
+        runtime: &'a MarmotAppRuntime,
+        name: &'a str,
+        alice: AccountSetupResult,
+        bob: AccountSetupResult,
+        carol: AccountSetupResult,
+    ) -> BoxFuture<'a, Self> {
+        Box::pin(async move {
+            let (group_id, events) = create_joined_group(runtime, name, &alice, &bob).await;
+            Self {
+                alice_id: alice.account.account_id_hex,
+                alice_label: alice.account.label,
+                bob_id: bob.account.account_id_hex,
+                carol_id: carol.account.account_id_hex,
+                group_id,
+                events,
+            }
+        })
+    }
+}
+
 /// mdk#1451: existing-group invite returns after the confirmed commit while a
 /// delayed Welcome remains durably pending.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invite_members_returns_before_blocked_welcome() {
     let dir = tempfile::tempdir().unwrap();
-    let gate = BlockNextGiftWraps::new();
-    let (_relay, app, url) = gift_wrap_blocking_app(&dir, gate.clone()).await;
+    let (_relay, gate, app, url) = blocking_app(&dir, Kind::GiftWrap).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let carol = create_network_ready_identity(&runtime, setup).await;
-    let carol_id = carol.account.account_id_hex.clone();
-    let mut events = runtime.subscribe();
-
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "canonical invite before welcome",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob.account.account_id_hex && joined_group == &group_id
-        )
-    })
-    .await;
+    let InviteGroup {
+        alice_id,
+        alice_label,
+        carol_id,
+        group_id,
+        mut events,
+        ..
+    } = InviteGroup::new(&runtime, &url, "canonical invite before welcome").await;
 
     gate.arm(1);
     timeout(
         Duration::from_secs(5),
-        runtime.invite_members(
-            &alice.account.account_id_hex,
-            &group_id,
-            std::slice::from_ref(&carol.account.account_id_hex),
-        ),
+        runtime.invite_members(&alice_id, &group_id, std::slice::from_ref(&carol_id)),
     )
     .await
     .expect("invite_members must return while a Welcome is still blocked")
@@ -15665,12 +14960,8 @@ async fn invite_members_returns_before_blocked_welcome() {
         .await
         .expect("the invite Welcome should still be blocked after invite returns");
     let (members, mls_state) = timeout(Duration::from_secs(2), async {
-        let members = runtime
-            .group_members(&alice.account.account_id_hex, &group_id)
-            .await?;
-        let mls_state = runtime
-            .group_mls_state(&alice.account.account_id_hex, &group_id)
-            .await?;
+        let members = runtime.group_members(&alice_id, &group_id).await?;
+        let mls_state = runtime.group_mls_state(&alice_id, &group_id).await?;
         Ok::<_, AppError>((members, mls_state))
     })
     .await
@@ -15682,7 +14973,7 @@ async fn invite_members_returns_before_blocked_welcome() {
     );
     assert!(mls_state.member_count >= 3);
     let members = app
-        .groups(&alice.account.label)
+        .groups(&alice_label)
         .unwrap()
         .into_iter()
         .find(|group| group.group_id_hex == hex::encode(group_id.as_slice()))
@@ -15701,14 +14992,7 @@ async fn invite_members_returns_before_blocked_welcome() {
         .expect("delivery barrier should finish after the relay unblocks")
         .expect("delivery barrier task should not panic")
         .expect("delivery barrier should report successful completion");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &carol_id && joined_group == &group_id
-        )
-    })
-    .await;
+    wait_for_group_join(&mut events, &carol_id, &group_id).await;
     runtime.shutdown().await;
 }
 
@@ -15727,43 +15011,15 @@ async fn invite_deferred_during_startup_keeps_projection_reads_off_welcome_fanou
             .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID])
     };
     let dir = tempfile::tempdir().unwrap();
-    let gate = BlockNextGiftWraps::new();
-    let (relay, app, url) =
-        gift_wrap_blocking_app_with_config(&dir, gate.clone(), classical()).await;
+    let (relay, gate, app, url) = blocking_app_with_config(&dir, Kind::GiftWrap, classical()).await;
     let runtime = MarmotAppRuntime::new(app);
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let carol = create_network_ready_identity(&runtime, setup).await;
-    let alice_id = alice.account.account_id_hex.clone();
-    let bob_id = bob.account.account_id_hex.clone();
-    let carol_id = carol.account.account_id_hex.clone();
-    let mut events = runtime.subscribe();
-
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "startup-deferred invite before welcome",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
+    let InviteGroup {
+        alice_id,
+        bob_id,
+        carol_id,
+        group_id,
+        ..
+    } = InviteGroup::new(&runtime, &url, "startup-deferred invite before welcome").await;
     runtime.shutdown().await;
 
     let app = MarmotApp::with_relay_and_config(
@@ -15851,64 +15107,39 @@ async fn invite_deferred_during_startup_keeps_projection_reads_off_welcome_fanou
         members.iter().all(|member| member.member_id_hex != bob_id),
         "read must observe the earlier startup-deferred remove"
     );
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &carol_id && joined_group == &group_id
-        )
-    })
-    .await;
+    wait_for_group_join(&mut events, &carol_id, &group_id).await;
     runtime.shutdown().await;
     drop(relay);
 }
 
+/// mdk#1451: an injected local-projection failure after confirm must not fail
+/// the caller or suppress the first Welcome attempt.
 #[cfg(marmot_app_feature = "test-policy-overrides")]
-async fn invite_members_survives_injected_post_canonical_failure(config: MarmotAppConfig) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invite_members_returns_when_local_refresh_fails() {
     let dir = tempfile::tempdir().unwrap();
-    let gate = BlockNextGiftWraps::new();
-    let (_relay, app, url) = gift_wrap_blocking_app_with_config(&dir, gate.clone(), config).await;
+    let config = MarmotAppConfig::white_noise()
+        .with_allow_loopback_relay_endpoints(true)
+        .with_dev_fail_invite_local_refresh(true);
+    let (_relay, gate, app, url) = blocking_app_with_config(&dir, Kind::GiftWrap, config).await;
     let runtime = MarmotAppRuntime::new(app);
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let carol = create_network_ready_identity(&runtime, setup).await;
-    let carol_id = carol.account.account_id_hex.clone();
-    let mut events = runtime.subscribe();
-
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "canonical invite despite post-confirm failure",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob.account.account_id_hex && joined_group == &group_id
-        )
-    })
+    let InviteGroup {
+        alice_id,
+        carol_id,
+        group_id,
+        mut events,
+        ..
+    } = InviteGroup::new(
+        &runtime,
+        &url,
+        "canonical invite despite post-confirm failure",
+    )
     .await;
 
     gate.arm(1);
     timeout(
         Duration::from_secs(5),
-        runtime.invite_members(
-            &alice.account.account_id_hex,
-            &group_id,
-            std::slice::from_ref(&carol.account.account_id_hex),
-        ),
+        runtime.invite_members(&alice_id, &group_id, std::slice::from_ref(&carol_id)),
     )
     .await
     .expect("invite_members must return while a Welcome is still blocked")
@@ -15921,28 +15152,8 @@ async fn invite_members_survives_injected_post_canonical_failure(config: MarmotA
         .expect("the exact Welcome must still get its first attempt after a post-confirm failure");
 
     gate.release();
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &carol_id && joined_group == &group_id
-        )
-    })
-    .await;
+    wait_for_group_join(&mut events, &carol_id, &group_id).await;
     runtime.shutdown().await;
-}
-
-/// mdk#1451: an injected local-projection failure after confirm must not fail
-/// the caller or suppress the first Welcome attempt.
-#[cfg(marmot_app_feature = "test-policy-overrides")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn invite_members_returns_when_local_refresh_fails() {
-    invite_members_survives_injected_post_canonical_failure(
-        MarmotAppConfig::white_noise()
-            .with_allow_loopback_relay_endpoints(true)
-            .with_dev_fail_invite_local_refresh(true),
-    )
-    .await;
 }
 
 /// mdk#1298: inviting a member as admin is one group evolution. The invitee is
@@ -15952,39 +15163,14 @@ async fn invite_members_with_initial_admins_grants_admin_in_one_epoch() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let carol = create_network_ready_identity(&runtime, setup).await;
-    let alice_id = alice.account.account_id_hex.clone();
-    let bob_id = bob.account.account_id_hex.clone();
-    let carol_id = carol.account.account_id_hex.clone();
-    let mut events = runtime.subscribe();
-
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "invite with admin",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
+    let InviteGroup {
+        alice_id,
+        bob_id,
+        carol_id,
+        group_id,
+        mut events,
+        ..
+    } = InviteGroup::new(&runtime, &url, "invite with admin").await;
 
     let epoch_before = runtime
         .group_roster(&alice_id, &group_id)
@@ -16027,14 +15213,7 @@ async fn invite_members_with_initial_admins_grants_admin_in_one_epoch() {
         .expect("existing member remains in the roster");
     assert!(!bob_member.is_admin, "bob was not granted admin");
 
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &carol_id && joined_group == &group_id
-        )
-    })
-    .await;
+    wait_for_group_join(&mut events, &carol_id, &group_id).await;
 
     let carol_roster = runtime.group_roster(&carol_id, &group_id).await.unwrap();
     assert_eq!(carol_roster.epoch, roster.epoch);
@@ -16068,14 +15247,7 @@ async fn founding_welcome_resumes_exactly_once_after_restart() {
         MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
     );
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let alice_id = alice.account.account_id_hex.clone();
     let alice_label = alice.account.label.clone();
     let bob_id = bob.account.account_id_hex.clone();
@@ -16167,39 +15339,13 @@ async fn confirmed_invite_welcome_resumes_after_restart() {
         MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
     );
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let carol = create_network_ready_identity(&runtime, setup).await;
-    let alice_id = alice.account.account_id_hex.clone();
-    let bob_id = bob.account.account_id_hex.clone();
-    let carol_id = carol.account.account_id_hex.clone();
-    let mut events = runtime.subscribe();
-
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "resume confirmed invite welcome",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
+    let InviteGroup {
+        alice_id,
+        bob_id,
+        carol_id,
+        group_id,
+        ..
+    } = InviteGroup::new(&runtime, &url, "resume confirmed invite welcome").await;
 
     welcome_policy.block();
     runtime
@@ -16328,95 +15474,8 @@ async fn resolved_inbox_route_survives_restart_and_delivers_exact_welcome() {
         MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
     );
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let carol = create_network_ready_identity(&runtime, setup).await;
-    let alice_id = alice.account.account_id_hex.clone();
-    let bob_id = bob.account.account_id_hex.clone();
-    let carol_id = carol.account.account_id_hex.clone();
-    let mut events = runtime.subscribe();
-
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "persisted invite route",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
-
-    app.directory()
-        .resolve_member_key_packages(&[carol_id.as_str()])
-        .await
-        .expect("route and KeyPackage should resolve before restart");
-    assert!(
-        app.directory()
-            .directory_entry_for_account_id(&carol_id)
-            .unwrap()
-            .is_some_and(|entry| entry.relay_lists.inbox.relays.contains(&url))
-    );
-    runtime.shutdown().await;
-    drop(runtime);
-    drop(app);
-
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        url.clone(),
-        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-    );
-    assert!(
-        app.directory()
-            .directory_entry_for_account_id(&carol_id)
-            .unwrap()
-            .is_some_and(|entry| entry.relay_lists.inbox.relays.contains(&url)),
-        "the resolved inbox route must survive process restart"
-    );
-    let runtime = MarmotAppRuntime::new(app);
-    let mut restarted_events = runtime.subscribe();
-    runtime.reconcile_accounts().await.unwrap();
-    runtime
-        .invite_members(&alice_id, &group_id, std::slice::from_ref(&carol_id))
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut restarted_events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &carol_id && joined_group == &group_id
-        )
-    })
-    .await;
-
-    let members = runtime.group_members(&alice_id, &group_id).await.unwrap();
-    assert_eq!(members.len(), 3);
-    assert_eq!(
-        members
-            .iter()
-            .filter(|member| member.member_id_hex == carol_id)
-            .count(),
-        1,
-        "the persisted route must deliver one Welcome without staging a duplicate Add"
-    );
-    runtime.shutdown().await;
+    let group = InviteGroup::new(&runtime, &url, "persisted invite route").await;
+    assert_invite_after_restart(&dir, "resolved", url.clone(), url, app, runtime, group).await;
 }
 
 /// mdk#1703: the recipient's KeyPackage may be found on discovery while its
@@ -16457,9 +15516,7 @@ async fn outbox_resolved_inbox_survives_restart_and_delivers_exact_welcome() {
         })
         .await
         .unwrap();
-    let alice_id = alice.account.account_id_hex.clone();
-    let bob_id = bob.account.account_id_hex.clone();
-    let carol_id = carol.account.account_id_hex.clone();
+    let carol_id = &carol.account.account_id_hex;
 
     tokio::time::sleep(Duration::from_secs(1)).await;
     let home = AccountHome::open(dir.path());
@@ -16487,7 +15544,7 @@ async fn outbox_resolved_inbox_survives_restart_and_delivers_exact_welcome() {
 
     runtime
         .sign_out(
-            &carol_id,
+            carol_id,
             SignOutOptions {
                 delete_key_packages: false,
             },
@@ -16510,84 +15567,97 @@ async fn outbox_resolved_inbox_survives_restart_and_delivers_exact_welcome() {
 
     // Moving the advertised outbox requires publishing the public package
     // there as well. Invitation resolution must not rely on the local cache.
-    runtime.publish_key_package(&carol_id).await.unwrap();
+    runtime.publish_key_package(carol_id).await.unwrap();
 
-    let mut events = runtime.subscribe();
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "outbox persisted invite route",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
-
-    app.directory()
-        .resolve_member_key_packages(&[carol_id.as_str()])
-        .await
-        .expect("KeyPackage and outbox-hosted inbox route should resolve before restart");
-    assert!(
-        app.directory()
-            .directory_entry_for_account_id(&carol_id)
-            .unwrap()
-            .is_some_and(|entry| entry.relay_lists.inbox.relays.contains(&inbox_url))
-    );
-    runtime.shutdown().await;
-    drop(runtime);
-    drop(app);
-
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
+    let group =
+        InviteGroup::from_accounts(&runtime, "outbox persisted invite route", alice, bob, carol)
+            .await;
+    assert_invite_after_restart(
+        &dir,
+        "outbox-resolved",
         discovery_url,
-        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-    );
-    assert!(
-        app.directory()
-            .directory_entry_for_account_id(&carol_id)
-            .unwrap()
-            .is_some_and(|entry| entry.relay_lists.inbox.relays.contains(&inbox_url)),
-        "the outbox-resolved inbox route must survive process restart"
-    );
-    let runtime = MarmotAppRuntime::new(app);
-    let mut restarted_events = runtime.subscribe();
-    runtime.reconcile_accounts().await.unwrap();
-    runtime
-        .invite_members(&alice_id, &group_id, std::slice::from_ref(&carol_id))
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut restarted_events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &carol_id && joined_group == &group_id
-        )
-    })
+        inbox_url,
+        app,
+        runtime,
+        group,
+    )
     .await;
+}
 
-    let members = runtime.group_members(&alice_id, &group_id).await.unwrap();
-    assert_eq!(members.len(), 3);
-    assert_eq!(
-        members
-            .iter()
-            .filter(|member| member.member_id_hex == carol_id)
-            .count(),
-        1,
-        "the persisted outbox-resolved route must deliver exactly one Welcome"
-    );
-    runtime.shutdown().await;
+fn assert_invite_after_restart<'a>(
+    dir: &'a tempfile::TempDir,
+    route: &'static str,
+    discovery_url: String,
+    inbox_url: String,
+    app: MarmotApp,
+    runtime: MarmotAppRuntime,
+    group: InviteGroup,
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let InviteGroup {
+            alice_id,
+            carol_id,
+            group_id,
+            ..
+        } = group;
+        test_resolve_member_key_packages(&app.directory(), &[carol_id.as_str()])
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "the {route} inbox route and KeyPackage must resolve before restart: {}",
+                    error.privacy_safe_kind()
+                )
+            });
+        assert!(
+            app.directory()
+                .directory_entry_for_account_id(&carol_id)
+                .unwrap()
+                .is_some_and(|entry| entry.relay_lists.inbox.relays.contains(&inbox_url)),
+            "the {route} inbox route must be cached before restart"
+        );
+        runtime.shutdown().await;
+        drop(runtime);
+        drop(app);
+
+        let app = MarmotApp::with_relay_and_config(
+            dir.path(),
+            discovery_url,
+            MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+        );
+        assert!(
+            app.directory()
+                .directory_entry_for_account_id(&carol_id)
+                .unwrap()
+                .is_some_and(|entry| entry.relay_lists.inbox.relays.contains(&inbox_url)),
+            "the {route} inbox route must survive process restart"
+        );
+        let runtime = MarmotAppRuntime::new(app);
+        let mut restarted_events = runtime.subscribe();
+        runtime.reconcile_accounts().await.unwrap();
+        runtime
+            .invite_members(&alice_id, &group_id, std::slice::from_ref(&carol_id))
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        wait_for_group_join(&mut restarted_events, &carol_id, &group_id).await;
+
+        let members = runtime.group_members(&alice_id, &group_id).await.unwrap();
+        assert_eq!(
+            members.len(),
+            3,
+            "the {route} inbox route must yield three members after the invite"
+        );
+        assert_eq!(
+            members
+                .iter()
+                .filter(|member| member.member_id_hex == carol_id)
+                .count(),
+            1,
+            "the persisted {route} inbox route must deliver exactly one Welcome without staging a duplicate Add"
+        );
+        runtime.shutdown().await;
+    })
 }
 
 async fn independent_sender_outbox_invite_survives_restart(stale_discovery: bool) {
@@ -16733,9 +15803,7 @@ async fn independent_sender_outbox_invite_survives_restart(stale_discovery: bool
             .is_none_or(|entry| entry.relay_lists.inbox.relays.is_empty()),
         "sender must not inherit the receiver's already-resolved inbox cache"
     );
-    sender
-        .directory()
-        .resolve_member_key_packages(&[carol_id.as_str()])
+    test_resolve_member_key_packages(&sender.directory(), &[carol_id.as_str()])
         .await
         .unwrap();
     assert_eq!(
@@ -16859,14 +15927,7 @@ async fn app_runtime_exposes_welcome_redelivery_surface() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
 
     let mut events = runtime.subscribe();
     let _group = runtime
@@ -16932,14 +15993,7 @@ async fn concurrent_leaves_report_already_requested_not_an_opaque_error() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let alice_id = alice.account.account_id_hex.clone();
     let bob_id = bob.account.account_id_hex.clone();
     let mut events = runtime.subscribe();
@@ -17024,14 +16078,7 @@ async fn convergence_settles_across_generations_with_mid_window_queued_sends() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let alice_id = alice.account.account_id_hex.clone();
     let bob_id = bob.account.account_id_hex.clone();
     let mut events = runtime.subscribe();
@@ -18678,18 +17725,10 @@ async fn race_two_admin_profile_edits(
     // every later account-home read fail with `account_home_unknown_account`,
     // and dropping the relay handle stops the relay the loser still needs.
     let dir = tempfile::tempdir().unwrap();
-    let gate = BlockNextGroupMessages::new();
-    let (relay, app, url) = group_message_blocking_app(&dir, gate.clone()).await;
+    let (relay, gate, app, url) = blocking_app(&dir, Kind::MlsGroupMessage).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = || AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup().relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup()).await;
-    let carol = create_network_ready_identity(&runtime, setup()).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
+    let carol = create_network_ready_identity(&runtime, relay_setup(&url)).await;
     let alice_id = alice.account.account_id_hex.clone();
     let bob_id = bob.account.account_id_hex.clone();
     let carol_id = carol.account.account_id_hex.clone();
@@ -18915,15 +17954,8 @@ async fn peer_leave_is_committed_by_remaining_runtimes_without_manual_retry() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = || AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup().relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup()).await;
-    let carol = create_network_ready_identity(&runtime, setup()).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
+    let carol = create_network_ready_identity(&runtime, relay_setup(&url)).await;
     let alice_id = alice.account.account_id_hex.clone();
     let bob_id = bob.account.account_id_hex.clone();
     let carol_id = carol.account.account_id_hex.clone();
@@ -19090,20 +18122,9 @@ async fn user_blocks_dm_history_send_gate_and_invite_admission() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = app.runtime();
-    let setup = || AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..Default::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup())
-        .await
-        .account
-        .account_id_hex;
-    let bob = create_network_ready_identity(&runtime, setup())
-        .await
-        .account
-        .account_id_hex;
+    let (alice, bob) = create_pair(&runtime, &url).await;
+    let alice = alice.account.account_id_hex;
+    let bob = bob.account.account_id_hex;
     let group = runtime
         .create_group(&alice, "", std::slice::from_ref(&bob), None)
         .await
@@ -19304,18 +18325,10 @@ async fn user_blocks_shared_group_keeps_protocol_and_other_participants_live() {
     let mut accounts = Vec::new();
     for _ in 0..3 {
         accounts.push(
-            create_network_ready_identity(
-                &runtime,
-                AccountSetupRequest {
-                    default_relays: vec![endpoint(&url)],
-                    bootstrap_relays: vec![endpoint(&url)],
-                    publish_initial_key_package: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .account
-            .account_id_hex,
+            create_network_ready_identity(&runtime, relay_setup(&url))
+                .await
+                .account
+                .account_id_hex,
         );
     }
     let (alice, bob, carol) = (&accounts[0], &accounts[1], &accounts[2]);
@@ -19699,14 +18712,7 @@ async fn live_report_indicator_uses_existing_timeline_subscription() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = || AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..Default::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup().relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup()).await;
+    let (alice, bob) = create_pair(&runtime, &url).await;
     let a = alice.account.account_id_hex;
     let b = bob.account.account_id_hex;
     let mut events = runtime.subscribe();
@@ -19789,21 +18795,15 @@ async fn offline_member_recovers_dismissal_label_after_admin_demotion() {
     let alice = MarmotAppRuntime::new(apps[0].clone());
     let bob = MarmotAppRuntime::new(apps[1].clone());
     let carol = MarmotAppRuntime::new(apps[2].clone());
-    let setup = || AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..Default::default()
-    };
-    let a = create_network_ready_identity(&alice, setup())
+    let a = create_network_ready_identity(&alice, relay_setup(&url))
         .await
         .account
         .account_id_hex;
-    let b = create_network_ready_identity(&bob, setup())
+    let b = create_network_ready_identity(&bob, relay_setup(&url))
         .await
         .account
         .account_id_hex;
-    let c = create_network_ready_identity(&carol, setup())
+    let c = create_network_ready_identity(&carol, relay_setup(&url))
         .await
         .account
         .account_id_hex;
@@ -20112,3 +19112,23 @@ mod attachment_retention;
 
 #[path = "relay_runtime/offline_replay.rs"]
 mod offline_replay;
+
+async fn test_resolve_member_key_packages<
+    R: nostr_directory::DirectoryResources + nostr_directory::DirectoryObserver,
+>(
+    directory: &nostr_directory::Directory<R>,
+    member_refs: &[&str],
+) -> Result<Vec<cgka_traits::engine::KeyPackage>, nostr_directory::error::DirectoryError> {
+    let member_refs = member_refs
+        .iter()
+        .map(|member_ref| (*member_ref).to_owned())
+        .collect();
+    Ok(directory
+        .resolve_member_key_packages_for_purpose_for_test(
+            member_refs,
+            nostr_directory::MemberResolutionPurpose::Commit,
+            None,
+        )
+        .await?
+        .key_packages)
+}

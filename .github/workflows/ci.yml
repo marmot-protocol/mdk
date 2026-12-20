@@ -45,10 +45,6 @@ on:
         default: 14
   workflow_dispatch:
     inputs:
-      archive_layout_experiment:
-        description: Compare full and binary-local test archives
-        type: boolean
-        default: false
       rust_test_shards:
         description: Number of workspace nextest shards (6 or 14)
         type: number
@@ -76,11 +72,6 @@ env:
   WORKSPACE_FILTER: not (package(marmot-app-tests) & binary(relay_runtime)) and not (package(wn-cli) & binary(cli))
 
 jobs:
-  archive-layout-experiment:
-    if: github.event_name == 'workflow_dispatch' && inputs.archive_layout_experiment
-    needs: signatures
-    uses: ./.github/workflows/archive-layout-experiment.yml
-
   # Only Canary supplies a prevalidated full plan. Reusable workflows
   # inherit the caller event. Always run both startup jobs for PRs.
   signatures:
@@ -414,7 +405,10 @@ jobs:
                   ./scripts/check_tracing_audit.sh
                   python3 scripts/test_check_tracing_audit.py
               """,
-              "parity": 'python3 scripts/check_c_binding_parity.py',
+              "parity": """
+                  python3 scripts/check_c_binding_parity.py --static
+                  python3 -B -m unittest discover -s scripts -p 'test_*c_binding*.py'
+              """,
               "docs": """
                   python3 scripts/check_binding_docs.py
                   python3 scripts/test_check_binding_docs.py
@@ -748,7 +742,7 @@ jobs:
         run: |
           set -euo pipefail
           toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
-          rustup toolchain install "$toolchain" --profile minimal --component clippy
+          rustup toolchain install "$toolchain" --profile minimal --component clippy,rustfmt
           rustup default "$toolchain"
           rustc --version
           cargo --version
@@ -802,7 +796,7 @@ jobs:
         run: |
           set -euo pipefail
           toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
-          rustup toolchain install "$toolchain" --profile minimal
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt
           rustup default "$toolchain"
 
       - name: Cache Cargo artifacts
@@ -814,6 +808,13 @@ jobs:
         uses: taiki-e/install-action@b18fb392e1a1b90971f7c7572c92790fa54f23d5
         with:
           tool: cbindgen@0.29.4
+
+      - name: Check generated C wrappers against the host UniFFI library
+        run: |
+          python3 scripts/check_c_binding_parity.py
+          python3 scripts/c_binding_inventory.py
+          python3 scripts/test_generated_c_records.py
+          cargo test --locked -p marmot-c-bindgen
 
       - name: Generate C header and both API references
         run: |
@@ -1091,7 +1092,7 @@ jobs:
         run: |
           set -euo pipefail
           toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
-          rustup toolchain install "$toolchain" --profile minimal
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt
           rustup default "$toolchain"
           rustc --version
           cargo --version
@@ -1259,7 +1260,7 @@ jobs:
         run: |
           set -euo pipefail
           toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
-          rustup toolchain install "$toolchain" --profile minimal
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt
           rustup default "$toolchain"
           rustc --version
           cargo --version
@@ -1955,9 +1956,6 @@ jobs:
 
       - name: Validate convergence execution-lane policy
         run: just convergence-lane-policy
-
-      - name: Validate convergence failure-corpus lifecycle
-        run: python3 scripts/ci_runner.py run conformance-extras -- cargo nextest run -p convergence-campaign-runner --test campaign --locked -E 'test(/^failure_corpus::/)'
 
       - name: Run focused convergence regressions
         run: just focused-convergence-regressions

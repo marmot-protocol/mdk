@@ -128,7 +128,7 @@ async fn radius_one_seeds(
     let Some(runtime) = runtime.filter(|_| usable) else {
         return Ok(Vec::new());
     };
-    Ok(runtime.group_co_members(&account.account_id_hex).await?)
+    Ok(runtime.group_co_members(&account.label).await?)
 }
 
 /// Whether a traversal delivered everything it was asked for.

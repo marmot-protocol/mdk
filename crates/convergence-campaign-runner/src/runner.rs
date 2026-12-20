@@ -22,10 +22,7 @@ use crate::plan::{
     DistributedExecutionPlanV1, NODE_RELAY_PROXY_LISTEN, PlannedCommandV1, PlannedFaultV1,
     build_execution_plan,
 };
-use crate::{
-    FileProcessRelayControl, RunnerError, container_node_launch, record_distributed_failure,
-    verify_manifest_inputs,
-};
+use crate::{FileProcessRelayControl, RunnerError, container_node_launch, verify_manifest_inputs};
 
 pub const DISTRIBUTED_RUN_RECEIPT_VERSION: &str = "1";
 pub const INFRASTRUCTURE_COMMAND_TIMEOUT: Duration = Duration::from_secs(90);
@@ -90,19 +87,6 @@ pub async fn run_manifest(
     let plan = build_execution_plan(&normalized_manifest)?;
     fs_private::create_dir_all_private(&normalized_manifest.output_dir)
         .map_err(|error| RunnerError::environment("output_directory", error))?;
-    if matches!(
-        &normalized_manifest.backend,
-        DistributedBackendV1::VirtualMachine(_)
-    ) {
-        fs_private::write_private(
-            &normalized_manifest
-                .output_dir
-                .join("canonical-scenario.json"),
-            &serde_json::to_vec(&scenario_input.scenario)
-                .map_err(|error| RunnerError::environment("scenario_serialize", error))?,
-        )
-        .map_err(|error| RunnerError::environment("scenario_write", error))?;
-    }
     fs_private::write_private(
         &normalized_manifest
             .output_dir
@@ -111,34 +95,7 @@ pub async fn run_manifest(
             .map_err(|error| RunnerError::environment("manifest_serialize", error))?,
     )
     .map_err(|error| RunnerError::environment("manifest_write", error))?;
-    let result = match &normalized_manifest.backend {
-        DistributedBackendV1::Container(_) => {
-            run_container(&normalized_manifest, &plan, &scenario_input).await
-        }
-        DistributedBackendV1::VirtualMachine(_) => run_vm(&normalized_manifest, &plan).await,
-    };
-    match result {
-        Ok(receipt) => Ok(receipt),
-        Err(error) => {
-            let corpus_error =
-                record_distributed_failure(&normalized_manifest, &error, &scenario_input.scenario)
-                    .err();
-            Err(with_secondary_corpus_error(error, corpus_error.as_ref()))
-        }
-    }
-}
-
-fn with_secondary_corpus_error(
-    mut primary: RunnerError,
-    corpus_error: Option<&RunnerError>,
-) -> RunnerError {
-    if let Some(corpus_error) = corpus_error {
-        primary.message.push_str(&format!(
-            "; secondary failure corpus recording error: {}",
-            corpus_error.code
-        ));
-    }
-    primary
+    run_container(&normalized_manifest, &plan, &scenario_input).await
 }
 
 /// Parse the pinned canonical scenario and run all cross-manifest scheduling
@@ -505,21 +462,9 @@ async fn run_container_scenario(
             run_token: None,
         })?
         .to_owned();
-    let (runtime_executable, relay_container) = match &manifest.backend {
-        DistributedBackendV1::Container(container) => (
-            container.runtime.executable().to_owned(),
-            format!("{}-{resource_token}-relay", container.namespace),
-        ),
-        DistributedBackendV1::VirtualMachine(_) => {
-            return Err(ContainerScenarioFailure {
-                error: RunnerError::validation(
-                    "container_backend_required",
-                    "container scenario execution requires a container backend",
-                ),
-                run_token: Some(run_token),
-            });
-        }
-    };
+    let DistributedBackendV1::Container(container) = &manifest.backend;
+    let runtime_executable = container.runtime.executable().to_owned();
+    let relay_container = format!("{}-{resource_token}-relay", container.namespace);
     let host_run_root = orchestrator.run_root().to_path_buf();
     let mut hook_faults = plan.faults.clone();
     for (barrier, faults) in crash_cleanup_faults {
@@ -549,15 +494,8 @@ fn lower_container_host_faults(
     manifest: &DistributedCampaignManifestV1,
     scenario: &ScenarioSpec,
 ) -> Result<(ScenarioSpec, BTreeMap<String, Vec<PlannedFaultV1>>), RunnerError> {
-    let runtime = match &manifest.backend {
-        DistributedBackendV1::Container(container) => container.runtime.executable(),
-        DistributedBackendV1::VirtualMachine(_) => {
-            return Err(RunnerError::validation(
-                "container_backend_required",
-                "host crash lowering requires a container backend",
-            ));
-        }
-    };
+    let DistributedBackendV1::Container(container) = &manifest.backend;
+    let runtime = container.runtime.executable();
     let process_by_participant = scenario
         .topology
         .devices
@@ -725,90 +663,13 @@ impl ContainerFaultHook<'_> {
     }
 }
 
-async fn run_vm(
-    manifest: &DistributedCampaignManifestV1,
-    plan: &DistributedExecutionPlanV1,
-) -> Result<DistributedRunReceiptV1, RunnerError> {
-    let command = plan.vm_driver.as_ref().ok_or_else(|| {
-        RunnerError::validation("vm_plan", "VM plan is missing its external driver")
-    })?;
-    let (timeout_seconds, cleanup_timeout_seconds) = match &manifest.backend {
-        DistributedBackendV1::VirtualMachine(vm) => {
-            (vm.timeout_seconds, vm.cleanup_timeout_seconds)
-        }
-        DistributedBackendV1::Container(_) => {
-            return Err(RunnerError::validation(
-                "vm_backend",
-                "VM runner requires a virtual-machine backend",
-            ));
-        }
-    };
-    if plan.cleanup.is_empty() {
-        return Err(RunnerError::validation(
-            "vm_cleanup_plan",
-            "VM plan is missing its required cleanup command",
-        ));
-    }
-    let executed = execute_with_timeout(
-        command,
-        CommandContext::default(),
-        Duration::from_secs(timeout_seconds),
-    )
-    .await;
-    let (mut command_receipts, error) = match executed {
-        Ok(receipt) => (vec![receipt], None),
-        Err(failure) => (failure.receipt.into_iter().collect(), Some(failure.error)),
-    };
-    let mut cleanup_failures = Vec::new();
-    for cleanup in &plan.cleanup {
-        match execute_with_timeout(
-            cleanup,
-            CommandContext::default(),
-            Duration::from_secs(cleanup_timeout_seconds),
-        )
-        .await
-        {
-            Ok(receipt) => command_receipts.push(receipt),
-            Err(failure) => {
-                if let Some(receipt) = failure.receipt {
-                    command_receipts.push(receipt);
-                }
-                cleanup_failures.push(failure.error.code);
-            }
-        }
-    }
-    let completed = error.is_none() && cleanup_failures.is_empty();
-    let receipt = DistributedRunReceiptV1 {
-        schema_version: DISTRIBUTED_RUN_RECEIPT_VERSION.into(),
-        campaign_id: manifest.campaign_id.clone(),
-        backend: "virtual_machine".into(),
-        command_receipts,
-        process_report: None,
-        cleanup_failures,
-        completed,
-    };
-    write_receipt(manifest, &receipt)?;
-    if !receipt.cleanup_failures.is_empty() {
-        return Err(RunnerError::validation(
-            "vm_cleanup_failed",
-            "virtual-machine cleanup did not complete successfully",
-        ));
-    }
-    if let Some(error) = error {
-        return Err(error);
-    }
-    Ok(receipt)
-}
-
 async fn cleanup_participants(
     manifest: &DistributedCampaignManifestV1,
     run_token: &str,
     receipts: &mut Vec<CommandReceiptV1>,
     failures: &mut Vec<String>,
 ) {
-    let DistributedBackendV1::Container(container) = &manifest.backend else {
-        return;
-    };
+    let DistributedBackendV1::Container(container) = &manifest.backend;
     for participant in &manifest.participants {
         remove_participant_container(
             container.runtime.executable(),
@@ -1123,9 +984,8 @@ mod tests {
     use super::*;
     use crate::{
         ContainerBackendV1, DistributedFaultV1, DistributedParticipantV1, OciRuntimeV1,
-        ScenarioArtifactV1, ScheduledFaultV1, VirtualMachineBackendV1,
+        ScenarioArtifactV1, ScheduledFaultV1,
     };
-    use std::collections::BTreeSet;
 
     fn manifest(root: &Path, backend: DistributedBackendV1) -> DistributedCampaignManifestV1 {
         DistributedCampaignManifestV1 {
@@ -1215,22 +1075,6 @@ esac
                 "{name}"
             );
         }
-    }
-
-    #[test]
-    fn corpus_recording_failure_keeps_campaign_error_primary() {
-        let primary = RunnerError {
-            code: "command_timeout".into(),
-            message: "campaign timed out".into(),
-        };
-        let secondary = RunnerError {
-            code: "failure_corpus_write".into(),
-            message: "omitted".into(),
-        };
-        let combined = with_secondary_corpus_error(primary, Some(&secondary));
-        assert_eq!(combined.code, "command_timeout");
-        assert!(combined.message.contains("failure_corpus_write"));
-        assert!(!combined.message.contains("omitted"));
     }
 
     #[test]
@@ -1404,118 +1248,6 @@ esac
     }
 
     #[tokio::test]
-    async fn failed_vm_command_writes_an_incomplete_receipt() {
-        let root = tempfile::tempdir().unwrap();
-        let manifest = manifest(
-            root.path(),
-            DistributedBackendV1::VirtualMachine(VirtualMachineBackendV1 {
-                driver_contract_version: "1".into(),
-                driver: "false".into(),
-                driver_args: Vec::new(),
-                cleanup_args: vec!["cleanup".into()],
-                timeout_seconds: 5,
-                cleanup_timeout_seconds: 5,
-                capabilities: BTreeSet::new(),
-            }),
-        );
-        fs_private::create_dir_all_private(&manifest.output_dir).unwrap();
-        let plan = DistributedExecutionPlanV1 {
-            schema_version: "1".into(),
-            campaign_id: manifest.campaign_id.clone(),
-            backend: "virtual_machine".into(),
-            setup: Vec::new(),
-            faults: BTreeMap::new(),
-            cleanup: vec![planned("cleanup_vm_driver", "true", Vec::new())],
-            vm_driver: Some(planned("failing_vm_driver", "false", Vec::new())),
-        };
-        let error = run_vm(&manifest, &plan).await.unwrap_err();
-        assert_eq!(error.code, "command_failed");
-        let receipt: DistributedRunReceiptV1 =
-            serde_json::from_slice(&std::fs::read(receipt_path(&manifest.output_dir)).unwrap())
-                .unwrap();
-        assert!(!receipt.completed);
-        assert_eq!(receipt.command_receipts.len(), 2);
-        assert!(!receipt.command_receipts[0].accepted);
-        assert!(receipt.command_receipts[1].accepted);
-        assert!(receipt.cleanup_failures.is_empty());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn timed_out_vm_driver_runs_and_records_bounded_cleanup() {
-        let root = tempfile::tempdir().unwrap();
-        let manifest = manifest(
-            root.path(),
-            DistributedBackendV1::VirtualMachine(VirtualMachineBackendV1 {
-                driver_contract_version: "1".into(),
-                driver: "sleep".into(),
-                driver_args: vec!["5".into()],
-                cleanup_args: vec!["cleanup".into()],
-                timeout_seconds: 1,
-                cleanup_timeout_seconds: 5,
-                capabilities: BTreeSet::new(),
-            }),
-        );
-        fs_private::create_dir_all_private(&manifest.output_dir).unwrap();
-        let plan = DistributedExecutionPlanV1 {
-            schema_version: "1".into(),
-            campaign_id: manifest.campaign_id.clone(),
-            backend: "virtual_machine".into(),
-            setup: Vec::new(),
-            faults: BTreeMap::new(),
-            cleanup: vec![planned("cleanup_vm_driver", "true", Vec::new())],
-            vm_driver: Some(planned("timed_vm_driver", "sleep", vec!["5".into()])),
-        };
-        let error = run_vm(&manifest, &plan).await.unwrap_err();
-        assert_eq!(error.code, "command_timeout");
-        let receipt: DistributedRunReceiptV1 =
-            serde_json::from_slice(&std::fs::read(receipt_path(&manifest.output_dir)).unwrap())
-                .unwrap();
-        assert!(!receipt.completed);
-        assert_eq!(receipt.command_receipts.len(), 2);
-        assert_eq!(receipt.command_receipts[0].exit_code, None);
-        assert!(!receipt.command_receipts[0].accepted);
-        assert!(receipt.command_receipts[1].accepted);
-        assert!(receipt.cleanup_failures.is_empty());
-    }
-
-    #[tokio::test]
-    async fn failed_vm_cleanup_is_recorded_and_fails_closed() {
-        let root = tempfile::tempdir().unwrap();
-        let manifest = manifest(
-            root.path(),
-            DistributedBackendV1::VirtualMachine(VirtualMachineBackendV1 {
-                driver_contract_version: "1".into(),
-                driver: "true".into(),
-                driver_args: Vec::new(),
-                cleanup_args: vec!["cleanup".into()],
-                timeout_seconds: 5,
-                cleanup_timeout_seconds: 5,
-                capabilities: BTreeSet::new(),
-            }),
-        );
-        fs_private::create_dir_all_private(&manifest.output_dir).unwrap();
-        let plan = DistributedExecutionPlanV1 {
-            schema_version: "1".into(),
-            campaign_id: manifest.campaign_id.clone(),
-            backend: "virtual_machine".into(),
-            setup: Vec::new(),
-            faults: BTreeMap::new(),
-            cleanup: vec![planned("cleanup_vm_driver", "false", Vec::new())],
-            vm_driver: Some(planned("successful_vm_driver", "true", Vec::new())),
-        };
-        let error = run_vm(&manifest, &plan).await.unwrap_err();
-        assert_eq!(error.code, "vm_cleanup_failed");
-        let receipt: DistributedRunReceiptV1 =
-            serde_json::from_slice(&std::fs::read(receipt_path(&manifest.output_dir)).unwrap())
-                .unwrap();
-        assert!(!receipt.completed);
-        assert_eq!(receipt.cleanup_failures, ["command_failed"]);
-        assert!(receipt.command_receipts[0].accepted);
-        assert!(!receipt.command_receipts[1].accepted);
-    }
-
-    #[tokio::test]
     async fn failed_container_setup_writes_an_incomplete_receipt() {
         let root = tempfile::tempdir().unwrap();
         let manifest = manifest(
@@ -1541,7 +1273,6 @@ esac
             setup: vec![planned("failing_setup", "false", Vec::new())],
             faults: BTreeMap::new(),
             cleanup: Vec::new(),
-            vm_driver: None,
         };
         let scenario = ScenarioSpec {
             name: "unused".into(),

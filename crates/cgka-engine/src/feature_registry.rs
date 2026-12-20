@@ -1,8 +1,7 @@
 //! Runtime feature registry — replaces the static `SUPPORTED_PROPOSALS` /
 //! `GROUP_CONTEXT_REQUIRED_PROPOSALS` constants MDK today hard-codes.
 //!
-//! One capability per feature, as the design doc insists
-//! (`docs/marmot-architecture/further-context/cgka-engine-design.md:362-374`).
+//! One capability per feature, keeping capability lookups flat.
 
 use cgka_traits::capabilities::{
     CapabilityRequirement, Feature, GroupCapabilities, RequirementLevel, TransportKind,

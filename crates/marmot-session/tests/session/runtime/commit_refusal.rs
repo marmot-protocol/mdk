@@ -442,7 +442,7 @@ async fn a_withdrawn_commit_stops_warning_and_its_refusal_is_dropped() {
     let commit_id = undelivered(&runtime, &fixture).expect("the refusal is reported").message_id;
     drop(runtime);
 
-    SqliteAccountStorage::open_encrypted(&fixture.alice_path, &SqlCipherKey::new(FLOOR_KEY).unwrap())
+    SqliteAccountStorage::open_encrypted(&fixture.alice_path, &raw_test_key(FLOOR_KEY))
         .unwrap()
         .update_message_state(&commit_id, cgka_traits::MessageState::ConvergenceDeferred)
         .unwrap();
@@ -709,7 +709,7 @@ async fn a_disband_request_records_refusals_first_and_a_settled_disband_ends_the
         };
         let storage = SqliteAccountStorage::open_encrypted(
             &fixture.alice_path,
-            &SqlCipherKey::new(FLOOR_KEY).unwrap(),
+            &raw_test_key(FLOOR_KEY),
         )
         .unwrap();
         let mut group = storage.get_group(&fixture.group_id).unwrap();

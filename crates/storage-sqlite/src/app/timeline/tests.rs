@@ -1,5 +1,4 @@
 use super::*;
-#[cfg(test)]
 use crate::SqliteAccountStorage;
 
 #[test]
@@ -112,23 +111,14 @@ fn modifier_lookups_reuse_their_compiled_statements() {
     for index in 0..3u64 {
         let at = 100 * (index + 1);
         let id = |offset: u64| format!("{:064x}", 16 * index + offset);
-        app.record_app_event(&chat(&id(1), "alice", at, "hello"))
-            .unwrap();
-        app.record_app_event(&reaction(&id(2), "bob", &id(1), at + 1, "+"))
-            .unwrap();
-        app.record_app_event(&delete(&id(3), "bob", &id(2), at + 2))
-            .unwrap();
-        app.record_app_event(&poll(&id(4), "alice", at + 3))
-            .unwrap();
-        app.record_app_event(&poll_response(
-            &id(5),
-            "bob",
-            &id(4),
-            at + 4,
-            "0",
-            "received",
-        ))
-        .unwrap();
+        record(&app, &chat(&id(1), "alice", at, "hello"));
+        record(&app, &reaction(&id(2), "bob", &id(1), at + 1, "+"));
+        record(&app, &delete(&id(3), "bob", &id(2), at + 2));
+        record(&app, &poll(&id(4), "alice", at + 3));
+        record(
+            &app,
+            &poll_response(&id(5), "bob", &id(4), at + 4, "0", "received"),
+        );
     }
     store
         .lock()
@@ -149,17 +139,18 @@ fn poll_vote_pages_preserve_active_and_cached_statements() {
     for index in 0..3u64 {
         let at = 100 * (index + 1);
         let poll_id = format!("{:064x}", 16 * index + 4);
-        app.record_app_event(&poll(&poll_id, "alice", at + 3))
-            .unwrap();
-        app.record_app_event(&poll_response(
-            &format!("{:064x}", 16 * index + 5),
-            "bob",
-            &poll_id,
-            at + 4,
-            "0",
-            "received",
-        ))
-        .unwrap();
+        record(&app, &poll(&poll_id, "alice", at + 3));
+        record(
+            &app,
+            &poll_response(
+                &format!("{:064x}", 16 * index + 5),
+                "bob",
+                &poll_id,
+                at + 4,
+                "0",
+                "received",
+            ),
+        );
     }
     {
         let conn = store.lock().unwrap();
@@ -212,13 +203,50 @@ fn no_mentions(_plaintext: &str, _tags: &[Vec<String>]) -> bool {
     false
 }
 
+#[track_caller]
+fn record(store: &SqliteAppStorage, event: &StoredAppEvent) -> TimelineProjectionUpdate {
+    store.record_app_event(event).unwrap()
+}
+
+#[track_caller]
+fn read_message(store: &SqliteAppStorage, group: &str, id: &str) -> TimelineMessageRecord {
+    store.timeline_message(group, id).unwrap().unwrap()
+}
+
+#[track_caller]
+fn invalidate(
+    store: &SqliteAppStorage,
+    group: &str,
+    id: &str,
+    reason: &str,
+) -> Option<TimelineProjectionUpdate> {
+    store
+        .invalidate_app_event_by_message_id(group, id, reason)
+        .unwrap()
+}
+
+fn change_ids(update: &TimelineProjectionUpdate) -> Vec<&str> {
+    update
+        .changes
+        .iter()
+        .map(|change| match change {
+            TimelineMessageChange::Upsert { message, .. } => message.message_id_hex.as_str(),
+            TimelineMessageChange::Remove { message_id_hex, .. } => message_id_hex.as_str(),
+        })
+        .collect()
+}
+
 fn chat(id: &str, sender: &str, at: u64, plaintext: &str) -> StoredAppEvent {
+    event(id, sender, at, plaintext, "received")
+}
+
+fn event(id: &str, sender: &str, at: u64, plaintext: &str, direction: &str) -> StoredAppEvent {
     StoredAppEvent {
         group_id_hex: "11".repeat(32),
         message_id_hex: id.to_owned(),
         source_message_id_hex: Some(format!("source-{id}")),
         source_epoch: None,
-        direction: "received".to_owned(),
+        direction: direction.to_owned(),
         sender: sender.to_owned(),
         plaintext: plaintext.to_owned(),
         kind: MARMOT_APP_EVENT_KIND_CHAT,
@@ -232,31 +260,15 @@ fn chat(id: &str, sender: &str, at: u64, plaintext: &str) -> StoredAppEvent {
 
 fn reaction(id: &str, sender: &str, target: &str, at: u64, emoji: &str) -> StoredAppEvent {
     StoredAppEvent {
-        group_id_hex: "11".repeat(32),
-        message_id_hex: id.to_owned(),
-        source_message_id_hex: Some(format!("source-{id}")),
-        source_epoch: None,
-        direction: "received".to_owned(),
-        sender: sender.to_owned(),
-        plaintext: emoji.to_owned(),
         kind: MARMOT_APP_EVENT_KIND_REACTION,
         tags: vec![vec![EVENT_REF_TAG.to_owned(), target.to_owned()]],
-        recorded_at: at,
-        received_at: at,
-        origin_commit_id: None,
-        moderation_grant: false,
+        ..chat(id, sender, at, emoji)
     }
 }
 
 fn poll(id: &str, sender: &str, at: u64) -> StoredAppEvent {
     StoredAppEvent {
-        group_id_hex: "11".repeat(32),
-        message_id_hex: id.to_owned(),
-        source_message_id_hex: Some(format!("source-{id}")),
         source_epoch: Some(1),
-        direction: "received".to_owned(),
-        sender: sender.to_owned(),
-        plaintext: "Drink?".to_owned(),
         kind: MARMOT_APP_EVENT_KIND_POLL,
         tags: cgka_traits::poll_tags(
             at,
@@ -266,10 +278,7 @@ fn poll(id: &str, sender: &str, at: u64) -> StoredAppEvent {
             Some(at + 100),
         )
         .unwrap(),
-        recorded_at: at,
-        received_at: at,
-        origin_commit_id: None,
-        moderation_grant: false,
+        ..chat(id, sender, at, "Drink?")
     }
 }
 
@@ -293,13 +302,7 @@ fn poll_response_options(
     direction: &str,
 ) -> StoredAppEvent {
     StoredAppEvent {
-        group_id_hex: "11".repeat(32),
-        message_id_hex: id.to_owned(),
-        source_message_id_hex: Some(format!("source-{id}")),
         source_epoch: Some(1),
-        direction: direction.to_owned(),
-        sender: sender.to_owned(),
-        plaintext: String::new(),
         kind: MARMOT_APP_EVENT_KIND_POLL_RESPONSE,
         tags: cgka_traits::poll_response_tags(
             target,
@@ -309,10 +312,28 @@ fn poll_response_options(
                 .collect::<Vec<_>>(),
         )
         .unwrap(),
-        recorded_at: at,
-        received_at: at,
-        origin_commit_id: None,
-        moderation_grant: false,
+        ..event(id, sender, at, "", direction)
+    }
+}
+
+#[track_caller]
+fn projected_poll(store: &SqliteAppStorage, group: &str, id: &str) -> PollProjection {
+    read_message(store, group, id).poll.unwrap()
+}
+
+fn tally(poll: &PollProjection) -> Vec<u64> {
+    poll.options.iter().map(|option| option.votes).collect()
+}
+
+#[track_caller]
+fn assert_tally(projected: PollProjection, votes: &[cgka_traits::PollVote]) {
+    assert_eq!(votes.len() as u64, projected.participants);
+    for option in &projected.options {
+        let voters = votes
+            .iter()
+            .filter(|vote| vote.option_ids.contains(&option.id))
+            .count() as u64;
+        assert_eq!(voters, option.votes, "option {}", option.id);
     }
 }
 
@@ -326,58 +347,29 @@ fn polls_fold_latest_response_and_delete_falls_back_deterministically() {
     let older = "33".repeat(32);
     let newer = "44".repeat(32);
     let local = "55".repeat(32);
-    store
-        .record_app_event(&poll(&poll_id, "creator", 100))
-        .unwrap();
-    store
-        .record_app_event(&poll_response(
-            &older, "bob", &poll_id, 150, "0", "received",
-        ))
-        .unwrap();
-    store
-        .record_app_event(&poll_response(
-            &newer, "bob", &poll_id, 150, "1", "received",
-        ))
-        .unwrap();
-    store
-        .record_app_event(&poll_response(&local, "alice", &poll_id, 160, "0", "sent"))
-        .unwrap();
+    record(&store, &poll(&poll_id, "creator", 100));
+    record(
+        &store,
+        &poll_response(&older, "bob", &poll_id, 150, "0", "received"),
+    );
+    record(
+        &store,
+        &poll_response(&newer, "bob", &poll_id, 150, "1", "received"),
+    );
+    record(
+        &store,
+        &poll_response(&local, "alice", &poll_id, 160, "0", "sent"),
+    );
 
-    let projected = store
-        .timeline_message(&"11".repeat(32), &poll_id)
-        .unwrap()
-        .unwrap()
-        .poll
-        .unwrap();
+    let projected = projected_poll(&store, &"11".repeat(32), &poll_id);
     assert_eq!(projected.participants, 2);
     assert!(!projected.open);
     assert_eq!(projected.local_selection, ["0"]);
-    assert_eq!(
-        projected
-            .options
-            .iter()
-            .map(|option| option.votes)
-            .collect::<Vec<_>>(),
-        [1, 1]
-    );
+    assert_eq!(tally(&projected), [1, 1]);
 
-    store
-        .record_app_event(&delete(&"66".repeat(32), "bob", &newer, 170))
-        .unwrap();
-    let projected = store
-        .timeline_message(&"11".repeat(32), &poll_id)
-        .unwrap()
-        .unwrap()
-        .poll
-        .unwrap();
-    assert_eq!(
-        projected
-            .options
-            .iter()
-            .map(|option| option.votes)
-            .collect::<Vec<_>>(),
-        [2, 0]
-    );
+    record(&store, &delete(&"66".repeat(32), "bob", &newer, 170));
+    let projected = projected_poll(&store, &"11".repeat(32), &poll_id);
+    assert_eq!(tally(&projected), [2, 0]);
 }
 
 #[test]
@@ -388,12 +380,10 @@ fn poll_withdrawal_survives_replay() {
         .unwrap();
     let group = "11".repeat(32);
     let poll_id = "22".repeat(32);
-    store
-        .record_app_event(&poll(&poll_id, "creator", 100))
-        .unwrap();
+    record(&store, &poll(&poll_id, "creator", 100));
     let alice = poll_response(&"ff".repeat(32), "alice", &poll_id, 150, "1", "sent");
     let bob = poll_response(&"ee".repeat(32), "bob", &poll_id, 150, "0", "received");
-    store.record_app_event(&bob).unwrap();
+    record(&store, &bob);
 
     let mut withdrawal = alice.clone();
     withdrawal.message_id_hex = "44".repeat(32);
@@ -402,17 +392,12 @@ fn poll_withdrawal_survives_replay() {
         vec!["e".into(), poll_id.clone()],
         vec!["marmot-poll-revision".into(), "1".into()],
     ];
-    store.record_app_event(&withdrawal).unwrap();
-    store.record_app_event(&alice).unwrap();
-    store.record_app_event(&withdrawal).unwrap();
+    record(&store, &withdrawal);
+    record(&store, &alice);
+    record(&store, &withdrawal);
 
     store.rebuild_message_timeline_for_group(&group).unwrap();
-    let projected = store
-        .timeline_message(&group, &poll_id)
-        .unwrap()
-        .unwrap()
-        .poll
-        .unwrap();
+    let projected = projected_poll(&store, &group, &poll_id);
     assert!(projected.local_selection.is_empty());
     assert_eq!(projected.participants, 1);
     assert_eq!(
@@ -429,19 +414,14 @@ fn poll_withdrawal_survives_replay() {
     revote
         .tags
         .insert(1, vec!["marmot-poll-revision".into(), "2".into()]);
-    store.record_app_event(&revote).unwrap();
+    record(&store, &revote);
 
     // A newer timestamp after the deadline must not clear the revote.
     withdrawal.message_id_hex = "55".repeat(32);
     withdrawal.source_message_id_hex = Some("late-withdrawal".into());
     withdrawal.recorded_at = 201;
-    store.record_app_event(&withdrawal).unwrap();
-    let projected = store
-        .timeline_message(&group, &poll_id)
-        .unwrap()
-        .unwrap()
-        .poll
-        .unwrap();
+    record(&store, &withdrawal);
+    let projected = projected_poll(&store, &group, &poll_id);
     assert_eq!(projected.local_selection, ["1"]);
     assert_eq!(projected.participants, 2);
     assert_eq!(
@@ -456,9 +436,7 @@ fn poll_reply_survives_rebuild() {
     let group = "11".repeat(32);
     let parent_id = "21".repeat(32);
     let poll_id = "22".repeat(32);
-    store
-        .record_app_event(&chat(&parent_id, "alice", 90, "Choose a drink"))
-        .unwrap();
+    record(&store, &chat(&parent_id, "alice", 90, "Choose a drink"));
     let mut event = poll(&poll_id, "creator", 100);
     event.tags.push(vec!["e".to_owned(), parent_id.clone()]);
     event.tags.push(vec![
@@ -466,7 +444,7 @@ fn poll_reply_survives_rebuild() {
         "url https://example.com/poll.png".into(),
     ]);
 
-    let update = store.record_app_event(&event).unwrap();
+    let update = record(&store, &event);
     assert_eq!(update.messages.len(), 1);
     let projected = &update.messages[0];
     assert_eq!(
@@ -481,21 +459,15 @@ fn poll_reply_survives_rebuild() {
     assert_eq!(preview.sender, "alice");
     assert_eq!(preview.plaintext, "Choose a drink");
 
-    store
-        .record_app_event(&poll_response(
-            &"33".repeat(32),
-            "bob",
-            &poll_id,
-            150,
-            "1",
-            "received",
-        ))
-        .unwrap();
+    record(
+        &store,
+        &poll_response(&"33".repeat(32), "bob", &poll_id, 150, "1", "received"),
+    );
     for rebuild in [false, true] {
         if rebuild {
             store.rebuild_message_timeline_for_group(&group).unwrap();
         }
-        let projected = store.timeline_message(&group, &poll_id).unwrap().unwrap();
+        let projected = read_message(&store, &group, &poll_id);
         assert_eq!(projected.kind, MARMOT_APP_EVENT_KIND_POLL);
         assert!(projected.media.is_none());
         assert_eq!(
@@ -511,13 +483,7 @@ fn poll_reply_survives_rebuild() {
         assert_eq!(preview.plaintext, "Choose a drink");
         let poll = projected.poll.as_ref().expect("poll projection");
         assert_eq!(poll.participants, 1);
-        assert_eq!(
-            poll.options
-                .iter()
-                .map(|option| option.votes)
-                .collect::<Vec<_>>(),
-            [0, 1]
-        );
+        assert_eq!(tally(poll), [0, 1]);
         assert_eq!(list(&store).len(), 2);
     }
 }
@@ -530,9 +496,7 @@ fn poll_votes_list_each_effective_selection_and_match_the_tally() {
         .unwrap();
     let group = "11".repeat(32);
     let poll_id = "22".repeat(32);
-    store
-        .record_app_event(&poll(&poll_id, "creator", 100))
-        .unwrap();
+    record(&store, &poll(&poll_id, "creator", 100));
     for (id, sender, at, option, direction) in [
         ("31", "bob", 150, "0", "received"),
         ("32", "bob", 160, "1", "received"),
@@ -542,20 +506,15 @@ fn poll_votes_list_each_effective_selection_and_match_the_tally() {
         ("35", "dave", 250, "0", "received"),
         ("36", "erin", 130, "1", "received"),
     ] {
-        store
-            .record_app_event(&poll_response(
-                &id.repeat(32),
-                sender,
-                &poll_id,
-                at,
-                option,
-                direction,
-            ))
-            .unwrap();
+        record(
+            &store,
+            &poll_response(&id.repeat(32), sender, &poll_id, at, option, direction),
+        );
     }
-    store
-        .record_app_event(&delete(&"37".repeat(32), "erin", &"36".repeat(32), 140))
-        .unwrap();
+    record(
+        &store,
+        &delete(&"37".repeat(32), "erin", &"36".repeat(32), 140),
+    );
 
     let expected = vec![
         cgka_traits::PollVote {
@@ -570,20 +529,7 @@ fn poll_votes_list_each_effective_selection_and_match_the_tally() {
         },
     ];
     let assert_matches_tally = |votes: &[cgka_traits::PollVote]| {
-        let projected = store
-            .timeline_message(&group, &poll_id)
-            .unwrap()
-            .unwrap()
-            .poll
-            .unwrap();
-        assert_eq!(votes.len() as u64, projected.participants);
-        for option in &projected.options {
-            let voters = votes
-                .iter()
-                .filter(|vote| vote.option_ids.contains(&option.id))
-                .count() as u64;
-            assert_eq!(voters, option.votes, "option {}", option.id);
-        }
+        assert_tally(projected_poll(&store, &group, &poll_id), votes);
     };
     let votes = store.poll_votes(&group, &poll_id, None, 100).unwrap().votes;
     assert_eq!(votes, expected);
@@ -657,37 +603,37 @@ fn poll_votes_and_tallies_agree_across_stitched_reinit_lineage() {
     let poll_g1 = "a1".repeat(32);
     let mut poll_1 = poll(&poll_g1, "creator", 100);
     poll_1.group_id_hex = g1.clone();
-    store.record_app_event(&poll_1).unwrap();
+    record(&store, &poll_1);
 
     let mut alice_vote = poll_response(&"b1".repeat(32), "alice", &poll_g1, 110, "0", "sent");
     alice_vote.group_id_hex = g1.clone();
-    store.record_app_event(&alice_vote).unwrap();
+    record(&store, &alice_vote);
 
     let mut bob_vote_g1 = poll_response(&"b2".repeat(32), "bob", &poll_g1, 120, "0", "received");
     bob_vote_g1.group_id_hex = g1.clone();
-    store.record_app_event(&bob_vote_g1).unwrap();
+    record(&store, &bob_vote_g1);
 
     let mut bob_vote_g2 = poll_response(&"b3".repeat(32), "bob", &poll_g1, 130, "1", "received");
     bob_vote_g2.group_id_hex = g2.clone();
-    store.record_app_event(&bob_vote_g2).unwrap();
+    record(&store, &bob_vote_g2);
 
     let erin_vote_id = "b4".repeat(32);
     let mut erin_vote_g1 = poll_response(&erin_vote_id, "erin", &poll_g1, 115, "1", "received");
     erin_vote_g1.group_id_hex = g1.clone();
-    store.record_app_event(&erin_vote_g1).unwrap();
+    record(&store, &erin_vote_g1);
 
     let mut erin_del_g2 = delete(&"b5".repeat(32), "erin", &erin_vote_id, 140);
     erin_del_g2.group_id_hex = g2.clone();
-    store.record_app_event(&erin_del_g2).unwrap();
+    record(&store, &erin_del_g2);
 
     let poll_g2 = "a2".repeat(32);
     let mut poll_2 = poll(&poll_g2, "creator", 200);
     poll_2.group_id_hex = g2.clone();
-    store.record_app_event(&poll_2).unwrap();
+    record(&store, &poll_2);
 
     let mut alice_vote_2 = poll_response(&"c1".repeat(32), "alice", &poll_g2, 210, "1", "sent");
     alice_vote_2.group_id_hex = g2.clone();
-    store.record_app_event(&alice_vote_2).unwrap();
+    record(&store, &alice_vote_2);
 
     let assert_votes_match_tally = |query_group: &str, poll_id: &str, expected: &[PollVote]| {
         let votes = store
@@ -695,20 +641,7 @@ fn poll_votes_and_tallies_agree_across_stitched_reinit_lineage() {
             .unwrap()
             .votes;
         assert_eq!(votes.as_slice(), expected);
-        let projected = store
-            .timeline_message(query_group, poll_id)
-            .unwrap()
-            .unwrap()
-            .poll
-            .unwrap();
-        assert_eq!(votes.len() as u64, projected.participants);
-        for option in &projected.options {
-            let voters = votes
-                .iter()
-                .filter(|vote| vote.option_ids.contains(&option.id))
-                .count() as u64;
-            assert_eq!(voters, option.votes, "option {}", option.id);
-        }
+        assert_tally(projected_poll(&store, query_group, poll_id), &votes);
     };
 
     let expected_poll_1 = [
@@ -740,9 +673,7 @@ fn poll_votes_page_by_vote_time_then_voter_with_an_exclusive_cursor() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);
     let poll_id = "22".repeat(32);
-    store
-        .record_app_event(&poll(&poll_id, "creator", 100))
-        .unwrap();
+    record(&store, &poll(&poll_id, "creator", 100));
     for (id, voter, at) in [
         ("31", "erin", 150),
         ("32", "carol", 120),
@@ -750,31 +681,19 @@ fn poll_votes_page_by_vote_time_then_voter_with_an_exclusive_cursor() {
         ("34", "dave", 130),
         ("35", "alice", 110),
     ] {
-        store
-            .record_app_event(&poll_response(
-                &id.repeat(32),
-                voter,
-                &poll_id,
-                at,
-                "0",
-                "received",
-            ))
-            .unwrap();
+        record(
+            &store,
+            &poll_response(&id.repeat(32), voter, &poll_id, at, "0", "received"),
+        );
     }
 
     // A damaged newer response retains its edge but must fall back to the
     // previous valid vote before pagination, just as the tally does.
     let damaged_id = "36".repeat(32);
-    store
-        .record_app_event(&poll_response(
-            &damaged_id,
-            "bob",
-            &poll_id,
-            180,
-            "1",
-            "received",
-        ))
-        .unwrap();
+    record(
+        &store,
+        &poll_response(&damaged_id, "bob", &poll_id, 180, "1", "received"),
+    );
     store
         .lock()
         .unwrap()
@@ -821,22 +740,12 @@ fn poll_votes_are_empty_for_non_poll_and_deleted_poll_rows() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);
     let poll_id = "22".repeat(32);
-    store
-        .record_app_event(&chat("chat", "alice", 1, "hello"))
-        .unwrap();
-    store
-        .record_app_event(&poll(&poll_id, "creator", 100))
-        .unwrap();
-    store
-        .record_app_event(&poll_response(
-            &"31".repeat(32),
-            "bob",
-            &poll_id,
-            150,
-            "0",
-            "received",
-        ))
-        .unwrap();
+    record(&store, &chat("chat", "alice", 1, "hello"));
+    record(&store, &poll(&poll_id, "creator", 100));
+    record(
+        &store,
+        &poll_response(&"31".repeat(32), "bob", &poll_id, 150, "0", "received"),
+    );
     assert!(
         store
             .poll_votes(&group, "chat", None, 100)
@@ -853,9 +762,7 @@ fn poll_votes_are_empty_for_non_poll_and_deleted_poll_rows() {
         1
     );
 
-    store
-        .record_app_event(&delete(&"32".repeat(32), "creator", &poll_id, 160))
-        .unwrap();
+    record(&store, &delete(&"32".repeat(32), "creator", &poll_id, 160));
     assert!(
         store
             .poll_votes(&group, &poll_id, None, 100)
@@ -871,40 +778,25 @@ fn poll_response_moderator_delete_falls_back_but_cross_author_delete_does_not() 
     let poll_id = "12".repeat(32);
     let older = "13".repeat(32);
     let newer = "14".repeat(32);
-    store
-        .record_app_event(&poll(&poll_id, "creator", 100))
-        .unwrap();
-    store
-        .record_app_event(&poll_response(
-            &older, "bob", &poll_id, 150, "0", "received",
-        ))
-        .unwrap();
-    store
-        .record_app_event(&poll_response(
-            &newer, "bob", &poll_id, 160, "1", "received",
-        ))
-        .unwrap();
+    record(&store, &poll(&poll_id, "creator", 100));
+    record(
+        &store,
+        &poll_response(&older, "bob", &poll_id, 150, "0", "received"),
+    );
+    record(
+        &store,
+        &poll_response(&newer, "bob", &poll_id, 160, "1", "received"),
+    );
 
-    store
-        .record_app_event(&delete(&"15".repeat(32), "admin", &newer, 170))
-        .unwrap();
-    let projected = store
-        .timeline_message(&"11".repeat(32), &poll_id)
-        .unwrap()
-        .unwrap()
-        .poll
-        .unwrap();
+    record(&store, &delete(&"15".repeat(32), "admin", &newer, 170));
+    let projected = projected_poll(&store, &"11".repeat(32), &poll_id);
     assert_eq!(projected.options[1].votes, 1);
 
-    store
-        .record_app_event(&moderated_delete(&"16".repeat(32), "admin", &newer, 180))
-        .unwrap();
-    let projected = store
-        .timeline_message(&"11".repeat(32), &poll_id)
-        .unwrap()
-        .unwrap()
-        .poll
-        .unwrap();
+    record(
+        &store,
+        &moderated_delete(&"16".repeat(32), "admin", &newer, 180),
+    );
+    let projected = projected_poll(&store, &"11".repeat(32), &poll_id);
     assert_eq!(projected.participants, 1);
     assert_eq!(projected.options[0].votes, 1);
     assert_eq!(projected.options[1].votes, 0);
@@ -918,80 +810,47 @@ fn poll_projection_is_independent_of_response_arrival_order() {
     let mut projections = Vec::new();
     for responses in [[&older, &newer], [&newer, &older]] {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        store
-            .record_app_event(&poll(&poll_id, "creator", 100))
-            .unwrap();
+        record(&store, &poll(&poll_id, "creator", 100));
         for response in responses {
-            store.record_app_event(response).unwrap();
+            record(&store, response);
         }
-        projections.push(
-            store
-                .timeline_message(&"11".repeat(32), &poll_id)
-                .unwrap()
-                .unwrap()
-                .poll
-                .unwrap(),
-        );
+        projections.push(projected_poll(&store, &"11".repeat(32), &poll_id));
     }
     assert_eq!(projections[0], projections[1]);
-    assert_eq!(
-        projections[0]
-            .options
-            .iter()
-            .map(|option| option.votes)
-            .collect::<Vec<_>>(),
-        [0, 1]
-    );
+    assert_eq!(tally(&projections[0]), [0, 1]);
 }
 
 #[test]
 fn poll_delete_fallback_ignores_deleted_rows_before_the_retention_bound() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let poll_id = "22".repeat(32);
-    store
-        .record_app_event(&poll(&poll_id, "creator", 100))
-        .unwrap();
+    record(&store, &poll(&poll_id, "creator", 100));
     let response_ids = (0_u64..65)
         .map(|index| format!("{:064x}", index + 1))
         .collect::<Vec<_>>();
     for (index, response_id) in response_ids.iter().enumerate() {
-        store
-            .record_app_event(&poll_response(
+        record(
+            &store,
+            &poll_response(
                 response_id,
                 "bob",
                 &poll_id,
                 150,
                 if index == 0 { "0" } else { "1" },
                 "received",
-            ))
-            .unwrap();
+            ),
+        );
     }
     for (index, response_id) in response_ids.iter().enumerate().skip(1) {
-        store
-            .record_app_event(&delete(
-                &format!("{:064x}", index + 1_000),
-                "bob",
-                response_id,
-                170,
-            ))
-            .unwrap();
+        record(
+            &store,
+            &delete(&format!("{:064x}", index + 1_000), "bob", response_id, 170),
+        );
     }
 
-    let projected = store
-        .timeline_message(&"11".repeat(32), &poll_id)
-        .unwrap()
-        .unwrap()
-        .poll
-        .unwrap();
+    let projected = projected_poll(&store, &"11".repeat(32), &poll_id);
     assert_eq!(projected.participants, 1);
-    assert_eq!(
-        projected
-            .options
-            .iter()
-            .map(|option| option.votes)
-            .collect::<Vec<_>>(),
-        [1, 0]
-    );
+    assert_eq!(tally(&projected), [1, 0]);
 }
 
 #[test]
@@ -1007,33 +866,22 @@ fn multiple_choice_poll_counts_one_participant_across_selected_options() {
         Some(200),
     )
     .unwrap();
-    store.record_app_event(&multiple).unwrap();
-    store
-        .record_app_event(&poll_response_options(
+    record(&store, &multiple);
+    record(
+        &store,
+        &poll_response_options(
             &"88".repeat(32),
             "bob",
             &poll_id,
             150,
             &["0", "1"],
             "received",
-        ))
-        .unwrap();
-
-    let projected = store
-        .timeline_message(&"11".repeat(32), &poll_id)
-        .unwrap()
-        .unwrap()
-        .poll
-        .unwrap();
-    assert_eq!(projected.participants, 1);
-    assert_eq!(
-        projected
-            .options
-            .iter()
-            .map(|option| option.votes)
-            .collect::<Vec<_>>(),
-        [1, 1]
+        ),
     );
+
+    let projected = projected_poll(&store, &"11".repeat(32), &poll_id);
+    assert_eq!(projected.participants, 1);
+    assert_eq!(tally(&projected), [1, 1]);
 }
 
 #[test]
@@ -1043,65 +891,31 @@ fn sibling_device_vote_is_local_without_overloading_delivery_direction() {
         .ensure_account_projection_with_identity("local", "alice")
         .unwrap();
     let poll_id = "99".repeat(32);
-    store
-        .record_app_event(&poll(&poll_id, "creator", 100))
-        .unwrap();
-    store
-        .record_app_event(&poll_response(
-            &"aa".repeat(32),
-            "alice",
-            &poll_id,
-            150,
-            "1",
-            "received",
-        ))
-        .unwrap();
+    record(&store, &poll(&poll_id, "creator", 100));
+    record(
+        &store,
+        &poll_response(&"aa".repeat(32), "alice", &poll_id, 150, "1", "received"),
+    );
 
-    let projected = store
-        .timeline_message(&"11".repeat(32), &poll_id)
-        .unwrap()
-        .unwrap()
-        .poll
-        .unwrap();
+    let projected = projected_poll(&store, &"11".repeat(32), &poll_id);
     assert_eq!(projected.local_selection, ["1"]);
 }
 
 fn reply(id: &str, sender: &str, target: &str, at: u64, plaintext: &str) -> StoredAppEvent {
     StoredAppEvent {
-        group_id_hex: "11".repeat(32),
-        message_id_hex: id.to_owned(),
-        source_message_id_hex: Some(format!("source-{id}")),
-        source_epoch: None,
-        direction: "received".to_owned(),
-        sender: sender.to_owned(),
-        plaintext: plaintext.to_owned(),
-        kind: MARMOT_APP_EVENT_KIND_CHAT,
         tags: vec![
             vec![EVENT_REF_TAG.to_owned(), target.to_owned()],
             vec![QUOTE_REF_TAG.to_owned(), target.to_owned()],
         ],
-        recorded_at: at,
-        received_at: at,
-        origin_commit_id: None,
-        moderation_grant: false,
+        ..chat(id, sender, at, plaintext)
     }
 }
 
 fn delete(id: &str, sender: &str, target: &str, at: u64) -> StoredAppEvent {
     StoredAppEvent {
-        group_id_hex: "11".repeat(32),
-        message_id_hex: id.to_owned(),
-        source_message_id_hex: Some(format!("source-{id}")),
-        source_epoch: None,
-        direction: "received".to_owned(),
-        sender: sender.to_owned(),
-        plaintext: String::new(),
         kind: MARMOT_APP_EVENT_KIND_DELETE,
         tags: vec![vec![EVENT_REF_TAG.to_owned(), target.to_owned()]],
-        recorded_at: at,
-        received_at: at,
-        origin_commit_id: None,
-        moderation_grant: false,
+        ..chat(id, sender, at, "")
     }
 }
 
@@ -1118,23 +932,26 @@ fn oversized_timeline_id_sets_are_chunked() {
     let ids = (0..=SQLITE_BIND_PARAMETER_CHUNK)
         .map(|index| format!("message-{index:04}"))
         .collect::<Vec<_>>();
-    app.record_app_event(&chat(&ids[0], "alice", 20, "first chunk"))
-        .unwrap();
-    app.record_app_event(&chat(
-        &ids[SQLITE_BIND_PARAMETER_CHUNK],
-        "alice",
-        10,
-        "second chunk",
-    ))
-    .unwrap();
-    app.record_app_event(&reply(
-        "reply",
-        "bob",
-        &ids[SQLITE_BIND_PARAMETER_CHUNK],
-        30,
-        "answer",
-    ))
-    .unwrap();
+    record(&app, &chat(&ids[0], "alice", 20, "first chunk"));
+    record(
+        &app,
+        &chat(
+            &ids[SQLITE_BIND_PARAMETER_CHUNK],
+            "alice",
+            10,
+            "second chunk",
+        ),
+    );
+    record(
+        &app,
+        &reply(
+            "reply",
+            "bob",
+            &ids[SQLITE_BIND_PARAMETER_CHUNK],
+            30,
+            "answer",
+        ),
+    );
 
     let conn = store.lock().unwrap();
     assert_eq!(
@@ -1170,10 +987,8 @@ fn timeline_rebuild_tolerates_one_corrupt_source_tag_blob() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     let group_id = "11".repeat(32);
-    app.record_app_event(&chat("corrupt", "alice", 10, "first"))
-        .unwrap();
-    app.record_app_event(&chat("healthy", "bob", 20, "second"))
-        .unwrap();
+    record(&app, &chat("corrupt", "alice", 10, "first"));
+    record(&app, &chat("healthy", "bob", 20, "second"));
     store
         .lock()
         .unwrap()
@@ -1186,12 +1001,7 @@ fn timeline_rebuild_tolerates_one_corrupt_source_tag_blob() {
 
     app.rebuild_message_timeline_for_group(&group_id)
         .expect("a malformed tag blob must not poison the group rebuild");
-    let page = app
-        .message_timeline(TimelineMessageQuery {
-            group_id_hex: Some(group_id),
-            ..TimelineMessageQuery::default()
-        })
-        .unwrap();
+    let page = group_page(&app, group_id);
     assert_eq!(page.messages.len(), 2);
     assert!(
         page.messages
@@ -1205,19 +1015,9 @@ fn timeline_rebuild_tolerates_one_corrupt_source_tag_blob() {
 
 fn edit(id: &str, sender: &str, target: &str, at: u64, plaintext: &str) -> StoredAppEvent {
     StoredAppEvent {
-        group_id_hex: "11".repeat(32),
-        message_id_hex: id.to_owned(),
-        source_message_id_hex: Some(format!("source-{id}")),
-        source_epoch: None,
-        direction: "received".to_owned(),
-        sender: sender.to_owned(),
-        plaintext: plaintext.to_owned(),
         kind: MARMOT_APP_EVENT_KIND_EDIT,
         tags: vec![vec![EVENT_REF_TAG.to_owned(), target.to_owned()]],
-        recorded_at: at,
-        received_at: at,
-        origin_commit_id: None,
-        moderation_grant: false,
+        ..chat(id, sender, at, plaintext)
     }
 }
 
@@ -1255,24 +1055,21 @@ fn group_system(id: &str, system_type: &str, at: u64) -> StoredAppEvent {
     }
 }
 
-fn list_for_group(store: &SqliteAppStorage, group_id_hex: &str) -> Vec<TimelineMessageRecord> {
+fn group_page(store: &SqliteAppStorage, group_id_hex: String) -> TimelinePage {
     store
         .message_timeline(TimelineMessageQuery {
-            group_id_hex: Some(group_id_hex.to_owned()),
-            ..TimelineMessageQuery::default()
+            group_id_hex: Some(group_id_hex),
+            ..Default::default()
         })
         .unwrap()
-        .messages
+}
+
+fn list_for_group(store: &SqliteAppStorage, group_id_hex: &str) -> Vec<TimelineMessageRecord> {
+    group_page(store, group_id_hex.to_owned()).messages
 }
 
 fn list(store: &SqliteAppStorage) -> Vec<TimelineMessageRecord> {
-    store
-        .message_timeline(TimelineMessageQuery {
-            group_id_hex: Some("11".repeat(32)),
-            ..TimelineMessageQuery::default()
-        })
-        .unwrap()
-        .messages
+    group_page(store, "11".repeat(32)).messages
 }
 
 #[test]
@@ -1299,8 +1096,7 @@ fn timeline_reads_preserve_every_pinned_retention_state() {
         Some(AppMessageRetentionDecision::new(disabled.recorded_at, 0)),
     )
     .unwrap();
-    app.record_app_event(&chat("legacy", "alice", 30, "safe retain"))
-        .unwrap();
+    record(&app, &chat("legacy", "alice", 30, "safe retain"));
     let overflow = chat("overflow", "alice", 40, "no finite expiry");
     app.record_app_event_with_retention(
         &overflow,
@@ -1355,7 +1151,7 @@ fn incremental_retention_finalization_is_visible_without_stale_projection_data()
     let group_id = "11".repeat(32);
     let optimistic = chat("optimistic", "alice", 50, "pending");
 
-    let initial = store.record_app_event(&optimistic).unwrap();
+    let initial = record(&store, &optimistic);
     assert_eq!(initial.messages[0].source_epoch, None);
     assert_eq!(initial.messages[0].retention_seconds, None);
     assert_eq!(initial.messages[0].retention_expires_at, None);
@@ -1377,7 +1173,7 @@ fn incremental_retention_finalization_is_visible_without_stale_projection_data()
     let mut reprojected = optimistic;
     reprojected.plaintext = "updated projection".to_owned();
     reprojected.source_message_id_hex = Some("later-duplicate-source".to_owned());
-    let update = store.record_app_event(&reprojected).unwrap();
+    let update = record(&store, &reprojected);
     assert_eq!(update.messages[0].source_epoch, Some(9));
     assert_eq!(update.messages[0].retention_seconds, Some(300));
     assert_eq!(update.messages[0].retention_expires_at, Some(350));
@@ -1411,44 +1207,25 @@ fn invalidate_by_origin_commit_tombstones_all_rows_from_one_commit() {
     // must tombstone every one of them while leaving rows from other commits
     // (and from the winning branch) untouched.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&group_system_from_commit(
-            "losing-added",
-            "member_added",
-            10,
-            "commit-losing",
-        ))
-        .unwrap();
-    store
-        .record_app_event(&group_system_from_commit(
-            "losing-admin",
-            "admin_added",
-            11,
-            "commit-losing",
-        ))
-        .unwrap();
-    store
-        .record_app_event(&group_system_from_commit(
-            "winning-added",
-            "member_added",
-            12,
-            "commit-winning",
-        ))
-        .unwrap();
+    record(
+        &store,
+        &group_system_from_commit("losing-added", "member_added", 10, "commit-losing"),
+    );
+    record(
+        &store,
+        &group_system_from_commit("losing-admin", "admin_added", 11, "commit-losing"),
+    );
+    record(
+        &store,
+        &group_system_from_commit("winning-added", "member_added", 12, "commit-winning"),
+    );
 
     let update = store
         .invalidate_app_events_by_origin_commit("commit-losing", "LosingBranch")
         .unwrap()
         .expect("matched rows should produce an update");
     // Both losing-branch rows are reported as changed; the winning row is not.
-    let changed_ids: Vec<&str> = update
-        .changes
-        .iter()
-        .map(|change| match change {
-            TimelineMessageChange::Upsert { message, .. } => message.message_id_hex.as_str(),
-            TimelineMessageChange::Remove { message_id_hex, .. } => message_id_hex.as_str(),
-        })
-        .collect();
+    let changed_ids = change_ids(&update);
     assert!(changed_ids.contains(&"losing-added"));
     assert!(changed_ids.contains(&"losing-admin"));
     assert!(!changed_ids.contains(&"winning-added"));
@@ -1479,14 +1256,10 @@ fn invalidate_by_origin_commit_is_a_noop_for_already_invalidated_rows() {
     // replayed withdrawal event). The second invalidation must be a no-op: it
     // returns no projection update and does not overwrite the recorded reason.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&group_system_from_commit(
-            "losing-added",
-            "member_added",
-            10,
-            "commit-losing",
-        ))
-        .unwrap();
+    record(
+        &store,
+        &group_system_from_commit("losing-added", "member_added", 10, "commit-losing"),
+    );
 
     assert!(
         store
@@ -1528,32 +1301,19 @@ fn reupsert_with_none_origin_preserves_existing_commit_link() {
     // clear the stored commit link, otherwise a later fork recovery can no
     // longer find/tombstone the row by origin commit.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&group_system_from_commit(
-            "row",
-            "member_added",
-            10,
-            "commit-losing",
-        ))
-        .unwrap();
+    record(
+        &store,
+        &group_system_from_commit("row", "member_added", 10, "commit-losing"),
+    );
     // Re-upsert the same (group_id, message_id) with no attribution.
-    store
-        .record_app_event(&group_system("row", "member_added", 10))
-        .unwrap();
+    record(&store, &group_system("row", "member_added", 10));
 
     // The row must still be discoverable and tombstoned by its origin commit.
     let update = store
         .invalidate_app_events_by_origin_commit("commit-losing", "LosingBranch")
         .unwrap()
         .expect("origin commit link must survive the None re-upsert");
-    let changed_ids: Vec<&str> = update
-        .changes
-        .iter()
-        .map(|change| match change {
-            TimelineMessageChange::Upsert { message, .. } => message.message_id_hex.as_str(),
-            TimelineMessageChange::Remove { message_id_hex, .. } => message_id_hex.as_str(),
-        })
-        .collect();
+    let changed_ids = change_ids(&update);
     assert!(changed_ids.contains(&"row"));
     let rows = list(&store);
     let status = rows
@@ -1614,12 +1374,12 @@ fn rerecording_an_origin_commit_invalidated_row_keeps_its_tombstone() {
     ];
     for (event, reason, invalidate) in cases {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        store.record_app_event(&event).unwrap();
+        record(&store, &event);
         invalidate(&store)
             .unwrap()
             .expect("matched rows should produce an update");
 
-        let update = store.record_app_event(&event).unwrap();
+        let update = record(&store, &event);
 
         assert_eq!(
             update
@@ -1636,43 +1396,63 @@ fn rerecording_an_origin_commit_invalidated_row_keeps_its_tombstone() {
     }
 }
 
+fn batch_update(
+    app: &SqliteAppStorage,
+    path: &str,
+    events: [StoredAppEvent; 2],
+    damaged: Option<&str>,
+) -> TimelineProjectionUpdate {
+    for mut event in events {
+        event.origin_commit_id = Some("commit".to_owned());
+        if path == "terminal" {
+            event.direction = "sent".to_owned();
+            event.source_message_id_hex = None;
+        }
+        record(app, &event);
+    }
+    if path == "revival" {
+        app.invalidate_app_events_by_origin_commit("commit", BRANCH_SELECTION_WITHDRAWAL_REASON)
+            .unwrap();
+    }
+    if let Some(id) = damaged {
+        app.lock()
+            .unwrap()
+            .execute(
+                "UPDATE app_events SET tags_json = 'not-json' WHERE message_id_hex = ?1",
+                params![id],
+            )
+            .unwrap();
+    }
+    match path {
+        "origin" => app.invalidate_app_events_by_origin_commit("commit", "LosingBranch"),
+        "revival" => app.clear_branch_selection_withdrawal_by_origin_commit("commit"),
+        "terminal" => app.invalidate_pending_sent_app_events_for_group(
+            &"11".repeat(32),
+            LOCAL_PUBLISH_FAILED_REASON,
+        ),
+        _ => unreachable!(),
+    }
+    .unwrap()
+    .unwrap()
+}
+
 #[test]
 fn batch_withdrawal_triggers() {
     for path in ["origin", "revival", "terminal"] {
         for targets in [["a", "b"], ["b", "a"]] {
             let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
             for (id, at) in [("a", 10), ("b", 11)] {
-                app.record_app_event(&chat(id, "alice", at, id)).unwrap();
-                app.record_app_event(&reply(&format!("reply-{id}"), "bob", id, at + 10, "quote"))
-                    .unwrap();
+                record(&app, &chat(id, "alice", at, id));
+                record(
+                    &app,
+                    &reply(&format!("reply-{id}"), "bob", id, at + 10, "quote"),
+                );
             }
-            for (id, target, at) in [("first", targets[0], 12), ("second", targets[1], 13)] {
-                let mut event = delete(id, "alice", target, at);
-                event.origin_commit_id = Some("commit".to_owned());
-                if path == "terminal" {
-                    event.direction = "sent".to_owned();
-                    event.source_message_id_hex = None;
-                }
-                app.record_app_event(&event).unwrap();
-            }
-            if path == "revival" {
-                app.invalidate_app_events_by_origin_commit(
-                    "commit",
-                    BRANCH_SELECTION_WITHDRAWAL_REASON,
-                )
-                .unwrap();
-            }
-            let update = match path {
-                "origin" => app.invalidate_app_events_by_origin_commit("commit", "LosingBranch"),
-                "revival" => app.clear_branch_selection_withdrawal_by_origin_commit("commit"),
-                "terminal" => app.invalidate_pending_sent_app_events_for_group(
-                    &"11".repeat(32),
-                    LOCAL_PUBLISH_FAILED_REASON,
-                ),
-                _ => unreachable!(),
-            }
-            .unwrap()
-            .unwrap();
+            let events = [
+                delete("first", "alice", targets[0], 12),
+                delete("second", "alice", targets[1], 13),
+            ];
+            let update = batch_update(&app, path, events, None);
             let mut changes = update
                 .changes
                 .iter()
@@ -1757,53 +1537,16 @@ fn batch_overlap_triggers() {
                 ),
             ] {
                 let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
-                app.record_app_event(&chat("parent", "alice", 10, "original"))
-                    .unwrap();
-                app.record_app_event(&reaction("reaction", "alice", "parent", 11, "+"))
-                    .unwrap();
-                app.record_app_event(&edit("live-edit", "alice", "parent", 11, "live edit"))
-                    .unwrap();
-                app.record_app_event(&reply("quoted", "alice", "parent", 11, "quote"))
-                    .unwrap();
+                record(&app, &chat("parent", "alice", 10, "original"));
+                record(&app, &reaction("reaction", "alice", "parent", 11, "+"));
+                record(&app, &edit("live-edit", "alice", "parent", 11, "live edit"));
+                record(&app, &reply("quoted", "alice", "parent", 11, "quote"));
                 let events = if ids[0] < ids[1] {
                     [first, second]
                 } else {
                     [second, first]
                 };
-                for mut event in events {
-                    event.origin_commit_id = Some("commit".to_owned());
-                    if path == "terminal" {
-                        event.direction = "sent".to_owned();
-                        event.source_message_id_hex = None;
-                    }
-                    app.record_app_event(&event).unwrap();
-                }
-                if path == "revival" {
-                    app.invalidate_app_events_by_origin_commit(
-                        "commit",
-                        BRANCH_SELECTION_WITHDRAWAL_REASON,
-                    )
-                    .unwrap();
-                }
-                if let Some(id) = damaged {
-                    app.lock().unwrap().execute(
-                        "UPDATE app_events SET tags_json = 'not-json' WHERE message_id_hex = ?1",
-                        params![id],
-                    ).unwrap();
-                }
-                let update = match path {
-                    "origin" => {
-                        app.invalidate_app_events_by_origin_commit("commit", "LosingBranch")
-                    }
-                    "revival" => app.clear_branch_selection_withdrawal_by_origin_commit("commit"),
-                    "terminal" => app.invalidate_pending_sent_app_events_for_group(
-                        &"11".repeat(32),
-                        LOCAL_PUBLISH_FAILED_REASON,
-                    ),
-                    _ => unreachable!(),
-                }
-                .unwrap()
-                .unwrap();
+                let update = batch_update(&app, path, events, damaged);
                 let triggers = update
                     .changes
                     .iter()
@@ -1836,23 +1579,23 @@ fn modifier_withdrawal_triggers() {
         } else {
             chat(&parent_id, "alice", 10, "original")
         };
-        app.record_app_event(&parent).unwrap();
-        app.record_app_event(&reaction("reaction", "alice", &parent_id, 11, "+"))
-            .unwrap();
-        app.record_app_event(&reply("quoted", "bob", &parent_id, 12, "quote"))
-            .unwrap();
+        record(&app, &parent);
+        record(&app, &reaction("reaction", "alice", &parent_id, 11, "+"));
+        record(&app, &reply("quoted", "bob", &parent_id, 12, "quote"));
         let target = match modifier {
             "edit" | "edit-and-reaction" => {
-                app.record_app_event(&edit("live-edit", "alice", &parent_id, 13, "live edit"))
-                    .unwrap();
+                record(
+                    &app,
+                    &edit("live-edit", "alice", &parent_id, 13, "live edit"),
+                );
                 "live-edit"
             }
             "reaction" => "reaction",
             "poll-response" => {
-                app.record_app_event(&poll_response(
-                    "vote", "alice", &parent_id, 13, "0", "received",
-                ))
-                .unwrap();
+                record(
+                    &app,
+                    &poll_response("vote", "alice", &parent_id, 13, "0", "received"),
+                );
                 "vote"
             }
             _ => unreachable!(),
@@ -1864,7 +1607,7 @@ fn modifier_withdrawal_triggers() {
         for target in targets {
             let mut event = delete(&format!("delete-{target}"), "alice", target, 14);
             event.origin_commit_id = Some("commit".to_owned());
-            app.record_app_event(&event).unwrap();
+            record(&app, &event);
         }
         let update = app
             .invalidate_app_events_by_origin_commit("commit", "LosingBranch")
@@ -1910,13 +1653,10 @@ fn batch_confirmation_triggers() {
     for ids in [["a-delete", "z-delete"], ["z-delete", "a-delete"]] {
         let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
         let group = "11".repeat(32);
-        app.record_app_event(&own_send("mine", 1)).unwrap();
-        app.invalidate_app_event_by_message_id(&group, "mine", LOCAL_PUBLISH_FAILED_REASON)
-            .unwrap();
-        app.record_app_event(&reaction("seen", "peer", "mine", 2, "+"))
-            .unwrap();
-        app.record_app_event(&reply("answer", "peer", "mine", 3, "ok"))
-            .unwrap();
+        record(&app, &own_send("mine", 1));
+        invalidate(&app, &group, "mine", LOCAL_PUBLISH_FAILED_REASON);
+        record(&app, &reaction("seen", "peer", "mine", 2, "+"));
+        record(&app, &reply("answer", "peer", "mine", 3, "ok"));
         let mut deletes = [(ids[0], "seen", 4), (ids[1], "answer", 5)];
         if ids[0] > ids[1] {
             deletes.reverse();
@@ -1925,20 +1665,10 @@ fn batch_confirmation_triggers() {
             let mut event = delete(id, "peer", target, at);
             event.direction = "sent".to_owned();
             event.source_message_id_hex = None;
-            app.record_app_event(&event).unwrap();
+            record(&app, &event);
         }
-        assert!(
-            !app.timeline_message(&group, "mine")
-                .unwrap()
-                .unwrap()
-                .recipient_confirmed
-        );
-        assert!(
-            app.timeline_message(&group, "answer")
-                .unwrap()
-                .unwrap()
-                .deleted
-        );
+        assert!(!read_message(&app, &group, "mine").recipient_confirmed);
+        assert!(read_message(&app, &group, "answer").deleted);
         let update = app
             .invalidate_pending_sent_app_events_for_group(&group, LOCAL_PUBLISH_FAILED_REASON)
             .unwrap()
@@ -1951,18 +1681,8 @@ fn batch_confirmation_triggers() {
             trigger_for(&update, "answer"),
             Some(TimelineUpdateTrigger::MessageEditedOrReprojected)
         );
-        assert!(
-            app.timeline_message(&group, "mine")
-                .unwrap()
-                .unwrap()
-                .recipient_confirmed
-        );
-        assert!(
-            !app.timeline_message(&group, "answer")
-                .unwrap()
-                .unwrap()
-                .deleted
-        );
+        assert!(read_message(&app, &group, "mine").recipient_confirmed);
+        assert!(!read_message(&app, &group, "answer").deleted);
     }
 }
 
@@ -1980,9 +1700,10 @@ fn revalidating_an_origin_commit_revives_only_branch_selection_withdrawals() {
         ("parked-admin", "admin_added", 11, "commit-parked"),
         ("other-added", "member_added", 12, "commit-other"),
     ] {
-        store
-            .record_app_event(&group_system_from_commit(id, system_type, at, commit))
-            .unwrap();
+        record(
+            &store,
+            &group_system_from_commit(id, system_type, at, commit),
+        );
     }
     store
         .invalidate_app_events_by_origin_commit("commit-parked", BRANCH_SELECTION_WITHDRAWAL_REASON)
@@ -1998,14 +1719,10 @@ fn revalidating_an_origin_commit_revives_only_branch_selection_withdrawals() {
     // rows, so without the `origin_commit_id` conjunct the revalidation below
     // would revive it too — which is the whole account's withdrawal history
     // being cleared by one unrelated re-adoption.
-    store
-        .record_app_event(&group_system_from_commit(
-            "sibling-added",
-            "member_added",
-            13,
-            "commit-sibling",
-        ))
-        .unwrap();
+    record(
+        &store,
+        &group_system_from_commit("sibling-added", "member_added", 13, "commit-sibling"),
+    );
     store
         .invalidate_app_events_by_origin_commit(
             "commit-sibling",
@@ -2019,14 +1736,7 @@ fn revalidating_an_origin_commit_revives_only_branch_selection_withdrawals() {
         .unwrap()
         .expect("re-adoption must project an update");
 
-    let changed_ids: Vec<&str> = update
-        .changes
-        .iter()
-        .map(|change| match change {
-            TimelineMessageChange::Upsert { message, .. } => message.message_id_hex.as_str(),
-            TimelineMessageChange::Remove { message_id_hex, .. } => message_id_hex.as_str(),
-        })
-        .collect();
+    let changed_ids = change_ids(&update);
     assert!(changed_ids.contains(&"parked-added"));
     assert!(changed_ids.contains(&"parked-admin"));
     assert!(!changed_ids.contains(&"other-added"));
@@ -2060,22 +1770,14 @@ fn revalidating_leaves_other_withdrawal_reasons_and_live_rows_alone() {
     // commit matches, and a live row is never rewritten. Both cases return
     // `None` so the caller can tell a real revival from a no-op.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&group_system_from_commit(
-            "terminal",
-            "member_added",
-            10,
-            "commit-terminal",
-        ))
-        .unwrap();
-    store
-        .record_app_event(&group_system_from_commit(
-            "live",
-            "member_added",
-            11,
-            "commit-live",
-        ))
-        .unwrap();
+    record(
+        &store,
+        &group_system_from_commit("terminal", "member_added", 10, "commit-terminal"),
+    );
+    record(
+        &store,
+        &group_system_from_commit("live", "member_added", 11, "commit-live"),
+    );
     store
         .invalidate_app_events_by_origin_commit("commit-terminal", "LosingBranch")
         .unwrap()
@@ -2177,13 +1879,10 @@ fn divergence_query_reports_only_tombstones_that_disagree_with_engine_state() {
         ("terminal-row", "ee55", MessageState::Processed),
     ] {
         seed_commit(&store, 1, commit, state);
-        app.record_app_event(&group_system_from_commit(
-            row_id,
-            "member_added",
-            10,
-            commit,
-        ))
-        .unwrap();
+        record(
+            &app,
+            &group_system_from_commit(row_id, "member_added", 10, commit),
+        );
     }
     for commit in ["bb22", "dd44"] {
         app.invalidate_app_events_by_origin_commit(commit, BRANCH_SELECTION_WITHDRAWAL_REASON)
@@ -2252,13 +1951,9 @@ fn rerecording_a_live_row_updates_it_and_leaves_it_live() {
     // The common path: re-recording a row that was never invalidated still
     // refreshes its content and leaves it delivered.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&chat("target", "alice", 1, "first"))
-        .unwrap();
+    record(&store, &chat("target", "alice", 1, "first"));
 
-    store
-        .record_app_event(&chat("target", "alice", 1, "reprojected"))
-        .unwrap();
+    record(&store, &chat("target", "alice", 1, "reprojected"));
 
     let rows = list(&store);
     assert_eq!(rows.len(), 1);
@@ -2273,46 +1968,20 @@ fn pagination_rejects_half_and_double_cursors() {
     let after_half = "timeline pagination requires after and after_message_id together";
     let both = "timeline pagination cannot use before and after cursors together";
 
-    for (pagination, expected) in [
-        (
-            TimelinePagination {
-                before: Some(1),
-                ..TimelinePagination::default()
-            },
-            before_half,
-        ),
-        (
-            TimelinePagination {
-                before_message_id: Some("a".to_owned()),
-                ..TimelinePagination::default()
-            },
-            before_half,
-        ),
-        (
-            TimelinePagination {
-                after: Some(2),
-                ..TimelinePagination::default()
-            },
-            after_half,
-        ),
-        (
-            TimelinePagination {
-                after_message_id: Some("b".to_owned()),
-                ..TimelinePagination::default()
-            },
-            after_half,
-        ),
-        (
-            TimelinePagination {
-                before: Some(1),
-                before_message_id: Some("a".to_owned()),
-                after: Some(2),
-                after_message_id: Some("b".to_owned()),
-                ..TimelinePagination::default()
-            },
-            both,
-        ),
+    for (before, before_id, after, after_id, expected) in [
+        (Some(1), None, None, None, before_half),
+        (None, Some("a"), None, None, before_half),
+        (None, None, Some(2), None, after_half),
+        (None, None, None, Some("b"), after_half),
+        (Some(1), Some("a"), Some(2), Some("b"), both),
     ] {
+        let pagination = TimelinePagination {
+            before,
+            before_message_id: before_id.map(str::to_owned),
+            after,
+            after_message_id: after_id.map(str::to_owned),
+            ..Default::default()
+        };
         let refused = store.message_timeline(TimelineMessageQuery {
             pagination,
             ..TimelineMessageQuery::default()
@@ -2329,18 +1998,10 @@ fn before_inclusive_cursor_keeps_window_rows_over_newer_same_second_rows() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     // Four rows; b/c/d all share second 20. A scrolled-back window ends at
     // ("b", 20); c and d are unseen newer same-second rows.
-    store
-        .record_app_event(&chat("a", "alice", 10, "a"))
-        .unwrap();
-    store
-        .record_app_event(&chat("b", "alice", 20, "b"))
-        .unwrap();
-    store
-        .record_app_event(&chat("c", "alice", 20, "c"))
-        .unwrap();
-    store
-        .record_app_event(&chat("d", "alice", 20, "d"))
-        .unwrap();
+    record(&store, &chat("a", "alice", 10, "a"));
+    record(&store, &chat("b", "alice", 20, "b"));
+    record(&store, &chat("c", "alice", 20, "c"));
+    record(&store, &chat("d", "alice", 20, "d"));
 
     let query = |inclusive: bool| TimelineMessageQuery {
         group_id_hex: Some("11".repeat(32)),
@@ -2370,8 +2031,11 @@ fn before_inclusive_cursor_keeps_window_rows_over_newer_same_second_rows() {
 }
 
 fn ids(page: &TimelinePage) -> Vec<&str> {
-    page.messages
-        .iter()
+    message_ids(&page.messages)
+}
+
+fn message_ids(rows: &[TimelineMessageRecord]) -> Vec<&str> {
+    rows.iter()
         .map(|message| message.message_id_hex.as_str())
         .collect()
 }
@@ -2379,22 +2043,12 @@ fn ids(page: &TimelinePage) -> Vec<&str> {
 #[test]
 fn timeline_orders_tied_timestamps_by_message_id() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&chat("bb", "alice", 5, "second"))
-        .unwrap();
-    store
-        .record_app_event(&chat("aa", "alice", 5, "first"))
-        .unwrap();
+    record(&store, &chat("bb", "alice", 5, "second"));
+    record(&store, &chat("aa", "alice", 5, "first"));
 
     let messages = list(&store);
 
-    assert_eq!(
-        messages
-            .iter()
-            .map(|message| message.message_id_hex.as_str())
-            .collect::<Vec<_>>(),
-        vec!["aa", "bb"]
-    );
+    assert_eq!(message_ids(&messages), vec!["aa", "bb"]);
 }
 
 #[test]
@@ -2403,35 +2057,26 @@ fn group_timeline_order_is_stable_across_delayed_system_projection() {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let mut system_seven = group_system("system-7a", "member_added", system_observed_at[0]);
         system_seven.source_epoch = Some(7);
-        store.app_storage().record_app_event(&system_seven).unwrap();
+        record(&store.app_storage(), &system_seven);
         let mut system_seven_second =
             group_system("system-7b", "group_name_changed", system_observed_at[1]);
         system_seven_second.source_epoch = Some(7);
-        store
-            .app_storage()
-            .record_app_event(&system_seven_second)
-            .unwrap();
+        record(&store.app_storage(), &system_seven_second);
 
         let mut message_seven = chat("message-7", "alice", 200, "epoch seven");
         message_seven.source_epoch = Some(7);
-        store
-            .app_storage()
-            .record_app_event(&message_seven)
-            .unwrap();
+        record(&store.app_storage(), &message_seven);
 
         let mut system_eight = group_system("system-8", "member_removed", system_observed_at[2]);
         system_eight.source_epoch = Some(8);
-        store.app_storage().record_app_event(&system_eight).unwrap();
+        record(&store.app_storage(), &system_eight);
 
         // The authenticated app timestamp may move backwards across senders or
         // devices. Epoch boundaries, not wall-clock coincidence, establish the
         // durable relative order.
         let mut message_eight = chat("message-8", "bob", 150, "epoch eight");
         message_eight.source_epoch = Some(8);
-        store
-            .app_storage()
-            .record_app_event(&message_eight)
-            .unwrap();
+        record(&store.app_storage(), &message_eight);
         store
     }
 
@@ -2463,21 +2108,21 @@ fn virtual_order_columns_match_the_rust_canonical_key() {
     let app = store.app_storage();
     let mut legacy = chat("legacy", "alice", 400, "legacy");
     legacy.source_epoch = None;
-    app.record_app_event(&legacy).unwrap();
+    record(&app, &legacy);
 
     let mut pending = chat("pending", "local", 500, "pending");
     pending.source_message_id_hex = None;
     pending.source_epoch = None;
     pending.direction = "sent".to_owned();
-    app.record_app_event(&pending).unwrap();
+    record(&app, &pending);
 
     let mut system = group_system("system", "member_added", 900);
     system.source_epoch = Some(7);
-    app.record_app_event(&system).unwrap();
+    record(&app, &system);
 
     let mut authenticated = chat("authenticated", "bob", 300, "authenticated");
     authenticated.source_epoch = Some(7);
-    app.record_app_event(&authenticated).unwrap();
+    record(&app, &authenticated);
 
     let expected = [&legacy, &pending, &system, &authenticated]
         .into_iter()
@@ -2566,12 +2211,12 @@ fn authenticated_kind_1210_message_does_not_establish_an_epoch_boundary() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let mut chat = chat("chat", "alice", 100, "before explicit system message");
     chat.source_epoch = Some(7);
-    store.record_app_event(&chat).unwrap();
+    record(&store, &chat);
     let mut explicit_system = group_system("explicit-system", "custom", 200);
     explicit_system.source_message_id_hex = Some("source-explicit-system".to_owned());
     explicit_system.source_epoch = Some(7);
     explicit_system.direction = "received".to_owned();
-    store.record_app_event(&explicit_system).unwrap();
+    record(&store, &explicit_system);
 
     assert_eq!(
         list(&store)
@@ -2587,16 +2232,16 @@ fn group_timeline_pagination_uses_canonical_epoch_cursor() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let mut system_seven = group_system("system-7", "member_added", 100);
     system_seven.source_epoch = Some(7);
-    store.record_app_event(&system_seven).unwrap();
+    record(&store, &system_seven);
     let mut message_seven = chat("message-7", "alice", 200, "epoch seven");
     message_seven.source_epoch = Some(7);
-    store.record_app_event(&message_seven).unwrap();
+    record(&store, &message_seven);
     let mut system_eight = group_system("system-8", "member_removed", 300);
     system_eight.source_epoch = Some(8);
-    store.record_app_event(&system_eight).unwrap();
+    record(&store, &system_eight);
     let mut message_eight = chat("message-8", "bob", 150, "epoch eight");
     message_eight.source_epoch = Some(8);
-    store.record_app_event(&message_eight).unwrap();
+    record(&store, &message_eight);
 
     let page = |pagination| {
         store
@@ -2629,22 +2274,22 @@ fn group_timeline_pagination_resolves_reprojected_system_cursor_by_stable_id() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let mut system_seven = group_system("system-7", "member_added", 100);
     system_seven.source_epoch = Some(7);
-    store.record_app_event(&system_seven).unwrap();
+    record(&store, &system_seven);
     let mut message_seven = chat("message-7", "alice", 200, "epoch seven");
     message_seven.source_epoch = Some(7);
-    store.record_app_event(&message_seven).unwrap();
+    record(&store, &message_seven);
     let mut system_eight = group_system("system-8", "member_removed", 300);
     system_eight.source_epoch = Some(8);
-    store.record_app_event(&system_eight).unwrap();
+    record(&store, &system_eight);
     let mut message_eight = chat("message-8", "bob", 150, "epoch eight");
     message_eight.source_epoch = Some(8);
-    store.record_app_event(&message_eight).unwrap();
+    record(&store, &message_eight);
 
     // Reprocessing the same deterministic system row updates its local
     // observation timestamp after a client has already retained the old cursor.
     system_eight.recorded_at = 900;
     system_eight.received_at = 900;
-    store.record_app_event(&system_eight).unwrap();
+    record(&store, &system_eight);
 
     let older = store
         .message_timeline(TimelineMessageQuery {
@@ -2667,7 +2312,7 @@ fn group_timeline_pagination_rejects_missing_canonical_cursor() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let mut message = chat("message-7", "alice", 200, "epoch seven");
     message.source_epoch = Some(7);
-    store.record_app_event(&message).unwrap();
+    record(&store, &message);
 
     let result = store.message_timeline(TimelineMessageQuery {
         group_id_hex: Some("11".repeat(32)),
@@ -2688,16 +2333,16 @@ fn wall_clock_timeline_query_orders_by_sender_time() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let mut system_seven = group_system("system-7", "member_added", 100);
     system_seven.source_epoch = Some(7);
-    store.record_app_event(&system_seven).unwrap();
+    record(&store, &system_seven);
     let mut message_seven = chat("message-7", "alice", 200, "epoch seven");
     message_seven.source_epoch = Some(7);
-    store.record_app_event(&message_seven).unwrap();
+    record(&store, &message_seven);
     let mut system_eight = group_system("system-8", "member_removed", 300);
     system_eight.source_epoch = Some(8);
-    store.record_app_event(&system_eight).unwrap();
+    record(&store, &system_eight);
     let mut message_eight = chat("message-8", "bob", 150, "epoch eight");
     message_eight.source_epoch = Some(8);
-    store.record_app_event(&message_eight).unwrap();
+    record(&store, &message_eight);
 
     let page = store
         .message_timeline_by_wall_clock(TimelineMessageQuery {
@@ -2715,10 +2360,7 @@ fn wall_clock_timeline_query_orders_by_sender_time() {
     assert_eq!(ids(&page), ["message-8", "message-7"]);
 
     assert_eq!(
-        list(&store)
-            .iter()
-            .map(|row| row.message_id_hex.as_str())
-            .collect::<Vec<_>>(),
+        message_ids(&list(&store)),
         ["system-7", "message-7", "system-8", "message-8"]
     );
     for (pagination, expected) in [
@@ -2759,12 +2401,8 @@ fn wall_clock_timeline_query_orders_by_sender_time() {
 #[test]
 fn orphan_reaction_applies_when_target_arrives() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&reaction("reaction-1", "bob", "target", 1, "+"))
-        .unwrap();
-    store
-        .record_app_event(&chat("target", "alice", 2, "hello"))
-        .unwrap();
+    record(&store, &reaction("reaction-1", "bob", "target", 1, "+"));
+    record(&store, &chat("target", "alice", 2, "hello"));
 
     let message = list(&store).pop().unwrap();
 
@@ -2794,7 +2432,7 @@ fn reply_preview_is_hydrated_even_when_parent_is_outside_page() {
     // Same epoch, so the page orders the two by time and the reply is newest.
     let mut child = reply("reply", "bob", "parent", 2, "answer");
     child.source_epoch = Some(5);
-    store.record_app_event(&child).unwrap();
+    record(&store, &child);
 
     let page = store
         .message_timeline(TimelineMessageQuery {
@@ -2819,10 +2457,7 @@ fn reply_preview_is_hydrated_even_when_parent_is_outside_page() {
     assert_eq!(preview.source_epoch, Some(5));
     assert_eq!(preview.retention_seconds, Some(300));
     assert_eq!(preview.retention_expires_at, Some(301));
-    let parent_row = store
-        .timeline_message(&"11".repeat(32), "parent")
-        .unwrap()
-        .unwrap();
+    let parent_row = read_message(&store, &"11".repeat(32), "parent");
     assert!(parent_row.media.is_some());
     assert_eq!(preview.media, parent_row.media);
 }
@@ -2843,11 +2478,9 @@ fn corrupt_media_json_is_preserved_without_failing_the_page_or_reply_query() {
         "m image/png".to_owned(),
         "filename diagram.png".to_owned(),
     ]];
-    app.record_app_event(&parent).unwrap();
-    app.record_app_event(&reply("reply", "bob", "parent", 2, "answer"))
-        .unwrap();
-    app.record_app_event(&chat("healthy", "carol", 3, "unrelated"))
-        .unwrap();
+    record(&app, &parent);
+    record(&app, &reply("reply", "bob", "parent", 2, "answer"));
+    record(&app, &chat("healthy", "carol", 3, "unrelated"));
     store
         .lock()
         .unwrap()
@@ -2893,13 +2526,9 @@ fn corrupt_media_json_is_preserved_without_failing_the_page_or_reply_query() {
 #[test]
 fn record_app_event_returns_projection_shaped_reply_delta() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&chat("parent", "alice", 1, "the original"))
-        .unwrap();
+    record(&store, &chat("parent", "alice", 1, "the original"));
 
-    let update = store
-        .record_app_event(&reply("reply", "bob", "parent", 2, "answer"))
-        .unwrap();
+    let update = record(&store, &reply("reply", "bob", "parent", 2, "answer"));
 
     assert_eq!(update.group_id_hex, "11".repeat(32));
     assert_eq!(update.messages.len(), 1);
@@ -2920,14 +2549,12 @@ fn custom_kind_event_with_e_tag_still_projects_as_standalone_row() {
     // kind-7 reaction or kind-5 delete it must not fold onto the referenced
     // message — it stays a standalone timeline row.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&chat("target", "alice", 1, "hello"))
-        .unwrap();
+    record(&store, &chat("target", "alice", 1, "hello"));
     let mut event = chat("custom", "bob", 2, "payload");
     event.kind = 30078;
     event.tags = vec![vec!["e".to_owned(), "target".to_owned()]];
 
-    let update = store.record_app_event(&event).unwrap();
+    let update = record(&store, &event);
 
     assert!(matches!(
         update.changes.as_slice(),
@@ -2940,13 +2567,7 @@ fn custom_kind_event_with_e_tag_still_projects_as_standalone_row() {
             && message.tags == vec![vec!["e".to_owned(), "target".to_owned()]]
     ));
     let messages = list(&store);
-    assert_eq!(
-        messages
-            .iter()
-            .map(|message| message.message_id_hex.as_str())
-            .collect::<Vec<_>>(),
-        vec!["target", "custom"]
-    );
+    assert_eq!(message_ids(&messages), vec!["target", "custom"]);
     // The `e` tag is app-owned semantics, not an MDK reply: no reply linkage,
     // no hydrated preview.
     let custom = &messages[1];
@@ -2970,33 +2591,23 @@ fn nip22_comment_in_timeline() {
         ],
     ];
     let group = &comment.group_id_hex;
-    store
-        .record_app_event(&chat("issue", "bob", 1, "parent"))
-        .unwrap();
-    store
-        .record_app_event(&chat("quote", "carol", 1, "quoted"))
-        .unwrap();
-    let update = store.record_app_event(&comment).unwrap();
+    record(&store, &chat("issue", "bob", 1, "parent"));
+    record(&store, &chat("quote", "carol", 1, "quoted"));
+    let update = record(&store, &comment);
     let row = &update.messages[0];
     assert_eq!(row.kind, NIP22_COMMENT_KIND);
     assert_eq!(row.reply_to_message_id_hex.as_deref(), Some("issue"));
     assert_eq!(row.reply_preview.as_ref().unwrap().plaintext, "parent");
     assert_eq!(row.media, Some(json!({ "imeta": [comment.tags[3]] })));
 
-    store
-        .record_app_event(&edit("edit", "alice", "comment", 3, "updated"))
-        .unwrap();
-    store
-        .record_app_event(&edit("forged", "bob", "comment", 4, "forged"))
-        .unwrap();
-    store
-        .record_app_event(&reaction("react", "bob", "comment", 5, "+"))
-        .unwrap();
+    record(&store, &edit("edit", "alice", "comment", 3, "updated"));
+    record(&store, &edit("forged", "bob", "comment", 4, "forged"));
+    record(&store, &reaction("react", "bob", "comment", 5, "+"));
     for rebuild in [false, true] {
         if rebuild {
             store.rebuild_message_timeline_for_group(group).unwrap();
         }
-        let row = store.timeline_message(group, "comment").unwrap().unwrap();
+        let row = read_message(&store, group, "comment");
         assert_eq!(row.plaintext, "updated");
         assert_eq!(row.edit.as_ref().unwrap().edit_count, 1);
         assert_eq!(
@@ -3023,20 +2634,10 @@ fn nip22_comment_in_timeline() {
         assert!(!history.has_more_before);
     }
 
-    store
-        .record_app_event(&delete("unauthorized", "bob", "comment", 6))
-        .unwrap();
-    assert!(
-        !store
-            .timeline_message(group, "comment")
-            .unwrap()
-            .unwrap()
-            .deleted
-    );
-    store
-        .record_app_event(&delete("delete", "alice", "comment", 7))
-        .unwrap();
-    let deleted = store.timeline_message(group, "comment").unwrap().unwrap();
+    record(&store, &delete("unauthorized", "bob", "comment", 6));
+    assert!(!read_message(&store, group, "comment").deleted);
+    record(&store, &delete("delete", "alice", "comment", 7));
+    let deleted = read_message(&store, group, "comment");
     assert!(deleted.deleted);
     assert!(deleted.plaintext.is_empty());
     assert!(deleted.edit.is_none());
@@ -3048,10 +2649,7 @@ fn nip22_comment_in_timeline() {
             .is_empty()
     );
     store.rebuild_message_timeline_for_group(group).unwrap();
-    assert_eq!(
-        store.timeline_message(group, "comment").unwrap().unwrap(),
-        deleted
-    );
+    assert_eq!(read_message(&store, group, "comment"), deleted);
 }
 
 /// The thread-message contract fixtures every White Noise client shares:
@@ -3096,7 +2694,7 @@ fn thread_message_fixtures_project_reply_target_and_thread() {
         let mut stored = chat(&event.id, "alice", at, &event.name);
         stored.kind = event.kind;
         stored.tags = event.tags.clone();
-        let update = store.record_app_event(&stored).unwrap();
+        let update = record(&store, &stored);
         // A new thread message reaches live subscribers as new chat.
         let own_trigger = update.changes.iter().find_map(|change| match change {
             TimelineMessageChange::Upsert { trigger, message }
@@ -3124,13 +2722,11 @@ fn thread_message_fixtures_project_reply_target_and_thread() {
         if deleted {
             for (at, event) in (100..).zip(&fixture.events) {
                 let delete_id = format!("delete-{}", event.id);
-                store
-                    .record_app_event(&delete(&delete_id, "alice", &event.id, at))
-                    .unwrap();
+                record(&store, &delete(&delete_id, "alice", &event.id, at));
             }
         }
         for event in &fixture.events {
-            let row = store.timeline_message(&group, &event.id).unwrap().unwrap();
+            let row = read_message(&store, &group, &event.id);
             assert_eq!(row.deleted, deleted, "{}", event.name);
             let context = format!("{} (pass {pass})", event.name);
             assert_eq!(
@@ -3195,8 +2791,9 @@ fn root_hint_reaches_as_far_as_the_read_walk() {
             .collect();
         event
     };
-    store
-        .record_app_event(&comment(
+    record(
+        &store,
+        &comment(
             "named",
             1,
             &[
@@ -3206,17 +2803,18 @@ fn root_hint_reaches_as_far_as_the_read_walk() {
                 &["e", "gone"],
                 &["k", "9"],
             ],
-        ))
-        .unwrap();
+        ),
+    );
     let mut parent = "named".to_owned();
     for depth in 1..=64 {
         let id = format!("legacy-{depth}");
-        store
-            .record_app_event(&comment(&id, depth + 1, &[&["e", &parent], &["k", "1111"]]))
-            .unwrap();
+        record(
+            &store,
+            &comment(&id, depth + 1, &[&["e", &parent], &["k", "1111"]]),
+        );
         parent = id;
     }
-    let row = store.timeline_message(&group, &parent).unwrap().unwrap();
+    let row = read_message(&store, &group, &parent);
     assert_eq!(row.thread.unwrap().root_message_id_hex, "gone");
     assert_eq!(
         store.thread_root_hint(&group, &parent, "gone").unwrap(),
@@ -3237,20 +2835,15 @@ fn unmarked_comments_stay_custom() {
         if let Some(kind) = kind_tag {
             comment.tags.push(vec!["k".into(), kind.into()]);
         }
-        store.record_app_event(&comment).unwrap();
-        store
-            .record_app_event(&edit("edit", "alice", "custom", 2, "ignored"))
-            .unwrap();
+        record(&store, &comment);
+        record(&store, &edit("edit", "alice", "custom", 2, "ignored"));
         for rebuild in [false, true] {
             if rebuild {
                 store
                     .rebuild_message_timeline_for_group(&comment.group_id_hex)
                     .unwrap();
             }
-            let row = store
-                .timeline_message(&comment.group_id_hex, "custom")
-                .unwrap()
-                .unwrap();
+            let row = read_message(&store, &comment.group_id_hex, "custom");
             assert_eq!(row.plaintext, "original");
             assert_eq!(row.reply_to_message_id_hex, None);
             assert!(row.media.is_none());
@@ -3270,13 +2863,10 @@ fn unmarked_comments_stay_custom() {
 fn recording_new_message_does_not_delete_existing_timeline_rows() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.record_app_event(&chat("first", "alice", 1, "hello"))
-        .unwrap();
+    record(&app, &chat("first", "alice", 1, "hello"));
     fail_on_timeline_delete(&store);
 
-    let update = app
-        .record_app_event(&chat("second", "alice", 2, "again"))
-        .unwrap();
+    let update = record(&app, &chat("second", "alice", 2, "again"));
 
     assert!(matches!(
         update.changes.as_slice(),
@@ -3285,26 +2875,17 @@ fn recording_new_message_does_not_delete_existing_timeline_rows() {
             message,
         }] if message.message_id_hex == "second"
     ));
-    assert_eq!(
-        list(&app)
-            .iter()
-            .map(|message| message.message_id_hex.as_str())
-            .collect::<Vec<_>>(),
-        vec!["first", "second"]
-    );
+    assert_eq!(message_ids(&list(&app)), vec!["first", "second"]);
 }
 
 #[test]
 fn re_recording_message_does_not_delete_existing_timeline_rows() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.record_app_event(&chat("message", "alice", 1, "hello"))
-        .unwrap();
+    record(&app, &chat("message", "alice", 1, "hello"));
     fail_on_timeline_delete(&store);
 
-    let update = app
-        .record_app_event(&chat("message", "alice", 1, "hello"))
-        .unwrap();
+    let update = record(&app, &chat("message", "alice", 1, "hello"));
 
     assert!(matches!(
         update.changes.as_slice(),
@@ -3320,20 +2901,16 @@ fn re_recording_message_does_not_delete_existing_timeline_rows() {
 fn reaction_event_reprojects_target_without_full_timeline_rebuild() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.record_app_event(&chat("target", "alice", 1, "hello"))
-        .unwrap();
-    app.record_app_event(&chat("unrelated", "alice", 1, "keep me"))
-        .unwrap();
+    record(&app, &chat("target", "alice", 1, "hello"));
+    record(&app, &chat("unrelated", "alice", 1, "keep me"));
     fail_on_timeline_delete(&store);
 
     let mut event = reaction("reaction-1", "bob", "target", 2, "+");
     event.tags.push(vec!["e".into(), "unrelated".into()]);
-    let update = app.record_app_event(&event).unwrap();
+    let update = record(&app, &event);
     let group = "11".repeat(32);
     assert!(
-        app.timeline_message(&group, "unrelated")
-            .unwrap()
-            .unwrap()
+        read_message(&app, &group, "unrelated")
             .reactions
             .user_reactions
             .is_empty(),
@@ -3354,17 +2931,13 @@ fn reaction_event_reprojects_target_without_full_timeline_rebuild() {
         .unwrap();
     app.rebuild_message_timeline_for_group(&group).unwrap();
     assert!(
-        app.timeline_message(&group, "unrelated")
-            .unwrap()
-            .unwrap()
+        read_message(&app, &group, "unrelated")
             .reactions
             .user_reactions
             .is_empty()
     );
     assert_eq!(
-        app.timeline_message(&group, "target")
-            .unwrap()
-            .unwrap()
+        read_message(&app, &group, "target")
             .reactions
             .user_reactions
             .len(),
@@ -3376,15 +2949,11 @@ fn reaction_event_reprojects_target_without_full_timeline_rebuild() {
 fn delete_event_reprojects_target_without_full_timeline_rebuild() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.record_app_event(&chat("target", "alice", 1, "hello"))
-        .unwrap();
-    app.record_app_event(&chat("unrelated", "alice", 1, "keep me"))
-        .unwrap();
+    record(&app, &chat("target", "alice", 1, "hello"));
+    record(&app, &chat("unrelated", "alice", 1, "keep me"));
     fail_on_timeline_delete(&store);
 
-    let update = app
-        .record_app_event(&delete("delete-message", "alice", "target", 2))
-        .unwrap();
+    let update = record(&app, &delete("delete-message", "alice", "target", 2));
 
     assert!(matches!(
         update.changes.as_slice(),
@@ -3399,30 +2968,16 @@ fn delete_event_reprojects_target_without_full_timeline_rebuild() {
 fn edit_event_reprojects_target_without_full_timeline_rebuild() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.record_app_event(&chat("target", "alice", 1, "hello"))
-        .unwrap();
-    app.record_app_event(&chat("unrelated", "alice", 1, "keep me"))
-        .unwrap();
+    record(&app, &chat("target", "alice", 1, "hello"));
+    record(&app, &chat("unrelated", "alice", 1, "keep me"));
     fail_on_timeline_delete(&store);
 
-    let update = app
-        .record_app_event(&edit("edit-1", "alice", "target", 2, "edited"))
-        .unwrap();
+    let update = record(&app, &edit("edit-1", "alice", "target", 2, "edited"));
 
-    let changed_ids = update
-        .changes
-        .iter()
-        .map(|change| match change {
-            TimelineMessageChange::Upsert { message, .. } => message.message_id_hex.as_str(),
-            TimelineMessageChange::Remove { message_id_hex, .. } => message_id_hex.as_str(),
-        })
-        .collect::<Vec<_>>();
+    let changed_ids = change_ids(&update);
     assert!(!changed_ids.contains(&"edit-1"));
     assert!(changed_ids.contains(&"target"));
-    let target = app
-        .timeline_message(&"11".repeat(32), "target")
-        .unwrap()
-        .unwrap();
+    let target = read_message(&app, &"11".repeat(32), "target");
     assert_eq!(target.plaintext, "edited");
 }
 
@@ -3430,15 +2985,11 @@ fn edit_event_reprojects_target_without_full_timeline_rebuild() {
 fn re_recording_reaction_does_not_full_rebuild() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.record_app_event(&chat("target", "alice", 1, "hello"))
-        .unwrap();
-    app.record_app_event(&reaction("reaction-1", "bob", "target", 2, "+"))
-        .unwrap();
+    record(&app, &chat("target", "alice", 1, "hello"));
+    record(&app, &reaction("reaction-1", "bob", "target", 2, "+"));
     fail_on_timeline_delete(&store);
 
-    let update = app
-        .record_app_event(&reaction("reaction-1", "bob", "target", 2, "+"))
-        .unwrap();
+    let update = record(&app, &reaction("reaction-1", "bob", "target", 2, "+"));
 
     assert!(matches!(
         update.changes.as_slice(),
@@ -3459,26 +3010,14 @@ fn re_recording_reaction_does_not_full_rebuild() {
 fn re_targeting_reaction_reprojects_old_and_new_targets() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.record_app_event(&chat("old-target", "alice", 1, "old"))
-        .unwrap();
-    app.record_app_event(&chat("new-target", "alice", 1, "new"))
-        .unwrap();
-    app.record_app_event(&reaction("reaction-1", "bob", "old-target", 2, "+"))
-        .unwrap();
+    record(&app, &chat("old-target", "alice", 1, "old"));
+    record(&app, &chat("new-target", "alice", 1, "new"));
+    record(&app, &reaction("reaction-1", "bob", "old-target", 2, "+"));
     fail_on_timeline_delete(&store);
 
-    let update = app
-        .record_app_event(&reaction("reaction-1", "bob", "new-target", 3, "+"))
-        .unwrap();
+    let update = record(&app, &reaction("reaction-1", "bob", "new-target", 3, "+"));
 
-    let changed_ids = update
-        .changes
-        .iter()
-        .map(|change| match change {
-            TimelineMessageChange::Upsert { message, .. } => message.message_id_hex.as_str(),
-            TimelineMessageChange::Remove { message_id_hex, .. } => message_id_hex.as_str(),
-        })
-        .collect::<Vec<_>>();
+    let changed_ids = change_ids(&update);
     assert!(changed_ids.contains(&"old-target"));
     assert!(changed_ids.contains(&"new-target"));
 
@@ -3512,16 +3051,12 @@ fn re_targeting_reaction_reprojects_old_and_new_targets() {
 fn upserting_modifier_as_non_modifier_clears_stale_edges() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.record_app_event(&chat("target", "alice", 1, "hello"))
-        .unwrap();
-    app.record_app_event(&reaction("reaction-1", "bob", "target", 2, "+"))
-        .unwrap();
+    record(&app, &chat("target", "alice", 1, "hello"));
+    record(&app, &reaction("reaction-1", "bob", "target", 2, "+"));
     assert_eq!(modifier_edge_count(&store, "reaction-1"), 1);
     fail_on_timeline_delete(&store);
 
-    let update = app
-        .record_app_event(&chat("reaction-1", "bob", 3, "not a reaction"))
-        .unwrap();
+    let update = record(&app, &chat("reaction-1", "bob", 3, "not a reaction"));
 
     assert_eq!(modifier_edge_count(&store, "reaction-1"), 0);
     let messages = list(&app);
@@ -3544,13 +3079,9 @@ fn upserting_modifier_as_non_modifier_clears_stale_edges() {
 #[test]
 fn parent_arrival_updates_existing_reply_preview_delta() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&reply("reply", "bob", "parent", 1, "answer"))
-        .unwrap();
+    record(&store, &reply("reply", "bob", "parent", 1, "answer"));
 
-    let update = store
-        .record_app_event(&chat("parent", "alice", 2, "the original"))
-        .unwrap();
+    let update = record(&store, &chat("parent", "alice", 2, "the original"));
 
     let reply_change = update
         .changes
@@ -3580,15 +3111,9 @@ fn delete_requires_target_author_and_keeps_tombstone() {
     // Honored deletes apply in `(recorded_at, id)` order and the last one names
     // the tombstone, so the forged delete comes later: honoring it would show.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&delete("bad-delete", "mallory", "target", 3))
-        .unwrap();
-    store
-        .record_app_event(&delete("good-delete", "alice", "target", 2))
-        .unwrap();
-    store
-        .record_app_event(&chat("target", "alice", 4, "secret"))
-        .unwrap();
+    record(&store, &delete("bad-delete", "mallory", "target", 3));
+    record(&store, &delete("good-delete", "alice", "target", 2));
+    record(&store, &chat("target", "alice", 4, "secret"));
 
     let message = list(&store).pop().unwrap();
 
@@ -3632,10 +3157,10 @@ fn retired_stream_start_has_no_row_and_stream_final_is_plain_chat() {
         ..start.clone()
     };
 
-    let update = store.record_app_event(&start).unwrap();
+    let update = record(&store, &start);
     assert!(update.messages.is_empty());
     assert!(update.changes.is_empty());
-    let update = store.record_app_event(&final_event).unwrap();
+    let update = record(&store, &final_event);
     assert!(matches!(
         update.changes.as_slice(),
         [TimelineMessageChange::Upsert { trigger: TimelineUpdateTrigger::NewMessage, message }]
@@ -3680,9 +3205,7 @@ fn timeline_search_matches_literal_text_after_unicode_lowercasing() {
         ("mixed-case", "Hello There"),
         ("unicode-case", "Une ÉCOLE"),
     ] {
-        store
-            .record_app_event(&chat(message_id, "alice", 1, plaintext))
-            .unwrap();
+        record(&store, &chat(message_id, "alice", 1, plaintext));
     }
 
     for (search, expected_id) in [
@@ -3699,13 +3222,7 @@ fn timeline_search_matches_literal_text_after_unicode_lowercasing() {
                 ..TimelineMessageQuery::default()
             })
             .unwrap();
-        assert_eq!(
-            page.messages
-                .iter()
-                .map(|message| message.message_id_hex.as_str())
-                .collect::<Vec<_>>(),
-            vec![expected_id]
-        );
+        assert_eq!(ids(&page), vec![expected_id]);
     }
 }
 
@@ -3825,7 +3342,7 @@ fn timeline_search_filter_bounds() {
     let store = storage.app_storage();
     let mut matching = chat("match", "alice", 10, "Une ÉCOLE 50% a_b");
     matching.tags = vec![vec!["imeta".into(), "m Image/PNG".into()]];
-    store.record_app_event(&matching).unwrap();
+    record(&store, &matching);
     cgka_traits::StorageProvider::with_transaction(&storage, |_| {
         for index in 0..=MAX_TIMELINE_LIMIT {
             let mut newer = matching.clone();
@@ -3906,7 +3423,7 @@ fn timeline_search_mime_tags() {
                     .collect()
             })
             .collect();
-        store.record_app_event(&event).unwrap();
+        record(&store, &event);
     }
     storage
         .lock()
@@ -3970,16 +3487,14 @@ fn timeline_search_corrupt_tags() {
     let store = storage.app_storage();
     let mut image = chat("image", "alice", 10, "attachment");
     image.tags = vec![vec!["imeta".into(), "m image/png".into()]];
-    store.record_app_event(&image).unwrap();
+    record(&store, &image);
     for (id, tags) in [
         ("invalid", "not json"),
         ("scalar", r#""imeta""#),
         ("object", r#"{"tags":[["imeta","m image/png"]]}"#),
         ("elements", r#"["imeta",null,7,{}]"#),
     ] {
-        store
-            .record_app_event(&chat(id, "alice", 10, "attachment"))
-            .unwrap();
+        record(&store, &chat(id, "alice", 10, "attachment"));
         storage
             .lock()
             .unwrap()
@@ -4012,7 +3527,7 @@ fn sender_own_invalidated_message_stays_as_tombstone() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let mut own = chat("target", "alice", 1, "my message");
     own.direction = "sent".to_owned();
-    store.record_app_event(&own).unwrap();
+    record(&store, &own);
 
     let update = store
         .invalidate_app_event_by_source("source-target", "LosingBranch")
@@ -4064,14 +3579,12 @@ fn message_id_invalidation_is_group_scoped() {
     let mut event_b = chat("dup", "alice", 1, "hello");
     event_b.group_id_hex = group_b.clone();
     event_b.source_message_id_hex = Some("source-b".to_owned());
-    store.record_app_event(&event_a).unwrap();
-    store.record_app_event(&event_b).unwrap();
+    record(&store, &event_a);
+    record(&store, &event_b);
 
     // Invalidate only group A's copy.
-    let update = store
-        .invalidate_app_event_by_message_id(&group_a, "dup", "local_publish_failed")
-        .unwrap()
-        .expect("projection update");
+    let update =
+        invalidate(&store, &group_a, "dup", "local_publish_failed").expect("projection update");
     // The returned update must be for group A.
     assert_eq!(update.group_id_hex, group_a);
     assert!(update.changes.iter().any(|change| matches!(
@@ -4081,13 +3594,7 @@ fn message_id_invalidation_is_group_scoped() {
                 && message.invalidation_status.as_deref() == Some("local_publish_failed")
     )));
 
-    let rows_a = store
-        .message_timeline(TimelineMessageQuery {
-            group_id_hex: Some(group_a.clone()),
-            ..TimelineMessageQuery::default()
-        })
-        .unwrap()
-        .messages;
+    let rows_a = group_page(&store, group_a.clone()).messages;
     assert_eq!(rows_a.len(), 1);
     assert_eq!(
         rows_a[0].invalidation_status.as_deref(),
@@ -4096,13 +3603,7 @@ fn message_id_invalidation_is_group_scoped() {
     );
 
     // Group B's copy must remain untouched (delivered, not a tombstone).
-    let rows_b = store
-        .message_timeline(TimelineMessageQuery {
-            group_id_hex: Some(group_b.clone()),
-            ..TimelineMessageQuery::default()
-        })
-        .unwrap()
-        .messages;
+    let rows_b = group_page(&store, group_b.clone()).messages;
     assert_eq!(rows_b.len(), 1);
     assert_eq!(
         rows_b[0].invalidation_status, None,
@@ -4113,12 +3614,8 @@ fn message_id_invalidation_is_group_scoped() {
 #[test]
 fn parent_invalidation_keeps_parent_as_tombstone_and_reply_preview() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&chat("parent", "alice", 1, "the original"))
-        .unwrap();
-    store
-        .record_app_event(&reply("reply", "bob", "parent", 2, "answer"))
-        .unwrap();
+    record(&store, &chat("parent", "alice", 1, "the original"));
+    record(&store, &reply("reply", "bob", "parent", 2, "answer"));
 
     let update = store
         .invalidate_app_event_by_source("source-parent", "LosingBranch")
@@ -4159,12 +3656,8 @@ fn parent_invalidation_keeps_parent_as_tombstone_and_reply_preview() {
 #[test]
 fn reaction_source_invalidation_returns_changed_target_projection() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&chat("target", "alice", 1, "hello"))
-        .unwrap();
-    store
-        .record_app_event(&reaction("reaction-1", "bob", "target", 2, "+"))
-        .unwrap();
+    record(&store, &chat("target", "alice", 1, "hello"));
+    record(&store, &reaction("reaction-1", "bob", "target", 2, "+"));
 
     let update = store
         .invalidate_app_event_by_source("source-reaction-1", "losing_branch")
@@ -4197,15 +3690,9 @@ fn invalidating_a_reaction_retraction_restores_the_reaction() {
     // A rewind that withdraws the delete which retracted a reaction brings the
     // reaction back, and live screens learn it as a reaction added.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&chat("target", "alice", 1, "hello"))
-        .unwrap();
-    store
-        .record_app_event(&reaction("reaction-1", "bob", "target", 2, "+"))
-        .unwrap();
-    store
-        .record_app_event(&delete("retract", "bob", "reaction-1", 3))
-        .unwrap();
+    record(&store, &chat("target", "alice", 1, "hello"));
+    record(&store, &reaction("reaction-1", "bob", "target", 2, "+"));
+    record(&store, &delete("retract", "bob", "reaction-1", 3));
     assert!(list(&store)[0].reactions.by_emoji.is_empty());
 
     let update = store
@@ -4227,9 +3714,7 @@ fn invalidating_a_reaction_retraction_restores_the_reaction() {
 #[test]
 fn orphan_reaction_invalidation_does_not_remove_missing_target() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&reaction("reaction-1", "bob", "target", 1, "+"))
-        .unwrap();
+    record(&store, &reaction("reaction-1", "bob", "target", 1, "+"));
 
     let update = store
         .invalidate_app_event_by_source("source-reaction-1", "losing_branch")
@@ -4243,12 +3728,8 @@ fn orphan_reaction_invalidation_does_not_remove_missing_target() {
 #[test]
 fn no_op_delete_invalidation_does_not_emit_unchanged_target() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&chat("target", "alice", 1, "hello"))
-        .unwrap();
-    store
-        .record_app_event(&delete("delete-1", "bob", "target", 2))
-        .unwrap();
+    record(&store, &chat("target", "alice", 1, "hello"));
+    record(&store, &delete("delete-1", "bob", "target", 2));
 
     let update = store
         .invalidate_app_event_by_source("source-delete-1", "losing_branch")
@@ -4261,9 +3742,7 @@ fn no_op_delete_invalidation_does_not_emit_unchanged_target() {
 #[test]
 fn timeline_message_target_resolves_single_row_and_reflects_state() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&chat("target", "alice", 1, "hello"))
-        .unwrap();
+    record(&store, &chat("target", "alice", 1, "hello"));
 
     // A present, delivered row returns its sender/plaintext/kind and is neither
     // deleted nor invalidated.
@@ -4304,12 +3783,8 @@ fn timeline_message_target_resolves_single_row_and_reflects_state() {
 
     // The author deletes their own message: the row is kept, marked deleted,
     // with its plaintext cleared, so there is nothing to leak.
-    store
-        .record_app_event(&chat("deleted", "alice", 2, "secret body"))
-        .unwrap();
-    store
-        .record_app_event(&delete("delete-1", "alice", "deleted", 3))
-        .unwrap();
+    record(&store, &chat("deleted", "alice", 2, "secret body"));
+    record(&store, &delete("delete-1", "alice", "deleted", 3));
     let found = store
         .timeline_message_target(&"11".repeat(32), "deleted")
         .unwrap()
@@ -4318,9 +3793,7 @@ fn timeline_message_target_resolves_single_row_and_reflects_state() {
     assert!(!found.invalidated);
     assert_eq!(found.plaintext, "");
 
-    store
-        .record_app_event(&chat("invalidated", "alice", 4, "hello"))
-        .unwrap();
+    record(&store, &chat("invalidated", "alice", 4, "hello"));
     store
         .invalidate_app_event_by_source("source-invalidated", "LosingBranch")
         .unwrap()
@@ -4347,12 +3820,8 @@ fn modifier_edge_count(store: &SqliteAccountStorage, modifier_message_id_hex: &s
 #[test]
 fn reaction_appears_in_summary_via_indexed_edge() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&chat("target", "alice", 1, "hello"))
-        .unwrap();
-    store
-        .record_app_event(&reaction("reaction-1", "bob", "target", 2, "+"))
-        .unwrap();
+    record(&store, &chat("target", "alice", 1, "hello"));
+    record(&store, &reaction("reaction-1", "bob", "target", 2, "+"));
 
     let message = list(&store).pop().unwrap();
 
@@ -4371,18 +3840,15 @@ fn reaction_appears_in_summary_via_indexed_edge() {
 #[test]
 fn reaction_deleted_by_its_sender_is_excluded_but_other_sender_does_not_retract() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&chat("target", "alice", 1, "hello"))
-        .unwrap();
-    store
-        .record_app_event(&reaction("reaction-1", "bob", "target", 2, "+"))
-        .unwrap();
+    record(&store, &chat("target", "alice", 1, "hello"));
+    record(&store, &reaction("reaction-1", "bob", "target", 2, "+"));
 
     // A delete from a DIFFERENT sender than the reaction author must not retract
     // the reaction.
-    store
-        .record_app_event(&delete("mallory-retract", "mallory", "reaction-1", 3))
-        .unwrap();
+    record(
+        &store,
+        &delete("mallory-retract", "mallory", "reaction-1", 3),
+    );
     let message = list(&store).pop().unwrap();
     assert_eq!(
         message.reactions.user_reactions.len(),
@@ -4401,9 +3867,7 @@ fn reaction_deleted_by_its_sender_is_excluded_but_other_sender_does_not_retract(
     );
 
     // The reaction author's own delete retracts it.
-    let update = store
-        .record_app_event(&delete("bob-retract", "bob", "reaction-1", 4))
-        .unwrap();
+    let update = record(&store, &delete("bob-retract", "bob", "reaction-1", 4));
     assert!(update.changes.iter().any(|change| matches!(
         change,
         TimelineMessageChange::Upsert {
@@ -4422,26 +3886,18 @@ fn reaction_deleted_by_its_sender_is_excluded_but_other_sender_does_not_retract(
 #[test]
 fn message_delete_by_sender_clears_content_and_reactions_but_other_sender_does_not() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&chat("target", "alice", 1, "secret"))
-        .unwrap();
-    store
-        .record_app_event(&reaction("reaction-1", "bob", "target", 2, "+"))
-        .unwrap();
+    record(&store, &chat("target", "alice", 1, "secret"));
+    record(&store, &reaction("reaction-1", "bob", "target", 2, "+"));
 
     // A delete from someone other than the message author leaves it intact.
-    store
-        .record_app_event(&delete("mallory-delete", "mallory", "target", 3))
-        .unwrap();
+    record(&store, &delete("mallory-delete", "mallory", "target", 3));
     let message = list(&store).pop().unwrap();
     assert!(!message.deleted);
     assert_eq!(message.plaintext, "secret");
     assert_eq!(message.reactions.user_reactions.len(), 1);
 
     // The message author's own delete clears content and reactions.
-    store
-        .record_app_event(&delete("alice-delete", "alice", "target", 4))
-        .unwrap();
+    record(&store, &delete("alice-delete", "alice", "target", 4));
     let message = list(&store).pop().unwrap();
     assert!(message.deleted);
     assert_eq!(
@@ -4456,15 +3912,12 @@ fn message_delete_by_sender_clears_content_and_reactions_but_other_sender_does_n
 #[test]
 fn moderation_grant_delete_tombstones_other_members_message() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&chat("target", "alice", 1, "secret"))
-        .unwrap();
-    store
-        .record_app_event(&reaction("reaction-1", "bob", "target", 2, "+"))
-        .unwrap();
-    store
-        .record_app_event(&moderated_delete("admin-delete", "carol", "target", 3))
-        .unwrap();
+    record(&store, &chat("target", "alice", 1, "secret"));
+    record(&store, &reaction("reaction-1", "bob", "target", 2, "+"));
+    record(
+        &store,
+        &moderated_delete("admin-delete", "carol", "target", 3),
+    );
 
     let message = list(&store).pop().unwrap();
 
@@ -4482,12 +3935,11 @@ fn moderation_grant_delete_tombstones_other_members_message() {
 fn moderation_grant_delete_tombstones_target_arriving_later() {
     // Out-of-order delivery: the moderation delete lands before its target.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&moderated_delete("admin-delete", "carol", "target", 1))
-        .unwrap();
-    store
-        .record_app_event(&chat("target", "alice", 2, "secret"))
-        .unwrap();
+    record(
+        &store,
+        &moderated_delete("admin-delete", "carol", "target", 1),
+    );
+    record(&store, &chat("target", "alice", 2, "secret"));
 
     let message = list(&store).pop().unwrap();
 
@@ -4501,12 +3953,11 @@ fn moderation_grant_survives_full_timeline_rebuild() {
     // projection from raw app events must keep honoring the moderated
     // tombstone even though the admin set is long gone from this layer.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&chat("target", "alice", 1, "secret"))
-        .unwrap();
-    store
-        .record_app_event(&moderated_delete("admin-delete", "carol", "target", 2))
-        .unwrap();
+    record(&store, &chat("target", "alice", 1, "secret"));
+    record(
+        &store,
+        &moderated_delete("admin-delete", "carol", "target", 2),
+    );
 
     store
         .rebuild_message_timeline_for_group(&"11".repeat(32))
@@ -4526,15 +3977,12 @@ fn moderation_grant_does_not_retract_other_members_reaction() {
     // Reaction retraction keeps its sender-equality forged-delete guard;
     // moderation authority applies to messages, not to reaction removal.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&chat("target", "alice", 1, "hello"))
-        .unwrap();
-    store
-        .record_app_event(&reaction("reaction-1", "bob", "target", 2, "+"))
-        .unwrap();
-    store
-        .record_app_event(&moderated_delete("admin-delete", "carol", "reaction-1", 3))
-        .unwrap();
+    record(&store, &chat("target", "alice", 1, "hello"));
+    record(&store, &reaction("reaction-1", "bob", "target", 2, "+"));
+    record(
+        &store,
+        &moderated_delete("admin-delete", "carol", "reaction-1", 3),
+    );
 
     let message = list(&store).pop().unwrap();
 
@@ -4548,16 +3996,13 @@ fn re_recording_a_delete_freezes_the_stored_moderation_grant() {
     // delete recomputed as non-moderated after an admin-set change cannot
     // resurrect the tombstoned message.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&chat("target", "alice", 1, "secret"))
-        .unwrap();
-    store
-        .record_app_event(&moderated_delete("admin-delete", "carol", "target", 2))
-        .unwrap();
+    record(&store, &chat("target", "alice", 1, "secret"));
+    record(
+        &store,
+        &moderated_delete("admin-delete", "carol", "target", 2),
+    );
     // Echo of the same delete id, now without a grant.
-    store
-        .record_app_event(&delete("admin-delete", "carol", "target", 2))
-        .unwrap();
+    record(&store, &delete("admin-delete", "carol", "target", 2));
 
     let message = list(&store).pop().unwrap();
     assert!(message.deleted, "frozen grant must keep the tombstone");
@@ -4567,10 +4012,8 @@ fn re_recording_a_delete_freezes_the_stored_moderation_grant() {
 fn pruning_modifier_event_cascades_its_edges() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.record_app_event(&chat("target", "alice", 100, "hello"))
-        .unwrap();
-    app.record_app_event(&reaction("reaction-old", "bob", "target", 10, "+"))
-        .unwrap();
+    record(&app, &chat("target", "alice", 100, "hello"));
+    record(&app, &reaction("reaction-old", "bob", "target", 10, "+"));
     assert_eq!(modifier_edge_count(&store, "reaction-old"), 1);
 
     app.prune_app_events_before(&"11".repeat(32), 50, "local", &no_mentions)
@@ -4592,31 +4035,31 @@ fn many_reactions_retract_across_bind_parameter_chunk_boundary() {
     // every chunk of the lookup is read. Recording the deletes first keeps the
     // target's reprojections to one per reaction.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&chat("target", "alice", 1, "hello"))
-        .unwrap();
+    record(&store, &chat("target", "alice", 1, "hello"));
 
     let count = SQLITE_BIND_PARAMETER_CHUNK + 50;
     for i in 0..count - 1 {
-        store
-            .record_app_event(&delete(
+        record(
+            &store,
+            &delete(
                 &format!("delete-{i}"),
                 &format!("sender-{i}"),
                 &format!("reaction-{i}"),
                 3,
-            ))
-            .unwrap();
+            ),
+        );
     }
     for i in 0..count {
-        store
-            .record_app_event(&reaction(
+        record(
+            &store,
+            &reaction(
                 &format!("reaction-{i}"),
                 &format!("sender-{i}"),
                 "target",
                 2,
                 "+",
-            ))
-            .unwrap();
+            ),
+        );
     }
 
     let message = list(&store).pop().unwrap();
@@ -4677,30 +4120,21 @@ fn sweeping_a_terminal_group_invalidates_only_its_own_unpublished_sends() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let dead_group = "11".repeat(32);
     let live_group = "22".repeat(32);
-    store
-        .record_app_event(&pending_sent(&dead_group, "held-a", 10))
-        .unwrap();
-    store
-        .record_app_event(&pending_sent(&dead_group, "held-b", 11))
-        .unwrap();
-    store
-        .record_app_event(&published_sent(&dead_group, "delivered", 12))
-        .unwrap();
-    store
-        .record_app_event(&chat("received", "peer", 13, "from a peer"))
-        .unwrap();
-    store
-        .record_app_event(&pending_sent(&live_group, "other-group-held", 14))
-        .unwrap();
+    record(&store, &pending_sent(&dead_group, "held-a", 10));
+    record(&store, &pending_sent(&dead_group, "held-b", 11));
+    record(&store, &published_sent(&dead_group, "delivered", 12));
+    record(&store, &chat("received", "peer", 13, "from a peer"));
+    record(&store, &pending_sent(&live_group, "other-group-held", 14));
     // Two held reactions on one received row: one live update for it, not two.
     for (id, emoji) in [("held-like", "+"), ("held-wave", "wave")] {
-        store
-            .record_app_event(&StoredAppEvent {
+        record(
+            &store,
+            &StoredAppEvent {
                 source_message_id_hex: None,
                 direction: "sent".to_owned(),
                 ..reaction(id, "self", "received", 15, emoji)
-            })
-            .unwrap();
+            },
+        );
     }
     let reactions_on_received = |store: &SqliteAppStorage| {
         list(store)
@@ -4738,12 +4172,7 @@ fn sweeping_a_terminal_group_invalidates_only_its_own_unpublished_sends() {
     assert_eq!(reactions_on_received(&store), Some(0));
 
     let status = |group_id_hex: &str, id: &str| {
-        store
-            .message_timeline(TimelineMessageQuery {
-                group_id_hex: Some(group_id_hex.to_owned()),
-                ..TimelineMessageQuery::default()
-            })
-            .unwrap()
+        group_page(&store, group_id_hex.to_owned())
             .messages
             .into_iter()
             .find(|row| row.message_id_hex == id)
@@ -4768,9 +4197,7 @@ fn sweeping_a_group_with_no_unpublished_sends_reports_nothing() {
     // must not manufacture a projection update for subscribers to react to.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group_id_hex = "11".repeat(32);
-    store
-        .record_app_event(&published_sent(&group_id_hex, "delivered", 10))
-        .unwrap();
+    record(&store, &published_sent(&group_id_hex, "delivered", 10));
 
     assert!(
         store
@@ -4788,9 +4215,7 @@ fn sweeping_a_group_twice_leaves_the_first_outcome_intact() {
     // sweep that does find a new held row must still leave the first outcome.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group_id_hex = "11".repeat(32);
-    store
-        .record_app_event(&pending_sent(&group_id_hex, "held", 10))
-        .unwrap();
+    record(&store, &pending_sent(&group_id_hex, "held", 10));
 
     assert!(
         store
@@ -4804,9 +4229,7 @@ fn sweeping_a_group_twice_leaves_the_first_outcome_intact() {
             .unwrap()
             .is_none()
     );
-    store
-        .record_app_event(&pending_sent(&group_id_hex, "held-later", 11))
-        .unwrap();
+    record(&store, &pending_sent(&group_id_hex, "held-later", 11));
     assert!(
         store
             .invalidate_pending_sent_app_events_for_group(&group_id_hex, "something_else")
@@ -4829,6 +4252,25 @@ fn sweeping_a_group_twice_leaves_the_first_outcome_intact() {
     );
 }
 
+fn finalization_trigger(
+    store: &SqliteAppStorage,
+    group: &str,
+    id: &str,
+    source: &str,
+) -> TimelineUpdateTrigger {
+    let finalized = store
+        .finalize_app_event_source_retention(
+            group,
+            id,
+            Some(source),
+            9,
+            AppMessageRetentionDecision::new(10, 300),
+        )
+        .unwrap()
+        .expect("finalization update");
+    trigger_for(&finalized, id).expect("the finalized row must be reported as changed")
+}
+
 #[test]
 fn publishing_a_held_send_reports_a_delivery_state_change_not_a_new_message() {
     // The pending -> delivered flip is the whole point of the delivery badge,
@@ -4836,32 +4278,9 @@ fn publishing_a_held_send_reports_a_delivery_state_change_not_a_new_message() {
     // a client could not update the badge without re-reading the row.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group_id_hex = "11".repeat(32);
-    store
-        .record_app_event(&pending_sent(&group_id_hex, "held", 10))
-        .unwrap();
+    record(&store, &pending_sent(&group_id_hex, "held", 10));
 
-    let finalized = store
-        .finalize_app_event_source_retention(
-            &group_id_hex,
-            "held",
-            Some("source-held"),
-            9,
-            AppMessageRetentionDecision::new(10, 300),
-        )
-        .unwrap()
-        .expect("finalization update");
-    let trigger = finalized
-        .changes
-        .iter()
-        .find_map(|change| match change {
-            TimelineMessageChange::Upsert { trigger, message }
-                if message.message_id_hex == "held" =>
-            {
-                Some(trigger.clone())
-            }
-            _ => None,
-        })
-        .expect("the finalized row must be reported as changed");
+    let trigger = finalization_trigger(&store, &group_id_hex, "held", "source-held");
     assert_eq!(trigger, TimelineUpdateTrigger::DeliveryOrSendStateChanged);
 }
 
@@ -4872,32 +4291,9 @@ fn finalizing_an_already_published_send_is_not_a_delivery_state_change() {
     // whatever its content warranted.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group_id_hex = "11".repeat(32);
-    store
-        .record_app_event(&chat("published", "alice", 10, "already delivered"))
-        .unwrap();
+    record(&store, &chat("published", "alice", 10, "already delivered"));
 
-    let finalized = store
-        .finalize_app_event_source_retention(
-            &group_id_hex,
-            "published",
-            Some("source-published"),
-            9,
-            AppMessageRetentionDecision::new(10, 300),
-        )
-        .unwrap()
-        .expect("finalization update");
-    let trigger = finalized
-        .changes
-        .iter()
-        .find_map(|change| match change {
-            TimelineMessageChange::Upsert { trigger, message }
-                if message.message_id_hex == "published" =>
-            {
-                Some(trigger.clone())
-            }
-            _ => None,
-        })
-        .expect("the finalized row must be reported as changed");
+    let trigger = finalization_trigger(&store, &group_id_hex, "published", "source-published");
     assert_eq!(trigger, TimelineUpdateTrigger::NewMessage);
 }
 
@@ -4911,11 +4307,8 @@ fn clearing_a_local_publish_failure_revives_the_send() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group_id_hex = "11".repeat(32);
     let event = pending_sent(&group_id_hex, "resent", 10);
-    store.record_app_event(&event).unwrap();
-    store
-        .invalidate_app_event_by_message_id(&group_id_hex, "resent", "local_publish_failed")
-        .unwrap()
-        .expect("retract");
+    record(&store, &event);
+    invalidate(&store, &group_id_hex, "resent", "local_publish_failed").expect("retract");
 
     let update = store
         .clear_local_publish_failure(&group_id_hex, "resent")
@@ -4960,23 +4353,23 @@ fn clearing_a_local_publish_failure_refuses_every_row_it_does_not_own() {
     // retried, so direction alone must disqualify it.
     let mut received = chat("received-row", "bob", 10, "peer text");
     received.group_id_hex = group_id_hex.clone();
-    store.record_app_event(&received).unwrap();
-    store
-        .invalidate_app_event_by_message_id(&group_id_hex, "received-row", "local_publish_failed")
-        .unwrap()
-        .expect("retract");
+    record(&store, &received);
+    invalidate(
+        &store,
+        &group_id_hex,
+        "received-row",
+        "local_publish_failed",
+    )
+    .expect("retract");
 
     // A sent row withdrawn by convergence, not by a publish failure.
     let losing = pending_sent(&group_id_hex, "losing-send", 11);
-    store.record_app_event(&losing).unwrap();
-    store
-        .invalidate_app_event_by_message_id(&group_id_hex, "losing-send", "LosingBranch")
-        .unwrap()
-        .expect("retract");
+    record(&store, &losing);
+    invalidate(&store, &group_id_hex, "losing-send", "LosingBranch").expect("retract");
 
     // A live sent row: nothing to clear.
     let live = pending_sent(&group_id_hex, "live-send", 12);
-    store.record_app_event(&live).unwrap();
+    record(&store, &live);
 
     for message_id_hex in ["received-row", "losing-send", "live-send", "absent"] {
         assert!(
@@ -5009,13 +4402,8 @@ fn clearing_a_local_publish_failure_is_group_scoped() {
     let first = "11".repeat(32);
     let second = "22".repeat(32);
     for group_id_hex in [&first, &second] {
-        store
-            .record_app_event(&pending_sent(group_id_hex, "shared-id", 10))
-            .unwrap();
-        store
-            .invalidate_app_event_by_message_id(group_id_hex, "shared-id", "local_publish_failed")
-            .unwrap()
-            .expect("retract");
+        record(&store, &pending_sent(group_id_hex, "shared-id", 10));
+        invalidate(&store, group_id_hex, "shared-id", "local_publish_failed").expect("retract");
     }
 
     store
@@ -5048,21 +4436,15 @@ fn rerecording_a_tombstone_under_a_new_kind_keeps_it_tombstoned() {
     // and reprojects a different target set. None of that is evidence the
     // withdrawn row came back, and the reaction must not re-apply to its target.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&chat("target", "alice", 1, "hello"))
-        .unwrap();
-    store
-        .record_app_event(&reaction("modifier", "bob", "target", 2, "\u{1f44d}"))
-        .unwrap();
-    store
-        .invalidate_app_event_by_message_id(&"11".repeat(32), "modifier", "LosingBranch")
-        .unwrap()
-        .expect("retract");
+    record(&store, &chat("target", "alice", 1, "hello"));
+    record(
+        &store,
+        &reaction("modifier", "bob", "target", 2, "\u{1f44d}"),
+    );
+    invalidate(&store, &"11".repeat(32), "modifier", "LosingBranch").expect("retract");
 
     // Same id, now a chat: kind and tags both change on conflict.
-    store
-        .record_app_event(&chat("modifier", "bob", 2, "no longer a reaction"))
-        .unwrap();
+    record(&store, &chat("modifier", "bob", 2, "no longer a reaction"));
 
     let rows = list(&store);
     let modifier = rows
@@ -5098,7 +4480,7 @@ fn rerecording_with_retention_keeps_the_tombstone() {
     ] {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
         let event = chat("retained", "alice", 10, "hello");
-        store.record_app_event(&event).unwrap();
+        record(&store, &event);
         store
             .invalidate_app_event_by_source("source-retained", "BeyondAppRetention")
             .unwrap()
@@ -5130,16 +4512,12 @@ fn user_blocks_filter_before_pagination_and_restore_without_erasing_history() {
         ("c", "bob", 3),
         ("d", "alice", 4),
     ] {
-        store
-            .record_app_event(&chat(id, author, at, "retained"))
-            .unwrap();
+        record(&store, &chat(id, author, at, "retained"));
     }
     let mut reply = chat("reply", "carol", 5, "reply");
     reply.tags = vec![vec!["e".into(), "b".into(), "".into(), "reply".into()]];
-    store.record_app_event(&reply).unwrap();
-    store
-        .record_app_event(&reaction("react", "bob", "a", 6, "+"))
-        .unwrap();
+    record(&store, &reply);
+    record(&store, &reaction("react", "bob", "a", 6, "+"));
     let list = crate::StoredBlockList {
         event_id: "block".into(),
         event_created_at: 10,
@@ -5174,9 +4552,7 @@ fn user_blocks_filter_before_pagination_and_restore_without_erasing_history() {
             .len(),
         6
     );
-    store
-        .record_app_event(&chat("during", "bob", 7, "hidden notification"))
-        .unwrap();
+    record(&store, &chat("during", "bob", 7, "hidden notification"));
     assert!(
         store
             .blocked_notification_suppressed(&reply.group_id_hex, "during")
@@ -5233,7 +4609,7 @@ fn user_blocks_notification_suppression_pruned_with_event_but_welcome_replay_fen
     )
     .unwrap();
     let event = chat("hidden", "bob", 2, "retained until prune");
-    app.record_app_event(&event).unwrap();
+    record(&app, &event);
     app.dismiss_blocked_welcome("old-welcome").unwrap();
     assert!(
         app.blocked_notification_suppressed(&event.group_id_hex, "hidden")
@@ -5265,19 +4641,19 @@ fn accepted_edits_resolve_authorship_order_and_reply_without_activity() {
         edit("a", "alice", "target", 3, "older tie"),
         edit("forged", "bob", "target", 9, "forged"),
     ] {
-        store.record_app_event(&event).unwrap();
+        record(&store, &event);
     }
     let mut malformed = edit("multi", "alice", "target", 10, "invalid");
     malformed.tags.push(vec!["e".into(), "unrelated".into()]);
-    store.record_app_event(&malformed).unwrap();
+    record(&store, &malformed);
     let original = chat("target", "alice", 1, "original");
-    store.record_app_event(&original).unwrap();
+    record(&store, &original);
     let mut reply = chat("reply", "bob", 2, "reply");
     reply
         .tags
         .push(vec!["e".into(), "target".into(), "".into(), "reply".into()]);
-    store.record_app_event(&reply).unwrap();
-    let target = store.timeline_message(&group, "target").unwrap().unwrap();
+    record(&store, &reply);
+    let target = read_message(&store, &group, "target");
     assert_eq!(target.plaintext, "winner");
     assert_eq!(target.timeline_at, original.recorded_at);
     assert_eq!(target.source_message_id_hex, original.source_message_id_hex);
@@ -5291,44 +4667,32 @@ fn accepted_edits_resolve_authorship_order_and_reply_without_activity() {
         2,
         "edits must not become transcript rows"
     );
-    let update = store
-        .record_app_event(&edit("new", "alice", "target", 12, "new body"))
-        .unwrap();
+    let update = record(&store, &edit("new", "alice", "target", 12, "new body"));
     assert!(update.messages.iter().any(|m| m.message_id_hex == "reply"
         && m.reply_preview.as_ref().unwrap().plaintext == "new body"));
     let before = list(&store);
     store.rebuild_message_timeline_for_group(&group).unwrap();
     assert_eq!(list(&store), before, "repair must use the same resolver");
-    store
-        .invalidate_app_event_by_message_id(&group, "new", "LosingBranch")
-        .unwrap();
-    assert_eq!(
-        store
-            .timeline_message(&group, "target")
-            .unwrap()
-            .unwrap()
-            .plaintext,
-        "winner"
-    );
+    invalidate(&store, &group, "new", "LosingBranch");
+    assert_eq!(read_message(&store, &group, "target").plaintext, "winner");
 }
 
 #[test]
 fn accepted_edit_history_is_paged_and_retraction_and_target_deletion_are_safe() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);
-    store
-        .record_app_event(&chat("target", "alice", 1, "original"))
-        .unwrap();
+    record(&store, &chat("target", "alice", 1, "original"));
     for i in 0..5 {
-        store
-            .record_app_event(&edit(
+        record(
+            &store,
+            &edit(
                 &format!("edit-{i}"),
                 "alice",
                 "target",
                 2 + i,
                 &format!("body {i}"),
-            ))
-            .unwrap();
+            ),
+        );
     }
     let page = store
         .message_edit_history(&group, "target", None, 2)
@@ -5345,17 +4709,8 @@ fn accepted_edit_history_is_paged_and_retraction_and_target_deletion_are_safe() 
         page.versions[0].edited_at,
         page.versions[0].message_id_hex.clone(),
     );
-    store
-        .record_app_event(&delete("retract", "alice", "edit-4", 9))
-        .unwrap();
-    assert_eq!(
-        store
-            .timeline_message(&group, "target")
-            .unwrap()
-            .unwrap()
-            .plaintext,
-        "body 3"
-    );
+    record(&store, &delete("retract", "alice", "edit-4", 9));
+    assert_eq!(read_message(&store, &group, "target").plaintext, "body 3");
     let before = list(&store);
     store.rebuild_message_timeline_for_group(&group).unwrap();
     assert_eq!(list(&store), before);
@@ -5369,10 +4724,8 @@ fn accepted_edit_history_is_paged_and_retraction_and_target_deletion_are_safe() 
             .collect::<Vec<_>>(),
         ["edit-1", "edit-2"]
     );
-    store
-        .record_app_event(&delete("delete-target", "alice", "target", 10))
-        .unwrap();
-    let row = store.timeline_message(&group, "target").unwrap().unwrap();
+    record(&store, &delete("delete-target", "alice", "target", 10));
+    let row = read_message(&store, &group, "target");
     assert!(row.deleted && row.plaintext.is_empty() && row.edit.is_none());
     assert!(
         store
@@ -5395,16 +4748,12 @@ fn accepted_edit_history_is_paged_and_retraction_and_target_deletion_are_safe() 
 fn pruning_accepted_edit_reverts_surviving_target_and_history() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);
-    store
-        .record_app_event(&chat("target", "alice", 100, "original"))
-        .unwrap();
-    store
-        .record_app_event(&edit("edit", "alice", "target", 10, "edited"))
-        .unwrap();
+    record(&store, &chat("target", "alice", 100, "original"));
+    record(&store, &edit("edit", "alice", "target", 10, "edited"));
     store
         .prune_app_events_before(&group, 50, "local", &|_, _| false)
         .unwrap();
-    let row = store.timeline_message(&group, "target").unwrap().unwrap();
+    let row = read_message(&store, &group, "target");
     assert_eq!(row.plaintext, "original");
     assert!(row.edit.is_none());
     assert!(
@@ -5419,10 +4768,11 @@ fn pruning_accepted_edit_reverts_surviving_target_and_history() {
     // one recorded after the cutoff, because the edit holds its new text.
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.record_app_event(&chat("expiring", "alice", 10, "original"))
-        .unwrap();
-    app.record_app_event(&edit("late-edit", "alice", "expiring", 100, "new text"))
-        .unwrap();
+    record(&app, &chat("expiring", "alice", 10, "original"));
+    record(
+        &app,
+        &edit("late-edit", "alice", "expiring", 100, "new text"),
+    );
     assert_eq!(
         app.prune_app_events_before(&group, 50, "local", &|_, _| false)
             .unwrap(),
@@ -5458,7 +4808,7 @@ fn secure_prune_hands_the_host_only_well_formed_media_hashes() {
             ]
         })
         .collect();
-    store.record_app_event(&message).unwrap();
+    record(&store, &message);
 
     let pruned = store
         .secure_prune_app_events_before(&"11".repeat(32), 50, "local", &|_, _| false)
@@ -5483,13 +4833,12 @@ fn secure_prune_removes_invalidated_local_edits_and_scrubs_utf8_byte_lengths() {
     root.tags = vec![vec!["note".to_owned(), "秘密🔥".to_owned()]];
     let root_tags_json = serde_json::to_string(&root.tags).unwrap();
     assert_ne!(root_tags_json.len(), root_tags_json.chars().count());
-    app.record_app_event(&root).unwrap();
+    record(&app, &root);
 
     let edit_text = "秘密の編集🔥"; // 6 chars, 19 UTF-8 bytes
     let failed_edit = edit("failed-edit", "alice", "root-utf8", 20, edit_text);
-    app.record_app_event(&failed_edit).unwrap();
-    app.invalidate_app_event_by_message_id(&group, "failed-edit", "local_publish_failed")
-        .unwrap();
+    record(&app, &failed_edit);
+    invalidate(&app, &group, "failed-edit", "local_publish_failed");
 
     // Capture the zeroblob byte lengths written by the scrub UPDATEs before
     // the subsequent DELETE removes the rows.
@@ -5586,14 +4935,14 @@ fn accepted_edit_projection_and_history_survive_encrypted_reopen() {
     let key = crate::SqlCipherKey::raw([0x3e; 32]);
     let group = "11".repeat(32);
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
-    store
-        .app_storage()
-        .record_app_event(&chat("target", "alice", 1, "original"))
-        .unwrap();
-    store
-        .app_storage()
-        .record_app_event(&edit("edit", "alice", "target", 2, "replacement"))
-        .unwrap();
+    record(
+        &store.app_storage(),
+        &chat("target", "alice", 1, "original"),
+    );
+    record(
+        &store.app_storage(),
+        &edit("edit", "alice", "target", 2, "replacement"),
+    );
     let expected = store
         .app_storage()
         .timeline_message(&group, "target")
@@ -5646,7 +4995,7 @@ fn system_reactions_survive_replay_reopen_and_retract_without_replacing_target()
     system.plaintext = material.content;
     system.tags = material.tags;
     system.source_epoch = Some(3);
-    store.app_storage().record_app_event(&system).unwrap();
+    record(&store.app_storage(), &system);
     let baseline = store
         .app_storage()
         .timeline_message(&system.group_id_hex, &system.message_id_hex)
@@ -5654,10 +5003,10 @@ fn system_reactions_survive_replay_reopen_and_retract_without_replacing_target()
         .unwrap();
     let react = reaction("reaction", "bob", &system.message_id_hex, 20, "👍");
     for _ in 0..2 {
-        let update = store.app_storage().record_app_event(&react).unwrap();
+        let update = record(&store.app_storage(), &react);
         assert!(update.changes.iter().any(|change| matches!(change,
             TimelineMessageChange::Upsert { message, .. } if message.message_id_hex == system.message_id_hex)));
-        store.app_storage().record_app_event(&system).unwrap();
+        record(&store.app_storage(), &system);
     }
     let expected = store
         .app_storage()
@@ -5688,20 +5037,20 @@ fn system_reactions_survive_replay_reopen_and_retract_without_replacing_target()
         .unwrap();
     assert_eq!(page.messages, [expected]);
     assert!(!page.has_more_before && !page.has_more_after);
-    store
-        .app_storage()
-        .record_app_event(&delete("forged-retract", "carol", "reaction", 21))
-        .unwrap();
+    record(
+        &store.app_storage(),
+        &delete("forged-retract", "carol", "reaction", 21),
+    );
     assert_eq!(
         list(&store.app_storage())[0].reactions.user_reactions.len(),
         1
     );
     for _ in 0..2 {
-        store
-            .app_storage()
-            .record_app_event(&delete("retract", "bob", "reaction", 22))
-            .unwrap();
-        store.app_storage().record_app_event(&react).unwrap();
+        record(
+            &store.app_storage(),
+            &delete("retract", "bob", "reaction", 22),
+        );
+        record(&store.app_storage(), &react);
         store
             .app_storage()
             .rebuild_message_timeline_for_group(&system.group_id_hex)
@@ -5781,24 +5130,24 @@ fn peer_reaction_settles_a_failed_send_across_reopen() {
     let key = crate::SqlCipherKey::raw([0x51; 32]);
     let group = "11".repeat(32);
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
-    store
-        .app_storage()
-        .record_app_event(&StoredAppEvent {
+    record(
+        &store.app_storage(),
+        &StoredAppEvent {
             source_epoch: Some(1),
             ..own_send("mine", 1)
-        })
-        .unwrap();
+        },
+    );
     store
         .app_storage()
         .invalidate_app_event_by_message_id(&group, "mine", LOCAL_PUBLISH_FAILED_REASON)
         .unwrap();
-    store
-        .app_storage()
-        .record_app_event(&StoredAppEvent {
+    record(
+        &store.app_storage(),
+        &StoredAppEvent {
             source_epoch: Some(2),
             ..chat("later", "peer", 50, "later")
-        })
-        .unwrap();
+        },
+    );
     store.close().unwrap();
 
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
@@ -5821,14 +5170,12 @@ fn peer_reaction_settles_a_failed_send_across_reopen() {
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].message_id_hex, "mine");
     assert_eq!(page[0].invalidation_status.as_deref(), FAILED);
-    let update = app
-        .record_app_event(&reaction("r1", "peer", "mine", 2, "+"))
-        .unwrap();
+    let update = record(&app, &reaction("r1", "peer", "mine", 2, "+"));
     assert_eq!(
         trigger_for(&update, "mine"),
         Some(TimelineUpdateTrigger::DeliveryOrSendStateChanged)
     );
-    let settled = app.timeline_message(&group, "mine").unwrap().unwrap();
+    let settled = read_message(&app, &group, "mine");
     assert_eq!(older_page(&app), vec![settled.clone()]);
     assert!(settled.recipient_confirmed);
     assert_eq!(settled.invalidation_status, None);
@@ -5841,27 +5188,19 @@ fn peer_reaction_settles_a_failed_send_across_reopen() {
             .unwrap()
     );
 
-    let update = app
-        .record_app_event(&reaction("r2", "peer2", "mine", 3, "!"))
-        .unwrap();
+    let update = record(&app, &reaction("r2", "peer2", "mine", 3, "!"));
     assert_eq!(
         trigger_for(&update, "mine"),
         Some(TimelineUpdateTrigger::ReactionAdded)
     );
-    let settled = app.timeline_message(&group, "mine").unwrap().unwrap();
+    let settled = read_message(&app, &group, "mine");
     store.close().unwrap();
 
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let app = store.app_storage();
-    assert_eq!(
-        app.timeline_message(&group, "mine").unwrap().unwrap(),
-        settled
-    );
+    assert_eq!(read_message(&app, &group, "mine"), settled);
     app.rebuild_message_timeline_for_group(&group).unwrap();
-    assert_eq!(
-        app.timeline_message(&group, "mine").unwrap().unwrap(),
-        settled
-    );
+    assert_eq!(read_message(&app, &group, "mine"), settled);
     store.close().unwrap();
 }
 
@@ -5879,76 +5218,49 @@ fn only_a_live_peer_reaction_on_the_exact_send_settles_it() {
         ("retracted", LOCAL_PUBLISH_FAILED_REASON),
         ("gone", LOCAL_PUBLISH_FAILED_REASON),
     ] {
-        store.record_app_event(&own_send(id, 1)).unwrap();
-        store
-            .invalidate_app_event_by_message_id(&group, id, reason)
-            .unwrap();
+        record(&store, &own_send(id, 1));
+        invalidate(&store, &group, id, reason);
     }
     let failed = (FAILED.map(str::to_owned), false);
 
-    store
-        .record_app_event(&reaction("own", "me", "failed", 2, "+"))
-        .unwrap();
-    store
-        .record_app_event(&reaction("elsewhere", "peer", "unrelated", 3, "+"))
-        .unwrap();
+    record(&store, &reaction("own", "me", "failed", 2, "+"));
+    record(&store, &reaction("elsewhere", "peer", "unrelated", 3, "+"));
     let mut untagged = reaction("untagged", "peer", "failed", 4, "+");
     untagged.tags.clear();
-    store.record_app_event(&untagged).unwrap();
+    record(&store, &untagged);
     let mut malformed = reaction("malformed", "peer", "failed", 4, "+");
     malformed.tags = vec![vec![EVENT_REF_TAG.to_owned()]];
-    store.record_app_event(&malformed).unwrap();
+    record(&store, &malformed);
     assert_eq!(delivery(&store, "failed"), failed);
 
-    store
-        .record_app_event(&reaction("lost", "peer", "failed", 5, "+"))
-        .unwrap();
+    record(&store, &reaction("lost", "peer", "failed", 5, "+"));
     assert_eq!(delivery(&store, "failed"), (None, true));
-    let update = store
-        .invalidate_app_event_by_message_id(&group, "lost", "LosingBranch")
-        .unwrap()
-        .expect("projection update");
+    let update = invalidate(&store, &group, "lost", "LosingBranch").expect("projection update");
     assert_eq!(
         trigger_for(&update, "failed"),
         Some(TimelineUpdateTrigger::DeliveryOrSendStateChanged)
     );
     assert_eq!(delivery(&store, "failed"), failed);
 
-    store
-        .record_app_event(&reaction("on_losing", "peer", "losing", 6, "+"))
-        .unwrap();
+    record(&store, &reaction("on_losing", "peer", "losing", 6, "+"));
     assert_eq!(
         delivery(&store, "losing"),
         (Some("LosingBranch".to_owned()), false)
     );
 
-    store
-        .record_app_event(&reaction("taken_back", "peer", "retracted", 7, "+"))
-        .unwrap();
+    record(&store, &reaction("taken_back", "peer", "retracted", 7, "+"));
     assert_eq!(delivery(&store, "retracted"), (None, true));
-    let update = store
-        .record_app_event(&delete("undo", "peer", "taken_back", 8))
-        .unwrap();
+    let update = record(&store, &delete("undo", "peer", "taken_back", 8));
     assert_eq!(
         trigger_for(&update, "retracted"),
         Some(TimelineUpdateTrigger::DeliveryOrSendStateChanged)
     );
     assert_eq!(delivery(&store, "retracted"), failed);
 
-    store
-        .record_app_event(&delete("erase", "me", "gone", 9))
-        .unwrap();
-    store
-        .record_app_event(&reaction("late", "peer", "gone", 10, "+"))
-        .unwrap();
+    record(&store, &delete("erase", "me", "gone", 9));
+    record(&store, &reaction("late", "peer", "gone", 10, "+"));
     assert_eq!(delivery(&store, "gone"), (None, true));
-    assert!(
-        store
-            .timeline_message(&group, "gone")
-            .unwrap()
-            .unwrap()
-            .deleted
-    );
+    assert!(read_message(&store, &group, "gone").deleted);
 }
 
 /// A pending send a peer reacted to is delivered, and the terminal-group sweep
@@ -5957,10 +5269,8 @@ fn only_a_live_peer_reaction_on_the_exact_send_settles_it() {
 fn terminal_sweep_settles_a_pending_send_a_peer_reacted_to() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);
-    store.record_app_event(&own_send("pending", 1)).unwrap();
-    store
-        .record_app_event(&reaction("seen", "peer", "pending", 2, "+"))
-        .unwrap();
+    record(&store, &own_send("pending", 1));
+    record(&store, &reaction("seen", "peer", "pending", 2, "+"));
     assert_eq!(
         delivery(&store, "pending"),
         (None, false),
@@ -5980,10 +5290,8 @@ fn terminal_sweep_settles_a_pending_send_a_peer_reacted_to() {
 fn a_relay_accepted_failed_send_is_not_settled() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);
-    store.record_app_event(&own_send("mine", 1)).unwrap();
-    store
-        .invalidate_app_event_by_message_id(&group, "mine", LOCAL_PUBLISH_FAILED_REASON)
-        .unwrap();
+    record(&store, &own_send("mine", 1));
+    invalidate(&store, &group, "mine", LOCAL_PUBLISH_FAILED_REASON);
     store
         .finalize_app_event_source_retention(
             &group,
@@ -5993,10 +5301,8 @@ fn a_relay_accepted_failed_send_is_not_settled() {
             AppMessageRetentionDecision::new(1, 0),
         )
         .unwrap();
-    store
-        .record_app_event(&reaction("seen", "peer", "mine", 2, "+"))
-        .unwrap();
-    let row = store.timeline_message(&group, "mine").unwrap().unwrap();
+    record(&store, &reaction("seen", "peer", "mine", 2, "+"));
+    let row = read_message(&store, &group, "mine");
     assert_eq!(row.source_message_id_hex.as_deref(), Some("source-mine"));
     assert_eq!(row.invalidation_status.as_deref(), FAILED);
     assert!(!row.recipient_confirmed);
@@ -6007,17 +5313,11 @@ fn a_relay_accepted_failed_send_is_not_settled() {
 fn deleting_a_settled_send_reports_the_deletion() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);
-    store.record_app_event(&own_send("mine", 1)).unwrap();
-    store
-        .invalidate_app_event_by_message_id(&group, "mine", LOCAL_PUBLISH_FAILED_REASON)
-        .unwrap();
-    store
-        .record_app_event(&reaction("seen", "peer", "mine", 2, "+"))
-        .unwrap();
+    record(&store, &own_send("mine", 1));
+    invalidate(&store, &group, "mine", LOCAL_PUBLISH_FAILED_REASON);
+    record(&store, &reaction("seen", "peer", "mine", 2, "+"));
     assert_eq!(delivery(&store, "mine"), (None, true));
-    let update = store
-        .record_app_event(&delete("gone", "me", "mine", 3))
-        .unwrap();
+    let update = record(&store, &delete("gone", "me", "mine", 3));
     assert_eq!(
         trigger_for(&update, "mine"),
         Some(TimelineUpdateTrigger::MessageDeleted)
@@ -6038,31 +5338,20 @@ fn migration_backfill_matches_the_live_projection() {
         ("pending", None),
         ("quiet", Some(LOCAL_PUBLISH_FAILED_REASON)),
     ] {
-        store.record_app_event(&own_send(id, 1)).unwrap();
+        record(&store, &own_send(id, 1));
         if let Some(reason) = reason {
-            store
-                .invalidate_app_event_by_message_id(&group, id, reason)
-                .unwrap();
+            invalidate(&store, &group, id, reason);
         }
     }
-    store
-        .record_app_event(&reaction("r_peer", "peer", "peer", 2, "+"))
-        .unwrap();
-    store
-        .record_app_event(&reaction("r_own", "me", "own", 3, "+"))
-        .unwrap();
-    store
-        .record_app_event(&reaction("r_losing", "peer", "losing", 4, "+"))
-        .unwrap();
-    store
-        .record_app_event(&reaction("r_retracted", "peer", "retracted", 5, "+"))
-        .unwrap();
-    store
-        .record_app_event(&delete("d_retracted", "peer", "r_retracted", 6))
-        .unwrap();
-    store
-        .record_app_event(&reaction("r_pending", "peer", "pending", 7, "+"))
-        .unwrap();
+    record(&store, &reaction("r_peer", "peer", "peer", 2, "+"));
+    record(&store, &reaction("r_own", "me", "own", 3, "+"));
+    record(&store, &reaction("r_losing", "peer", "losing", 4, "+"));
+    record(
+        &store,
+        &reaction("r_retracted", "peer", "retracted", 5, "+"),
+    );
+    record(&store, &delete("d_retracted", "peer", "r_retracted", 6));
+    record(&store, &reaction("r_pending", "peer", "pending", 7, "+"));
     let live = list(&store);
     assert_eq!(
         live.iter().filter(|row| row.recipient_confirmed).count(),
@@ -6106,15 +5395,14 @@ fn deleted_failed_send_migration_matches_the_live_projection() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);
     for id in ["quiet", "seen", "retracted", "kept", "second"] {
-        store.record_app_event(&own_send(id, 1)).unwrap();
-        store
-            .invalidate_app_event_by_message_id(&group, id, LOCAL_PUBLISH_FAILED_REASON)
-            .unwrap();
+        record(&store, &own_send(id, 1));
+        invalidate(&store, &group, id, LOCAL_PUBLISH_FAILED_REASON);
     }
     for target in ["seen", "retracted"] {
-        store
-            .record_app_event(&reaction(&format!("r_{target}"), "peer", target, 2, "+"))
-            .unwrap();
+        record(
+            &store,
+            &reaction(&format!("r_{target}"), "peer", target, 2, "+"),
+        );
     }
     // A reaction applies to its first `e` tag only: naming "second" after
     // another message confirms nothing.
@@ -6122,10 +5410,8 @@ fn deleted_failed_send_migration_matches_the_live_projection() {
     elsewhere
         .tags
         .push(vec![EVENT_REF_TAG.to_owned(), "second".to_owned()]);
-    store.record_app_event(&elsewhere).unwrap();
-    store
-        .record_app_event(&delete("d_reaction", "peer", "r_retracted", 3))
-        .unwrap();
+    record(&store, &elsewhere);
+    record(&store, &delete("d_reaction", "peer", "r_retracted", 3));
     store
         .lock()
         .unwrap()
@@ -6135,15 +5421,10 @@ fn deleted_failed_send_migration_matches_the_live_projection() {
         )
         .unwrap();
     for id in ["quiet", "seen", "retracted", "kept", "second"] {
-        store
-            .record_app_event(&delete(&format!("d_{id}"), "me", id, 4))
-            .unwrap();
+        record(&store, &delete(&format!("d_{id}"), "me", id, 4));
     }
     let live = list(&store);
-    let live_ids = live
-        .iter()
-        .map(|row| row.message_id_hex.as_str())
-        .collect::<Vec<_>>();
+    let live_ids = message_ids(&live);
     assert_eq!(
         live_ids,
         ["kept", "seen"],
@@ -6182,13 +5463,9 @@ fn deleted_failed_send_migration_matches_the_live_projection() {
 fn settling_a_send_updates_the_replies_that_quote_it() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);
-    store.record_app_event(&own_send("mine", 1)).unwrap();
-    store
-        .invalidate_app_event_by_message_id(&group, "mine", LOCAL_PUBLISH_FAILED_REASON)
-        .unwrap();
-    store
-        .record_app_event(&reply("answer", "peer", "mine", 2, "ok"))
-        .unwrap();
+    record(&store, &own_send("mine", 1));
+    invalidate(&store, &group, "mine", LOCAL_PUBLISH_FAILED_REASON);
+    record(&store, &reply("answer", "peer", "mine", 2, "ok"));
     let quoted_status = |message: &TimelineMessageRecord| {
         message
             .reply_preview
@@ -6197,12 +5474,10 @@ fn settling_a_send_updates_the_replies_that_quote_it() {
             .invalidation_status
             .clone()
     };
-    let answer = store.timeline_message(&group, "answer").unwrap().unwrap();
+    let answer = read_message(&store, &group, "answer");
     assert_eq!(quoted_status(&answer).as_deref(), FAILED);
 
-    let update = store
-        .record_app_event(&reaction("seen", "peer", "mine", 3, "+"))
-        .unwrap();
+    let update = record(&store, &reaction("seen", "peer", "mine", 3, "+"));
     let answer = update
         .messages
         .iter()
@@ -6216,9 +5491,7 @@ fn settling_a_send_updates_the_replies_that_quote_it() {
 
     // The peer retracts the reaction: the send is unconfirmed again, and so is
     // every quote of it.
-    let update = store
-        .record_app_event(&delete("undo", "peer", "seen", 4))
-        .unwrap();
+    let update = record(&store, &delete("undo", "peer", "seen", 4));
     let answer = update
         .messages
         .iter()
@@ -6235,10 +5508,7 @@ fn settling_a_send_updates_the_replies_that_quote_it() {
     );
 
     // Convergence withdraws the retraction: the reaction stands again.
-    let update = store
-        .invalidate_app_event_by_message_id(&group, "undo", "LosingBranch")
-        .unwrap()
-        .expect("projection update");
+    let update = invalidate(&store, &group, "undo", "LosingBranch").expect("projection update");
     let answer = update
         .messages
         .iter()
@@ -6258,28 +5528,16 @@ fn settling_a_send_updates_the_replies_that_quote_it() {
 fn deleting_the_reaction_and_a_quoting_reply_together_keeps_the_deletion() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);
-    store.record_app_event(&own_send("mine", 1)).unwrap();
-    store
-        .invalidate_app_event_by_message_id(&group, "mine", LOCAL_PUBLISH_FAILED_REASON)
-        .unwrap();
-    store
-        .record_app_event(&reaction("seen", "peer", "mine", 2, "+"))
-        .unwrap();
-    store
-        .record_app_event(&reply("answer", "peer", "mine", 3, "ok"))
-        .unwrap();
-    assert!(
-        store
-            .timeline_message(&group, "mine")
-            .unwrap()
-            .unwrap()
-            .recipient_confirmed
-    );
+    record(&store, &own_send("mine", 1));
+    invalidate(&store, &group, "mine", LOCAL_PUBLISH_FAILED_REASON);
+    record(&store, &reaction("seen", "peer", "mine", 2, "+"));
+    record(&store, &reply("answer", "peer", "mine", 3, "ok"));
+    assert!(read_message(&store, &group, "mine").recipient_confirmed);
 
     let mut both = delete("undo", "peer", "seen", 4);
     both.tags
         .push(vec![EVENT_REF_TAG.to_owned(), "answer".to_owned()]);
-    let update = store.record_app_event(&both).unwrap();
+    let update = record(&store, &both);
     assert_eq!(
         trigger_for(&update, "mine"),
         Some(TimelineUpdateTrigger::DeliveryOrSendStateChanged)
@@ -6289,10 +5547,7 @@ fn deleting_the_reaction_and_a_quoting_reply_together_keeps_the_deletion() {
         Some(TimelineUpdateTrigger::MessageDeleted)
     );
 
-    let restored = store
-        .invalidate_app_event_by_message_id(&group, "undo", "LosingBranch")
-        .unwrap()
-        .expect("projection update");
+    let restored = invalidate(&store, &group, "undo", "LosingBranch").expect("projection update");
     assert_eq!(
         trigger_for(&restored, "mine"),
         Some(TimelineUpdateTrigger::DeliveryOrSendStateChanged)
@@ -6311,17 +5566,17 @@ fn reactions_that_settle_nothing_leave_replies_alone() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let mut accepted = own_send("accepted", 1);
     accepted.source_message_id_hex = Some("source-accepted".to_owned());
-    store.record_app_event(&accepted).unwrap();
-    store
-        .record_app_event(&chat("theirs", "peer", 2, "hi"))
-        .unwrap();
+    record(&store, &accepted);
+    record(&store, &chat("theirs", "peer", 2, "hi"));
     for target in ["accepted", "theirs"] {
-        store
-            .record_app_event(&reply(&format!("re-{target}"), "peer", target, 3, "ok"))
-            .unwrap();
-        let update = store
-            .record_app_event(&reaction(&format!("r-{target}"), "peer", target, 4, "+"))
-            .unwrap();
+        record(
+            &store,
+            &reply(&format!("re-{target}"), "peer", target, 3, "ok"),
+        );
+        let update = record(
+            &store,
+            &reaction(&format!("r-{target}"), "peer", target, 4, "+"),
+        );
         assert!(
             update
                 .messages
@@ -6350,34 +5605,29 @@ fn removed_as_cleared(update: &TimelineProjectionUpdate, message_id_hex: &str) -
 fn deleting_a_failed_send_drops_its_row() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);
-    store.record_app_event(&own_send("failed", 1)).unwrap();
-    store
-        .invalidate_app_event_by_message_id(&group, "failed", LOCAL_PUBLISH_FAILED_REASON)
-        .unwrap();
-    store
-        .record_app_event(&StoredAppEvent {
+    record(&store, &own_send("failed", 1));
+    invalidate(&store, &group, "failed", LOCAL_PUBLISH_FAILED_REASON);
+    record(
+        &store,
+        &StoredAppEvent {
             source_message_id_hex: Some("source-delivered".to_owned()),
             ..own_send("delivered", 2)
-        })
-        .unwrap();
+        },
+    );
 
     let own_delete = |id: &str, target: &str| StoredAppEvent {
         direction: "sent".to_owned(),
         source_message_id_hex: None,
         ..delete(id, "me", target, 3)
     };
-    let update = store
-        .record_app_event(&own_delete("delete-failed", "failed"))
-        .unwrap();
+    let update = record(&store, &own_delete("delete-failed", "failed"));
     assert!(
         removed_as_cleared(&update, "failed"),
         "{:?}",
         update.changes
     );
     assert!(store.timeline_message(&group, "failed").unwrap().is_none());
-    store
-        .record_app_event(&own_delete("delete-delivered", "delivered"))
-        .unwrap();
+    record(&store, &own_delete("delete-delivered", "delivered"));
     assert!(
         store
             .timeline_message(&group, "delivered")
@@ -6409,24 +5659,22 @@ fn discard_drops_only_a_failed_send() {
             .unwrap()
     };
     for id in ["failed", "confirmed"] {
-        store.record_app_event(&own_send(id, 1)).unwrap();
-        store
-            .invalidate_app_event_by_message_id(&group, id, LOCAL_PUBLISH_FAILED_REASON)
-            .unwrap();
+        record(&store, &own_send(id, 1));
+        invalidate(&store, &group, id, LOCAL_PUBLISH_FAILED_REASON);
     }
-    store
-        .record_app_event(&reaction("peer-reaction", "peer", "confirmed", 2, "+"))
-        .unwrap();
-    store.record_app_event(&own_send("pending", 3)).unwrap();
-    store
-        .record_app_event(&StoredAppEvent {
+    record(
+        &store,
+        &reaction("peer-reaction", "peer", "confirmed", 2, "+"),
+    );
+    record(&store, &own_send("pending", 3));
+    record(
+        &store,
+        &StoredAppEvent {
             source_message_id_hex: Some("source-delivered".to_owned()),
             ..own_send("delivered", 4)
-        })
-        .unwrap();
-    store
-        .record_app_event(&chat("received", "peer", 5, "hi"))
-        .unwrap();
+        },
+    );
+    record(&store, &chat("received", "peer", 5, "hi"));
 
     for id in ["confirmed", "pending", "delivered", "received"] {
         assert!(discard(id).is_none(), "{id} is not a failed send");
@@ -6455,21 +5703,17 @@ fn discard_drops_only_a_failed_send() {
 fn discarding_a_send_updates_the_replies_that_quote_it() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);
-    store.record_app_event(&own_send("mine", 1)).unwrap();
-    store
-        .invalidate_app_event_by_message_id(&group, "mine", LOCAL_PUBLISH_FAILED_REASON)
-        .unwrap();
-    store
-        .record_app_event(&StoredAppEvent {
+    record(&store, &own_send("mine", 1));
+    invalidate(&store, &group, "mine", LOCAL_PUBLISH_FAILED_REASON);
+    record(
+        &store,
+        &StoredAppEvent {
             direction: "sent".to_owned(),
             ..reply("answer", "me", "mine", 2, "also")
-        })
-        .unwrap();
+        },
+    );
     assert!(
-        store
-            .timeline_message(&group, "answer")
-            .unwrap()
-            .unwrap()
+        read_message(&store, &group, "answer")
             .reply_preview
             .is_some()
     );
@@ -6495,97 +5739,128 @@ fn discarding_a_send_updates_the_replies_that_quote_it() {
     );
 }
 
-#[test]
-fn reinit_multihop_timeline_stitches_pagination_edits_moderation_deletes_and_origin() {
-    use cgka_traits::app_event::MARMOT_APP_EVENT_KIND_EDIT;
+fn stitch_groups(
+    account: &SqliteAccountStorage,
+    groups: &[(&str, i64)],
+    edges: &[(&str, &str, u64)],
+    epoch: u64,
+    stitched_at: i64,
+) {
     use cgka_traits::group::GroupReInitLineageEdge;
     use cgka_traits::storage::GroupStorage;
     use cgka_traits::transport::Timestamp;
     use cgka_traits::types::{EpochId, GroupId};
 
+    for &(group, at) in groups {
+        account
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+             VALUES (?1, '', 'member', ?2)",
+                params![group, at],
+            )
+            .unwrap();
+    }
+    for &(pred, succ, at) in edges {
+        account
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: GroupId::new(hex::decode(pred).unwrap()),
+                successor_group_id: GroupId::new(hex::decode(succ).unwrap()),
+                old_group_epoch: EpochId(epoch),
+                new_ciphersuite: 0x0021,
+                authenticated_at: Timestamp(at),
+            })
+            .unwrap();
+    }
+    account
+        .stitch_all_pending_reinit_continuity(stitched_at)
+        .unwrap();
+}
+
+fn lineage_chat(
+    group: &str,
+    id: &str,
+    sender: &str,
+    epoch: u64,
+    at: u64,
+    plaintext: impl Into<String>,
+) -> StoredAppEvent {
+    StoredAppEvent {
+        group_id_hex: group.to_owned(),
+        message_id_hex: id.to_owned(),
+        source_message_id_hex: Some(format!("src-{id}")),
+        source_epoch: Some(epoch),
+        direction: "received".to_owned(),
+        sender: sender.to_owned(),
+        plaintext: plaintext.into(),
+        kind: MARMOT_APP_EVENT_KIND_CHAT,
+        tags: Vec::new(),
+        recorded_at: at,
+        received_at: at,
+        origin_commit_id: Some(format!("c-{id}")),
+        moderation_grant: false,
+    }
+}
+
+#[test]
+fn reinit_multihop_timeline_stitches_pagination_edits_moderation_deletes_and_origin() {
+    use cgka_traits::app_event::MARMOT_APP_EVENT_KIND_EDIT;
     let account = SqliteAccountStorage::in_memory().unwrap();
     let app = account.app_storage();
     let g1 = "01".repeat(16);
     let g2 = "02".repeat(16);
     let g3 = "03".repeat(16);
 
-    for (idx, g) in [&g1, &g2, &g3].into_iter().enumerate() {
-        account
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
-                 VALUES (?1, '', 'member', ?2)",
-                rusqlite::params![g, i64::try_from((idx + 1) * 100).unwrap()],
-            )
-            .unwrap();
-    }
-    for (pred, succ, at) in [(&g1, &g2, 200_u64), (&g2, &g3, 300_u64)] {
-        account
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: GroupId::new(hex::decode(pred).unwrap()),
-                successor_group_id: GroupId::new(hex::decode(succ).unwrap()),
-                old_group_epoch: EpochId(4),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(at),
-            })
-            .unwrap();
-    }
-    account.stitch_all_pending_reinit_continuity(350).unwrap();
+    stitch_groups(
+        &account,
+        &[(&g1, 100), (&g2, 200), (&g3, 300)],
+        &[(&g1, &g2, 200), (&g2, &g3, 300)],
+        4,
+        350,
+    );
 
-    let msg_in = |group_id_hex: &str, id: &str, sender: &str, at: u64, text: &str| StoredAppEvent {
-        group_id_hex: group_id_hex.to_owned(),
-        message_id_hex: id.to_owned(),
-        source_message_id_hex: Some(format!("src-{id}")),
-        direction: "received".to_owned(),
-        sender: sender.to_owned(),
-        plaintext: text.to_owned(),
-        kind: MARMOT_APP_EVENT_KIND_CHAT,
-        tags: Vec::new(),
-        source_epoch: Some(1),
-        origin_commit_id: Some(format!("c-{id}")),
-        moderation_grant: false,
-        recorded_at: at,
-        received_at: at,
+    let msg_in = |group: &str, id: &str, sender: &str, at, text: &str| {
+        lineage_chat(group, id, sender, 1, at, text)
     };
 
-    app.record_app_event(&msg_in(&g1, "g1-m1", "alice", 10, "first in g1"))
-        .unwrap();
-    app.record_app_event(&msg_in(&g1, "g1-m2", "bob", 20, "to moderate in g1"))
-        .unwrap();
-    app.record_app_event(&StoredAppEvent {
-        kind: MARMOT_APP_EVENT_KIND_EDIT,
-        tags: vec![vec![EVENT_REF_TAG.to_owned(), "g1-m1".to_owned()]],
-        ..msg_in(&g2, "g2-edit", "alice", 30, "edited from g2")
-    })
-    .unwrap();
-    app.record_app_event(&msg_in(&g2, "g2-m1", "bob", 40, "second hop msg"))
-        .unwrap();
+    record(&app, &msg_in(&g1, "g1-m1", "alice", 10, "first in g1"));
+    record(&app, &msg_in(&g1, "g1-m2", "bob", 20, "to moderate in g1"));
+    record(
+        &app,
+        &StoredAppEvent {
+            kind: MARMOT_APP_EVENT_KIND_EDIT,
+            tags: vec![vec![EVENT_REF_TAG.to_owned(), "g1-m1".to_owned()]],
+            ..msg_in(&g2, "g2-edit", "alice", 30, "edited from g2")
+        },
+    );
+    record(&app, &msg_in(&g2, "g2-m1", "bob", 40, "second hop msg"));
     // Ensure the delete event lives on g2
-    app.record_app_event(&StoredAppEvent {
-        group_id_hex: g2.clone(),
-        moderation_grant: true,
-        ..delete("g2-mod-del", "admin", "g1-m2", 46)
-    })
-    .unwrap();
-    app.record_app_event(&StoredAppEvent {
-        tags: vec![vec![EVENT_REF_TAG.to_owned(), "g1-m1".to_owned()]],
-        ..msg_in(&g3, "g3-reply", "carol", 50, "reply from g3 to g1")
-    })
-    .unwrap();
-    app.record_app_event(&StoredAppEvent {
-        group_id_hex: g3.clone(),
-        ..reaction("g3-rxn", "carol", "g1-m1", 55, "🔥")
-    })
-    .unwrap();
+    record(
+        &app,
+        &StoredAppEvent {
+            group_id_hex: g2.clone(),
+            moderation_grant: true,
+            ..delete("g2-mod-del", "admin", "g1-m2", 46)
+        },
+    );
+    record(
+        &app,
+        &StoredAppEvent {
+            tags: vec![vec![EVENT_REF_TAG.to_owned(), "g1-m1".to_owned()]],
+            ..msg_in(&g3, "g3-reply", "carol", 50, "reply from g3 to g1")
+        },
+    );
+    record(
+        &app,
+        &StoredAppEvent {
+            group_id_hex: g3.clone(),
+            ..reaction("g3-rxn", "carol", "g1-m1", 55, "🔥")
+        },
+    );
 
     // Forward/backward pagination across all 3 hops via both G3 head and G1 legacy id.
-    let all_from_g3 = app
-        .message_timeline(TimelineMessageQuery {
-            group_id_hex: Some(g3.clone()),
-            ..Default::default()
-        })
-        .unwrap();
+    let all_from_g3 = group_page(&app, g3.clone());
     let ids: Vec<&str> = all_from_g3
         .messages
         .iter()
@@ -6593,12 +5868,7 @@ fn reinit_multihop_timeline_stitches_pagination_edits_moderation_deletes_and_ori
         .collect();
     assert_eq!(ids, vec!["g1-m1", "g1-m2", "g2-m1", "g3-reply"]);
 
-    let from_g1_alias = app
-        .message_timeline(TimelineMessageQuery {
-            group_id_hex: Some(g1.clone()),
-            ..Default::default()
-        })
-        .unwrap();
+    let from_g1_alias = group_page(&app, g1.clone());
     assert_eq!(from_g1_alias.messages, all_from_g3.messages);
 
     let g1_m1 = &all_from_g3.messages[0];
@@ -6658,12 +5928,7 @@ fn reinit_multihop_timeline_stitches_pagination_edits_moderation_deletes_and_ori
 
     // Rebuilding G3 rebuilds the full chain consistently.
     app.rebuild_message_timeline_for_group(&g3).unwrap();
-    let rebuilt = app
-        .message_timeline(TimelineMessageQuery {
-            group_id_hex: Some(g3.clone()),
-            ..Default::default()
-        })
-        .unwrap();
+    let rebuilt = group_page(&app, g3.clone());
     assert_eq!(
         rebuilt
             .messages
@@ -6678,67 +5943,27 @@ fn reinit_multihop_timeline_stitches_pagination_edits_moderation_deletes_and_ori
 
 #[test]
 fn reinit_lineage_hop_index_orders_canonical_key_across_epoch_reset_and_discard_failed_send() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let account = SqliteAccountStorage::in_memory().unwrap();
     let app = account.app_storage();
     let g1 = "11".repeat(16);
     let g2 = "22".repeat(16);
     let g3 = "33".repeat(16);
-    for (idx, g) in [&g1, &g2, &g3].into_iter().enumerate() {
-        account
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
-                 VALUES (?1, '', 'member', ?2)",
-                rusqlite::params![g, i64::try_from((idx + 1) * 100).unwrap()],
-            )
-            .unwrap();
-    }
-    for (pred, succ, at) in [(&g1, &g2, 200_u64), (&g2, &g3, 300_u64)] {
-        account
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: GroupId::new(hex::decode(pred).unwrap()),
-                successor_group_id: GroupId::new(hex::decode(succ).unwrap()),
-                old_group_epoch: EpochId(5),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(at),
-            })
-            .unwrap();
-    }
-    account.stitch_all_pending_reinit_continuity(350).unwrap();
+    stitch_groups(
+        &account,
+        &[(&g1, 100), (&g2, 200), (&g3, 300)],
+        &[(&g1, &g2, 200), (&g2, &g3, 300)],
+        5,
+        350,
+    );
 
-    let ev = |g: &str, id: &str, epoch: u64, at: u64| StoredAppEvent {
-        group_id_hex: g.to_owned(),
-        message_id_hex: id.to_owned(),
-        source_message_id_hex: Some(format!("src-{id}")),
-        source_epoch: Some(epoch),
-        direction: "received".to_owned(),
-        sender: "alice".to_owned(),
-        plaintext: id.to_owned(),
-        kind: MARMOT_APP_EVENT_KIND_CHAT,
-        tags: Vec::new(),
-        recorded_at: at,
-        received_at: at,
-        origin_commit_id: Some(format!("c-{id}")),
-        moderation_grant: false,
-    };
-    app.record_app_event(&ev(&g1, "m-g1-hi", 5, 10)).unwrap();
-    app.record_app_event(&ev(&g2, "m-g2-reset", 0, 20)).unwrap();
-    app.record_app_event(&ev(&g3, "m-g3-reset", 0, 30)).unwrap();
+    let ev = |g: &str, id: &str, epoch, at| lineage_chat(g, id, "alice", epoch, at, id);
+    record(&app, &ev(&g1, "m-g1-hi", 5, 10));
+    record(&app, &ev(&g2, "m-g2-reset", 0, 20));
+    record(&app, &ev(&g3, "m-g3-reset", 0, 30));
     // Retroactive G1 arrival at higher epoch stays before G2/G3 epoch-0 hops.
-    app.record_app_event(&ev(&g1, "m-g1-retro", 6, 15)).unwrap();
+    record(&app, &ev(&g1, "m-g1-retro", 6, 15));
 
-    let page = app
-        .message_timeline(TimelineMessageQuery {
-            group_id_hex: Some(g3.clone()),
-            ..Default::default()
-        })
-        .unwrap();
+    let page = group_page(&app, g3.clone());
     let ids: Vec<&str> = page
         .messages
         .iter()
@@ -6750,7 +5975,7 @@ fn reinit_lineage_hop_index_orders_canonical_key_across_epoch_reset_and_discard_
     for pair in page.messages.windows(2) {
         assert!(pair[0].canonical_order_key() < pair[1].canonical_order_key());
     }
-    let single = app.timeline_message(&g3, "m-g2-reset").unwrap().unwrap();
+    let single = read_message(&app, &g3, "m-g2-reset");
     assert_eq!(single.lineage_hop_index, 1);
     assert_eq!(
         single.canonical_order_key(),
@@ -6762,9 +5987,8 @@ fn reinit_lineage_hop_index_orders_canonical_key_across_epoch_reset_and_discard_
         group_id_hex: g1.clone(),
         ..own_send("g1-failed", 25)
     };
-    app.record_app_event(&failed).unwrap();
-    app.invalidate_app_event_by_message_id(&g1, "g1-failed", LOCAL_PUBLISH_FAILED_REASON)
-        .unwrap();
+    record(&app, &failed);
+    invalidate(&app, &g1, "g1-failed", LOCAL_PUBLISH_FAILED_REASON);
     let (outcome, _) = app
         .discard_failed_send(&g3, "g1-failed", "me", &no_mentions)
         .unwrap()
@@ -6806,7 +6030,7 @@ fn exact_timeline_rows_keep_tied_hops_and_apply_membership_filters() {
         let mut event = chat(id, sender, 20, body);
         event.group_id_hex.clone_from(group);
         event.source_message_id_hex = Some(format!("source-{group}-{id}"));
-        store.record_app_event(&event).unwrap();
+        record(&store, &event);
     }
     store
         .adopt_block_list(
@@ -6898,7 +6122,7 @@ fn timeline_through_a_pruned_predecessor_uses_its_order_key_not_a_tied_copy() {
         event.group_id_hex.clone_from(group);
         event.source_epoch = Some(epoch);
         event.source_message_id_hex = Some(format!("source-{group}-{id}"));
-        store.record_app_event(&event).unwrap();
+        record(&store, &event);
     }
     let group_query = TimelineMessageQuery {
         group_id_hex: Some(head.clone()),
@@ -6940,37 +6164,18 @@ fn timeline_through_a_pruned_predecessor_uses_its_order_key_not_a_tied_copy() {
 
 #[test]
 fn reinit_account_search_paginates_stitched_hops_and_stamps_head() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let account = SqliteAccountStorage::in_memory().unwrap();
     let app = account.app_storage();
     let g1 = "a1".repeat(16);
     let g2 = "a2".repeat(16);
     let other = "b1".repeat(16);
-    for g in [&g1, &g2, &other] {
-        account
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
-                 VALUES (?1, '', 'member', 100)",
-                [g],
-            )
-            .unwrap();
-    }
-    account
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
-            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
-            old_group_epoch: EpochId(2),
-            new_ciphersuite: 0x0021,
-            authenticated_at: Timestamp(150),
-        })
-        .unwrap();
-    account.stitch_all_pending_reinit_continuity(200).unwrap();
+    stitch_groups(
+        &account,
+        &[(&g1, 100), (&g2, 100), (&other, 100)],
+        &[(&g1, &g2, 150)],
+        2,
+        200,
+    );
 
     for (g, id, at) in [
         (&g1, "s1", 10_u64),
@@ -6978,22 +6183,10 @@ fn reinit_account_search_paginates_stitched_hops_and_stamps_head() {
         (&other, "s3", 30_u64),
         (&g1, "s4", 40_u64),
     ] {
-        app.record_app_event(&StoredAppEvent {
-            group_id_hex: g.to_owned(),
-            message_id_hex: id.to_owned(),
-            source_message_id_hex: Some(format!("src-{id}")),
-            source_epoch: Some(1),
-            direction: "received".to_owned(),
-            sender: "alice".to_owned(),
-            plaintext: format!("lineage-needle {id}"),
-            kind: MARMOT_APP_EVENT_KIND_CHAT,
-            tags: Vec::new(),
-            recorded_at: at,
-            received_at: at,
-            origin_commit_id: Some(format!("c-{id}")),
-            moderation_grant: false,
-        })
-        .unwrap();
+        record(
+            &app,
+            &lineage_chat(g, id, "alice", 1, at, format!("lineage-needle {id}")),
+        );
     }
 
     let mut seen = Vec::new();
@@ -7040,48 +6233,29 @@ fn reinit_account_search_paginates_stitched_hops_and_stamps_head() {
 
 #[test]
 fn reinit_presentation_page_validates_predecessor_group_system_provenance() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let account = SqliteAccountStorage::in_memory().unwrap();
     let app = account.app_storage();
     let g1 = "c1".repeat(16);
     let g2 = "c2".repeat(16);
-    for g in [&g1, &g2] {
-        account
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
-                 VALUES (?1, '', 'member', 100)",
-                [g],
-            )
-            .unwrap();
-    }
-    account
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
-            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
-            old_group_epoch: EpochId(1),
-            new_ciphersuite: 0x0021,
-            authenticated_at: Timestamp(150),
-        })
-        .unwrap();
-    account.stitch_all_pending_reinit_continuity(200).unwrap();
+    stitch_groups(
+        &account,
+        &[(&g1, 100), (&g2, 100)],
+        &[(&g1, &g2, 150)],
+        1,
+        200,
+    );
 
     let mut auth_sys = group_system("g1-sys", "member_added", 15);
     auth_sys.group_id_hex = g1.clone();
     auth_sys.source_epoch = Some(2);
     auth_sys.origin_commit_id = Some("c-g1-sys".to_owned());
-    app.record_app_event(&auth_sys).unwrap();
+    record(&app, &auth_sys);
 
     let mut spoof_sys = auth_sys;
     spoof_sys.message_id_hex = "g1-spoof".to_owned();
     spoof_sys.direction = "received".to_owned();
     spoof_sys.source_message_id_hex = Some("src-g1-spoof".to_owned());
-    app.record_app_event(&spoof_sys).unwrap();
+    record(&app, &spoof_sys);
 
     // Edited predecessor chat message keeps its original plaintext across the ReInit lineage.
     let mut g1_chat = StoredAppEvent {
@@ -7099,7 +6273,7 @@ fn reinit_presentation_page_validates_predecessor_group_system_provenance() {
         origin_commit_id: None,
         moderation_grant: false,
     };
-    app.record_app_event(&g1_chat).unwrap();
+    record(&app, &g1_chat);
     g1_chat.group_id_hex = g2.clone();
     g1_chat.message_id_hex = "g2-edit".to_owned();
     g1_chat.source_message_id_hex = Some("src-g2-edit".to_owned());
@@ -7108,14 +6282,9 @@ fn reinit_presentation_page_validates_predecessor_group_system_provenance() {
     g1_chat.tags = vec![vec!["e".to_owned(), "g1-edited".to_owned()]];
     g1_chat.recorded_at = 17;
     g1_chat.received_at = 17;
-    app.record_app_event(&g1_chat).unwrap();
+    record(&app, &g1_chat);
 
-    let timeline_page = app
-        .message_timeline(TimelineMessageQuery {
-            group_id_hex: Some(g2.clone()),
-            ..Default::default()
-        })
-        .unwrap();
+    let timeline_page = group_page(&app, g2.clone());
     let presentation = app.conversation_presentation_page(timeline_page).unwrap();
     let by_id: std::collections::HashMap<_, _> = presentation
         .page()
@@ -7150,36 +6319,17 @@ fn reinit_presentation_page_validates_predecessor_group_system_provenance() {
 
 #[test]
 fn reinit_secure_prune_predecessor_root_scrubs_and_deletes_successor_edits() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let account = SqliteAccountStorage::in_memory().unwrap();
     let app = account.app_storage();
     let g1 = "d1".repeat(16);
     let g2 = "d2".repeat(16);
-    for g in [&g1, &g2] {
-        account
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
-                 VALUES (?1, '', 'member', 100)",
-                [g],
-            )
-            .unwrap();
-    }
-    account
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
-            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
-            old_group_epoch: EpochId(2),
-            new_ciphersuite: 0x0021,
-            authenticated_at: Timestamp(150),
-        })
-        .unwrap();
-    account.stitch_all_pending_reinit_continuity(200).unwrap();
+    stitch_groups(
+        &account,
+        &[(&g1, 100), (&g2, 100)],
+        &[(&g1, &g2, 150)],
+        2,
+        200,
+    );
 
     let root_id = "aa".repeat(32);
     let valid_edit_id = "bb".repeat(32);
@@ -7188,7 +6338,7 @@ fn reinit_secure_prune_predecessor_root_scrubs_and_deletes_successor_edits() {
     let mut root = chat(&root_id, "alice", 10, "secret root plaintext");
     root.group_id_hex = g1.clone();
     root.source_epoch = Some(1);
-    app.record_app_event(&root).unwrap();
+    record(&app, &root);
 
     let mut valid_edit = edit(
         &valid_edit_id,
@@ -7199,7 +6349,7 @@ fn reinit_secure_prune_predecessor_root_scrubs_and_deletes_successor_edits() {
     );
     valid_edit.group_id_hex = g2.clone();
     valid_edit.source_epoch = Some(1);
-    app.record_app_event(&valid_edit).unwrap();
+    record(&app, &valid_edit);
 
     // Also include an invalidated local edit in the successor hop.
     let mut invalid_edit = edit(
@@ -7213,9 +6363,8 @@ fn reinit_secure_prune_predecessor_root_scrubs_and_deletes_successor_edits() {
     invalid_edit.source_message_id_hex = None;
     invalid_edit.source_epoch = None;
     invalid_edit.direction = "sent".to_owned();
-    app.record_app_event(&invalid_edit).unwrap();
-    app.invalidate_app_event_by_message_id(&g2, &invalid_edit_id, LOCAL_PUBLISH_FAILED_REASON)
-        .unwrap();
+    record(&app, &invalid_edit);
+    invalidate(&app, &g2, &invalid_edit_id, LOCAL_PUBLISH_FAILED_REASON);
 
     assert_eq!(
         app.timeline_message(&g2, &root_id)
@@ -7261,11 +6410,6 @@ fn reinit_secure_prune_predecessor_root_scrubs_and_deletes_successor_edits() {
 
 #[test]
 fn message_origin_group_id_hex_resolves_origin_across_multihop_chain_and_app_events_fallback() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let account = SqliteAccountStorage::in_memory().unwrap();
     let app = account.app_storage();
     let g1 = "a1".repeat(16);
@@ -7275,81 +6419,55 @@ fn message_origin_group_id_hex_resolves_origin_across_multihop_chain_and_app_eve
     let g3_upper = g3.to_ascii_uppercase();
     assert_ne!(g3_upper, g3);
 
-    for (idx, g) in [&g1, &g2, &g3, &solo].into_iter().enumerate() {
-        account
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
-                 VALUES (?1, '', 'member', ?2)",
-                rusqlite::params![g, i64::try_from((idx + 1) * 100).unwrap()],
-            )
-            .unwrap();
-    }
-    for (pred, succ, at) in [(&g1, &g2, 200_u64), (&g2, &g3, 300_u64)] {
-        account
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: GroupId::new(hex::decode(pred).unwrap()),
-                successor_group_id: GroupId::new(hex::decode(succ).unwrap()),
-                old_group_epoch: EpochId(4),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(at),
-            })
-            .unwrap();
-    }
-    account.stitch_all_pending_reinit_continuity(350).unwrap();
+    stitch_groups(
+        &account,
+        &[(&g1, 100), (&g2, 200), (&g3, 300), (&solo, 400)],
+        &[(&g1, &g2, 200), (&g2, &g3, 300)],
+        4,
+        350,
+    );
 
     let mut m1 = chat("g1-m1", "alice", 10, "origin g1");
     m1.group_id_hex = g1.clone();
     m1.source_epoch = Some(1);
-    app.record_app_event(&m1).unwrap();
+    record(&app, &m1);
 
     let mut m2 = chat("g2-m1", "alice", 20, "origin g2");
     m2.group_id_hex = g2.clone();
     m2.source_epoch = Some(1);
-    app.record_app_event(&m2).unwrap();
+    record(&app, &m2);
 
     let mut m3 = chat("g3-m1", "alice", 30, "origin g3");
     m3.group_id_hex = g3.clone();
     m3.source_epoch = Some(1);
-    app.record_app_event(&m3).unwrap();
+    record(&app, &m3);
 
     // Modifier (reaction) lives in `app_events` rather than `message_timeline`.
     let mut r2 = reaction("g2-react", "bob", "g1-m1", 25, "🔥");
     r2.group_id_hex = g2.clone();
     r2.source_epoch = Some(1);
-    app.record_app_event(&r2).unwrap();
+    record(&app, &r2);
 
     let mut ms = chat("solo-m1", "alice", 40, "origin solo");
     ms.group_id_hex = solo.clone();
     ms.source_epoch = Some(1);
-    app.record_app_event(&ms).unwrap();
+    record(&app, &ms);
 
     for lookup_group in [&g1, &g2, &g3, &g3_upper] {
-        assert_eq!(
-            app.message_origin_group_id_hex(lookup_group, "g1-m1")
-                .unwrap()
-                .as_deref(),
-            Some(g1.as_str())
-        );
-        assert_eq!(
-            app.message_origin_group_id_hex(lookup_group, "g2-m1")
-                .unwrap()
-                .as_deref(),
-            Some(g2.as_str())
-        );
-        assert_eq!(
-            app.message_origin_group_id_hex(lookup_group, "g3-m1")
-                .unwrap()
-                .as_deref(),
-            Some(g3.as_str())
-        );
-        assert_eq!(
-            app.message_origin_group_id_hex(lookup_group, "g2-react")
-                .unwrap()
-                .as_deref(),
-            Some(g2.as_str())
-        );
+        for (id, origin) in [
+            ("g1-m1", &g1),
+            ("g2-m1", &g2),
+            ("g3-m1", &g3),
+            ("g2-react", &g2),
+        ] {
+            assert_eq!(
+                app.message_origin_group_id_hex(lookup_group, id)
+                    .unwrap()
+                    .as_deref(),
+                Some(origin.as_str()),
+                "{id}"
+            );
+        }
         assert_eq!(
             app.message_origin_group_id_hex(lookup_group, "missing")
                 .unwrap(),

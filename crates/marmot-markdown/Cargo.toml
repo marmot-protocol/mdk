@@ -8,10 +8,10 @@ rust-version = "1.91.0"
 publish = false
 
 [dependencies]
-marmot-markdown-ast = { workspace = true }
+serde = { workspace = true }
 
 [dev-dependencies]
-# JSON is used only by tests and measurement examples.
+# JSON is used only by tests.
 serde_json = { workspace = true }
 workspace-hack.workspace = true
 

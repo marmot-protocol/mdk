@@ -53,6 +53,14 @@ impl State {
             .map(|(id, row)| (*id, row.byte_len))
     }
 
+    fn remove_if(&mut self, id: FileId, expected: FileState) -> bool {
+        if self.rows.get(&id).is_some_and(|row| row.state == expected) {
+            self.rows.remove(&id);
+            return true;
+        }
+        false
+    }
+
     fn mark_lost(&mut self, id: FileId) -> bool {
         match self.rows.get_mut(&id) {
             Some(row) if matches!(row.state, FileState::Ready | FileState::Staged) => {
@@ -102,6 +110,16 @@ impl MemoryCatalog {
             return Err(CatalogError::Closed);
         }
         Ok(self.state.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    fn file_key(&self, id: FileId, state: FileState) -> CatalogResult<Option<ReadyFile>> {
+        self.key_lookups.fetch_add(1, Ordering::Relaxed);
+        Ok(self
+            .state()?
+            .rows
+            .get(&id)
+            .filter(|row| row.state == state)
+            .and_then(|row| ReadyFile::from_key_bytes(&row.key, row.byte_len)))
     }
 
     /// How many times a ready file's key was looked up.
@@ -232,26 +250,11 @@ impl MediaCatalog for MemoryCatalog {
     }
 
     fn abandon_pending(&self, id: FileId) -> CatalogResult<bool> {
-        let mut state = self.state()?;
-        if state
-            .rows
-            .get(&id)
-            .is_some_and(|row| row.state == FileState::Pending)
-        {
-            state.rows.remove(&id);
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(self.state()?.remove_if(id, FileState::Pending))
     }
 
     fn ready_file(&self, id: FileId) -> CatalogResult<Option<ReadyFile>> {
-        self.key_lookups.fetch_add(1, Ordering::Relaxed);
-        Ok(self
-            .state()?
-            .rows
-            .get(&id)
-            .filter(|row| row.state == FileState::Ready)
-            .and_then(|row| ReadyFile::from_key_bytes(&row.key, row.byte_len)))
+        self.file_key(id, FileState::Ready)
     }
 
     fn file_state(&self, id: FileId) -> CatalogResult<Option<FileState>> {
@@ -272,27 +275,13 @@ impl MediaCatalog for MemoryCatalog {
     }
 
     fn staged_file(&self, id: FileId) -> CatalogResult<Option<ReadyFile>> {
-        self.key_lookups.fetch_add(1, Ordering::Relaxed);
-        Ok(self
-            .state()?
-            .rows
-            .get(&id)
-            .filter(|row| row.state == FileState::Staged)
-            .and_then(|row| ReadyFile::from_key_bytes(&row.key, row.byte_len)))
+        self.file_key(id, FileState::Staged)
     }
 
     fn abandon_unowned_staged(&self, id: FileId) -> CatalogResult<bool> {
         let mut state = self.state()?;
-        let staged = state
-            .rows
-            .get(&id)
-            .is_some_and(|row| row.state == FileState::Staged);
         let owned = state.stage_owners.values().any(|held| *held == Some(id));
-        if staged && !owned {
-            state.rows.remove(&id);
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(!owned && state.remove_if(id, FileState::Staged))
     }
 
     fn page(&self, after: Option<FileId>, limit: usize) -> CatalogResult<Vec<(FileId, FileState)>> {
@@ -470,14 +459,7 @@ impl StageTarget for MemoryStage {
             return Ok(false);
         }
         state.stage_owners.insert(self.slot, None);
-        let staged = state
-            .rows
-            .get(&id)
-            .is_some_and(|row| row.state == FileState::Staged);
-        if staged {
-            state.rows.remove(&id);
-        }
-        Ok(staged)
+        Ok(state.remove_if(id, FileState::Staged))
     }
 }
 

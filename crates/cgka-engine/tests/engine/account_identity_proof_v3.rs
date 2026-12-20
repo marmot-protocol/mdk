@@ -19,7 +19,7 @@
 //!   `own_leaf_missing_app_components` notification, and hydration marker v3 re-validation.
 //! - `ReInit` anti-downgrade & `ReInit.extensions` validation under default features and
 //!   end-to-end `0x0001 -> 0x0020` `ReInit` (`RequireV3Only` & `Preserve`) under
-//!   `#[cfg(feature = "pq-ciphersuites-experimental")]`.
+//!   unconditionally with `0x0020` enabled.
 
 #![expect(
     clippy::disallowed_methods,
@@ -30,9 +30,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 use cgka_engine::ReInitAccountProofTransition;
-#[cfg(feature = "pq-ciphersuites-experimental")]
 use cgka_engine::account_identity_proof::account_identity_proof_component;
 use cgka_engine::account_identity_proof::{
     ACCOUNT_IDENTITY_PROOF_EXTENSION_TYPE, AccountIdentityProofV3Request,
@@ -41,7 +39,6 @@ use cgka_engine::account_identity_proof::{
 use cgka_engine::canonicalization::ConvergenceStatus;
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
-#[cfg(feature = "pq-ciphersuites-experimental")]
 use cgka_engine::reinit::{
     KIND_REINIT_KEY_PACKAGE_REQUEST, ReInitKeyPackageOfferV1, ReInitKeyPackageRequestV1,
 };
@@ -57,13 +54,11 @@ use cgka_traits::app_components::{
     default_group_components, encode_components_list, encode_group_reinit_origin_v1,
     encode_nostr_routing_v1,
 };
-#[cfg(feature = "pq-ciphersuites-experimental")]
 use cgka_traits::app_components::{
     ReInitLeafProofContentV1, ReInitLeafProofV1, encode_reinit_leaf_proof_v1,
     reinit_leaf_proof_sign_content,
 };
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
-#[cfg(feature = "pq-ciphersuites-experimental")]
 use cgka_traits::engine::GroupEvent;
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendIntent, SendResult};
 use cgka_traits::error::{EngineError, PeelerError};
@@ -72,7 +67,6 @@ use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::{
     IngestOutcome, InputRejectionCategory, PeeledContent, PeeledMessage, ProposalRejectionCategory,
 };
-#[cfg(feature = "pq-ciphersuites-experimental")]
 use cgka_traits::maintenance::SystemWallClock;
 use cgka_traits::maintenance::WallClock;
 use cgka_traits::peeler::TransportPeeler;
@@ -100,11 +94,9 @@ use openmls::prelude::{
     CredentialWithKey, KeyPackage as MlsKeyPackage, LeafNode, LeafNodeParameters, MlsMessageBodyIn,
     MlsMessageIn, MlsMessageOut, ProtocolVersion,
 };
-#[cfg(feature = "pq-ciphersuites-experimental")]
 use openmls::treesync::LeafNodeSource;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider as _;
-#[cfg(feature = "pq-ciphersuites-experimental")]
 use openmls_traits::signatures::Signer as _;
 use sha2::{Digest, Sha256};
 use storage_sqlite::SqliteAccountStorage;
@@ -2743,7 +2735,6 @@ fn reinit_v3_anti_downgrade_checks() {
     );
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[test]
 fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
     use cgka_traits::engine::GroupStateChange;
@@ -3370,7 +3361,6 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
     );
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[test]
 fn pq_reinit_require_v3_and_keep_v2_transition_and_rejection() {
     const PQ_SUITE: Ciphersuite =
@@ -4315,7 +4305,6 @@ fn v3_only_group_rejects_a_key_package_without_v2() {
 /// join and when reopening re-validates it (`account-identity-proof-v2.md`,
 /// "Placement cases"). Regression: a v2 check keyed on the leaf source would
 /// reject it (mdk#4291).
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[test]
 fn v3_only_reinit_creator_leaf_survives_welcome_and_reopen() {
     const PQ_SUITE: Ciphersuite =

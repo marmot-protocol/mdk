@@ -27,13 +27,12 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuples, schema_at};
     use crate::base::migrations::run_through;
-    use rusqlite::Connection;
 
     #[test]
     fn an_existing_pin_becomes_its_accounts_only_key() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 257).unwrap();
+        let mut conn = schema_at(257);
         conn.execute(
             "INSERT INTO peer_pq_key_pins (account_id_hex, pq_key_hash, pinned_at)
              VALUES ('aa', ?1, 7)",
@@ -47,15 +46,8 @@ mod tests {
             [vec![2_u8; 32]],
         )
         .unwrap();
-        let rows: Vec<(String, Vec<u8>, i64, bool)> = conn
-            .prepare("SELECT * FROM peer_pq_key_pins ORDER BY pq_key_hash")
-            .unwrap()
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let rows: Vec<(String, Vec<u8>, i64, bool)> =
+            query_tuples(&conn, "SELECT * FROM peer_pq_key_pins ORDER BY pq_key_hash");
         assert_eq!(
             rows,
             [

@@ -1318,7 +1318,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   (mdk#2602).
 - The recovery runner owns every history fetch (mdk#2660 phase 4); the old owner's grant, comparison job and
   epoch-gap paging are deleted (5c2a846b4 is the last commit with them), and so are its startup comparison slot,
-  retry pacing and loss acknowledgment (rows 9–10). Runtime catch-ups (`SyncMode::Drain`) only drain the live
+  retry pacing and loss acknowledgment (rows 9–10). Runtime catch-ups only drain the live
   queue. Every recovery seam and every startup or explicit `sync()` flushes recovery observations, debt or not,
   which imports new loss into the ledger and wakes the runner; a directly owned client then runs one runner pass
   in place. A discarded spill row records loss evidence and the client imports it, as overflow observation does. Nothing re-subscribes to recover history, and only startup, a frozen
@@ -1360,7 +1360,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   at the sealed cursor after a drain checkpoint, settled loss, or retired notice saves successfully. This ends
   the spilling. If a save fails, the same method restores the previous cursor and undoes the seal. Keep every
   condition cursor safety relies on inside the seal: anything read before an `.await` or a save is stale by the time
-  that save commits. See `docs/marmot-architecture/further-context/account-recovery.md` section 6.
+  that save commits.
 - With no durable transport cursor, activation requests retained history rather than inventing a recent-tail floor.
   A trusted cursor keeps its configured rewind, bounded by unresolved original native windows. All-relay EOSE
   remains separate from the owner's limited native admission; a silent peer alone must not prevent a seal once
@@ -1385,7 +1385,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   (`stamp_unrecorded_prior_route_switches`) so later launches never move its floor forward. Keep each group's current
   route first in the routing table (`replace_group_routes` preserves the caller's order; a new lead is a change): the
   adapter reads the lead as the route that resumes from the cursor. A locally deleted group lists its current route
-  first too, never its frontier copy. See `docs/marmot-architecture/further-context/account-recovery.md` section 5.
+  first too, never its frontier copy.
 - Keep the post-join history fetch's lifetime apart from the PostJoin obligation's phase (mdk#2626). The runner's
   post-join collection (`src/client/history_recovery/recovery_runner/post_join.rs`, advanced by
   `advance_post_join_maintenance_subscriptions`) keeps a copy's collection while its fetch is owed, whatever phase

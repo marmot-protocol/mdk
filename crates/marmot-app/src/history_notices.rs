@@ -1,6 +1,6 @@
 //! "History may be incomplete" notices: parked recovery occurrences that
 //! automatic recovery stopped retrying, and the opaque ids hosts dismiss them
-//! with. See `docs/marmot-architecture/further-context/account-recovery.md`.
+//! with.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use storage_sqlite::{
@@ -208,30 +208,17 @@ mod tests {
     #[test]
     fn every_recovery_cause_has_a_stable_notice_cause() {
         use RecoveryCause as C;
-        let labels: Vec<_> = [
-            C::QueueLoss,
-            C::NotificationLoss,
-            C::EpochGap,
-            C::IncrementalHistory,
-            C::ExplicitHistory,
-            C::KnownEvent,
-            C::Maintenance,
-        ]
-        .into_iter()
-        .map(|cause| HistoryNoticeCause::from_recovery(cause).as_str())
-        .collect();
-        assert_eq!(
-            labels,
-            [
-                "delivery_loss",
-                "notification_loss",
-                "epoch_gap",
-                "incremental_history",
-                "explicit_repair",
-                "known_event",
-                "maintenance_boundary",
-            ]
-        );
+        for (cause, expected) in [
+            (C::QueueLoss, "delivery_loss"),
+            (C::NotificationLoss, "notification_loss"),
+            (C::EpochGap, "epoch_gap"),
+            (C::IncrementalHistory, "incremental_history"),
+            (C::ExplicitHistory, "explicit_repair"),
+            (C::KnownEvent, "known_event"),
+            (C::Maintenance, "maintenance_boundary"),
+        ] {
+            assert_eq!(HistoryNoticeCause::from_recovery(cause).as_str(), expected);
+        }
         assert_eq!(
             HistoryNoticeCause::UnprovenHistory.as_str(),
             "unproven_history"

@@ -282,13 +282,13 @@ fn backfill_media_references(
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, query_tuples, schema_at};
     use crate::base::migrations::run_through;
     use rusqlite::Connection;
     use serde_json::{Value, json};
 
     fn fixture() -> Connection {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 207).unwrap();
+        let conn = schema_at(207);
         conn.execute_batch(
             "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES ('11', 'fixture', 0);",
         ).unwrap();
@@ -366,10 +366,10 @@ mod tests {
                 WHERE message_id_hex IN ('unmarked','other-custom','corrupt','wrong-shape');
         "#).unwrap();
         run_through(&mut conn, 208).unwrap();
-        let (text, parent, media, edit): (String, String, String, String) = conn.query_row(
+        let (text, parent, media, edit): (String, String, String, String) = query_tuple(
+            &conn,
             "SELECT plaintext,reply_to_message_id_hex,media_json,edit_json FROM message_timeline WHERE message_id_hex='target'",
-            [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
-        ).unwrap();
+        );
         assert_eq!(
             (text.as_str(), parent.as_str()),
             ("accepted winner", "parent")
@@ -386,10 +386,10 @@ mod tests {
                 "edit_count":2,"latest_edit_message_id_hex":"edit-z","edited_at":2
             })
         );
-        let invalid: (String, Option<String>, String, String) = conn.query_row(
+        let invalid: (String, Option<String>, String, String) = query_tuple(
+            &conn,
             "SELECT plaintext,edit_json,invalidation_status,media_json FROM message_timeline WHERE message_id_hex='invalid-target'",
-            [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
-        ).unwrap();
+        );
         assert_eq!(
             (invalid.0.as_str(), invalid.1, invalid.2.as_str()),
             ("invalid original", None, "LosingBranch")
@@ -398,11 +398,8 @@ mod tests {
             serde_json::from_str::<Value>(&invalid.3).unwrap(),
             json!({"imeta":[["imeta","v encrypted-media-v2"]]})
         );
-        let deleted: (String,bool,String,String,String,Option<String>,Option<String>) = conn.query_row(
-            "SELECT plaintext,deleted,deleted_by_message_id_hex,deletion_source,reply_to_message_id_hex,media_json,edit_json
-             FROM message_timeline WHERE message_id_hex='deleted'",
-            [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)),
-        ).unwrap();
+        let deleted: (String,bool,String,String,String,Option<String>,Option<String>) = query_tuple(&conn, "SELECT plaintext,deleted,deleted_by_message_id_hex,deletion_source,reply_to_message_id_hex,media_json,edit_json
+             FROM message_timeline WHERE message_id_hex='deleted'");
         assert_eq!(
             deleted,
             (
@@ -427,11 +424,8 @@ mod tests {
             "SELECT count(*) FROM (SELECT * FROM untouched EXCEPT SELECT * FROM message_timeline)",
             [], |row| row.get::<_,i64>(0),
         ).unwrap(),0);
-        let slots: Vec<(String,i64,String,Option<i64>,String,bool)> = conn.prepare(
-            "SELECT message_id_hex,attachment_index,source_message_id_hex,source_epoch,slot_json,visible
-             FROM attachment_history ORDER BY message_id_hex,attachment_index",
-        ).unwrap().query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?))).unwrap()
-            .collect::<Result<_,_>>().unwrap();
+        let slots: Vec<(String,i64,String,Option<i64>,String,bool)> = query_tuples(&conn, "SELECT message_id_hex,attachment_index,source_message_id_hex,source_epoch,slot_json,visible
+             FROM attachment_history ORDER BY message_id_hex,attachment_index");
         assert_eq!(
             slots,
             vec![
@@ -492,11 +486,8 @@ mod tests {
             CREATE TEMP TABLE original_events AS SELECT * FROM app_events;
         "#).unwrap();
         run_through(&mut conn, 208).unwrap();
-        let references: Vec<(String,i64,i64)> = conn.prepare(
-            "SELECT message_id_hex,component_id,source_epoch FROM encrypted_media_epoch_secret_references
-             ORDER BY message_id_hex,component_id",
-        ).unwrap().query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap()
-            .collect::<Result<_,_>>().unwrap();
+        let references: Vec<(String,i64,i64)> = query_tuples(&conn, "SELECT message_id_hex,component_id,source_epoch FROM encrypted_media_epoch_secret_references
+             ORDER BY message_id_hex,component_id");
         assert_eq!(
             references,
             vec![
@@ -507,11 +498,8 @@ mod tests {
                 ("v2".into(), 32779, 7),
             ]
         );
-        let secrets: Vec<(i64,i64,Vec<u8>,bool)> = conn.prepare(
-            "SELECT component_id,source_epoch,secret,retention_managed FROM encrypted_media_epoch_secrets
-             ORDER BY source_epoch,component_id",
-        ).unwrap().query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap()
-            .collect::<Result<_,_>>().unwrap();
+        let secrets: Vec<(i64,i64,Vec<u8>,bool)> = query_tuples(&conn, "SELECT component_id,source_epoch,secret,retention_managed FROM encrypted_media_epoch_secrets
+             ORDER BY source_epoch,component_id");
         assert_eq!(
             secrets,
             vec![

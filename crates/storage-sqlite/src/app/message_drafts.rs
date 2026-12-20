@@ -176,16 +176,14 @@ impl SqliteAppStorage {
     pub fn message_drafts(&self) -> StorageResult<Vec<StoredMessageDraftSummary>> {
         self.with_read_tx(|tx| {
             let mut drafts = {
-                let mut statement = tx
-                    .prepare_cached(
-                        "SELECT group_id_hex, content, reply_to_message_id_hex,
+                crate::app::query_rows(
+                    tx,
+                    "SELECT group_id_hex, content, reply_to_message_id_hex,
                                 created_at_ms, updated_at_ms
                          FROM message_drafts
                          ORDER BY updated_at_ms DESC",
-                    )
-                    .storage()?;
-                statement
-                    .query_map([], |row| {
+                    [],
+                    |row| {
                         Ok(StoredMessageDraftSummary {
                             group_id_hex: row.get(0)?,
                             content: row.get(1)?,
@@ -194,10 +192,8 @@ impl SqliteAppStorage {
                             created_at_ms: row.get(3)?,
                             updated_at_ms: row.get(4)?,
                         })
-                    })
-                    .storage()?
-                    .collect::<Result<Vec<_>, _>>()
-                    .storage()?
+                    },
+                )?
             };
 
             for draft in &mut drafts {
@@ -394,18 +390,13 @@ pub(crate) fn draft_attachment_ids_tx(
     group_id_hex: &str,
 ) -> StorageResult<Vec<String>> {
     let group_id_hex = canonical_group_id_hex(group_id_hex);
-    let mut statement = conn
-        .prepare_cached(
-            "SELECT attachment_id FROM message_draft_attachments
+    crate::app::query_rows(
+        conn,
+        "SELECT attachment_id FROM message_draft_attachments
              WHERE group_id_hex = ?1 ORDER BY position",
-        )
-        .storage()?;
-    let ids = statement
-        .query_map(params![group_id_hex.as_ref()], |row| row.get(0))
-        .storage()?
-        .collect::<Result<_, _>>()
-        .storage()?;
-    Ok(ids)
+        params![group_id_hex.as_ref()],
+        |row| row.get(0),
+    )
 }
 
 /// A stored attachment row. A file-backed one holds no inline bytes.
@@ -432,15 +423,6 @@ fn sync_message_draft_attachments(
     incoming: &[DraftAttachmentInput<'_>],
 ) -> StorageResult<()> {
     let existing = load_existing_attachments(tx, group_id_hex)?;
-    if existing.len() == incoming.len()
-        && existing
-            .iter()
-            .zip(incoming)
-            .all(|(stored, replacement)| stored.kept_by(replacement))
-    {
-        return Ok(());
-    }
-
     let same_id_order = existing.len() == incoming.len()
         && existing
             .iter()
@@ -448,10 +430,10 @@ fn sync_message_draft_attachments(
             .all(|(stored, replacement)| stored.attachment.id == replacement.id());
     if same_id_order {
         for (stored, replacement) in existing.iter().zip(incoming) {
-            if let Some(replacement) = replacement.inline()
-                && !stored.kept_by(&DraftAttachmentInput::Inline(replacement))
+            if let Some(inline) = replacement.inline()
+                && !stored.kept_by(replacement)
             {
-                update_message_draft_attachment(tx, group_id_hex, None, replacement)?;
+                write_attachment(tx, group_id_hex, inline, AttachmentWrite::Update(None))?;
             }
         }
         return Ok(());
@@ -496,10 +478,15 @@ fn sync_message_draft_attachments(
                 .storage()?;
             }
             (Some(_), Some(replacement)) => {
-                update_message_draft_attachment(tx, group_id_hex, Some(position), replacement)?;
+                write_attachment(
+                    tx,
+                    group_id_hex,
+                    replacement,
+                    AttachmentWrite::Update(Some(position)),
+                )?;
             }
             (None, Some(new)) => {
-                insert_message_draft_attachment(tx, group_id_hex, position, new)?;
+                write_attachment(tx, group_id_hex, new, AttachmentWrite::Insert(position))?;
             }
             // Callers check retained ids against the draft first.
             (_, None) => {
@@ -523,85 +510,57 @@ fn sync_message_draft_attachments(
     Ok(())
 }
 
-fn insert_message_draft_attachment(
+enum AttachmentWrite {
+    Insert(i64),
+    Update(Option<i64>),
+}
+
+fn write_attachment(
     tx: &Connection,
     group_id_hex: &str,
-    position: i64,
     attachment: &StoredMessageDraftAttachment,
+    write: AttachmentWrite,
 ) -> StorageResult<()> {
     let waveform_samples = encoded_waveform_samples(attachment)?;
-    tx.execute_cached(
-        "INSERT INTO message_draft_attachments (
+    let fields = params![
+        attachment.file_name,
+        attachment.media_type,
+        attachment.plaintext,
+        attachment.dim,
+        attachment.thumbhash,
+        attachment.duration_seconds,
+        waveform_samples,
+    ];
+    let run = |sql: &str, key: &[&dyn rusqlite::ToSql]| {
+        tx.execute_cached(sql, rusqlite::params_from_iter(key.iter().chain(fields)))
+    };
+    match write {
+        AttachmentWrite::Insert(position) => run(
+            "INSERT INTO message_draft_attachments (
             group_id_hex, position, attachment_id, file_name, media_type,
             plaintext, dim, thumbhash, duration_seconds, waveform_samples_json
          )
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            group_id_hex,
-            position,
-            attachment.id,
-            attachment.file_name,
-            attachment.media_type,
-            attachment.plaintext,
-            attachment.dim,
-            attachment.thumbhash,
-            attachment.duration_seconds,
-            waveform_samples,
-        ],
-    )
-    .storage()?;
-    Ok(())
-}
-
-fn update_message_draft_attachment(
-    tx: &Connection,
-    group_id_hex: &str,
-    position: Option<i64>,
-    attachment: &StoredMessageDraftAttachment,
-) -> StorageResult<()> {
-    let waveform_samples = encoded_waveform_samples(attachment)?;
-    if let Some(position) = position {
-        tx.execute_cached(
+            params![group_id_hex, position, attachment.id],
+        ),
+        AttachmentWrite::Update(Some(position)) => run(
             "UPDATE message_draft_attachments
              SET position = ?3, file_name = ?4, media_type = ?5, plaintext = ?6,
                  dim = ?7, thumbhash = ?8, duration_seconds = ?9,
                  waveform_samples_json = ?10, file_id = NULL
              WHERE group_id_hex = ?1 AND attachment_id = ?2",
-            params![
-                group_id_hex,
-                attachment.id,
-                position,
-                attachment.file_name,
-                attachment.media_type,
-                attachment.plaintext,
-                attachment.dim,
-                attachment.thumbhash,
-                attachment.duration_seconds,
-                waveform_samples,
-            ],
-        )
-        .storage()?;
-    } else {
-        tx.execute_cached(
+            params![group_id_hex, attachment.id, position],
+        ),
+        AttachmentWrite::Update(None) => run(
             "UPDATE message_draft_attachments
              SET file_name = ?3, media_type = ?4, plaintext = ?5, dim = ?6,
                  thumbhash = ?7, duration_seconds = ?8, waveform_samples_json = ?9,
                  file_id = NULL
              WHERE group_id_hex = ?1 AND attachment_id = ?2",
-            params![
-                group_id_hex,
-                attachment.id,
-                attachment.file_name,
-                attachment.media_type,
-                attachment.plaintext,
-                attachment.dim,
-                attachment.thumbhash,
-                attachment.duration_seconds,
-                waveform_samples,
-            ],
-        )
-        .storage()?;
+            params![group_id_hex, attachment.id],
+        ),
     }
+    .storage()?;
     Ok(())
 }
 
@@ -636,17 +595,17 @@ fn load_existing_attachments(
         .storage()?;
     let rows = statement
         .query_map(params![group_id_hex], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Vec<u8>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<f64>>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, bool>(8)?,
-            ))
+            <(
+                String,
+                String,
+                String,
+                Vec<u8>,
+                Option<String>,
+                Option<String>,
+                Option<f64>,
+                String,
+                bool,
+            )>::try_from(row)
         })
         .storage()?;
     let mut attachments = Vec::new();
@@ -754,6 +713,20 @@ mod tests {
         }
     }
 
+    fn save_projection(app: &SqliteAppStorage, groups: Vec<StoredAccountGroup>) {
+        app.save_account_projection_state(
+            &StoredAccountState {
+                label: "alice".to_owned(),
+                seen_events: vec![],
+                last_transport_timestamp: None,
+                groups,
+            },
+            100,
+            MAX_FUTURE_SKEW_SECS,
+        )
+        .unwrap();
+    }
+
     /// mdk#4181: a caller resolves a chat's head, a `ReInit` stitch commits,
     /// then the caller's draft call still names the predecessor. Each call
     /// resolves the head inside its own transaction, so it reaches the
@@ -803,17 +776,7 @@ mod tests {
         let storage = SqliteAccountStorage::in_memory().unwrap();
         let app = storage.app_storage();
         let group_id_hex = "11".repeat(16);
-        app.save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                seen_events: vec![],
-                last_transport_timestamp: None,
-                groups: vec![group(&group_id_hex)],
-            },
-            100,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+        save_projection(&app, vec![group(&group_id_hex)]);
 
         let attachment = StoredMessageDraftAttachment {
             id: "attachment-1".to_owned(),
@@ -886,17 +849,7 @@ mod tests {
             std::slice::from_ref(&attachment),
         )
         .unwrap();
-        app.save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                seen_events: vec![],
-                last_transport_timestamp: None,
-                groups: vec![],
-            },
-            100,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+        save_projection(&app, vec![]);
         let protected = app.message_draft(&group_id_hex).unwrap().unwrap();
         assert_eq!(protected.content, "protected");
         assert_eq!(protected.media_attachments, vec![attachment]);
@@ -910,17 +863,7 @@ mod tests {
         );
 
         app.delete_message_draft(&group_id_hex).unwrap();
-        app.save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                seen_events: vec![],
-                last_transport_timestamp: None,
-                groups: vec![],
-            },
-            100,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+        save_projection(&app, vec![]);
         assert!(
             app.load_account_projection_state("alice", 100)
                 .unwrap()
@@ -983,17 +926,7 @@ mod tests {
         let writer = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         let app = reader.app_storage();
         let group_id_hex = "66".repeat(16);
-        app.save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                seen_events: vec![],
-                last_transport_timestamp: None,
-                groups: vec![group(&group_id_hex)],
-            },
-            100,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+        save_projection(&app, vec![group(&group_id_hex)]);
         let recording = |file_name: &str, plaintext: Vec<u8>| StoredMessageDraftAttachment {
             id: "voice".to_owned(),
             file_name: file_name.to_owned(),
@@ -1059,37 +992,19 @@ mod tests {
         let storage = SqliteAccountStorage::in_memory().unwrap();
         let app = storage.app_storage();
         let group_id_hex = "22".repeat(16);
-        app.save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                seen_events: vec![],
-                last_transport_timestamp: None,
-                groups: vec![group(&group_id_hex)],
-            },
-            100,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
-        let first = StoredMessageDraftAttachment {
-            id: "first".to_owned(),
-            file_name: "first.txt".to_owned(),
+        save_projection(&app, vec![group(&group_id_hex)]);
+        let text = |id: &str, byte| StoredMessageDraftAttachment {
+            id: id.to_owned(),
+            file_name: format!("{id}.txt"),
             media_type: "text/plain".to_owned(),
-            plaintext: vec![1],
+            plaintext: vec![byte],
             dim: None,
             thumbhash: None,
             duration_seconds: None,
             waveform_samples: vec![],
         };
-        let second = StoredMessageDraftAttachment {
-            id: "second".to_owned(),
-            file_name: "second.txt".to_owned(),
-            media_type: "text/plain".to_owned(),
-            plaintext: vec![2],
-            dim: None,
-            thumbhash: None,
-            duration_seconds: None,
-            waveform_samples: vec![],
-        };
+        let first = text("first", 1);
+        let second = text("second", 2);
         app.save_message_draft(
             &group_id_hex,
             "draft",
@@ -1177,18 +1092,7 @@ mod tests {
         let db = SharedDatabase::new();
         let storage = db.open().app_storage();
         let group_id_hex = "55".repeat(16);
-        storage
-            .save_account_projection_state(
-                &StoredAccountState {
-                    label: "alice".to_owned(),
-                    seen_events: vec![],
-                    last_transport_timestamp: None,
-                    groups: vec![group(&group_id_hex)],
-                },
-                100,
-                MAX_FUTURE_SKEW_SECS,
-            )
-            .unwrap();
+        save_projection(&storage, vec![group(&group_id_hex)]);
 
         let held = db.hold_write_lock(Release::AfterAFailedAttempt, |_| {});
         let saved = storage
@@ -1210,18 +1114,7 @@ mod tests {
     fn saving_draft_rejects_non_finite_waveform_samples_before_writing() {
         let storage = SqliteAccountStorage::in_memory().unwrap().app_storage();
         let group_id_hex = "44".repeat(16);
-        storage
-            .save_account_projection_state(
-                &StoredAccountState {
-                    label: "alice".to_owned(),
-                    seen_events: vec![],
-                    last_transport_timestamp: None,
-                    groups: vec![group(&group_id_hex)],
-                },
-                100,
-                MAX_FUTURE_SKEW_SECS,
-            )
-            .unwrap();
+        save_projection(&storage, vec![group(&group_id_hex)]);
         let attachment = StoredMessageDraftAttachment {
             id: "voice".to_owned(),
             file_name: "voice.m4a".to_owned(),

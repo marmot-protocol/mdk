@@ -23,11 +23,7 @@ pub(crate) const BYTE_FLAGS: [u8; 256] = {
     while i < 256 {
         let b = i as u8;
         let mut f = 0u8;
-        if (b >= b'!' && b <= b'/')
-            || (b >= b':' && b <= b'@')
-            || (b >= b'[' && b <= b'`')
-            || (b >= b'{' && b <= b'~')
-        {
+        if b.is_ascii_punctuation() {
             f |= F_ASCII_PUNCT;
         }
         let is_alpha = b.is_ascii_alphabetic();
@@ -221,57 +217,42 @@ pub(crate) fn trim_ascii_ws(s: &str) -> &str {
     &s[lo..hi]
 }
 
-#[inline(always)]
-pub(crate) fn is_control_char(c: char) -> bool {
-    let code = c as u32;
-    code <= 0x1f || (0x7f..=0x9f).contains(&code)
+#[inline]
+pub(crate) fn fast_trim(s: &str) -> (&str, usize) {
+    let b = s.as_bytes();
+    let mut lo = 0;
+    let mut hi = b.len();
+    while lo < hi && is_inline_ws(b[lo]) {
+        lo += 1;
+    }
+    while hi > lo && is_inline_ws(b[hi - 1]) {
+        hi -= 1;
+    }
+    if lo < hi && (!b[lo].is_ascii() || !b[hi - 1].is_ascii()) {
+        let rest = s[lo..hi].trim_start();
+        return (rest.trim_end(), hi - rest.len());
+    }
+    (&s[lo..hi], lo)
 }
 
-/// Normalize a CommonMark reference label (Unicode lowercase + collapse ASCII
-/// whitespace ` `, `\t`, `\n` + trim). Fast path avoids intermediate allocations
-/// for ASCII labels.
-pub(crate) fn normalize_label(label: &str) -> String {
-    let bytes = label.as_bytes();
-    if bytes.is_ascii() {
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut prev_ws = true;
-        for &b in bytes {
-            if b == b' ' || b == b'\t' || b == b'\n' {
-                if !prev_ws {
-                    out.push(b' ');
-                    prev_ws = true;
-                }
-            } else {
-                out.push(b.to_ascii_lowercase());
-                prev_ws = false;
-            }
-        }
-        if out.last() == Some(&b' ') {
-            out.pop();
-        }
-        // SAFETY: `bytes` is ASCII and every pushed byte is ASCII.
-        return String::from_utf8(out).unwrap_or_default();
-    }
+#[inline(always)]
+pub(crate) fn is_control_char(c: char) -> bool {
+    c.is_control()
+}
 
-    let mut out = String::with_capacity(label.len());
-    let mut prev_ws = true;
-    for ch in label.chars() {
-        if matches!(ch, ' ' | '\t' | '\n') {
-            if !prev_ws {
-                out.push(' ');
-                prev_ws = true;
-            }
+/// Lowercase the label and collapse runs of spaces, tabs, and newlines.
+fn normalized_ascii(bytes: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    let mut space = true;
+    bytes.iter().filter_map(move |&b| {
+        if matches!(b, b' ' | b'\t' | b'\n') {
+            let emit = !space;
+            space = true;
+            emit.then_some(b' ')
         } else {
-            for lc in ch.to_lowercase() {
-                out.push(lc);
-            }
-            prev_ws = false;
+            space = false;
+            Some(b.to_ascii_lowercase())
         }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
+    })
 }
 
 /// Normalize a CommonMark reference label and pass it to `f` without heap
@@ -279,29 +260,33 @@ pub(crate) fn normalize_label(label: &str) -> String {
 #[inline]
 pub(crate) fn with_normalized_label<R>(label: &str, f: impl FnOnce(&str) -> R) -> R {
     let bytes = label.as_bytes();
-    if bytes.len() <= 64 && bytes.is_ascii() {
-        let mut buf = [0u8; 64];
-        let mut len = 0usize;
-        let mut prev_ws = true;
-        for &b in bytes {
-            if b == b' ' || b == b'\t' || b == b'\n' {
-                if !prev_ws {
-                    buf[len] = b' ';
-                    len += 1;
-                    prev_ws = true;
-                }
-            } else {
-                buf[len] = b.to_ascii_lowercase();
+    if bytes.is_ascii() {
+        let mut buf = [0; 64];
+        let mut owned;
+        let normalized = if bytes.len() <= buf.len() {
+            let mut len = 0;
+            for b in normalized_ascii(bytes) {
+                buf[len] = b;
                 len += 1;
-                prev_ws = false;
             }
-        }
-        if len > 0 && buf[len - 1] == b' ' {
-            len -= 1;
-        }
-        let s = std::str::from_utf8(&buf[..len]).unwrap_or("");
-        return f(s);
+            &buf[..len]
+        } else {
+            owned = Vec::with_capacity(bytes.len());
+            owned.extend(normalized_ascii(bytes));
+            owned.as_slice()
+        };
+        let normalized = normalized.strip_suffix(b" ").unwrap_or(normalized);
+        return f(std::str::from_utf8(normalized).unwrap_or(""));
     }
-    let owned = normalize_label(label);
-    f(&owned)
+    let mut out = String::with_capacity(label.len());
+    for word in label
+        .split([' ', '\t', '\n'])
+        .filter(|word| !word.is_empty())
+    {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.extend(word.chars().flat_map(char::to_lowercase));
+    }
+    f(&out)
 }

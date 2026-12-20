@@ -20,7 +20,7 @@ use cgka_traits::maintenance::MonotonicClock as _;
 use cgka_traits::message::{MessageRecord, MessageState, StoredMessagePayload};
 use cgka_traits::storage::{
     AccountDeviceSignerStorage, GroupStorage, MessageStorage, OutboundIntentStorage,
-    StorageProvider,
+    QueuedOutboundIntent, StorageProvider,
 };
 use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage};
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
@@ -40,8 +40,45 @@ fn member_id(seed: &[u8]) -> MemberId {
     MemberId::new(signing_key(seed).verifying_key().to_bytes().to_vec())
 }
 
-fn transport_message(payload: &[u8], envelope: TransportEnvelope) -> TransportMessage {
-    carried("candidate-branch-peel-test", payload, envelope)
+fn group_message(group_id: &GroupId, payload: &[u8]) -> TransportMessage {
+    carried(
+        "candidate-branch-peel-test",
+        payload,
+        TransportEnvelope::GroupMessage {
+            transport_group_id: group_id.as_slice().to_vec(),
+        },
+    )
+}
+
+fn client_builder(
+    seed: &[u8],
+    storage: SqliteAccountStorage,
+) -> EngineBuilder<SqliteAccountStorage> {
+    let key = signing_key(seed);
+    EngineBuilder::new(storage)
+        .identity(key.verifying_key().to_bytes().to_vec())
+        .account_identity_proof_signer(Arc::new(SeedProofSigner(key)))
+        .peeler(Box::new(PassthroughPeeler))
+}
+
+fn load_group(storage: &SqliteAccountStorage, group_id: &GroupId) -> MlsGroup {
+    let id = openmls::group::GroupId::from_slice(group_id.as_slice());
+    MlsGroup::load(storage.mls_storage(), &id)
+        .expect("load MLS group")
+        .expect("stored group")
+}
+
+fn device_signer(storage: &SqliteAccountStorage, sender: &MemberId) -> SignatureKeyPair {
+    let binding = storage
+        .account_device_signer(sender)
+        .expect("load signer binding")
+        .expect("signer binding exists");
+    SignatureKeyPair::read(
+        storage.mls_storage(),
+        &binding.mls_signature_public_key,
+        DEFAULT_CIPHERSUITE.signature_algorithm(),
+    )
+    .expect("MLS signer exists")
 }
 
 fn build_client(seed: &[u8]) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
@@ -53,11 +90,8 @@ fn build_client_with_storage(
     seed: &[u8],
     storage: SqliteAccountStorage,
 ) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
+    client_builder(seed, storage)
         .legacy_compatibility_profile()
-        .identity(member_id(seed).as_slice().to_vec())
-        .account_identity_proof_signer(Arc::new(SeedProofSigner(signing_key(seed))))
-        .peeler(Box::new(PassthroughPeeler))
         .build()
         .unwrap()
 }
@@ -66,10 +100,10 @@ fn group_with(
     creator: &mut Engine<SqliteAccountStorage>,
     joiners: &mut [&mut Engine<SqliteAccountStorage>],
 ) -> GroupId {
-    let mut key_packages = Vec::new();
-    for joiner in joiners.iter_mut() {
-        key_packages.push(joiner.fresh_key_package().unwrap());
-    }
+    let key_packages = joiners
+        .iter_mut()
+        .map(|joiner| joiner.fresh_key_package().unwrap())
+        .collect();
     let (group_id, created) = creator
         .create_group(CreateGroupRequest {
             name: "candidate branch peel".into(),
@@ -161,22 +195,8 @@ fn genuine_non_protocol_bodies_keep_their_projection_choices() {
     let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
-    let group = MlsGroup::load(
-        provider.storage(),
-        &openmls::group::GroupId::from_slice(group_id.as_slice()),
-    )
-    .unwrap()
-    .unwrap();
-    let binding = storage
-        .account_device_signer(&alice.self_id())
-        .unwrap()
-        .unwrap();
-    let signer = SignatureKeyPair::read(
-        storage.mls_storage(),
-        &binding.mls_signature_public_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .unwrap();
+    let group = load_group(&storage, &group_id);
+    let signer = device_signer(&storage, &alice.self_id());
     let group_info = group
         .export_group_info(provider.crypto(), &signer, false)
         .unwrap()
@@ -206,12 +226,7 @@ fn observer_self_update_proposal(
     let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
-    let mut group = MlsGroup::load(
-        provider.storage(),
-        &openmls::group::GroupId::from_slice(group_id.as_slice()),
-    )
-    .unwrap()
-    .unwrap();
+    let mut group = load_group(storage, group_id);
     let credential = openmls::prelude::BasicCredential::try_from(
         group.own_leaf_node().unwrap().credential().clone(),
     )
@@ -223,13 +238,7 @@ fn observer_self_update_proposal(
             .iter()
             .any(|admin| admin.as_slice() == sender.as_slice())
     );
-    let binding = storage.account_device_signer(&sender).unwrap().unwrap();
-    let signer = SignatureKeyPair::read(
-        storage.mls_storage(),
-        &binding.mls_signature_public_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .unwrap();
+    let signer = device_signer(storage, &sender);
     // Restore group-scoped proposal/own-leaf state after authoring genuine bytes.
     // The unreferenced global leaf key is not part of the probe's inputs.
     let before = storage.group_replay_state_fingerprint(group_id).unwrap();
@@ -258,12 +267,7 @@ fn observer_self_update_proposal(
         storage.group_replay_state_fingerprint(group_id).unwrap(),
         before
     );
-    transport_message(
-        &proposal,
-        TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    )
+    group_message(group_id, &proposal)
 }
 
 /// Probe a path of `commits` with `pending_proposals` spliced in by epoch.
@@ -388,31 +392,14 @@ fn strict_cutover_legacy_add_proposal_rejected_in_direct_replay() {
     let crypto = new_crypto();
     let alice_provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, alice_storage.mls_storage());
-    let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
-    let mut alice_mls = MlsGroup::load(alice_provider.storage(), &mls_gid)
-        .unwrap()
-        .unwrap();
-    let binding = alice_storage
-        .account_device_signer(&alice.self_id())
-        .unwrap()
-        .unwrap();
-    let signer = SignatureKeyPair::read(
-        alice_storage.mls_storage(),
-        &binding.mls_signature_public_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .unwrap();
+    let mut alice_mls = load_group(&alice_storage, &group_id);
+    let signer = device_signer(&alice_storage, &alice.self_id());
     let kp_in = alice.parse_key_package(&carol_kp).unwrap();
     let (proposal, _) = alice_mls
         .propose_add_member(&alice_provider, &signer, &kp_in)
         .unwrap();
     let payload = proposal.tls_serialize_detached().unwrap();
-    let msg = transport_message(
-        &payload,
-        TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    );
+    let msg = group_message(&group_id, &payload);
     let msg_hex = hex::encode(msg.id.as_slice());
 
     let result = super::replay_openmls_messages_prevalidated_output(
@@ -459,20 +446,8 @@ fn rival_commit_inner(
     let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
-    let mls_group_id = openmls::group::GroupId::from_slice(group_id.as_slice());
-    let mut mls_group = MlsGroup::load(provider.storage(), &mls_group_id)
-        .expect("load rival MLS group")
-        .expect("rival has group state");
-    let binding = storage
-        .account_device_signer(sender)
-        .expect("load signer binding")
-        .expect("signer binding exists");
-    let signer = SignatureKeyPair::read(
-        storage.mls_storage(),
-        &binding.mls_signature_public_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .expect("MLS signer exists");
+    let mut mls_group = load_group(storage, group_id);
+    let signer = device_signer(storage, sender);
 
     let bundle = mls_group
         .commit_builder()
@@ -497,12 +472,7 @@ fn rival_commit_inner(
             .expect("clear the rival's pending commit");
     }
 
-    transport_message(
-        &bytes,
-        TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    )
+    group_message(group_id, &bytes)
 }
 
 /// Apply a commit to a device's stored state, putting it on that branch.
@@ -512,10 +482,7 @@ fn adopt_branch(storage: &SqliteAccountStorage, group_id: &GroupId, commit: &Tra
     let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
-    let mls_group_id = openmls::group::GroupId::from_slice(group_id.as_slice());
-    let mut mls_group = MlsGroup::load(provider.storage(), &mls_group_id)
-        .expect("load adopting MLS group")
-        .expect("adopter has group state");
+    let mut mls_group = load_group(storage, group_id);
     let message = MlsMessageIn::tls_deserialize_exact(commit.payload.as_slice())
         .expect("adopted commit deserializes")
         .try_into_protocol_message()
@@ -556,6 +523,50 @@ fn admit_rival(
             deferred_peel: None,
         })
         .unwrap();
+}
+
+fn admit_messages(
+    storage: &SqliteAccountStorage,
+    group_id: &GroupId,
+    messages: &[TransportMessage],
+) {
+    for message in messages {
+        let epoch = super::project_mls_message(&message.payload)
+            .unwrap()
+            .source_epoch
+            .unwrap();
+        admit_rival(storage, group_id, message, epoch);
+    }
+}
+
+fn graph_inputs(
+    storage: &SqliteAccountStorage,
+    group_id: &GroupId,
+    anchor: u64,
+) -> super::StoredOpenMlsGraphInputs {
+    super::seed_stored_openmls_graph_inputs(
+        storage,
+        &crate::snapshot_guard::Rewinds::default(),
+        group_id,
+        anchor,
+        None,
+    )
+    .unwrap()
+}
+
+fn retained_intent(group_id: &GroupId, id: &[u8]) -> QueuedOutboundIntent {
+    QueuedOutboundIntent {
+        id: MessageId::new(id.to_vec()),
+        group_id: group_id.clone(),
+        intent: SendIntent::AppMessage {
+            expected_epoch: None,
+            only_to_members: None,
+            group_id: group_id.clone(),
+            payload: b"retained".to_vec(),
+        },
+        created_at_ms: 1,
+        reissue_attempts: 0,
+    }
 }
 
 /// Survey the observer's graph exactly as the deferred-peel sweep does,
@@ -626,12 +637,7 @@ fn replay_state(
     storage: &SqliteAccountStorage,
     group_id: &GroupId,
 ) -> (Vec<u8>, String, Vec<String>) {
-    let mls = MlsGroup::load(
-        storage.mls_storage(),
-        &openmls::group::GroupId::from_slice(group_id.as_slice()),
-    )
-    .unwrap()
-    .unwrap();
+    let mls = load_group(storage, group_id);
     (
         serde_json::to_vec(&storage.get_group(group_id).unwrap()).unwrap(),
         super::own_commit_post_merge_epoch_authenticator(&mls),
@@ -639,27 +645,18 @@ fn replay_state(
     )
 }
 
-fn encrypted_replay_fixture(
-    size: usize,
-) -> (
+type ReplayFixture = (
     tempfile::TempDir,
     SqliteAccountStorage,
     GroupId,
     Vec<TransportMessage>,
-) {
+);
+
+fn encrypted_replay_fixture(size: usize) -> ReplayFixture {
     encrypted_replay_graph_fixture(size, 3, 1)
 }
 
-fn encrypted_replay_graph_fixture(
-    size: usize,
-    width: usize,
-    depth: usize,
-) -> (
-    tempfile::TempDir,
-    SqliteAccountStorage,
-    GroupId,
-    Vec<TransportMessage>,
-) {
+fn encrypted_replay_graph_fixture(size: usize, width: usize, depth: usize) -> ReplayFixture {
     encrypted_replay_graph_fixture_with_apps(size, width, depth, false)
 }
 
@@ -668,26 +665,14 @@ fn encrypted_replay_graph_fixture_with_apps(
     width: usize,
     depth: usize,
     with_apps: bool,
-) -> (
-    tempfile::TempDir,
-    SqliteAccountStorage,
-    GroupId,
-    Vec<TransportMessage>,
-) {
+) -> ReplayFixture {
     let root = tempfile::tempdir().unwrap();
     let storage = SqliteAccountStorage::open_encrypted(
         root.path().join("observer.sqlite3"),
         &storage_sqlite::SqlCipherKey::raw([0x73; 32]),
     )
     .unwrap();
-    let build = |seed: &[u8], store: SqliteAccountStorage| {
-        EngineBuilder::new(store)
-            .identity(member_id(seed).as_slice().to_vec())
-            .account_identity_proof_signer(Arc::new(SeedProofSigner(signing_key(seed))))
-            .peeler(Box::new(PassthroughPeeler))
-            .build()
-            .unwrap()
-    };
+    let build = |seed: &[u8], store| client_builder(seed, store).build().unwrap();
     let alice_store = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut alice = build(b"transaction-alice", alice_store.clone());
     let mut joiners = vec![build(b"transaction-observer", storage.clone())];
@@ -697,10 +682,10 @@ fn encrypted_replay_graph_fixture_with_apps(
             SqliteAccountStorage::in_memory_for_test().unwrap(),
         ));
     }
-    let mut packages = Vec::new();
-    for joiner in &mut joiners {
-        packages.push(joiner.fresh_key_package().unwrap());
-    }
+    let packages = joiners
+        .iter_mut()
+        .map(|joiner| joiner.fresh_key_package().unwrap())
+        .collect();
     let (group_id, created) = alice
         .create_group(CreateGroupRequest {
             name: "replay transaction".into(),
@@ -741,42 +726,15 @@ fn encrypted_replay_graph_fixture_with_apps(
                 &crypto,
                 alice_store.mls_storage(),
             );
-            let mut mls = MlsGroup::load(
-                provider.storage(),
-                &openmls::group::GroupId::from_slice(group_id.as_slice()),
-            )
-            .unwrap()
-            .unwrap();
-            let binding = alice_store
-                .account_device_signer(&alice.self_id())
-                .unwrap()
-                .unwrap();
-            let signer = SignatureKeyPair::read(
-                alice_store.mls_storage(),
-                &binding.mls_signature_public_key,
-                DEFAULT_CIPHERSUITE.signature_algorithm(),
-            )
-            .unwrap();
-            let payload = cgka_traits::app_event::MarmotAppEvent::new(
-                hex::encode(alice.self_id().as_slice()),
-                1_700_000_000,
-                cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
-                vec![],
-                "branch witness",
-            )
-            .encode()
-            .unwrap();
+            let mut mls = load_group(&alice_store, &group_id);
+            let signer = device_signer(&alice_store, &alice.self_id());
+            let payload = chat_payload(hex::encode(alice.self_id().as_slice()), "branch witness");
             let message = mls
                 .create_message(&provider, &signer, &payload)
                 .unwrap()
                 .tls_serialize_detached()
                 .unwrap();
-            messages.push(transport_message(
-                &message,
-                TransportEnvelope::GroupMessage {
-                    transport_group_id: group_id.as_slice().to_vec(),
-                },
-            ));
+            messages.push(group_message(&group_id, &message));
         }
         guard.commit().unwrap();
     }
@@ -786,26 +744,9 @@ fn encrypted_replay_graph_fixture_with_apps(
 #[test]
 fn resumable_search_matches_original_bfs_without_repeating_probes() {
     let (_root, storage, group_id, messages) = encrypted_replay_graph_fixture(10, 4, 3);
-    for message in &messages {
-        admit_rival(
-            &storage,
-            &group_id,
-            message,
-            super::project_mls_message(&message.payload)
-                .unwrap()
-                .source_epoch
-                .unwrap(),
-        );
-    }
+    admit_messages(&storage, &group_id, &messages);
     let before = replay_state(&storage, &group_id);
-    let inputs = super::seed_stored_openmls_graph_inputs(
-        &storage,
-        &crate::snapshot_guard::Rewinds::default(),
-        &group_id,
-        0,
-        None,
-    )
-    .unwrap();
+    let inputs = graph_inputs(&storage, &group_id, 0);
     let mut reference_budget = super::ReplayBudget::for_pass(messages.len(), 64);
     let reference = super::build_stored_openmls_candidate_paths_reference(
         &storage,
@@ -866,55 +807,36 @@ fn reconstruction_state(epoch: u64) -> super::CanonicalizationState {
     }
 }
 
+fn select_at(
+    storage: &SqliteAccountStorage,
+    group_id: &GroupId,
+    epoch: u64,
+) -> super::CanonicalizationResult {
+    super::canonicalize_stored_openmls_messages(
+        storage,
+        group_id,
+        reconstruction_state(epoch),
+        vec![],
+        super::CanonicalizationPolicy::default(),
+        100_000,
+    )
+    .unwrap()
+}
+
 #[test]
 fn resumable_selection_and_peeling_restore_historical_state_and_match_complete_results() {
-    use cgka_traits::storage::OutboundIntentStorage;
     let (_root, storage, group_id, messages) =
         encrypted_replay_graph_fixture_with_apps(10, 4, 3, true);
     // Our own confirmed update forces checkpoint-based reconstruction as
     // well as a retained-anchor rewind on every slice.
-    let mut observer = EngineBuilder::new(storage.clone())
-        .identity(member_id(b"transaction-observer").as_slice().to_vec())
-        .account_identity_proof_signer(Arc::new(SeedProofSigner(signing_key(
-            b"transaction-observer",
-        ))))
-        .peeler(Box::new(PassthroughPeeler))
+    let mut observer = client_builder(b"transaction-observer", storage.clone())
         .build()
         .unwrap();
     observer.hydrate_all_stored_groups().unwrap();
-    let SendResult::GroupEvolution { pending, .. } = observer
-        .send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("own update")
-    };
-    observer.confirm_published(pending).unwrap();
-    for message in &messages {
-        admit_rival(
-            &storage,
-            &group_id,
-            message,
-            super::project_mls_message(&message.payload)
-                .unwrap()
-                .source_epoch
-                .unwrap(),
-        );
-    }
+    confirmed_update(&mut observer, &group_id);
+    admit_messages(&storage, &group_id, &messages);
     storage
-        .put_queued_outbound_intent(&cgka_traits::storage::QueuedOutboundIntent {
-            id: MessageId::new(b"slice-retained-intent".to_vec()),
-            group_id: group_id.clone(),
-            intent: SendIntent::AppMessage {
-                expected_epoch: None,
-                only_to_members: None,
-                group_id: group_id.clone(),
-                payload: b"retained".to_vec(),
-            },
-            created_at_ms: 1,
-            reissue_attempts: 0,
-        })
+        .put_queued_outbound_intent(&retained_intent(&group_id, b"slice-retained-intent"))
         .unwrap();
     let queued = storage.list_queued_outbound_intents(&group_id).unwrap();
     let before = replay_state(&storage, &group_id);
@@ -1023,27 +945,14 @@ fn resumable_public_background_advance_retains_progress_until_complete() {
     )
     .unwrap();
     let clock = crate::ManualConvergenceClock::new(1_000_000, 1_800_000_000_000);
-    let mut engine = EngineBuilder::new(storage.clone())
-        .identity(member_id(b"transaction-observer").as_slice().to_vec())
-        .account_identity_proof_signer(Arc::new(SeedProofSigner(signing_key(
-            b"transaction-observer",
-        ))))
-        .peeler(Box::new(PassthroughPeeler))
+    let mut engine = client_builder(b"transaction-observer", storage.clone())
         .convergence_clock(Arc::new(clock.clone()))
         .build()
         .unwrap();
     engine.hydrate_all_stored_groups().unwrap();
     engine.set_replay_slice_probe_limit_for_tests(1);
     for message in &messages {
-        admit_rival(
-            &storage,
-            &group_id,
-            message,
-            super::project_mls_message(&message.payload)
-                .unwrap()
-                .source_epoch
-                .unwrap(),
-        );
+        admit_messages(&storage, &group_id, std::slice::from_ref(message));
         let mut row = storage.get_message(&message.id).unwrap();
         row.state = MessageState::Created;
         storage.put_message(&row).unwrap();
@@ -1086,17 +995,7 @@ fn resumable_public_background_advance_retains_progress_until_complete() {
 #[test]
 fn resumable_frozen_membership_ignores_later_arrivals_and_new_pass_discards_progress() {
     let (_root, storage, group_id, messages) = encrypted_replay_graph_fixture(6, 3, 2);
-    for message in &messages[..4] {
-        admit_rival(
-            &storage,
-            &group_id,
-            message,
-            super::project_mls_message(&message.payload)
-                .unwrap()
-                .source_epoch
-                .unwrap(),
-        );
-    }
+    admit_messages(&storage, &group_id, &messages[..4]);
     let admitted = messages[..4]
         .iter()
         .map(|m| m.id.clone())
@@ -1134,17 +1033,7 @@ fn resumable_frozen_membership_ignores_later_arrivals_and_new_pass_discards_prog
     let mut slot = None;
     assert!(advance(&mut slot, 1).unwrap().is_none());
     assert_eq!(slot.as_ref().unwrap().completed_probes(), 1);
-    for message in &messages[4..] {
-        admit_rival(
-            &storage,
-            &group_id,
-            message,
-            super::project_mls_message(&message.payload)
-                .unwrap()
-                .source_epoch
-                .unwrap(),
-        );
-    }
+    admit_messages(&storage, &group_id, &messages[4..]);
     let ledger_before = storage.list_messages(&group_id, EpochId(0)).unwrap();
     assert!(advance(&mut slot, 1).unwrap().is_none());
     assert_eq!(
@@ -1175,17 +1064,7 @@ fn resumable_invalidation_restart_panic_and_cumulative_budget_preserve_state() {
         .create_group_state_snapshot(&group_id, &super::retained_anchor_snapshot_name(1))
         .unwrap();
     adopt_branch(&storage, &group_id, &messages[0]);
-    for message in &messages[..4] {
-        admit_rival(
-            &storage,
-            &group_id,
-            message,
-            super::project_mls_message(&message.payload)
-                .unwrap()
-                .source_epoch
-                .unwrap(),
-        );
-    }
+    admit_messages(&storage, &group_id, &messages[..4]);
     let state = reconstruction_state(2);
     let before = replay_state(&storage, &group_id);
     let mut slot = None;
@@ -1207,17 +1086,7 @@ fn resumable_invalidation_restart_panic_and_cumulative_budget_preserve_state() {
     assert!(advance(&mut slot, Default::default()).unwrap().is_none());
     // A new relevant branch must invalidate partial work even if the live
     // epoch and MLS mutation generation did not change.
-    for message in &messages[4..] {
-        admit_rival(
-            &storage,
-            &group_id,
-            message,
-            super::project_mls_message(&message.payload)
-                .unwrap()
-                .source_epoch
-                .unwrap(),
-        );
-    }
+    admit_messages(&storage, &group_id, &messages[4..]);
     assert!(advance(&mut slot, Default::default()).unwrap().is_none());
     assert!(replay_state(&storage, &group_id) == before);
     // Restore writes change the backend generation even when the restored
@@ -1297,22 +1166,9 @@ fn candidate_reconstruction_measurement() {
         for (width, depth) in [(10, 1), (1, 8), (8, 4)] {
             let (_root, storage, group_id, messages) =
                 encrypted_replay_graph_fixture(size, width, depth);
-            for message in &messages {
-                let epoch = super::project_mls_message(&message.payload)
-                    .unwrap()
-                    .source_epoch
-                    .unwrap();
-                admit_rival(&storage, &group_id, message, epoch);
-            }
+            admit_messages(&storage, &group_id, &messages);
             let before = replay_state(&storage, &group_id);
-            let inputs = super::seed_stored_openmls_graph_inputs(
-                &storage,
-                &crate::snapshot_guard::Rewinds::default(),
-                &group_id,
-                0,
-                None,
-            )
-            .unwrap();
+            let inputs = graph_inputs(&storage, &group_id, 0);
             let mut budget = super::ReplayBudget::for_pass(messages.len(), 64);
             let start = std::time::Instant::now();
             let result = super::build_stored_openmls_candidate_paths(
@@ -1401,25 +1257,23 @@ fn candidate_reconstruction_measurement() {
 
 #[test]
 fn replay_transaction_preserves_results_and_restores_after_error_and_panic() {
-    use cgka_traits::storage::{OutboundIntentStorage, QueuedOutboundIntent};
     let (_root, storage, group_id, rivals) = encrypted_replay_fixture(4);
     admit_rival(&storage, &group_id, &rivals[0], 1);
-    let queued = QueuedOutboundIntent {
-        id: MessageId::new(b"retained-replay-work".to_vec()),
-        group_id: group_id.clone(),
-        intent: SendIntent::AppMessage {
-            expected_epoch: None,
-            only_to_members: None,
-            group_id: group_id.clone(),
-            payload: b"retained".to_vec(),
-        },
-        created_at_ms: 1,
-        reissue_attempts: 0,
-    };
+    let queued = retained_intent(&group_id, b"retained-replay-work");
     storage.put_queued_outbound_intent(&queued).unwrap();
     let before = replay_state(&storage, &group_id);
     let ledger = storage.list_messages(&group_id, EpochId(0)).unwrap();
     let own = super::PrevalidatedOwnCommits::default();
+    let replay = |messages: &[TransportMessage]| {
+        super::replay_openmls_messages_prevalidated_output(
+            &storage,
+            &crate::snapshot_guard::Rewinds::default(),
+            &group_id,
+            messages,
+            &own,
+            ReplayProfilePolicy::default(),
+        )
+    };
     let check = || {
         assert!(
             replay_state(&storage, &group_id) == before,
@@ -1459,15 +1313,7 @@ fn replay_transaction_preserves_results_and_restores_after_error_and_panic() {
             ReplayProfilePolicy::default(),
         )
         .unwrap();
-        let changed = super::replay_openmls_messages_prevalidated_output(
-            &storage,
-            &crate::snapshot_guard::Rewinds::default(),
-            &group_id,
-            messages,
-            &own,
-            ReplayProfilePolicy::default(),
-        )
-        .unwrap();
+        let changed = replay(messages).unwrap();
         assert!(
             previous == changed,
             "transaction changed replay observations"
@@ -1480,14 +1326,7 @@ fn replay_transaction_preserves_results_and_restores_after_error_and_panic() {
     invalid.payload = vec![0xff];
     let messages = [rivals[0].clone(), invalid];
     assert!(matches!(
-        super::replay_openmls_messages_prevalidated_output(
-            &storage,
-            &crate::snapshot_guard::Rewinds::default(),
-            &group_id,
-            &messages,
-            &own,
-            ReplayProfilePolicy::default()
-        ),
+        replay(&messages),
         Err(super::OpenMlsProjectionError::Decode(_))
     ));
     check();
@@ -1495,14 +1334,7 @@ fn replay_transaction_preserves_results_and_restores_after_error_and_panic() {
     storage
         .with_transaction(|_| -> Result<(), super::OpenMlsProjectionError> {
             assert!(matches!(
-                super::replay_openmls_messages_prevalidated_output(
-                    &storage,
-                    &crate::snapshot_guard::Rewinds::default(),
-                    &group_id,
-                    &messages,
-                    &own,
-                    ReplayProfilePolicy::default()
-                ),
+                replay(&messages),
                 Err(super::OpenMlsProjectionError::Decode(_))
             ));
             check();
@@ -1511,16 +1343,7 @@ fn replay_transaction_preserves_results_and_restores_after_error_and_panic() {
         .unwrap();
     let check_caught_panic = || {
         PANIC_AFTER_REPLAY.set(true);
-        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            super::replay_openmls_messages_prevalidated_output(
-                &storage,
-                &crate::snapshot_guard::Rewinds::default(),
-                &group_id,
-                &rivals[..1],
-                &own,
-                ReplayProfilePolicy::default(),
-            )
-        }));
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay(&rivals[..1])));
         assert!(panic.is_err());
         check();
     };
@@ -1535,15 +1358,7 @@ fn replay_transaction_preserves_results_and_restores_after_error_and_panic() {
         .unwrap();
     check();
     // A fresh successful call proves transaction ownership was released.
-    super::replay_openmls_messages_prevalidated_output(
-        &storage,
-        &crate::snapshot_guard::Rewinds::default(),
-        &group_id,
-        &rivals[..1],
-        &own,
-        ReplayProfilePolicy::default(),
-    )
-    .unwrap();
+    replay(&rivals[..1]).unwrap();
     check();
 }
 
@@ -1611,6 +1426,37 @@ fn confirmed_update(
     msg
 }
 
+fn chat_payload(author: String, content: &str) -> Vec<u8> {
+    cgka_traits::app_event::MarmotAppEvent::new(
+        author,
+        1_700_000_000,
+        cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
+        vec![],
+        content,
+    )
+    .encode()
+    .unwrap()
+}
+
+fn send_application(
+    sender: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    payload: Vec<u8>,
+) -> TransportMessage {
+    let sent = sender
+        .send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            expected_epoch: None,
+            only_to_members: None,
+            payload,
+        })
+        .unwrap();
+    let SendResult::ApplicationMessage { msg, .. } = sent else {
+        panic!("expected application message, got {sent:?}");
+    };
+    msg
+}
+
 #[test]
 fn own_checkpoint_apply_parity() {
     let (mut alice, storage) = build_client(b"checkpoint-parity-alice");
@@ -1646,12 +1492,7 @@ fn own_checkpoint_apply_parity() {
     );
     alice.confirm_published(pending).unwrap();
     let (resulting_epoch, expected_authenticator) = {
-        let native = MlsGroup::load(
-            storage.mls_storage(),
-            &openmls::group::GroupId::from_slice(group_id.as_slice()),
-        )
-        .unwrap()
-        .unwrap();
+        let native = load_group(&storage, &group_id);
         (
             EpochId(native.epoch().as_u64()),
             hex::encode(native.epoch_authenticator().as_slice()),
@@ -1688,28 +1529,11 @@ fn own_checkpoint_apply_parity() {
             })
     );
     adopt_branch(&peer, &group_id, &first);
-    let payload = cgka_traits::app_event::MarmotAppEvent::new(
+    let payload = chat_payload(
         hex::encode(bob.self_id().as_slice()),
-        1_700_000_000,
-        cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
-        vec![],
         "before remote commit",
-    )
-    .encode()
-    .unwrap();
-    let SendResult::ApplicationMessage {
-        msg: application, ..
-    } = bob
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            expected_epoch: None,
-            only_to_members: None,
-            payload,
-        })
-        .unwrap()
-    else {
-        panic!("expected application")
-    };
+    );
+    let application = send_application(&mut bob, &group_id, payload);
     admit_rival(&storage, &group_id, &application, 2);
     let remote = confirmed_update(&mut bob, &group_id);
     adopt_branch(&storage, &group_id, &remote);
@@ -1726,15 +1550,7 @@ fn own_checkpoint_apply_parity() {
     let mut first_row = storage.get_message(&first.id).unwrap();
     first_row.state = MessageState::ConvergenceDeferred;
     storage.put_message(&first_row).unwrap();
-    let selected = super::canonicalize_stored_openmls_messages(
-        &storage,
-        &group_id,
-        reconstruction_state(4),
-        vec![],
-        super::CanonicalizationPolicy::default(),
-        100_000,
-    )
-    .unwrap();
+    let selected = select_at(&storage, &group_id, 4);
     assert_eq!(
         selected.accepted_commits,
         [&first, &remote, &last].map(|message| hex::encode(message.id.as_slice()))
@@ -1780,23 +1596,8 @@ fn own_checkpoint_checks_parent() {
     let sibling = rival_commit(&peer, &bob.self_id(), &group_id);
     confirmed_update(&mut alice, &group_id);
     let next = confirmed_update(&mut alice, &group_id);
-    let inputs = super::seed_stored_openmls_graph_inputs(
-        &storage,
-        &crate::snapshot_guard::Rewinds::default(),
-        &group_id,
-        source_epoch,
-        None,
-    )
-    .unwrap();
-    let mut selected = super::canonicalize_stored_openmls_messages(
-        &storage,
-        &group_id,
-        reconstruction_state(source_epoch + 2),
-        vec![],
-        super::CanonicalizationPolicy::default(),
-        100_000,
-    )
-    .unwrap();
+    let inputs = graph_inputs(&storage, &group_id, source_epoch);
+    let mut selected = select_at(&storage, &group_id, source_epoch + 2);
     // Exercise a selected suffix against a different parent at the SAME
     // epoch: matching source epoch alone cannot authorize a checkpoint.
     selected.accepted_commits = vec![hex::encode(next.id.as_slice())];
@@ -1868,29 +1669,9 @@ fn check_restored_tip(path: RestorePath, lifecycle: SenderLifecycle, capacity: O
     bob.hydrate_all_stored_groups().unwrap();
     let expected = replay_state(&peer, &group_id).1;
     let author = hex::encode(alice.self_id().as_slice());
-    let app_payload = |content: &str| {
-        cgka_traits::app_event::MarmotAppEvent::new(
-            author.clone(),
-            1_700_000_000,
-            cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
-            vec![],
-            content,
-        )
-        .encode()
-        .unwrap()
-    };
+    let app_payload = |content: &str| chat_payload(author.clone(), content);
     for content in ["before replay one", "before replay two"] {
-        let SendResult::ApplicationMessage { msg, .. } = alice
-            .send(SendIntent::AppMessage {
-                group_id: group_id.clone(),
-                expected_epoch: None,
-                only_to_members: None,
-                payload: app_payload(content),
-            })
-            .unwrap()
-        else {
-            panic!("expected application before replay")
-        };
+        let msg = send_application(&mut alice, &group_id, app_payload(content));
         assert!(matches!(
             bob.ingest(msg).unwrap(),
             cgka_traits::ingest::IngestOutcome::Processed
@@ -1910,15 +1691,7 @@ fn check_restored_tip(path: RestorePath, lifecycle: SenderLifecycle, capacity: O
     storage
         .update_message_state(&commit.id, MessageState::ConvergenceDeferred)
         .unwrap();
-    let selected = super::canonicalize_stored_openmls_messages(
-        &storage,
-        &group_id,
-        reconstruction_state(source_epoch + 1),
-        vec![],
-        super::CanonicalizationPolicy::default(),
-        100_000,
-    )
-    .unwrap();
+    let selected = select_at(&storage, &group_id, source_epoch + 1);
     assert_eq!(
         selected.accepted_commits,
         vec![hex::encode(commit.id.as_slice())]
@@ -2113,39 +1886,16 @@ fn check_restored_tip(path: RestorePath, lifecycle: SenderLifecycle, capacity: O
 
     // Ordinary traffic at the new tip must not install another replay gate or
     // force one self-update per message. Exercise both directions while live.
-    let peer_payload = cgka_traits::app_event::MarmotAppEvent::new(
+    let peer_payload = chat_payload(
         hex::encode(bob.self_id().as_slice()),
-        1_700_000_000,
-        cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
-        vec![],
         "ordinary peer traffic",
-    )
-    .encode()
-    .unwrap();
-    let SendResult::ApplicationMessage { msg, .. } = bob
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            expected_epoch: None,
-            only_to_members: None,
-            payload: peer_payload,
-        })
-        .unwrap()
-    else {
-        panic!("peer traffic must not require another rotation")
-    };
+    );
+    let msg = send_application(&mut bob, &group_id, peer_payload);
     assert!(matches!(
         alice.ingest(msg).unwrap(),
         cgka_traits::ingest::IngestOutcome::Processed
     ));
-    let unchanged = super::canonicalize_stored_openmls_messages(
-        &storage,
-        &group_id,
-        reconstruction_state(source_epoch + 2),
-        vec![],
-        super::CanonicalizationPolicy::default(),
-        100_000,
-    )
-    .unwrap();
+    let unchanged = select_at(&storage, &group_id, source_epoch + 2);
     super::apply_openmls_canonicalization_result(
         &storage,
         &group_id,
@@ -2162,17 +1912,11 @@ fn check_restored_tip(path: RestorePath, lifecycle: SenderLifecycle, capacity: O
         1,
         "already-applied own tip and ordinary traffic must not create another rotation marker"
     );
-    let SendResult::ApplicationMessage { msg, .. } = alice
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            expected_epoch: None,
-            only_to_members: None,
-            payload: app_payload("after ordinary peer traffic"),
-        })
-        .unwrap()
-    else {
-        panic!("ordinary traffic must not re-arm rotation")
-    };
+    let msg = send_application(
+        &mut alice,
+        &group_id,
+        app_payload("after ordinary peer traffic"),
+    );
     assert!(matches!(
         bob.ingest(msg).unwrap(),
         cgka_traits::ingest::IngestOutcome::Processed
@@ -2275,19 +2019,8 @@ fn own_private_checkpoint_refused() {
     let (mut bob, _) = build_client(b"checkpoint-private-bob");
     let group_id = group_with(&mut alice, &mut [&mut bob]);
     let source_epoch = storage.get_group(&group_id).unwrap().epoch.0;
-    let mut selected = super::canonicalize_stored_openmls_messages(
-        &storage,
-        &group_id,
-        reconstruction_state(source_epoch),
-        vec![],
-        super::CanonicalizationPolicy::default(),
-        100_000,
-    )
-    .unwrap();
-    let mls_id = openmls::group::GroupId::from_slice(group_id.as_slice());
-    let mut mls = MlsGroup::load(storage.mls_storage(), &mls_id)
-        .unwrap()
-        .unwrap();
+    let mut selected = select_at(&storage, &group_id, source_epoch);
+    let mut mls = load_group(&storage, &group_id);
     let config = MlsGroupJoinConfig::builder()
         .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
         .max_past_epochs(crate::DEFAULT_MAX_PAST_EPOCHS)
@@ -2308,14 +2041,7 @@ fn own_private_checkpoint_refused() {
     storage
         .update_message_state(&message.id, MessageState::ConvergenceDeferred)
         .unwrap();
-    let inputs = super::seed_stored_openmls_graph_inputs(
-        &storage,
-        &crate::snapshot_guard::Rewinds::default(),
-        &group_id,
-        source_epoch,
-        None,
-    )
-    .unwrap();
+    let inputs = graph_inputs(&storage, &group_id, source_epoch);
     selected.accepted_commits = vec![hex::encode(message.id.as_slice())];
     selected.selected_tip = Some(source_epoch + 1);
     selected.selected_fork_epoch = Some(source_epoch);
@@ -2385,20 +2111,8 @@ fn own_pathless_replay() {
         .unwrap();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
-    let mls_id = openmls::group::GroupId::from_slice(group_id.as_slice());
-    let mut mls = MlsGroup::load(provider.storage(), &mls_id)
-        .unwrap()
-        .unwrap();
-    let binding = storage
-        .account_device_signer(&alice.self_id())
-        .unwrap()
-        .unwrap();
-    let signer = SignatureKeyPair::read(
-        storage.mls_storage(),
-        &binding.mls_signature_public_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .unwrap();
+    let mut mls = load_group(&storage, &group_id);
+    let signer = device_signer(&storage, &alice.self_id());
     let (commit, _, _) = mls
         .add_members_without_update(&provider, &signer, &[key_package])
         .unwrap();
@@ -2408,12 +2122,7 @@ fn own_pathless_replay() {
         "fixture must exercise a pathless commit"
     );
     let mut stamp = super::own_commit_stamp(&mls, staged, alice.self_id()).unwrap();
-    let message = transport_message(
-        &commit.tls_serialize_detached().unwrap(),
-        TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    );
+    let message = group_message(&group_id, &commit.tls_serialize_detached().unwrap());
     assert!(matches!(
         MlsMessageIn::tls_deserialize_exact(message.payload.as_slice())
             .unwrap()
@@ -2452,15 +2161,7 @@ fn own_pathless_replay() {
     );
     let expected = replay_state(&peer, &group_id).1;
 
-    let selected = super::canonicalize_stored_openmls_messages(
-        &storage,
-        &group_id,
-        reconstruction_state(source_epoch + 1),
-        vec![],
-        super::CanonicalizationPolicy::default(),
-        100_000,
-    )
-    .unwrap();
+    let selected = select_at(&storage, &group_id, source_epoch + 1);
     assert_eq!(
         selected.accepted_commits,
         vec![hex::encode(message.id.as_slice())]
@@ -2490,32 +2191,13 @@ fn a_lost_own_commit_checkpoint_halts_enumeration_and_keeps_the_fork() {
     // Keep an authentic unresolved epoch-1 rival below the retained anchor.
     // Losing a later own checkpoint must not discard this independent verdict.
     let stale = rival_commit(&bob_storage, &member_id(b"peel-halt-bob"), &group_id);
-    let first = match alice
-        .send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).unwrap();
-            msg
-        }
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
+    let first = confirmed_update(&mut alice, &group_id);
     adopt_branch(&bob_storage, &group_id, &first);
     // Move far enough that epoch 1 is below the actual pinned horizon,
     // while both devices still share the source state of the later fork.
     let fork_epoch = V1_MAX_REWIND_COMMITS + 1;
     for _ in 2..fork_epoch {
-        let SendResult::GroupEvolution { msg, pending, .. } = alice
-            .send(SendIntent::SelfUpdate {
-                group_id: group_id.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution")
-        };
-        alice.confirm_published(pending).unwrap();
+        let msg = confirmed_update(&mut alice, &group_id);
         adopt_branch(&bob_storage, &group_id, &msg);
     }
     assert_eq!(alice.epoch(&group_id).unwrap(), EpochId(fork_epoch));
@@ -2523,18 +2205,7 @@ fn a_lost_own_commit_checkpoint_halts_enumeration_and_keeps_the_fork() {
     assert_eq!(tip_epoch - V1_MAX_REWIND_COMMITS, 2);
 
     // Alice advances from the shared source; Bob forks from that same epoch.
-    let own_commit = match alice
-        .send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).unwrap();
-            msg
-        }
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
+    let own_commit = confirmed_update(&mut alice, &group_id);
     assert_eq!(alice.epoch(&group_id).unwrap(), EpochId(tip_epoch));
     let rival = rival_commit(&bob_storage, &member_id(b"peel-halt-bob"), &group_id);
     admit_rival(&alice_storage, &group_id, &rival, fork_epoch);
@@ -2977,14 +2648,7 @@ fn candidate_context_capture_keeps_a_late_native_storage_error() {
     for message in &messages {
         admit_rival(&storage, &group_id, message, 1);
     }
-    let inputs = super::seed_stored_openmls_graph_inputs(
-        &storage,
-        &crate::snapshot_guard::Rewinds::default(),
-        &group_id,
-        0,
-        None,
-    )
-    .unwrap();
+    let inputs = graph_inputs(&storage, &group_id, 0);
     let mut budget = super::ReplayBudget::for_pass(messages.len(), V1_MAX_REWIND_COMMITS);
     let paths = super::build_stored_openmls_candidate_paths(
         &storage,
@@ -3174,20 +2838,8 @@ fn candidate_probe_drops_forbidden_safe_aad_proposal_without_blocking_honest_com
         &alice_crypto,
         alice_storage.mls_storage(),
     );
-    let alice_binding = alice_storage
-        .account_device_signer(&alice.self_id())
-        .unwrap()
-        .unwrap();
-    let alice_signer = SignatureKeyPair::read(
-        alice_storage.mls_storage(),
-        &alice_binding.mls_signature_public_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .unwrap();
-    let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
-    let mut alice_mls = MlsGroup::load(alice_provider.storage(), &mls_gid)
-        .unwrap()
-        .unwrap();
+    let alice_signer = device_signer(&alice_storage, &alice.self_id());
+    let mut alice_mls = load_group(&alice_storage, &group_id);
 
     // Advance both parties one epoch with SAFE_AAD_COMPONENT_ID active in GroupContext
     // so OpenMLS attaches parsed Safe AAD items to processed messages.
@@ -3204,11 +2856,7 @@ fn candidate_probe_drops_forbidden_safe_aad_proposal_without_blocking_honest_com
     let mut builder = alice_mls
         .commit_builder()
         .consume_proposal_store(true)
-        .load_psks(
-            <EngineOpenMlsProvider<'_, SqliteAccountStorage> as openmls_traits::OpenMlsProvider>::storage(
-                &alice_provider,
-            ),
-        )
+        .load_psks(alice_provider.storage())
         .unwrap();
     let mut updater = builder.app_data_dictionary_updater();
     updater.set(ComponentData::from_parts(
@@ -3218,13 +2866,7 @@ fn candidate_probe_drops_forbidden_safe_aad_proposal_without_blocking_honest_com
     let app_data_changes = updater.changes();
     builder.with_app_data_dictionary_updates(app_data_changes);
     let (enable_commit, _, _) = builder
-        .build(
-            <EngineOpenMlsProvider<'_, SqliteAccountStorage> as openmls_traits::OpenMlsProvider>::crypto(
-                &alice_provider,
-            ),
-            &alice_signer,
-            |_| true,
-        )
+        .build(alice_provider.crypto(), &alice_signer, |_| true)
         .unwrap()
         .stage_commit(&alice_provider)
         .unwrap()
@@ -3239,9 +2881,7 @@ fn candidate_probe_drops_forbidden_safe_aad_proposal_without_blocking_honest_com
     let bob_crypto = new_crypto();
     let bob_provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&bob_crypto, bob_storage.mls_storage());
-    let mut bob_mls = MlsGroup::load(bob_provider.storage(), &mls_gid)
-        .unwrap()
-        .unwrap();
+    let mut bob_mls = load_group(&bob_storage, &group_id);
     let commit_in =
         MlsMessageIn::tls_deserialize_exact(enable_commit.tls_serialize_detached().unwrap())
             .unwrap()
@@ -3296,12 +2936,7 @@ fn candidate_probe_drops_forbidden_safe_aad_proposal_without_blocking_honest_com
         .clear_pending_proposals(alice_provider.storage())
         .unwrap();
     let forbidden_bytes = forbidden_prop.tls_serialize_detached().unwrap();
-    let forbidden_msg = transport_message(
-        &forbidden_bytes,
-        TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    );
+    let forbidden_msg = group_message(&group_id, &forbidden_bytes);
     let forbidden_hex = hex::encode(forbidden_msg.id.as_slice());
 
     // 2. Author an honest same-epoch commit that does not reference the forbidden proposal.
@@ -3315,12 +2950,7 @@ fn candidate_probe_drops_forbidden_safe_aad_proposal_without_blocking_honest_com
         .into_messages()
         .0;
     let honest_bytes = honest_commit.tls_serialize_detached().unwrap();
-    let honest_msg = transport_message(
-        &honest_bytes,
-        TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    );
+    let honest_msg = group_message(&group_id, &honest_bytes);
     let honest_digest = super::project_mls_message(&honest_msg.payload)
         .unwrap()
         .message_digest;

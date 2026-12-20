@@ -49,8 +49,7 @@ The framework covers component data (persistent + ephemeral) but not custom prop
 
 Addresses the MIP-06 multi-device "leave all my devices" gap, admin-kicks-user-entirely races, and lost-device
 scenarios. Recommended shape: commit-time resolution, same-identity authorization, and auto-commit by the lowest-index
-remaining non-target identity. Full design in
-[`../further-context/custom_extensions.md`](../further-context/custom_extensions.md) §7.
+remaining non-target identity. See [`custom-extensions.md`](./custom-extensions.md).
 
 ### 7. MIP-01 group image encryption stays Marmot-custom as-is.
 

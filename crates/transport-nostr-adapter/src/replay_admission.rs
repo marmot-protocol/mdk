@@ -401,10 +401,7 @@ impl ReplayAdmissionStatus<'_> {
                 coverage
                     .windows
                     .iter()
-                    .filter(|(id, _)| {
-                        !coverage.maintenance.contains(*id)
-                            && coverage.subscriptions.contains_key(*id)
-                    })
+                    .filter(|(id, _)| coverage.subscriptions.contains_key(*id))
                     .map(move |(id, window)| ReplayRequestView {
                         state,
                         coverage,

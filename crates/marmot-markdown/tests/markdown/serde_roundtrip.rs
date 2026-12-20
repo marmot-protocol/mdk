@@ -1,6 +1,7 @@
 //! Verify serde on every AST type by round-tripping a parsed document through
 //! JSON.
 
+use crate::common::{NPUB, list_items, quote_parts};
 use marmot_markdown::{Document, parse};
 
 fn roundtrip(md: &str) {
@@ -30,16 +31,8 @@ fn legacy_nested_block_owners_deserialize_with_empty_metadata() {
         ]
     }"#;
     let document: Document = serde_json::from_str(json).expect("deserialize");
-    let marmot_markdown::Block::BlockQuote {
-        blank_lines_before, ..
-    } = &document.blocks[0]
-    else {
-        panic!("expected block quote");
-    };
-    let marmot_markdown::Block::List { items, .. } = &document.blocks[1] else {
-        panic!("expected list");
-    };
-
+    let (_, blank_lines_before) = quote_parts(&document.blocks[0]);
+    let items = list_items(&document.blocks[1]);
     assert!(blank_lines_before.is_empty());
     assert!(items[0].blank_lines_before.is_empty());
 }
@@ -98,8 +91,7 @@ fn legacy_details_without_gaps_deserializes() {
 
 #[test]
 fn roundtrip_nostr_mention_and_uri() {
-    let body = "xyq6ag2g4cd2y6h4r4ag2y3xeak0v6gxq46v9";
-    let md = format!("Hello @npub1{body} via nostr:npub1{body}.");
+    let md = format!("Hello @{NPUB} via nostr:{NPUB}.");
     roundtrip(&md);
 }
 

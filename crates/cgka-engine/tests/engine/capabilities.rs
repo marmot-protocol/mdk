@@ -623,7 +623,7 @@ fn upgradeable_capabilities_lists_universally_supported() {
     let up = alice.upgradeable_capabilities(&group_id).unwrap();
     assert!(up.proposals.contains(&REACTIONS_PROPOSAL));
     // self-remove is `Required` level in the registry, so
-    // `required_capabilities_extension` auto-added it to the group's
+    // `required_capabilities_extension_for_features` added it to the group's
     // RequiredCapabilities at creation. Already-required caps are excluded
     // from upgradeable (they're already Available).
     assert!(
@@ -642,7 +642,7 @@ fn upgradeable_capabilities_lists_universally_supported() {
 #[test]
 fn transport_required_when_transport_inactive_behaves_like_optional() {
     // The engine layer passes `active_transports: []` to
-    // `required_capabilities_extension`, so TransportRequired features are
+    // `required_capabilities_extension_for_features`, so TransportRequired features are
     // NOT auto-promoted to RequiredCapabilities at engine layer (they're
     // promoted by transport adapters via `group_extension`). Verify the
     // engine reports them as Upgradeable (universal support) rather than

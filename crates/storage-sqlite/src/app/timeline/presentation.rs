@@ -107,51 +107,38 @@ pub(super) fn presentation_page_tx(
             m.edit.is_some() && !m.deleted && cgka_traits::is_chat_message(m.kind, &m.tags)
         })
         .collect::<Vec<_>>();
-    let chain = if (!eligible.is_empty() || !edited_chat_rows.is_empty())
-        && let Some(canonical_group) = canonical_group.as_deref()
+    if (!eligible.is_empty() || !edited_chat_rows.is_empty())
+        && let Some(group) = canonical_group.as_deref()
     {
-        Some(crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(
-            conn,
-            canonical_group,
-        )?)
-    } else {
-        None
-    };
-    if !eligible.is_empty()
-        && let (Some(canonical_group), Some(chain)) = (canonical_group.as_deref(), chain.as_deref())
-    {
+        let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group)?;
+        let groups = crate::app::reinit_lineage::group_in_clause("a.group_id_hex", chain.len());
+        let stitched = chain.len() > 1;
+        let budget = SQLITE_BIND_PARAMETER_CHUNK.saturating_sub(chain.len());
         let authenticated_source = crate::app::group_system::authenticated_system_source_sql!("a");
-        if chain.len() <= 1 {
-            // 1 fixed parameter + 3 per eligible row <= 601, below the shared
-            // SQLite parameter budget. All interpolated values are local indices.
-            let values = eligible
+        let distinct = if stitched { "DISTINCT" } else { "" };
+        for chunk in eligible.chunks((budget / 3).max(1)) {
+            let values = chunk
                 .iter()
-                .enumerate()
-                .map(|(slot, (index, _, _))| {
-                    format!(
-                        "({index}, ?{}, ?{}, ?{})",
-                        2 + slot * 3,
-                        3 + slot * 3,
-                        4 + slot * 3
-                    )
-                })
+                .map(|(index, _, _)| format!("({index}, ?, ?, ?)"))
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!(
                 "WITH requested(idx, message_id, plaintext, epoch) AS (VALUES {values})
-                SELECT requested.idx FROM requested JOIN app_events a
-                  ON a.group_id_hex = ?1 AND a.message_id_hex = requested.message_id
-                WHERE {authenticated_source}
-                  AND a.plaintext = requested.plaintext AND a.source_epoch IS requested.epoch"
+                 SELECT {distinct} requested.idx FROM requested JOIN app_events a
+                   ON {groups} AND a.message_id_hex = requested.message_id
+                 WHERE {authenticated_source}
+                   AND a.plaintext = requested.plaintext AND a.source_epoch IS requested.epoch"
             );
-            let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&canonical_group];
-            for (_, message, epoch) in &eligible {
-                parameters.extend([
-                    &message.message_id_hex as &dyn rusqlite::ToSql,
-                    &message.plaintext,
-                    epoch,
-                ]);
-            }
+            let parameters = chunk
+                .iter()
+                .flat_map(|(_, message, epoch)| {
+                    [
+                        &message.message_id_hex as &dyn rusqlite::ToSql,
+                        &message.plaintext,
+                        epoch,
+                    ]
+                })
+                .chain(chain.iter().map(|hop| hop as &dyn rusqlite::ToSql));
             let mut statement = conn.prepare(&sql).storage()?;
             for index in statement
                 .query_map(params_from_iter(parameters), |r| r.get::<_, u32>(0))
@@ -159,79 +146,42 @@ pub(super) fn presentation_page_tx(
             {
                 system_rows[index.storage()? as usize] = true;
             }
-        } else {
-            let group_placeholders = (1..=chain.len())
-                .map(|idx| format!("?{idx}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let base_slot = chain.len() + 1;
-            let row_budget =
-                (super::SQLITE_BIND_PARAMETER_CHUNK.saturating_sub(chain.len()) / 3).max(1);
-            for chunk in eligible.chunks(row_budget) {
-                let values = chunk
-                    .iter()
-                    .enumerate()
-                    .map(|(slot, (index, _, _))| {
-                        format!(
-                            "({index}, ?{}, ?{}, ?{})",
-                            base_slot + slot * 3,
-                            base_slot + 1 + slot * 3,
-                            base_slot + 2 + slot * 3
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let sql = format!(
-                    "WITH requested(idx, message_id, plaintext, epoch) AS (VALUES {values})
-                    SELECT DISTINCT requested.idx FROM requested JOIN app_events a
-                      ON a.group_id_hex IN ({group_placeholders}) AND a.message_id_hex = requested.message_id
-                    WHERE {authenticated_source}
-                      AND a.plaintext = requested.plaintext AND a.source_epoch IS requested.epoch"
-                );
-                let mut parameters: Vec<rusqlite::types::Value> = chain
-                    .iter()
-                    .cloned()
-                    .map(rusqlite::types::Value::Text)
-                    .collect();
-                for (_, message, epoch) in chunk {
-                    parameters.push(rusqlite::types::Value::Text(message.message_id_hex.clone()));
-                    parameters.push(rusqlite::types::Value::Text(message.plaintext.clone()));
-                    parameters.push(match epoch {
-                        Some(v) => rusqlite::types::Value::Integer(*v),
-                        None => rusqlite::types::Value::Null,
-                    });
-                }
-                let mut statement = conn.prepare(&sql).storage()?;
-                for index in statement
-                    .query_map(params_from_iter(parameters), |r| r.get::<_, u32>(0))
-                    .storage()?
-                {
-                    system_rows[index.storage()? as usize] = true;
-                }
-            }
         }
-    }
-    if !edited_chat_rows.is_empty()
-        && let (Some(canonical_group), Some(chain)) = (canonical_group.as_deref(), chain.as_deref())
-    {
-        if chain.len() <= 1 {
-            // 1 fixed parameter + 1 per edited row <= 201, below the shared
-            // SQLite parameter budget.
-            let values = edited_chat_rows
+
+        let (columns, slots, order) = if stitched {
+            (
+                ", hop_group",
+                2,
+                "ORDER BY CASE WHEN a.group_id_hex = requested.hop_group THEN 0 ELSE 1 END, a.insert_order ASC",
+            )
+        } else {
+            ("", 1, "")
+        };
+        for chunk in edited_chat_rows.chunks((budget / slots).max(1)) {
+            let placeholders = in_placeholders(slots);
+            let values = chunk
                 .iter()
-                .enumerate()
-                .map(|(slot, (index, _))| format!("({index}, ?{})", 2 + slot))
+                .map(|(index, _)| format!("({index}, {placeholders})"))
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!(
-                "WITH requested(idx, message_id) AS (VALUES {values})
-                SELECT requested.idx, a.plaintext FROM requested JOIN app_events a
-                  ON a.group_id_hex = ?1 AND a.message_id_hex = requested.message_id"
+                "WITH requested(idx, message_id{columns}) AS (VALUES {values})
+                 SELECT requested.idx, a.plaintext FROM requested JOIN app_events a
+                   ON {groups} AND a.message_id_hex = requested.message_id
+                 {order}"
             );
-            let mut parameters: Vec<&dyn rusqlite::ToSql> = vec![&canonical_group];
-            for (_, message) in &edited_chat_rows {
-                parameters.push(&message.message_id_hex);
-            }
+            let parameters = chunk
+                .iter()
+                .flat_map(|(_, message)| {
+                    let origin = stitched.then(|| {
+                        chain
+                            .get(message.lineage_hop_index as usize)
+                            .map(String::as_str)
+                            .unwrap_or(group)
+                    });
+                    std::iter::once(message.message_id_hex.as_str()).chain(origin)
+                })
+                .chain(chain.iter().map(String::as_str));
             let mut statement = conn.prepare(&sql).storage()?;
             for row in statement
                 .query_map(params_from_iter(parameters), |r| {
@@ -240,65 +190,12 @@ pub(super) fn presentation_page_tx(
                 .storage()?
             {
                 let (index, plaintext) = row.storage()?;
-                original_plaintexts.insert(index as usize, plaintext);
-            }
-        } else {
-            let group_placeholders = (1..=chain.len())
-                .map(|idx| format!("?{idx}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let base_slot = chain.len() + 1;
-            let row_budget =
-                (super::SQLITE_BIND_PARAMETER_CHUNK.saturating_sub(chain.len()) / 2).max(1);
-            for chunk in edited_chat_rows.chunks(row_budget) {
-                let values = chunk
-                    .iter()
-                    .enumerate()
-                    .map(|(slot, (index, _))| {
-                        format!(
-                            "({index}, ?{}, ?{})",
-                            base_slot + slot * 2,
-                            base_slot + 1 + slot * 2
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let sql = format!(
-                    "WITH requested(idx, message_id, hop_group) AS (VALUES {values})
-                    SELECT requested.idx, a.plaintext FROM requested JOIN app_events a
-                      ON a.group_id_hex IN ({group_placeholders}) AND a.message_id_hex = requested.message_id
-                    ORDER BY CASE WHEN a.group_id_hex = requested.hop_group THEN 0 ELSE 1 END, a.insert_order ASC"
-                );
-                let mut parameters: Vec<rusqlite::types::Value> = chain
-                    .iter()
-                    .cloned()
-                    .map(rusqlite::types::Value::Text)
-                    .collect();
-                for (_, message) in chunk {
-                    let hop_group = chain
-                        .get(message.lineage_hop_index as usize)
-                        .map(String::as_str)
-                        .unwrap_or(canonical_group);
-                    parameters.push(rusqlite::types::Value::Text(message.message_id_hex.clone()));
-                    parameters.push(rusqlite::types::Value::Text(hop_group.to_owned()));
-                }
-                let mut statement = conn.prepare(&sql).storage()?;
-                for row in statement
-                    .query_map(params_from_iter(parameters), |r| {
-                        Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?))
-                    })
-                    .storage()?
-                {
-                    let (index, plaintext) = row.storage()?;
-                    original_plaintexts
-                        .entry(index as usize)
-                        .or_insert(plaintext);
-                }
+                original_plaintexts
+                    .entry(index as usize)
+                    .or_insert(plaintext);
             }
         }
     }
-    drop(eligible);
-    drop(edited_chat_rows);
     // Caller-supplied typed metadata is not evidence. Reconstruct it from the
     // exact payload checked above before making this page immutable.
     for (message, authenticated) in page.messages.iter_mut().zip(&system_rows) {

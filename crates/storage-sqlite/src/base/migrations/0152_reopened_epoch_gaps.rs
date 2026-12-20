@@ -22,28 +22,24 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, schema_at};
     use crate::base::migrations::run_through;
-    use rusqlite::Connection;
 
     /// The marker from the schema before has reopened no epoch gap, and never
     /// counts a negative number.
     #[test]
     fn an_existing_marker_has_reopened_no_epoch_gap() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 151).unwrap();
+        let mut conn = schema_at(151);
         conn.execute(
             "UPDATE account_recovery_conversion SET step = 6, units_broken = 2",
             [],
         )
         .unwrap();
         run_through(&mut conn, 152).unwrap();
-        let (step, reopened): (i64, i64) = conn
-            .query_row(
-                "SELECT step, epoch_gaps_reopened FROM account_recovery_conversion",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        let (step, reopened): (i64, i64) = query_tuple(
+            &conn,
+            "SELECT step, epoch_gaps_reopened FROM account_recovery_conversion",
+        );
         assert_eq!((step, reopened), (6, 0));
         assert!(
             conn.execute(

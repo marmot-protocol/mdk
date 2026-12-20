@@ -97,6 +97,224 @@ use crate::{MarmotApp, MarmotAppConfig};
 use marmot_account::AccountHome;
 use storage_sqlite::{StoredAccountGroup, StoredAccountState, StoredAppEvent};
 
+fn alice_cached(app: &MarmotApp) -> bool {
+    app.inner
+        .account_storages
+        .lock()
+        .unwrap()
+        .contains_key("alice")
+}
+
+fn attachment_app(dir: &std::path::Path, config: MarmotAppConfig) -> MarmotApp {
+    AccountHome::open(dir).create_account("alice").unwrap();
+    MarmotApp::with_relay_and_config(
+        dir,
+        "wss://relay.example",
+        MarmotAppConfig {
+            attachment_acquisition: Some(crate::AttachmentAcquisitionPolicy::default()),
+            ..config
+        },
+    )
+    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()))
+}
+
+fn allow_file_fetches(storage: &SqliteAccountStorage, now: u64) {
+    storage
+        .app_storage()
+        .set_automatic_fetch_policy(
+            &storage_sqlite::AutomaticFetchPolicy {
+                files: storage_sqlite::AutoFetchNetworkRule::Always,
+                host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+}
+
+fn cache_epoch_secret(storage: &SqliteAccountStorage) {
+    storage
+        .app_storage()
+        .remember_encrypted_media_epoch_secret(
+            GROUP,
+            crate::GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+            3,
+            &[7; 32],
+        )
+        .unwrap();
+}
+
+fn first_attachment(storage: &SqliteAccountStorage) -> storage_sqlite::AttachmentHistoryEntry {
+    storage
+        .app_storage()
+        .attachment_history_page(GROUP, 100, None)
+        .unwrap()
+        .entries
+        .remove(0)
+}
+
+fn acquisition_status(
+    storage: &SqliteAccountStorage,
+    asset: &storage_sqlite::AttachmentAssetRef,
+) -> storage_sqlite::AttachmentAcquisitionStatus {
+    storage
+        .app_storage()
+        .attachment_acquisition_status(asset)
+        .unwrap()
+        .unwrap()
+}
+
+fn first_due(storage: &SqliteAccountStorage, now: u64) -> storage_sqlite::AttachmentAssetRef {
+    storage
+        .app_storage()
+        .due_attachment_acquisitions(now, 1)
+        .unwrap()
+        .remove(0)
+}
+
+fn claim_due(
+    storage: &SqliteAccountStorage,
+    asset: &storage_sqlite::AttachmentAssetRef,
+    now: u64,
+) -> AttachmentAcquisition {
+    storage
+        .app_storage()
+        .claim_attachment_acquisition(asset, now, now + LEASE_SECONDS)
+        .unwrap()
+        .unwrap()
+}
+
+fn defer_five_times(
+    storage: &SqliteAccountStorage,
+    mut at: u64,
+) -> (storage_sqlite::AttachmentAssetRef, u64) {
+    let asset = first_due(storage, at);
+    for _ in 0..5 {
+        assert!(
+            !storage
+                .app_storage()
+                .defer_attachment_preparation(&asset, at)
+                .unwrap()
+        );
+        at = acquisition_status(storage, &asset).due.unwrap();
+    }
+    (asset, at)
+}
+
+fn complete_fixture(client: &AppClient, job: &AttachmentAcquisition) {
+    complete(
+        client,
+        job,
+        Ok(MediaDownloadResult {
+            plaintext: b"retained worker bytes".to_vec(),
+            size_bytes: 21,
+            file_name: "fixture.bin".into(),
+            media_type: "application/octet-stream".into(),
+        }),
+    )
+    .unwrap();
+}
+
+fn retained_fixture_bytes(
+    storage: &SqliteAccountStorage,
+    client: &AppClient,
+    asset: &storage_sqlite::AttachmentAssetRef,
+    now: u64,
+) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    read_retained(
+        storage,
+        &client.app,
+        &client.state.label,
+        asset,
+        now,
+        0,
+        100,
+    )
+    .unwrap()
+}
+
+fn loopback_locator(
+    listener: &tokio::net::TcpListener,
+    digest: &str,
+    suffix: &str,
+) -> crate::MediaLocator {
+    crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("http://{}/{digest}{suffix}", listener.local_addr().unwrap()),
+    }
+}
+
+async fn request_headers(socket: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    loop {
+        bytes.push(socket.read_u8().await.unwrap());
+        assert!(bytes.len() < 16384);
+        if bytes.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    String::from_utf8(bytes).unwrap().to_ascii_lowercase()
+}
+
+async fn send_body(socket: &mut tokio::net::TcpStream, body: &[u8]) {
+    use tokio::io::AsyncWriteExt;
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    socket.write_all(body).await.unwrap();
+}
+
+fn fixture_tag(reference: &crate::MediaAttachmentReference) -> Vec<String> {
+    vec![
+        "imeta".into(),
+        format!("v {}", reference.version),
+        format!("locator blossom-v1 {}", reference.locators[0].value),
+        format!("ciphertext_sha256 {}", reference.ciphertext_sha256),
+        format!("plaintext_sha256 {}", reference.plaintext_sha256),
+        format!("nonce {}", reference.nonce_hex),
+        format!("m {}", reference.media_type),
+        format!("filename {}", reference.file_name),
+    ]
+}
+
+fn received_attachment(message_id_hex: String, source: String, tag: Vec<String>) -> StoredAppEvent {
+    StoredAppEvent {
+        group_id_hex: GROUP.into(),
+        message_id_hex,
+        source_message_id_hex: Some(source),
+        source_epoch: Some(3),
+        direction: "received".into(),
+        sender: "33".repeat(32),
+        plaintext: String::new(),
+        kind: 9,
+        tags: vec![tag],
+        recorded_at: 10,
+        received_at: 10,
+        origin_commit_id: None,
+        moderation_grant: false,
+    }
+}
+
+fn native_loopback_config() -> MarmotAppConfig {
+    crate::MarmotAppConfig {
+        allow_loopback_blob_endpoints: true,
+        attachment_acquisition_mode: crate::AttachmentAcquisitionMode::NativeAutomatic,
+        deployment: crate::MarmotDeployment {
+            new_group_media_endpoints: vec!["http://127.0.0.1:9".into()],
+            ..crate::MarmotDeployment::neutral()
+        },
+        ..crate::MarmotAppConfig::default()
+    }
+}
+
 const GROUP: &str = "abababababababababababababababab";
 /// Build a stored group whose invitation state can be varied without an MLS engine.
 fn group(pending: bool) -> StoredAccountGroup {
@@ -165,16 +383,7 @@ fn seed_direction(
             300,
         )
         .unwrap();
-    let tag = vec![
-        "imeta".into(),
-        format!("v {}", reference.version),
-        format!("locator blossom-v1 {}", reference.locators[0].value),
-        format!("ciphertext_sha256 {}", reference.ciphertext_sha256),
-        format!("plaintext_sha256 {}", reference.plaintext_sha256),
-        format!("nonce {}", reference.nonce_hex),
-        format!("m {}", reference.media_type),
-        format!("filename {}", reference.file_name),
-    ];
+    let tag = fixture_tag(reference);
     storage
         .record_app_event(&StoredAppEvent {
             group_id_hex: GROUP.into(),
@@ -236,31 +445,10 @@ async fn offline_fixture_with(
     crate::MediaAttachmentReference,
 ) {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.example",
-        MarmotAppConfig {
-            attachment_acquisition: Some(crate::AttachmentAcquisitionPolicy::default()),
-            ..MarmotAppConfig::default()
-        },
-    )
-    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let app = attachment_app(dir.path(), MarmotAppConfig::default());
     let mut client = app.client("alice").await.unwrap();
     let storage = app.account_storage("alice").unwrap();
-    storage
-        .app_storage()
-        .set_automatic_fetch_policy(
-            &storage_sqlite::AutomaticFetchPolicy {
-                files: storage_sqlite::AutoFetchNetworkRule::Always,
-                host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
-                ..Default::default()
-            },
-            crate::unix_now_seconds(),
-        )
-        .unwrap();
+    allow_file_fetches(&storage, crate::unix_now_seconds());
     let (mut reference, _) = crate::media::tests::attachment_worker_fixture(plaintext);
     reference.locators = vec![crate::MediaLocator {
         kind: "blossom-v1".into(),
@@ -528,7 +716,7 @@ async fn download_without_engine_and_retain(
     direction: &str,
     outgoing_faults: bool,
 ) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
     let (mut reference, ciphertext) =
         crate::media::tests::attachment_worker_fixture(b"retained worker bytes");
     let expected_body_bytes = ciphertext.len();
@@ -536,29 +724,16 @@ async fn download_without_engine_and_retain(
     let server_body_bytes = Arc::clone(&served_body_bytes);
     let (stop_observing, observation_complete) = oneshot::channel::<()>();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    reference.locators = vec![crate::MediaLocator {
-        kind: "blossom-v1".into(),
-        value: format!(
-            "http://{}/{}",
-            listener.local_addr().unwrap(),
-            reference.ciphertext_sha256
-        ),
-    }];
+    reference.locators = vec![loopback_locator(
+        &listener,
+        &reference.ciphertext_sha256,
+        "",
+    )];
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = [0; 4096];
         assert!(socket.read(&mut request).await.unwrap() > 0);
-        socket
-            .write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    ciphertext.len()
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-        socket.write_all(&ciphertext).await.unwrap();
+        send_body(&mut socket, &ciphertext).await;
         server_body_bytes.fetch_add(ciphertext.len(), std::sync::atomic::Ordering::SeqCst);
         drop(socket);
         tokio::select! {
@@ -576,44 +751,20 @@ async fn download_without_engine_and_retain(
     } else {
         1
     };
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay_and_config(
+    let app = attachment_app(
         dir.path(),
-        "wss://relay.example",
         MarmotAppConfig {
-            attachment_acquisition: Some(crate::AttachmentAcquisitionPolicy::default()),
             allow_loopback_blob_endpoints: true,
             ..MarmotAppConfig::default()
         },
-    )
-    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    );
     let mut client = app.client("alice").await.unwrap();
     let storage = app.account_storage("alice").unwrap();
-    storage
-        .app_storage()
-        .set_automatic_fetch_policy(
-            &storage_sqlite::AutomaticFetchPolicy {
-                files: storage_sqlite::AutoFetchNetworkRule::Always,
-                host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
-                ..Default::default()
-            },
-            crate::unix_now_seconds(),
-        )
-        .unwrap();
+    allow_file_fetches(&storage, crate::unix_now_seconds());
     seed_direction(&storage.app_storage(), &reference, true, direction);
     let projection = projection(&reference);
     client.state.groups.push(projection);
-    storage
-        .app_storage()
-        .remember_encrypted_media_epoch_secret(
-            GROUP,
-            crate::GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
-            3,
-            &[7; 32],
-        )
-        .unwrap();
+    cache_epoch_secret(&storage);
     let shared = RuntimeSharedServices::default();
     let (http, mut completions) = context();
     let mut admission = Admission::default();
@@ -819,17 +970,7 @@ async fn download_without_engine_and_retain(
         crate::runtime::ATTACHMENT_TRANSFER_LIMIT
     );
     assert_eq!(
-        &*read_retained(
-            &storage,
-            &client.app,
-            &client.state.label,
-            &asset,
-            crate::unix_now_seconds(),
-            0,
-            100
-        )
-        .unwrap()
-        .unwrap(),
+        &*retained_fixture_bytes(&storage, &client, &asset, crate::unix_now_seconds()).unwrap(),
         b"retained worker bytes"
     );
     schedule(&client, &shared, &http, &mut admission).unwrap();
@@ -931,30 +1072,15 @@ async fn attachment_worker_exit_cancels_transfer_and_releases_global_capacity() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attachment_missing_secret_does_not_claim_or_back_off_a_page_of_siblings() {
     let (_dir, client, storage, reference) = offline_fixture().await;
-    let entry = storage
-        .app_storage()
-        .attachment_history_page(GROUP, 100, None)
-        .unwrap()
-        .entries
-        .remove(0);
+    let entry = first_attachment(&storage);
     for n in 1..20 {
         storage
             .app_storage()
-            .record_app_event(&StoredAppEvent {
-                group_id_hex: GROUP.into(),
-                message_id_hex: format!("{n:064x}"),
-                source_message_id_hex: Some(format!("{:064x}", n + 1000)),
-                source_epoch: Some(3),
-                direction: "received".into(),
-                sender: "33".repeat(32),
-                plaintext: String::new(),
-                kind: 9,
-                tags: vec![serde_json::from_value(entry.slot.clone()).unwrap()],
-                recorded_at: 10,
-                received_at: 10,
-                origin_commit_id: None,
-                moderation_grant: false,
-            })
+            .record_app_event(&received_attachment(
+                format!("{n:064x}"),
+                format!("{:064x}", n + 1000),
+                serde_json::from_value(entry.slot.clone()).unwrap(),
+            ))
             .unwrap();
     }
     assert!(
@@ -985,15 +1111,7 @@ async fn attachment_missing_secret_does_not_claim_or_back_off_a_page_of_siblings
         19
     );
     for job in jobs {
-        assert_eq!(
-            storage
-                .app_storage()
-                .attachment_acquisition_status(&job)
-                .unwrap()
-                .unwrap()
-                .attempts,
-            0
-        );
+        assert_eq!(acquisition_status(&storage, &job).attempts, 0);
     }
     assert!(completions.try_recv().is_err());
     assert_eq!(
@@ -1013,28 +1131,9 @@ async fn attachment_missing_secret_deferral_is_bounded_and_explicit_retry_readmi
     );
     let now = crate::unix_now_seconds();
     // Earlier worker ticks already found the source-epoch material missing.
-    let mut at = now - 10_000;
+    let at = now - 10_000;
     admit_demands(&storage.app_storage(), at, false).unwrap();
-    let asset = storage
-        .app_storage()
-        .due_attachment_acquisitions(at, 1)
-        .unwrap()
-        .remove(0);
-    for _ in 0..5 {
-        assert!(
-            !storage
-                .app_storage()
-                .defer_attachment_preparation(&asset, at)
-                .unwrap()
-        );
-        at = storage
-            .app_storage()
-            .attachment_acquisition_status(&asset)
-            .unwrap()
-            .unwrap()
-            .due
-            .unwrap();
-    }
+    let (asset, at) = defer_five_times(&storage, at);
     assert!(at <= now);
     let shared = RuntimeSharedServices::default();
     let (http, mut completions) = context();
@@ -1042,11 +1141,7 @@ async fn attachment_missing_secret_deferral_is_bounded_and_explicit_retry_readmi
     schedule(&client, &shared, &http, &mut admission).unwrap();
     admission.ready().await;
     schedule(&client, &shared, &http, &mut admission).unwrap();
-    let status = storage
-        .app_storage()
-        .attachment_acquisition_status(&asset)
-        .unwrap()
-        .unwrap();
+    let status = acquisition_status(&storage, &asset);
     assert_eq!(
         status.state,
         storage_sqlite::AttachmentAcquisitionState::Blocked
@@ -1080,19 +1175,14 @@ fn attachment_explicit_retry_derives_an_uncached_source_epoch_key() {
     crate::tests::run_composed_app_runtime_test("attachment-retry-anchor", || async {
         use cgka_traits::app_components::GROUP_ENCRYPTED_MEDIA_EXPORTER_CACHE_KEY;
         use cgka_traits::engine::SendIntent;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay_and_config(
+        let app = attachment_app(
             dir.path(),
-            "wss://relay.example",
             MarmotAppConfig {
-                attachment_acquisition: Some(crate::AttachmentAcquisitionPolicy::default()),
                 allow_loopback_blob_endpoints: true,
                 deployment: crate::MarmotDeployment {
                     new_group_media_endpoints: vec![base_url.clone()],
@@ -1100,21 +1190,10 @@ fn attachment_explicit_retry_derives_an_uncached_source_epoch_key() {
                 },
                 ..MarmotAppConfig::default()
             },
-        )
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        );
         let mut client = app.client("alice").await.unwrap();
         let storage = app.account_storage("alice").unwrap();
-        storage
-            .app_storage()
-            .set_automatic_fetch_policy(
-                &storage_sqlite::AutomaticFetchPolicy {
-                    files: storage_sqlite::AutoFetchNetworkRule::Always,
-                    host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
-                    ..Default::default()
-                },
-                crate::unix_now_seconds(),
-            )
-            .unwrap();
+        allow_file_fetches(&storage, crate::unix_now_seconds());
         let group_id = client
             .create_group("retry media", &[])
             .await
@@ -1148,17 +1227,7 @@ fn attachment_explicit_retry_derives_an_uncached_source_epoch_key() {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = [0; 4096];
             assert!(socket.read(&mut request).await.unwrap() > 0);
-            socket
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        ciphertext.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-            socket.write_all(&ciphertext).await.unwrap();
+            send_body(&mut socket, &ciphertext).await;
         });
         // No fallback dial may leave the loopback server.
         client
@@ -1182,16 +1251,7 @@ fn attachment_explicit_retry_derives_an_uncached_source_epoch_key() {
                 sender: "33".repeat(32),
                 plaintext: String::new(),
                 kind: 9,
-                tags: vec![vec![
-                    "imeta".into(),
-                    format!("v {}", reference.version),
-                    format!("locator blossom-v1 {}", reference.locators[0].value),
-                    format!("ciphertext_sha256 {}", reference.ciphertext_sha256),
-                    format!("plaintext_sha256 {}", reference.plaintext_sha256),
-                    format!("nonce {}", reference.nonce_hex),
-                    format!("m {}", reference.media_type),
-                    format!("filename {}", reference.file_name),
-                ]],
+                tags: vec![fixture_tag(&reference)],
                 recorded_at: 10,
                 received_at: 10,
                 origin_commit_id: None,
@@ -1202,28 +1262,9 @@ fn attachment_explicit_retry_derives_an_uncached_source_epoch_key() {
         // Automatic work only reads the cache: five earlier misses, then the
         // sixth in this pass fails the job.
         let now = crate::unix_now_seconds();
-        let mut at = now - 10_000;
+        let at = now - 10_000;
         admit_demands(&storage.app_storage(), at, true).unwrap();
-        let asset = storage
-            .app_storage()
-            .due_attachment_acquisitions(at, 1)
-            .unwrap()
-            .remove(0);
-        for _ in 0..5 {
-            assert!(
-                !storage
-                    .app_storage()
-                    .defer_attachment_preparation(&asset, at)
-                    .unwrap()
-            );
-            at = storage
-                .app_storage()
-                .attachment_acquisition_status(&asset)
-                .unwrap()
-                .unwrap()
-                .due
-                .unwrap();
-        }
+        let (asset, _) = defer_five_times(&storage, at);
         let shared = RuntimeSharedServices::default();
         let (http, mut completions) = context();
         let mut admission = Admission::default();
@@ -1265,17 +1306,7 @@ fn attachment_explicit_retry_derives_an_uncached_source_epoch_key() {
         complete_and_settle(&mut client, done, &shared, &http, &mut completions).await;
         assert_eq!(transfer(), storage_sqlite::AttachmentTransferState::Ready);
         assert_eq!(
-            &*read_retained(
-                &storage,
-                &client.app,
-                &client.state.label,
-                &asset,
-                crate::unix_now_seconds(),
-                0,
-                100
-            )
-            .unwrap()
-            .unwrap(),
+            &*retained_fixture_bytes(&storage, &client, &asset, crate::unix_now_seconds()).unwrap(),
             b"anchored bytes"
         );
     });
@@ -1286,16 +1317,8 @@ async fn attachment_restart_reclaims_inflight_and_late_publication_cannot_win() 
     let (_dir, client, storage, _) = offline_fixture().await;
     let now = crate::unix_now_seconds();
     admit_demands(&storage.app_storage(), now, false).unwrap();
-    let asset = storage
-        .app_storage()
-        .due_attachment_acquisitions(now, 1)
-        .unwrap()
-        .remove(0);
-    let old = storage
-        .app_storage()
-        .claim_attachment_acquisition(&asset, now, now + LEASE_SECONDS)
-        .unwrap()
-        .unwrap();
+    let asset = first_due(&storage, now);
+    let old = claim_due(&storage, &asset, now);
     assert!(
         storage
             .app_storage()
@@ -1315,63 +1338,15 @@ async fn attachment_restart_reclaims_inflight_and_late_publication_cannot_win() 
             .unwrap(),
         vec![asset.clone()]
     );
-    complete(
-        &client,
-        &old,
-        Ok(MediaDownloadResult {
-            plaintext: b"retained worker bytes".to_vec(),
-            size_bytes: 21,
-            file_name: "fixture.bin".into(),
-            media_type: "application/octet-stream".into(),
-        }),
-    )
-    .unwrap();
-    assert!(
-        read_retained(
-            &storage,
-            &client.app,
-            &client.state.label,
-            &asset,
-            now,
-            0,
-            100
-        )
-        .unwrap()
-        .is_none()
-    );
-    let next = storage
-        .app_storage()
-        .claim_attachment_acquisition(&asset, now, now + LEASE_SECONDS)
-        .unwrap()
-        .unwrap();
+    complete_fixture(&client, &old);
+    assert!(retained_fixture_bytes(&storage, &client, &asset, now).is_none());
+    let next = claim_due(&storage, &asset, now);
     storage
         .app_storage()
         .remove_local_attachment(GROUP, &"11".repeat(32), 0)
         .unwrap();
-    complete(
-        &client,
-        &next,
-        Ok(MediaDownloadResult {
-            plaintext: b"retained worker bytes".to_vec(),
-            size_bytes: 21,
-            file_name: "fixture.bin".into(),
-            media_type: "application/octet-stream".into(),
-        }),
-    )
-    .unwrap();
-    assert!(
-        read_retained(
-            &storage,
-            &client.app,
-            &client.state.label,
-            &asset,
-            now,
-            0,
-            100
-        )
-        .unwrap()
-        .is_none()
-    );
+    complete_fixture(&client, &next);
+    assert!(retained_fixture_bytes(&storage, &client, &asset, now).is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1383,12 +1358,7 @@ async fn attachment_publication_digest_bug_is_terminal_and_native_default_is_on(
     );
     let (_dir, client, storage, _) = offline_fixture().await;
     let now = crate::unix_now_seconds();
-    let entry = storage
-        .app_storage()
-        .attachment_history_page(GROUP, 100, None)
-        .unwrap()
-        .entries
-        .remove(0);
+    let entry = first_attachment(&storage);
     let storage_sqlite::AttachmentDemand::Requested(asset) = storage
         .app_storage()
         .request_attachment_acquisition(GROUP, &entry, [0; 32], now)
@@ -1396,27 +1366,9 @@ async fn attachment_publication_digest_bug_is_terminal_and_native_default_is_on(
     else {
         panic!("demand");
     };
-    let job = storage
-        .app_storage()
-        .claim_attachment_acquisition(&asset, now, now + LEASE_SECONDS)
-        .unwrap()
-        .unwrap();
-    complete(
-        &client,
-        &job,
-        Ok(MediaDownloadResult {
-            plaintext: b"retained worker bytes".to_vec(),
-            size_bytes: 21,
-            file_name: "fixture.bin".into(),
-            media_type: "application/octet-stream".into(),
-        }),
-    )
-    .unwrap();
-    let status = storage
-        .app_storage()
-        .attachment_acquisition_status(&asset)
-        .unwrap()
-        .unwrap();
+    let job = claim_due(&storage, &asset, now);
+    complete_fixture(&client, &job);
+    let status = acquisition_status(&storage, &asset);
     assert_eq!(
         status.state,
         storage_sqlite::AttachmentAcquisitionState::Blocked
@@ -1434,11 +1386,7 @@ async fn attachment_worker_disk_pause_does_not_consume_attempts() {
     crate::media::attachment_resume::test_free_space::set(dir.path(), 1 << 40);
     let now = crate::unix_now_seconds();
     admit_demands(&store.app_storage(), now, false).unwrap();
-    let asset = store
-        .app_storage()
-        .due_attachment_acquisitions(now, 1)
-        .unwrap()
-        .remove(0);
+    let asset = first_due(&store, now);
     client
         .app
         .inner_mut()
@@ -1454,11 +1402,7 @@ async fn attachment_worker_disk_pause_does_not_consume_attempts() {
     schedule(&client, &shared, &http, &mut admission).unwrap();
     admission.ready().await;
     schedule(&client, &shared, &http, &mut admission).unwrap();
-    let status = store
-        .app_storage()
-        .attachment_acquisition_status(&asset)
-        .unwrap()
-        .unwrap();
+    let status = acquisition_status(&store, &asset);
     assert_eq!(status.attempts, 0);
     // A disk refusal parks the job for storage, with no timer: readmission
     // releases it once free space covers its target (mdk#3414).
@@ -1515,16 +1459,8 @@ async fn attachment_cancellation_observation_error_is_not_cancellation() {
     let (_dir, _client, store, _reference) = offline_fixture().await;
     let now = crate::unix_now_seconds();
     admit_demands(&store.app_storage(), now, false).unwrap();
-    let asset = store
-        .app_storage()
-        .due_attachment_acquisitions(now, 1)
-        .unwrap()
-        .remove(0);
-    let job = store
-        .app_storage()
-        .claim_attachment_acquisition(&asset, now, now + LEASE_SECONDS)
-        .unwrap()
-        .unwrap();
+    let asset = first_due(&store, now);
+    let job = claim_due(&store, &asset, now);
     store.close().unwrap();
     // Only bound a stuck read: the completed observation, not elapsed time,
     // proves an unavailable store did not become a cancellation.
@@ -2160,16 +2096,7 @@ fn retain_twin(
     storage: &SqliteAccountStorage,
     reference: &crate::MediaAttachmentReference,
 ) {
-    let tag = vec![
-        "imeta".into(),
-        format!("v {}", reference.version),
-        format!("locator blossom-v1 {}", reference.locators[0].value),
-        format!("ciphertext_sha256 {}", reference.ciphertext_sha256),
-        format!("plaintext_sha256 {}", reference.plaintext_sha256),
-        format!("nonce {}", reference.nonce_hex),
-        format!("m {}", reference.media_type),
-        format!("filename {}", reference.file_name),
-    ];
+    let tag = fixture_tag(reference);
     let (message, source) = ("44".repeat(32), "55".repeat(32));
     storage
         .app_storage()
@@ -2247,15 +2174,7 @@ async fn reuse_skips_download_gates(low_disk: bool) {
     }
     let now = crate::unix_now_seconds();
     let shared = RuntimeSharedServices::default();
-    let permissive = storage_sqlite::AutomaticFetchPolicy {
-        files: storage_sqlite::AutoFetchNetworkRule::Always,
-        host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
-        ..Default::default()
-    };
-    storage
-        .app_storage()
-        .set_automatic_fetch_policy(&permissive, now)
-        .unwrap();
+    allow_file_fetches(&storage, now);
     admit_demands(&storage.app_storage(), now, false).unwrap();
     let (http, mut completions) = context();
     let mut admission = Admission::default();
@@ -2282,16 +2201,12 @@ async fn reuse_skips_download_gates(low_disk: bool) {
         .unwrap();
     assert_eq!(status.state, storage_sqlite::AttachmentTransferState::Ready);
     assert_eq!(
-        &*read_retained(
+        &*retained_fixture_bytes(
             &storage,
-            &client.app,
-            &client.state.label,
+            &client,
             &status.reference.unwrap(),
-            crate::unix_now_seconds(),
-            0,
-            100
+            crate::unix_now_seconds()
         )
-        .unwrap()
         .unwrap(),
         b"retained worker bytes"
     );
@@ -3066,32 +2981,16 @@ impl HeldBacklog {
         });
         let dir = tempfile::tempdir().unwrap();
         crate::media::attachment_resume::test_free_space::set(dir.path(), free);
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay_and_config(
+        let app = attachment_app(
             dir.path(),
-            "wss://relay.example",
             MarmotAppConfig {
-                attachment_acquisition: Some(crate::AttachmentAcquisitionPolicy::default()),
                 allow_loopback_blob_endpoints: true,
                 ..MarmotAppConfig::default()
             },
-        )
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        );
         let mut client = app.client("alice").await.unwrap();
         let storage = app.account_storage("alice").unwrap();
-        storage
-            .app_storage()
-            .set_automatic_fetch_policy(
-                &storage_sqlite::AutomaticFetchPolicy {
-                    files: storage_sqlite::AutoFetchNetworkRule::Always,
-                    host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
-                    ..Default::default()
-                },
-                crate::unix_now_seconds(),
-            )
-            .unwrap();
+        allow_file_fetches(&storage, crate::unix_now_seconds());
         let mut first = None;
         for message in 0..=limit {
             let (mut reference, _) = crate::media::tests::attachment_worker_fixture(
@@ -3128,15 +3027,7 @@ impl HeldBacklog {
                 .unwrap();
         }
         client.state.groups.push(projection(&first.unwrap()));
-        storage
-            .app_storage()
-            .remember_encrypted_media_epoch_secret(
-                GROUP,
-                crate::GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
-                3,
-                &[7; 32],
-            )
-            .unwrap();
+        cache_epoch_secret(&storage);
         let (mut http, completions) = context();
         http.permits = Arc::new(Semaphore::new(super::super::MEDIA_HTTP_IN_FLIGHT_LIMIT));
         Self {
@@ -3217,30 +3108,15 @@ impl HeldBacklog {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attachment_pass_does_not_repeat_a_candidate_that_stays_due() {
     let (_dir, client, storage, reference) = offline_fixture().await;
-    let entry = storage
-        .app_storage()
-        .attachment_history_page(GROUP, 100, None)
-        .unwrap()
-        .entries
-        .remove(0);
+    let entry = first_attachment(&storage);
     // A sibling, so the page holds a candidate after the stuck one.
     storage
         .app_storage()
-        .record_app_event(&StoredAppEvent {
-            group_id_hex: GROUP.into(),
-            message_id_hex: "44".repeat(32),
-            source_message_id_hex: Some("45".repeat(32)),
-            source_epoch: Some(3),
-            direction: "received".into(),
-            sender: "33".repeat(32),
-            plaintext: String::new(),
-            kind: 9,
-            tags: vec![serde_json::from_value(entry.slot.clone()).unwrap()],
-            recorded_at: 10,
-            received_at: 10,
-            origin_commit_id: None,
-            moderation_grant: false,
-        })
+        .record_app_event(&received_attachment(
+            "44".repeat(32),
+            "45".repeat(32),
+            serde_json::from_value(entry.slot.clone()).unwrap(),
+        ))
         .unwrap();
     // Create the demand without caching a source-epoch secret, so
     // preparation fails for every candidate.
@@ -3290,29 +3166,14 @@ async fn attachment_pass_does_not_repeat_a_candidate_that_stays_due() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reordering_queued_work_wakes_the_worker_only_when_the_order_changes() {
     let (_dir, mut client, storage, _reference) = offline_fixture().await;
-    let entry = storage
-        .app_storage()
-        .attachment_history_page(GROUP, 100, None)
-        .unwrap()
-        .entries
-        .remove(0);
+    let entry = first_attachment(&storage);
     storage
         .app_storage()
-        .record_app_event(&StoredAppEvent {
-            group_id_hex: GROUP.into(),
-            message_id_hex: "44".repeat(32),
-            source_message_id_hex: Some("45".repeat(32)),
-            source_epoch: Some(3),
-            direction: "received".into(),
-            sender: "33".repeat(32),
-            plaintext: String::new(),
-            kind: 9,
-            tags: vec![serde_json::from_value(entry.slot.clone()).unwrap()],
-            recorded_at: 10,
-            received_at: 10,
-            origin_commit_id: None,
-            moderation_grant: false,
-        })
+        .record_app_event(&received_attachment(
+            "44".repeat(32),
+            "45".repeat(32),
+            serde_json::from_value(entry.slot.clone()).unwrap(),
+        ))
         .unwrap();
     client.app.inner_mut().config.attachment_acquisition_mode =
         crate::AttachmentAcquisitionMode::HostManaged;
@@ -3487,20 +3348,12 @@ fn teardown_waits_for_in_flight_blocking_housekeeping_tasks_to_drain() {
         );
         // No SQLite handle may have been reopened after cache eviction.
         assert!(
-            !app.inner
-                .account_storages
-                .lock()
-                .unwrap()
-                .contains_key("alice"),
+            !alice_cached(&app),
             "deactivated account must not have a reopened storage handle"
         );
         accounts.remove_account("alice").await.unwrap();
         assert!(
-            !app.inner
-                .account_storages
-                .lock()
-                .unwrap()
-                .contains_key("alice"),
+            !alice_cached(&app),
             "removed account must not have a reopened storage handle"
         );
         runtime.shutdown_and_close().await.unwrap();
@@ -3643,26 +3496,31 @@ fn upload_staging_and_release_drain_without_reopening_storage() {
                 started_at: std::time::Instant::now(),
             },
         );
-        for _ in 0..32 {
-            tokio::task::yield_now().await;
-        }
+        // Wait until both the outer media HTTP task and its blocking staging
+        // descendant are tracked by `tasks` (queued behind `blocker`).
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tasks.in_flight_count() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("upload staging blocking task registered in WorkerTaskScope");
         // Evict caches while staging is queued behind `blocker`.
         app.drop_account_caches("alice");
-        assert!(
-            !app.inner
-                .account_storages
-                .lock()
-                .unwrap()
-                .contains_key("alice")
-        );
+        assert!(!alice_cached(&app));
 
         let draining = tokio::spawn({
             let tasks = tasks.clone();
             async move { tasks.end().await }
         });
-        for _ in 0..32 {
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(Duration::from_secs(5), tasks.token().cancelled())
+            .await
+            .expect("WorkerTaskScope::end cancelled scope before checking drain");
+        tokio::task::yield_now().await;
+        assert!(
+            tasks.in_flight_count() > 0,
+            "upload staging blocking task must remain tracked while blocked"
+        );
         let completed_early = draining.is_finished();
         release_tx.send(()).unwrap();
         blocker.await.unwrap();
@@ -3677,11 +3535,7 @@ fn upload_staging_and_release_drain_without_reopening_storage() {
         // Fence behind the blocking pool to observe any untracked task's side effects.
         tokio::task::spawn_blocking(|| ()).await.unwrap();
         assert!(
-            !app.inner
-                .account_storages
-                .lock()
-                .unwrap()
-                .contains_key("alice"),
+            !alice_cached(&app),
             "upload staging descendant must not repopulate evicted account storage cache"
         );
 
@@ -3696,21 +3550,11 @@ fn upload_staging_and_release_drain_without_reopening_storage() {
             .unwrap();
         drop(staging);
         app.drop_account_caches("alice");
-        assert!(
-            !app.inner
-                .account_storages
-                .lock()
-                .unwrap()
-                .contains_key("alice")
-        );
+        assert!(!alice_cached(&app));
         drop(uploads);
         tokio::task::spawn_blocking(|| ()).await.unwrap();
         assert!(
-            !app.inner
-                .account_storages
-                .lock()
-                .unwrap()
-                .contains_key("alice"),
+            !alice_cached(&app),
             "OutgoingUploads::drop must not reopen evicted account storage by label"
         );
 
@@ -3762,16 +3606,28 @@ fn upload_staging_and_release_drain_without_reopening_storage() {
         entered3_rx.await.unwrap();
 
         let progress_task = tokio::spawn(async move { resume.progress(16, Some(64), false).await });
-        for _ in 0..32 {
-            tokio::task::yield_now().await;
-        }
+        // Wait until `AttachmentResume::progress` actually registers its
+        // blocking task in `tasks3` (queued behind `blocker3`) before calling
+        // `tasks3.end()`.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tasks3.in_flight_count() < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("AttachmentResume blocking task registered in WorkerTaskScope");
         let draining3 = tokio::spawn({
             let tasks3 = tasks3.clone();
             async move { tasks3.end().await }
         });
-        for _ in 0..32 {
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(Duration::from_secs(5), tasks3.token().cancelled())
+            .await
+            .expect("WorkerTaskScope::end cancelled scope before checking drain");
+        tokio::task::yield_now().await;
+        assert!(
+            tasks3.in_flight_count() > 0,
+            "AttachmentResume blocking task must remain tracked while blocked"
+        );
         let completed_early3 = draining3.is_finished();
         release3_tx.send(()).unwrap();
         blocker3.await.unwrap();
@@ -3878,13 +3734,7 @@ async fn upload_staging_cancellation_after_reservation_releases_before_scope_end
     .expect("staging reserves and begins processing bytes");
 
     app.drop_account_caches("alice");
-    assert!(
-        !app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key("alice")
-    );
+    assert!(!alice_cached(&app));
 
     // End the scope while blocking staging holds an active reservation.
     tokio::time::timeout(Duration::from_secs(10), tasks.end())
@@ -3895,11 +3745,7 @@ async fn upload_staging_cancellation_after_reservation_releases_before_scope_end
     // blocking fence — the reservation must already be released and caches
     // must remain evicted.
     assert!(
-        !app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key("alice"),
+        !alice_cached(&app),
         "post-cancellation upload release must not reopen evicted account storage"
     );
     let remaining_uploads = verify_storage
@@ -4277,15 +4123,7 @@ async fn native_automatic_parks_blocked_demand_and_untrusted_host_stops_retries(
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let config = crate::MarmotAppConfig {
-        allow_loopback_blob_endpoints: true,
-        attachment_acquisition_mode: crate::AttachmentAcquisitionMode::NativeAutomatic,
-        deployment: crate::MarmotDeployment {
-            new_group_media_endpoints: vec!["http://127.0.0.1:9".into()],
-            ..crate::MarmotDeployment::neutral()
-        },
-        ..crate::MarmotAppConfig::default()
-    };
+    let config = native_loopback_config();
     let app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config);
     let runtime = app.runtime();
     let client = app.client("alice").await.unwrap();
@@ -4434,15 +4272,7 @@ async fn trusted_only_parked_backlog_does_not_busy_loop_or_starve_trusted_sender
     let alice = AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let config = crate::MarmotAppConfig {
-        allow_loopback_blob_endpoints: true,
-        attachment_acquisition_mode: crate::AttachmentAcquisitionMode::NativeAutomatic,
-        deployment: crate::MarmotDeployment {
-            new_group_media_endpoints: vec!["http://127.0.0.1:9".into()],
-            ..crate::MarmotDeployment::neutral()
-        },
-        ..crate::MarmotAppConfig::default()
-    };
+    let config = native_loopback_config();
     let app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config);
     let runtime = app.runtime();
     let client = app.client("alice").await.unwrap();

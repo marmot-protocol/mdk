@@ -34,12 +34,9 @@ from _common import github_slug, numbered_lines, repo_files
 C_SRC = "crates/marmot-c/src"
 EXPORT = re.compile(r"#\[unsafe\(no_mangle\)\]\s*(?:#\[[^\]]*\]\s*)*pub\s+(?:unsafe\s+)?extern\s+\"C\"\s+fn\s+(\$?\w+)\s*\(")
 FIRST_CALL = re.compile(r"((?:\$?\w+::)*\$?\w+)\s*\(")
-# Calls that open a panic guard. `edit` (deployment.rs) wraps its body in ffi_guard.
-GUARDS = {"ffi_guard", "free_guard", "catch_unwind", "edit"}
-C_ENUM = re.compile(r"c_enum!\s*\{\s*(?:(?:#\[[^\]]*\]|///[^\n]*)\s*)*(\w+)\s+from\b")
+GUARDS = {"ffi_guard", "free_guard", "catch_unwind"}
 REPR_ENUM = re.compile(r"#\[repr\([^)]*\)\]\s*(?:#\[[^\]]*\]\s*)*pub\s+enum\s+(\w+)")
-C_MIRROR = re.compile(r"c_mirror!\s*\{\s*(?:(?:#\[[^\]]*\]|///[^\n]*)\s*)*(\w+)\s+from\b")
-HAND_STRUCT = re.compile(r"pub\s+struct\s+(\w+)\s*\{")
+STRUCT = re.compile(r"pub\s+struct\s+(\w+)\s*\{")
 # Pre-existing: `marmot_set_audit_otlp_config_v5` reads these `bool`s straight
 # from C memory. Fixing them changes the header type, an ABI change tracked
 # outside this gate. Do not add entries.
@@ -86,9 +83,16 @@ def _exports(sources: dict[Path, str]):
             yield path, text, match.group(1), text[match.end():params_end - 1], match.end(), body
 
 
-def check_ffi_guard(root: Path) -> list[str]:
+def check_c_exports(root: Path, generated: Path | None = None) -> list[str]:
+    sources = _rust_sources(root, C_SRC)
+    if generated is not None:
+        sources.update((path, path.read_text(encoding="utf-8")) for path in generated.rglob("*.rs"))
+    return [*check_ffi_guard(sources), *check_integer_inputs(sources)]
+
+
+def check_ffi_guard(sources: dict[Path, str]) -> list[str]:
     problems = []
-    for path, text, name, _params, _offset, body in _exports(_rust_sources(root, C_SRC)):
+    for path, text, name, _params, _offset, body in _exports(sources):
         call = FIRST_CALL.search(_strip_comments(text[body + 1:]))
         callee = call.group(1).rsplit("::", 1)[-1] if call else ""
         if callee not in GUARDS and not callee.startswith("marmot_"):
@@ -100,35 +104,21 @@ def check_ffi_guard(root: Path) -> list[str]:
 
 
 def _struct_fields(sources: dict[Path, str]) -> dict[str, list[tuple[Path, int, str, str]]]:
-    """Struct name -> (path, line, field, type) for hand-written and c_mirror! structs."""
+    """Struct name -> (path, line, field, type) for each Rust struct."""
     fields: dict[str, list[tuple[Path, int, str, str]]] = {}
     for path, text in sources.items():
-        for match in HAND_STRUCT.finditer(text):
+        for match in STRUCT.finditer(text):
             start = match.end() - 1
             block = text[start:_balanced(text, start, "{", "}")]
             fields[match.group(1)] = [
                 (path, _line(text, start + field.start()), field.group(1), field.group(2).strip())
                 for field in re.finditer(r"\bpub(?:\([^)]*\))?\s+(\w+)\s*:\s*([^,\n]+)", block)
             ]
-        for match in C_MIRROR.finditer(text):
-            start = text.index("{", match.end())
-            block = text[start:_balanced(text, start, "{", "}")]
-            entries = []
-            for field in re.finditer(r"\b(copy|opt_copy|rec)\s+([\w/]+)\s*:\s*(\w+)", block):
-                line = _line(text, start + field.start())
-                kind, names, ty = field.groups()
-                if kind == "opt_copy":
-                    flag, value = names.split("/")
-                    entries += [(path, line, flag, "bool"), (path, line, value, ty)]
-                else:
-                    entries.append((path, line, names, ty))
-            fields[match.group(1)] = entries
     return fields
 
 
-def check_integer_inputs(root: Path) -> list[str]:
-    sources = _rust_sources(root, C_SRC)
-    enums = {name for text in sources.values() for pattern in (C_ENUM, REPR_ENUM) for name in pattern.findall(text)}
+def check_integer_inputs(sources: dict[Path, str]) -> list[str]:
+    enums = {name for text in sources.values() for name in REPR_ENUM.findall(text)}
     structs = _struct_fields(sources)
     problems = []
     borrowed: list[str] = []
@@ -207,11 +197,7 @@ def check_manifests(root: Path) -> list[str]:
         ),
         *_manifest_problems(
             root, "crates/marmot-markdown", ("dependencies", "build-dependencies"), "markdown-deps",
-            lambda dep: None if dep == "marmot-markdown-ast" else "is outside the parser's allowlist",
-        ),
-        *_manifest_problems(
-            root, "crates/marmot-markdown-ast", ("dependencies", "build-dependencies"), "markdown-deps",
-            lambda dep: None if dep == "serde" else "is outside the AST's allowlist",
+            lambda dep: None if dep == "serde" else "is outside the parser's allowlist",
         ),
     ]
 
@@ -362,8 +348,7 @@ def check_secret_args(root: Path) -> list[str]:
 
 def check(root: Path) -> list[str]:
     return [
-        *check_ffi_guard(root),
-        *check_integer_inputs(root),
+        *check_c_exports(root),
         *check_manifests(root),
         *check_packagers(root),
         *check_binding_readmes(root),

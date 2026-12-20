@@ -311,27 +311,24 @@ struct ConnectionRelease {
     changed: Condvar,
 }
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl ConnectionRelease {
     fn mark(&self) {
-        *self
-            .released
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        *lock_unpoisoned(&self.released) = true;
         self.changed.notify_all();
     }
 
     fn is_marked(&self) -> bool {
-        *self
-            .released
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        *lock_unpoisoned(&self.released)
     }
 
     fn wait(&self) {
-        let mut released = self
-            .released
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut released = lock_unpoisoned(&self.released);
         while !*released {
             released = self
                 .changed
@@ -433,10 +430,7 @@ impl CloseableConnection {
         if self.is_closed() {
             return Err(StorageError::Closed(self.closed_detail.to_string()));
         }
-        let guard = self
-            .slot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = lock_unpoisoned(&self.slot);
         // `close` may have published after the optimistic check but before this
         // mutex acquisition. Recheck under the mutex so a caller that queued
         // behind the closer cannot start fresh work during teardown.
@@ -473,10 +467,7 @@ impl CloseableConnection {
         // callers still have to serialize on `slot` so every return truthfully
         // means the connection has been taken and closed.
         self.closed.store(true, Ordering::Release);
-        let mut slot = self
-            .slot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut slot = lock_unpoisoned(&self.slot);
         let Some(connection) = slot.take() else {
             return Ok(());
         };
@@ -836,10 +827,7 @@ impl SharedConnection {
         if !self.inner.timing_enabled.load(Ordering::Acquire) {
             return None;
         }
-        self.inner
-            .timing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        lock_unpoisoned(&self.inner.timing)
             .clone()
             .map(|observer| (observer, std::time::Instant::now()))
     }
@@ -851,11 +839,7 @@ impl SharedConnection {
             loop {
                 self.wait_for_transaction_slot(current)?;
                 let connection = self.inner.connection.lock()?;
-                let owner = self
-                    .inner
-                    .transaction_owner
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let owner = lock_unpoisoned(&self.inner.transaction_owner);
                 if let Some(err) = self.unusable_error() {
                     return Err(err);
                 }
@@ -952,11 +936,7 @@ impl SharedConnection {
             return;
         };
         let updated = {
-            let mut state = self
-                .inner
-                .device_labels
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = lock_unpoisoned(&self.inner.device_labels);
             if seq > state.revision {
                 state.revision = seq;
                 state.labels = labels;
@@ -1111,11 +1091,7 @@ impl SharedConnection {
     }
 
     fn wake_transaction_waiters(&self) {
-        let _owner = self
-            .inner
-            .transaction_owner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _owner = lock_unpoisoned(&self.inner.transaction_owner);
         self.inner.transaction_released.notify_all();
     }
 
@@ -1135,11 +1111,7 @@ impl SharedConnection {
     /// generation (and the connection-wide one).
     pub(crate) fn note_openmls_group_write(&self, group_key: &[u8]) {
         self.inner.openmls_writes.fetch_add(1, Ordering::Relaxed);
-        let mut writes = self
-            .inner
-            .openmls_group_writes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut writes = lock_unpoisoned(&self.inner.openmls_group_writes);
         match writes.get_mut(group_key) {
             Some(count) => *count = count.wrapping_add(1),
             None => {
@@ -1164,11 +1136,7 @@ impl SharedConnection {
     /// on this connection: its own writes plus every global invalidation.
     /// Both only grow, so their wrapping sum moves whenever either does.
     pub(crate) fn openmls_group_write_generation(&self, group_key: &[u8]) -> u64 {
-        let writes = self
-            .inner
-            .openmls_group_writes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let writes = lock_unpoisoned(&self.inner.openmls_group_writes);
         let own = writes.get(group_key).copied().unwrap_or(0);
         self.inner
             .openmls_global_invalidations
@@ -1177,42 +1145,26 @@ impl SharedConnection {
     }
 
     pub(crate) fn cached_openmls_foreign_epoch(&self, data_version: i64) -> Option<u64> {
-        let cache = self
-            .inner
-            .openmls_foreign_epoch_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cache = lock_unpoisoned(&self.inner.openmls_foreign_epoch_cache);
         cache
             .filter(|(cached_version, _)| *cached_version == data_version)
             .map(|(_, epoch)| epoch)
     }
 
     pub(crate) fn cache_openmls_foreign_epoch(&self, data_version: i64, epoch: u64) {
-        *self
-            .inner
-            .openmls_foreign_epoch_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((data_version, epoch));
+        *lock_unpoisoned(&self.inner.openmls_foreign_epoch_cache) = Some((data_version, epoch));
     }
 
     /// Install or remove the test fault every snapshot restore runs first.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_snapshot_restore_fault(&self, fault: Option<SnapshotFault>) {
-        *self
-            .inner
-            .snapshot_restore_fault
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = fault;
+        *lock_unpoisoned(&self.inner.snapshot_restore_fault) = fault;
     }
 
     /// Install or remove the test fault every snapshot release runs first.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_snapshot_release_fault(&self, fault: Option<SnapshotFault>) {
-        *self
-            .inner
-            .snapshot_release_fault
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = fault;
+        *lock_unpoisoned(&self.inner.snapshot_release_fault) = fault;
     }
 
     /// Run the installed test fault, if any, for a restore of `name`.
@@ -1243,7 +1195,7 @@ impl SharedConnection {
         group_id: &cgka_traits::types::GroupId,
         name: &str,
     ) -> StorageResult<()> {
-        let fault = slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let fault = lock_unpoisoned(slot).clone();
         fault.map_or(Ok(()), |fault| {
             fault(group_id, name, self.is_current_thread_transaction_owner())
         })
@@ -1251,11 +1203,7 @@ impl SharedConnection {
 
     pub(crate) fn is_current_thread_transaction_owner(&self) -> bool {
         let current = std::thread::current().id();
-        let owner = self
-            .inner
-            .transaction_owner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let owner = lock_unpoisoned(&self.inner.transaction_owner);
         owner.as_ref().is_some_and(|owner| owner == &current)
     }
 
@@ -1263,17 +1211,9 @@ impl SharedConnection {
     /// called outside a transaction. Callers register only after their local
     /// savepoint succeeds. Rollback, panic, and failed commits discard wakeups.
     pub(crate) fn after_commit(&self, callback: impl FnOnce() + Send + 'static) {
-        let owner = self
-            .inner
-            .transaction_owner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let owner = lock_unpoisoned(&self.inner.transaction_owner);
         if owner.as_ref() == Some(&std::thread::current().id()) {
-            self.inner
-                .post_commit
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(Box::new(callback));
+            lock_unpoisoned(&self.inner.post_commit).push(Box::new(callback));
             return;
         }
         drop(owner);
@@ -1281,13 +1221,7 @@ impl SharedConnection {
     }
 
     fn take_post_commit(&self) -> Vec<Box<dyn FnOnce() + Send>> {
-        std::mem::take(
-            &mut *self
-                .inner
-                .post_commit
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()),
-        )
+        std::mem::take(&mut *lock_unpoisoned(&self.inner.post_commit))
     }
 
     /// Run a read-only closure on [`Self::lock_read_only`].
@@ -1313,17 +1247,7 @@ impl SharedConnection {
     where
         E: From<StorageError>,
     {
-        let conn = self.lock_read_only()?;
-        let owned = if conn.is_autocommit() {
-            Some(conn.unchecked_transaction().storage()?)
-        } else {
-            None
-        };
-        let value = read(&conn)?;
-        if let Some(tx) = owned {
-            tx.commit().storage()?;
-        }
-        Ok(value)
+        Self::read_snapshot(self.lock_read_only()?, read)
     }
 
     /// Compose reads on one locked connection and one deferred snapshot. `lock`
@@ -1337,16 +1261,19 @@ impl SharedConnection {
     where
         E: From<StorageError>,
     {
-        let conn = self.lock()?;
-        let owned = if conn.is_autocommit() {
-            Some(conn.unchecked_transaction().storage()?)
-        } else {
-            None
-        };
-        let value = read(&conn)?;
-        if let Some(tx) = owned {
-            tx.commit().storage()?;
+        Self::read_snapshot(self.lock()?, read)
+    }
+
+    fn read_snapshot<T, E: From<StorageError>>(
+        conn: ConnectionGuard<'_>,
+        read: impl FnOnce(&rusqlite::Connection) -> Result<T, E>,
+    ) -> Result<T, E> {
+        if !conn.is_autocommit() {
+            return read(&conn);
         }
+        let tx = conn.unchecked_transaction().storage()?;
+        let value = read(&conn)?;
+        tx.commit().storage()?;
         Ok(value)
     }
 
@@ -1366,11 +1293,7 @@ impl SharedConnection {
         let timing = self.start_timing();
         let result = (|| {
             let current = std::thread::current().id();
-            let mut owner = self
-                .inner
-                .transaction_owner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut owner = lock_unpoisoned(&self.inner.transaction_owner);
             while owner.as_ref().is_some_and(|owner| owner != &current) {
                 if let Some(err) = self.unusable_error() {
                     return Err(E::from(err));
@@ -1394,12 +1317,7 @@ impl SharedConnection {
             *owner = Some(current);
             drop(owner);
 
-            let begin = if deferred {
-                self.begin_deferred_with_retry()
-            } else {
-                self.begin_immediate_with_retry()
-            };
-            if let Err(err) = begin {
+            if let Err(err) = self.begin_with_retry(deferred) {
                 self.clear_transaction_owner();
                 return Err(E::from(err));
             }
@@ -1484,12 +1402,7 @@ impl SharedConnection {
     {
         self.with_transaction(|| {
             self.execute_transaction_boundary_with_retry("SAVEPOINT mdk_savepoint")?;
-            let wakeups = self
-                .inner
-                .post_commit
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .len();
+            let wakeups = lock_unpoisoned(&self.inner.post_commit).len();
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
                 Ok(Ok(value)) => {
                     match self.execute_transaction_boundary_with_retry("RELEASE mdk_savepoint") {
@@ -1519,11 +1432,7 @@ impl SharedConnection {
     /// of committing. A closed connection already rolled everything back, and
     /// so did SQLite when no transaction is open: the savepoint went with it.
     fn rollback_to_savepoint(&self, wakeups: usize) -> StorageResult<()> {
-        self.inner
-            .post_commit
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .truncate(wakeups);
+        lock_unpoisoned(&self.inner.post_commit).truncate(wakeups);
         match self
             .execute_transaction_boundary_with_retry("ROLLBACK TO mdk_savepoint")
             .and_then(|()| self.execute_transaction_boundary_with_retry("RELEASE mdk_savepoint"))
@@ -1538,11 +1447,7 @@ impl SharedConnection {
     }
 
     fn wait_for_transaction_slot(&self, current: ThreadId) -> StorageResult<()> {
-        let mut owner = self
-            .inner
-            .transaction_owner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut owner = lock_unpoisoned(&self.inner.transaction_owner);
         loop {
             if let Some(err) = self.unusable_error() {
                 return Err(err);
@@ -1647,13 +1552,17 @@ impl SharedConnection {
     /// that survives all attempts is surfaced as the transient
     /// [`StorageError::Busy`] so callers can tell it apart from a fatal backend
     /// fault (issue #484).
-    fn begin_immediate_with_retry(&self) -> StorageResult<()> {
-        let timing = self.start_timing();
+    fn begin_with_retry(&self, deferred: bool) -> StorageResult<()> {
+        let (sql, timing) = if deferred {
+            ("BEGIN DEFERRED", None)
+        } else {
+            ("BEGIN IMMEDIATE", self.start_timing())
+        };
         let result = retry_on_busy(|| {
             self.inner
                 .connection
                 .lock()?
-                .execute_cached("BEGIN IMMEDIATE", [])
+                .execute_cached(sql, [])
                 .map(|_| ())
                 .map_err(crate::base::codec::map_sqlite_error)
         });
@@ -1665,17 +1574,6 @@ impl SharedConnection {
             );
         }
         result
-    }
-
-    fn begin_deferred_with_retry(&self) -> StorageResult<()> {
-        retry_on_busy(|| {
-            self.inner
-                .connection
-                .lock()?
-                .execute_cached("BEGIN DEFERRED", [])
-                .map(|_| ())
-                .map_err(crate::base::codec::map_sqlite_error)
-        })
     }
 
     /// Called only while this thread owns the transaction, including nested
@@ -1726,38 +1624,22 @@ impl SharedConnection {
     }
 
     fn transaction_unusable_error(&self) -> Option<StorageError> {
-        let unusable = self
-            .inner
-            .transaction_unusable
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let unusable = lock_unpoisoned(&self.inner.transaction_unusable);
         unusable
             .as_ref()
             .map(|reason| StorageError::Backend(reason.clone()))
     }
 
     fn clear_transaction_owner(&self) {
-        let mut owner = self
-            .inner
-            .transaction_owner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut owner = lock_unpoisoned(&self.inner.transaction_owner);
         self.take_post_commit();
         *owner = None;
         self.inner.transaction_released.notify_all();
     }
 
     fn mark_transaction_unusable(&self, reason: String) -> StorageError {
-        let mut owner = self
-            .inner
-            .transaction_owner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut unusable = self
-            .inner
-            .transaction_unusable
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut owner = lock_unpoisoned(&self.inner.transaction_owner);
+        let mut unusable = lock_unpoisoned(&self.inner.transaction_unusable);
         if unusable.is_none() {
             *unusable = Some(reason.clone());
         }
@@ -1986,9 +1868,7 @@ fn sync_ro_device_labels<'a>(
     snapshot_slot: &Mutex<DeviceLabelsSnapshot>,
 ) -> StorageResult<ConnectionGuard<'a>> {
     let (target_revision, labels) = {
-        let snapshot = snapshot_slot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let snapshot = lock_unpoisoned(snapshot_slot);
         (snapshot.revision, snapshot.labels.clone())
     };
     if ro.synced_device_labels_revision.load(Ordering::Acquire) == target_revision {
@@ -2178,7 +2058,7 @@ impl SharedConnection {
     /// Set an aggregate-only observer shared by all clones. No identities or SQL
     /// are passed. Install once per runtime; `None` disables observation.
     pub(crate) fn set_timing_observer(&self, observer: Option<SqliteTimingObserver>) {
-        let mut slot = self.inner.timing.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = lock_unpoisoned(&self.inner.timing);
         *slot = observer;
         self.inner
             .timing_enabled
@@ -2574,7 +2454,9 @@ pub fn open_hardened_sqlcipher(
 mod tests {
     use super::*;
     use crate::SqliteAccountStorage;
-    use cgka_traits::storage::StorageProvider;
+    use crate::base::test_support::{TestGroupState, gid, mid, sample_group, sample_message};
+    use cgka_traits::storage::{GroupStorage, MessageStorage, StorageProvider};
+    use cgka_traits::types::EpochId;
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
     use std::sync::{
         Arc, Mutex,
@@ -3029,11 +2911,15 @@ mod tests {
         assert_eq!(pragma_i64(&conn, "foreign_keys"), 1);
     }
 
+    fn count_commits(store: &SqliteAccountStorage, counter: &Arc<AtomicU32>) {
+        let counter = counter.clone();
+        store.after_commit(Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+    }
+
     #[test]
     fn failed_group_savepoint_undoes_only_its_own_work_inside_a_committing_transaction() {
-        use crate::base::test_support::{TestGroupState, gid, mid, sample_group, sample_message};
-        use cgka_traits::storage::{GroupStorage, MessageStorage};
-        use cgka_traits::types::EpochId;
         use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
 
         let store = SqliteAccountStorage::in_memory().unwrap();
@@ -3053,10 +2939,7 @@ mod tests {
                             .mls_storage()
                             .write_group_state(&mls_id, &TestGroupState(b"partial".to_vec()))
                             .map_err(|e| StorageError::Backend(e.to_string()))?;
-                        let wakeup = savepoint_wakeup.clone();
-                        inner.after_commit(Box::new(move || {
-                            wakeup.fetch_add(1, Ordering::SeqCst);
-                        }));
+                        count_commits(inner, &savepoint_wakeup);
                         generation_inside = inner.mls_write_generation();
                         Err(StorageError::Backend("abandon the unit".into()))
                     });
@@ -3070,10 +2953,7 @@ mod tests {
                     "a group cached inside the abandoned unit must not be reused"
                 );
                 assert_eq!(outer.get_group(&gid(1))?.epoch, EpochId(1));
-                let wakeup = outer_wakeup.clone();
-                outer.after_commit(Box::new(move || {
-                    wakeup.fetch_add(1, Ordering::SeqCst);
-                }));
+                count_commits(outer, &outer_wakeup);
                 assert_eq!(outer_wakeup.load(Ordering::SeqCst), 0);
                 outer.put_group(&sample_group(gid(2), 1, 1))
             })
@@ -3097,9 +2977,6 @@ mod tests {
 
     #[test]
     fn group_savepoint_commits_alone_and_nests() {
-        use crate::base::test_support::{gid, sample_group};
-        use cgka_traits::storage::GroupStorage;
-
         let store = SqliteAccountStorage::in_memory().unwrap();
         store
             .with_group_savepoint(&gid(1), "unused-fallback", |outer| -> StorageResult<()> {
@@ -3132,9 +3009,6 @@ mod tests {
 
     #[test]
     fn group_savepoint_undoes_a_panic_the_caller_catches_before_committing() {
-        use crate::base::test_support::{gid, sample_group};
-        use cgka_traits::storage::GroupStorage;
-
         let store = SqliteAccountStorage::in_memory().unwrap();
         let observed = Arc::new(AtomicU32::new(0));
         store
@@ -3143,10 +3017,7 @@ mod tests {
                     let _: StorageResult<()> =
                         outer.with_group_savepoint(&gid(1), "unused-fallback", |inner| {
                             inner.put_group(&sample_group(gid(1), 1, 1))?;
-                            let observed = observed.clone();
-                            inner.after_commit(Box::new(move || {
-                                observed.fetch_add(1, Ordering::SeqCst);
-                            }));
+                            count_commits(inner, &observed);
                             panic!("abandon the unit by panicking");
                         });
                 }));
@@ -3161,9 +3032,6 @@ mod tests {
 
     #[test]
     fn failed_savepoint_rollback_blocks_a_catching_caller_from_committing() {
-        use crate::base::test_support::{gid, sample_group};
-        use cgka_traits::storage::GroupStorage;
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("savepoint-rollback-failure.db");
         let key = SqlCipherKey::raw([0x42; 32]);
@@ -3205,9 +3073,7 @@ mod tests {
     /// through a full group snapshot, released on both exits.
     #[test]
     fn group_snapshot_fallback_restores_the_group_inside_a_committing_transaction() {
-        use crate::base::test_support::{gid, mid, sample_group, sample_message};
-        use cgka_traits::storage::{GroupStorage, MessageStorage, with_group_snapshot_rollback};
-        use cgka_traits::types::EpochId;
+        use cgka_traits::storage::with_group_snapshot_rollback;
 
         let store = SqliteAccountStorage::in_memory().unwrap();
         store.put_group(&sample_group(gid(1), 1, 1)).unwrap();
@@ -3252,7 +3118,6 @@ mod tests {
     /// own (#421): they commit with it, and roll back with it.
     #[test]
     fn openmls_writes_commit_and_roll_back_with_the_callers_transaction() {
-        use crate::base::test_support::TestGroupState;
         use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
 
         let store = SqliteAccountStorage::in_memory().unwrap();
@@ -3327,9 +3192,7 @@ mod tests {
 
     #[test]
     fn cloned_writer_generation() {
-        use crate::base::test_support::{TestGroupState, gid, sample_group};
-        use cgka_traits::storage::{GroupStateCheckpointRef, GroupStorage, MessageStorage};
-        use cgka_traits::types::EpochId;
+        use cgka_traits::storage::GroupStateCheckpointRef;
         use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
 
         type Mutation = fn(&SqliteAccountStorage) -> StorageResult<()>;
@@ -3554,10 +3417,7 @@ mod tests {
         let result: StorageResult<()> = writer.with_transaction(|storage| {
             closure_calls += 1;
             insert_boundary_probe(storage, 1)?;
-            let observed = observed.clone();
-            storage.after_commit(Box::new(move || {
-                observed.fetch_add(1, Ordering::SeqCst);
-            }));
+            count_commits(storage, &observed);
             Ok(())
         });
 
@@ -3619,10 +3479,7 @@ mod tests {
             let conn = storage.lock()?;
             conn.execute("INSERT INTO deferred_child (parent_id) VALUES (7)", [])
                 .storage()?;
-            let observed = observed.clone();
-            storage.after_commit(Box::new(move || {
-                observed.fetch_add(1, Ordering::SeqCst);
-            }));
+            count_commits(storage, &observed);
             Ok(())
         });
 
@@ -4577,6 +4434,32 @@ mod tests {
         );
     }
 
+    fn traced_connection(dir: &tempfile::TempDir, name: &str) -> rusqlite::Connection {
+        let mut connection = rusqlite::Connection::open(dir.path().join(name)).unwrap();
+        connection
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(trace_sqlcipher_setup_event),
+            )
+            .unwrap();
+        connection
+    }
+
+    fn traced_account(dir: &tempfile::TempDir, key: &SqlCipherKey) -> SqliteAccountStorage {
+        SqliteAccountStorage::from_unkeyed_encrypted_connection_with_options(
+            traced_connection(dir, "marmot.sqlite"),
+            key,
+            SqliteStorageOptions::default(),
+        )
+        .unwrap()
+    }
+
+    fn traced_hardened(dir: &tempfile::TempDir, key: &SqlCipherKey) -> rusqlite::Connection {
+        let connection = traced_connection(dir, "hardened.sqlite");
+        open_hardened_sqlcipher(&connection, key, SqlCipherHardening::live_cache()).unwrap();
+        connection
+    }
+
     /// One key kind for this and the next test: both kinds reach the same
     /// `apply_sqlcipher_key` call, which has no branch by key kind.
     #[test]
@@ -4585,20 +4468,8 @@ mod tests {
         let _guard = TRACE_TEST_LOCK.lock().unwrap();
         TRACED_SQLCIPHER_SETUP.lock().unwrap().clear();
         let dir = tempfile::tempdir().unwrap();
-        let mut connection = rusqlite::Connection::open(dir.path().join("marmot.sqlite")).unwrap();
-        connection
-            .trace_v2(
-                TraceEventCodes::SQLITE_TRACE_STMT,
-                Some(trace_sqlcipher_setup_event),
-            )
-            .unwrap();
 
-        let _store = SqliteAccountStorage::from_unkeyed_encrypted_connection_with_options(
-            connection,
-            &SqlCipherKey::raw([0x42; 32]),
-            SqliteStorageOptions::default(),
-        )
-        .unwrap();
+        let _store = traced_account(&dir, &SqlCipherKey::raw([0x42; 32]));
 
         assert_cipher_pragma_order();
     }
@@ -4609,21 +4480,7 @@ mod tests {
         let _guard = TRACE_TEST_LOCK.lock().unwrap();
         TRACED_SQLCIPHER_SETUP.lock().unwrap().clear();
         let dir = tempfile::tempdir().unwrap();
-        let mut connection =
-            rusqlite::Connection::open(dir.path().join("hardened.sqlite")).unwrap();
-        connection
-            .trace_v2(
-                TraceEventCodes::SQLITE_TRACE_STMT,
-                Some(trace_sqlcipher_setup_event),
-            )
-            .unwrap();
-
-        open_hardened_sqlcipher(
-            &connection,
-            &SqlCipherKey::raw([0x42; 32]),
-            SqlCipherHardening::live_cache(),
-        )
-        .unwrap();
+        let _connection = traced_hardened(&dir, &SqlCipherKey::raw([0x42; 32]));
 
         assert_cipher_pragma_order();
     }
@@ -4673,7 +4530,7 @@ mod tests {
     fn legacy_pre_key_pragma_databases_reopen_for_default_v4_and_fail_closed_for_v3() {
         let dir = tempfile::tempdir().unwrap();
         let key = SqlCipherKey::raw([0x34; 32]);
-        let create_with_legacy_order = |path: &Path, legacy_compat: i64| {
+        let open_legacy = |path: &Path, legacy_compat: i64| {
             let conn = rusqlite::Connection::open(path).unwrap();
             // Old buggy order: `cipher_compatibility` ran before `PRAGMA key`
             // and was silently ignored by SQLCipher, writing a v4 file.
@@ -4686,11 +4543,15 @@ mod tests {
             let _: i64 = conn
                 .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
                 .unwrap();
-            conn.execute_batch(
-                "CREATE TABLE probe (value TEXT NOT NULL);
+            conn
+        };
+        let create_with_legacy_order = |path: &Path, legacy_compat| {
+            open_legacy(path, legacy_compat)
+                .execute_batch(
+                    "CREATE TABLE probe (value TEXT NOT NULL);
                  INSERT INTO probe (value) VALUES ('preserved');",
-            )
-            .unwrap();
+                )
+                .unwrap();
         };
 
         // 1. Default cipher_compatibility = 4 file created with old order
@@ -4709,15 +4570,7 @@ mod tests {
 
         let account_v4_path = dir.path().join("legacy-account-v4.sqlite");
         {
-            let conn = rusqlite::Connection::open(&account_v4_path).unwrap();
-            conn.pragma_update(None, "cipher_compatibility", 4).unwrap();
-            conn.pragma_update(None, "cipher_memory_security", "ON")
-                .unwrap();
-            conn.pragma_update(None, "key", key.as_secret_str())
-                .unwrap();
-            let _: i64 = conn
-                .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
-                .unwrap();
+            let conn = open_legacy(&account_v4_path, 4);
             let store = SqliteAccountStorage::from_connection_with_options(
                 conn,
                 SqliteStorageOptions::default(),
@@ -5065,6 +4918,55 @@ mod tests {
         assert_eq!(pragma_i64(&conn, "synchronous"), 1);
     }
 
+    fn run_storage_child(test: &str, child_env: &str, strict: bool) {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", test, "--nocapture"])
+            .env(child_env, "1");
+        if strict {
+            command.env(STRICT_STORAGE_TEST_ENV, "1");
+        } else {
+            command.env_remove(STRICT_STORAGE_TEST_ENV);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    fn check_storage_pragmas(strict: bool) {
+        let key = SqlCipherKey::raw([0x42; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        TRACED_SQLCIPHER_SETUP.lock().unwrap().clear();
+        let store = traced_account(&dir, &key);
+        let _hardened = traced_hardened(&dir, &key);
+        let statements = TRACED_SQLCIPHER_SETUP.lock().unwrap().clone();
+        assert_eq!(
+            statements.iter().filter(|step| **step == "key").count(),
+            2,
+            "{statements:?}"
+        );
+        let security_pragmas = statements
+            .iter()
+            .filter(|step| **step == "cipher_memory_security")
+            .count();
+        assert_eq!(
+            security_pragmas,
+            if strict { 2 } else { 0 },
+            "{statements:?}"
+        );
+        let conn = store.lock().unwrap();
+        assert_eq!(pragma_i64(&conn, "synchronous"), if strict { 2 } else { 1 });
+        assert_eq!(
+            pragma_string(&conn, "cipher_memory_security"),
+            if strict { "1" } else { "0" }
+        );
+    }
+
     /// Set in the child process that runs
     /// `relaxed_test_process_skips_memory_security_and_full_fsync`.
     const RELAXED_STORAGE_CHILD: &str = "STORAGE_SQLITE_RELAXED_STORAGE_CHILD";
@@ -5074,67 +4976,18 @@ mod tests {
     #[test]
     fn relaxed_test_process_skips_memory_security_and_full_fsync() {
         if std::env::var_os(RELAXED_STORAGE_CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "base::connection::tests::relaxed_test_process_skips_memory_security_and_full_fsync",
-                    "--nocapture",
-                ])
-                .env(RELAXED_STORAGE_CHILD, "1")
-                .env_remove(STRICT_STORAGE_TEST_ENV)
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success(),
-                "{stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
+            run_storage_child(
+                "base::connection::tests::relaxed_test_process_skips_memory_security_and_full_fsync",
+                RELAXED_STORAGE_CHILD,
+                false,
             );
-            assert!(stdout.contains("1 passed"), "{stdout}");
             return;
         }
 
         // Start from the defaults, so the relaxation below is what is checked.
         use_production_storage_for_test_process();
         relax_storage_for_test_process();
-        let key = SqlCipherKey::raw([0x42; 32]);
-        let dir = tempfile::tempdir().unwrap();
-        TRACED_SQLCIPHER_SETUP.lock().unwrap().clear();
-        let mut connection = rusqlite::Connection::open(dir.path().join("marmot.sqlite")).unwrap();
-        connection
-            .trace_v2(
-                TraceEventCodes::SQLITE_TRACE_STMT,
-                Some(trace_sqlcipher_setup_event),
-            )
-            .unwrap();
-        let store = SqliteAccountStorage::from_unkeyed_encrypted_connection_with_options(
-            connection,
-            &key,
-            SqliteStorageOptions::default(),
-        )
-        .unwrap();
-        let mut hardened = rusqlite::Connection::open(dir.path().join("hardened.sqlite")).unwrap();
-        hardened
-            .trace_v2(
-                TraceEventCodes::SQLITE_TRACE_STMT,
-                Some(trace_sqlcipher_setup_event),
-            )
-            .unwrap();
-        open_hardened_sqlcipher(&hardened, &key, SqlCipherHardening::live_cache()).unwrap();
-
-        let statements = TRACED_SQLCIPHER_SETUP.lock().unwrap().clone();
-        assert_eq!(
-            statements.iter().filter(|step| **step == "key").count(),
-            2,
-            "{statements:?}"
-        );
-        assert!(
-            !statements.contains(&"cipher_memory_security"),
-            "{statements:?}"
-        );
-        let conn = store.lock().unwrap();
-        assert_eq!(pragma_i64(&conn, "synchronous"), 1);
-        assert_eq!(pragma_string(&conn, "cipher_memory_security"), "0");
+        check_storage_pragmas(false);
     }
 
     const STRICT_STORAGE_CHILD: &str = "STORAGE_SQLITE_STRICT_STORAGE_CHILD";
@@ -5145,23 +4998,11 @@ mod tests {
     #[test]
     fn strict_storage_env_ignores_test_process_relaxation() {
         if std::env::var_os(STRICT_STORAGE_CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "base::connection::tests::strict_storage_env_ignores_test_process_relaxation",
-                    "--nocapture",
-                ])
-                .env(STRICT_STORAGE_CHILD, "1")
-                .env(STRICT_STORAGE_TEST_ENV, "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success(),
-                "{stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
+            run_storage_child(
+                "base::connection::tests::strict_storage_env_ignores_test_process_relaxation",
+                STRICT_STORAGE_CHILD,
+                true,
             );
-            assert!(stdout.contains("1 passed"), "{stdout}");
             return;
         }
 
@@ -5172,56 +5013,11 @@ mod tests {
             "1"
         );
         drop(mem);
-        let key = SqlCipherKey::raw([0x42; 32]);
-        let dir = tempfile::tempdir().unwrap();
-        TRACED_SQLCIPHER_SETUP.lock().unwrap().clear();
-        let mut connection = rusqlite::Connection::open(dir.path().join("marmot.sqlite")).unwrap();
-        connection
-            .trace_v2(
-                TraceEventCodes::SQLITE_TRACE_STMT,
-                Some(trace_sqlcipher_setup_event),
-            )
-            .unwrap();
-        let store = SqliteAccountStorage::from_unkeyed_encrypted_connection_with_options(
-            connection,
-            &key,
-            SqliteStorageOptions::default(),
-        )
-        .unwrap();
-        let mut hardened = rusqlite::Connection::open(dir.path().join("hardened.sqlite")).unwrap();
-        hardened
-            .trace_v2(
-                TraceEventCodes::SQLITE_TRACE_STMT,
-                Some(trace_sqlcipher_setup_event),
-            )
-            .unwrap();
-        open_hardened_sqlcipher(&hardened, &key, SqlCipherHardening::live_cache()).unwrap();
-
-        let statements = TRACED_SQLCIPHER_SETUP.lock().unwrap().clone();
-        assert_eq!(
-            statements.iter().filter(|step| **step == "key").count(),
-            2,
-            "{statements:?}"
-        );
-        assert_eq!(
-            statements
-                .iter()
-                .filter(|step| **step == "cipher_memory_security")
-                .count(),
-            2,
-            "{statements:?}"
-        );
-        let conn = store.lock().unwrap();
-        assert_eq!(pragma_i64(&conn, "synchronous"), 2);
-        assert_eq!(pragma_string(&conn, "cipher_memory_security"), "1");
+        check_storage_pragmas(true);
     }
 
     #[test]
     fn encrypted_file_roundtrip_requires_the_correct_sqlcipher_key() {
-        use crate::base::test_support::{gid, sample_group};
-        use cgka_traits::storage::GroupStorage;
-        use cgka_traits::types::EpochId;
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("marmot.sqlite");
         let key = SqlCipherKey::raw([0x4a; 32]);
@@ -5264,9 +5060,7 @@ mod tests {
     /// has failed.
     #[test]
     fn concurrent_writer_contention_is_retried_not_surfaced() {
-        use crate::base::test_support::{gid, mid, sample_group, sample_message};
         use crate::protocol::storage::write_contention::{Release, SharedDatabase};
-        use cgka_traits::storage::MessageStorage;
 
         let db = SharedDatabase::new();
         let store = db.open();

@@ -70,14 +70,14 @@ impl Marmot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::test_support as support;
     use crate::conversions::{
         AccountAttachmentPageFfi, AccountAttachmentPageReadFfi, AccountAttachmentQueryFfi,
         AttachmentCategoryFfi, AttachmentHistoryChangeFfi, AttachmentLocalTargetFfi,
         AttachmentPageFfi, AttachmentTransferStateFfi, MediaAttachmentOutcomeFfi,
         MediaUploadAttachmentRequestFfi, MediaUploadRequestFfi, RetainedAttachmentsPageFfi,
     };
-    use cgka_traits::TransportEndpoint;
-    use marmot_app::{AccountSetupRequest, MarmotApp};
+    use marmot_app::MarmotApp;
     use nostr_sdk::local_relay::{LocalRelay, RateLimit};
     use std::collections::HashSet;
 
@@ -204,30 +204,12 @@ mod tests {
                 .with_allow_loopback_blob_endpoints(true)
                 .with_open_ranking_provider(None, Vec::new()),
         );
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
-        let endpoint = TransportEndpoint(url);
-        let account = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..Default::default()
-            })
+        let kit = support::kit(app);
+        let account = support::create_identity(&kit, url)
             .await
-            .unwrap()
             .account
             .account_id_hex;
-        let group = kit
-            .create_group(account.clone(), "attachment pages".into(), vec![], None)
-            .await
-            .unwrap()
-            .group_id_hex
-            .expect("selected members create a group");
+        let group = support::create_group(&kit, &account, "attachment pages", vec![]).await;
         let uploaded = kit
             .upload_media(
                 account.clone(),
@@ -279,16 +261,13 @@ mod tests {
                 .unwrap(),
         );
         assert!(first.has_more);
-        let account_first = account_page(
-            kit.account_attachment_history_page(
-                account.clone(),
-                AccountAttachmentQueryFfi::default(),
-                1,
-                None,
-            )
-            .await
-            .unwrap(),
-        );
+        let read_account = async |query, limit, cursor| {
+            kit.account_attachment_history_page(account.clone(), query, limit, cursor)
+                .await
+                .unwrap()
+        };
+        let account_first =
+            account_page(read_account(AccountAttachmentQueryFfi::default(), 1, None).await);
         assert_eq!(account_first.entries.len(), 1);
         assert_eq!(account_first.entries[0].group_id_hex, group);
         assert_eq!(
@@ -296,57 +275,45 @@ mod tests {
             first.entries[0].message_id_hex
         );
         assert!(account_first.next_cursor.is_some());
-        let account_baseline = account_first.version.clone();
-        assert_eq!(
+        let account_change = async |since| {
             kit.account_attachment_history_version(account.clone())
                 .await
                 .unwrap()
-                .change_since(account_baseline.clone()),
+                .change_since(since)
+        };
+        let account_baseline = account_first.version.clone();
+        assert_eq!(
+            account_change(account_baseline.clone()).await,
             AttachmentHistoryChangeFfi::Unchanged
         );
         let excluded_query = AccountAttachmentQueryFfi {
             groups: vec!["ab".repeat(16)],
             ..Default::default()
         };
-        let filtered = account_page(
-            kit.account_attachment_history_page(account.clone(), excluded_query.clone(), 1, None)
-                .await
-                .unwrap(),
-        );
+        let filtered = account_page(read_account(excluded_query.clone(), 1, None).await);
         assert!(filtered.entries.is_empty());
         assert!(
             filtered.next_cursor.is_some(),
             "a filtered empty page still has an authoritative continuation"
         );
-        let filtered_next = account_page(
-            kit.account_attachment_history_page(
-                account.clone(),
-                excluded_query,
-                59,
-                filtered.next_cursor.clone(),
-            )
-            .await
-            .unwrap(),
-        );
+        let filtered_next =
+            account_page(read_account(excluded_query, 59, filtered.next_cursor.clone()).await);
         assert!(filtered_next.entries.is_empty());
         assert!(
             filtered_next.next_cursor.is_none(),
             "a real resume must consume the remaining 59 candidates"
         );
         assert!(matches!(
-            kit.account_attachment_history_page(
-                account.clone(),
+            read_account(
                 AccountAttachmentQueryFfi::default(),
                 1,
                 filtered.next_cursor
             )
-            .await
-            .unwrap(),
+            .await,
             AccountAttachmentPageReadFfi::CursorMismatch
         ));
         assert!(matches!(
-            kit.account_attachment_history_page(
-                account.clone(),
+            read_account(
                 AccountAttachmentQueryFfi {
                     groups: vec!["invalid!".into()],
                     ..Default::default()
@@ -354,31 +321,31 @@ mod tests {
                 1,
                 None
             )
-            .await
-            .unwrap(),
+            .await,
             AccountAttachmentPageReadFfi::InvalidQuery
         ));
         for limit in [0, 101] {
             assert!(matches!(
-                kit.account_attachment_history_page(
-                    account.clone(),
-                    AccountAttachmentQueryFfi::default(),
-                    limit,
-                    None
-                )
-                .await
-                .unwrap(),
+                read_account(AccountAttachmentQueryFfi::default(), limit, None).await,
                 AccountAttachmentPageReadFfi::InvalidLimit
             ));
         }
-        let baseline = first.version.clone();
-        assert_eq!(
+        let group_change = async |since| {
             kit.attachment_history_version(account.clone(), group.clone())
                 .await
                 .unwrap()
-                .change_since(baseline.clone()),
+                .change_since(since)
+        };
+        let baseline = first.version.clone();
+        assert_eq!(
+            group_change(baseline.clone()).await,
             AttachmentHistoryChangeFfi::Unchanged
         );
+        let read_group = async |limit, cursor| {
+            kit.attachment_history_page(account.clone(), group.clone(), limit, cursor)
+                .await
+                .unwrap()
+        };
         let mut current = first.clone();
         let mut seen = HashSet::new();
         let mut retained_targets = Vec::new();
@@ -413,11 +380,7 @@ mod tests {
             if !current.has_more {
                 break;
             }
-            current = page(
-                kit.attachment_history_page(account.clone(), group.clone(), 1, current.next_cursor)
-                    .await
-                    .unwrap(),
-            );
+            current = page(read_group(1, current.next_cursor).await);
             assert!(seen.len() < 61);
         }
         assert_eq!(seen.len(), 60);
@@ -581,9 +544,7 @@ mod tests {
         ));
         for limit in [0, 101] {
             assert!(matches!(
-                kit.attachment_history_page(account.clone(), group.clone(), limit, None)
-                    .await
-                    .unwrap(),
+                read_group(limit, None).await,
                 AttachmentPageReadFfi::InvalidLimit
             ));
         }
@@ -601,39 +562,24 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            kit.attachment_history_version(account.clone(), group.clone())
-                .await
-                .unwrap()
-                .change_since(baseline.clone()),
+            group_change(baseline.clone()).await,
             AttachmentHistoryChangeFfi::Additions
         );
         assert_eq!(
-            kit.account_attachment_history_version(account.clone())
-                .await
-                .unwrap()
-                .change_since(account_baseline.clone()),
+            account_change(account_baseline.clone()).await,
             AttachmentHistoryChangeFfi::Additions
         );
         assert!(matches!(
-            kit.account_attachment_history_page(
-                account.clone(),
+            read_account(
                 AccountAttachmentQueryFfi::default(),
                 1,
                 account_first.next_cursor.clone()
             )
-            .await
-            .unwrap(),
+            .await,
             AccountAttachmentPageReadFfi::Page { .. }
         ));
         assert!(matches!(
-            kit.attachment_history_page(
-                account.clone(),
-                group.clone(),
-                1,
-                first.next_cursor.clone()
-            )
-            .await
-            .unwrap(),
+            read_group(1, first.next_cursor.clone()).await,
             AttachmentPageReadFfi::Page { .. }
         ));
         let deleted = first.entries[0].message_id_hex.clone();
@@ -641,41 +587,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            kit.attachment_history_version(account.clone(), group.clone())
-                .await
-                .unwrap()
-                .change_since(baseline),
+            group_change(baseline).await,
             AttachmentHistoryChangeFfi::RestartRequired
         );
         assert_eq!(
-            kit.account_attachment_history_version(account.clone())
-                .await
-                .unwrap()
-                .change_since(account_baseline),
+            account_change(account_baseline).await,
             AttachmentHistoryChangeFfi::RestartRequired
         );
         assert!(matches!(
-            kit.account_attachment_history_page(
-                account.clone(),
+            read_account(
                 AccountAttachmentQueryFfi::default(),
                 1,
                 account_first.next_cursor
             )
-            .await
-            .unwrap(),
+            .await,
             AccountAttachmentPageReadFfi::RestartRequired
         ));
         assert!(matches!(
-            kit.attachment_history_page(account.clone(), group.clone(), 1, first.next_cursor)
-                .await
-                .unwrap(),
+            read_group(1, first.next_cursor).await,
             AttachmentPageReadFfi::RestartRequired
         ));
-        let fresh = page(
-            kit.attachment_history_page(account.clone(), group.clone(), 100, None)
-                .await
-                .unwrap(),
-        );
+        let fresh = page(read_group(100, None).await);
         assert_eq!(fresh.entries.len(), 59);
         assert!(fresh.entries.iter().all(|e| e.message_id_hex != deleted));
         // A real retention-bearing send produces the otherwise opaque expiry
@@ -709,16 +641,8 @@ mod tests {
             .unwrap()
             .next_expiry
             .expect("the actual expiring send must produce an expiry token");
-        let expiring = account_page(
-            kit.account_attachment_history_page(
-                account.clone(),
-                AccountAttachmentQueryFfi::default(),
-                1,
-                None,
-            )
-            .await
-            .unwrap(),
-        );
+        let expiring =
+            account_page(read_account(AccountAttachmentQueryFfi::default(), 1, None).await);
         assert_eq!(expiring.next_expiry, Some(native_expiry));
         upload_task.abort();
         let _ = upload_task.await;

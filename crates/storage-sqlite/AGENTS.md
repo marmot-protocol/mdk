@@ -112,8 +112,9 @@ says how to pick the class. A `Cache` table also needs its cache in `src/app/cac
 | `src/shared/error.rs` | Shared-store redacting SQLite error mapper and result extension. |
 | `src/shared/migrations.rs`, `src/shared/v*.sql`, `src/shared/legacy.sql` | Independent `shared_schema_migrations` runner, frozen per-version schemas, and recognized retired columns. |
 | `src/shared/presentation.rs` | Accepted directory profile bytes and local revision under one shared-store transaction. |
+| `src/shared/relay_nip11.rs` | Installation-wide public NIP-11 relay capability cache and runtime-learned `TooLarge` / `pow:` bounds (`relay_nip11_cache`, migration `0008_relay_nip11_cache`, mdk#4637), bounded to 512 relays with redacted `Debug` output. |
 | `src/shared/migration_tests.rs`, `src/shared/assurance_tests.rs`, `src/shared/fixtures/` | Shared migration contract, populated historical upgrades and bounded interrupted-transaction recovery. |
-| `src/shared.rs` | `SqliteSharedStorage`: a separate non-account-scoped database for cross-identity state (public-directory cache and presentation, relay-telemetry/usage-diagnostics/audit-log settings, telemetry install id). |
+| `src/shared.rs` | `SqliteSharedStorage`: a separate non-account-scoped database for cross-identity state (public-directory cache and presentation, public NIP-11 relay capability cache, relay-telemetry/usage-diagnostics/audit-log settings, telemetry install id). |
 | `fixtures/` | Immutable account-database compatibility fixtures; see `fixtures/README.md`. |
 
 ## Invariants
@@ -145,6 +146,8 @@ says how to pick the class. A `Cache` table also needs its cache in `src/app/cac
   `docs/marmot-architecture/overview/local-artifact-safety.md#encrypted-media-files`.
 - Retained-anchor policy is engine/group policy. SQLite stores snapshots and policy bytes; the engine decides when to
   prune.
+- For any account/session migration change, including the runner or registry in `src/base/migrations.rs`, rebuild
+  the fresh database baseline as described in `src/base/migrations/AGENTS.md`.
 - Follow `docs/marmot-architecture/storage-format-v2.md`: numbered schema migrations gate database compatibility;
   independently decoded blobs carry artifact-local versions; new `cgka_messages` writes use normalized format 2;
   legacy format-1 rows remain readable and promote atomically on mutation.

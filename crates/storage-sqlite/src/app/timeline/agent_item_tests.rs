@@ -85,6 +85,10 @@ fn item_edit(id: &str, target: &str, at: u64, version: u64, state: &str) -> Stor
     )
 }
 
+fn record(store: &SqliteAppStorage, event: &StoredAppEvent) -> TimelineProjectionUpdate {
+    store.record_app_event(event).unwrap()
+}
+
 fn row(store: &SqliteAppStorage, id: &str) -> TimelineMessageRecord {
     store.timeline_message(GROUP, id).unwrap().unwrap()
 }
@@ -105,9 +109,7 @@ fn rows(store: &SqliteAppStorage) -> Vec<String> {
 #[test]
 fn an_item_row_holds_every_tag_of_its_latest_version() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    let first = store
-        .record_app_event(&item(ITEM, 10, 1, "running", 7))
-        .unwrap();
+    let first = record(&store, &item(ITEM, 10, 1, "running", 7));
     assert!(matches!(
         first.changes.as_slice(),
         [TimelineMessageChange::Upsert {
@@ -119,9 +121,7 @@ fn an_item_row_holds_every_tag_of_its_latest_version() {
     assert_eq!(first_row.tags, item_tags(1, "running", 7));
     assert_eq!(first_row.reply_to_message_id_hex, Some(hex('a')));
 
-    let update = store
-        .record_app_event(&item_edit("edit-2", ITEM, 11, 2, "done"))
-        .unwrap();
+    let update = record(&store, &item_edit("edit-2", ITEM, 11, 2, "done"));
     assert!(update.changes.iter().any(|change| matches!(
         change,
         TimelineMessageChange::Upsert { message, .. } if message.message_id_hex == ITEM
@@ -155,26 +155,20 @@ fn an_items_reply_target_is_the_turn_its_latest_version_names() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let mut first = item(ITEM, 10, 1, "running", 1);
     first.tags.retain(|t| t[0] != "started_by");
-    store.record_app_event(&first).unwrap();
+    record(&store, &first);
     assert_eq!(row(&store, ITEM).reply_to_message_id_hex, None);
 
-    store
-        .record_app_event(&item_edit("edit-2", ITEM, 11, 2, "done"))
-        .unwrap();
+    record(&store, &item_edit("edit-2", ITEM, 11, 2, "done"));
     assert_eq!(row(&store, ITEM).reply_to_message_id_hex, Some(hex('a')));
 }
 
 #[test]
 fn an_edit_that_arrives_before_its_item_is_held_and_applied() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&item_edit("edit-2", ITEM, 11, 2, "waiting"))
-        .unwrap();
+    record(&store, &item_edit("edit-2", ITEM, 11, 2, "waiting"));
     assert_eq!(row(&store, ITEM).plaintext, "v2 waiting");
 
-    store
-        .record_app_event(&item(ITEM, 10, 1, "running", 1))
-        .unwrap();
+    record(&store, &item(ITEM, 10, 1, "running", 1));
 
     let latest = row(&store, ITEM);
     assert_eq!(latest.plaintext, "v2 waiting");
@@ -198,37 +192,37 @@ fn an_item_whose_first_event_never_arrives_is_shown_from_its_edits() {
     store
         .record_app_event_with_retention(&item_edit("edit-3", ITEM, 30, 3, "running"), retention)
         .unwrap();
-    store
-        .record_app_event(&item_edit("edit-4", ITEM, 40, 4, "waiting"))
-        .unwrap();
+    record(&store, &item_edit("edit-4", ITEM, 40, 4, "waiting"));
     let mut foreign = item_edit("edit-9", ITEM, 50, 9, "done");
     foreign.sender = "someone".to_owned();
-    store.record_app_event(&foreign).unwrap();
+    record(&store, &foreign);
     let mut two_targets = item_edit("edit-8", ITEM, 20, 8, "failed");
     two_targets.tags.push(tag(&["e", "other"]));
-    store.record_app_event(&two_targets).unwrap();
+    record(&store, &two_targets);
     // An edit of a chat message that never arrived is no item.
-    store
-        .record_app_event(&event(
+    record(
+        &store,
+        &event(
             "chat-edit",
             "agent",
             25,
             MARMOT_APP_EVENT_KIND_EDIT,
             vec![tag(&["e", "chat"])],
             "fixed",
-        ))
-        .unwrap();
+        ),
+    );
 
-    store
-        .record_app_event(&event(
+    record(
+        &store,
+        &event(
             "reply",
             "member",
             60,
             MARMOT_APP_EVENT_KIND_CHAT,
             vec![tag(&["e", ITEM]), tag(&["q", ITEM])],
             "What happened?",
-        ))
-        .unwrap();
+        ),
+    );
 
     for _ in 0..2 {
         assert_eq!(rows(&store), [ITEM, "reply"]);
@@ -249,9 +243,7 @@ fn an_item_whose_first_event_never_arrives_is_shown_from_its_edits() {
         store.rebuild_message_timeline_for_group(GROUP).unwrap();
     }
 
-    store
-        .record_app_event(&item(ITEM, 10, 1, "running", 1))
-        .unwrap();
+    record(&store, &item(ITEM, 10, 1, "running", 1));
     let first = row(&store, ITEM);
     assert!(!first.agent_item_first_event_missing);
     assert_eq!(first.timeline_at, 10);
@@ -268,12 +260,10 @@ fn an_item_whose_first_event_never_arrives_is_shown_from_its_edits() {
 #[test]
 fn a_backdated_edit_received_later_cannot_take_an_item_shown_from_its_edits() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&item_edit("edit-5", ITEM, 30, 5, "waiting"))
-        .unwrap();
+    record(&store, &item_edit("edit-5", ITEM, 30, 5, "waiting"));
     let mut forged = item_edit("forged", ITEM, 1, 9, "done");
     forged.sender = "someone".to_owned();
-    store.record_app_event(&forged).unwrap();
+    record(&store, &forged);
     for _ in 0..2 {
         let held = row(&store, ITEM);
         assert_eq!(held.sender, "agent");
@@ -294,7 +284,7 @@ fn an_item_shown_from_its_edits_can_be_deleted_by_its_agent() {
     let thread_root = hex('e');
     let mut edit_with_thread = item_edit("edit-2", ITEM, 20, 2, "running");
     edit_with_thread.tags.push(tag(&["E", &thread_root]));
-    store.record_app_event(&edit_with_thread).unwrap();
+    record(&store, &edit_with_thread);
     let delete = |id: &str, sender: &str, at: u64| {
         event(
             id,
@@ -305,13 +295,9 @@ fn an_item_shown_from_its_edits_can_be_deleted_by_its_agent() {
             "",
         )
     };
-    store
-        .record_app_event(&delete("forged", "someone", 21))
-        .unwrap();
+    record(&store, &delete("forged", "someone", 21));
     assert!(!row(&store, ITEM).deleted);
-    store
-        .record_app_event(&delete("delete", "agent", 22))
-        .unwrap();
+    record(&store, &delete("delete", "agent", 22));
     for _ in 0..2 {
         assert!(row(&store, ITEM).deleted);
         store.rebuild_message_timeline_for_group(GROUP).unwrap();
@@ -319,16 +305,19 @@ fn an_item_shown_from_its_edits_can_be_deleted_by_its_agent() {
 
     // Before scrubbing, the synthetic message_timeline row still holds the
     // edit's agent-item tags (title, command fields, native payload).
-    let raw_tags_before: String = account
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT tags_json FROM message_timeline
+    let raw_tags = || {
+        account
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT tags_json FROM message_timeline
              WHERE group_id_hex = ?1 AND message_id_hex = ?2",
-            rusqlite::params![GROUP, ITEM],
-            |r| r.get(0),
-        )
-        .unwrap();
+                rusqlite::params![GROUP, ITEM],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    let raw_tags_before = raw_tags();
     assert!(raw_tags_before.contains("Running a command"));
     assert!(raw_tags_before.contains("item/completed"));
 
@@ -338,20 +327,23 @@ fn an_item_shown_from_its_edits_can_be_deleted_by_its_agent() {
         .scrub_settled_deleted_app_events(GROUP, Some(10), Some(10))
         .unwrap();
     assert!(scrubbed.scrubbed_events >= 2);
-    let (edit_pt, edit_tags, edit_scrubbed): (String, String, i64) = account
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT plaintext, tags_json, content_scrubbed FROM app_events
-             WHERE group_id_hex = ?1 AND message_id_hex = 'edit-2'",
-            rusqlite::params![GROUP],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(
-        (edit_pt.as_str(), edit_tags.as_str(), edit_scrubbed),
-        ("", "[]", 1)
-    );
+    let stored_content = |id: &str| -> (String, String, i64) {
+        account
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT plaintext, tags_json, content_scrubbed FROM app_events
+             WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+                rusqlite::params![GROUP, id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    };
+    let assert_scrubbed_edit = |id: &str| {
+        let (text, tags, scrubbed) = stored_content(id);
+        assert_eq!((text.as_str(), tags.as_str(), scrubbed), ("", "[]", 1));
+    };
+    assert_scrubbed_edit("edit-2");
 
     let (tl_pt, tl_tags, tl_deleted, tl_edit, tl_media): (
         String,
@@ -390,51 +382,18 @@ fn an_item_shown_from_its_edits_can_be_deleted_by_its_agent() {
             .map(|thread| thread.root_message_id_hex.as_str()),
         Some(thread_root.as_str()),
     );
-    let rebuilt_raw_tags: String = account
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT tags_json FROM message_timeline
-             WHERE group_id_hex = ?1 AND message_id_hex = ?2",
-            rusqlite::params![GROUP, ITEM],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let rebuilt_raw_tags = raw_tags();
     assert_eq!(rebuilt_raw_tags, format!(r#"[["E","{thread_root}"]]"#));
 
     // A late-arriving edit targeting the scrubbed synthetic item is inserted
     // scrubbed directly (even before any epoch advance).
     let late_edit = item_edit("edit-3-late", ITEM, 30, 3, "done");
-    store.record_app_event(&late_edit).unwrap();
-    let (late_pt, late_tags, late_scrubbed): (String, String, i64) = account
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT plaintext, tags_json, content_scrubbed FROM app_events
-             WHERE group_id_hex = ?1 AND message_id_hex = 'edit-3-late'",
-            rusqlite::params![GROUP],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(
-        (late_pt.as_str(), late_tags.as_str(), late_scrubbed),
-        ("", "[]", 1)
-    );
+    record(&store, &late_edit);
+    assert_scrubbed_edit("edit-3-late");
 
     // Late arrival of the missing original item cannot resurrect content or tags.
-    store
-        .record_app_event(&item(ITEM, 10, 1, "running", 1))
-        .unwrap();
-    let (orig_pt, orig_tags, orig_scrubbed): (String, String, i64) = account
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT plaintext, tags_json, content_scrubbed FROM app_events
-             WHERE group_id_hex = ?1 AND message_id_hex = ?2",
-            rusqlite::params![GROUP, ITEM],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
+    record(&store, &item(ITEM, 10, 1, "running", 1));
+    let (orig_pt, orig_tags, orig_scrubbed) = stored_content(ITEM);
     assert_eq!(orig_pt, "");
     assert_eq!(orig_tags, format!(r#"[["E","{thread_root}"]]"#));
     assert_eq!(orig_scrubbed, 1);
@@ -450,24 +409,16 @@ fn an_item_shown_from_its_edits_can_be_deleted_by_its_agent() {
 #[test]
 fn the_highest_version_wins_in_any_order_and_a_late_older_one_is_ignored() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&item(ITEM, 10, 1, "running", 1))
-        .unwrap();
+    record(&store, &item(ITEM, 10, 1, "running", 1));
     // Within one second, and with ids whose order disagrees with the versions.
-    store
-        .record_app_event(&item_edit("aa-v3", ITEM, 10, 3, "done"))
-        .unwrap();
+    record(&store, &item_edit("aa-v3", ITEM, 10, 3, "done"));
     assert_eq!(row(&store, ITEM).plaintext, "v3 done");
 
-    store
-        .record_app_event(&item_edit("ff-v2", ITEM, 10, 2, "running"))
-        .unwrap();
+    record(&store, &item_edit("ff-v2", ITEM, 10, 2, "running"));
     assert_eq!(row(&store, ITEM).plaintext, "v3 done");
 
     // A later second does not beat a higher version either.
-    store
-        .record_app_event(&item_edit("late-v2", ITEM, 99, 2, "failed"))
-        .unwrap();
+    record(&store, &item_edit("late-v2", ITEM, 99, 2, "failed"));
     let latest = row(&store, ITEM);
     assert_eq!(latest.plaintext, "v3 done");
     assert_eq!(latest.agent_item.unwrap().version, 3);
@@ -476,21 +427,15 @@ fn the_highest_version_wins_in_any_order_and_a_late_older_one_is_ignored() {
 #[test]
 fn an_edit_no_newer_than_the_first_event_or_unreadable_or_foreign_is_ignored() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&item(ITEM, 10, 2, "running", 1))
-        .unwrap();
-    store
-        .record_app_event(&item_edit("same", ITEM, 11, 2, "done"))
-        .unwrap();
-    store
-        .record_app_event(&item_edit("older", ITEM, 12, 1, "done"))
-        .unwrap();
+    record(&store, &item(ITEM, 10, 2, "running", 1));
+    record(&store, &item_edit("same", ITEM, 11, 2, "done"));
+    record(&store, &item_edit("older", ITEM, 12, 1, "done"));
     let mut unreadable = item_edit("unreadable", ITEM, 13, 5, "done");
     unreadable.tags.retain(|t| t[0] != "state");
-    store.record_app_event(&unreadable).unwrap();
+    record(&store, &unreadable);
     let mut foreign = item_edit("foreign", ITEM, 14, 6, "done");
     foreign.sender = "mallory".to_owned();
-    store.record_app_event(&foreign).unwrap();
+    record(&store, &foreign);
 
     let latest = row(&store, ITEM);
     assert_eq!(latest.plaintext, "v2 running");
@@ -501,39 +446,33 @@ fn an_edit_no_newer_than_the_first_event_or_unreadable_or_foreign_is_ignored() {
 fn a_turns_rows_follow_seq_within_one_second() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     // Ids sort opposite to seq, which ordered them before.
-    store
-        .record_app_event(&item("c-first", 10, 1, "running", 1))
-        .unwrap();
-    store
-        .record_app_event(&item("b-second", 10, 1, "running", 2))
-        .unwrap();
-    store
-        .record_app_event(&item("a-third", 10, 1, "running", 3))
-        .unwrap();
-    store
-        .record_app_event(&event(
+    record(&store, &item("c-first", 10, 1, "running", 1));
+    record(&store, &item("b-second", 10, 1, "running", 2));
+    record(&store, &item("a-third", 10, 1, "running", 3));
+    record(
+        &store,
+        &event(
             "prompt",
             "alice",
             9,
             MARMOT_APP_EVENT_KIND_CHAT,
             Vec::new(),
             "go",
-        ))
-        .unwrap();
-    store
-        .record_app_event(&event(
+        ),
+    );
+    record(
+        &store,
+        &event(
             "answer",
             "agent",
             11,
             MARMOT_APP_EVENT_KIND_CHAT,
             vec![tag(&["turn", "turn-1"])],
             "done",
-        ))
-        .unwrap();
+        ),
+    );
     // A later version names a later seq; the row stays where it began.
-    store
-        .record_app_event(&item_edit("edit", "c-first", 10, 2, "done"))
-        .unwrap();
+    record(&store, &item_edit("edit", "c-first", 10, 2, "done"));
 
     let expected = ["prompt", "c-first", "b-second", "a-third", "answer"];
     assert_eq!(rows(&store), expected);
@@ -588,11 +527,10 @@ fn a_turns_rows_follow_seq_within_one_second() {
 #[test]
 fn an_answer_or_a_control_has_no_row() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&item(ITEM, 10, 1, "waiting", 1))
-        .unwrap();
-    let update = store
-        .record_app_event(&event(
+    record(&store, &item(ITEM, 10, 1, "waiting", 1));
+    let update = record(
+        &store,
+        &event(
             "request",
             "alice",
             11,
@@ -603,8 +541,8 @@ fn an_answer_or_a_control_has_no_row() {
                 tag(&["details", r#"{"action":"choice","choice":"allow"}"#]),
             ],
             "Allow once",
-        ))
-        .unwrap();
+        ),
+    );
     assert!(update.changes.iter().all(|change| !matches!(
         change,
         TimelineMessageChange::Upsert { message, .. } if message.message_id_hex == "request"
@@ -617,16 +555,17 @@ fn an_answer_or_a_control_has_no_row() {
 #[test]
 fn an_item_in_the_old_shape_is_an_unreadable_row() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&event(
+    record(
+        &store,
+        &event(
             "old",
             "agent",
             10,
             MARMOT_APP_EVENT_KIND_AGENT_ITEM,
             vec![tag(&["status", "error"]), tag(&["e", &hex('a')])],
             r#"{"v":1,"status":"error","text":"could not deliver"}"#,
-        ))
-        .unwrap();
+        ),
+    );
     let old = row(&store, "old");
     assert_eq!(old.kind, MARMOT_APP_EVENT_KIND_AGENT_ITEM);
     assert_eq!(old.agent_item, None);
@@ -656,12 +595,10 @@ fn an_item_in_a_thread_stays_where_its_first_event_placed_it() {
         event.tags.retain(|tag| tag[0] != "started_by");
         event
     };
-    store
-        .record_app_event(&item("task", 9, 1, "running", 1))
-        .unwrap();
+    record(&store, &item("task", 9, 1, "running", 1));
     let mut first = unstarted(item("nested", 10, 1, "running", 7));
     first.tags.extend(thread("task", "subtask"));
-    store.record_app_event(&first).unwrap();
+    record(&store, &first);
     let placed = Some(TimelineThreadRef {
         root_message_id_hex: "task".to_owned(),
         parent_message_id_hex: "subtask".to_owned(),
@@ -673,15 +610,16 @@ fn an_item_in_a_thread_stays_where_its_first_event_placed_it() {
         Some("subtask")
     );
 
-    store
-        .record_app_event(&unstarted(item_edit("edit-2", "nested", 11, 2, "running")))
-        .unwrap();
+    record(
+        &store,
+        &unstarted(item_edit("edit-2", "nested", 11, 2, "running")),
+    );
     assert_eq!(row(&store, "nested").thread, placed);
     let mut moved = unstarted(item_edit("edit-3", "nested", 12, 3, "done"));
     moved
         .tags
         .extend(thread("elsewhere", "elsewhere").into_iter().take(3));
-    store.record_app_event(&moved).unwrap();
+    record(&store, &moved);
     for _ in 0..2 {
         let latest = row(&store, "nested");
         assert_eq!(latest.plaintext, "v3 done");
@@ -699,11 +637,11 @@ fn an_item_outside_a_thread_takes_its_edits_tags_but_never_joins_a_thread() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let mut first = item(ITEM, 10, 1, "running", 1);
     first.tags.push(tag(&["p", "someone"]));
-    store.record_app_event(&first).unwrap();
+    record(&store, &first);
     let mut edit = item_edit("edit-2", ITEM, 11, 2, "done");
     edit.tags.push(tag(&["p", "someone-else"]));
     edit.tags.push(tag(&["E", "elsewhere"]));
-    store.record_app_event(&edit).unwrap();
+    record(&store, &edit);
 
     let latest = row(&store, ITEM);
     let mut expected = item_tags(2, "done", 102);
@@ -727,18 +665,14 @@ fn an_item_shown_from_its_edits_sits_in_the_thread_they_name() {
         ]);
         edit
     };
-    store
-        .record_app_event(&in_thread(
-            item_edit("edit-2", ITEM, 20, 2, "running"),
-            "task",
-        ))
-        .unwrap();
-    store
-        .record_app_event(&in_thread(
-            item_edit("edit-3", ITEM, 30, 3, "done"),
-            "elsewhere",
-        ))
-        .unwrap();
+    record(
+        &store,
+        &in_thread(item_edit("edit-2", ITEM, 20, 2, "running"), "task"),
+    );
+    record(
+        &store,
+        &in_thread(item_edit("edit-3", ITEM, 30, 3, "done"), "elsewhere"),
+    );
     let held = row(&store, ITEM);
     assert_eq!(held.plaintext, "v3 done");
     assert_eq!(
@@ -749,6 +683,21 @@ fn an_item_shown_from_its_edits_sits_in_the_thread_they_name() {
         })
     );
     assert_eq!(held.reply_to_message_id_hex.as_deref(), Some("task"));
+}
+
+fn imported(event: StoredAppEvent) -> ImportedAppEvent {
+    ImportedAppEvent {
+        message_id_hex: event.message_id_hex,
+        source_epoch: 3,
+        sender: event.sender,
+        plaintext: event.plaintext,
+        kind: event.kind,
+        tags: event.tags,
+        created_at: event.recorded_at,
+        retention: None,
+        moderation_grant: None,
+        file_keys: Vec::new(),
+    }
 }
 
 /// An item's edit imported from a sibling's history, without the first event,
@@ -764,36 +713,21 @@ fn an_item_shown_from_an_imported_edit_names_the_import_source() {
             Some(AppMessageRetentionDecision::new(20, 60)),
         )
         .unwrap();
-    store
-        .record_app_event(&event(
+    record(
+        &store,
+        &event(
             "delete",
             "agent",
             21,
             MARMOT_APP_EVENT_KIND_DELETE,
             vec![tag(&["e", "aa-edit"])],
             "",
-        ))
-        .unwrap();
+        ),
+    );
     let edit = item_edit("edit-2", ITEM, 20, 2, "running");
     let slot = [7; 32];
     store
-        .import_app_events(
-            GROUP,
-            &slot,
-            &[ImportedAppEvent {
-                message_id_hex: edit.message_id_hex.clone(),
-                source_epoch: 3,
-                sender: edit.sender.clone(),
-                plaintext: edit.plaintext.clone(),
-                kind: edit.kind,
-                tags: edit.tags.clone(),
-                created_at: edit.recorded_at,
-                retention: None,
-                moderation_grant: None,
-                file_keys: Vec::new(),
-            }],
-            100,
-        )
+        .import_app_events(GROUP, &slot, &[imported(edit)], 100)
         .unwrap();
     let held = row(&store, ITEM);
     assert!(held.agent_item_first_event_missing);
@@ -810,18 +744,6 @@ fn an_item_shown_from_an_imported_edit_names_the_import_source() {
 /// keeps it.
 #[test]
 fn an_import_that_deletes_the_only_edit_removes_the_item_from_open_timelines() {
-    let imported = |event: StoredAppEvent| ImportedAppEvent {
-        message_id_hex: event.message_id_hex,
-        source_epoch: 3,
-        sender: event.sender,
-        plaintext: event.plaintext,
-        kind: event.kind,
-        tags: event.tags,
-        created_at: event.recorded_at,
-        retention: None,
-        moderation_grant: None,
-        file_keys: Vec::new(),
-    };
     let delete_edit = || {
         imported(event(
             "delete",
@@ -834,9 +756,7 @@ fn an_import_that_deletes_the_only_edit_removes_the_item_from_open_timelines() {
     };
     let item_change = |batch: Vec<ImportedAppEvent>| {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        store
-            .record_app_event(&item_edit("edit-2", ITEM, 20, 2, "running"))
-            .unwrap();
+        record(&store, &item_edit("edit-2", ITEM, 20, 2, "running"));
         let changes = store
             .import_app_events(GROUP, &[7; 32], &batch, 100)
             .unwrap()
@@ -899,15 +819,10 @@ fn an_item_retention_removed_is_not_shown_again_from_a_late_edit() {
 fn an_edit_naming_no_event_id_shows_no_item() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     for target in ["item", &ITEM.to_uppercase()] {
-        store
-            .record_app_event(&item_edit(
-                &format!("edit-{target}"),
-                target,
-                20,
-                2,
-                "waiting",
-            ))
-            .unwrap();
+        record(
+            &store,
+            &item_edit(&format!("edit-{target}"), target, 20, 2, "waiting"),
+        );
     }
     for _ in 0..2 {
         assert!(rows(&store).is_empty());
@@ -921,17 +836,11 @@ fn an_edit_naming_no_event_id_shows_no_item() {
 fn a_row_shown_from_an_edit_of_an_edit_goes_when_that_edit_arrives() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let earlier = hex('e');
-    store
-        .record_app_event(&item(ITEM, 10, 1, "running", 1))
-        .unwrap();
-    store
-        .record_app_event(&item_edit("edit-3", &earlier, 30, 3, "done"))
-        .unwrap();
+    record(&store, &item(ITEM, 10, 1, "running", 1));
+    record(&store, &item_edit("edit-3", &earlier, 30, 3, "done"));
     assert_eq!(rows(&store), [ITEM.to_owned(), earlier.clone()]);
 
-    let update = store
-        .record_app_event(&item_edit(&earlier, ITEM, 20, 2, "running"))
-        .unwrap();
+    let update = record(&store, &item_edit(&earlier, ITEM, 20, 2, "running"));
     assert!(update.changes.iter().any(|change| matches!(
         change,
         TimelineMessageChange::Remove { message_id_hex, .. } if *message_id_hex == earlier
@@ -957,26 +866,16 @@ fn a_reply_quoting_a_row_shown_from_an_edit_loses_its_quote_when_that_row_goes()
     );
     for not_an_item in [item_edit(&earlier, ITEM, 20, 2, "running"), reaction] {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        store
-            .record_app_event(&item(ITEM, 10, 1, "running", 1))
-            .unwrap();
-        store
-            .record_app_event(&item_edit("edit-3", &earlier, 30, 3, "done"))
-            .unwrap();
+        record(&store, &item(ITEM, 10, 1, "running", 1));
+        record(&store, &item_edit("edit-3", &earlier, 30, 3, "done"));
         let quote = vec![tag(&["e", &earlier])];
-        store
-            .record_app_event(&event(
-                &reply,
-                "alice",
-                40,
-                MARMOT_APP_EVENT_KIND_CHAT,
-                quote,
-                "ok",
-            ))
-            .unwrap();
+        record(
+            &store,
+            &event(&reply, "alice", 40, MARMOT_APP_EVENT_KIND_CHAT, quote, "ok"),
+        );
         assert!(row(&store, &reply).reply_preview.is_some());
 
-        let update = store.record_app_event(&not_an_item).unwrap();
+        let update = record(&store, &not_an_item);
         assert!(
             update.changes.iter().any(|change| matches!(
                 change,

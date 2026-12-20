@@ -5,8 +5,8 @@ use crate::common;
 
 use cgka_traits::GroupId;
 use common::{
-    Comparison, T0, confirm_both, deliver_request, device_group, existing, new_device, published,
-    slot, to_comparison, welcome_signer,
+    Comparison, T0, answer, confirm_both, deliver_answer, deliver_request, device_group, existing,
+    new_device, published, slot, to_comparison, welcome_signer,
 };
 use marmot_pairing::{
     ANSWER_WINDOW_SECS, CancelReason, ConfirmSender, EndReason, ExistingDeviceEvent, IgnoreReason,
@@ -78,16 +78,27 @@ fn pairing_generated_schedules_preserve_confirmation_authority() {
             self.new_confirm = Some(confirm);
         }
 
+        fn cancel_existing(&mut self, cancel: PairingCancel) {
+            self.new_ended = true;
+            self.existing_ended = true;
+            self.pair
+                .existing
+                .receive(&PairingMessage::Cancel(cancel), self.now, self.now);
+        }
+
+        fn cancel_new(&mut self, cancel: PairingCancel) {
+            self.existing_ended = true;
+            self.new_ended = true;
+            self.pair
+                .new
+                .receive(&PairingMessage::Cancel(cancel), self.now);
+        }
+
         fn action(&mut self, action: u8) {
             let session = self.pair.session_id();
             match action {
                 0 => {
-                    if let Ok(confirm) = self.pair.existing.confirm_link(
-                        &session,
-                        device_group(),
-                        welcome_signer(),
-                        self.now,
-                    ) {
+                    if let Ok(confirm) = self.pair.confirm_existing(self.now) {
                         assert!(!self.existing_approved, "one existing-device decision");
                         self.new_decided_first.get_or_insert(false);
                         self.existing_approved = true;
@@ -149,44 +160,24 @@ fn pairing_generated_schedules_preserve_confirmation_authority() {
                 }
                 7 => {
                     if let Some(cancel) = self.pair.new.cancel() {
-                        self.new_ended = true;
-                        self.existing_ended = true;
-                        self.pair.existing.receive(
-                            &PairingMessage::Cancel(cancel),
-                            self.now,
-                            self.now,
-                        );
+                        self.cancel_existing(cancel);
                     }
                 }
                 8 => {
                     if let Some(cancel) = self.pair.existing.cancel(&session) {
-                        self.existing_ended = true;
-                        self.new_ended = true;
-                        self.pair
-                            .new
-                            .receive(&PairingMessage::Cancel(cancel), self.now);
+                        self.cancel_new(cancel);
                     }
                 }
                 9 => {
                     self.now = T0 + SESSION_TTL_SECS;
                     if let Some(cancel) = self.pair.new.expire(self.now) {
-                        self.new_ended = true;
-                        self.existing_ended = true;
-                        self.pair.existing.receive(
-                            &PairingMessage::Cancel(cancel),
-                            self.now,
-                            self.now,
-                        );
+                        self.cancel_existing(cancel);
                     }
                     for cancel in self.pair.existing.expire(self.now) {
                         assert_eq!(cancel.session_id, session);
                         assert_eq!(cancel.reason, CancelReason::Timeout);
                         self.existing_timeout_cancels += 1;
-                        self.existing_ended = true;
-                        self.new_ended = true;
-                        self.pair
-                            .new
-                            .receive(&PairingMessage::Cancel(cancel), self.now);
+                        self.cancel_new(cancel);
                     }
                 }
                 10 => {
@@ -333,9 +324,7 @@ fn pairing_new_device_shows_no_code_before_an_answer() {
     deliver_request(&mut existing, &request, T0);
     assert_eq!(existing.code(&request.session_id, T0), None);
     assert!(!existing.can_offer_link(&request.session_id, T0));
-    let answer = existing
-        .answer_pinned(&request.session_id, &published(), [0x22; 32], T0)
-        .expect("answer");
+    let answer = answer(&mut existing, &request, 0x22, T0);
     assert_eq!(
         existing.code(&request.session_id, T0),
         None,
@@ -349,6 +338,13 @@ fn pairing_new_device_shows_no_code_before_an_answer() {
     assert_eq!(new.existing_device_slot(), Some(slot(1)));
 }
 
+fn timeout_cancel(session_id: SessionId) -> PairingCancel {
+    PairingCancel {
+        session_id,
+        reason: CancelReason::Timeout,
+    }
+}
+
 #[test]
 fn pairing_request_expires_ten_minutes_without_an_answer() {
     let deadline = T0 + REQUEST_TTL_SECS;
@@ -358,10 +354,7 @@ fn pairing_request_expires_ten_minutes_without_an_answer() {
     assert_eq!(new.expire(deadline - 1), None);
     assert_eq!(
         new.expire(deadline),
-        Some(PairingCancel {
-            session_id: request.session_id,
-            reason: CancelReason::Timeout,
-        })
+        Some(timeout_cancel(request.session_id))
     );
     assert_eq!(new.end_reason(), Some(&EndReason::Timeout));
     assert_eq!(new.expire(deadline), None, "once");
@@ -370,9 +363,7 @@ fn pairing_request_expires_ten_minutes_without_an_answer() {
     let (mut late, request) = new_device(1, T0);
     let mut existing_device = existing(1);
     deliver_request(&mut existing_device, &request, T0);
-    let answer = existing_device
-        .answer_pinned(&request.session_id, &published(), [0x22; 32], deadline - 1)
-        .expect("still live one second before");
+    let answer = answer(&mut existing_device, &request, 0x22, deadline - 1);
     assert!(matches!(
         late.receive(&PairingMessage::Answer(answer), deadline),
         NewDeviceEvent::Ended {
@@ -408,13 +399,8 @@ fn pairing_session_expires_ten_minutes_after_the_answer() {
         let (mut new, request) = new_device(1, T0);
         let mut existing_device = existing(1);
         deliver_request(&mut existing_device, &request, T0);
-        let answer = existing_device
-            .answer_pinned(&request.session_id, &published(), [0x22; 32], answered)
-            .expect("answer");
-        let NewDeviceEvent::Reveal(reveal) = new.receive(&PairingMessage::Answer(answer), answered)
-        else {
-            panic!("expected a reveal");
-        };
+        let answer = answer(&mut existing_device, &request, 0x22, answered);
+        let reveal = deliver_answer(&mut new, answer, answered);
         existing_device.receive(&PairingMessage::Reveal(reveal), answered, answered);
         (new, existing_device, request.session_id)
     };
@@ -447,10 +433,7 @@ fn pairing_session_expires_ten_minutes_after_the_answer() {
     assert_eq!(existing_device.code(&session_id, deadline), None);
     assert_eq!(
         existing_device.expire(deadline),
-        vec![PairingCancel {
-            session_id,
-            reason: CancelReason::Timeout,
-        }],
+        vec![timeout_cancel(session_id)],
         "the refused tap still leaves the cancel to send"
     );
 
@@ -459,10 +442,7 @@ fn pairing_session_expires_ten_minutes_after_the_answer() {
     let (_, mut existing_device, session_id) = run();
     assert_eq!(
         existing_device.expire(deadline + REQUEST_TTL_SECS),
-        vec![PairingCancel {
-            session_id,
-            reason: CancelReason::Timeout,
-        }]
+        vec![timeout_cancel(session_id)]
     );
     let (mut new, mut existing_device, session_id) = run();
     let existing_confirm = existing_device
@@ -477,10 +457,7 @@ fn pairing_session_expires_ten_minutes_after_the_answer() {
         ExistingDeviceEvent::Ended {
             session_id,
             reason: EndReason::Timeout,
-            cancel: Some(PairingCancel {
-                session_id,
-                reason: CancelReason::Timeout,
-            }),
+            cancel: Some(timeout_cancel(session_id)),
         }
     );
 }
@@ -496,9 +473,7 @@ fn pairing_later_traffic_ends_quiet_sessions() {
         let now = T0 + u64::from(session) * SESSION_TTL_SECS;
         let (_, request) = new_device(session, now);
         deliver_request(&mut existing_device, &request, now);
-        existing_device
-            .answer_pinned(&request.session_id, &published(), [0x22; 32], now)
-            .expect("the last session ran out, so this request is alone");
+        answer(&mut existing_device, &request, 0x22, now);
     }
     let end = T0 + u64::from(sessions) * SESSION_TTL_SECS;
     assert_eq!(
@@ -511,8 +486,7 @@ fn pairing_later_traffic_ends_quiet_sessions() {
 
 /// A `&mut` call that takes `now`, made as a comparison runs out, and any
 /// cancel it returned.
-type ExistingDeviceCall = fn(&mut Comparison, u64) -> Option<PairingCancel>;
-type NewDeviceCall = fn(&mut Comparison, u64) -> Option<PairingCancel>;
+type TimedCall = fn(&mut Comparison, u64) -> Option<PairingCancel>;
 
 fn existing_cancel(event: ExistingDeviceEvent) -> Option<PairingCancel> {
     match event {
@@ -530,7 +504,7 @@ fn new_cancel(event: NewDeviceEvent) -> Option<PairingCancel> {
 
 #[test]
 fn pairing_every_timed_call_ends_a_session_that_ran_out() {
-    let existing_device_calls: [(&str, ExistingDeviceCall); 7] = [
+    let existing_device_calls: [(&str, TimedCall); 7] = [
         ("receive for another session", |pair, now| {
             let (_, other) = new_device(9, now);
             existing_cancel(
@@ -558,10 +532,7 @@ fn pairing_every_timed_call_ends_a_session_that_ran_out() {
             None
         }),
         ("confirm_link", |pair, now| {
-            let session_id = pair.session_id();
-            let _ = pair
-                .existing
-                .confirm_link(&session_id, device_group(), welcome_signer(), now);
+            let _ = pair.confirm_existing(now);
             None
         }),
         ("reject_link", |pair, now| {
@@ -571,7 +542,7 @@ fn pairing_every_timed_call_ends_a_session_that_ran_out() {
         }),
         ("expire", |pair, now| pair.existing.expire(now).pop()),
     ];
-    let new_device_calls: [(&str, NewDeviceCall); 5] = [
+    let new_device_calls: [(&str, TimedCall); 5] = [
         ("receive for another session", |pair, now| {
             let (_, other) = new_device(9, now);
             new_cancel(pair.new.receive(&PairingMessage::Request(other), now))
@@ -594,10 +565,7 @@ fn pairing_every_timed_call_ends_a_session_that_ran_out() {
 
     for (name, call) in existing_device_calls {
         let mut pair = to_comparison(T0);
-        let timeout = PairingCancel {
-            session_id: pair.session_id(),
-            reason: CancelReason::Timeout,
-        };
+        let timeout = timeout_cancel(pair.session_id());
         let first = call(&mut pair, ran_out);
         assert_eq!(
             pair.existing.sessions_holding_secrets(),
@@ -616,10 +584,7 @@ fn pairing_every_timed_call_ends_a_session_that_ran_out() {
     }
     for (name, call) in new_device_calls {
         let mut pair = to_comparison(T0);
-        let timeout = PairingCancel {
-            session_id: pair.session_id(),
-            reason: CancelReason::Timeout,
-        };
+        let timeout = timeout_cancel(pair.session_id());
         let first = call(&mut pair, ran_out);
         assert!(!pair.new.holds_secrets(), "new device, {name}");
         let cancels: Vec<_> = first.into_iter().chain(pair.new.expire(ran_out)).collect();
@@ -785,8 +750,7 @@ fn pairing_competing_request_during_a_comparison_blocks_the_link() {
     );
     assert!(!pair.existing.can_offer_link(&session_id, T0));
     assert_eq!(
-        pair.existing
-            .confirm_link(&session_id, device_group(), welcome_signer(), T0),
+        pair.confirm_existing(T0),
         Err(PairingError::CompetingRequests)
     );
     assert!(
@@ -798,11 +762,7 @@ fn pairing_competing_request_during_a_comparison_blocks_the_link() {
     pair.existing
         .receive(&PairingMessage::Cancel(cancel), T0, T0);
     assert!(pair.existing.can_offer_link(&session_id, T0));
-    assert!(
-        pair.existing
-            .confirm_link(&session_id, device_group(), welcome_signer(), T0)
-            .is_ok()
-    );
+    assert!(pair.confirm_existing(T0).is_ok());
 }
 
 #[test]
@@ -817,10 +777,7 @@ fn pairing_confirmations_go_in_a_fixed_order() {
     );
     assert_eq!(pair.new.code(T0), None, "the code is gone once decided");
     assert_eq!(pair.new.linked(), None, "nothing sent yet");
-    let existing_confirm = pair
-        .existing
-        .confirm_link(&session_id, device_group(), welcome_signer(), T0)
-        .expect("tap");
+    let existing_confirm = pair.confirm_existing(T0).expect("tap");
     assert_eq!(pair.existing.linked(&session_id), None);
     assert!(!pair.existing.can_offer_link(&session_id, T0), "decided");
     assert_eq!(
@@ -837,12 +794,7 @@ fn pairing_confirmations_go_in_a_fixed_order() {
     else {
         panic!("the new device links and sends its confirmation");
     };
-    let ExistingDeviceEvent::Linked(existing_link) =
-        pair.existing
-            .receive(&PairingMessage::Confirm(confirm), T0, T0)
-    else {
-        panic!("existing device links");
-    };
+    let existing_link = pair.finish_link(confirm, T0);
     assert_eq!(new_link, existing_link);
     assert_eq!(pair.existing.linked(&session_id), Some(&existing_link));
     assert_eq!(pair.new.linked(), Some(&new_link));
@@ -850,15 +802,8 @@ fn pairing_confirmations_go_in_a_fixed_order() {
     // The existing device's user taps first.
     let mut pair = to_comparison(T0);
     let (_, confirm) = confirm_both(&mut pair, T0);
-    assert!(
-        pair.new
-            .accepts_welcome_for(&device_group(), welcome_signer().as_slice())
-    );
-    assert!(matches!(
-        pair.existing
-            .receive(&PairingMessage::Confirm(confirm.clone()), T0, T0),
-        ExistingDeviceEvent::Linked(_)
-    ));
+    assert!(pair.accepts_welcome());
+    pair.finish_link(confirm.clone(), T0);
 
     // A new device's confirmation that arrives before this device's user
     // confirmed is ignored, and counts once this device has confirmed. An
@@ -876,14 +821,8 @@ fn pairing_confirmations_go_in_a_fixed_order() {
         pair.existing.can_offer_link(&session_id, T0),
         "still undecided"
     );
-    pair.existing
-        .confirm_link(&session_id, device_group(), welcome_signer(), T0)
-        .expect("tap");
-    assert!(matches!(
-        pair.existing
-            .receive(&PairingMessage::Confirm(confirm), T0, T0),
-        ExistingDeviceEvent::Linked(_)
-    ));
+    pair.confirm_existing(T0).expect("tap");
+    pair.finish_link(confirm, T0);
 }
 
 #[test]
@@ -892,21 +831,13 @@ fn pairing_a_confirmed_link_never_times_out() {
     let session_id = pair.session_id();
     let later = T0 + SESSION_TTL_SECS + REQUEST_TTL_SECS;
     let (_, confirm) = confirm_both(&mut pair, T0);
-    let ExistingDeviceEvent::Linked(link) =
-        pair.existing
-            .receive(&PairingMessage::Confirm(confirm.clone()), T0, T0)
-    else {
-        panic!("existing device links");
-    };
+    let link = pair.finish_link(confirm.clone(), T0);
 
     // Neither side owes a timeout cancel for a confirmed link.
     assert_eq!(pair.new.expire(later), None);
     assert_eq!(pair.existing.expire(later), vec![]);
     assert_eq!(pair.new.linked(), Some(&link));
-    assert!(
-        pair.new
-            .accepts_welcome_for(&device_group(), welcome_signer().as_slice())
-    );
+    assert!(pair.accepts_welcome());
 
     // The existing device forgets the session once it would have expired;
     // the host acts on the link `Linked` carried.
@@ -929,14 +860,9 @@ fn pairing_lost_existing_device_confirmation_adds_nothing() {
         Ok(NewDeviceConfirmation::Waiting)
     );
     // The existing device's confirmation never arrives.
-    pair.existing
-        .confirm_link(&session_id, device_group(), welcome_signer(), T0)
-        .expect("tap");
+    pair.confirm_existing(T0).expect("tap");
 
-    let timeout = PairingCancel {
-        session_id,
-        reason: CancelReason::Timeout,
-    };
+    let timeout = timeout_cancel(session_id);
     assert_eq!(pair.new.expire(deadline), Some(timeout.clone()));
     assert_eq!(pair.new.linked(), None, "the new device never confirmed");
     assert_eq!(pair.existing.expire(deadline), vec![timeout]);
@@ -951,19 +877,10 @@ fn pairing_lost_new_device_confirmation_adds_nothing_and_drops_the_link() {
     // The new device links and confirms, but its confirmation never
     // arrives.
     let _lost = confirm_both(&mut pair, T0);
-    assert!(
-        pair.new
-            .accepts_welcome_for(&device_group(), welcome_signer().as_slice())
-    );
+    assert!(pair.accepts_welcome());
 
     let cancels = pair.existing.expire(deadline);
-    assert_eq!(
-        cancels,
-        vec![PairingCancel {
-            session_id,
-            reason: CancelReason::Timeout,
-        }]
-    );
+    assert_eq!(cancels, vec![timeout_cancel(session_id)]);
     assert_eq!(pair.existing.linked(&session_id), None, "nothing to add");
 
     let [cancel] = <[PairingCancel; 1]>::try_from(cancels).expect("one cancel");
@@ -975,18 +892,12 @@ fn pairing_lost_new_device_confirmation_adds_nothing_and_drops_the_link() {
         }
     );
     assert_eq!(pair.new.linked(), None);
-    assert!(
-        !pair
-            .new
-            .accepts_welcome_for(&device_group(), welcome_signer().as_slice()),
-        "no Welcome is coming"
-    );
+    assert!(!pair.accepts_welcome(), "no Welcome is coming");
 }
 
 #[test]
 fn pairing_each_side_ignores_its_own_messages() {
     let mut pair = to_comparison(T0);
-    let session_id = pair.session_id();
     assert_eq!(
         pair.new
             .receive(&PairingMessage::Reveal(pair.reveal.clone()), T0),
@@ -1005,10 +916,7 @@ fn pairing_each_side_ignores_its_own_messages() {
         pair.new.receive(&PairingMessage::Confirm(new_confirm), T0),
         NewDeviceEvent::Ignored(IgnoreReason::OwnRole)
     );
-    let existing_confirm = pair
-        .existing
-        .confirm_link(&session_id, device_group(), welcome_signer(), T0)
-        .expect("tap");
+    let existing_confirm = pair.confirm_existing(T0).expect("tap");
     assert_eq!(
         pair.existing
             .receive(&PairingMessage::Confirm(existing_confirm), T0, T0),
@@ -1122,12 +1030,8 @@ fn pairing_a_request_beyond_capacity_still_blocks_the_link() {
     let (mut new, request) = new_device(1, now);
     let session_id = request.session_id;
     deliver_request(&mut existing_device, &request, now);
-    let answer = existing_device
-        .answer_pinned(&session_id, &published(), [0x22; 32], now)
-        .expect("the only live request");
-    let NewDeviceEvent::Reveal(reveal) = new.receive(&PairingMessage::Answer(answer), now) else {
-        panic!("expected a reveal");
-    };
+    let answer = answer(&mut existing_device, &request, 0x22, now);
+    let reveal = deliver_answer(&mut new, answer, now);
     existing_device.receive(&PairingMessage::Reveal(reveal), now, now);
     assert!(existing_device.can_offer_link(&session_id, now));
 
@@ -1163,7 +1067,8 @@ fn pairing_finished_sessions_are_forgotten_once_a_replay_is_stale() {
     let cancel = new.cancel().expect("cancel");
     existing_device.receive(&PairingMessage::Cancel(cancel), T0, T0);
 
-    let replay = PairingMessage::Request(request.clone());
+    let session_id = request.session_id;
+    let replay = PairingMessage::Request(request);
     let last_fresh = T0 + REQUEST_TTL_SECS - 1;
     assert_eq!(
         existing_device.receive(&replay, T0, last_fresh),
@@ -1173,16 +1078,17 @@ fn pairing_finished_sessions_are_forgotten_once_a_replay_is_stale() {
         existing_device.receive(&replay, T0, T0 + REQUEST_TTL_SECS),
         ExistingDeviceEvent::Ignored(IgnoreReason::Stale)
     );
-    assert_eq!(
-        existing_device.end_reason(&request.session_id),
-        None,
-        "forgotten"
-    );
+    assert_eq!(existing_device.end_reason(&session_id), None, "forgotten");
 }
 
 #[test]
 fn pairing_completes_with_mldsa44_and_max_signature_key_sizes() {
     use marmot_pairing::{KIND_PAIRING_CONFIRM, SignatureKey};
+
+    let round_trip = |confirm| {
+        let wire = PairingMessage::Confirm(confirm).to_content();
+        PairingMessage::from_content(KIND_PAIRING_CONFIRM, &wire).expect("decode confirm")
+    };
 
     for key_len in [1312_usize, 4096_usize] {
         let mut comp = to_comparison(T0);
@@ -1193,9 +1099,7 @@ fn pairing_completes_with_mldsa44_and_max_signature_key_sizes() {
             .existing
             .confirm_link(&session, device_group(), sig_key.clone(), T0)
             .expect("confirm_link");
-        let wire_confirm = PairingMessage::Confirm(confirm).to_content();
-        let decoded_confirm = PairingMessage::from_content(KIND_PAIRING_CONFIRM, &wire_confirm)
-            .expect("decode confirm");
+        let decoded_confirm = round_trip(confirm);
 
         let NewDeviceEvent::PeerConfirmed = comp.new.receive(&decoded_confirm, T0) else {
             panic!("expected PeerConfirmed");
@@ -1209,9 +1113,7 @@ fn pairing_completes_with_mldsa44_and_max_signature_key_sizes() {
             panic!("expected new Linked");
         };
         assert_eq!(new_link.welcome_sender_key, sig_key);
-        let wire_new = PairingMessage::Confirm(new_confirm).to_content();
-        let decoded_new = PairingMessage::from_content(KIND_PAIRING_CONFIRM, &wire_new)
-            .expect("decode new confirm");
+        let decoded_new = round_trip(new_confirm);
 
         let ExistingDeviceEvent::Linked(existing_link) =
             comp.existing.receive(&decoded_new, T0, T0)

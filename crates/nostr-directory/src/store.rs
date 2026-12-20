@@ -5,8 +5,6 @@
 
 use std::collections::HashMap;
 
-#[cfg(any(test, feature = "test-support"))]
-use storage_sqlite::PublicDirectoryUserRecord;
 use storage_sqlite::{PublicKeyPackageEvidenceSnapshot, SqliteSharedStorage};
 use transport_nostr::{
     DirectoryRelayEventRecord as RelayEventRecord, VerifiedDirectoryRelayEventRecord,
@@ -1256,17 +1254,6 @@ impl<R: DirectoryResources> Directory<R> {
             relay_lists: AccountRelayListStatus::empty(),
             key_package: None,
         }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn hydrate_public_directory_record(
-        &self,
-        record: PublicDirectoryUserRecord,
-    ) -> Result<UserDirectoryRecord, DirectoryError> {
-        hydrate_directory_record(
-            user_directory_record_from_public(record)?,
-            &self.local_accounts_by_id()?,
-        )
     }
 
     pub(crate) fn local_account_for_id(

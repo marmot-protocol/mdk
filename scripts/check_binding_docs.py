@@ -12,7 +12,7 @@ from zipfile import BadZipFile, ZipFile
 from check_c_binding_parity import REPO, UNIFFI_SRC, _braced_block, uniffi_exports
 
 ENTRY = re.compile(r"^### `([^`]+)`\n(.*?)(?=^#{2,3} |^</details>|\Z)", re.MULTILINE | re.DOTALL)
-GENERATED_LINK = re.compile(r"\[(?:Source|Header contract)\]\((?:src/|include/marmot\.h)[^)]*#L\d+\)")
+GENERATED_LINK = re.compile(r"\[(?:Source|Header contract)\]\((?:[^)\n]*/)?(?:src/[^)]+|include/marmot\.h(?:#[^)]*)?)\)")
 DECLARATION_FENCE = re.compile(r"(?m)^```(c|rust)[ \t]*\n([^\n]+)\n```[ \t]*$")
 DECLARATION = {
     "c": re.compile(r"(?!return\b)[A-Za-z_][\w \t*]*[ \t*]marmot_\w+\s*\([^;{}]*\);"),
@@ -25,6 +25,11 @@ class Export:
     """Mechanical metadata derived from one callable's source declaration."""
     signature: str
     source: str
+
+    @property
+    def path(self) -> str:
+        """The reference links to the file. Release classification needs the line in source."""
+        return self.source.partition("#")[0]
 
 
 def normalized(value: str) -> str:
@@ -59,7 +64,7 @@ def uniffi_exports_in(text: str, source: str) -> dict[str, Export]:
         for method in methods:
             key = f"{owner}::{method[2]}" if owner else method[2]
             signature = re.split(r"\{|;", body[method.start(1):], maxsplit=1)[0]
-            line = text[:start + method.start(1)].count("\n") + 1
+            line = text.count("\n", 0, start + method.start(1)) + 1
             if key in result:
                 raise ValueError(f"duplicate export {key}")
             result[key] = Export(normalized(signature), f"src/{source}#L{line}")
@@ -81,7 +86,7 @@ def uniffi_catalog() -> dict[str, Export]:
 
 
 def c_exports_in(header: str) -> dict[str, Export]:
-    """Extract header declarations while retaining comment line offsets for links."""
+    """Extract header declarations and their locations for release reports."""
     clean = re.sub(r"/\*.*?\*/", lambda m: "\n" * m[0].count("\n"), header, flags=re.DOTALL)
     pattern = r"(?m)^([A-Za-z_][\w\s*]*?\b(marmot_\w+)\s*\([^;]*?\));"
     result: dict[str, Export] = {}
@@ -89,7 +94,7 @@ def c_exports_in(header: str) -> dict[str, Export]:
         key = match[2]
         if key in result:
             raise ValueError(f"duplicate C declaration: {key}")
-        line = clean[:match.start()].count("\n") + 1
+        line = clean.count("\n", 0, match.start()) + 1
         result[key] = Export(normalized(match[1]) + ";", f"include/marmot.h#L{line}")
     names = set(re.findall(r"\b(marmot_\w+)\s*\(", clean))
     if names != result.keys():
@@ -121,7 +126,7 @@ def render(text: str, language: str, expected: dict[str, Export]) -> str:
             errors.append(f"generated signature or source link in guide: {key}")
         export = expected[key]
         return (f"### `{key}`\n\n```{language}\n{export.signature}\n```\n\n"
-                f"[{label}]({export.source})\n{body}")
+                f"[{label}]({export.path})\n{body}")
 
     reference = ENTRY.sub(replace, text)
     errors.extend(f"missing method: {key}" for key in sorted(expected.keys() - seen))
@@ -176,7 +181,7 @@ def _check_c_bundle(path: Path) -> None:
         for entry in ENTRY.finditer(reference)
     }
     for key, export in c_exports_in(header).items():
-        if links.get(key) != [f"../../{export.source}"]:
+        if links.get(key) != [f"../../{export.path}"]:
             raise ValueError(f"bundled C reference has an invalid header link for {key}")
 
 

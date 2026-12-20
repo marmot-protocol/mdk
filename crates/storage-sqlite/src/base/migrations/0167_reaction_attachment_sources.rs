@@ -103,6 +103,7 @@ SELECT * FROM reaction_attachment_history_source;
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, query_value};
     use crate::base::migrations::{MIGRATIONS, run};
 
     #[test]
@@ -125,9 +126,7 @@ VALUES('aa','root','source-root',1,'received','alice','hello',9,'[]',1,1,'[]');
 INSERT INTO message_modifier_edges VALUES('aa','active','root',7,'alice',2),('aa','retracted','root',7,'alice',3),('aa','delete','retracted',5,'alice',4);
 "#).unwrap();
         assert_eq!(
-            conn.query_row("SELECT count(*) FROM attachment_history", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
+            query_value::<i64>(&conn, "SELECT count(*) FROM attachment_history"),
             0
         );
         run(
@@ -135,24 +134,20 @@ INSERT INTO message_modifier_edges VALUES('aa','active','root',7,'alice',2),('aa
             &MIGRATIONS[..MIGRATIONS.partition_point(|migration| migration.version <= 167)],
         )
         .unwrap();
-        let actual: (String,String,i64) = conn.query_row("SELECT message_id_hex,source_message_id_hex,attachment_index FROM attachment_history",[], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        let actual: (String, String, i64) = query_tuple(
+            &conn,
+            "SELECT message_id_hex,source_message_id_hex,attachment_index FROM attachment_history",
+        );
         assert_eq!(actual, ("active".into(), "source-active".into(), 1));
         assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM attachment_worker_demand WHERE message_id_hex='active'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
+            query_value::<i64>(
+                &conn,
+                "SELECT count(*) FROM attachment_worker_demand WHERE message_id_hex='active'"
+            ),
             1
         );
         assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM message_timeline WHERE kind=7",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
+            query_value::<i64>(&conn, "SELECT count(*) FROM message_timeline WHERE kind=7"),
             0
         );
     }

@@ -29,6 +29,8 @@ use std::collections::BTreeSet;
 
 const REINIT_TIMELINE_CONTINUITY_CACHE: &str = "reinit_timeline_continuity";
 const REINIT_TIMELINE_CONTINUITY_VERSION: i64 = 1;
+const REINIT_UNSTITCHED_DIVIDER_CLEANUP_CACHE: &str = "reinit_unstitched_divider_cleanup";
+const REINIT_UNSTITCHED_DIVIDER_CLEANUP_VERSION: i64 = 1;
 
 /// One cache: its tables, the DDL that creates them and the function that
 /// fills them.
@@ -102,8 +104,29 @@ impl SqliteAppStorage {
     /// open, before any reader holds the storage.
     pub fn install_caches(&self, context: &CacheRebuildContext<'_>) -> StorageResult<()> {
         let timeline_rebuilt = install(self, CACHES, context)?;
-        ensure_stitched_reinit_timelines_reprojected(self, timeline_rebuilt, context)
+        ensure_stitched_reinit_timelines_reprojected(self, timeline_rebuilt, context)?;
+        ensure_unstitched_reinit_dividers_cleaned(self, timeline_rebuilt)
     }
+}
+
+fn installed_version_tx(conn: &Connection, cache: &str) -> StorageResult<Option<i64>> {
+    conn.query_row(
+        "SELECT version FROM cache_schema_versions WHERE cache = ?1",
+        [cache],
+        |row| row.get(0),
+    )
+    .optional()
+    .storage()
+}
+
+fn record_version_tx(conn: &Connection, cache: &str, version: i64) -> StorageResult<()> {
+    conn.execute(
+        "INSERT INTO cache_schema_versions (cache, version) VALUES (?1, ?2)
+         ON CONFLICT(cache) DO UPDATE SET version = excluded.version",
+        rusqlite::params![cache, version],
+    )
+    .storage()?;
+    Ok(())
 }
 
 pub(crate) fn install(
@@ -115,15 +138,7 @@ pub(crate) fn install(
     for cache in caches {
         storage.with_transaction(|| {
             let conn = storage.lock()?;
-            let installed: Option<i64> = conn
-                .query_row(
-                    "SELECT version FROM cache_schema_versions WHERE cache = ?1",
-                    [cache.name],
-                    |row| row.get(0),
-                )
-                .optional()
-                .storage()?;
-            if installed == Some(cache.version) {
+            if installed_version_tx(&conn, cache.name)? == Some(cache.version) {
                 return Ok(());
             }
             if cache.name == TIMELINE.name {
@@ -137,13 +152,7 @@ pub(crate) fn install(
             }
             conn.execute_batch(cache.ddl).storage()?;
             (cache.rebuild)(&conn, context)?;
-            conn.execute(
-                "INSERT INTO cache_schema_versions (cache, version) VALUES (?1, ?2)
-                 ON CONFLICT(cache) DO UPDATE SET version = excluded.version",
-                rusqlite::params![cache.name, cache.version],
-            )
-            .storage()?;
-            Ok(())
+            record_version_tx(&conn, cache.name, cache.version)
         })?;
     }
     Ok(timeline_rebuilt)
@@ -166,15 +175,9 @@ fn ensure_stitched_reinit_timelines_reprojected(
 ) -> StorageResult<()> {
     storage.with_transaction(|| {
         let conn = storage.lock()?;
-        let installed: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM cache_schema_versions WHERE cache = ?1",
-                [REINIT_TIMELINE_CONTINUITY_CACHE],
-                |row| row.get(0),
-            )
-            .optional()
-            .storage()?;
-        if installed == Some(REINIT_TIMELINE_CONTINUITY_VERSION) {
+        if installed_version_tx(&conn, REINIT_TIMELINE_CONTINUITY_CACHE)?
+            == Some(REINIT_TIMELINE_CONTINUITY_VERSION)
+        {
             return Ok(());
         }
         if !timeline_rebuilt && has_any_continuity_tx(&conn)? {
@@ -199,16 +202,56 @@ fn ensure_stitched_reinit_timelines_reprojected(
                 )?;
             }
         }
-        conn.execute(
-            "INSERT INTO cache_schema_versions (cache, version) VALUES (?1, ?2)
-             ON CONFLICT(cache) DO UPDATE SET version = excluded.version",
-            rusqlite::params![
-                REINIT_TIMELINE_CONTINUITY_CACHE,
-                REINIT_TIMELINE_CONTINUITY_VERSION
-            ],
+        record_version_tx(
+            &conn,
+            REINIT_TIMELINE_CONTINUITY_CACHE,
+            REINIT_TIMELINE_CONTINUITY_VERSION,
         )
-        .storage()?;
-        Ok(())
+    })
+}
+
+/// Earlier builds projected the kind-1210 `group_reinitialized` divider on
+/// Phase 1 settlement before `G_old -> G_new` stitched. Migration 0265 removes
+/// those premature ledger rows from `app_events`; this one-shot cache pass
+/// removes the matching derived rows from `message_timeline` without touching
+/// stitched predecessors or bumping `TIMELINE.version` across unrelated chats.
+fn ensure_unstitched_reinit_dividers_cleaned(
+    storage: &SqliteAppStorage,
+    timeline_rebuilt: bool,
+) -> StorageResult<()> {
+    storage.with_transaction(|| {
+        let conn = storage.lock()?;
+        if installed_version_tx(&conn, REINIT_UNSTITCHED_DIVIDER_CLEANUP_CACHE)?
+            == Some(REINIT_UNSTITCHED_DIVIDER_CLEANUP_VERSION)
+        {
+            return Ok(());
+        }
+        if !timeline_rebuilt {
+            let reinit_system_tags = format!(
+                r#"[["{}","{}"]]"#,
+                cgka_traits::app_event::GROUP_SYSTEM_TYPE_TAG,
+                cgka_traits::app_event::GROUP_SYSTEM_TYPE_GROUP_REINITIALIZED,
+            );
+            let system_kind =
+                i64::try_from(cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM)
+                    .unwrap_or(1210);
+            conn.execute(
+                "DELETE FROM message_timeline
+                 WHERE kind = ?1
+                   AND tags_json = ?2
+                   AND NOT EXISTS (
+                       SELECT 1 FROM app_group_reinit_continuity
+                       WHERE lower(predecessor_group_id_hex) = lower(message_timeline.group_id_hex)
+                   )",
+                rusqlite::params![system_kind, &reinit_system_tags],
+            )
+            .storage()?;
+        }
+        record_version_tx(
+            &conn,
+            REINIT_UNSTITCHED_DIVIDER_CLEANUP_CACHE,
+            REINIT_UNSTITCHED_DIVIDER_CLEANUP_VERSION,
+        )
     })
 }
 

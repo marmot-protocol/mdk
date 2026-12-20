@@ -9,6 +9,13 @@ fn count(conn: &Connection) -> i64 {
     .unwrap()
 }
 
+fn assert_invalid_history(result: cgka_traits::storage::StorageResult<()>) {
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "backend failure: invalid shared store migration history"
+    );
+}
+
 #[test]
 fn fresh_file_preserves_pragmas_permissions_and_close() {
     let dir = tempfile::tempdir().unwrap();
@@ -16,7 +23,7 @@ fn fresh_file_preserves_pragmas_permissions_and_close() {
     let storage = SqliteSharedStorage::open(&path).unwrap();
     {
         let conn = storage.lock().unwrap();
-        assert_eq!(count(&conn), 7);
+        assert_eq!(count(&conn), 8);
         for (pragma, expected) in [
             ("busy_timeout", 5000),
             ("synchronous", 1),
@@ -79,7 +86,7 @@ fn current_open_is_read_only_and_idempotent_while_writer_holds_lock() {
         .unwrap();
     let second = SqliteSharedStorage::open(&path).unwrap();
     let conn = second.lock().unwrap();
-    assert_eq!(count(&conn), 7);
+    assert_eq!(count(&conn), 8);
     assert_eq!(
         conn.query_row(
             "SELECT applied_at_unix_seconds FROM shared_schema_migrations",
@@ -110,7 +117,7 @@ fn concurrent_openers_record_once() {
                 scope.spawn(|| {
                     barrier.wait();
                     let storage = SqliteSharedStorage::open(&path).unwrap();
-                    assert_eq!(count(&storage.lock().unwrap()), 7);
+                    assert_eq!(count(&storage.lock().unwrap()), 8);
                 })
             })
             .collect();
@@ -118,7 +125,7 @@ fn concurrent_openers_record_once() {
             handle.join().unwrap();
         }
     });
-    assert_eq!(count(&conn), 7);
+    assert_eq!(count(&conn), 8);
 }
 
 #[test]
@@ -182,7 +189,7 @@ fn invalid_history_and_future_versions_fail_before_body() {
         "(1, 'private name', 0)",
         "(0, '0001_shared_store', 0)",
         "(-1, '0001_shared_store', 0), (1, '0001_shared_store', 0)",
-        "(8, 'future private name', 0)",
+        "(9, 'future private name', 0)",
     ] {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(LEDGER_SQL).unwrap();
@@ -191,12 +198,12 @@ fn invalid_history_and_future_versions_fail_before_body() {
         ))
         .unwrap();
         let error = run_all(&mut conn).unwrap_err();
-        if rows.starts_with("(8") {
+        if rows.starts_with("(9") {
             assert!(matches!(
                 error,
                 StorageError::UnsupportedSchemaVersion {
-                    found: 8,
-                    latest_supported: 7
+                    found: 9,
+                    latest_supported: 8
                 }
             ));
         } else {
@@ -218,10 +225,7 @@ fn malformed_ledger_and_gapped_test_registry_are_refused() {
     ] {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(ddl).unwrap();
-        assert_eq!(
-            run_all(&mut conn).unwrap_err().to_string(),
-            "backend failure: invalid shared store migration history"
-        );
+        assert_invalid_history(run_all(&mut conn));
     }
     let mut conn = Connection::open_in_memory().unwrap();
     for versions in [[1, 1], [2, 1], [1, 3]] {
@@ -230,10 +234,7 @@ fn malformed_ledger_and_gapped_test_registry_are_refused() {
             name: "test",
             apply: version_1,
         });
-        assert_eq!(
-            run(&mut conn, &registry).unwrap_err().to_string(),
-            "backend failure: invalid shared store migration history"
-        );
+        assert_invalid_history(run(&mut conn, &registry));
         assert!(!table_exists(&conn, "directory_users").unwrap());
     }
 }
@@ -272,7 +273,7 @@ fn body_and_ledger_failures_roll_back_and_redact_sqlite_messages() {
     assert!(!table_exists(&conn, "directory_users").unwrap());
     conn.execute_batch("DROP TRIGGER reject").unwrap();
     run_all(&mut conn).unwrap();
-    assert_eq!(count(&conn), 7);
+    assert_eq!(count(&conn), 8);
 }
 
 #[test]
@@ -280,10 +281,7 @@ fn ignored_ledger_insert_cannot_commit_body() {
     let mut conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(LEDGER_SQL).unwrap();
     conn.execute_batch("CREATE TRIGGER skip BEFORE INSERT ON shared_schema_migrations BEGIN SELECT RAISE(IGNORE); END").unwrap();
-    assert_eq!(
-        run_all(&mut conn).unwrap_err().to_string(),
-        "backend failure: invalid shared store migration history"
-    );
+    assert_invalid_history(run_all(&mut conn));
     assert_eq!(count(&conn), 0);
     assert!(!table_exists(&conn, "directory_users").unwrap());
 }
@@ -300,6 +298,7 @@ fn fresh_schema_matches_frozen_contract_and_has_independent_ledger() {
     }
     reference.execute_batch(include_str!("v5.sql")).unwrap();
     reference.execute_batch(include_str!("v7.sql")).unwrap();
+    reference.execute_batch(include_str!("v8.sql")).unwrap();
     for table in [
         "directory_key_package_replacements",
         "public_key_package_barriers",
@@ -307,6 +306,7 @@ fn fresh_schema_matches_frozen_contract_and_has_independent_ledger() {
         "public_key_package_eviction_fallback",
         "public_key_package_evidence_revisions",
         "public_key_package_evidence_clock",
+        "relay_nip11_cache",
     ] {
         assert!(table_matches(&conn, &reference, table).unwrap(), "{table}");
     }
@@ -333,17 +333,11 @@ fn recorded_gap_and_duplicate_rows_cannot_bless_a_schema() {
             apply: |_| panic!("gap must fail before body"),
         },
     ];
-    assert_eq!(
-        run(&mut conn, &registry).unwrap_err().to_string(),
-        "backend failure: invalid shared store migration history"
-    );
+    assert_invalid_history(run(&mut conn, &registry));
     conn.execute_batch("DROP TABLE shared_schema_migrations;
         CREATE TABLE shared_schema_migrations (version INTEGER, name TEXT NOT NULL, applied_at_unix_seconds INTEGER NOT NULL);
         INSERT INTO shared_schema_migrations VALUES (1, '0001_shared_store', 0), (1, '0001_shared_store', 0)").unwrap();
-    assert_eq!(
-        run_all(&mut conn).unwrap_err().to_string(),
-        "backend failure: invalid shared store migration history"
-    );
+    assert_invalid_history(run_all(&mut conn));
     assert!(!table_exists(&conn, "directory_users").unwrap());
 }
 
@@ -485,10 +479,7 @@ fn ledger_integer_primary_key_rejects_text_and_bad_name_is_invalid_history() {
     );
     conn.execute_batch("INSERT INTO shared_schema_migrations VALUES (1, x'ff', 0)")
         .unwrap();
-    assert_eq!(
-        run_all(&mut conn).unwrap_err().to_string(),
-        "backend failure: invalid shared store migration history"
-    );
+    assert_invalid_history(run_all(&mut conn));
 }
 
 #[test]
@@ -500,7 +491,7 @@ fn presentation_migration_preserves_existing_usage_settings_and_cached_profiles(
         VALUES ('peer', 'fixture', '{\"name\":\"Cached before P2\"}', '{}');").unwrap();
     run_all(&mut conn).unwrap();
     run_all(&mut conn).unwrap();
-    assert_eq!(count(&conn), 7);
+    assert_eq!(count(&conn), 8);
     let settings: (i64, String, i64) = conn
         .query_row(
             "SELECT decision, policy_revision, updated_at_ms FROM usage_diagnostics_settings",
@@ -547,7 +538,7 @@ fn key_package_replacement_migration_upgrades_v4_once() {
 
     run_all(&mut conn).unwrap();
     run_all(&mut conn).unwrap();
-    assert_eq!(count(&conn), 7);
+    assert_eq!(count(&conn), 8);
     let name: String = conn
         .query_row(
             "SELECT name FROM shared_schema_migrations WHERE version = 5",
@@ -593,4 +584,41 @@ fn key_package_replacement_migration_upgrades_v4_once() {
     ] {
         assert!(table_matches(&conn, &reference, table).unwrap(), "{table}");
     }
+}
+
+#[test]
+fn relay_nip11_cache_migration_upgrades_v7_once() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    run(&mut conn, &MIGRATIONS[..7]).unwrap();
+    assert!(!table_exists(&conn, "relay_nip11_cache").unwrap());
+    conn.execute_batch(
+        "INSERT INTO directory_users(account_id_hex, npub, profile_json, relay_lists_json)
+         VALUES ('peer-v7', 'npub-v7', '{\"name\":\"Before v8\"}', '{}');",
+    )
+    .unwrap();
+
+    run_all(&mut conn).unwrap();
+    run_all(&mut conn).unwrap();
+    assert_eq!(count(&conn), 8);
+    let v8_name: String = conn
+        .query_row(
+            "SELECT name FROM shared_schema_migrations WHERE version = 8",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(v8_name, "0008_relay_nip11_cache");
+
+    let reference = Connection::open_in_memory().unwrap();
+    reference.execute_batch(include_str!("v8.sql")).unwrap();
+    assert!(table_matches(&conn, &reference, "relay_nip11_cache").unwrap());
+
+    let preserved: String = conn
+        .query_row(
+            "SELECT profile_json FROM directory_users WHERE account_id_hex = 'peer-v7'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(preserved, "{\"name\":\"Before v8\"}");
 }

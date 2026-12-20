@@ -95,7 +95,8 @@ enum CutoffTermination {
 /// Replay all checked-in seeds and regressions for `target` under `corpus_root`.
 pub fn replay_corpus(target: TargetId, corpus_root: &Path) -> Result<SanitizedReport, String> {
     let files = collect_corpus_files(corpus_root, target)?;
-    if files.is_empty() {
+    let synthetic = synthetic_seeds_for_target(target);
+    if files.is_empty() && synthetic.is_empty() {
         return Err(format!(
             "no seed files found under {}/{}/seeds",
             corpus_root.display(),
@@ -122,6 +123,21 @@ pub fn replay_corpus(target: TargetId, corpus_root: &Path) -> Result<SanitizedRe
             break;
         }
     }
+    if failure.is_none() {
+        for bytes in &synthetic {
+            if bytes.len() > MAX_INPUT_BYTES {
+                return Err(format!(
+                    "synthetic seed for {} exceeds MAX_INPUT_BYTES ({MAX_INPUT_BYTES})",
+                    target.as_str(),
+                ));
+            }
+            replayed += 1;
+            if let Err(err) = target.run_caught(bytes) {
+                failure = Some(err);
+                break;
+            }
+        }
+    }
 
     Ok(SanitizedReport {
         schema_version: 1,
@@ -130,7 +146,7 @@ pub fn replay_corpus(target: TargetId, corpus_root: &Path) -> Result<SanitizedRe
         engine_version: engine_version().to_owned(),
         seed: 0,
         workers: 1,
-        corpus_seeds: files.len(),
+        corpus_seeds: files.len() + synthetic.len(),
         iterations: replayed,
         elapsed_ms: started.elapsed().as_millis() as u64,
         status: if failure.is_some() {
@@ -523,7 +539,8 @@ where
     F: FnMut(&WorkerLaunchSpec) -> Command,
 {
     let seed_files = collect_corpus_files(&config.corpus_dir, config.target)?;
-    if seed_files.is_empty() {
+    let synthetic_count = synthetic_seeds_for_target(config.target).len();
+    if seed_files.is_empty() && synthetic_count == 0 {
         return Err(format!(
             "no seed inputs loaded for target {} under {}",
             config.target.as_str(),
@@ -531,7 +548,7 @@ where
         ));
     }
 
-    let corpus_seeds = seed_files.len();
+    let corpus_seeds = seed_files.len() + synthetic_count;
     let workers = config.workers.clamp(1, MAX_WORKERS);
     let max_seconds = config.max_seconds.clamp(1, MAX_SECONDS_PER_TARGET);
     let per_input_timeout = per_input_timeout.max(Duration::from_millis(1));
@@ -1295,14 +1312,23 @@ fn collect_corpus_files(corpus_root: &Path, target: TargetId) -> Result<Vec<Path
     Ok(files)
 }
 
+fn synthetic_seeds_for_target(target: TargetId) -> Vec<Vec<u8>> {
+    match target {
+        TargetId::MarmotMarkdown => crate::targets::marmot_markdown::synthetic_seeds(),
+        _ => Vec::new(),
+    }
+}
+
 fn load_seed_buffers(corpus_root: &Path, target: TargetId) -> Result<Vec<Vec<u8>>, String> {
     let files = collect_corpus_files(corpus_root, target)?;
-    let mut out = Vec::with_capacity(files.len());
+    let synthetic = synthetic_seeds_for_target(target);
+    let mut out = Vec::with_capacity(files.len() + synthetic.len());
     for path in files {
         let bytes = read_file_bounded(&path, MAX_INPUT_BYTES)
             .map_err(|err| format!("failed reading seed {}: {err}", path.display()))?;
         out.push(bytes);
     }
+    out.extend(synthetic);
     Ok(out)
 }
 

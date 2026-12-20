@@ -23,14 +23,9 @@ use cgka_traits::app_components::{
     LEAF_INSTANCE_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1,
     default_group_components,
 };
-#[expect(
-    deprecated,
-    reason = "re-exports the deprecated component ids so hosts keep compiling"
-)]
 pub use cgka_traits::app_components::{
     GROUP_ADMIN_POLICY_COMPONENT, GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_AVATAR_URL_COMPONENT_ID,
     GROUP_BLOSSOM_IMAGE_COMPONENT, GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
-    GROUP_ENCRYPTED_MEDIA_COMPONENT, GROUP_ENCRYPTED_MEDIA_COMPONENT_ID,
     GROUP_ENCRYPTED_MEDIA_V1_COMPONENT, GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID,
     GROUP_ENCRYPTED_MEDIA_V2_COMPONENT, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
     GROUP_MESSAGE_RETENTION_COMPONENT, GROUP_MESSAGE_RETENTION_COMPONENT_ID,
@@ -368,7 +363,7 @@ pub use groups::{
     AppAccountDevicesActivation, AppAccountDevicesBlock, AppAccountDevicesBlocker,
     AppAccountDevicesReadiness, AppBlobEndpoint, AppCreateGroupOptions, AppDisbandFailureReason,
     AppDisbandRequest, AppGroupAdminPolicyComponent, AppGroupAvatarUrlComponent,
-    AppGroupConversationSnapshot, AppGroupEncryptedMediaComponent,
+    AppGroupConversationSnapshot, AppGroupEncryptedMediaComponent, AppGroupEncryptionStatus,
     AppGroupHydrationQuarantineReason, AppGroupImageComponent, AppGroupLifecycleState,
     AppGroupMemberIds, AppGroupMemberRecord, AppGroupMessageRetentionComponent, AppGroupMlsState,
     AppGroupNostrRoutingComponent, AppGroupOpaqueComponent, AppGroupProfileComponent,
@@ -429,8 +424,6 @@ pub use media::{
 };
 pub use messages::{is_reserved_app_event_kind, tag_value, tag_values};
 pub use nostr_directory::Directory;
-#[cfg(test)]
-use nostr_directory::USER_DIRECTORY_SEARCH_MAX_FRONTIER;
 pub use nostr_directory::error::DirectoryError;
 #[cfg(test)]
 pub(crate) use nostr_directory::relays_from_relay_list_event;
@@ -444,7 +437,7 @@ pub use nostr_directory::{
     MAX_FOLLOW_AVAILABILITY_RELAY_FETCHES, MAX_FOLLOW_AVAILABILITY_TARGETS, MatchQuality,
     MatchedField, MemberKeyPackagePrewarmSummary, MemberResolutionOutcome, MemberResolutionPolicy,
     MemberResolutionStatus, OFF_GRAPH_SEARCH_RADIUS, SearchUpdateTrigger,
-    UserDirectoryLocalAccount, UserDirectoryRecord, UserDirectoryRefresh, UserDirectorySearch,
+    UserDirectoryLocalAccount, UserDirectoryRecord, UserDirectoryRefresh,
     UserDirectorySearchResult, UserProfileMetadata, UserSearchParams, UserSearchSubscription,
     UserSearchUpdate, sort_user_search_results,
 };
@@ -1206,6 +1199,46 @@ impl AccountRelayListBootstrap {
             NostrAccountRelayListKind::Inbox => self.inbox_declaration().to_vec(),
         }
     }
+
+    fn published_nip65(
+        &self,
+        created_at: u64,
+        directional: Option<&NostrNip65RelaySet>,
+    ) -> AccountRelayListState {
+        let (reads, writes) = match directional {
+            Some(set) => (&set.read_relays, &set.write_relays),
+            None => (&self.default_relays, &self.default_relays),
+        };
+        let write_relays = endpoint_strings(writes);
+        AccountRelayListState {
+            kind: KIND_NIP65_RELAY_LIST,
+            created_at,
+            relays: write_relays.clone(),
+            read_relays: endpoint_strings(reads),
+            write_relays,
+        }
+    }
+
+    fn published_inbox(&self, created_at: u64) -> AccountRelayListState {
+        AccountRelayListState {
+            kind: KIND_MARMOT_INBOX_RELAY_LIST,
+            created_at,
+            relays: endpoint_strings(self.inbox_declaration()),
+            read_relays: Vec::new(),
+            write_relays: Vec::new(),
+        }
+    }
+}
+
+fn endpoint_strings(endpoints: &[TransportEndpoint]) -> Vec<String> {
+    endpoints
+        .iter()
+        .map(|endpoint| endpoint.0.clone())
+        .collect()
+}
+
+fn transport_endpoints(urls: &[String]) -> Vec<TransportEndpoint> {
+    urls.iter().cloned().map(TransportEndpoint).collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2190,11 +2223,6 @@ impl MarmotApp {
         relay_urls: Vec<String>,
         mut config: MarmotAppConfig,
     ) -> Self {
-        // Unit tests skip SQLCipher's memory security and full fsync, which
-        // made up most of their run time. They change nothing a test here
-        // observes; storage-sqlite's own tests pin the production settings.
-        #[cfg(test)]
-        storage_sqlite::relax_storage_for_test_process();
         // These relay-only constructors are dev/test entry points (production
         // opens through `with_relays_and_account_home*`). Explicit test-policy
         // builds default them to instant settlement so multi-client tests are
@@ -2203,113 +2231,13 @@ impl MarmotApp {
         {
             config.dev_settlement_quiescence_ms = Some(0);
         }
-        // `deployment` is a public field, so a struct literal can skip
-        // `with_deployment`; normalize once where the app keeps it.
-        config.deployment = config.deployment.normalize();
-        let root = root.as_ref().to_path_buf();
-        let relay_plane = MarmotRelayPlane::runtime_default_with_relay_safety(
-            APP_RUNTIME_RELAY_REBUILD_LOOKBACK,
-            config.relay_safety_policy(),
-        );
-        marmot_observability::hand_in_http_builder(network_proxy::http_builder);
-        let product_analytics = marmot_observability::ProductRecorder::default();
-        marmot_observability::wiring::silence(
-            &product_analytics,
-            config.usage_diagnostics_silent
-                || config.cursor_persistence == CursorPersistence::Frozen,
-        );
-        Self {
-            inner: Arc::new(MarmotAppInner {
-                #[cfg(test)]
-                notification_dispatches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                account_home: AccountHome::open(&root),
-                root,
-                root_runtime_lease: Arc::new(Mutex::new(None)),
-                onboarding_transactions: Arc::default(),
-                forget_slots: Arc::new(tokio::sync::Semaphore::new(2)),
-                storage_closed: Arc::new(AtomicBool::new(false)),
-                storage_close_completed: Arc::new(AtomicBool::new(false)),
-                storage_lifecycle: Arc::new(RwLock::new(())),
-                root_closers: root_closers::RootClosers::default(),
-                audit_export_lifecycle: audit_export_lifecycle::AuditExportLifecycle::default(),
-                relay_urls,
-                relay_plane,
-                relay_caps: relay_caps::RelayCapsCache::default(),
-                #[cfg(any(test, feature = "test-support"))]
-                unvouched_relay_replies: false,
-                config,
-                block_list_locks: Arc::default(),
-                timeline_read_policies: Arc::default(),
-                moderation_reports: Arc::default(),
-                block_list_updates: Arc::new(tokio::sync::watch::channel(HashMap::new()).0),
-                welcome_waves_in_flight: Default::default(),
-                account_storages: Arc::new(Mutex::new(HashMap::new())),
-                account_open_progress: Arc::default(),
-                account_media_stores: Arc::new(Mutex::new(HashMap::new())),
-                legacy_media_migrations: Arc::default(),
-                close_registry: Default::default(),
-                account_session_owners: Arc::new(Mutex::new(HashSet::new())),
-                directory_caches: Arc::new(Mutex::new(HashMap::new())),
-                directory_state: nostr_directory::DirectoryState::default(),
-                future_dated_directory_cache_cleaned: Arc::new(AtomicBool::new(false)),
-                legacy_directory_cache_checked: Arc::new(AtomicBool::new(false)),
-                legacy_directory_cache_migration_lock: Arc::new(Mutex::new(())),
-                #[cfg(test)]
-                directory_test_clock: None,
-                #[cfg(test)]
-                chat_list_virtual_clock: None,
-                #[cfg(test)]
-                directory_cache_open_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                #[cfg(test)]
-                directory_handle_acquire_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                #[cfg(test)]
-                local_open_gates: local_open_test_gate::LocalOpenGates::default(),
-                #[cfg(test)]
-                legacy_projection_open_hook: Arc::new(Mutex::new(None)),
-                #[cfg(test)]
-                inventory_snapshot_between_reads: Arc::new(Mutex::new(None)),
-                #[cfg(any(test, feature = "test-support"))]
-                test_relay_client: None,
-                #[cfg(test)]
-                test_blossom_transport: None,
-                #[cfg(test)]
-                audit_v5_peel_slot: None,
-                #[cfg(test)]
-                test_fail_unlink_mark: Arc::default(),
-                #[cfg(test)]
-                test_fail_runner_preparation: Arc::default(),
-                #[cfg(test)]
-                test_sign_out_leaving_wait: Arc::default(),
-                #[cfg(test)]
-                extra_supported_app_components: Vec::new(),
-                #[cfg(test)]
-                test_ratchet_tree_inline_threshold_bytes: None,
-                shared_storage: Arc::new(Mutex::new(None)),
-                presentation_signals: Arc::new(Default::default()),
-                sign_in_nudges: Arc::new(Default::default()),
-                reinit_lineage_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                device_group_wakes: Arc::new(Default::default()),
-                unlinked_publish_stops: Arc::default(),
-                signing_out_accounts: Arc::default(),
-                account_state_ready: Arc::new(Mutex::new(HashSet::new())),
-                chat_list_projection_warmed: Arc::new(Mutex::new(HashSet::new())),
-                chat_list_projection_stale: Arc::default(),
-                audit_log_source: Arc::default(),
-                audit_recorders: Arc::default(),
-                product_analytics,
-                startup_diagnostics: Default::default(),
-                external_signers: Arc::new(Mutex::new(HashMap::new())),
-                nip46_owner: Arc::new(()),
-                nip46_sessions: Arc::default(),
-                nip46_adoptions: Arc::default(),
-                public_indexer_copy_tasks: Arc::new(Mutex::new(PublicIndexerCopyTasks::default())),
-                replaceable_identity_created_at: Arc::new(Mutex::new(HashMap::new())),
-                relay_list_replication: Arc::default(),
-                sticker_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
-                emoji_set_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
-                emoji_install_stop: tokio_util::sync::CancellationToken::new(),
-            }),
-        }
+        let root = root.as_ref();
+        Self::with_relays_and_account_home_and_config(
+            root,
+            relay_urls,
+            AccountHome::open(root),
+            config,
+        )
     }
 
     /// Constructor for tests and embeddings that coordinate root ownership
@@ -2344,7 +2272,9 @@ impl MarmotApp {
         account_home: AccountHome,
         mut config: MarmotAppConfig,
     ) -> Self {
-        // As in `with_relays_and_config`.
+        // Unit tests skip SQLCipher's memory security and full fsync, which
+        // made up most of their run time. They change nothing a test here
+        // observes; storage-sqlite's own tests pin the production settings.
         #[cfg(test)]
         storage_sqlite::relax_storage_for_test_process();
         // `deployment` is a public field, so a struct literal can skip
@@ -2900,6 +2830,7 @@ impl MarmotApp {
             pending_projection_updates: Vec::new(),
             pending_stitch_projection_updates: Vec::new(),
             pending_stitch_retire_hops: Vec::new(),
+            pending_stitch_reinit_system_rows: Vec::new(),
             pending_stitch_head_syncs: Vec::new(),
             reinit_lineage_revision: 0,
             pending_applied_sync_summary: SyncSummary::default(),
@@ -3392,62 +3323,24 @@ impl MarmotApp {
             .max()
             .unwrap_or_default();
         let default_profile_duration = batch.request_durations[3];
-        // Every record was already sent. Complete the acknowledged ones even
-        // when another record fails, then report the first failure.
-        let mut completion = QuorumCancelledDelivery::new(relay_client.clone(), account_id.clone());
-        let mut failure = None;
-        for ((record_kind, outcome), request) in
-            record_kinds.into_iter().zip(outcomes).zip(&requests)
-        {
-            match outcome {
-                Ok(outcome) if !outcome.accepted.is_empty() => {
-                    completion.add(&request.event, &request.endpoints, &outcome);
-                }
-                Ok(_) => {
-                    failure.get_or_insert(AppError::Publish(format!(
-                        "relay acknowledged zero events for bootstrap record {record_kind}"
-                    )));
-                }
-                Err(error) => {
-                    failure.get_or_insert(error.into());
-                }
-            }
-        }
-        self.spawn_quorum_cancelled_delivery(completion);
-        if let Some(failure) = failure {
-            return Err(failure);
-        }
-        let relays = bootstrap
-            .default_relays
-            .iter()
-            .map(|endpoint| endpoint.0.clone())
-            .collect::<Vec<_>>();
+        self.complete_published_batch(
+            QuorumCancelledDelivery::new(relay_client.clone(), account_id.clone()),
+            &requests,
+            outcomes,
+            |index| {
+                format!(
+                    "relay acknowledged zero events for bootstrap record {}",
+                    record_kinds[index]
+                )
+            },
+        )?;
         let mut status = AccountRelayListStatus {
             complete: false,
             missing: Vec::new(),
             default_relays: Vec::new(),
-            bootstrap_relays: endpoints
-                .iter()
-                .map(|endpoint| endpoint.0.clone())
-                .collect(),
-            nip65: AccountRelayListState {
-                kind: KIND_NIP65_RELAY_LIST,
-                created_at: requests[0].event.created_at,
-                relays: relays.clone(),
-                read_relays: relays.clone(),
-                write_relays: relays.clone(),
-            },
-            inbox: AccountRelayListState {
-                kind: KIND_MARMOT_INBOX_RELAY_LIST,
-                created_at: requests[1].event.created_at,
-                relays: bootstrap
-                    .inbox_declaration()
-                    .iter()
-                    .map(|endpoint| endpoint.0.clone())
-                    .collect(),
-                read_relays: Vec::new(),
-                write_relays: Vec::new(),
-            },
+            bootstrap_relays: endpoint_strings(&endpoints),
+            nip65: bootstrap.published_nip65(requests[0].event.created_at, None),
+            inbox: bootstrap.published_inbox(requests[1].event.created_at),
         };
         status.refresh();
         self.directory()
@@ -3461,10 +3354,7 @@ impl MarmotApp {
                 &account.account_id_hex,
                 &nostr_directory::FetchedFollowList {
                     follows: Vec::new(),
-                    source_relays: content_endpoints
-                        .iter()
-                        .map(|endpoint| endpoint.0.clone())
-                        .collect(),
+                    source_relays: endpoint_strings(&content_endpoints),
                     created_at: follow_list_created_at,
                 },
             )?;
@@ -3507,12 +3397,7 @@ impl MarmotApp {
         profile: &UserProfileMetadata,
         indexer_relays: &[TransportEndpoint],
     ) -> Result<Option<PublicIndexerCopy>, AppError> {
-        let operational = status
-            .bootstrap_relays
-            .iter()
-            .cloned()
-            .map(TransportEndpoint)
-            .collect::<Vec<_>>();
+        let operational = transport_endpoints(&status.bootstrap_relays);
         let declared = status
             .nip65
             .relays
@@ -3557,13 +3442,7 @@ impl MarmotApp {
             let inbox_event = NostrAccountRelayListPublication {
                 account_id: account_id.clone(),
                 list_kind: NostrAccountRelayListKind::Inbox,
-                relays: status
-                    .inbox
-                    .relays
-                    .iter()
-                    .cloned()
-                    .map(TransportEndpoint)
-                    .collect(),
+                relays: transport_endpoints(&status.inbox.relays),
                 publish_endpoints: operational,
             }
             .to_event()?;
@@ -3825,29 +3704,11 @@ impl MarmotApp {
         bootstrap_relays: Vec<TransportEndpoint>,
         indexer_relays: Vec<TransportEndpoint>,
     ) -> Result<AccountRelayListStatus, AppError> {
-        self.set_account_relay_list_kind(
-            label,
-            NostrAccountRelayListKind::Inbox,
-            relays,
-            bootstrap_relays,
-            indexer_relays,
-        )
-        .await
-    }
-
-    async fn set_account_relay_list_kind(
-        &self,
-        label: &str,
-        list_kind: NostrAccountRelayListKind,
-        relays: Vec<TransportEndpoint>,
-        bootstrap_relays: Vec<TransportEndpoint>,
-        indexer_relays: Vec<TransportEndpoint>,
-    ) -> Result<AccountRelayListStatus, AppError> {
         self.publish_selected_account_relay_lists(
             label,
             AccountRelayListBootstrap::new(relays, bootstrap_relays)
                 .with_indexer_relays(indexer_relays),
-            &[list_kind],
+            &[NostrAccountRelayListKind::Inbox],
         )
         .await
     }
@@ -3896,23 +3757,17 @@ impl MarmotApp {
         let requested_endpoints = publish_endpoints_from_bootstrap(&bootstrap);
         let endpoints =
             self.publish_route_including_requested(&account_id_hex, requested_endpoints.clone());
-        let declared_relays = if let Some(relays) = nip65_relay_set {
-            bootstrap
-                .default_relays
-                .iter()
-                .chain(&bootstrap.inbox_relays)
-                .chain(&relays.read_relays)
-                .chain(&relays.write_relays)
-                .cloned()
-                .collect::<Vec<_>>()
-        } else {
-            bootstrap
-                .default_relays
-                .iter()
-                .chain(&bootstrap.inbox_relays)
-                .cloned()
-                .collect::<Vec<_>>()
-        };
+        let declared_relays = bootstrap
+            .default_relays
+            .iter()
+            .chain(&bootstrap.inbox_relays)
+            .chain(
+                nip65_relay_set
+                    .into_iter()
+                    .flat_map(|relays| relays.read_relays.iter().chain(&relays.write_relays)),
+            )
+            .cloned()
+            .collect::<Vec<_>>();
         let indexer_endpoints = self.public_indexer_publish_endpoints(
             &bootstrap.indexer_relays,
             &endpoints,
@@ -3962,29 +3817,12 @@ impl MarmotApp {
                 "relay-list publication returned incomplete outcomes".into(),
             ));
         }
-        // Every record was already sent. Complete the acknowledged ones even
-        // when another record fails, then report the first failure.
-        let mut completion = QuorumCancelledDelivery::new(relay_client.clone(), account_id.clone());
-        let mut failure = None;
-        for (outcome, request) in outcomes.into_iter().zip(&requests) {
-            match outcome {
-                Ok(outcome) if !outcome.accepted.is_empty() => {
-                    completion.add(&request.event, &request.endpoints, &outcome);
-                }
-                Ok(_) => {
-                    failure.get_or_insert(AppError::Publish(
-                        "relay acknowledged zero account relay-list events".to_owned(),
-                    ));
-                }
-                Err(error) => {
-                    failure.get_or_insert(error.into());
-                }
-            }
-        }
-        self.spawn_quorum_cancelled_delivery(completion);
-        if let Some(failure) = failure {
-            return Err(failure);
-        }
+        self.complete_published_batch(
+            QuorumCancelledDelivery::new(relay_client.clone(), account_id.clone()),
+            &requests,
+            outcomes,
+            |_| "relay acknowledged zero account relay-list events".to_owned(),
+        )?;
 
         // The signed replaceable events above are the authoritative effect of
         // this operation. Persist their declared state directly after every
@@ -3995,51 +3833,13 @@ impl MarmotApp {
             .directory()
             .account_relay_list_status_for_account_id(&account_id_hex)?;
         for (list_kind, request) in list_kinds.iter().zip(&requests) {
+            let created_at = request.event.created_at;
             match list_kind {
                 NostrAccountRelayListKind::Nip65 => {
-                    let (read_relays, write_relays) = nip65_relay_set
-                        .map(|relays| {
-                            (
-                                relays
-                                    .read_relays
-                                    .iter()
-                                    .map(|endpoint| endpoint.0.clone())
-                                    .collect::<Vec<_>>(),
-                                relays
-                                    .write_relays
-                                    .iter()
-                                    .map(|endpoint| endpoint.0.clone())
-                                    .collect::<Vec<_>>(),
-                            )
-                        })
-                        .unwrap_or_else(|| {
-                            let relays = bootstrap
-                                .default_relays
-                                .iter()
-                                .map(|endpoint| endpoint.0.clone())
-                                .collect::<Vec<_>>();
-                            (relays.clone(), relays)
-                        });
-                    status.nip65 = AccountRelayListState {
-                        kind: KIND_NIP65_RELAY_LIST,
-                        created_at: request.event.created_at,
-                        relays: write_relays.clone(),
-                        read_relays,
-                        write_relays,
-                    };
+                    status.nip65 = bootstrap.published_nip65(created_at, nip65_relay_set);
                 }
                 NostrAccountRelayListKind::Inbox => {
-                    status.inbox = AccountRelayListState {
-                        kind: KIND_MARMOT_INBOX_RELAY_LIST,
-                        created_at: request.event.created_at,
-                        relays: bootstrap
-                            .inbox_declaration()
-                            .iter()
-                            .map(|endpoint| endpoint.0.clone())
-                            .collect(),
-                        read_relays: Vec::new(),
-                        write_relays: Vec::new(),
-                    };
+                    status.inbox = bootstrap.published_inbox(created_at);
                 }
             }
         }
@@ -4050,16 +3850,45 @@ impl MarmotApp {
         status.refresh();
         self.directory()
             .remember_directory_relay_lists(&account_id_hex, &status)?;
-        let indexer_events = requests
-            .iter()
-            .map(|request| request.event.clone())
-            .collect::<Vec<_>>();
+        let indexer_events = requests.into_iter().map(|request| request.event).collect();
         if let Some(copy) =
             PublicIndexerCopy::new(relay_client, account_id, indexer_events, indexer_endpoints)
         {
             self.spawn_public_indexer_copy(copy);
         }
         Ok(status)
+    }
+
+    fn complete_published_batch(
+        &self,
+        mut completion: QuorumCancelledDelivery,
+        requests: &[NostrEventPublishRequest],
+        outcomes: Vec<
+            Result<
+                transport_nostr_adapter::NostrPublishOutcome,
+                cgka_traits::TransportAdapterError,
+            >,
+        >,
+        no_ack: impl Fn(usize) -> String,
+    ) -> Result<(), AppError> {
+        // Every record was already sent. Complete the acknowledged ones even
+        // when another record fails, then report the first failure.
+        let mut failure = None;
+        for (index, (outcome, request)) in outcomes.into_iter().zip(requests).enumerate() {
+            match outcome {
+                Ok(outcome) if !outcome.accepted.is_empty() => {
+                    completion.add(&request.event, &request.endpoints, &outcome);
+                }
+                Ok(_) => {
+                    failure.get_or_insert_with(|| AppError::Publish(no_ack(index)));
+                }
+                Err(error) => {
+                    failure.get_or_insert(error.into());
+                }
+            }
+        }
+        self.spawn_quorum_cancelled_delivery(completion);
+        failure.map_or(Ok(()), Err)
     }
 
     /// Validate caller-owned relay-list declarations without applying the dial
@@ -4071,42 +3900,31 @@ impl MarmotApp {
         bootstrap: &AccountRelayListBootstrap,
         nip65_relay_set: Option<&NostrNip65RelaySet>,
     ) -> Result<(), AppError> {
-        let mut declarations: Vec<(&[TransportEndpoint], &str)> = Vec::new();
-        if let Some(relays) = nip65_relay_set {
-            declarations.extend([
-                (
-                    relays.read_relays.as_slice(),
-                    "account NIP-65 read-relay declaration",
-                ),
-                (
-                    relays.write_relays.as_slice(),
-                    "account NIP-65 write-relay declaration",
-                ),
-            ]);
-        }
-        declarations.extend([
-            (
-                bootstrap.default_relays.as_slice(),
-                "account relay-list declaration",
-            ),
-            (
-                bootstrap.inbox_relays.as_slice(),
-                "account inbox relay-list declaration",
-            ),
-            (
-                bootstrap.bootstrap_relays.as_slice(),
-                "account relay-list publication",
-            ),
-        ]);
-        for (endpoints, context) in declarations {
+        let validate = |endpoints: &[TransportEndpoint], context: &str| -> Result<(), AppError> {
             for endpoint in endpoints {
                 self.inner
                     .relay_plane
                     .sanitize_relay_endpoints(vec![endpoint.clone()], context)
                     .map_err(AppError::RelayDirectory)?;
             }
+            Ok(())
+        };
+        if let Some(relays) = nip65_relay_set {
+            validate(&relays.read_relays, "account NIP-65 read-relay declaration")?;
+            validate(
+                &relays.write_relays,
+                "account NIP-65 write-relay declaration",
+            )?;
         }
-        Ok(())
+        validate(&bootstrap.default_relays, "account relay-list declaration")?;
+        validate(
+            &bootstrap.inbox_relays,
+            "account inbox relay-list declaration",
+        )?;
+        validate(
+            &bootstrap.bootstrap_relays,
+            "account relay-list publication",
+        )
     }
 
     /// Outbox routing for account-scoped events. Prefers the safe subset of the
@@ -4396,10 +4214,8 @@ impl MarmotApp {
         label: &str,
         group_id_hex: Option<&str>,
     ) -> Result<i64, AppError> {
-        self.ensure_account_state(label)?;
         Ok(self
-            .account_storage(label)?
-            .app_storage()
+            .app_storage_by_label(label)?
             .latest_app_message_insert_order(group_id_hex)?)
     }
 
@@ -4409,8 +4225,7 @@ impl MarmotApp {
         query: AppMessageQuery,
         after: Option<i64>,
     ) -> Result<Vec<AppMessageRecord>, AppError> {
-        self.ensure_account_state(label)?;
-        let storage = self.account_storage(label)?.app_storage();
+        let storage = self.app_storage_by_label(label)?;
         let query = StoredAppMessageQuery {
             group_id_hex: query.group_id_hex,
             kinds: query.kinds,
@@ -4495,8 +4310,7 @@ impl MarmotApp {
         group_id_hex: &str,
         message_id_hex: &str,
     ) -> Result<Option<AppMessageRecord>, AppError> {
-        self.ensure_account_state(label)?;
-        let storage = self.account_storage(label)?.app_storage();
+        let storage = self.app_storage_by_label(label)?;
         let head_hex = storage.resolve_reinit_lineage_head_hex(group_id_hex)?;
         let record = if let Some(origin_hex) =
             storage.message_origin_group_id_hex(&head_hex, message_id_hex)?
@@ -4538,10 +4352,8 @@ impl MarmotApp {
         group_id_hex: &str,
         message_id_hex: &str,
     ) -> Result<Option<storage_sqlite::TimelineMessageTarget>, AppError> {
-        self.ensure_account_state(label)?;
         Ok(self
-            .account_storage(label)?
-            .app_storage()
+            .app_storage_by_label(label)?
             .timeline_message_target(group_id_hex, message_id_hex)?)
     }
 
@@ -4556,11 +4368,7 @@ impl MarmotApp {
             method = "timeline_messages_with_query"
         )
         .entered();
-        self.ensure_account_state(label)?;
-        Ok(self
-            .account_storage(label)?
-            .app_storage()
-            .message_timeline(query)?)
+        Ok(self.app_storage_by_label(label)?.message_timeline(query)?)
     }
 
     pub(crate) fn retention_expiry_scan(
@@ -4570,17 +4378,13 @@ impl MarmotApp {
         now_seconds: u64,
         skew_now_seconds: u64,
     ) -> Result<storage_sqlite::RetentionExpiryScan, AppError> {
-        let account = self.account_home().account(label)?;
-        self.ensure_account_state(&account.label)?;
-        Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
-            .retention_expiry_scan(
-                &account.account_id_hex,
-                group_id_hex,
-                now_seconds,
-                skew_now_seconds,
-            )?)
+        let (account, storage) = self.account_and_storage(label)?;
+        Ok(storage.retention_expiry_scan(
+            &account.account_id_hex,
+            group_id_hex,
+            now_seconds,
+            skew_now_seconds,
+        )?)
     }
 
     pub(crate) fn groups_with_expiring_app_events(
@@ -4588,11 +4392,8 @@ impl MarmotApp {
         label: &str,
         now_seconds: u64,
     ) -> Result<Vec<String>, AppError> {
-        let account = self.account_home().account(label)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(label)?
             .groups_with_expiring_app_events(now_seconds)?)
     }
 
@@ -4601,11 +4402,8 @@ impl MarmotApp {
         label: &str,
         after_seconds: u64,
     ) -> Result<Option<u64>, AppError> {
-        let account = self.account_home().account(label)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(label)?
             .earliest_retention_expiry_after(after_seconds)?)
     }
 
@@ -4617,10 +4415,8 @@ impl MarmotApp {
         before: Option<(u64, String)>,
         limit: usize,
     ) -> Result<TimelineEditHistoryPage, AppError> {
-        self.ensure_account_state(label)?;
         Ok(self
-            .account_storage(label)?
-            .app_storage()
+            .app_storage_by_label(label)?
             .message_edit_history(group, target, before, limit)?)
     }
 
@@ -4632,8 +4428,7 @@ impl MarmotApp {
         after: Option<(u64, String)>,
         limit: usize,
     ) -> Result<PollVotePage, AppError> {
-        self.ensure_account_state(label)?;
-        Ok(self.account_storage(label)?.app_storage().poll_votes(
+        Ok(self.app_storage_by_label(label)?.poll_votes(
             group_id_hex,
             poll_event_id,
             after,
@@ -4647,10 +4442,8 @@ impl MarmotApp {
         group_id_hex: &str,
         message_id_hex: &str,
     ) -> Result<Option<TimelineMessageRecord>, AppError> {
-        self.ensure_account_state(label)?;
         Ok(self
-            .account_storage(label)?
-            .app_storage()
+            .app_storage_by_label(label)?
             .timeline_message(group_id_hex, message_id_hex)?)
     }
 
@@ -4659,12 +4452,8 @@ impl MarmotApp {
         label: &str,
         include_archived: bool,
     ) -> Result<Vec<ChatListRow>, AppError> {
-        let account = self.account_home().account(label)?;
-        self.ensure_account_state(&account.label)?;
-        self.ensure_chat_list_projection(&account)?;
         let mut rows = self
-            .account_storage(&account.label)?
-            .app_storage()
+            .chat_list_storage(label)?
             .chat_list_rows(ChatListQuery { include_archived })?;
         self.hydrate_chat_list_rows(&mut rows)?;
         Ok(rows)
@@ -4723,10 +4512,7 @@ impl MarmotApp {
         label: &str,
         group_id_hex: &str,
     ) -> Result<Option<ChatListRow>, AppError> {
-        let account = self.account_home().account(label)?;
-        self.ensure_account_state(&account.label)?;
-        self.ensure_chat_list_projection(&account)?;
-        let app = self.account_storage(&account.label)?.app_storage();
+        let app = self.chat_list_storage(label)?;
         let resolved_hex = app.resolve_reinit_lineage_head_hex(group_id_hex)?;
         let mut row = app.chat_list_row(&resolved_hex)?;
         self.hydrate_chat_list_row(row.as_mut());
@@ -4744,12 +4530,8 @@ impl MarmotApp {
         label: &str,
         peer_account_id_hex: &str,
     ) -> Result<Vec<ChatListRow>, AppError> {
-        let account = self.account_home().account(label)?;
-        self.ensure_account_state(&account.label)?;
-        self.ensure_chat_list_projection(&account)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .chat_list_storage(label)?
             .direct_conversation_candidate_rows(peer_account_id_hex)?)
     }
 
@@ -4771,10 +4553,8 @@ impl MarmotApp {
         group_id_hex: &str,
         pinned: bool,
     ) -> Result<(ChatPinState, String), AppError> {
-        self.ensure_account_state(label)?;
         let (state, resolved_hex) = self
-            .account_storage(label)?
-            .app_storage()
+            .app_storage_by_label(label)?
             .set_chat_pinned_at_head(group_id_hex, pinned)
             .map_err(chat_pin_error_from_storage)?;
         // The worker knows its account by label, whatever reference named it.
@@ -4795,8 +4575,7 @@ impl MarmotApp {
         label: &str,
         ordered_group_ids: &[String],
     ) -> Result<ChatPinState, AppError> {
-        self.ensure_account_state(label)?;
-        let app_storage = self.account_storage(label)?.app_storage();
+        let app_storage = self.app_storage_by_label(label)?;
         let mut resolved_ids = Vec::with_capacity(ordered_group_ids.len());
         let mut seen = HashSet::with_capacity(ordered_group_ids.len());
         for group_id_hex in ordered_group_ids {
@@ -4915,8 +4694,7 @@ impl MarmotApp {
         label: &str,
         group_id_hex: &str,
     ) -> Result<Option<ChatListRow>, AppError> {
-        let account = self.account_home().account(label)?;
-        self.ensure_account_state(&account.label)?;
+        let account = self.ready_account(label)?;
         let classifier = Self::chat_list_mention_classifier(&account.account_id_hex);
         let mut row = self
             .account_storage(&account.label)?
@@ -4932,8 +4710,7 @@ impl MarmotApp {
         group_id_hex: &str,
         message_id_hex: &str,
     ) -> Result<Option<ChatListRow>, AppError> {
-        let account = self.account_home().account(label)?;
-        self.ensure_account_state(&account.label)?;
+        let account = self.ready_account(label)?;
         let classifier = Self::chat_list_mention_classifier(&account.account_id_hex);
         let mut row = self
             .account_storage(&account.label)?
@@ -4959,8 +4736,7 @@ impl MarmotApp {
         group_id_hex: &str,
         manually_unread: bool,
     ) -> Result<Option<ChatListRow>, AppError> {
-        let account = self.account_home().account(label)?;
-        self.ensure_account_state(&account.label)?;
+        let account = self.ready_account(label)?;
         let classifier = Self::chat_list_mention_classifier(&account.account_id_hex);
         let mut row = self
             .account_storage(&account.label)?
@@ -4982,13 +4758,23 @@ impl MarmotApp {
         &self,
         account_ref: &str,
     ) -> Result<NotificationSettings, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
+        let (account, storage) = self.account_and_storage(account_ref)?;
         Ok(notification_settings_from_account(
-            self.account_storage(&account.label)?
-                .app_storage()
-                .notification_settings(&account.label, &account.account_id_hex)?,
+            storage.notification_settings(&account.label, &account.account_id_hex)?,
         ))
+    }
+
+    fn chat_notification_target(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+    ) -> Result<(AccountSummary, storage_sqlite::SqliteAppStorage, String), AppError> {
+        let account = self.ready_account(account_ref)?;
+        let group = self
+            .group(&account.label, group_id_hex)?
+            .ok_or_else(|| AppError::UnknownGroup(group_id_hex.to_owned()))?;
+        let storage = self.account_storage(&account.label)?.app_storage();
+        Ok((account, storage, group.group_id_hex))
     }
 
     pub fn chat_notification_settings(
@@ -4996,15 +4782,8 @@ impl MarmotApp {
         account_ref: &str,
         group_id_hex: &str,
     ) -> Result<ChatNotificationSettings, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        let group = self
-            .group(&account.label, group_id_hex)?
-            .ok_or_else(|| AppError::UnknownGroup(group_id_hex.to_owned()))?;
-        let settings = self
-            .account_storage(&account.label)?
-            .app_storage()
-            .chat_notification_settings(&group.group_id_hex)?;
+        let (account, storage, group) = self.chat_notification_target(account_ref, group_id_hex)?;
+        let settings = storage.chat_notification_settings(&group)?;
         Ok(chat_notification_settings_from_account(
             account.label,
             account.account_id_hex,
@@ -5018,15 +4797,8 @@ impl MarmotApp {
         group_id_hex: &str,
         muted_until_ms: Option<i64>,
     ) -> Result<ChatNotificationSettings, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        let group = self
-            .group(&account.label, group_id_hex)?
-            .ok_or_else(|| AppError::UnknownGroup(group_id_hex.to_owned()))?;
-        let settings = self
-            .account_storage(&account.label)?
-            .app_storage()
-            .set_chat_muted(&group.group_id_hex, muted_until_ms)?;
+        let (account, storage, group) = self.chat_notification_target(account_ref, group_id_hex)?;
+        let settings = storage.set_chat_muted(&group, muted_until_ms)?;
         self.inner
             .device_group_wakes
             .small_state_edited(&account.label);
@@ -5042,15 +4814,8 @@ impl MarmotApp {
         account_ref: &str,
         group_id_hex: &str,
     ) -> Result<ChatNotificationSettings, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        let group = self
-            .group(&account.label, group_id_hex)?
-            .ok_or_else(|| AppError::UnknownGroup(group_id_hex.to_owned()))?;
-        let settings = self
-            .account_storage(&account.label)?
-            .app_storage()
-            .clear_chat_muted(&group.group_id_hex)?;
+        let (account, storage, group) = self.chat_notification_target(account_ref, group_id_hex)?;
+        let settings = storage.clear_chat_muted(&group)?;
         self.inner
             .device_group_wakes
             .small_state_edited(&account.label);
@@ -5066,16 +4831,13 @@ impl MarmotApp {
         account_ref: &str,
         enabled: bool,
     ) -> Result<NotificationSettings, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
+        let (account, storage) = self.account_and_storage(account_ref)?;
         Ok(notification_settings_from_account(
-            self.account_storage(&account.label)?
-                .app_storage()
-                .set_local_notifications_enabled(
-                    &account.label,
-                    &account.account_id_hex,
-                    enabled,
-                )?,
+            storage.set_local_notifications_enabled(
+                &account.label,
+                &account.account_id_hex,
+                enabled,
+            )?,
         ))
     }
 
@@ -5084,12 +4846,9 @@ impl MarmotApp {
         account_ref: &str,
         enabled: bool,
     ) -> Result<NotificationSettings, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
+        let (account, storage) = self.account_and_storage(account_ref)?;
         Ok(notification_settings_from_account(
-            self.account_storage(&account.label)?
-                .app_storage()
-                .set_native_push_enabled(&account.label, &account.account_id_hex, enabled)?,
+            storage.set_native_push_enabled(&account.label, &account.account_id_hex, enabled)?,
         ))
     }
 
@@ -5097,14 +4856,8 @@ impl MarmotApp {
         &self,
         account_ref: &str,
     ) -> Result<Option<PushRegistration>, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
-            .push_registration(&account.label)?
-            .map(stored_push_registration_from_account)
-            .transpose()?
+            .stored_push_registration(account_ref)?
             .map(|stored| stored.registration))
     }
 
@@ -5112,10 +4865,8 @@ impl MarmotApp {
         &self,
         account_ref: &str,
     ) -> Result<Option<notifications::StoredPushRegistration>, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        self.account_storage(&account.label)?
-            .app_storage()
+        let (account, storage) = self.account_and_storage(account_ref)?;
+        storage
             .push_registration(&account.label)?
             .map(stored_push_registration_from_account)
             .transpose()
@@ -5129,8 +4880,7 @@ impl MarmotApp {
         server_pubkey_hex: &str,
         relay_hint: Option<String>,
     ) -> Result<(String, PushRegistration, Vec<u8>), AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
+        let account = self.ready_account(account_ref)?;
         let token_bytes = parse_provider_token(platform, raw_token)?;
         let server_pubkey = PublicKey::parse(server_pubkey_hex)
             .map_err(|_| AppError::InvalidPushServer("server pubkey must be valid".into()))?;
@@ -5232,8 +4982,7 @@ impl MarmotApp {
         account_ref: &str,
         server_pubkey_hex: &str,
     ) -> Result<Option<PushServerKemConfig>, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
+        let account = self.ready_account(account_ref)?;
         let normalized = PublicKey::parse(server_pubkey_hex)
             .map_err(|_| AppError::InvalidPushServer("server pubkey must be valid".into()))?
             .to_hex();
@@ -5253,8 +5002,7 @@ impl MarmotApp {
         server_pubkey_hex: &str,
         server_kem_pk: &[u8],
     ) -> Result<PushServerKemConfig, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
+        let account = self.ready_account(account_ref)?;
         let (normalized_server, key_id) = notifications::push_v2::validate_server_kem_public_key(
             server_pubkey_hex,
             server_kem_pk,
@@ -5273,11 +5021,8 @@ impl MarmotApp {
     }
 
     pub fn clear_push_registration(&self, account_ref: &str) -> Result<(), AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        self.account_storage(&account.label)?
-            .app_storage()
-            .clear_push_registration(&account.label)?;
+        let (account, storage) = self.account_and_storage(account_ref)?;
+        storage.clear_push_registration(&account.label)?;
         Ok(())
     }
 
@@ -5288,17 +5033,13 @@ impl MarmotApp {
         registration_updated_at_ms: i64,
         shared_at_ms: i64,
     ) -> Result<bool, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
-            .mark_push_registration_shared(
-                &account.label,
-                token_fingerprint,
-                registration_updated_at_ms,
-                shared_at_ms,
-            )?)
+        let (account, storage) = self.account_and_storage(account_ref)?;
+        Ok(storage.mark_push_registration_shared(
+            &account.label,
+            token_fingerprint,
+            registration_updated_at_ms,
+            shared_at_ms,
+        )?)
     }
 
     pub(crate) fn pending_push_registration_shares(
@@ -5307,11 +5048,8 @@ impl MarmotApp {
         token_fingerprint: &str,
         registration_updated_at_ms: i64,
     ) -> Result<Vec<String>, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .pending_push_registration_shares(token_fingerprint, registration_updated_at_ms)?)
     }
 
@@ -5323,10 +5061,7 @@ impl MarmotApp {
         registration_updated_at_ms: i64,
         attempted_at_ms: i64,
     ) -> Result<(), AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        self.account_storage(&account.label)?
-            .app_storage()
+        self.app_storage_for(account_ref)?
             .mark_push_registration_share_attempted(
                 group_id_hex,
                 token_fingerprint,
@@ -5343,11 +5078,8 @@ impl MarmotApp {
         token_fingerprint: &str,
         registration_updated_at_ms: i64,
     ) -> Result<bool, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .complete_push_registration_share(
                 group_id_hex,
                 token_fingerprint,
@@ -5360,11 +5092,8 @@ impl MarmotApp {
         account_ref: &str,
         registration: PushRegistration,
     ) -> Result<usize, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .queue_push_registration_removals(
                 &account_push_registration_from_app(registration),
                 notifications::unix_now_ms(),
@@ -5377,10 +5106,7 @@ impl MarmotApp {
         group_id_hex: &str,
         registration: &PushRegistration,
     ) -> Result<(), AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        self.account_storage(&account.label)?
-            .app_storage()
+        self.app_storage_for(account_ref)?
             .queue_push_registration_removal_for_group(
                 group_id_hex,
                 &account_push_registration_from_app(registration.clone()),
@@ -5395,11 +5121,8 @@ impl MarmotApp {
         group_id_hex: &str,
         registration: &PushRegistration,
     ) -> Result<bool, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .queue_push_registration_share_for_group(
                 group_id_hex,
                 &registration.token_fingerprint,
@@ -5415,27 +5138,20 @@ impl MarmotApp {
         account_ref: &str,
         group_id_hex: &str,
     ) -> Result<bool, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
-            .queue_current_push_registration_share_for_group(
-                &account.label,
-                group_id_hex,
-                notifications::unix_now_ms(),
-            )?)
+        let (account, storage) = self.account_and_storage(account_ref)?;
+        Ok(storage.queue_current_push_registration_share_for_group(
+            &account.label,
+            group_id_hex,
+            notifications::unix_now_ms(),
+        )?)
     }
 
     pub(crate) fn has_pending_push_registration_work(
         &self,
         account_ref: &str,
     ) -> Result<bool, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .has_pending_push_registration_work()?)
     }
 
@@ -5443,10 +5159,7 @@ impl MarmotApp {
         &self,
         account_ref: &str,
     ) -> Result<Vec<(String, PushRegistration)>, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        self.account_storage(&account.label)?
-            .app_storage()
+        self.app_storage_for(account_ref)?
             .pending_push_registration_removals()?
             .into_iter()
             .map(pending_push_registration_removal_from_account)
@@ -5460,8 +5173,7 @@ impl MarmotApp {
         registration: &PushRegistration,
         attempted_at_ms: i64,
     ) -> Result<(), AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
+        let account = self.ready_account(account_ref)?;
         let pending = storage_sqlite::AccountPendingPushRegistrationRemoval {
             group_id_hex: group_id_hex.to_owned(),
             registration: account_push_registration_from_app(registration.clone()),
@@ -5479,8 +5191,7 @@ impl MarmotApp {
         group_id_hex: &str,
         registration: &PushRegistration,
     ) -> Result<bool, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
+        let account = self.ready_account(account_ref)?;
         let pending = storage_sqlite::AccountPendingPushRegistrationRemoval {
             group_id_hex: group_id_hex.to_owned(),
             registration: account_push_registration_from_app(registration.clone()),
@@ -5497,10 +5208,7 @@ impl MarmotApp {
         account_ref: &str,
         token: &GroupPushTokenRecord,
     ) -> Result<(), AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        self.account_storage(&account.label)?
-            .app_storage()
+        self.app_storage_for(account_ref)?
             .upsert_group_push_token(&account_group_push_token_from_app(token))?;
         Ok(())
     }
@@ -5524,10 +5232,7 @@ impl MarmotApp {
         account_ref: &str,
         group_id_hex: &str,
     ) -> Result<Vec<notifications::StoredGroupPushToken>, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        self.account_storage(&account.label)?
-            .app_storage()
+        self.app_storage_for(account_ref)?
             .group_push_tokens(group_id_hex)?
             .into_iter()
             .map(group_push_token_from_account)
@@ -5541,10 +5246,7 @@ impl MarmotApp {
         account_ref: &str,
         group_id_hex: &str,
     ) -> Result<Vec<notifications::StoredPushTokenTombstone>, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        self.account_storage(&account.label)?
-            .app_storage()
+        self.app_storage_for(account_ref)?
             .group_push_token_tombstones(group_id_hex)?
             .into_iter()
             .map(conversions::push_token_tombstone_from_account)
@@ -5558,12 +5260,8 @@ impl MarmotApp {
         account_ref: &str,
         group_id_hex: &str,
     ) -> Result<Option<u64>, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
-            .group_push_gossip_state(group_id_hex)?
+            .group_push_gossip_state(account_ref, group_id_hex)?
             .and_then(|state| state.snapshot_owed_after_epoch))
     }
 
@@ -5573,11 +5271,8 @@ impl MarmotApp {
         &self,
         account_ref: &str,
     ) -> Result<Vec<(String, u64)>, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .owed_group_push_snapshots()?
             .into_iter()
             .filter_map(|state| {
@@ -5597,11 +5292,8 @@ impl MarmotApp {
         group_id_hex: &str,
         after_epoch: u64,
     ) -> Result<bool, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .record_group_push_snapshot_owed(group_id_hex, after_epoch)?)
     }
 
@@ -5611,11 +5303,8 @@ impl MarmotApp {
         account_ref: &str,
         group_id_hex: &str,
     ) -> Result<Option<storage_sqlite::AccountGroupPushGossipState>, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .group_push_gossip_state(group_id_hex)?)
     }
 
@@ -5625,11 +5314,8 @@ impl MarmotApp {
         &self,
         account_ref: &str,
     ) -> Result<Vec<storage_sqlite::AccountGroupPushGossipState>, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .owed_group_push_announce_states()?)
     }
 
@@ -5642,11 +5328,8 @@ impl MarmotApp {
         group_id_hex: &str,
         owed_at_ms: i64,
     ) -> Result<Option<i64>, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .record_group_push_announce_owed(group_id_hex, owed_at_ms)?)
     }
 
@@ -5656,11 +5339,8 @@ impl MarmotApp {
         &self,
         account_ref: &str,
     ) -> Result<Vec<storage_sqlite::AccountGroupPushGossipState>, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .joining_group_push_gossip_states()?)
     }
 
@@ -5672,11 +5352,8 @@ impl MarmotApp {
         group_id_hex: &str,
         joined_at_ms: i64,
     ) -> Result<bool, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .record_group_push_gossip_join(group_id_hex, joined_at_ms)?)
     }
 
@@ -5687,11 +5364,8 @@ impl MarmotApp {
         account_ref: &str,
         counted_ms: i64,
     ) -> Result<usize, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .count_push_join_window_time(counted_ms)?)
     }
 
@@ -5706,11 +5380,8 @@ impl MarmotApp {
         announced_at_ms: i64,
         settles_owed: Option<i64>,
     ) -> Result<bool, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .record_group_push_gossip_announce(group_id_hex, announced_at_ms, settles_owed)?)
     }
 
@@ -5723,11 +5394,8 @@ impl MarmotApp {
         expected: u64,
         replacement: Option<u64>,
     ) -> Result<bool, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .replace_group_push_snapshot_owed(group_id_hex, expected, replacement)?)
     }
 
@@ -5748,8 +5416,7 @@ impl MarmotApp {
         active_leaves: &[cgka_traits::engine::GroupMemberLeaf],
         profile: cgka_traits::group::ProtocolProfile,
     ) -> Result<notifications::PushGossipAction, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
+        let account = self.ready_account(account_ref)?;
         let group_id_hex = hex::encode(message.group_id.as_slice());
         let storage = self.account_storage(&account.label)?.app_storage();
         let action =
@@ -5802,8 +5469,7 @@ impl MarmotApp {
         leaves: &[cgka_traits::engine::GroupMemberLeaf],
         departed_members: &[MemberId],
     ) -> Result<(), AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
+        let account = self.ready_account(account_ref)?;
         let leaves = leaves
             .iter()
             .map(|leaf| (hex::encode(leaf.member.as_slice()), leaf.leaf_index))
@@ -5827,8 +5493,7 @@ impl MarmotApp {
         group_id_hex: &str,
         removal: &notifications::PushTokenRemovalRecord,
     ) -> Result<(), AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
+        let account = self.ready_account(account_ref)?;
         let tombstone = conversions::account_push_token_tombstone_from_removal(
             group_id_hex,
             removal,
@@ -5845,10 +5510,7 @@ impl MarmotApp {
         account_ref: &str,
         group_id_hex: &str,
     ) -> Result<Vec<notifications::StoredGroupPushTokenV2>, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        self.account_storage(&account.label)?
-            .app_storage()
+        self.app_storage_for(account_ref)?
             .active_group_push_tokens_v2(group_id_hex)?
             .into_iter()
             .map(stored_group_push_token_v2_from_account)
@@ -5860,10 +5522,7 @@ impl MarmotApp {
         account_ref: &str,
         group_id_hex: &str,
     ) -> Result<Vec<notifications::StoredPushTokenTombstoneV2>, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        self.account_storage(&account.label)?
-            .app_storage()
+        self.app_storage_for(account_ref)?
             .active_group_push_token_tombstones_v2(group_id_hex)?
             .into_iter()
             .map(stored_push_token_tombstone_v2_from_account)
@@ -5875,8 +5534,7 @@ impl MarmotApp {
         account_ref: &str,
         token: &notifications::StoredGroupPushTokenV2,
     ) -> Result<bool, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
+        let account = self.ready_account(account_ref)?;
         let row = account_group_push_token_v2_from_app(token, notifications::unix_now_ms());
         Ok(self
             .account_storage(&account.label)?
@@ -5890,8 +5548,7 @@ impl MarmotApp {
         group_id_hex: &str,
         tombstone: &notifications::StoredPushTokenTombstoneV2,
     ) -> Result<bool, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
+        let account = self.ready_account(account_ref)?;
         let row = account_push_token_tombstone_v2_from_app(
             group_id_hex,
             tombstone,
@@ -5911,11 +5568,8 @@ impl MarmotApp {
         platform: PushPlatform,
         server_pubkey_hex: &str,
     ) -> Result<Option<u64>, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .max_own_push_v2_owner_ts(
                 group_id_hex,
                 binding,
@@ -5932,11 +5586,8 @@ impl MarmotApp {
         current_epoch: u64,
         max_rewind_commits: u64,
     ) -> Result<storage_sqlite::PushV2ReconcileOutcome, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .reconcile_group_push_v2_leaves(
                 group_id_hex,
                 active_bindings,
@@ -5951,9 +5602,7 @@ impl MarmotApp {
         group_id_hex: &str,
         membership: SelfMembership,
     ) -> Result<(), AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        let storage = self.account_storage(&account.label)?.app_storage();
+        let (account, storage) = self.account_and_storage(account_ref)?;
         // A voluntary departure stays voluntary. `Left` is written the moment
         // this device publishes its leave; the commit that later realizes it
         // is authored by a peer, and the roster-derived classification of
@@ -5989,10 +5638,8 @@ impl MarmotApp {
         label: &str,
         group_id_hex: &str,
     ) -> Result<Option<SelfMembership>, AppError> {
-        self.ensure_account_state(label)?;
         Ok(self
-            .account_storage(label)?
-            .app_storage()
+            .app_storage_by_label(label)?
             .group_self_membership(group_id_hex)?)
     }
 
@@ -6003,10 +5650,8 @@ impl MarmotApp {
         label: &str,
         group_id_hex: &str,
     ) -> Result<Option<storage_sqlite::StoredGroupStanding>, AppError> {
-        self.ensure_account_state(label)?;
         Ok(self
-            .account_storage(label)?
-            .app_storage()
+            .app_storage_by_label(label)?
             .group_standing(group_id_hex)?)
     }
 
@@ -6015,9 +5660,7 @@ impl MarmotApp {
         label: &str,
         intents: &[storage_sqlite::StoredEpochBackfillIntent],
     ) -> Result<(), AppError> {
-        self.ensure_account_state(label)?;
-        self.account_storage(label)?
-            .app_storage()
+        self.app_storage_by_label(label)?
             .arm_epoch_backfill_intents(intents)?;
         Ok(())
     }
@@ -6029,11 +5672,8 @@ impl MarmotApp {
         &self,
         account_ref: &str,
     ) -> Result<Vec<String>, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .account_group_ids_defaulting_to_member()?)
     }
 
@@ -6043,11 +5683,8 @@ impl MarmotApp {
         account_ref: &str,
         name: &str,
     ) -> Result<bool, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .account_import_marker(name)?)
     }
 
@@ -6057,10 +5694,7 @@ impl MarmotApp {
         account_ref: &str,
         name: &str,
     ) -> Result<(), AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        self.account_storage(&account.label)?
-            .app_storage()
+        self.app_storage_for(account_ref)?
             .mark_account_import_complete(name)?;
         Ok(())
     }
@@ -6072,10 +5706,7 @@ impl MarmotApp {
         &self,
         account_ref: &str,
     ) -> Result<(), AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        self.account_storage(&account.label)?
-            .app_storage()
+        self.app_storage_for(account_ref)?
             .reset_direct_conversation_members_backfill(
                 DIRECT_CONVERSATION_MEMBERS_BACKFILL_MARKER,
             )?;
@@ -6089,8 +5720,7 @@ impl MarmotApp {
         group_id_hex: &str,
         leaves: &[cgka_traits::engine::GroupMemberLeaf],
     ) -> Result<usize, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
+        let account = self.ready_account(account_ref)?;
         let leaves = leaves
             .iter()
             .map(|leaf| (hex::encode(leaf.member.as_slice()), leaf.leaf_index))
@@ -6107,11 +5737,8 @@ impl MarmotApp {
         group_id_hex: &str,
         active_members: &[String],
     ) -> Result<usize, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
+            .app_storage_for(account_ref)?
             .remove_stale_group_push_tokens(group_id_hex, active_members)?)
     }
 
@@ -6125,9 +5752,7 @@ impl MarmotApp {
         member_leaves: &[cgka_traits::engine::GroupMemberLeaf],
         local_leaf_index: Option<u32>,
     ) -> Result<GroupPushDebugInfo, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        let storage = self.account_storage(&account.label)?.app_storage();
+        let (account, storage) = self.account_and_storage(account_ref)?;
         let settings = notification_settings_from_account(
             storage.notification_settings(&account.label, &account.account_id_hex)?,
         );
@@ -7686,14 +7311,7 @@ impl MarmotApp {
                 return Ok(validated_cached_key_package(&account_id, &key_package)?);
             }
             let source_relays = self.retain_safe_discovered_endpoints(
-                entry
-                    .relay_lists
-                    .nip65
-                    .relays
-                    .iter()
-                    .cloned()
-                    .map(TransportEndpoint)
-                    .collect(),
+                transport_endpoints(&entry.relay_lists.nip65.relays),
                 "member key package fetch",
             );
             if !source_relays.is_empty() {
@@ -8086,6 +7704,46 @@ impl MarmotApp {
         Ok(deleted)
     }
 
+    fn ready_account(&self, account_ref: &str) -> Result<AccountSummary, AppError> {
+        let account = self.account_home().account(account_ref)?;
+        self.ensure_account_state(&account.label)?;
+        Ok(account)
+    }
+
+    fn account_and_storage(
+        &self,
+        account_ref: &str,
+    ) -> Result<(AccountSummary, storage_sqlite::SqliteAppStorage), AppError> {
+        let account = self.ready_account(account_ref)?;
+        let storage = self.account_storage(&account.label)?.app_storage();
+        Ok((account, storage))
+    }
+
+    fn app_storage_for(
+        &self,
+        account_ref: &str,
+    ) -> Result<storage_sqlite::SqliteAppStorage, AppError> {
+        let (_, storage) = self.account_and_storage(account_ref)?;
+        Ok(storage)
+    }
+
+    fn app_storage_by_label(
+        &self,
+        label: &str,
+    ) -> Result<storage_sqlite::SqliteAppStorage, AppError> {
+        self.ensure_account_state(label)?;
+        Ok(self.account_storage(label)?.app_storage())
+    }
+
+    fn chat_list_storage(
+        &self,
+        account_ref: &str,
+    ) -> Result<storage_sqlite::SqliteAppStorage, AppError> {
+        let account = self.ready_account(account_ref)?;
+        self.ensure_chat_list_projection(&account)?;
+        Ok(self.account_storage(&account.label)?.app_storage())
+    }
+
     fn ensure_account_state(&self, label: &str) -> Result<(), AppError> {
         let _span = tracing::debug_span!(
             target: "marmot_app::storage",
@@ -8240,13 +7898,7 @@ impl MarmotApp {
     ) -> Vec<TransportEndpoint> {
         let offered = relay_lists.inbox.relays.len();
         let safe = self.retain_safe_discovered_endpoints(
-            relay_lists
-                .inbox
-                .relays
-                .iter()
-                .cloned()
-                .map(TransportEndpoint)
-                .collect(),
+            transport_endpoints(&relay_lists.inbox.relays),
             "local account inbox activation",
         );
         if !safe.is_empty() {
@@ -8295,14 +7947,7 @@ impl MarmotApp {
         } else {
             None
         };
-        let outbox = generated_outbox.unwrap_or_else(|| {
-            nip65
-                .relays
-                .iter()
-                .cloned()
-                .map(TransportEndpoint)
-                .collect()
-        });
+        let outbox = generated_outbox.unwrap_or_else(|| transport_endpoints(&nip65.relays));
         let offered = outbox.len();
         let canonicalize = |endpoints: Vec<TransportEndpoint>| -> Vec<TransportEndpoint> {
             let mut canonical = Vec::with_capacity(endpoints.len());
@@ -8994,32 +8639,7 @@ impl MarmotApp {
         label: &str,
         message: &AppMessageProjection,
     ) -> Result<AppProjectionUpdate, AppError> {
-        let now = unix_now_seconds();
-        let storage = self.account_storage(label)?;
-        let update = cgka_traits::StorageProvider::with_transaction(&storage, |storage| {
-            let storage_update = storage.app_storage().record_app_event_with_source(
-                &stored_app_event_from_projection(message, now),
-                message.retention,
-                message.authority,
-            )?;
-            if message.direction == "sent" {
-                storage
-                    .app_storage()
-                    .retain_attachment_uploads_after_commit(
-                        &message.group_id_hex,
-                        &message.message_id_hex,
-                        now,
-                        runtime::attachment_controls::default_policy(&self.inner.config)
-                            .retained_bytes,
-                    );
-            }
-            self.app_projection_update(label, storage_update)
-        })?;
-        if message.direction == "sent" {
-            // The worker promotes the message's staged uploads.
-            self.inner.presentation_signals.wake_account(label);
-        }
-        Ok(update)
+        self.record_account_app_event(label, message)
     }
 
     /// Finalize accepted source authority and retry outgoing byte promotion even
@@ -11229,31 +10849,14 @@ fn sqlite_file_requires_key(path: &Path) -> bool {
 }
 
 fn nip65_relay_set_from_state(state: &AccountRelayListState) -> NostrNip65RelaySet {
-    if state.read_relays.is_empty() && state.write_relays.is_empty() {
-        let legacy_relays = state
-            .relays
-            .iter()
-            .cloned()
-            .map(TransportEndpoint)
-            .collect::<Vec<_>>();
-        return NostrNip65RelaySet {
-            read_relays: legacy_relays.clone(),
-            write_relays: legacy_relays,
-        };
-    }
+    let (reads, writes) = if state.read_relays.is_empty() && state.write_relays.is_empty() {
+        (&state.relays, &state.relays)
+    } else {
+        (&state.read_relays, &state.write_relays)
+    };
     NostrNip65RelaySet {
-        read_relays: state
-            .read_relays
-            .iter()
-            .cloned()
-            .map(TransportEndpoint)
-            .collect(),
-        write_relays: state
-            .write_relays
-            .iter()
-            .cloned()
-            .map(TransportEndpoint)
-            .collect(),
+        read_relays: transport_endpoints(reads),
+        write_relays: transport_endpoints(writes),
     }
 }
 
@@ -11544,8 +11147,7 @@ async fn key_package_source_relays(
         relay_lists
             .nip65
             .relays
-            .iter()
-            .cloned()
+            .into_iter()
             .map(TransportEndpoint)
             .collect(),
         "account key package listing",

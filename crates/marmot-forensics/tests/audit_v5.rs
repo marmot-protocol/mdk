@@ -377,10 +377,20 @@ fn forbidden_success_combinations_are_rejected_by_both_layers() {
         ("local_replay", "/event/endpoint_ref", json!("e".repeat(64))),
         ("unwrapped", "/event/rumor_event_ref", Value::Null),
         ("unwrap_rejected", "/event/reason", json!("unwrap_failed")),
+        (
+            "unwrap_rejected",
+            "/event/key_package_event_ref",
+            json!("f".repeat(64)),
+        ),
         ("unwrap_failed", "/event/reason", json!("invalid_signature")),
         (
             "unwrap_failed",
             "/event/rumor_event_ref",
+            json!("f".repeat(64)),
+        ),
+        (
+            "unwrap_failed",
+            "/event/key_package_event_ref",
             json!("f".repeat(64)),
         ),
         (
@@ -709,18 +719,12 @@ fn domain_separated_references_match_portable_vectors() {
 }
 
 #[test]
-fn diagnostics_never_echo_rejected_input_and_v4_remains_current() {
+fn diagnostics_never_echo_rejected_input() {
     let mut v = fixture("observed");
     v["producer"]["host_build"] = json!("PRIVATE_SECRET /arbitrary/path");
     let error = decode(&v).unwrap_err();
     assert!(!error.to_string().contains("PRIVATE_SECRET"));
     assert!(!format!("{error:?}").contains("PRIVATE_SECRET"));
-    assert_eq!(
-        marmot_forensics::AUDIT_LOG_SCHEMA_VERSION,
-        "marmot-forensics-audit/v4"
-    );
-    assert_ne!(SCHEMA_VERSION, marmot_forensics::AUDIT_LOG_SCHEMA_VERSION);
-    assert!(serde_json::from_value::<marmot_forensics::AuditEvent>(fixture("observed")).is_err());
 }
 
 #[test]

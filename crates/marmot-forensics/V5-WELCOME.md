@@ -10,8 +10,9 @@ v5 network delivery uses the dedicated OTLP sender, which hosts
 configure with the UniFFI/C `set_audit_otlp_config_v5` and drive with
 `post_audit_log_tracker_update_v5`.
 
-`AUDIT_LOG_SCHEMA_VERSION` still names the frozen v4 contract. Historical v4
-files stay readable but are never delivered. See
+`v5::SCHEMA_VERSION` (`marmot-forensics-audit/v5`) is the sole active audit
+contract; any historical v1–v4 files on disk are cleaned up by retention and
+are never delivered. See
 [audit-logging.md](../../docs/marmot-architecture/audit-logging.md#v5-recording-and-delivery)
 for recording and delivery.
 
@@ -63,8 +64,10 @@ cannot prove that a producer used a real clock, a validated event or consent.
   one has passed, so this names the member holding invites back. No row when the
   tree could not be read.
 
-For `welcome_unwrapped`, `validated` requires both inner references and no
-reason. `rejected` establishes a classified wrong-target or invalid transport
+For `welcome_unwrapped`, `validated` requires `rumor_event_ref`, no `reason`,
+and carries `key_package_event_ref` when the Welcome names or matches a
+published KeyPackage event (`null` for unpublished ReInit KeyPackages or
+rotated-away publications). `rejected` establishes a classified wrong-target or invalid transport
 input and permits only `wrong_recipient`, `invalid_signature`, or
 `invalid_encoding`. `failed` means validation did not complete and the source
 is not established as invalid input; it permits only `unwrap_failed`,

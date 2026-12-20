@@ -57,40 +57,29 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_column, query_value, schema_at_fk};
     use crate::base::migrations::run_through;
-    use rusqlite::{Connection, params};
+    use rusqlite::params;
 
     #[test]
     fn migration_creates_invite_plan_tables_indexes_and_cascade() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 239).unwrap();
+        let mut conn = schema_at_fk(239);
         run_through(&mut conn, 240).unwrap();
 
-        let tables: Vec<String> = conn
-            .prepare(
-                "SELECT name FROM sqlite_master
+        let tables: Vec<String> = query_column(
+            &conn,
+            "SELECT name FROM sqlite_master
                  WHERE type = 'table' AND name LIKE 'app_invite_plan%'
                  ORDER BY name",
-            )
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        );
         assert_eq!(tables, ["app_invite_plan_members", "app_invite_plans"]);
 
-        let indexes: Vec<String> = conn
-            .prepare(
-                "SELECT name FROM sqlite_master
+        let indexes: Vec<String> = query_column(
+            &conn,
+            "SELECT name FROM sqlite_master
                  WHERE type = 'index' AND name LIKE 'app_invite_plan%'
                  ORDER BY name",
-            )
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        );
         assert_eq!(
             indexes,
             [
@@ -116,11 +105,8 @@ mod tests {
         .unwrap();
         conn.execute("DELETE FROM app_invite_plans WHERE plan_id = 'plan-1'", [])
             .unwrap();
-        let remaining_members: i64 = conn
-            .query_row("SELECT COUNT(*) FROM app_invite_plan_members", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
+        let remaining_members: i64 =
+            query_value(&conn, "SELECT COUNT(*) FROM app_invite_plan_members");
         assert_eq!(remaining_members, 0);
     }
 }

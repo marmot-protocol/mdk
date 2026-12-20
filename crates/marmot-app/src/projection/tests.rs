@@ -6,7 +6,7 @@ fn legacy_projection_db_is_owner_only_on_disk() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
-    let key = SqlCipherKey::new("test-key").unwrap();
+    let key = SqlCipherKey::raw([0x51; 32]);
     let path = dir.path().join("app.sqlite3");
     let _db = LegacyAccountProjectionDb::open(path.clone(), &key).unwrap();
 
@@ -19,7 +19,7 @@ fn legacy_projection_db_is_owner_only_on_disk() {
 #[test]
 fn save_state_rolls_back_all_tables_when_component_write_fails() {
     let dir = tempfile::tempdir().unwrap();
-    let key = SqlCipherKey::new("test-key").unwrap();
+    let key = SqlCipherKey::raw([0x51; 32]);
     let mut db = LegacyAccountProjectionDb::open(dir.path().join("app.sqlite3"), &key).unwrap();
     let original = AccountState {
         label: "alice".to_owned(),
@@ -79,7 +79,7 @@ fn save_state_rolls_back_all_tables_when_component_write_fails() {
 #[test]
 fn load_state_keeps_the_retired_agent_text_stream_component_row() {
     let dir = tempfile::tempdir().unwrap();
-    let key = SqlCipherKey::new("test-key").unwrap();
+    let key = SqlCipherKey::raw([0x51; 32]);
     let mut db = LegacyAccountProjectionDb::open(dir.path().join("app.sqlite3"), &key).unwrap();
     let mut group = AppGroupRecord::new(
         "aa".to_owned(),
@@ -113,7 +113,7 @@ fn load_state_keeps_the_retired_agent_text_stream_component_row() {
 #[test]
 fn save_state_does_not_rewrite_unchanged_group_rows() {
     let dir = tempfile::tempdir().unwrap();
-    let key = SqlCipherKey::new("test-key").unwrap();
+    let key = SqlCipherKey::raw([0x51; 32]);
     let mut db = LegacyAccountProjectionDb::open(dir.path().join("app.sqlite3"), &key).unwrap();
     let state = AccountState {
         label: "alice".to_owned(),
@@ -189,7 +189,7 @@ fn save_state_does_not_rewrite_unchanged_group_rows() {
 #[test]
 fn save_state_retains_only_recent_seen_events() {
     let dir = tempfile::tempdir().unwrap();
-    let key = SqlCipherKey::new("test-key").unwrap();
+    let key = SqlCipherKey::raw([0x51; 32]);
     let mut db = LegacyAccountProjectionDb::open(dir.path().join("app.sqlite3"), &key).unwrap();
     let seen_events = (0..(crate::MAX_SEEN_EVENT_IDS + 2))
         .map(|index| format!("event-{index:05}"))
@@ -228,7 +228,7 @@ fn save_state_retains_only_recent_seen_events() {
 #[test]
 fn save_state_refreshes_reseen_event_recency() {
     let dir = tempfile::tempdir().unwrap();
-    let key = SqlCipherKey::new("test-key").unwrap();
+    let key = SqlCipherKey::raw([0x51; 32]);
     let mut db = LegacyAccountProjectionDb::open(dir.path().join("app.sqlite3"), &key).unwrap();
     db.conn
         .execute(
@@ -260,7 +260,7 @@ fn save_state_refreshes_reseen_event_recency() {
 #[test]
 fn prune_group_messages_before_removes_only_expired_group_rows() {
     let dir = tempfile::tempdir().unwrap();
-    let key = SqlCipherKey::new("test-key").unwrap();
+    let key = SqlCipherKey::raw([0x51; 32]);
     let db = LegacyAccountProjectionDb::open(dir.path().join("app.sqlite3"), &key).unwrap();
     for (message_id_hex, group_id_hex, recorded_at) in [
         ("old-aa", "aa", 10),

@@ -441,12 +441,6 @@ dependencies = [
 
 [[package]]
 name = "bech32"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32637268377fc7b10a8c6d51de3e7fba1ce5dd371a96e342b34e6078db558e7f"
-
-[[package]]
-name = "bech32"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "efbd3e1070bbdf4cd88a75264e18e8a26f7cb5c6949eadf0ceb85fb159cf08f8"
@@ -546,7 +540,6 @@ checksum = "26ec84b80c482df901772e931a9a681e26a1b9ee2302edeff23cb30328745c8b"
 dependencies = [
  "bitcoin-io",
  "hex-conservative 0.2.2",
- "serde",
 ]
 
 [[package]]
@@ -730,7 +723,7 @@ checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 
 [[package]]
 name = "cgka-conformance-simulator"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "async-trait",
  "cgka-engine",
@@ -742,20 +735,18 @@ dependencies = [
  "marmot-account",
  "marmot-app",
  "marmot-forensics",
- "nostr 0.45.7",
+ "nostr",
  "nostr-database",
  "nostr-memory",
  "nostr-sdk",
  "openmls",
  "openmls_basic_credential",
- "openmls_rust_crypto",
  "openmls_traits",
  "proptest",
  "rand 0.8.6",
  "rusqlite",
  "serde",
  "serde_json",
- "serde_yaml_ng",
  "sha2 0.10.9",
  "stateright",
  "storage-sqlite",
@@ -770,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "cgka-engine"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "base64",
  "cgka-traits",
@@ -784,7 +775,7 @@ dependencies = [
  "k256",
  "marmot-forensics",
  "ml-dsa",
- "nostr 0.45.7",
+ "nostr",
  "openmls",
  "openmls_basic_credential",
  "openmls_libcrux_crypto",
@@ -810,13 +801,12 @@ dependencies = [
 
 [[package]]
 name = "cgka-traits"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "async-trait",
  "criterion",
  "getrandom 0.2.17",
  "hex",
- "insta",
  "openmls_traits",
  "rand 0.8.6",
  "serde",
@@ -1022,17 +1012,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "console"
-version = "0.16.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d64e8af5551369d19cf50138de61f1c42074ab970f74e99be916646777f8fc87"
-dependencies = [
- "encode_unicode",
- "libc",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "const-oid"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1040,7 +1019,7 @@ checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
 name = "convergence-campaign-runner"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "async-trait",
  "cgka-conformance-simulator",
@@ -1453,12 +1432,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "encode_unicode"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
-
-[[package]]
 name = "endi"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1651,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "fs-private"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "libc",
  "tempfile",
@@ -2403,31 +2376,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "insta"
-version = "1.47.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b4a6248eb93a4401ed2f37dfe8ea592d3cf05b7cf4f8efa867b6895af7e094e"
-dependencies = [
- "console",
- "once_cell",
- "serde",
- "similar",
- "tempfile",
-]
-
-[[package]]
-name = "instant"
-version = "0.1.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0242819d153cba4b4b05a5a8f2a7e9bbf97b6055b2a002b395c96b5ff3c0222"
-dependencies = [
- "cfg-if",
- "js-sys",
- "wasm-bindgen",
- "web-sys",
-]
-
-[[package]]
 name = "ipnet"
 version = "2.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3137,7 +3085,7 @@ checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
 name = "marmot-account"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "android-native-keyring-store",
  "apple-native-keyring-store",
@@ -3146,7 +3094,7 @@ dependencies = [
  "hex",
  "keyring-core",
  "libc",
- "nostr 0.45.7",
+ "nostr",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3161,7 +3109,7 @@ dependencies = [
 
 [[package]]
 name = "marmot-app"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "async-trait",
  "base64",
@@ -3181,7 +3129,6 @@ dependencies = [
  "hpke-rs-crypto",
  "hpke-rs-rust-crypto",
  "jsonschema",
- "keyring-core",
  "marmot-account",
  "marmot-forensics",
  "marmot-markdown",
@@ -3189,8 +3136,7 @@ dependencies = [
  "marmot-pairing",
  "marmot-session",
  "media-store",
- "nostr 0.44.8",
- "nostr 0.45.7",
+ "nostr",
  "nostr-directory",
  "nostr-memory",
  "nostr-sdk",
@@ -3198,14 +3144,12 @@ dependencies = [
  "openmls_basic_credential",
  "openmls_rust_crypto",
  "openssl",
- "opentelemetry-proto",
  "parking_lot",
- "prost",
  "psl",
  "rand 0.8.6",
  "reqwest",
  "rusqlite",
- "secp256k1 0.30.0",
+ "secp256k1",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3229,7 +3173,7 @@ dependencies = [
 
 [[package]]
 name = "marmot-app-tests"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "base64",
  "cgka-engine",
@@ -3241,10 +3185,8 @@ dependencies = [
  "marmot-account",
  "marmot-app",
  "marmot-forensics",
- "marmot-observability",
  "marmot-session",
- "media-store",
- "nostr 0.45.7",
+ "nostr",
  "nostr-directory",
  "nostr-memory",
  "nostr-sdk",
@@ -3258,7 +3200,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
- "transport-nostr",
  "transport-nostr-adapter",
  "transport-nostr-peeler",
  "url",
@@ -3268,27 +3209,48 @@ dependencies = [
 
 [[package]]
 name = "marmot-c"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "futures",
  "keyring-core",
  "marmot-app",
+ "marmot-ffi-runtime",
  "marmot-uniffi",
- "nostr 0.45.7",
+ "nostr",
  "nostr-sdk",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "transport-nostr-adapter",
- "url",
+ "workspace-hack",
+ "zeroize",
+]
+
+[[package]]
+name = "marmot-c-bindgen"
+version = "0.25.0-dev"
+dependencies = [
+ "anyhow",
+ "camino",
+ "heck",
+ "proc-macro2",
+ "syn 2.0.117",
+ "uniffi_bindgen",
+ "workspace-hack",
+]
+
+[[package]]
+name = "marmot-ffi-runtime"
+version = "0.25.0-dev"
+dependencies = [
+ "tokio",
  "workspace-hack",
  "zeroize",
 ]
 
 [[package]]
 name = "marmot-forensics"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "fs-private",
  "hex",
@@ -3304,7 +3266,7 @@ dependencies = [
 
 [[package]]
 name = "marmot-fuzz"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "base64",
  "cgka-engine",
@@ -3322,7 +3284,7 @@ dependencies = [
  "marmot-markdown",
  "marmot-pairing",
  "marmot-uniffi",
- "nostr 0.45.7",
+ "nostr",
  "nostr-directory",
  "rand 0.8.6",
  "rusqlite",
@@ -3339,24 +3301,16 @@ dependencies = [
 
 [[package]]
 name = "marmot-markdown"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
- "marmot-markdown-ast",
+ "serde",
  "serde_json",
  "workspace-hack",
 ]
 
 [[package]]
-name = "marmot-markdown-ast"
-version = "0.24.0-dev"
-dependencies = [
- "serde",
- "workspace-hack",
-]
-
-[[package]]
 name = "marmot-observability"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "cgka-traits",
  "hex",
@@ -3384,7 +3338,7 @@ dependencies = [
 
 [[package]]
 name = "marmot-pairing"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "cgka-traits",
  "hex",
@@ -3403,7 +3357,7 @@ dependencies = [
 
 [[package]]
 name = "marmot-session"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "async-trait",
  "base64",
@@ -3413,7 +3367,7 @@ dependencies = [
  "hex",
  "marmot-forensics",
  "marmot-session",
- "nostr 0.45.7",
+ "nostr",
  "openmls",
  "openmls_basic_credential",
  "openmls_traits",
@@ -3435,7 +3389,7 @@ dependencies = [
 
 [[package]]
 name = "marmot-uniffi"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "cgka-traits",
  "futures",
@@ -3446,9 +3400,8 @@ dependencies = [
  "marmot-app",
  "marmot-markdown",
  "marmot-uniffi-macros",
- "nostr 0.45.7",
+ "nostr",
  "nostr-sdk",
- "rand 0.8.6",
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
@@ -3463,7 +3416,7 @@ dependencies = [
 
 [[package]]
 name = "marmot-uniffi-bindgen"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "uniffi",
  "workspace-hack",
@@ -3471,7 +3424,7 @@ dependencies = [
 
 [[package]]
 name = "marmot-uniffi-macros"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3501,7 +3454,7 @@ dependencies = [
 
 [[package]]
 name = "media-store"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "fs-private",
  "fs4",
@@ -3638,36 +3591,12 @@ dependencies = [
 
 [[package]]
 name = "nostr"
-version = "0.44.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40ff7b77ef428b40aa2834a6acbae38a0e104c98b306208ca4b87a420d579a4b"
-dependencies = [
- "base64",
- "bech32 0.11.1",
- "bip39",
- "bitcoin_hashes 0.14.1",
- "cbc",
- "chacha20 0.9.1",
- "chacha20poly1305 0.10.1",
- "getrandom 0.2.17",
- "hex",
- "instant",
- "scrypt 0.11.0",
- "secp256k1 0.29.1",
- "serde",
- "serde_json",
- "unicode-normalization",
- "url",
-]
-
-[[package]]
-name = "nostr"
 version = "0.45.7"
 source = "git+https://github.com/nostrdevkit/nostr?rev=4904ffb85f60178375a1dda659a61793f36f03b8#4904ffb85f60178375a1dda659a61793f36f03b8"
 dependencies = [
  "aes 0.8.4",
  "base64",
- "bech32 0.12.0",
+ "bech32",
  "bip39",
  "bitcoin_hashes 1.2.0",
  "cbc",
@@ -3676,8 +3605,8 @@ dependencies = [
  "faster-hex",
  "opaquerr",
  "rand 0.10.1",
- "scrypt 0.12.0",
- "secp256k1 0.30.0",
+ "scrypt",
+ "secp256k1",
  "serde",
  "serde_json",
  "unicode-normalization",
@@ -3691,13 +3620,13 @@ name = "nostr-database"
 version = "0.45.2"
 source = "git+https://github.com/nostrdevkit/nostr?rev=4904ffb85f60178375a1dda659a61793f36f03b8#4904ffb85f60178375a1dda659a61793f36f03b8"
 dependencies = [
- "nostr 0.45.7",
+ "nostr",
  "opaquerr",
 ]
 
 [[package]]
 name = "nostr-directory"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "base64",
  "cgka-engine",
@@ -3705,7 +3634,7 @@ dependencies = [
  "fs-private",
  "futures",
  "hex",
- "nostr 0.45.7",
+ "nostr",
  "nostr-sdk",
  "reqwest",
  "rusqlite",
@@ -3729,7 +3658,7 @@ name = "nostr-gossip"
 version = "0.45.1"
 source = "git+https://github.com/nostrdevkit/nostr?rev=4904ffb85f60178375a1dda659a61793f36f03b8#4904ffb85f60178375a1dda659a61793f36f03b8"
 dependencies = [
- "nostr 0.45.7",
+ "nostr",
  "opaquerr",
 ]
 
@@ -3739,7 +3668,7 @@ version = "0.45.2"
 source = "git+https://github.com/nostrdevkit/nostr?rev=4904ffb85f60178375a1dda659a61793f36f03b8#4904ffb85f60178375a1dda659a61793f36f03b8"
 dependencies = [
  "btreecap",
- "nostr 0.45.7",
+ "nostr",
  "nostr-database",
  "tokio",
 ]
@@ -3755,7 +3684,7 @@ dependencies = [
  "futures",
  "lru",
  "negentropy",
- "nostr 0.45.7",
+ "nostr",
  "nostr-database",
  "nostr-gossip",
  "nostr-memory",
@@ -4193,31 +4122,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "password-hash"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "346f04948ba92c43e8469c1ee6736c7563d71012b17d40745260fe106aac2166"
-dependencies = [
- "base64ct",
- "rand_core 0.6.4",
- "subtle",
-]
-
-[[package]]
 name = "pastey"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c5a797f0e07bdf071d15742978fc3128ec6c22891c31a3a931513263904c982a"
-
-[[package]]
-name = "pbkdf2"
-version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8ed6a7761f76e3b9f92dfb0a60a6a6477c61024b775147ff0973a02653abaf2"
-dependencies = [
- "digest 0.10.7",
- "hmac 0.12.1",
-]
 
 [[package]]
 name = "pbkdf2"
@@ -4994,15 +4902,6 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "salsa20"
-version = "0.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97a22f5af31f73a954c10289c93e8a50cc23d971e80ee446f1f6f7137a088213"
-dependencies = [
- "cipher 0.4.4",
-]
-
-[[package]]
-name = "salsa20"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2f874456e72520ff1375a06c588eaf074b0f01f9e9e1aada45bd9b7954a6e42c"
@@ -5048,25 +4947,13 @@ dependencies = [
 
 [[package]]
 name = "scrypt"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0516a385866c09368f0b5bcd1caff3366aace790fcd46e2bb032697bb172fd1f"
-dependencies = [
- "password-hash",
- "pbkdf2 0.12.2",
- "salsa20 0.10.2",
- "sha2 0.10.9",
-]
-
-[[package]]
-name = "scrypt"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d87af57419b594aa23fa95f09f0e06d80d84ba01c26148c43844cad6ff4485f0"
 dependencies = [
  "cfg-if",
- "pbkdf2 0.13.0",
- "salsa20 0.11.0",
+ "pbkdf2",
+ "salsa20",
  "sha2 0.11.0",
 ]
 
@@ -5082,17 +4969,6 @@ dependencies = [
  "hybrid-array",
  "subtle",
  "zeroize",
-]
-
-[[package]]
-name = "secp256k1"
-version = "0.29.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9465315bc9d4566e1724f0fffcbcc446268cb522e60f9a27bcded6b19c108113"
-dependencies = [
- "rand 0.8.6",
- "secp256k1-sys",
- "serde",
 ]
 
 [[package]]
@@ -5372,12 +5248,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "similar"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
-
-[[package]]
 name = "siphasher"
 version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5424,7 +5294,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5fe25971b1cd6a0c07a3e5df81178463983e3162b0b42097c1f2f118f56c5c78"
 dependencies = [
  "hex",
- "nostr 0.44.8",
  "serde",
  "sha2 0.10.9",
  "thiserror 2.0.18",
@@ -5502,7 +5371,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "storage-sqlite"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "cgka-traits",
  "fs-private",
@@ -6041,20 +5910,20 @@ dependencies = [
 
 [[package]]
 name = "transport-nostr"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "async-trait",
- "async-wsocket",
  "cgka-traits",
  "futures",
  "hex",
- "nostr 0.45.7",
+ "nostr",
  "nostr-sdk",
  "rand 0.8.6",
  "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+ "tokio-util",
  "tracing",
  "transport-nostr-adapter",
  "transport-nostr-peeler",
@@ -6064,7 +5933,7 @@ dependencies = [
 
 [[package]]
 name = "transport-nostr-adapter"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "async-trait",
  "async-wsocket",
@@ -6074,7 +5943,7 @@ dependencies = [
  "hex",
  "libcrux-ml-kem",
  "marmot-pairing",
- "nostr 0.45.7",
+ "nostr",
  "nostr-gossip",
  "nostr-memory",
  "nostr-sdk",
@@ -6098,7 +5967,7 @@ dependencies = [
 
 [[package]]
 name = "transport-nostr-peeler"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "async-trait",
  "base64",
@@ -6108,9 +5977,9 @@ dependencies = [
  "hpke-rs",
  "hpke-rs-crypto",
  "hpke-rs-rust-crypto",
- "nostr 0.45.7",
+ "nostr",
  "rand 0.8.6",
- "secp256k1 0.30.0",
+ "secp256k1",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6798,7 +6667,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wn-cli"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "cgka-traits",
  "clap",
@@ -6807,7 +6676,7 @@ dependencies = [
  "libc",
  "marmot-account",
  "marmot-app",
- "nostr 0.45.7",
+ "nostr",
  "nostr-sdk",
  "serde",
  "serde_json",
@@ -6834,7 +6703,7 @@ dependencies = [
 
 [[package]]
 name = "workspace-hack"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 dependencies = [
  "aead 0.5.2",
  "aead 0.6.1",
@@ -6888,16 +6757,14 @@ dependencies = [
  "linux-raw-sys",
  "log",
  "memchr",
- "ml-dsa",
  "module-lattice",
- "nostr 0.45.7",
+ "nostr",
  "num",
  "num-bigint",
  "num-traits",
  "once_cell",
  "openmls",
  "openmls_memory_storage",
- "openmls_rust_crypto",
  "openmls_traits",
  "p256",
  "p384",
@@ -6914,7 +6781,7 @@ dependencies = [
  "rusqlite",
  "rustix",
  "sec1",
- "secp256k1 0.30.0",
+ "secp256k1",
  "semver",
  "serde",
  "serde_core",
@@ -6932,6 +6799,7 @@ dependencies = [
  "tracing-core",
  "typenum",
  "uniffi",
+ "uniffi_bindgen",
  "url",
  "x25519-dalek",
  "zerocopy",

@@ -449,21 +449,27 @@ pub(crate) fn account_push_registration_from_app(
     }
 }
 
+fn push_registration_from_account(
+    registration: AccountPushRegistration,
+) -> Result<PushRegistration, AppError> {
+    Ok(PushRegistration {
+        account_ref: registration.account_label,
+        account_id_hex: registration.account_id_hex,
+        platform: PushPlatform::from_platform_byte(registration.platform)?,
+        token_fingerprint: registration.token_fingerprint,
+        server_pubkey_hex: registration.server_pubkey_hex,
+        relay_hint: registration.relay_hint,
+        created_at_ms: registration.created_at_ms,
+        updated_at_ms: registration.updated_at_ms,
+        last_shared_at_ms: registration.last_shared_at_ms,
+    })
+}
+
 pub(crate) fn stored_push_registration_from_account(
     stored: AccountStoredPushRegistration,
 ) -> Result<notifications::StoredPushRegistration, AppError> {
     Ok(notifications::StoredPushRegistration {
-        registration: PushRegistration {
-            account_ref: stored.registration.account_label,
-            account_id_hex: stored.registration.account_id_hex,
-            platform: PushPlatform::from_platform_byte(stored.registration.platform)?,
-            token_fingerprint: stored.registration.token_fingerprint,
-            server_pubkey_hex: stored.registration.server_pubkey_hex,
-            relay_hint: stored.registration.relay_hint,
-            created_at_ms: stored.registration.created_at_ms,
-            updated_at_ms: stored.registration.updated_at_ms,
-            last_shared_at_ms: stored.registration.last_shared_at_ms,
-        },
+        registration: push_registration_from_account(stored.registration)?,
         token_bytes: stored.token_bytes,
     })
 }
@@ -471,20 +477,9 @@ pub(crate) fn stored_push_registration_from_account(
 pub(crate) fn pending_push_registration_removal_from_account(
     pending: AccountPendingPushRegistrationRemoval,
 ) -> Result<(String, PushRegistration), AppError> {
-    Ok((
-        pending.group_id_hex,
-        PushRegistration {
-            account_ref: pending.registration.account_label,
-            account_id_hex: pending.registration.account_id_hex,
-            platform: PushPlatform::from_platform_byte(pending.registration.platform)?,
-            token_fingerprint: pending.registration.token_fingerprint,
-            server_pubkey_hex: pending.registration.server_pubkey_hex,
-            relay_hint: pending.registration.relay_hint,
-            created_at_ms: pending.registration.created_at_ms,
-            updated_at_ms: pending.registration.updated_at_ms,
-            last_shared_at_ms: None,
-        },
-    ))
+    let mut registration = push_registration_from_account(pending.registration)?;
+    registration.last_shared_at_ms = None;
+    Ok((pending.group_id_hex, registration))
 }
 
 pub(crate) fn account_group_push_token_from_app(

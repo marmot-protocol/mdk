@@ -17,6 +17,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_value, schema_at};
     use crate::base::migrations::{MIGRATIONS, run};
     use rusqlite::Connection;
 
@@ -32,8 +33,7 @@ mod tests {
     /// Cached rows go with the table; group rows stay.
     #[test]
     fn drops_cached_member_capabilities() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..120]).unwrap();
+        let mut conn = schema_at(120);
         conn.execute_batch(
             "INSERT INTO cgka_groups(id, epoch, record) VALUES (x'01', 0, x'00');
              INSERT INTO cgka_member_capabilities(group_id, member_id, capabilities)
@@ -44,9 +44,7 @@ mod tests {
         run(&mut conn, &MIGRATIONS[..121]).unwrap();
 
         assert!(!has_table(&conn, "cgka_member_capabilities"));
-        let groups: i64 = conn
-            .query_row("SELECT COUNT(*) FROM cgka_groups", [], |row| row.get(0))
-            .unwrap();
+        let groups: i64 = query_value(&conn, "SELECT COUNT(*) FROM cgka_groups");
         assert_eq!(groups, 1);
     }
 }

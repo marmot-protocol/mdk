@@ -1,7 +1,7 @@
 //! CommonMark and Nostr-aware Markdown parser in pure safe Rust.
 //!
 //! Produces an owned, serde-friendly AST (`Document`, `Block`, `Inline`) with
-//! zero `unsafe` code and minimal dependencies (`marmot-markdown-ast` / `serde`).
+//! zero `unsafe` code and minimal dependencies (`serde` only).
 //!
 //! ## Architecture
 //!
@@ -34,7 +34,7 @@
 
 #![forbid(unsafe_code)]
 
-pub use marmot_markdown_ast as ast;
+pub mod ast;
 
 mod block;
 mod details;
@@ -69,8 +69,9 @@ pub fn classify_link_destination(destination: &str) -> LinkDestinationKind {
 /// and block math; device-local timestamps; bounded disclosures; and Nostr
 /// references. General HTML stays literal.
 ///
-/// Bare URL schemes are `http://`, `https://`, `mailto:`, `tel:`, `marmot://`,
-/// `whitenoise://` and `whitenoise-staging://`, plus `www.` forms. Trailing
+/// Bare URL schemes are `http://`, `https://`, `ws://`, `wss://`, `mailto:`,
+/// `tel:`, `marmot://`, `whitenoise://` and `whitenoise-staging://`, plus
+/// `www.` forms. Trailing
 /// punctuation and unbalanced closing parentheses are excluded. Opaque app
 /// scheme forms without `//` remain literal.
 ///

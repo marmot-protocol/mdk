@@ -91,18 +91,7 @@ impl From<marmot_app::RuntimePerformanceSnapshot> for RuntimePerformanceSnapshot
             in_flight,
             oldest_tracked_in_flight_ms,
             untracked_in_flight,
-            duration_ms: DurationHistogramSnapshotFfi {
-                buckets: duration_ms
-                    .buckets
-                    .into_iter()
-                    .map(|b| DurationHistogramBucketFfi {
-                        upper_bound_ms: b.upper_bound_ms,
-                        count: b.count,
-                    })
-                    .collect(),
-                overflow_count: duration_ms.overflow_count,
-                sum_ms: duration_ms.sum_ms,
-            },
+            duration_ms: duration_histogram_ffi(duration_ms),
         }
     }
 }
@@ -141,25 +130,30 @@ pub struct AppPerformanceOperationSnapshotFfi {
     pub duration_ms: DurationHistogramSnapshotFfi,
 }
 
+fn duration_histogram_ffi(
+    value: marmot_app::DurationHistogramSnapshot,
+) -> DurationHistogramSnapshotFfi {
+    DurationHistogramSnapshotFfi {
+        buckets: value
+            .buckets
+            .into_iter()
+            .map(|bucket| DurationHistogramBucketFfi {
+                upper_bound_ms: bucket.upper_bound_ms,
+                count: bucket.count,
+            })
+            .collect(),
+        overflow_count: value.overflow_count,
+        sum_ms: value.sum_ms,
+    }
+}
+
 impl From<marmot_app::AppPerformanceOperationSnapshot> for AppPerformanceOperationSnapshotFfi {
     fn from(value: marmot_app::AppPerformanceOperationSnapshot) -> Self {
         Self {
             attempts: value.attempts,
             successes: value.successes,
             failures: value.failures,
-            duration_ms: DurationHistogramSnapshotFfi {
-                buckets: value
-                    .duration_ms
-                    .buckets
-                    .iter()
-                    .map(|bucket| DurationHistogramBucketFfi {
-                        upper_bound_ms: bucket.upper_bound_ms,
-                        count: bucket.count,
-                    })
-                    .collect(),
-                overflow_count: value.duration_ms.overflow_count,
-                sum_ms: value.duration_ms.sum_ms,
-            },
+            duration_ms: duration_histogram_ffi(value.duration_ms),
         }
     }
 }

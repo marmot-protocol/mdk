@@ -14,7 +14,6 @@ members = [
     "crates/transport-nostr-adapter",
     "crates/transport-nostr",
     "crates/marmot-forensics",
-    "crates/marmot-markdown-ast",
     "crates/marmot-markdown",
     "crates/marmot-account",
     "crates/marmot-pairing",
@@ -25,6 +24,8 @@ members = [
     "crates/marmot-uniffi/bindgen",
     "crates/marmot-uniffi-macros",
     "crates/marmot-c",
+    "crates/marmot-c-bindgen",
+    "crates/marmot-ffi-runtime",
     "crates/cli",
     "crates/workspace-hack",
     "fuzz",
@@ -32,7 +33,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-version = "0.24.0-dev"
+version = "0.25.0-dev"
 license = "MIT"
 publish = false
 
@@ -132,7 +133,7 @@ zeroize = "1"
 bip39 = { version = "2.2.2", default-features = false, features = ["std", "zeroize"] }
 keyring-core = "1"
 nostr = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", default-features = false, features = ["std", "rand", "os-rng", "nip04", "nip49", "nip59"] }
-nostr-sdk = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", features = ["local-relay"] }
+nostr-sdk = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
 nostr-gossip = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
 nostr-database = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
 nostr-memory = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
@@ -147,7 +148,6 @@ miniz_oxide = "0.8"
 
 # test
 proptest = "1"
-insta = { version = "1", features = ["json"] }
 stateright = "0.31.0"
 criterion = { version = "0.5", default-features = false, features = ["async_tokio", "cargo_bench_support", "rayon"] }
 
@@ -159,18 +159,18 @@ cgka-traits = { path = "crates/traits" }
 cgka-engine = { path = "crates/cgka-engine" }
 marmot-session = { path = "crates/marmot-session" }
 storage-sqlite = { path = "crates/storage-sqlite" }
-sonar-stickers = { version = "0.1.0", features = ["nostr"] }
+sonar-stickers = { version = "0.1.0", default-features = false }
 cgka-conformance-simulator = { path = "crates/cgka-conformance-simulator" }
 transport-nostr-peeler = { path = "crates/transport-nostr-peeler" }
 transport-nostr-adapter = { path = "crates/transport-nostr-adapter" }
 transport-nostr = { path = "crates/transport-nostr" }
 marmot-forensics = { path = "crates/marmot-forensics" }
-marmot-markdown-ast = { path = "crates/marmot-markdown-ast" }
 marmot-markdown = { path = "crates/marmot-markdown" }
 marmot-account = { path = "crates/marmot-account" }
 marmot-pairing = { path = "crates/marmot-pairing" }
 marmot-observability = { path = "crates/marmot-observability" }
 marmot-app = { path = "crates/marmot-app" }
+marmot-ffi-runtime = { path = "crates/marmot-ffi-runtime" }
 marmot-uniffi = { path = "crates/marmot-uniffi" }
 marmot-uniffi-macros = { path = "crates/marmot-uniffi-macros" }
 # Generated feature unification (`just workspace-hack`, .config/hakari.toml).

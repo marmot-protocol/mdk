@@ -1,51 +1,15 @@
 //! Rejoin settlement tests.
 
+use super::fixtures::{GROUP, OTHER, RELAY, park};
 use super::*;
-use crate::app::recovery_coverage::RecoveryCoverageRange;
 use crate::{
-    RecoveryCoverageProof, RecoveryCoverageSlice, RecoverySpanRetirement, RecoveryUnitOutcome,
-    RecoveryUnitPolicy, RecoveryUnitSpan, RecoveryUnitState, SqliteAccountStorage,
+    RecoveryCoverageProof, RecoverySpanRetirement, RecoveryUnitSpan, RecoveryUnitState,
+    SqliteAccountStorage,
 };
 
-const RELAY: &str = "wss://a.example";
-const OTHER: &str = "wss://b.example";
 const NOW: u64 = 1_000_000;
-const GROUP: &[u8] = &[7; 16];
 
-const POLICY: RecoveryUnitPolicy = RecoveryUnitPolicy {
-    backoff_base_seconds: 30,
-    backoff_cap_seconds: 3_600,
-    break_after_no_progress: 2,
-    unreachable_retry_seconds: 30,
-    cooldown_after_unreachable: 3,
-    cooldown_base_seconds: 60,
-    cooldown_cap_seconds: 3_600,
-    max_attempts_per_hour: 720,
-    max_event_bytes_per_hour: 256 << 20,
-    recheck_interval_seconds: 86_400,
-    recheck_after_cooldown_seconds: 3_600,
-    recheck_cooldown_skew_seconds: 900,
-    probe_base_seconds: 3_600,
-    probe_cap_seconds: 86_400,
-    max_broken_probes: 10,
-    slow_route_demote_streak: 2,
-    slow_route_backoff_streak: 4,
-    slow_route_backoff_base_seconds: 30,
-    slow_route_backoff_cap_seconds: 1_800,
-    max_route_attempts_per_hour: 600,
-    max_route_event_bytes_per_hour: 128 << 20,
-};
-
-fn route(byte: u8) -> TransportReconciliationRoute {
-    TransportReconciliationRoute::Group([byte; 32])
-}
-
-fn range(since: u64, until: u64) -> RecoveryCoverageRange {
-    RecoveryCoverageRange {
-        since_seconds: since,
-        until_seconds: until,
-    }
-}
+use crate::app::recovery_coverage::fixtures::{group as route, range, record, widen};
 
 fn before_copy(since: u64, until: u64) -> RecoveryUnitSpan {
     RecoveryUnitSpan {
@@ -55,34 +19,16 @@ fn before_copy(since: u64, until: u64) -> RecoveryUnitSpan {
 }
 
 fn cover(app: &SqliteAppStorage, route: &TransportReconciliationRoute, covered: (u64, u64)) {
-    app.record_recovery_coverage(
-        &[RecoveryCoverageSlice {
-            route,
-            relay: RELAY,
-            since_seconds: covered.0,
-            until_seconds: covered.1,
-            proof: RecoveryCoverageProof::SweepSlice,
-        }],
+    record(
+        app,
+        route,
+        RELAY,
+        covered.0,
+        covered.1,
+        RecoveryCoverageProof::SweepSlice,
         NOW,
-    )
-    .unwrap();
+    );
 }
-
-/// Break `route`'s unit on `RELAY`, which parks what it owes.
-fn park(app: &SqliteAppStorage, route: &TransportReconciliationRoute) -> u64 {
-    let mut revision = None;
-    for _ in 0..POLICY.break_after_no_progress {
-        app.begin_recovery_unit_attempt(route, RELAY, None, NOW)
-            .unwrap();
-        revision = app
-            .settle_recovery_unit(route, RELAY, RecoveryUnitOutcome::NoProgress, &POLICY, NOW)
-            .unwrap()
-            .park
-            .map(|park| park.revision);
-    }
-    revision.expect("the budget breaks the unit")
-}
-
 fn settle(
     app: &SqliteAppStorage,
     routes: &[(TransportReconciliationRoute, Vec<String>)],
@@ -116,7 +62,7 @@ fn a_rejoin_retires_what_lay_before_its_copy() {
     )
     .unwrap();
     cover(&app, &current, (NOW - 1_000, NOW - 801));
-    park(&app, &current);
+    park(&app, &current, NOW);
     app.retire_route_park_as_converted(&current);
     app.uncover_recovery_coverage(
         std::slice::from_ref(&current),
@@ -124,7 +70,7 @@ fn a_rejoin_retires_what_lay_before_its_copy() {
         crate::CopyFloorReason::Loss,
     )
     .unwrap();
-    let reparked = park(&app, &current);
+    let reparked = park(&app, &current, NOW);
     let both = vec![RELAY.to_owned(), OTHER.to_owned()];
     let routes = [(current.clone(), both.clone()), (prior.clone(), both)];
 
@@ -192,12 +138,7 @@ fn loss_reopens_a_retired_span_and_repair_rearms_it() {
     let storage = SqliteAccountStorage::in_memory().unwrap();
     let app = storage.app_storage();
     let current = route(1);
-    app.widen_recovery_coverage_goals(
-        std::slice::from_ref(&current),
-        NOW - 1_000,
-        crate::CopyFloorReason::Clamp,
-    )
-    .unwrap();
+    widen(&app, &current, NOW - 1_000);
     cover(&app, &current, (NOW - 1_000, NOW - 801));
     let routes = [(current.clone(), vec![RELAY.to_owned()])];
     assert!(settle(&app, &routes, 5, NOW - 300));
@@ -377,7 +318,7 @@ fn a_rejoins_retirement_outlasts_its_relay_leaving_and_returning() {
     // lost what lay after NOW - 600, and `current`'s dismissal straddles the
     // floor.
     for route in [&current, &ended] {
-        park(&app, route);
+        park(&app, route, NOW);
         app.retire_route_park_as_converted(route);
     }
     app.uncover_recovery_coverage(
@@ -451,12 +392,7 @@ fn a_second_rejoin_retires_up_to_its_own_floor() {
     let storage = SqliteAccountStorage::in_memory().unwrap();
     let app = storage.app_storage();
     let current = route(1);
-    app.widen_recovery_coverage_goals(
-        std::slice::from_ref(&current),
-        NOW - 1_000,
-        crate::CopyFloorReason::Clamp,
-    )
-    .unwrap();
+    widen(&app, &current, NOW - 1_000);
     let both = [(current.clone(), vec![RELAY.to_owned(), OTHER.to_owned()])];
     assert!(settle(&app, &both, 5, NOW - 600));
     let others = [OTHER.to_owned()];
@@ -511,12 +447,7 @@ fn an_epoch_gap_visit_never_reopens_what_a_rejoin_retired() {
         )
         .unwrap();
     let current = route(1);
-    app.widen_recovery_coverage_goals(
-        std::slice::from_ref(&current),
-        NOW - 1_000,
-        crate::CopyFloorReason::Clamp,
-    )
-    .unwrap();
+    widen(&app, &current, NOW - 1_000);
     assert!(settle(
         &app,
         &[(current.clone(), vec![RELAY.to_owned()])],
@@ -566,12 +497,7 @@ fn relays_that_join_or_return_after_a_rejoin_owe_only_from_its_floor() {
     let storage = SqliteAccountStorage::in_memory().unwrap();
     let app = storage.app_storage();
     let current = route(1);
-    app.widen_recovery_coverage_goals(
-        std::slice::from_ref(&current),
-        NOW - 1_000,
-        crate::CopyFloorReason::Clamp,
-    )
-    .unwrap();
+    widen(&app, &current, NOW - 1_000);
     app.begin_recovery_unit_attempt(&current, RETURNING, None, NOW - 950)
         .unwrap();
     let left = [RETURNING.to_owned()];
@@ -646,12 +572,7 @@ fn forgetting_or_deleting_a_group_drops_its_copy() {
         let storage = SqliteAccountStorage::in_memory().unwrap();
         let app = storage.app_storage();
         let current = route(1);
-        app.widen_recovery_coverage_goals(
-            std::slice::from_ref(&current),
-            NOW - 1_000,
-            crate::CopyFloorReason::Clamp,
-        )
-        .unwrap();
+        widen(&app, &current, NOW - 1_000);
         assert!(settle(
             &app,
             &[(current.clone(), vec![RELAY.to_owned()])],

@@ -705,13 +705,6 @@ a post-commit journal cleanup error does not revoke the ready account.
 Completed-account rebinds do not reopen setup, including when adoption fails.
 An unavailable signer can still stop the account's worker.
 
-The loopback example exercises the C ABI with real NIP-44 websocket traffic,
-distinct user/bunker/client keys, mixed accounts, approvals and logout:
-
-```sh
-cargo run --release -p marmot-c --example nip46_smoke
-```
-
 ## Linked devices
 
 See the [shared linked-device guidance](../marmot-uniffi/README.md#linked-devices) for invitation decisions,
@@ -1000,12 +993,25 @@ host's swap encryption. Flags already in `LIBSQLITE3_FLAGS` are kept.
 
 ## Regenerating the header
 
+Cargo generates the Rust bindings under `OUT_DIR` before compiling `marmot-c`. Building from source needs
+Python 3.10 or later and the workspace Rust toolchain, including `rustfmt`. A clean build also compiles
+`marmot-uniffi` and the generator for the build machine, even when targeting another platform.
+Run `just c-generate` to print the generated source directory. Commit changes to the UniFFI interface,
+C policies and `abi.json`, not the generated Rust.
+For a wrapper migration, `just c-migration-check <base>` compares the ABI with a Git revision and runs
+the ownership tests. See [marmot-c-bindgen](../marmot-c-bindgen/README.md) for the supported types.
+The [native runtime](../marmot-ffi-runtime/README.md) manages allocations and subscription tasks.
+It is linked into the library. C consumers do not need another package.
+
+To produce the header from those bindings:
+
 ```sh
 just c-header
 ```
 
-The mirror surface is macro-generated, so header generation runs cbindgen
-with macro expansion (`RUSTC_BOOTSTRAP=1` on the stable toolchain).
+The generator writes Rust definitions for records, lists and enums. cbindgen
+expands the macros that select those definitions for each module
+(`RUSTC_BOOTSTRAP=1` on the stable toolchain).
 CI builds the header and tests it against the library. On pull requests that
 change C declarations, the CI bot links the diff against the tested base commit.
 The notice flags declaration changes; it does not judge ABI compatibility. See the

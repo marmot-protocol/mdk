@@ -75,14 +75,7 @@ impl SqliteAppStorage {
             .storage()?;
         let rows = stmt
             .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                    row.get::<_, Option<i64>>(4)?,
-                    row.get::<_, bool>(5)?,
-                ))
+                <(String, i64, i64, Option<i64>, Option<i64>, bool)>::try_from(row)
             })
             .storage()?
             .collect::<Result<Vec<_>, _>>()
@@ -345,23 +338,17 @@ mod tests {
         }
     }
 
-    fn siblings(slots: &[&str]) -> Vec<(String, u64)> {
-        slots.iter().map(|slot| ((*slot).to_owned(), 1)).collect()
+    #[track_caller]
+    fn track(store: &SqliteAppStorage, slots: &[&str], now: u64) -> bool {
+        let siblings: Vec<_> = slots.iter().map(|slot| ((*slot).to_owned(), 1)).collect();
+        store.track_device_activity(&siblings, now).unwrap()
     }
 
     #[test]
     fn device_activity_tracks_the_roster_and_only_moves_forward() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        assert!(
-            store
-                .track_device_activity(&siblings(&["aa", "bb"]), 100)
-                .unwrap()
-        );
-        assert!(
-            !store
-                .track_device_activity(&siblings(&["aa", "bb"]), 200)
-                .unwrap()
-        );
+        assert!(track(&store, &["aa", "bb"], 100));
+        assert!(!track(&store, &["aa", "bb"], 200));
         store.note_device_active("aa", 1, 150, 300).unwrap();
         store.note_device_active("aa", 1, 120, 300).unwrap();
         // A heartbeat of a sibling not tracked yet starts tracking it.
@@ -377,16 +364,8 @@ mod tests {
 
         // A sibling the roster no longer lists is forgotten, so one linked
         // again is first seen afresh.
-        assert!(
-            store
-                .track_device_activity(&siblings(&["aa", "cc"]), 400)
-                .unwrap()
-        );
-        assert!(
-            store
-                .track_device_activity(&siblings(&["aa", "bb", "cc"]), 500)
-                .unwrap()
-        );
+        assert!(track(&store, &["aa", "cc"], 400));
+        assert!(track(&store, &["aa", "bb", "cc"], 500));
         assert_eq!(
             store.device_activity().unwrap(),
             vec![
@@ -404,9 +383,7 @@ mod tests {
     #[test]
     fn an_entry_linked_again_starts_its_activity_afresh() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        store
-            .track_device_activity(&siblings(&["aa", "bb"]), 100)
-            .unwrap();
+        track(&store, &["aa", "bb"], 100);
         store.note_device_active("aa", 1, 150, 200).unwrap();
         store.note_device_active("bb", 1, 160, 200).unwrap();
 
@@ -420,20 +397,12 @@ mod tests {
             store.device_activity().unwrap(),
             vec![
                 DeviceActivityRecord {
-                    slot_id_hex: "aa".into(),
                     linked_at: 7,
-                    first_seen_at: 300,
-                    last_active_at: None,
-                    clock_from: None,
-                    marked_inactive: false,
+                    ..activity("aa", 300, None)
                 },
                 DeviceActivityRecord {
-                    slot_id_hex: "bb".into(),
                     linked_at: 9,
-                    first_seen_at: 400,
-                    last_active_at: Some(350),
-                    clock_from: Some(400),
-                    marked_inactive: false,
+                    ..clocked("bb", 400, Some(350), Some(400))
                 },
             ]
         );
@@ -445,9 +414,7 @@ mod tests {
     #[test]
     fn a_heartbeat_restarts_the_inactivity_clock_when_it_is_read() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        store
-            .track_device_activity(&siblings(&["aa"]), 100)
-            .unwrap();
+        track(&store, &["aa"], 100);
         store.note_device_active("aa", 1, 150, 900).unwrap();
         store.note_device_active("aa", 1, 140, 1_000).unwrap();
         assert_eq!(
@@ -466,38 +433,23 @@ mod tests {
     #[test]
     fn a_cleared_mark_restarts_the_inactivity_clock_once() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        store
-            .track_device_activity(&siblings(&["aa"]), 100)
-            .unwrap();
-        assert!(
-            !store
-                .note_device_marked_inactive("aa", 1, false, 200)
-                .unwrap()
-        );
-        assert!(
-            !store
-                .note_device_marked_inactive("aa", 1, true, 300)
-                .unwrap()
-        );
-        assert!(store.device_activity().unwrap()[0].marked_inactive);
-        assert!(
+        let mark_inactive = |marked, now| {
             store
-                .note_device_marked_inactive("aa", 1, false, 400)
+                .note_device_marked_inactive("aa", 1, marked, now)
                 .unwrap()
-        );
-        assert!(
-            !store
-                .note_device_marked_inactive("aa", 1, false, 500)
-                .unwrap()
-        );
+        };
+        track(&store, &["aa"], 100);
+        assert!(!mark_inactive(false, 200));
+        assert!(!mark_inactive(true, 300));
+        assert!(store.device_activity().unwrap()[0].marked_inactive);
+        assert!(mark_inactive(false, 400));
+        assert!(!mark_inactive(false, 500));
         assert_eq!(
             store.device_activity().unwrap(),
             vec![clocked("aa", 100, None, Some(400))]
         );
 
-        store
-            .note_device_marked_inactive("aa", 1, true, 600)
-            .unwrap();
+        mark_inactive(true, 600);
         store
             .track_device_activity(&[("aa".into(), 2)], 700)
             .unwrap();

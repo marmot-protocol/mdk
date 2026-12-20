@@ -34,18 +34,13 @@ Expose `marmot-app` behavior through bindings, following [MDK's host boundary](.
 - Own build/packaging scripts: `xcframework.sh` (Swift + iOS XCFramework), `xcframework-macos.sh` (Swift + macOS
   XCFramework), `kotlin-bindings.sh` (Android JNI libs + generated Kotlin), `package-ios-artifacts.sh`,
   `package-macos-artifacts.sh`, `validate-ios-artifact.sh`, `validate-macos-artifact.sh`, `validate-swift-package.sh`,
-  `validate-swift-package-macos.sh`, and `validate-android-artifact.py`.
+  `validate-swift-package-macos.sh` (backed by shared `apple-*.sh` helpers), and `validate-android-artifact.py`.
 - Own `apple-privacy.py`, `apple-privacy/`, `validate-apple-privacy.py`, `validate-apple-archive.py`,
   and `test-apple-privacy.py` for SDK declarations and resource delivery into Apple app archives.
 - Own `marmotkit-release-profile.env`, the canonical Rust release profile for distributable MarmotKit artifacts.
-- Own `release-profile-json.py`, `release-profile-archive.py`, `test-release-profile.py`, and
-  `measure-release-profile.py` for provenance JSON, native-archive bitcode checks, and controlled
-  baseline/candidate measurements.
-- Keep exact-head candidate packaging in `bindings-profile.yml` (`workflow_dispatch`); comparative
-  measurements belong in the explicit full-SHA `bindings-profile-measurement.yml`
-  dispatch and must retain host, Android, Apple, CPU and failure evidence. Changes
-  to the release profile, Rust toolchain or measurement methodology must dispatch
-  and link completed comparative evidence before merge.
+- Own `release-profile-json.py`, `release-profile-archive.py`, and `test-release-profile.py` for provenance JSON
+  and native-archive bitcode checks.
+- Keep exact-head candidate packaging in `bindings-profile.yml` (`workflow_dispatch`).
 - Build scripts retain complete no-argument builds and expose generation/native/assembly phases for release CI.
   Native and host library features must match in every phase. Never pass test-policy timing overrides.
   Keep `test-build-phases.py` covering phase isolation, required assembly inputs and deployment/strip behavior.

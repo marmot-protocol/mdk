@@ -5,7 +5,7 @@
 use crate::base::connection::CachedSql;
 use crate::{SqliteAccountStorage, SqliteResultExt, deserialize, serialize, u64_to_i64};
 use cgka_traits::storage::{IssuedPrivateKeyPackage, PrivateKeyPackageStorage, StorageResult};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 impl PrivateKeyPackageStorage for SqliteAccountStorage {
     fn put_issued_private_key_package(
@@ -31,32 +31,21 @@ impl PrivateKeyPackageStorage for SqliteAccountStorage {
         &self,
         key_package_ref: &[u8],
     ) -> StorageResult<Option<IssuedPrivateKeyPackage>> {
-        let record: Option<Vec<u8>> = self
-            .lock()?
-            .query_row_cached(
-                "SELECT record FROM cgka_private_key_packages WHERE key_package_ref = ?1",
-                params![key_package_ref],
-                |row| row.get(0),
-            )
-            .optional()
-            .storage()?;
-        record.as_deref().map(deserialize).transpose()
+        super::read_record(
+            &*self.lock()?,
+            "SELECT record FROM cgka_private_key_packages WHERE key_package_ref = ?1",
+            params![key_package_ref],
+            deserialize,
+        )
     }
 
     fn list_issued_private_key_packages(&self) -> StorageResult<Vec<IssuedPrivateKeyPackage>> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT record FROM cgka_private_key_packages
+        self.list_records(
+            "SELECT record FROM cgka_private_key_packages
                  ORDER BY issued_at, key_package_ref",
-            )
-            .storage()?;
-        let records = stmt
-            .query_map([], |row| row.get::<_, Vec<u8>>(0))
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        records.iter().map(|record| deserialize(record)).collect()
+            [],
+            deserialize,
+        )
     }
 
     fn delete_issued_private_key_package(&self, key_package_ref: &[u8]) -> StorageResult<()> {

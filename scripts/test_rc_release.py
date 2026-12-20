@@ -625,6 +625,9 @@ class PromoteReleaseTests(unittest.TestCase):
             _init_synthetic_repo(repo)
             (repo / "changelog.d").mkdir()
             (repo / "changelog.d/fix.md").write_text("### Fixed\n\n- A fix.\n", encoding="utf-8")
+            (repo / "crates/app/changelog.d").mkdir(parents=True)
+            (repo / "crates/app/CHANGELOG.md").write_text("# Changelog\n\n## 0.19.0 - 2026-11-01\n\n- Init.\n", encoding="utf-8")
+            (repo / "crates/app/changelog.d/nested.md").write_text("### Fixed\n\n- Nested fix.\n", encoding="utf-8")
             _git(repo, "add", ".")
             _git(repo, "commit", "-m", "Add fix\n\nRelease-Impact: patch\n")
             rc_source_sha = _git(repo, "rev-parse", "HEAD")
@@ -640,6 +643,7 @@ class PromoteReleaseTests(unittest.TestCase):
 
             env_patch = {
                 "GH_TOKEN": "gh-actions-token",
+                "REF_GH_TOKEN": "ref-pat-token",
                 "PR_GH_TOKEN": "release-pat-token",
                 "GITHUB_REPOSITORY": "o/r",
             }
@@ -661,7 +665,9 @@ class PromoteReleaseTests(unittest.TestCase):
             ):
                 self.assertEqual(promote_release.command_open_sync_pr(args), 0)
                 self.assertEqual(mock_commit.call_args.args[0].token, "gh-actions-token")
+                self.assertEqual(mock_commit.call_args.kwargs["ref_gh"].token, "ref-pat-token")
             self.assertIn(("release-pat-token", "POST", "repos/o/r/pulls"), calls)
+            self.assertFalse((repo / "crates/app/changelog.d/nested.md").exists())
 
     def test_c_enum_underlying_type_and_callback_signature_changes_are_detected(self):
         old_header = """
@@ -834,6 +840,136 @@ class StableUpgradeInputTests(unittest.TestCase):
             checksum_path.write_bytes(f"{'b' * 64}  {path.name}\n".encode("ascii"))
             with self.assertRaisesRegex(rc_release.ReleaseError, "checksum does not match the archive"):
                 rc_release.verify_upgrade_bundle(path, {"version": version, "sha": sha})
+
+    def test_create_signed_commit_splits_commit_and_ref_tokens(self):
+        calls: list[tuple[str, str, str]] = []
+
+        class RecordingGH:
+            def __init__(self, repo_name, token, api_url="https://api.github.com"):
+                self.repository = repo_name
+                self.token = token
+                self.api_url = api_url
+
+            def repo(self, suffix):
+                return f"repos/{self.repository}/{suffix}"
+
+            def get(self, path, allow_404=False):
+                calls.append((self.token, "GET", path))
+                if "/git/ref/" in path and allow_404:
+                    return None
+                return {"tree": {"sha": "1" * 40}}
+
+            def request(self, method, path, body=None, **_):
+                calls.append((self.token, method, path))
+                if path.endswith("/git/commits"):
+                    return {"sha": "2" * 40, "verification": {"verified": True}}, ""
+                return {"sha": "3" * 40}, ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_synthetic_repo(repo)
+            parent = _git(repo, "rev-parse", "HEAD")
+            (repo / "README.md").write_text("updated\n", encoding="utf-8")
+            env = {
+                "GH_TOKEN": "workflow-token",
+                "REF_GH_TOKEN": "release-pat-token",
+                "GITHUB_REPOSITORY": "o/r",
+            }
+            args = argparse.Namespace(
+                root=str(repo),
+                parent_sha=parent,
+                branch="release/v0.24.0",
+                message="Release MDK 0.24.0",
+            )
+            with (
+                unittest.mock.patch.dict(os.environ, env, clear=False),
+                unittest.mock.patch.object(rc_release, "GitHub", RecordingGH),
+            ):
+                self.assertEqual(promote_release.command_commit_branch(args), 0)
+
+        self.assertIn(("workflow-token", "POST", "repos/o/r/git/commits"), calls)
+        self.assertIn(("release-pat-token", "GET", "repos/o/r/git/ref/heads/release/v0.24.0"), calls)
+        self.assertIn(("release-pat-token", "POST", "repos/o/r/git/refs"), calls)
+        self.assertNotIn(("workflow-token", "POST", "repos/o/r/git/refs"), calls)
+
+    def test_format_release_body_rewrites_links_and_trims_oversized_sections(self):
+        sample = (
+            "# MDK 0.24.0\n\n"
+            "See the [guide](../integration/0.24.0.md).\n\n"
+            "## Breaking changes\n\n"
+            "- Important breaking change.\n\n"
+            "## Fixed\n\n"
+            + "".join(f"- Fix number {i} with padding {'x' * 40}.\n" for i in range(10))
+            + "\n## Release artifacts\n\n"
+            "See [dist](../../crates/marmot-uniffi/DISTRIBUTION.md).\n\n"
+            "## Rust line counts\n\n"
+            "| crate | 10 |\n"
+        )
+        full = promote_release.format_release_body(sample, repository="o/r", version="0.24.0", max_chars=10_000)
+        self.assertIn("https://github.com/o/r/blob/v0.24.0/docs/release/0.24.0.md", full)
+        self.assertIn("https://github.com/o/r/blob/v0.24.0/docs/integration/0.24.0.md", full)
+        self.assertIn("https://github.com/o/r/blob/v0.24.0/crates/marmot-uniffi/DISTRIBUTION.md", full)
+        self.assertIn("Fix number 9", full)
+
+        trimmed = promote_release.format_release_body(sample, repository="o/r", version="0.24.0", max_chars=950)
+        self.assertLessEqual(len(trimmed), 950)
+        self.assertIn("Important breaking change.", trimmed)
+        self.assertIn("10 entries", trimmed)
+        self.assertIn("https://github.com/o/r/blob/v0.24.0/docs/release/0.24.0.md#fixed", trimmed)
+        self.assertNotIn("Fix number 0", trimmed)
+        self.assertIn("## Release artifacts", trimmed)
+        self.assertIn("## Rust line counts", trimmed)
+
+        # Pathological cap smaller than stubbed sections still respects max_chars.
+        tiny = promote_release.format_release_body(sample, repository="o/r", version="0.24.0", max_chars=260)
+        self.assertLessEqual(len(tiny), 260)
+        self.assertIn("https://github.com/o/r/blob/v0.24.0/docs/release/0.24.0.md", tiny)
+
+        # Removed and Deprecated are trimmed before Breaking changes, largest savings first.
+        huge_removed = (
+            "# MDK 0.24.0\n\n"
+            "## Breaking changes\n\n"
+            + f"- Break {'b' * 980}.\n\n"
+            + "## Fixed\n\n"
+            + f"- Small fix {'f' * 400}.\n\n"
+            + "## Deprecated\n\n"
+            + f"- Old API {'d' * 1200}.\n\n"
+            + "## Removed\n\n"
+            + "".join(f"- Removed item {i} {'r' * 1200}.\n" for i in range(105))
+            + "\n## Release artifacts\n\n| Track | Tag |\n"
+        )
+        kept = promote_release.format_release_body(huge_removed, repository="o/r", version="0.24.0", max_chars=125_000)
+        self.assertLessEqual(len(kept), 125_000)
+        self.assertIn(f"- Break {'b' * 980}.", kept)
+        self.assertIn("## Release artifacts", kept)
+        self.assertIn("#removed", kept)
+        self.assertIn(f"- Old API {'d' * 1200}.", kept)
+        self.assertIn(f"- Small fix {'f' * 400}.", kept)
+
+        # When Deprecated and Fixed both exist and only one needs trimming, the larger one goes first.
+        dep_vs_fix = (
+            "# MDK 0.24.0\n\n"
+            "## Breaking changes\n\n- Keep me.\n\n"
+            "## Fixed\n\n" + f"- Small {'f' * 400}.\n\n"
+            "## Deprecated\n\n" + f"- Larger {'d' * 1200}.\n\n"
+            "## Release artifacts\n\n| Track | Tag |\n"
+        )
+        # Stubbing Deprecated (~1200 -> ~240) brings ~2000 down to ~1050, keeping Fixed and Breaking.
+        dep_trimmed = promote_release.format_release_body(dep_vs_fix, repository="o/r", version="0.24.0", max_chars=1300)
+        self.assertLessEqual(len(dep_trimmed), 1300)
+        self.assertIn("#deprecated", dep_trimmed)
+        self.assertIn(f"- Small {'f' * 400}.", dep_trimmed)
+        self.assertIn("- Keep me.", dep_trimmed)
+        self.assertIn("## Release artifacts", dep_trimmed)
+
+    def test_promote_release_imports_standalone_without_cycle(self):
+        proc = subprocess.run(
+            [sys.executable, "-c", "import sys; sys.path.insert(0, 'scripts'); import promote_release"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == "__main__":

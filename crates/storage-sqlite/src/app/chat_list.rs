@@ -1647,12 +1647,7 @@ pub(crate) struct LatestChatListMessage {
 /// materialized, so there is no stored value that can drift out of date — and
 /// comparing a read-time-only field here would mark every row stale forever.
 fn chat_list_projection_complete_tx(tx: &Connection) -> StorageResult<bool> {
-    let activity_filter = chat_list_activity_filter_sql("mt.");
-    let preview_order = chat_list_preview_order_desc("mt.");
-    let preview_eligibility = chat_list_preview_eligibility_sql("mt.", "ag.group_id_hex");
-    let accepted_high_water = accepted_activity_insert_order_high_water_sql("ag.group_id_hex");
-    if projection_has_rows_tx(
-        tx,
+    for sql in [
         "SELECT EXISTS(
                 SELECT 1
                 FROM account_groups AS ag
@@ -1660,31 +1655,13 @@ fn chat_list_projection_complete_tx(tx: &Connection) -> StorageResult<bool> {
                     ON row.group_id_hex = ag.group_id_hex
                 WHERE row.group_id_hex IS NULL
              )",
-        [],
-    )? {
-        return Ok(false);
-    }
-    if projection_has_rows_tx(
-        tx,
         "SELECT EXISTS(SELECT 1 FROM chat_list_unread_dirty_messages)",
-        [],
-    )? {
-        return Ok(false);
-    }
-    if projection_has_rows_tx(
-        tx,
         "SELECT EXISTS(
             SELECT 1 FROM account_groups AS ag
             LEFT JOIN chat_list_unread_ready_groups AS ready
                 ON ready.group_id_hex = ag.group_id_hex
             WHERE ready.group_id_hex IS NULL
          )",
-        [],
-    )? {
-        return Ok(false);
-    }
-    if projection_has_rows_tx(
-        tx,
         "SELECT EXISTS(
                 SELECT 1
                 FROM chat_list_rows AS row
@@ -1692,9 +1669,10 @@ fn chat_list_projection_complete_tx(tx: &Connection) -> StorageResult<bool> {
                     ON ag.group_id_hex = row.group_id_hex
                 WHERE ag.group_id_hex IS NULL
              )",
-        [],
-    )? {
-        return Ok(false);
+    ] {
+        if projection_has_rows_tx(tx, sql, [])? {
+            return Ok(false);
+        }
     }
     if projection_has_rows_tx(
         tx,
@@ -1773,6 +1751,10 @@ fn chat_list_projection_complete_tx(tx: &Connection) -> StorageResult<bool> {
     )? {
         return Ok(false);
     }
+    let activity_filter = chat_list_activity_filter_sql("mt.");
+    let preview_order = chat_list_preview_order_desc("mt.");
+    let preview_eligibility = chat_list_preview_eligibility_sql("mt.", "ag.group_id_hex");
+    let accepted_high_water = accepted_activity_insert_order_high_water_sql("ag.group_id_hex");
     let delivery_state = chat_list_delivery_state_sql("mt.");
     if projection_has_rows_tx(
         tx,
@@ -2040,6 +2022,25 @@ fn projection_has_rows_tx<P: Params>(tx: &Connection, sql: &str, params: P) -> S
     Ok(exists != 0)
 }
 
+fn clear_dirty_messages_tx(tx: &Connection, head_hex: &str, chain: &[String]) -> StorageResult<()> {
+    if chain.len() <= 1 {
+        tx.execute_cached(
+            "DELETE FROM chat_list_unread_dirty_messages WHERE group_id_hex = ?1",
+            params![head_hex],
+        )
+        .storage()?;
+    } else {
+        let placeholders = in_placeholders(chain.len());
+        tx.prepare_cached(&format!(
+            "DELETE FROM chat_list_unread_dirty_messages WHERE group_id_hex IN ({placeholders})"
+        ))
+        .storage()?
+        .execute(rusqlite::params_from_iter(chain.iter().map(String::as_str)))
+        .storage()?;
+    }
+    Ok(())
+}
+
 /// Deliberately writes no pending-leave state. `ChatListRow::leave_requested_at_ms`
 /// is derived from `cgka_leave_requests` when the row is *read*, so there is no
 /// column here to keep in sync and no rebuild to trigger when the engine clears a
@@ -2089,21 +2090,7 @@ fn rebuild_chat_list_row_for_group_tx(
         mention_classifier,
     )?;
     write_chat_list_row_for_group_tx(tx, &group, unread, read_state.as_ref())?;
-    if chain.len() <= 1 {
-        tx.execute_cached(
-            "DELETE FROM chat_list_unread_dirty_messages WHERE group_id_hex = ?1",
-            params![group.group_id_hex],
-        )
-        .storage()?;
-    } else {
-        let placeholders = in_placeholders(chain.len());
-        tx.prepare_cached(&format!(
-            "DELETE FROM chat_list_unread_dirty_messages WHERE group_id_hex IN ({placeholders})"
-        ))
-        .storage()?
-        .execute(rusqlite::params_from_iter(chain.iter().map(String::as_str)))
-        .storage()?;
-    }
+    clear_dirty_messages_tx(tx, &group.group_id_hex, &chain)?;
     tx.execute_cached(
         "INSERT INTO chat_list_unread_ready_groups (group_id_hex) VALUES (?1)
          ON CONFLICT(group_id_hex) DO NOTHING",
@@ -2635,6 +2622,11 @@ enum HopReadCursor<'a> {
     Direct(&'a ConversationReadState),
 }
 
+/// The projection and retention sweep share this unread predicate (mdk#2425).
+/// Placeholders start at `first_param`. Canonical markers compare the five-column
+/// key only in the marker's hop. Legacy markers compare `(timeline_at, message_id_hex)`.
+/// Without a marker, the projection counts rows newer than `initialized_at`.
+/// `None` means no row in this hop can be unread.
 fn unread_cursor_clause_for_hop(
     cursor: HopReadCursor<'_>,
     first_param: usize,
@@ -2667,7 +2659,29 @@ fn unread_cursor_clause_for_hop(
                 rusqlite::types::Value::Text(id.to_owned()),
             ],
         ))),
-        HopReadCursor::Direct(state) => Ok(Some(unread_cursor_clause(state, first_param)?)),
+        HopReadCursor::Direct(state) => {
+            if let Some(last_read_at) = state.last_read_timeline_at {
+                let marker_id = state.last_read_message_id_hex.as_deref().unwrap_or("");
+                Ok(Some((
+                    format!(
+                        "(timeline_at > ?{0} OR (timeline_at = ?{0} AND message_id_hex > ?{1}))",
+                        first_param,
+                        first_param + 1
+                    ),
+                    vec![
+                        rusqlite::types::Value::Integer(u64_to_i64(last_read_at)?),
+                        rusqlite::types::Value::Text(marker_id.to_owned()),
+                    ],
+                )))
+            } else {
+                Ok(Some((
+                    format!("timeline_at > ?{first_param}"),
+                    vec![rusqlite::types::Value::Integer(u64_to_i64(
+                        state.initialized_at,
+                    )?)],
+                )))
+            }
+        }
     }
 }
 
@@ -2831,60 +2845,6 @@ const NOT_IMPORTED_SQL: &str = "NOT EXISTS (SELECT 1 FROM app_event_imports AS i
 /// unread (marmot-agents D-122). `marmot_agent_thread_words` is the Rust rule
 /// that also keeps them silent, so the two cannot drift.
 const NOT_AGENT_THREAD_WORDS_SQL: &str = "NOT marmot_agent_thread_words(kind, tags_json, sender)";
-
-/// WHERE clause + parameters selecting rows that sort after a conversation's
-/// read cursor: the single definition of "unread" shared by the projection
-/// and the retention sweep (mdk#2425). Placeholders are numbered from
-/// `first_param`. Canonical order-key markers compare the five-column
-/// accepted-history key; legacy markers without one fall back to the
-/// `(timeline_at, message_id_hex)` pair; a marker-less state counts rows
-/// newer than its first-open initialization stamp.
-fn unread_cursor_clause(
-    read_state: &ConversationReadState,
-    first_param: usize,
-) -> StorageResult<(String, Vec<rusqlite::types::Value>)> {
-    if let Some((class, primary, phase, at, id)) = read_state.canonical_order_key() {
-        Ok((
-            format!(
-                "(timeline_order_class, timeline_order_primary,
-                  timeline_order_phase, timeline_order_at, message_id_hex)
-                    > (?{}, ?{}, ?{}, ?{}, ?{})",
-                first_param,
-                first_param + 1,
-                first_param + 2,
-                first_param + 3,
-                first_param + 4
-            ),
-            vec![
-                rusqlite::types::Value::Integer(i64::from(class)),
-                rusqlite::types::Value::Integer(u64_to_i64(primary)?),
-                rusqlite::types::Value::Integer(i64::from(phase)),
-                rusqlite::types::Value::Integer(u64_to_i64(at)?),
-                rusqlite::types::Value::Text(id.to_owned()),
-            ],
-        ))
-    } else if let Some(last_read_at) = read_state.last_read_timeline_at {
-        let marker_id = read_state.last_read_message_id_hex.as_deref().unwrap_or("");
-        Ok((
-            format!(
-                "(timeline_at > ?{0} OR (timeline_at = ?{0} AND message_id_hex > ?{1}))",
-                first_param,
-                first_param + 1
-            ),
-            vec![
-                rusqlite::types::Value::Integer(u64_to_i64(last_read_at)?),
-                rusqlite::types::Value::Text(marker_id.to_owned()),
-            ],
-        ))
-    } else {
-        Ok((
-            format!("timeline_at > ?{first_param}"),
-            vec![rusqlite::types::Value::Integer(u64_to_i64(
-                read_state.initialized_at,
-            )?)],
-        ))
-    }
-}
 
 fn unread_membership_for_message_in_hop_tx(
     tx: &Connection,
@@ -3239,7 +3199,7 @@ fn unread_protected_app_event_predicate_with_state(
 }
 
 /// Read-side facts for the marmot-app retention sweep (mdk#2425). The unread
-/// leg reuses [`unread_cursor_clause`] under the projection's exact row
+/// leg reuses [`unread_cursor_clause_for_hop`] under the projection's exact row
 /// universe, so the sweep cannot classify a row as read that the projection
 /// counts as unread.
 fn retention_expiry_scan_tx(
@@ -3409,21 +3369,7 @@ pub(crate) fn refresh_chat_list_unread_after_secure_prune_tx(
         ],
     )
     .storage()?;
-    if chain.len() <= 1 {
-        tx.execute_cached(
-            "DELETE FROM chat_list_unread_dirty_messages WHERE group_id_hex = ?1",
-            params![head_hex],
-        )
-        .storage()?;
-    } else {
-        let placeholders = in_placeholders(chain.len());
-        tx.prepare_cached(&format!(
-            "DELETE FROM chat_list_unread_dirty_messages WHERE group_id_hex IN ({placeholders})"
-        ))
-        .storage()?
-        .execute(rusqlite::params_from_iter(chain.iter().map(String::as_str)))
-        .storage()?;
-    }
+    clear_dirty_messages_tx(tx, head_hex, &chain)?;
     tx.execute_cached(
         "INSERT INTO chat_list_unread_ready_groups (group_id_hex)
          SELECT ?1 WHERE EXISTS (
@@ -3509,6 +3455,18 @@ fn account_group_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountGr
     })
 }
 
+fn latest_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LatestChatListMessage> {
+    Ok(LatestChatListMessage {
+        preview: chat_list_message_from_row(row)?,
+        canonical_order_prefix: (
+            row.get::<_, i64>(11)?.try_into().unwrap_or_default(),
+            row.get::<_, i64>(12)?.try_into().unwrap_or_default(),
+            row.get::<_, i64>(13)?.try_into().unwrap_or_default(),
+            row.get::<_, i64>(14)?.try_into().unwrap_or_default(),
+        ),
+    })
+}
+
 fn latest_chat_list_activity_tx(
     tx: &Connection,
     group_id_hex: &str,
@@ -3541,19 +3499,9 @@ fn latest_chat_list_activity_tx(
          ORDER BY {preview_order}
          LIMIT 1"
     );
-    tx.query_row_cached(&sql, params![group_id_hex], |row| {
-        Ok(LatestChatListMessage {
-            preview: chat_list_message_from_row(row)?,
-            canonical_order_prefix: (
-                row.get::<_, i64>(11)?.try_into().unwrap_or_default(),
-                row.get::<_, i64>(12)?.try_into().unwrap_or_default(),
-                row.get::<_, i64>(13)?.try_into().unwrap_or_default(),
-                row.get::<_, i64>(14)?.try_into().unwrap_or_default(),
-            ),
-        })
-    })
-    .optional()
-    .storage()
+    tx.query_row_cached(&sql, params![group_id_hex], latest_message_from_row)
+        .optional()
+        .storage()
 }
 
 pub(crate) fn latest_chat_list_activity_in_chain_tx(
@@ -3637,17 +3585,7 @@ pub(crate) fn latest_chat_list_activity_in_chain_tx(
     );
     tx.prepare_cached(&sql)
         .storage()?
-        .query_row(rusqlite::params_from_iter(params), |row| {
-            Ok(LatestChatListMessage {
-                preview: chat_list_message_from_row(row)?,
-                canonical_order_prefix: (
-                    row.get::<_, i64>(11)?.try_into().unwrap_or_default(),
-                    row.get::<_, i64>(12)?.try_into().unwrap_or_default(),
-                    row.get::<_, i64>(13)?.try_into().unwrap_or_default(),
-                    row.get::<_, i64>(14)?.try_into().unwrap_or_default(),
-                ),
-            })
-        })
+        .query_row(rusqlite::params_from_iter(params), latest_message_from_row)
         .optional()
         .storage()
 }
@@ -3663,6 +3601,22 @@ fn latest_accepted_activity_insert_order_tx(
     )
     .optional()
     .storage()
+}
+
+fn read_marker_from_row(
+    row: &rusqlite::Row<'_>,
+    start: usize,
+) -> rusqlite::Result<TimelineReadMarker> {
+    Ok(TimelineReadMarker {
+        message_id_hex: row.get(start)?,
+        source_message_id_hex: row.get(start + 1)?,
+        source_epoch: row
+            .get::<_, Option<i64>>(start + 2)?
+            .and_then(|value| value.try_into().ok()),
+        invalidation_status: row.get(start + 3)?,
+        kind: row.get::<_, i64>(start + 4)?.try_into().unwrap_or_default(),
+        timeline_at: row.get::<_, i64>(start + 5)?.try_into().unwrap_or_default(),
+    })
 }
 
 fn timeline_message_for_read_marker_in_chain_tx(
@@ -3686,21 +3640,7 @@ fn timeline_message_for_read_marker_in_chain_tx(
                    AND {activity_filter}"
                 ),
                 params![group_id_hex, message_id_hex],
-                |row| {
-                    Ok((
-                        0usize,
-                        TimelineReadMarker {
-                            message_id_hex: row.get(0)?,
-                            source_message_id_hex: row.get(1)?,
-                            source_epoch: row
-                                .get::<_, Option<i64>>(2)?
-                                .and_then(|value| value.try_into().ok()),
-                            invalidation_status: row.get(3)?,
-                            kind: row.get::<_, i64>(4)?.try_into().unwrap_or_default(),
-                            timeline_at: row.get::<_, i64>(5)?.try_into().unwrap_or_default(),
-                        },
-                    ))
-                },
+                |row| Ok((0usize, read_marker_from_row(row, 0)?)),
             )
             .optional()
             .storage();
@@ -3724,19 +3664,7 @@ fn timeline_message_for_read_marker_in_chain_tx(
         ))
         .storage()?
         .query_row(rusqlite::params_from_iter(params), |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                TimelineReadMarker {
-                    message_id_hex: row.get(1)?,
-                    source_message_id_hex: row.get(2)?,
-                    source_epoch: row
-                        .get::<_, Option<i64>>(3)?
-                        .and_then(|value| value.try_into().ok()),
-                    invalidation_status: row.get(4)?,
-                    kind: row.get::<_, i64>(5)?.try_into().unwrap_or_default(),
-                    timeline_at: row.get::<_, i64>(6)?.try_into().unwrap_or_default(),
-                },
-            ))
+            Ok((row.get::<_, String>(0)?, read_marker_from_row(row, 1)?))
         })
         .optional()
         .storage()?;
@@ -3931,21 +3859,26 @@ pub(crate) fn chat_list_rows_tx(
             }
         }
     }
-    // Derived at read time, inside the same transaction as the projection read,
-    // so the pending-leave stamp is always consistent with the row it rides on.
+    stamp_group_requests_tx(tx, &mut rows)?;
+    Ok(rows)
+}
+
+// Derived at read time, inside the same transaction as the projection read,
+// so the pending-leave stamp is always consistent with the row it rides on.
+fn stamp_group_requests_tx(tx: &Connection, rows: &mut [ChatListRow]) -> StorageResult<()> {
     let pending = pending_leave_requests_by_group_hex_tx(tx)?;
     if !pending.is_empty() {
-        for row in &mut rows {
+        for row in rows.iter_mut() {
             row.stamp_leave_request(pending.get(&row.group_id_hex));
         }
     }
     let disbanding = disbanding_group_ids_hex_tx(tx)?;
     let disband_requests = disband_requests_by_group_hex_tx(tx)?;
-    for row in &mut rows {
+    for row in rows.iter_mut() {
         row.disbanding = disbanding.contains(&row.group_id_hex);
         row.disband_request = disband_requests.get(&row.group_id_hex).cloned();
     }
-    Ok(rows)
+    Ok(())
 }
 
 fn direct_conversation_candidate_sql() -> String {
@@ -3961,8 +3894,7 @@ fn direct_conversation_candidate_sql() -> String {
          LEFT JOIN account_groups AS ag ON ag.group_id_hex = row.group_id_hex
          LEFT JOIN chat_notification_settings AS mute
             ON mute.group_id_hex = row.group_id_hex
-         LEFT JOIN chat_pin_positions AS pin
-            ON pin.group_id_hex = row.group_id_hex
+         {CHAT_PIN_JOIN}
          WHERE dcm.member_id_hex = ?1
            AND row.list_scope != 3
            AND row.group_id_hex NOT IN (SELECT group_id_hex FROM blocked_pending_invites)
@@ -3991,18 +3923,7 @@ fn direct_conversation_candidate_rows_tx(
         .collect::<Result<Vec<_>, _>>()
         .storage()?;
     hydrate_lineage_preview_metadata_tx(tx, &mut rows)?;
-    let pending = pending_leave_requests_by_group_hex_tx(tx)?;
-    if !pending.is_empty() {
-        for row in &mut rows {
-            row.stamp_leave_request(pending.get(&row.group_id_hex));
-        }
-    }
-    let disbanding = disbanding_group_ids_hex_tx(tx)?;
-    let disband_requests = disband_requests_by_group_hex_tx(tx)?;
-    for row in &mut rows {
-        row.disbanding = disbanding.contains(&row.group_id_hex);
-        row.disband_request = disband_requests.get(&row.group_id_hex).cloned();
-    }
+    stamp_group_requests_tx(tx, &mut rows)?;
     Ok(rows)
 }
 

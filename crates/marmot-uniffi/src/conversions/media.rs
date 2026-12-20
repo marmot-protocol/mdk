@@ -324,12 +324,7 @@ pub struct MediaFileUploadAttachmentRequestFfi {
     pub thumbhash: Option<String>,
 }
 
-impl std::fmt::Debug for MediaFileUploadAttachmentRequestFfi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MediaFileUploadAttachmentRequestFfi")
-            .finish_non_exhaustive()
-    }
-}
+redact!(MediaFileUploadAttachmentRequestFfi);
 
 impl From<MediaFileUploadAttachmentRequestFfi> for marmot_app::MediaFileUploadAttachmentRequest {
     fn from(value: MediaFileUploadAttachmentRequestFfi) -> Self {
@@ -552,6 +547,7 @@ pub(crate) fn timeline_media_outcomes_ffi(
 
 #[cfg(test)]
 mod tests {
+    use super::super::media_fixtures::{accepted, imeta_metadata, imeta_tag};
     use super::*;
 
     #[test]
@@ -588,27 +584,6 @@ mod tests {
         }
     }
 
-    fn imeta_tag(byte: u8, media_type: &str, file_name: &str, extra: &[&str]) -> Vec<String> {
-        let mut tag = vec![
-            "imeta".to_owned(),
-            "v encrypted-media-v1".to_owned(),
-            format!(
-                "locator blossom-v1 https://media.example/{}.bin",
-                hex::encode([byte; 32])
-            ),
-            format!("ciphertext_sha256 {}", hex::encode([byte; 32])),
-            format!(
-                "plaintext_sha256 {}",
-                hex::encode([byte.wrapping_add(1); 32])
-            ),
-            format!("nonce {}", hex::encode([byte; 12])),
-            format!("m {media_type}"),
-            format!("filename {file_name}"),
-        ];
-        tag.extend(extra.iter().map(|field| (*field).to_owned()));
-        tag
-    }
-
     /// The MIP-era shape Amethyst emitted before adopting the spec format.
     fn legacy_mip04_tag() -> Vec<String> {
         vec![
@@ -640,16 +615,6 @@ mod tests {
             insert_order: 0,
             invalidated: false,
             moderation_grant: false,
-        }
-    }
-
-    fn accepted(outcome: &MediaAttachmentOutcomeFfi) -> (u32, &MediaAttachmentReferenceFfi) {
-        match outcome {
-            MediaAttachmentOutcomeFfi::Accepted {
-                attachment_index,
-                reference,
-            } => (*attachment_index, reference),
-            other => panic!("expected an accepted attachment, got {other:?}"),
         }
     }
 
@@ -716,10 +681,6 @@ mod tests {
         assert_eq!(records[0].reference.file_name, "first.png");
         assert_eq!(records[1].attachment_index, 2);
         assert_eq!(records[1].reference.file_name, "third.ogg");
-    }
-
-    fn imeta_metadata(tags: &[Vec<String>]) -> serde_json::Value {
-        serde_json::json!({ "imeta": tags })
     }
 
     #[test]

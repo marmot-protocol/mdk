@@ -2648,7 +2648,6 @@ not final packaged-archive or linked application sizes. Native-only archive
 validation and consumer linking are separate packaging checks.
 Changing crate types to enable effective LTO also requires revisiting the
 incompatible `embed-bitcode=no` flag and revalidating native Apple artifacts.
-The latest recorded comparison is in [release-profile-measurements.md](release-profile-measurements.md).
 
 The `MarmotKit Release Profile` workflow (`bindings-profile.yml`) is an on-demand (`workflow_dispatch`)
 exact-head packaging check, not a comparison benchmark. It builds Kotlin/Swift generation and every
@@ -2666,19 +2665,7 @@ skip: it skips when master has no new green commit or is not on an
 `X.Y.Z-dev` version, and when releases or snapshots keep the macOS runners busy
 for three hours. It does not run `test-native-archive.py`; `bindings-profile.yml` runs do.
 
-Baseline-versus-candidate measurements are intentionally manual. Run the
-`MarmotKit Release Profile Measurements` workflow from `master` with the full
-lowercase SHA that needs fresh evidence (it must already be fetchable from GitHub):
-
-```sh
-gh workflow run bindings-profile-measurement.yml \
-  --ref master \
-  -f source_sha="$(git rev-parse HEAD)"
-```
-
-The non-publishing run fails closed unless checkout matches the SHA exactly, and uploads separate
-Linux/Android/CPU and Apple reports, hashes, raw Criterion output and build logs. A failed or incomplete
-surface keeps the final comparison check red. Local equivalents:
+Local release-profile checks:
 
 ```sh
 # Inexpensive regressions, including provenance JSON and archive bitcode checks:
@@ -2686,17 +2673,6 @@ python3 crates/marmot-uniffi/test-release-profile.py
 
 # On macOS: real archive reconstruction, embedded-bitcode removal and linking:
 python3 crates/marmot-uniffi/test-native-archive.py
-
-# Controlled host/Android/Apple/CPU comparison. Missing platforms are recorded as
-# unavailable, never as zero. Isolated target directories keep the two variants
-# from overwriting each other. `--cpu` fails if a benchmark invocation fails or
-# only stale Criterion estimates remain:
-python3 crates/marmot-uniffi/measure-release-profile.py \
-  --source-sha "$(git rev-parse HEAD)" \
-  --builder-sha "$(git rev-parse HEAD)" \
-  --host --cpu \
-  --output release-profile-measurements.json \
-  --markdown release-profile-measurements.md
 ```
 
 ## Apple privacy resources

@@ -19,7 +19,6 @@ product-analytics-export = ["marmot-observability/product-analytics-export"]
 # Test-only convergence timing/rewind overrides. Never enable in app artifacts.
 # marmot-session forwards this to cgka-engine, which is a dev-dependency here.
 test-policy-overrides = ["marmot-session/test-policy-overrides"]
-pq-ciphersuites-experimental = ["marmot-session/pq-ciphersuites-experimental"]
 # Opt-in relay-telemetry OTLP exporter wire encoding and HTTP push. The
 # privacy-critical mapping and opt-in gate stay in the default build; this
 # feature only adds the OTLP protobuf dependencies and the push transport.
@@ -30,7 +29,7 @@ media-benchmarks = []
 # client; the lower-stack error table that host crates check their
 # classifiers against; and the diagnostics test fixtures and hooks. Hosts
 # reach accounts through `MarmotAppRuntime`. Enable only as a dev-dependency.
-test-support = ["marmot-observability/test-support", "transport-nostr/test-support"]
+test-support = ["marmot-observability/test-support", "nostr-sdk/local-relay", "transport-nostr/test-support"]
 
 [dependencies]
 async-trait.workspace = true
@@ -54,7 +53,7 @@ marmot-markdown.workspace = true
 marmot-observability.workspace = true
 marmot-pairing.workspace = true
 nostr-directory.workspace = true
-nostr = { workspace = true, features = ["nip04"] }
+nostr.workspace = true
 nostr-sdk.workspace = true
 openssl.workspace = true
 psl.workspace = true
@@ -67,7 +66,6 @@ serde_json.workspace = true
 sha2.workspace = true
 media-store.workspace = true
 sonar-stickers.workspace = true
-nostr044 = { package = "nostr", version = "0.44", default-features = false, features = ["std"] }
 storage-sqlite.workspace = true
 thiserror.workspace = true
 tempfile.workspace = true
@@ -90,11 +88,11 @@ transport-nostr-adapter = { workspace = true, features = ["test-support"] }
 marmot-session = { workspace = true, features = ["test-support"] }
 criterion.workspace = true
 fs4.workspace = true
-media-store = { workspace = true, features = ["catalog-conformance", "test-support"] }
+media-store = { workspace = true, features = ["test-support"] }
 nostr-directory = { workspace = true, features = ["test-support"] }
+nostr-sdk = { workspace = true, features = ["local-relay"] }
 storage-sqlite = { workspace = true, features = ["test-support"] }
 tokio-tungstenite.workspace = true
-keyring-core.workspace = true
 marmot-forensics.workspace = true
 # Unit tests compile `cfg(any(test, feature = ...))` code for `test-support`
 # and `app-performance-telemetry`; this enables the matching observability side.
@@ -103,9 +101,7 @@ nostr-memory.workspace = true
 openmls.workspace = true
 openmls_basic_credential.workspace = true
 openmls_rust_crypto.workspace = true
-opentelemetry-proto.workspace = true
 parking_lot = "0.12"
-prost.workspace = true
 tls_codec.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

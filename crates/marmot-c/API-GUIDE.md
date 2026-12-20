@@ -16,7 +16,9 @@ three external-signer entry points: `register_external_signer`, `login_external_
 and `begin_external_signer_onboarding`.
 
 The concrete `marmot_nip46_*` session adapter exposes NIP-46 login and registration
-without a general C signer callback interface. See the
+without a general C signer callback interface. C exposes `marmot_nip46_review_grants`,
+which records the grants presented for review. It does not expose UniFFI's read-only
+`Nip46SessionFfi::permissions` query. See the
 [session lifecycle](README.md#nip-46-accounts) for mixed accounts and restart.
 
 Prefer `marmot_client_new_with_configuration` when combining options, prepared chat and
@@ -1303,7 +1305,7 @@ Query advisory membership health and pending rejoin offers. Free with `marmot_gr
 
 ### `marmot_group_mls_state`
 
-Current MLS state (epoch, member count, required components) for the conversation developer/debug view. Free with `marmot_app_group_mls_state_free`.
+Current MLS state (epoch, member count, required components, and `encryption_status` as `MarmotGroupEncryptionStatus`) for the conversation view. Free with `marmot_app_group_mls_state_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotgroup_mls_state)
 
@@ -2995,7 +2997,7 @@ Save only if the selected revision still matches. Attachment inputs are copied, 
 
 ### `marmot_send_message_draft`
 
-Send the exact selected revision; successful durable acceptance clears it atomically. Hosts must not independently delete the draft on delivery. Prepared media must match descriptors. # Safety client, account, revision valid; revision owner stays live; attachments readable for length, or NULL with zero length; out writable. Free result with marmot_send_summary_free.
+Send the exact selected revision; successful durable acceptance clears it atomically. Hosts must not independently delete the draft on delivery. Prepared media must match the selected draft attachments in order, including filename, media type, and `plaintext_sha256` against the stored draft bytes (save transcoded upload bytes as a new draft revision before uploading). # Safety client, account, revision valid; revision owner stays live; attachments readable for length, or NULL with zero length; out writable. Free result with marmot_send_summary_free.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotsend_message_draft)
 
@@ -3389,9 +3391,12 @@ reconcile the optimistic bubble by timeline token. See [local sends](../marmot-u
 ### `marmot_send_message_draft_with_client_token`
 
 Atomically consume the borrowed draft revision and admit a correlated message.
-Keep its revision owner alive during the call; attachment inputs are borrowed.
-Free acceptance with `marmot_local_send_acceptance_free`; do not clear the composer
-on delivery. See [local sends](../marmot-uniffi/LOCAL-SENDS.md).
+Prepared attachments must match the selected draft attachments in order, including
+filename, media type, and `plaintext_sha256` against the stored draft bytes (save
+transcoded upload bytes as a new draft revision before uploading). Keep its revision
+owner alive during the call; attachment inputs are borrowed. Free acceptance with
+`marmot_local_send_acceptance_free`; do not clear the composer on delivery. See
+[local sends](../marmot-uniffi/LOCAL-SENDS.md).
 
 ### `marmot_send_custom_event_with_client_token`
 

@@ -1005,6 +1005,31 @@ impl NodeServer {
                     .pause_maintenance(&state.account_id)
                     .await
                     .map_err(app_node_error)?;
+                // Let any already-started background directory fetch (e.g.,
+                // startup own-slot monitoring) finish before returning so
+                // subsequent checkpoint observations do not race its counter.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                while state
+                    .app
+                    .relay_telemetry()
+                    .await
+                    .health
+                    .directory_inflight_fetches
+                    > 0
+                {
+                    if tokio::time::Instant::now() >= deadline {
+                        let _ = state.runtime.resume_maintenance(&state.account_id).await;
+                        return Err(NodeErrorV1 {
+                            code: "directory_fetch_drain_timed_out".into(),
+                            category: SubjectFailureCategory::Environment,
+                            retryable: true,
+                            message:
+                                "in-flight directory fetches did not drain after pausing maintenance"
+                                    .into(),
+                        });
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
                 Ok(ack(action_id, 0, None))
             }
             NodeCommandV1::ResumeMaintenance { action_id } => {

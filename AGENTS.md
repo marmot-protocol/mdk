@@ -38,6 +38,8 @@ before adding behavior or bindings.
 | App runtime UniFFI bindings | `crates/marmot-uniffi/AGENTS.md` |
 | UniFFI async-export runtime macro | `crates/marmot-uniffi-macros/AGENTS.md` |
 | App runtime C ABI bindings | `crates/marmot-c/AGENTS.md` |
+| C wrapper and layout generation (`crates/marmot-c-bindgen`) | `crates/marmot-c/AGENTS.md` and `crates/marmot-c-bindgen/README.md` |
+| Native allocations, callbacks and blocking calls (`crates/marmot-ffi-runtime`) | `crates/marmot-c/AGENTS.md` and `crates/marmot-ffi-runtime/README.md` |
 | CLI / daemon surface | `crates/cli/AGENTS.md` |
 | Multi-client harness / vectors | `crates/cgka-conformance-simulator/AGENTS.md` (`src/`, `tests/`, `vectors/` have their own) |
 | Container/VM convergence campaigns | `crates/convergence-campaign-runner/AGENTS.md` |

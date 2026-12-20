@@ -303,6 +303,9 @@ impl Marmot {
     }
 
     /// Atomically consume this draft revision and admit its token-bound message.
+    /// Prepared attachments must match the selected draft in order, including
+    /// `plaintext_sha256`; save transcoded upload bytes as a new draft revision
+    /// before uploading.
     pub async fn send_message_draft_with_client_token(
         &self,
         account_ref: String,

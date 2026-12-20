@@ -70,17 +70,7 @@ fn read_inventory_since_tx(
         )
         .optional()
         .storage()?;
-    let stored = stored
-        .map(|value| {
-            u64::try_from(value).map_err(|_| {
-                StorageError::Serialization(
-                    "invalid transport reconciliation inventory floor".to_owned(),
-                )
-            })
-        })
-        .transpose()?
-        .unwrap_or(0);
-    Ok(stored.max(configured_floor))
+    Ok(inventory_floor(stored.unwrap_or(0))?.max(configured_floor))
 }
 
 fn route_state_floor_tx(
@@ -171,6 +161,41 @@ fn compact_route_tx(tx: &Connection, route_kind: i64, route_id: &[u8]) -> Storag
     Ok(())
 }
 
+fn inventory_floor(value: i64) -> StorageResult<u64> {
+    u64::try_from(value).map_err(|_| {
+        StorageError::Serialization("invalid transport reconciliation inventory floor".to_owned())
+    })
+}
+
+fn retention_floor(until: u64) -> StorageResult<i64> {
+    i64::try_from(until.saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS)).map_err(|_| {
+        StorageError::Serialization(
+            "transport reconciliation retention floor exceeds SQLite range".to_owned(),
+        )
+    })
+}
+
+fn inventory_items(
+    statement: &mut rusqlite::Statement<'_>,
+    params: impl rusqlite::Params,
+) -> StorageResult<Vec<TransportReconciliationItem>> {
+    let mut rows = statement.query(params).storage()?;
+    let mut items = Vec::new();
+    while let Some(row) = rows.next().storage()? {
+        let event_id: Vec<u8> = row.get(0).storage()?;
+        let created_at: i64 = row.get(1).storage()?;
+        items.push(TransportReconciliationItem {
+            event_id: event_id.try_into().map_err(|_| {
+                StorageError::Serialization("invalid transport reconciliation event id".to_owned())
+            })?,
+            created_at: u64::try_from(created_at).map_err(|_| {
+                StorageError::Serialization("invalid transport reconciliation timestamp".to_owned())
+            })?,
+        });
+    }
+    Ok(items)
+}
+
 impl SqliteAppStorage {
     /// Remember transport events in the exact set advertised during NIP-77
     /// reconciliation in one transaction. Rows follow confirmed durable
@@ -222,13 +247,7 @@ impl SqliteAppStorage {
         if items.clone().next().is_none() {
             return Ok(());
         }
-        let configured_floor =
-            unix_now_secs()?.saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS);
-        let configured_floor = i64::try_from(configured_floor).map_err(|_| {
-            StorageError::Serialization(
-                "transport reconciliation retention floor exceeds SQLite range".to_owned(),
-            )
-        })?;
+        let configured_floor = retention_floor(unix_now_secs()?)?;
         self.with_immediate_tx(|tx| {
             let mut active_route: Option<&TransportReconciliationRoute> = None;
             let mut inventory_since = 0;
@@ -315,13 +334,7 @@ impl SqliteAppStorage {
         route: &TransportReconciliationRoute,
         reconcile_until: u64,
     ) -> StorageResult<TransportReconciliationInventory> {
-        let configured_floor =
-            reconcile_until.saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS);
-        let configured_floor = i64::try_from(configured_floor).map_err(|_| {
-            StorageError::Serialization(
-                "transport reconciliation retention floor exceeds SQLite range".to_owned(),
-            )
-        })?;
+        let configured_floor = retention_floor(reconcile_until)?;
         let (route_kind, route_id) = route.storage_key();
         self.with_immediate_tx(|tx| {
             let inventory_since = route_state_floor_tx(tx, route_kind, route_id, configured_floor)?;
@@ -344,38 +357,13 @@ impl SqliteAppStorage {
                      ORDER BY created_at, event_id",
                 )
                 .storage()?;
-            let items = statement
-                .query_map(params![route_kind, route_id, inventory_since], |row| {
-                    let event_id = row.get::<_, Vec<u8>>(0)?;
-                    let created_at = row.get::<_, i64>(1)?;
-                    Ok((event_id, created_at))
-                })
-                .storage()?
-                .map(|row| {
-                    let (event_id, created_at) = row.storage()?;
-                    let event_id = event_id.try_into().map_err(|_| {
-                        StorageError::Serialization(
-                            "invalid transport reconciliation event id".to_owned(),
-                        )
-                    })?;
-                    let created_at = u64::try_from(created_at).map_err(|_| {
-                        StorageError::Serialization(
-                            "invalid transport reconciliation timestamp".to_owned(),
-                        )
-                    })?;
-                    Ok(TransportReconciliationItem {
-                        event_id,
-                        created_at,
-                    })
-                })
-                .collect::<StorageResult<Vec<_>>>()?;
+            let items = inventory_items(
+                &mut statement,
+                params![route_kind, route_id, inventory_since],
+            )?;
             drop(statement);
             Ok(TransportReconciliationInventory {
-                since: u64::try_from(inventory_since).map_err(|_| {
-                    StorageError::Serialization(
-                        "invalid transport reconciliation inventory floor".to_owned(),
-                    )
-                })?,
+                since: inventory_floor(inventory_since)?,
                 items,
             })
         })
@@ -418,57 +406,29 @@ impl SqliteAppStorage {
             let inventory_since =
                 read_inventory_since_tx(&conn, route_kind, route_id, configured_floor)?;
             let lower = since.max(inventory_since);
-            if lower > until {
-                return Ok(TransportReconciliationInventory {
-                    since: inventory_since,
-                    items: Vec::new(),
-                });
-            }
-            let Ok(lower_i64) = i64::try_from(lower) else {
-                return Ok(TransportReconciliationInventory {
-                    since: inventory_since,
-                    items: Vec::new(),
-                });
+            let mut inventory = TransportReconciliationInventory {
+                since: inventory_since,
+                items: Vec::new(),
             };
-            let upper_i64 = i64::try_from(until).unwrap_or(i64::MAX);
-            let mut statement = conn
-                .prepare_cached(
-                    "SELECT event_id, created_at
+            if lower <= until
+                && let Ok(lower_i64) = i64::try_from(lower)
+            {
+                let upper_i64 = i64::try_from(until).unwrap_or(i64::MAX);
+                let mut statement = conn
+                    .prepare_cached(
+                        "SELECT event_id, created_at
                      FROM transport_reconciliation_items
                      WHERE route_kind = ?1 AND route_id = ?2
                        AND created_at >= ?3 AND created_at <= ?4
                      ORDER BY created_at, event_id",
-                )
-                .storage()?;
-            let items = statement
-                .query_map(params![route_kind, route_id, lower_i64, upper_i64], |row| {
-                    let event_id = row.get::<_, Vec<u8>>(0)?;
-                    let created_at = row.get::<_, i64>(1)?;
-                    Ok((event_id, created_at))
-                })
-                .storage()?
-                .map(|row| {
-                    let (event_id, created_at) = row.storage()?;
-                    let event_id = event_id.try_into().map_err(|_| {
-                        StorageError::Serialization(
-                            "invalid transport reconciliation event id".to_owned(),
-                        )
-                    })?;
-                    let created_at = u64::try_from(created_at).map_err(|_| {
-                        StorageError::Serialization(
-                            "invalid transport reconciliation timestamp".to_owned(),
-                        )
-                    })?;
-                    Ok(TransportReconciliationItem {
-                        event_id,
-                        created_at,
-                    })
-                })
-                .collect::<StorageResult<Vec<_>>>()?;
-            Ok(TransportReconciliationInventory {
-                since: inventory_since,
-                items,
-            })
+                    )
+                    .storage()?;
+                inventory.items = inventory_items(
+                    &mut statement,
+                    params![route_kind, route_id, lower_i64, upper_i64],
+                )?;
+            }
+            Ok(inventory)
         })
     }
 }
@@ -556,45 +516,25 @@ mod tests {
         let app = store.app_storage();
         let now = unix_now_secs().unwrap();
         let route = TransportReconciliationRoute::Group([4; 32]);
-        let item = TransportReconciliationItem {
-            event_id: [7; 32],
-            created_at: now,
-        };
-        assert!(
-            !app.retained_recovery_event(&route, &item.event_id, None, now)
+        let item = item_at(7, now);
+        let retained = |route: &TransportReconciliationRoute, since, until| {
+            app.retained_recovery_event(route, &item.event_id, since, until)
                 .unwrap()
-        );
+        };
+        assert!(!retained(&route, None, now));
         app.record_reconciliation_items(std::iter::once((&route, &item)))
             .unwrap();
-        assert!(
-            app.retained_recovery_event(&route, &item.event_id, Some(now), now)
-                .unwrap()
-        );
-        assert!(
-            !app.retained_recovery_event(
-                &TransportReconciliationRoute::Inbox,
-                &item.event_id,
-                None,
-                now
-            )
-            .unwrap()
-        );
-        assert!(
-            !app.retained_recovery_event(&route, &item.event_id, None, now - 1)
-                .unwrap()
-        );
-        assert!(
-            !app.retained_recovery_event(&route, &item.event_id, Some(now + 1), now + 2)
-                .unwrap()
-        );
+        assert!(retained(&route, Some(now), now));
+        assert!(!retained(&TransportReconciliationRoute::Inbox, None, now));
+        assert!(!retained(&route, None, now - 1));
+        assert!(!retained(&route, Some(now + 1), now + 2));
         store
             .lock()
             .unwrap()
             .execute("DELETE FROM transport_reconciliation_items", [])
             .unwrap();
         assert!(
-            !app.retained_recovery_event(&route, &item.event_id, None, now)
-                .unwrap(),
+            !retained(&route, None, now),
             "released or evicted copy is not admission proof"
         );
     }
@@ -605,14 +545,8 @@ mod tests {
         let inbox = TransportReconciliationRoute::Inbox;
         let group = TransportReconciliationRoute::Group([0x44; 32]);
         let now = unix_now_secs().unwrap();
-        let later = TransportReconciliationItem {
-            event_id: [0x02; 32],
-            created_at: now,
-        };
-        let earlier = TransportReconciliationItem {
-            event_id: [0x01; 32],
-            created_at: now - 1,
-        };
+        let later = item_at(0x02, now);
+        let earlier = item_at(0x01, now - 1);
 
         store
             .record_reconciliation_items(
@@ -633,35 +567,20 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(
+        let items = |route: &TransportReconciliationRoute| {
             store
-                .transport_reconciliation_inventory(&group, now)
+                .transport_reconciliation_inventory(route, now)
                 .unwrap()
-                .items,
-            vec![earlier.clone(), later.clone()]
-        );
-        assert_eq!(
-            store
-                .transport_reconciliation_inventory(&inbox, now)
-                .unwrap()
-                .items,
-            vec![later.clone()]
-        );
-
-        let stale = TransportReconciliationItem {
-            event_id: [0x03; 32],
-            created_at: now - TRANSPORT_RECONCILIATION_RETENTION_SECS - 1,
+                .items
         };
+        assert_eq!(items(&group), [earlier.clone(), later.clone()]);
+        assert_eq!(items(&inbox), std::slice::from_ref(&later));
+
+        let stale = item_at(0x03, now - TRANSPORT_RECONCILIATION_RETENTION_SECS - 1);
         store
             .record_reconciliation_items(std::iter::once((&group, &stale)))
             .unwrap();
-        assert_eq!(
-            store
-                .transport_reconciliation_inventory(&group, now)
-                .unwrap()
-                .items,
-            vec![earlier, later]
-        );
+        assert_eq!(items(&group), [earlier, later]);
     }
 
     #[test]
@@ -669,14 +588,8 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
         let route = TransportReconciliationRoute::Inbox;
         let now = unix_now_secs().unwrap();
-        let retained = TransportReconciliationItem {
-            event_id: [1; 32],
-            created_at: now,
-        };
-        let invalid = TransportReconciliationItem {
-            event_id: [2; 32],
-            created_at: u64::MAX,
-        };
+        let retained = item_at(1, now);
+        let invalid = item_at(2, u64::MAX);
         assert!(matches!(
             store
                 .record_reconciliation_items([(&route, &retained), (&route, &invalid)].into_iter()),
@@ -708,7 +621,8 @@ mod tests {
             )
             .unwrap();
             for offset in 0..=(TRANSPORT_RECONCILIATION_MAX_ITEMS_PER_ROUTE as u64) {
-                let event_id = EventIdForTest::from_u64(offset);
+                let mut event_id = [0u8; 32];
+                event_id[24..].copy_from_slice(&offset.to_be_bytes());
                 tx.execute(
                     "INSERT INTO transport_reconciliation_items (
                          route_kind, route_id, event_id, created_at
@@ -742,25 +656,20 @@ mod tests {
         assert_eq!(reopened, inventory);
     }
 
-    struct EventIdForTest;
-
-    impl EventIdForTest {
-        fn from_u64(value: u64) -> [u8; 32] {
-            let mut id = [0u8; 32];
-            id[24..].copy_from_slice(&value.to_be_bytes());
-            id
+    fn item_at(id: u8, created_at: u64) -> TransportReconciliationItem {
+        TransportReconciliationItem {
+            event_id: [id; 32],
+            created_at,
         }
     }
+
     #[test]
     fn recovery_inventory_expiration_is_atomic_with_delete_and_ignores_positive_admission() {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let app = store.app_storage();
         let route = TransportReconciliationRoute::Inbox;
         let now = unix_now_secs().unwrap();
-        let item = TransportReconciliationItem {
-            event_id: [7; 32],
-            created_at: now,
-        };
+        let item = item_at(7, now);
         app.record_reconciliation_items(std::iter::once((&route, &item)))
             .unwrap();
         app.record_reconciliation_items(std::iter::once((&route, &item)))
@@ -817,10 +726,7 @@ mod tests {
                 .unwrap();
         }
         let now = unix_now_secs().unwrap();
-        let item = |id: u8| TransportReconciliationItem {
-            event_id: [id; 32],
-            created_at: now - u64::from(id),
-        };
+        let item = |id: u8| item_at(id, now - u64::from(id));
         let seen = |id: u8| {
             store
                 .lock()
@@ -915,18 +821,9 @@ mod tests {
 
         // Record items across three timestamps, then query only a narrow window.
         let items = [
-            TransportReconciliationItem {
-                event_id: [1; 32],
-                created_at: now - 300,
-            },
-            TransportReconciliationItem {
-                event_id: [2; 32],
-                created_at: now - 200,
-            },
-            TransportReconciliationItem {
-                event_id: [3; 32],
-                created_at: now - 100,
-            },
+            item_at(1, now - 300),
+            item_at(2, now - 200),
+            item_at(3, now - 100),
         ];
         app.record_reconciliation_items(items.iter().map(|item| (&route, item)))
             .unwrap();

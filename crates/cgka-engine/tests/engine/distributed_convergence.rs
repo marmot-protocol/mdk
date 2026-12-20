@@ -37,7 +37,7 @@ use cgka_traits::transport::{
     EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
 };
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
-use marmot_forensics::{AuditEvent, AuditEventKind, JsonlRecorder};
+use marmot_forensics::{AuditEventKind, JsonlRecorder};
 use openmls::component::ComponentData;
 use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension, Extension, Extensions};
 use openmls::group::{
@@ -1135,7 +1135,7 @@ fn rebuilt_sender_keeps_own_sent_app_valid_through_convergence() {
         .expect("commit buffered alongside own Sent row");
 
     drop(carol);
-    let recorder = JsonlRecorder::open(&audit_path, "own-sent-regression".into()).unwrap();
+    let recorder = crate::support::open_test_audit_recorder(&audit_path, "own-sent-regression");
     let mut restarted =
         build_client_with_storage_and_recorder(b"carol", carol_storage.clone(), recorder);
     restarted
@@ -1183,24 +1183,21 @@ fn rebuilt_sender_keeps_own_sent_app_valid_through_convergence() {
         "convergence must not echo the sender's own app back as received: {events:?}"
     );
     drop(restarted);
-    let audit_events: Vec<AuditEvent> = std::fs::read_to_string(&audit_path)
-        .expect("read convergence audit")
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("parse convergence audit event"))
-        .collect();
+    let audit_events = crate::support::read_operational_audit_rows(&audit_path);
+    let expected_msg_ref = crate::support::v5_msg_ref(&own_app.id);
     assert!(
         audit_events.iter().any(|event| matches!(
             &event.kind,
             AuditEventKind::MessageStateChanged {
+                msg_id,
                 previous_state: Some(previous_state),
                 new_state,
-                reason,
                 ..
-            } if previous_state == "sent"
+            } if *msg_id == expected_msg_ref
+                && previous_state == "sent"
                 && new_state == "processed"
-                && reason == "canonicalization_accepted"
         )),
-        "forensic audit must expose the atomic Sent -> Processed convergence disposition"
+        "forensic audit must expose the atomic Sent -> Processed convergence disposition: {audit_events:?}"
     );
 }
 
@@ -7853,13 +7850,11 @@ impl BufferedPassFixture {
     /// Every `convergence_pass_discarded` row the recorder wrote. Consumes the
     /// engine so the recorder flushes first.
     fn discard_audit_rows(self) -> Vec<(u64, u64, u64)> {
-        use marmot_forensics::{AuditEvent, AuditEventKind};
+        use marmot_forensics::AuditEventKind;
 
         drop(self.carol);
-        std::fs::read_to_string(&self.audit_path)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str::<AuditEvent>(line).unwrap())
+        crate::support::read_operational_audit_rows(&self.audit_path)
+            .into_iter()
             .filter_map(|event| match event.kind {
                 AuditEventKind::ConvergencePassDiscarded {
                     stale_base_epoch,
@@ -7873,8 +7868,6 @@ impl BufferedPassFixture {
 }
 
 fn buffered_convergence_pass_fixture(group_name: &str) -> BufferedPassFixture {
-    use marmot_forensics::JsonlRecorder;
-
     let audit_dir = tempfile::tempdir().unwrap();
     let audit_path = audit_dir.path().join("audit.jsonl");
     let (mut alice, _alice_storage) = build_client(b"alice");
@@ -7886,9 +7879,10 @@ fn buffered_convergence_pass_fixture(group_name: &str) -> BufferedPassFixture {
         .account_identity_proof_signer(proof_signer(b"carol"))
         .feature_registry(selfremove_registry())
         .peeler(Box::new(MockPeeler))
-        .recorder(Box::new(
-            JsonlRecorder::open(&audit_path, "carol-engine".to_string()).unwrap(),
-        ))
+        .recorder(Box::new(crate::support::open_test_audit_recorder(
+            &audit_path,
+            "carol-engine",
+        )))
         .build()
         .unwrap();
 
@@ -9891,11 +9885,11 @@ fn convergence_emits_run_state_and_decision_with_run_id_context() {
     // Requirement #10: a convergence run emits a convergence_run_state(started)
     // lifecycle row and a convergence_decision, correlated by a stable run_id on
     // the convergence context.
-    use marmot_forensics::{AuditEvent, AuditEventKind, JsonlRecorder};
+    use marmot_forensics::AuditEventKind;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("audit.jsonl");
-    let recorder = JsonlRecorder::open(&path, "test-engine-conv".to_string()).unwrap();
+    let recorder = crate::support::open_test_audit_recorder(&path, "test-engine-conv");
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut alice = EngineBuilder::new(storage)
         .legacy_compatibility_profile()
@@ -9926,11 +9920,7 @@ fn convergence_emits_run_state_and_decision_with_run_id_context() {
         .expect("converge");
     drop(alice);
 
-    let events: Vec<AuditEvent> = std::fs::read_to_string(&path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let events = crate::support::read_operational_audit_rows(&path);
 
     let started = events
         .iter()
@@ -9950,7 +9940,7 @@ fn convergence_emits_run_state_and_decision_with_run_id_context() {
         .expect("convergence_decision recorded");
 
     // Both rows carry the convergence run id, and it is the same run.
-    let run_id_of = |event: &AuditEvent| {
+    let run_id_of = |event: &crate::support::OperationalAuditRow| {
         event
             .context
             .as_ref()
@@ -9960,15 +9950,15 @@ fn convergence_emits_run_state_and_decision_with_run_id_context() {
     let started_run = run_id_of(started).expect("started carries a run_id");
     let decision_run = run_id_of(decision).expect("decision carries a run_id");
     assert_eq!(started_run, decision_run, "rows share one run_id");
-    assert!(started_run.starts_with("conv-"));
+    assert_eq!(started_run.len(), 64, "v5 run_ref is a 32-byte hex digest");
 }
 
 // --- Audit privacy: decrypted application content is never recorded -----------
 
-fn ingest_app_and_read_audit(path: &std::path::Path) -> Vec<marmot_forensics::AuditEvent> {
+fn ingest_app_and_read_audit(path: &std::path::Path) -> Vec<crate::support::OperationalAuditRow> {
     // Receiver (bob) records; sender (alice) does not need a recorder.
     let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let bob_recorder = marmot_forensics::JsonlRecorder::open(path, "bob-engine".into()).unwrap();
+    let bob_recorder = crate::support::open_test_audit_recorder(path, "bob-engine");
     let mut bob = EngineBuilder::new(bob_storage)
         .legacy_compatibility_profile()
         .identity(pad32(b"bob"))
@@ -10004,11 +9994,7 @@ fn ingest_app_and_read_audit(path: &std::path::Path) -> Vec<marmot_forensics::Au
     assert!(matches!(outcome, IngestOutcome::Processed));
     drop(bob);
 
-    std::fs::read_to_string(path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+    crate::support::read_operational_audit_rows(path)
 }
 
 #[test]

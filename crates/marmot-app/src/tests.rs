@@ -111,6 +111,116 @@ use crate::messages::{AppMessageIntent, build_inner_event};
 use nostr_directory::npub_for_account_id_lossy;
 use nostr_directory::{FetchedFollowList, profile_content_json, public_directory_user_record};
 
+fn scripted_client(
+    dir: &tempfile::TempDir,
+    label: &str,
+    relays: &[&str],
+) -> impl std::future::Future<
+    Output = (
+        AccountSummary,
+        Arc<ScriptedPushRelayClient>,
+        MarmotApp,
+        AppClient,
+    ),
+> {
+    crate::client::boxed(move || async move {
+        let account = AccountHome::open(dir.path()).create_account(label).unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let app = MarmotApp::with_relays(
+            dir.path(),
+            relays.iter().map(|url| (*url).to_owned()).collect(),
+        )
+        .with_test_relay_client(relay.clone());
+        let client = app.client(label).await.unwrap();
+        (account, relay, app, client)
+    })
+}
+
+fn create_test_group(
+    client: &mut AppClient,
+    name: &str,
+    members: &[&str],
+) -> impl std::future::Future<Output = GroupId> {
+    crate::client::boxed(move || async move {
+        client
+            .create_group(name, members)
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members")
+    })
+}
+
+fn alice_and_bob(
+    dir: &tempfile::TempDir,
+) -> (
+    AccountHome,
+    AccountSummary,
+    Arc<ScriptedPushRelayClient>,
+    MarmotApp,
+) {
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let bob = home.create_account("bob").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+        .with_test_relay_client(relay.clone());
+    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+    (home, bob, relay, app)
+}
+
+fn clients_for_invite(
+    app: &MarmotApp,
+    plane: &MarmotRelayPlane,
+) -> impl std::future::Future<Output = (AppClient, AppClient)> {
+    crate::client::boxed(move || async move {
+        let alice = app
+            .client_with_relay_plane("alice", plane, None)
+            .await
+            .unwrap();
+        let mut bob = app
+            .client_with_relay_plane("bob", plane, None)
+            .await
+            .unwrap();
+        // Register Bob's inbox on the shared plane before Alice publishes a Welcome.
+        bob.sync().await.unwrap();
+        (alice, bob)
+    })
+}
+
+fn joined_group(
+    app: &MarmotApp,
+    plane: &MarmotRelayPlane,
+    bob: &AccountSummary,
+    name: &str,
+) -> impl std::future::Future<Output = (AppClient, AppClient, GroupId)> {
+    crate::client::boxed(move || async move {
+        let (mut alice, mut bob_client) = clients_for_invite(app, plane).await;
+        let group = create_test_group(&mut alice, name, &[&bob.account_id_hex]).await;
+        assert!(
+            bob_client
+                .sync()
+                .await
+                .unwrap()
+                .joined_groups
+                .contains(&group),
+            "Bob must join {name}"
+        );
+        (alice, bob_client, group)
+    })
+}
+
+fn clients_with_bob_key_package(
+    app: &MarmotApp,
+) -> impl std::future::Future<Output = (AppClient, AppClient)> {
+    crate::client::boxed(move || async move {
+        let mut bob = app.client("bob").await.unwrap();
+        bob.publish_key_package().await.unwrap();
+        let alice = app.client("alice").await.unwrap();
+        (bob, alice)
+    })
+}
+
 fn one_pixel_png() -> Vec<u8> {
     include_bytes!("../tests/fixtures/images/1x1.png").to_vec()
 }
@@ -120,24 +230,9 @@ async fn rejoin_eviction_invalidates_both_group_projections_without_mls_reads() 
     use cgka_traits::storage::WelcomeStorage;
     use cgka_traits::welcome::{PendingWelcome, RejoinWelcome};
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let old_group = client
-        .create_group("old offer", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let new_group = client
-        .create_group("new offer", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, app, mut client) = scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let old_group = create_test_group(&mut client, "old offer", &[]).await;
+    let new_group = create_test_group(&mut client, "new offer", &[]).await;
     let storage = app.account_storage("alice").unwrap();
     let old = PendingWelcome {
         message_id: cgka_traits::MessageId::new(vec![0xe1; 32]),
@@ -186,18 +281,8 @@ async fn rejoin_decline_does_not_require_live_mls_state() {
     use cgka_traits::storage::{GroupStorage, MessageStorage, WelcomeStorage};
     use cgka_traits::welcome::{PendingWelcome, RejoinWelcome};
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let template_id = client
-        .create_group("offer", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, app, mut client) = scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let template_id = create_test_group(&mut client, "offer", &[]).await;
     let storage = app.account_storage("alice").unwrap();
     // Keep a real Marmot record but deliberately omit its corresponding MLS rows.
     let group_id = cgka_traits::GroupId::new(vec![0xf1; 16]);
@@ -249,18 +334,8 @@ async fn rejoin_decline_does_not_require_live_mls_state() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn send_finalizes_once() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://history.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("send projection", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, _app, mut client) = scripted_client(&dir, "alice", &["wss://history.example"]).await;
+    let group = create_test_group(&mut client, "send projection", &[]).await;
     client.take_pending_projection_updates();
     let mut updates = Vec::new();
     let result = client
@@ -694,12 +769,8 @@ fn pre_upgrade_staged_prepared_group_image_is_sanitized_and_reencrypted_on_resum
 fn uploaded_prepared_group_image_retry_recovers_from_engine_without_projection() {
     run_composed_app_runtime_test("prepared-group-image-engine-recovery", || async {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = app.client("alice").await.unwrap();
+        let (_, _, app, mut client) =
+            scripted_client(&dir, "alice", &["wss://relay.example"]).await;
         let staged = client
             .stage_prepared_initial_group_image(&one_pixel_png(), "image/png")
             .unwrap();
@@ -825,12 +896,8 @@ fn uploaded_prepared_group_image_retry_recovers_from_engine_without_projection()
 fn legacy_inline_group_image_create_rejects_oversized_input_before_canonical_creation() {
     run_composed_app_runtime_test("legacy-inline-group-image-budget", || async {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = app.client("alice").await.unwrap();
+        let (_, _, _app, mut client) =
+            scripted_client(&dir, "alice", &["wss://relay.example"]).await;
 
         let result = client
             .create_group_with_initial_image(
@@ -878,7 +945,6 @@ pub(crate) struct ScriptedPushRelayClient {
     indexer_publish_started: tokio::sync::Notify,
     pub(crate) indexer_publish_release: tokio::sync::Notify,
     subscriptions: std::sync::Mutex<Vec<NostrSubscription>>,
-    scoped_subscriptions: std::sync::Mutex<Vec<(String, NostrSubscription)>>,
     /// What the scripted relays send the plane: each accepted REQ's reply.
     messages: Arc<transport_nostr::test_support::ScriptedRelayMessages>,
     /// Which (REQ, endpoint) the relay leaves unanswered; none by default.
@@ -2175,35 +2241,6 @@ impl NostrRelayClient for ScriptedPushRelayClient {
         Some(transport_nostr_adapter::RelayConnection::new(0, attempt))
     }
 
-    fn supports_scoped_subscriptions(&self) -> bool {
-        true
-    }
-    async fn subscribe_scoped(
-        &self,
-        subscription: NostrSubscription,
-        id: String,
-    ) -> Result<(), cgka_traits::TransportAdapterError> {
-        self.accept_subscription(subscription.clone()).await?;
-        self.scoped_subscriptions
-            .lock()
-            .unwrap()
-            .push((id.clone(), subscription.clone()));
-        self.reply(&subscription, &id);
-        Ok(())
-    }
-    async fn unsubscribe_scoped(
-        &self,
-        subscription: NostrSubscription,
-        id: String,
-    ) -> Result<(), cgka_traits::TransportAdapterError> {
-        self.unsubscribe(subscription).await?;
-        self.scoped_subscriptions
-            .lock()
-            .unwrap()
-            .retain(|(existing, _)| existing != &id);
-        Ok(())
-    }
-
     async fn subscribe(
         &self,
         subscription: NostrSubscription,
@@ -2648,12 +2685,8 @@ fn cancelled_sync_keeps_profile() {
         bob.publish_key_package().await.unwrap();
         bob.prepare_transport().await.unwrap();
         let mut alice = client_on_app_relay_plane(&app, "alice").await;
-        let group_id = alice
-            .create_group("before", &[bob_account.account_id_hex.as_str()])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group_id =
+            create_test_group(&mut alice, "before", &[bob_account.account_id_hex.as_str()]).await;
         bob.sync().await.unwrap();
         let storage = app.account_storage("bob").unwrap();
         let epoch = storage.get_group(&group_id).unwrap().epoch;
@@ -2769,18 +2802,8 @@ fn recorded_audit_rows(app: &MarmotApp) -> Vec<serde_json::Value> {
 async fn recovery_warning_is_hidden_for_terminal_groups_but_not_repairable_groups() {
     use cgka_traits::storage::GroupStorage;
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("recovery status", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, app, mut client) = scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "recovery status", &[]).await;
     let storage = app.account_storage("alice").unwrap();
     let original = storage.get_group(&group_id).unwrap();
     let mut unrecoverable = original.clone();
@@ -2858,18 +2881,8 @@ async fn recovery_warning_is_hidden_for_terminal_groups_but_not_repairable_group
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sibling_device_message_clears_the_epoch_stall_run() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("sibling recovery", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, _app, mut client) = scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "sibling recovery", &[]).await;
     let epoch = client.runtime.group_record(&group_id).unwrap().epoch;
     let _ = client
         .history_recovery
@@ -2971,12 +2984,8 @@ fn run_composed_app_runtime<F, Fut>(
 fn create_group_options_apply_initial_retention_atomically() {
     run_composed_app_runtime_test("initial-group-retention", || async {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = app.client("alice").await.unwrap();
+        let (_, _, app, mut client) =
+            scripted_client(&dir, "alice", &["wss://relay.example"]).await;
 
         let retained = client
             .create_group_with_options(
@@ -3026,24 +3035,10 @@ fn create_group_options_apply_initial_retention_atomically() {
 fn live_group_archive_checkpoints_seen_and_target_group_deltas() {
     run_composed_app_runtime_test("account-projection-delta", || async {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = app.client("alice").await.unwrap();
-        let alpha = client
-            .create_group("alpha", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        let beta = client
-            .create_group("beta", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (_, _, app, mut client) =
+            scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+        let alpha = create_test_group(&mut client, "alpha", &[]).await;
+        let beta = create_test_group(&mut client, "beta", &[]).await;
 
         client.state.seen_events = (0..256).map(|index| format!("event-{index:05}")).collect();
         client.seen_events_index = client.state.seen_events.iter().cloned().collect();
@@ -3217,18 +3212,8 @@ fn media_send_refuses_references_encrypted_under_another_epoch() {
 
 async fn media_send_refuses_stale_epoch_body() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("media", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, app, mut client) = scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "media", &[]).await;
     let current_epoch = client.group_mls_state(&group_id).unwrap().epoch;
 
     // The tag has no epoch field, so a recipient would derive the key for the
@@ -3298,19 +3283,9 @@ async fn media_send_epoch_pin_body() {
     // epochs, the optimistic local row must be retracted, and nothing may be
     // published.
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("media", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, relay, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "media", &[]).await;
     let current_epoch = client.group_mls_state(&group_id).unwrap().epoch;
     let published_before = relay.published_event_ids().len();
 
@@ -3470,15 +3445,8 @@ async fn media_send_branch_pin_body(before_send: bool, upload_and_send: bool, re
     )
     .with_test_relay_client(relay.clone());
     remember_test_member_inbox(&app, &bob_account.account_id_hex, "wss://relay.example");
-    let mut bob = app.client("bob").await.unwrap();
-    bob.publish_key_package().await.unwrap();
-    let mut alice = app.client("alice").await.unwrap();
-    let group = alice
-        .create_group("branch pin", &[&bob_account.account_id_hex])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (mut bob, mut alice) = clients_with_bob_key_package(&app).await;
+    let group = create_test_group(&mut alice, "branch pin", &[&bob_account.account_id_hex]).await;
     let mut bob_cursor = 0;
     deliver_new(&mut bob, &relay, &mut bob_cursor).await;
     bob.sync().await.unwrap();
@@ -3666,20 +3634,10 @@ async fn thread_message_send_body() {
     // MDK builds every NIP-22 tag from the parent's row; the first lowercase
     // `e` stays the parent, which is what White Noise Linux reads today.
     let dir = tempfile::tempdir().unwrap();
-    let alice = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap()
-        .account_id_hex;
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("threads", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (account, relay, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let alice = account.account_id_hex;
+    let group_id = create_test_group(&mut client, "threads", &[]).await;
     let group_hex = hex::encode(group_id.as_slice());
     let thread_message =
         |parent: &str, content: &str, tags: Vec<Vec<String>>| AppMessageIntent::ThreadMessage {
@@ -4026,19 +3984,9 @@ async fn edit_target_preflight_body() {
     // author. The sender must refuse every other target before publishing it
     // to the group.
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("edits", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, relay, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "edits", &[]).await;
     let group_hex = hex::encode(group_id.as_slice());
     let edit = |target: &str, content: &str| AppMessageIntent::Edit {
         target_message_id: target.to_owned(),
@@ -4178,18 +4126,8 @@ fn inbound_disband_candidate_blocks_both_local_delete_entry_points() {
 
 async fn inbound_disband_candidate_blocks_local_delete_body() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("terminal", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, app, mut client) = scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "terminal", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     app.account_storage("alice")
         .unwrap()
@@ -4224,19 +4162,9 @@ async fn inbound_disband_candidate_blocks_local_delete_body() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_disband_keeps_a_worker_wakeup_after_acceptance_and_reopen() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("pending closure", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, relay, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "pending closure", &[]).await;
     client.take_pending_convergence_groups();
     client.disband_group(&group_id).await.unwrap();
     assert!(client.take_pending_convergence_groups().contains(&group_id));
@@ -4282,18 +4210,9 @@ async fn failed_or_unrecoverable_disband_does_not_create_an_idle_poll_loop() {
 
     for unrecoverable in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = app.client("alice").await.unwrap();
-        let group_id = client
-            .create_group("paused closure", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (_, _, app, mut client) =
+            scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+        let group_id = create_test_group(&mut client, "paused closure", &[]).await;
         client.disband_group(&group_id).await.unwrap();
         let storage = app.account_storage("alice").unwrap();
         if unrecoverable {
@@ -4325,18 +4244,8 @@ async fn failed_or_unrecoverable_disband_does_not_create_an_idle_poll_loop() {
 
 async fn pending_disband_composer_gate_body() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("terminal", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, app, mut client) = scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "terminal", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
 
     let request = client.disband_group(&group_id).await.unwrap();
@@ -4458,13 +4367,7 @@ async fn account_local_ready_before_subscribe_body() {
 
 async fn invite_members_detaches_post_mutation_catch_up_body() {
     let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    home.create_account("alice").unwrap();
-    let bob = home.create_account("bob").unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+    let (home, bob, _relay, app) = alice_and_bob(&dir);
     let runtime = MarmotAppRuntime::new(app);
     runtime.reconcile_accounts().await.unwrap();
     runtime.catch_up_accounts().await.unwrap();
@@ -4571,13 +4474,7 @@ async fn invite_members_detaches_post_mutation_catch_up_body() {
 fn founding_create_leaves_reconstructable_welcome_index_off_response_path() {
     run_composed_app_runtime_test("create-derived-welcome-index", || async {
         let dir = tempfile::tempdir().unwrap();
-        let home = AccountHome::open(dir.path());
-        home.create_account("alice").unwrap();
-        let bob = home.create_account("bob").unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-        remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+        let (_home, bob, relay, app) = alice_and_bob(&dir);
         let runtime = MarmotAppRuntime::new(app.clone());
         runtime.reconcile_accounts().await.unwrap();
         runtime.catch_up_accounts().await.unwrap();
@@ -4652,14 +4549,9 @@ fn founding_create_leaves_reconstructable_welcome_index_off_response_path() {
 fn joined_group_is_visible_before_subscription_rebuild_and_accept_is_prompt_during_catch_up() {
     run_composed_app_runtime_test("invite-catch-up-ordering", || async {
         let dir = tempfile::tempdir().unwrap();
-        let home = AccountHome::open(dir.path());
-        let _alice = home.create_account("alice").unwrap();
-        let bob = home.create_account("bob").unwrap();
+        let (_home, bob, relay, app) = alice_and_bob(&dir);
         let bob_member = MemberId::new(hex::decode(&bob.account_id_hex).unwrap());
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-        remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+
         let runtime = MarmotAppRuntime::new(app.clone());
         runtime.reconcile_accounts().await.unwrap();
         runtime.catch_up_accounts().await.unwrap();
@@ -4945,23 +4837,13 @@ async fn concurrent_invites_keep_projections_readable_body() {
 
 async fn local_ready_send_pending_on_activation_failure_body() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
 
     // Seed the persisted conversation using an independently activated client.
     // The runtime below receives a fresh relay plane and must activate it after
     // reporting local readiness.
-    let mut setup_client = app.client("alice").await.unwrap();
-    let group_id = setup_client
-        .create_group("local-ready send", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, relay, app, mut setup_client) =
+        scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut setup_client, "local-ready send", &[]).await;
     drop(setup_client);
     let publishes_before_runtime = relay.published_event_ids().len();
 
@@ -5103,19 +4985,9 @@ async fn local_ready_send_pending_on_activation_failure_body() {
 
 async fn local_ready_queued_send_ordering_body() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    let mut setup_client = app.client("alice").await.unwrap();
-    let group_id = setup_client
-        .create_group("local-ready ordering", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, relay, app, mut setup_client) =
+        scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut setup_client, "local-ready ordering", &[]).await;
     drop(setup_client);
     let publishes_before_runtime = relay.published_event_ids().len();
 
@@ -5264,19 +5136,9 @@ async fn local_ready_queued_send_ordering_body() {
 
 async fn locally_queued_send_restart_body() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    let mut setup_client = app.client("alice").await.unwrap();
-    let group_id = setup_client
-        .create_group("local-ready restart", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, relay, app, mut setup_client) =
+        scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut setup_client, "local-ready restart", &[]).await;
     drop(setup_client);
 
     // Every activation needs this group's route. Keep it unavailable through
@@ -5347,6 +5209,46 @@ async fn locally_queued_send_restart_body() {
     );
 }
 
+fn scripted_push_v1_app(root: &std::path::Path) -> (MarmotApp, Arc<ScriptedPushRelayClient>) {
+    AccountHome::open(root).create_account("alice").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = push_v1_app(root).with_test_relay_client(relay.clone());
+    (app, relay)
+}
+
+fn two_group_push_client(app: &MarmotApp) -> impl Future<Output = AppClient> {
+    crate::client::boxed(|| async move {
+        let mut client = app.client("alice").await.unwrap();
+        for name in ["alpha", "beta"] {
+            client
+                .create_group(name, &[])
+                .await
+                .unwrap()
+                .operation
+                .expect("eligible fixture members");
+        }
+        app.set_native_push_enabled("alice", true).unwrap();
+        client
+    })
+}
+
+fn enable_push_with_group(runtime: &MarmotAppRuntime) -> impl Future<Output = GroupId> {
+    crate::client::boxed(|| async move {
+        runtime.reconcile_accounts().await.unwrap();
+        let group_id = runtime
+            .create_group("alice", "alpha", &[], None)
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        runtime
+            .set_native_push_enabled("alice", true)
+            .await
+            .unwrap();
+        group_id
+    })
+}
+
 async fn disable_native_push_removal_body() {
     use futures::FutureExt as _;
 
@@ -5358,17 +5260,7 @@ async fn disable_native_push_removal_body() {
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(relay.clone());
     let runtime = MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    runtime
-        .create_group("alice", "alpha", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    runtime
-        .set_native_push_enabled("alice", true)
-        .await
-        .unwrap();
+    enable_push_with_group(&runtime).await;
     runtime
         .upsert_push_registration(
             "alice",
@@ -5435,25 +5327,8 @@ async fn disable_native_push_removal_body() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn push_registration_update_retry_survives_failure_partial_success_and_restart() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    client
-        .create_group("alpha", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    client
-        .create_group("beta", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    app.set_native_push_enabled("alice", true).unwrap();
+    let (app, relay) = scripted_push_v1_app(dir.path());
+    let mut client = two_group_push_client(&app).await;
     let server_pubkey_hex = nostr::prelude::Keys::generate().public_key().to_hex();
     app.upsert_push_registration(
         "alice",
@@ -5511,25 +5386,8 @@ async fn push_registration_update_retry_survives_failure_partial_success_and_res
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foreground_push_registration_preserves_completed_gossip_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    client
-        .create_group("alpha", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    client
-        .create_group("beta", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    app.set_native_push_enabled("alice", true).unwrap();
+    let (app, relay) = scripted_push_v1_app(dir.path());
+    let mut client = two_group_push_client(&app).await;
     let server = nostr::prelude::Keys::generate().public_key().to_hex();
     let first = client
         .upsert_and_share_push_registration(PushPlatform::Fcm, "opaque-token", &server, None)
@@ -5620,23 +5478,9 @@ fn push_registration_idle_retry_drains_without_an_unrelated_lifecycle_event() {
 
 async fn push_registration_idle_retry_body() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_push_v1_app(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    runtime
-        .create_group("alice", "alpha", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    runtime
-        .set_native_push_enabled("alice", true)
-        .await
-        .unwrap();
+    enable_push_with_group(&runtime).await;
 
     relay.script([false]);
     let result = runtime
@@ -5683,23 +5527,9 @@ fn push_registration_local_projection_advances_only_after_publish() {
 
 async fn push_registration_local_projection_body() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_push_v1_app(dir.path());
     let runtime = Arc::new(MarmotAppRuntime::new(app.clone()));
-    runtime.reconcile_accounts().await.unwrap();
-    let group_id = runtime
-        .create_group("alice", "alpha", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    runtime
-        .set_native_push_enabled("alice", true)
-        .await
-        .unwrap();
+    let group_id = enable_push_with_group(&runtime).await;
 
     relay.block_next_publish();
     let runtime_for_upsert = runtime.clone();
@@ -5747,23 +5577,9 @@ fn local_group_wipe_keeps_and_drains_durable_push_removal() {
 
 async fn local_group_wipe_push_removal_body() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_push_v1_app(dir.path());
     let runtime = Arc::new(MarmotAppRuntime::new(app.clone()));
-    runtime.reconcile_accounts().await.unwrap();
-    let group_id = runtime
-        .create_group("alice", "alpha", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    runtime
-        .set_native_push_enabled("alice", true)
-        .await
-        .unwrap();
+    let group_id = enable_push_with_group(&runtime).await;
     runtime
         .upsert_push_registration(
             "alice",
@@ -5882,12 +5698,7 @@ async fn failed_leave_push_compensation_body() {
         .client_with_relay_plane("bob", &plane, None)
         .await
         .unwrap();
-    let group_id = bob
-        .create_group("alpha", &[alice.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_test_group(&mut bob, "alpha", &[alice.as_str()]).await;
     assert!(
         alice_client
             .sync()
@@ -6113,18 +5924,8 @@ async fn an_admin_leave_without_device_groups_waits_for_the_host_demotion() {
         .unwrap();
     remember_test_member_inbox(&app, &bob_id, "wss://relay.example");
     let mut alice = app.client("alice").await.unwrap();
-    let solo = alice
-        .create_group("solo", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let group_id = alice
-        .create_group("coadmins", &[&bob_id])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let solo = create_test_group(&mut alice, "solo", &[]).await;
+    let group_id = create_test_group(&mut alice, "coadmins", &[&bob_id]).await;
     alice.promote_admin(&group_id, &bob_id).await.unwrap();
     let group_hex = hex::encode(group_id.as_slice());
     // A shared token would be withdrawn before a departure: a refusal after
@@ -6197,15 +5998,7 @@ async fn an_admin_invitee_without_device_groups_demotes_before_declining() {
     assert!(!app.admin_leave_steps_down());
     remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
     let plane = MarmotRelayPlane::new(None, relay.clone());
-    let mut alice = app
-        .client_with_relay_plane("alice", &plane, None)
-        .await
-        .unwrap();
-    let mut bob_client = app
-        .client_with_relay_plane("bob", &plane, None)
-        .await
-        .unwrap();
-    bob_client.sync().await.unwrap();
+    let (mut alice, mut bob_client) = clients_for_invite(&app, &plane).await;
     let group_id = alice
         .create_group_with_options(
             "Invite",
@@ -6270,18 +6063,9 @@ async fn an_admin_invitee_without_device_groups_demotes_before_declining() {
 fn sole_admin_self_demote_surfaces_the_admin_policy_refusal() {
     run_composed_app_runtime_test("sole-admin-self-demote", || async {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = app.client("alice").await.unwrap();
-        let group_id = client
-            .create_group("sole admin", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (_, _, _app, mut client) =
+            scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+        let group_id = create_test_group(&mut client, "sole admin", &[]).await;
 
         // Alice is the only admin, so demoting herself would leave the group
         // with none. The host must receive that as the admin-policy refusal it
@@ -6307,11 +6091,7 @@ fn push_registration_removal_retry_survives_clear_and_restart() {
 
 async fn push_registration_removal_retry_body() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_push_v1_app(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
     // The scripted failures below belong to removal, not startup publishes.
@@ -9406,15 +9186,16 @@ async fn member_key_package_set_canonicalizes_and_deduplicates_in_input_order() 
     let carol = accounts[1].clone();
 
     let bob_npub = npub_for_account_id_lossy(&bob.account_id_hex);
-    let resolved = app
-        .directory()
-        .resolve_member_key_packages(&[
+    let resolved = crate::tests::test_resolve_member_key_packages(
+        &app.directory(),
+        &[
             bob.label.as_str(),
             bob_npub.as_str(),
             carol.account_id_hex.as_str(),
-        ])
-        .await
-        .unwrap();
+        ],
+    )
+    .await
+    .unwrap();
 
     assert_eq!(resolved.len(), 2, "duplicate account ids must resolve once");
     let identities = resolved
@@ -9618,10 +9399,9 @@ async fn member_inbox_is_resolved_on_discovered_outbox() {
         ("wss://outbox.example".to_owned(), outbox_events),
     ]);
 
-    let resolution = app
-        .directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
-        .await;
+    let resolution =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await;
     assert!(
         resolution.is_ok(),
         "member preflight must follow the advertised outbox: {resolution:?}; requests={:?}",
@@ -9726,11 +9506,10 @@ async fn incomplete_discovery_is_not_cleared_by_an_empty_cached_outbox() {
     ]);
     *fetcher.incomplete_endpoint.lock().unwrap() = Some("wss://directory.example".into());
 
-    let error = app
-        .directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
-        .await
-        .expect_err("an empty outbox cannot prove absence after discovery failed");
+    let error =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect_err("an empty outbox cannot prove absence after discovery failed");
 
     assert!(
         matches!(error, DirectoryError::DirectoryLookupIncomplete(ref id) if *id == account_id),
@@ -9757,11 +9536,10 @@ async fn member_inbox_of_only_retired_relays_is_reported_distinctly() {
     }
     *fetcher.incomplete_endpoint.lock().unwrap() = Some("wss://shared.example".into());
 
-    let error = app
-        .directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
-        .await
-        .expect_err("a member with no usable inbox cannot be invited");
+    let error =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect_err("a member with no usable inbox cannot be invited");
 
     assert!(
         matches!(error, DirectoryError::DirectoryLookupIncomplete(ref id) if *id == account_id),
@@ -9780,11 +9558,10 @@ async fn cached_retired_inbox_with_failed_refresh_remains_retryable() {
         .fail_all
         .store(true, std::sync::atomic::Ordering::SeqCst);
 
-    let error = app
-        .directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
-        .await
-        .expect_err("a failed refresh cannot use a retired-only cached inbox");
+    let error =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect_err("a failed refresh cannot use a retired-only cached inbox");
     assert!(
         matches!(error, DirectoryError::RelayDirectory(_)),
         "{error:?}"
@@ -9793,8 +9570,7 @@ async fn cached_retired_inbox_with_failed_refresh_remains_retryable() {
     fetcher
         .fail_all
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    app.directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
+    crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
         .await
         .expect("a completed refresh finds the newer usable inbox without republication");
 }
@@ -9986,11 +9762,10 @@ async fn future_dated_inbox_is_unknown_for_account_and_member_resolution() {
     assert!(
         matches!(account_error, DirectoryError::DirectoryLookupIncomplete(ref account) if account == id)
     );
-    let member_error = app
-        .directory()
-        .resolve_member_key_packages(&[id.as_str()])
-        .await
-        .unwrap_err();
+    let member_error =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[id.as_str()])
+            .await
+            .unwrap_err();
     assert!(
         matches!(member_error, DirectoryError::DirectoryLookupIncomplete(ref account) if account == id)
     );
@@ -10244,11 +10019,10 @@ async fn missing_inbox_is_discovered_when_nip65_is_cached() {
     ));
     fetcher.requests.lock().unwrap().clear();
 
-    let error = app
-        .directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
-        .await
-        .expect_err("commit-purpose resolution must require a safe inbox route");
+    let error =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect_err("commit-purpose resolution must require a safe inbox route");
 
     assert!(
         matches!(
@@ -10322,8 +10096,7 @@ async fn unsafe_cached_inbox_is_refreshed_before_member_resolution_succeeds() {
     fetcher.events.lock().unwrap().push(safe_event);
     fetcher.requests.lock().unwrap().clear();
 
-    app.directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
+    crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
         .await
         .expect("a safe replacement inbox route should make the member ready");
     assert!(fetcher.requests.lock().unwrap().iter().any(|request| {
@@ -10758,12 +10531,7 @@ async fn thirty_incremental_invites_with_large_directory_cache_converge_without_
         .create_account("incremental-inviter")
         .unwrap();
     let mut client = app.client(&inviter.label).await.unwrap();
-    let group_id = client
-        .create_group("incremental route readiness", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_test_group(&mut client, "incremental route readiness", &[]).await;
 
     for (batch_index, batch) in accounts.chunks(5).enumerate() {
         let member_refs = batch
@@ -10791,9 +10559,7 @@ async fn member_key_package_resolution_refreshes_shared_directory_and_prewarm() 
     let (_directory, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
     let recipient = &accounts[0];
     let members = [recipient.account_id_hex.as_str()];
-    let old = app
-        .directory()
-        .resolve_member_key_packages(&members)
+    let old = crate::tests::test_resolve_member_key_packages(&app.directory(), &members)
         .await
         .unwrap()
         .remove(0);
@@ -10870,8 +10636,7 @@ async fn member_key_package_resolution_refreshes_shared_directory_and_prewarm() 
     }
     fetcher.requests.lock().unwrap().clear();
     assert_eq!(
-        app.directory()
-            .resolve_member_key_packages(&members)
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &members)
             .await
             .unwrap(),
         vec![latest]
@@ -10890,8 +10655,7 @@ async fn member_key_package_resolution_fails_closed_after_cached_prewarm() {
     for relay_failure in [false, true] {
         let (_directory, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
         let members = [accounts[0].account_id_hex.as_str()];
-        app.directory()
-            .resolve_member_key_packages(&members)
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &members)
             .await
             .unwrap();
         app.directory()
@@ -10908,8 +10672,7 @@ async fn member_key_package_resolution_fails_closed_after_cached_prewarm() {
                 .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
         }
         assert!(
-            app.directory()
-                .resolve_member_key_packages(&members)
+            crate::tests::test_resolve_member_key_packages(&app.directory(), &members)
                 .await
                 .is_err(),
             "neither a relay error nor a relay miss may authorize using the cached package"
@@ -10946,12 +10709,7 @@ async fn member_key_package_resolution_never_falls_back_to_cached_key_packages()
             .collect::<Vec<_>>();
         app.account_home().create_account("reinviter").unwrap();
         let mut inviter = client_on_app_relay_plane(&app, "reinviter").await;
-        let group = inviter
-            .create_group("reinvite discovery", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group = create_test_group(&mut inviter, "reinvite discovery", &[]).await;
         let requirements = inviter
             .runtime
             .session()
@@ -11011,9 +10769,7 @@ async fn member_key_package_resolution_never_falls_back_to_cached_key_packages()
             "single-author fallback must also reject cached material"
         );
         let refs = members.iter().map(String::as_str).collect::<Vec<_>>();
-        let ordinary = app
-            .directory()
-            .resolve_member_key_packages(&refs)
+        let ordinary = crate::tests::test_resolve_member_key_packages(&app.directory(), &refs)
             .await
             .unwrap_err();
         assert!(
@@ -11091,9 +10847,7 @@ async fn member_key_package_set_batches_shared_relay_and_rediscovers_after_prewa
         );
     }
 
-    let resolved = app
-        .directory()
-        .resolve_member_key_packages(&members)
+    let resolved = crate::tests::test_resolve_member_key_packages(&app.directory(), &members)
         .await
         .unwrap();
     assert_eq!(resolved.len(), 8);
@@ -11142,9 +10896,11 @@ async fn commit_keeps_batch_evidence() {
     fetcher.events.lock().unwrap().push(newer);
 
     let directory = app.directory();
-    let result = directory
-        .resolve_member_key_packages(&[id, &accounts[1].account_id_hex])
-        .await;
+    let result = crate::tests::test_resolve_member_key_packages(
+        &directory,
+        &[id, &accounts[1].account_id_hex],
+    )
+    .await;
     assert!(
         matches!(
             result,
@@ -11161,7 +10917,7 @@ async fn commit_keeps_batch_evidence() {
     }));
     // The next lookup never sees the replacement. Only durable evidence can
     // stop it from accepting the replayed package.
-    let result = directory.resolve_member_key_packages(&[id]).await;
+    let result = crate::tests::test_resolve_member_key_packages(&directory, &[id]).await;
     assert!(
         matches!(result, Err(DirectoryError::DirectoryLookupIncomplete(account)) if account == id)
     );
@@ -11182,24 +10938,27 @@ async fn commit_respects_inflight_delete() {
     let (entered, release) = fetcher.hold_fetches();
     let directory = app.directory();
     let members = [id, accounts[1].account_id_hex.as_str()];
-    let (result, ()) = tokio::join!(directory.resolve_member_key_packages(&members), async {
-        tokio::time::timeout(Duration::from_secs(3), entered.notified())
-            .await
-            .unwrap();
-        app.shared_storage()
-            .unwrap()
-            .put_public_key_package_barrier(&storage_sqlite::PublicKeyPackageBarrierRecord {
-                account_id_hex: id.to_owned(),
-                key_package_id: String::new(),
-                event_id_hex: "ab".repeat(32),
-                deleted_event_id: Some(old.id),
-                event_created_at: old.created_at + 1,
-                observed_at: old.created_at + 1,
-                kind: storage_sqlite::PublicKeyPackageBarrierKind::Deletion,
-            })
-            .unwrap();
-        release.notify_one();
-    });
+    let (result, ()) = tokio::join!(
+        crate::tests::test_resolve_member_key_packages(&directory, &members),
+        async {
+            tokio::time::timeout(Duration::from_secs(3), entered.notified())
+                .await
+                .unwrap();
+            app.shared_storage()
+                .unwrap()
+                .put_public_key_package_barrier(&storage_sqlite::PublicKeyPackageBarrierRecord {
+                    account_id_hex: id.to_owned(),
+                    key_package_id: String::new(),
+                    event_id_hex: "ab".repeat(32),
+                    deleted_event_id: Some(old.id),
+                    event_created_at: old.created_at + 1,
+                    observed_at: old.created_at + 1,
+                    kind: storage_sqlite::PublicKeyPackageBarrierKind::Deletion,
+                })
+                .unwrap();
+            release.notify_one();
+        }
+    );
     assert!(
         matches!(&result, Err(DirectoryError::MissingKeyPackage { account, .. }) | Err(DirectoryError::DirectoryLookupIncomplete(account)) if account == id),
         "{result:?}"
@@ -11310,9 +11069,7 @@ async fn commit_respects_late_delete() {
         app.inner.relay_plane.clone(),
         DirectoryState::default(),
     );
-    let result = directory
-        .resolve_member_key_packages(&[first, second])
-        .await;
+    let result = crate::tests::test_resolve_member_key_packages(&directory, &[first, second]).await;
     assert!(
         matches!(&result, Err(DirectoryError::DirectoryLookupIncomplete(account)) if account == second),
         "package deleted while saving the previous member was returned: {:?}",
@@ -11325,8 +11082,7 @@ async fn member_key_package_prewarm_does_not_renew_routes_after_incomplete_disco
     for incomplete in ["wss://directory.example", "wss://shared.example"] {
         let (_directory, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
         let members = [accounts[0].account_id_hex.as_str()];
-        app.directory()
-            .resolve_member_key_packages(&members)
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &members)
             .await
             .unwrap();
         // Keep a usable durable inbox, but make its relay refresh incomplete.
@@ -11343,8 +11099,7 @@ async fn member_key_package_prewarm_does_not_renew_routes_after_incomplete_disco
             .unwrap();
         fetcher.requests.lock().unwrap().clear();
         *fetcher.incomplete_endpoint.lock().unwrap() = None;
-        app.directory()
-            .resolve_member_key_packages(&members)
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &members)
             .await
             .unwrap();
         assert!(
@@ -11388,8 +11143,7 @@ async fn member_key_package_set_reuses_completed_discovery_when_it_is_the_outbox
     assert_eq!(requests[0].queries.len(), 2);
     key_package_read(&requests[1]);
     assert_eq!(
-        app.directory()
-            .resolve_member_key_packages(&members)
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &members)
             .await
             .unwrap()
             .len(),
@@ -11636,120 +11390,6 @@ async fn cancelled_member_prewarm_does_not_admit_or_reserve_results() {
         .unwrap();
     assert_eq!(summary.network_resolved_members, 1);
     assert!(fetcher.requests.lock().unwrap().len() > requests_before_retry);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "member-resolution scaling benchmark; reports request count and wall clock"]
-async fn member_key_package_resolution_scaling_report() {
-    let mut report = vec!["invitees,scenario,requests,wall_ms,outcome".to_owned()];
-    for count in [1, 8, 32] {
-        let (_directory, app, accounts, fetcher) = member_resolution_fixture(count, false).await;
-        let members = accounts
-            .iter()
-            .map(|account| account.account_id_hex.as_str())
-            .collect::<Vec<_>>();
-        app.directory()
-            .prewarm_group_member_key_packages(&members)
-            .await
-            .unwrap();
-        fetcher.requests.lock().unwrap().clear();
-        let started = Instant::now();
-        let outcome = app.directory().resolve_member_key_packages(&members).await;
-        report.push(format!(
-            "{count},warm_cache,{},{},{}",
-            fetcher.requests.lock().unwrap().len(),
-            started.elapsed().as_millis(),
-            if outcome.is_ok() { "ok" } else { "error" }
-        ));
-
-        let (_directory, app, accounts, fetcher) = member_resolution_fixture(count, false).await;
-        let members = accounts
-            .iter()
-            .map(|account| account.account_id_hex.as_str())
-            .collect::<Vec<_>>();
-        let started = Instant::now();
-        let outcome = app
-            .directory()
-            .prewarm_group_member_key_packages(&members)
-            .await;
-        report.push(format!(
-            "{count},shared_relays,{},{},{}",
-            fetcher.requests.lock().unwrap().len(),
-            started.elapsed().as_millis(),
-            if outcome.is_ok() { "ok" } else { "error" }
-        ));
-
-        let (_directory, app, accounts, fetcher) = member_resolution_fixture(count, true).await;
-        let members = accounts
-            .iter()
-            .map(|account| account.account_id_hex.as_str())
-            .collect::<Vec<_>>();
-        let started = Instant::now();
-        let outcome = app
-            .directory()
-            .prewarm_group_member_key_packages(&members)
-            .await;
-        report.push(format!(
-            "{count},split_relays,{},{},{}",
-            fetcher.requests.lock().unwrap().len(),
-            started.elapsed().as_millis(),
-            if outcome.is_ok() { "ok" } else { "error" }
-        ));
-
-        let (_directory, app, accounts, fetcher) = member_resolution_fixture(count, true).await;
-        *fetcher.stalled_endpoint.lock().unwrap() = Some(
-            if count == 1 {
-                "wss://split-a.example"
-            } else {
-                "wss://split-b.example"
-            }
-            .to_owned(),
-        );
-        let members = accounts
-            .iter()
-            .map(|account| account.account_id_hex.as_str())
-            .collect::<Vec<_>>();
-        let started = Instant::now();
-        let outcome = app
-            .directory()
-            .prewarm_group_member_key_packages(&members)
-            .await;
-        report.push(format!(
-            "{count},one_stalled_relay,{},{},{}",
-            fetcher.requests.lock().unwrap().len(),
-            started.elapsed().as_millis(),
-            if outcome.is_ok() { "ok" } else { "error" }
-        ));
-
-        let (_directory, app, accounts, fetcher) = member_resolution_fixture(count, false).await;
-        let missing = accounts.last().unwrap().account_id_hex.clone();
-        fetcher
-            .events
-            .lock()
-            .unwrap()
-            .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE || event.pubkey != missing);
-        let members = accounts
-            .iter()
-            .map(|account| account.account_id_hex.as_str())
-            .collect::<Vec<_>>();
-        let started = Instant::now();
-        let outcome = app
-            .directory()
-            .prewarm_group_member_key_packages(&members)
-            .await;
-        report.push(format!(
-            "{count},missing_package,{},{},{}",
-            fetcher.requests.lock().unwrap().len(),
-            started.elapsed().as_millis(),
-            if outcome.is_ok() { "ok" } else { "error" }
-        ));
-    }
-    tracing::info!(
-        target: "marmot_app::member_key_packages",
-        method = "member_key_package_resolution_scaling_report",
-        report = %report.join("\n"),
-        "member KeyPackage resolution scaling report"
-    );
 }
 
 #[test]
@@ -12036,6 +11676,9 @@ fn nip65_setter_round_trip_preserves_existing_roles() {
     );
 }
 
+#[path = "../tests/support/external_account_signer.rs"]
+mod external_account_signer;
+
 #[derive(Clone, Debug)]
 struct TestExternalAccountSigner {
     keys: nostr::prelude::Keys,
@@ -12061,9 +11704,10 @@ impl TestExternalAccountSigner {
         }
     }
 
-    fn record_call(&self) {
+    fn signing_keys(&self) -> &Keys {
         self.calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        &self.keys
     }
 
     #[cfg(feature = "test-policy-overrides")]
@@ -12077,29 +11721,8 @@ impl TestExternalAccountSigner {
         *self.held_pairing_answer.lock().unwrap() = Some(hold.clone());
         hold
     }
-}
 
-impl transport_nostr_peeler::MarmotNostrSigner for TestExternalAccountSigner {
-    fn get_public_key(
-        &self,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<nostr::prelude::PublicKey, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        self.record_call();
-        transport_nostr_peeler::MarmotNostrSigner::get_public_key(&self.keys)
-    }
-    fn sign_event(
-        &self,
-        unsigned: nostr::prelude::UnsignedEvent,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<nostr::prelude::Event, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        self.record_call();
-        transport_nostr_peeler::MarmotNostrSigner::sign_event(&self.keys, unsigned)
-    }
-    fn nip04_encrypt<'a>(
+    fn encrypt_nip44<'a>(
         &'a self,
         public_key: &'a nostr::prelude::PublicKey,
         content: &'a str,
@@ -12107,29 +11730,7 @@ impl transport_nostr_peeler::MarmotNostrSigner for TestExternalAccountSigner {
         'a,
         Result<String, transport_nostr_peeler::MarmotSignerError>,
     > {
-        self.record_call();
-        transport_nostr_peeler::MarmotNostrSigner::nip04_encrypt(&self.keys, public_key, content)
-    }
-    fn nip04_decrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        self.record_call();
-        transport_nostr_peeler::MarmotNostrSigner::nip04_decrypt(&self.keys, public_key, payload)
-    }
-    fn nip44_encrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        content: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        self.record_call();
+        let keys = self.signing_keys();
         #[cfg(feature = "test-policy-overrides")]
         {
             let mut held = self.held_pairing_answer.lock().unwrap();
@@ -12141,57 +11742,13 @@ impl transport_nostr_peeler::MarmotNostrSigner for TestExternalAccountSigner {
                     hold.entered.notify_one();
                     hold.release.notified().await;
                     transport_nostr_peeler::MarmotNostrSigner::nip44_encrypt(
-                        &self.keys, public_key, content,
+                        keys, public_key, content,
                     )
                     .await
                 });
             }
         }
-        transport_nostr_peeler::MarmotNostrSigner::nip44_encrypt(&self.keys, public_key, content)
-    }
-    fn nip44_decrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        self.record_call();
-        transport_nostr_peeler::MarmotNostrSigner::nip44_decrypt(&self.keys, public_key, payload)
-    }
-}
-
-impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for TestExternalAccountSigner {
-    fn sign_account_identity_proof(
-        &self,
-        request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
-    ) -> Result<[u8; 64], String> {
-        self.record_call();
-        if self.keys.public_key().to_bytes().as_slice() != request.account_identity.as_slice() {
-            return Err("request account identity does not match test signer".into());
-        }
-        let event = request
-            .proof_event()
-            .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
-        request.signature_from_signed_event(event)
-    }
-}
-
-impl cgka_engine::account_identity_proof::AccountIdentityProofV3ClassicalSigner
-    for TestExternalAccountSigner
-{
-    fn sign_account_identity_proof_v3(
-        &self,
-        request: &cgka_engine::account_identity_proof::AccountIdentityProofV3Request,
-    ) -> Result<[u8; 64], String> {
-        if self.keys.public_key().to_bytes().as_slice() != request.account_identity.as_slice() {
-            return Err("request account identity does not match test signer".into());
-        }
-        let event = request
-            .proof_event()
-            .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
-        request.signature_from_signed_event(event)
+        transport_nostr_peeler::MarmotNostrSigner::nip44_encrypt(keys, public_key, content)
     }
 }
 
@@ -12309,140 +11866,6 @@ fn relay_list_discovery_builds_one_limited_query_per_required_kind() {
     assert_eq!(
         kinds,
         vec![KIND_NIP65_RELAY_LIST, KIND_MARMOT_INBOX_RELAY_LIST]
-    );
-}
-
-#[test]
-fn directory_search_bounds_frontier_from_cached_follow_lists() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let cache = app.directory_cache_for_account(&account).unwrap();
-    let follows = (0..USER_DIRECTORY_SEARCH_MAX_FRONTIER + 8)
-        .map(|idx| format!("{:064x}", idx + 1))
-        .collect::<Vec<_>>();
-
-    cache
-        .put(&UserDirectoryRecord {
-            account_id_hex: account.account_id_hex.clone(),
-            npub: npub_for_account_id_lossy(&account.account_id_hex),
-            local_account: None,
-            profile: None,
-            follows: follows.clone(),
-            follow_source_relays: Vec::new(),
-            follows_created_at: 0,
-            relay_lists: AccountRelayListStatus::empty(),
-            key_package: None,
-        })
-        .unwrap();
-
-    for follow in follows {
-        cache
-            .put(&UserDirectoryRecord {
-                account_id_hex: follow.clone(),
-                npub: npub_for_account_id_lossy(&follow),
-                local_account: None,
-                profile: Some(UserProfileMetadata {
-                    name: Some("needle".into()),
-                    display_name: None,
-                    about: None,
-                    picture: None,
-                    banner: None,
-                    nip05: None,
-                    lud16: None,
-                    created_at: 0,
-                    source_relays: Vec::new(),
-                    extra: Default::default(),
-                }),
-                follows: Vec::new(),
-                follow_source_relays: Vec::new(),
-                follows_created_at: 0,
-                relay_lists: AccountRelayListStatus::empty(),
-                key_package: None,
-            })
-            .unwrap();
-    }
-
-    let results = app
-        .directory()
-        .search_user_directory(UserDirectorySearch {
-            searcher_account_id_hex: account.account_id_hex,
-            query: "needle".into(),
-            radius_start: 1,
-            radius_end: 1,
-            limit: None,
-        })
-        .unwrap();
-
-    assert_eq!(results.len(), USER_DIRECTORY_SEARCH_MAX_FRONTIER);
-}
-
-#[test]
-fn directory_search_uses_graph_cache_without_promoting_known_user() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let cache = app.directory_cache_for_account(&account).unwrap();
-    let graph_user = format!("{:064x}", 42);
-
-    cache
-        .put(&UserDirectoryRecord {
-            account_id_hex: account.account_id_hex.clone(),
-            npub: npub_for_account_id_lossy(&account.account_id_hex),
-            local_account: None,
-            profile: None,
-            follows: vec![graph_user.clone()],
-            follow_source_relays: Vec::new(),
-            follows_created_at: 0,
-            relay_lists: AccountRelayListStatus::empty(),
-            key_package: None,
-        })
-        .unwrap();
-    cache
-        .put_search_graph_record_for_test(
-            &nostr_directory::DirectorySearchGraphRecord {
-                account_id_hex: graph_user.clone(),
-                npub: npub_for_account_id_lossy(&graph_user),
-                profile: Some(UserProfileMetadata {
-                    name: Some("graph-needle".into()),
-                    display_name: None,
-                    about: None,
-                    picture: None,
-                    banner: None,
-                    nip05: None,
-                    lud16: None,
-                    created_at: 1_700_000_001,
-                    source_relays: Vec::new(),
-                    extra: Default::default(),
-                }),
-                follows: Some(Vec::new()),
-                metadata_updated_at: Some(1_700_000_001),
-                metadata_expires_at: None,
-            },
-            1_700_000_002,
-        )
-        .unwrap();
-
-    let results = app
-        .directory()
-        .search_user_directory(UserDirectorySearch {
-            searcher_account_id_hex: account.account_id_hex.clone(),
-            query: "graph-needle".into(),
-            radius_start: 1,
-            radius_end: 1,
-            limit: None,
-        })
-        .unwrap();
-
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].account_id_hex, graph_user);
-    assert!(
-        app.directory()
-            .directory_entry_for_account_id(&graph_user)
-            .unwrap()
-            .is_none()
     );
 }
 
@@ -13193,12 +12616,7 @@ async fn register_external_signer_requires_matching_external_account() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_checkpoint_skips_the_write_and_its_chat_list_rebuild() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
+    let (_, _, app, mut client) = scripted_client(&dir, "alice", &["wss://relay.example"]).await;
     let telemetry = marmot_observability::PerformanceRecorder::default();
     client.runtime_telemetry = Some(telemetry.clone());
     let skips = || {
@@ -13341,12 +12759,7 @@ async fn an_empty_checkpoint_skips_the_write_and_its_chat_list_rebuild() {
     // Another runtime archives a chat. The skipped checkpoint still
     // invalidates this runtime's chat list, as the save it replaces did, so
     // the warmed list picks the change up; then the next skip does not.
-    let group_id = client
-        .create_group("archived elsewhere", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_test_group(&mut client, "archived elsewhere", &[]).await;
     save(&mut client, &probe);
     assert_eq!(save(&mut client, &probe), (false, false), "settled");
     let (skipped, invalidated) = skips();
@@ -13454,18 +12867,8 @@ async fn an_empty_checkpoint_skips_the_write_and_its_chat_list_rebuild() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_invalidation_during_a_chat_list_refresh_survives_it() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("refreshed", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, app, mut client) = scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group = create_test_group(&mut client, "refreshed", &[]).await;
     client
         .save_state_with_pending_local_group_deletion_frontier_clears()
         .unwrap();
@@ -13614,37 +13017,9 @@ fn folder_mentions_reject_eviction() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_self_membership_write_reaches_the_warmed_chat_list() {
     let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    home.create_account("alice").unwrap();
-    let bob = home.create_account("bob").unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+    let (_home, bob, relay, app) = alice_and_bob(&dir);
     let plane = MarmotRelayPlane::new(None, relay.clone());
-    let mut alice = app
-        .client_with_relay_plane("alice", &plane, None)
-        .await
-        .unwrap();
-    let mut bob_client = app
-        .client_with_relay_plane("bob", &plane, None)
-        .await
-        .unwrap();
-    bob_client.sync().await.unwrap();
-    let group = alice
-        .create_group("left behind", &[bob.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    assert!(
-        bob_client
-            .sync()
-            .await
-            .unwrap()
-            .joined_groups
-            .contains(&group)
-    );
+    let (_alice, mut bob_client, group) = joined_group(&app, &plane, &bob, "left behind").await;
     bob_client
         .save_state_with_pending_local_group_deletion_frontier_clears()
         .unwrap();
@@ -13816,15 +13191,17 @@ fn legacy_plaintext_directory_cache_migrates_to_shared_storage_without_account_c
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
     app.migrate_legacy_directory_cache_once(&[]).unwrap();
 
-    let shared_entry = app
-        .shared_storage()
-        .unwrap()
-        .public_directory_user(&contact)
-        .unwrap()
-        .unwrap();
+    assert!(
+        app.shared_storage()
+            .unwrap()
+            .public_directory_user(&contact)
+            .unwrap()
+            .is_some()
+    );
     let hydrated = app
         .directory()
-        .hydrate_public_directory_record(shared_entry)
+        .directory_entry_for_account_id(&contact)
+        .unwrap()
         .unwrap();
     assert_eq!(
         hydrated.profile.and_then(|profile| profile.name),
@@ -14871,12 +14248,7 @@ fn full_account_queue_spills_durably_and_admits_every_delivery_without_loss() {
             true,
         );
         let mut client = client_on_app_relay_plane(&app, "alice").await;
-        let group_id = client
-            .create_group("overflow spill", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group_id = create_test_group(&mut client, "overflow spill", &[]).await;
         let nostr_group_id_hex = app
             .group("alice", &hex::encode(group_id.as_slice()))
             .unwrap()
@@ -15006,12 +14378,7 @@ fn process_local_overflow_fence_freezes_cursor_while_marker_write_retries() {
         app.save_state(&seeded).unwrap();
 
         let mut client = client_on_app_relay_plane(&app, "alice").await;
-        let group_id = client
-            .create_group("overflow cursor fence", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group_id = create_test_group(&mut client, "overflow cursor fence", &[]).await;
         let nostr_group_id_hex = app
             .group("alice", &hex::encode(group_id.as_slice()))
             .unwrap()
@@ -15404,12 +14771,7 @@ impl LiveCursorFixture {
             app.save_state(&seeded).unwrap();
         }
         let mut client = client_on_app_relay_plane(&app, "alice").await;
-        let group_id = client
-            .create_group("live cursor", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group_id = create_test_group(&mut client, "live cursor", &[]).await;
         let nostr_group_id_hex = app
             .group("alice", &hex::encode(group_id.as_slice()))
             .unwrap()
@@ -15642,12 +15004,7 @@ fn live_ingest_keeps_the_cursor_until_every_subscription_replayed_stored_history
         seeded.last_transport_timestamp = Some(cursor_before);
         app.save_state(&seeded).unwrap();
         let mut client = client_on_app_relay_plane(&app, "alice").await;
-        let group_id = client
-            .create_group("live cursor", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group_id = create_test_group(&mut client, "live cursor", &[]).await;
         let nostr_group_id_hex = app
             .group("alice", &hex::encode(group_id.as_slice()))
             .unwrap()
@@ -16092,13 +15449,9 @@ fn ingest_applies_owner_signed_transitive_448_and_drops_spoof() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn own_relay_echo_requires_known_event_id_not_just_pubkey() {
     let dir = tempfile::tempdir().unwrap();
-    let local_pubkey = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap()
-        .account_id_hex;
-    let app = MarmotApp::with_relay(dir.path(), "wss://receipts.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
+    let (account, _, _app, mut client) =
+        scripted_client(&dir, "alice", &["wss://receipts.example"]).await;
+    let local_pubkey = account.account_id_hex;
     let known_local_delivery = relay_delivery("known", local_pubkey.clone());
     let known_id = hex::encode(known_local_delivery.message.id.as_slice());
     client.remember_seen_event(known_id.clone());
@@ -16326,12 +15679,12 @@ async fn reconnect_drains_deferred_hydration_before_steady_state_serves_groups_b
         let mut client = app_fixture.client(ACCOUNT).await.unwrap();
         for group in 0..GROUP_COUNT {
             group_ids.push(
-                client
-                    .create_group(&format!("reconnect group {group}"), &[donor_id.as_str()])
-                    .await
-                    .unwrap()
-                    .operation
-                    .expect("eligible fixture members"),
+                create_test_group(
+                    &mut client,
+                    &format!("reconnect group {group}"),
+                    &[donor_id.as_str()],
+                )
+                .await,
             );
         }
     }
@@ -16802,12 +16155,8 @@ fn delete_reactions_intent_builds_one_kind_five_with_all_e_tags() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn readding_reaction_within_same_second_mints_distinct_id_and_stays_visible() {
     let dir = tempfile::tempdir().unwrap();
-    let alice = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://reaction-readd.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
+    let (alice, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://reaction-readd.example"]).await;
     let group = client
         .create_group("reaction readd", &[])
         .await
@@ -18110,19 +17459,9 @@ fn sweeping_a_terminal_group_stops_a_held_send_from_claiming_pending() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_drained_disband_sweeps_the_held_send_its_first_pass_never_reached() {
     let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://drained-disband.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("drained disband", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (account, _relay, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://drained-disband.example"]).await;
+    let group_id = create_test_group(&mut client, "drained disband", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
 
     // A send the engine accepted and retained: no published source id, so it
@@ -18197,18 +17536,9 @@ async fn reopening_an_account_replays_a_disband_once_and_then_stays_silent() {
     use cgka_traits::storage::DisbandTombstoneStorage;
 
     let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://announce-once.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("announce once", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (account, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://announce-once.example"]).await;
+    let group_id = create_test_group(&mut client, "announce once", &[]).await;
 
     // The durable terminal guard a settled disband commits. Written directly so
     // the test pins the hydration seam instead of re-driving convergence.
@@ -18298,18 +17628,9 @@ async fn an_open_heals_a_held_send_from_an_already_announced_guard() {
     use cgka_traits::storage::DisbandTombstoneStorage;
 
     let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://announced-guard-heals.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("terminal", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (account, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://announced-guard-heals.example"]).await;
+    let group_id = create_test_group(&mut client, "terminal", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
 
     // A send the engine accepted and retained: no published source id, so it
@@ -18423,19 +17744,9 @@ fn drained_seam_push_token(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_drained_member_departure_removes_that_members_group_push_tokens() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://drained-departure.example")
-        .with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("drained departure", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://drained-departure.example"]).await;
+    let group_id = create_test_group(&mut client, "drained departure", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
 
     let departing = nostr::prelude::Keys::generate().public_key().to_hex();
@@ -18485,18 +17796,9 @@ async fn a_drained_member_departure_removes_that_members_group_push_tokens() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_departure_event_carries_no_leaf_index() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://device-departure.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("device departure", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://device-departure.example"]).await;
+    let group_id = create_test_group(&mut client, "device departure", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     let peer = nostr::prelude::Keys::generate().public_key().to_hex();
     for leaf in [1, 2] {
@@ -18573,19 +17875,9 @@ fn hosts_receive_no_sender_leaf() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_drained_self_departure_and_rejoin_move_stored_self_membership() {
     let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://drained-membership.example")
-        .with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("drained membership", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (account, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://drained-membership.example"]).await;
+    let group_id = create_test_group(&mut client, "drained membership", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     assert_eq!(
         app.stored_group_self_membership("alice", &group_id_hex)
@@ -18650,19 +17942,9 @@ async fn a_drained_self_departure_and_rejoin_move_stored_self_membership() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_peer_member_added_leaves_stored_self_membership_alone() {
     let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app =
-        MarmotApp::with_relay(dir.path(), "wss://peer-added.example").with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("peer added", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (account, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://peer-added.example"]).await;
+    let group_id = create_test_group(&mut client, "peer added", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     let state_change = |change| marmot_session::AccountDeviceEffects {
         events: vec![cgka_traits::engine::GroupEvent::GroupStateChanged {
@@ -18717,19 +17999,9 @@ async fn a_peer_member_added_leaves_stored_self_membership_alone() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_self_departure_marks_transport_routes_dirty() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://routes-dirty.example")
-        .with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("routes dirty", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, _app, mut client) =
+        scripted_client(&dir, "alice", &["wss://routes-dirty.example"]).await;
+    let group_id = create_test_group(&mut client, "routes dirty", &[]).await;
     let departure = |change| cgka_traits::engine::GroupEvent::GroupStateChanged {
         group_id: group_id.clone(),
         epoch: cgka_traits::EpochId(1),
@@ -18782,19 +18054,9 @@ async fn a_self_departure_marks_transport_routes_dirty() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_drained_disband_performs_the_terminal_push_sweep() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://drained-sweep.example")
-        .with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("drained sweep", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://drained-sweep.example"]).await;
+    let group_id = create_test_group(&mut client, "drained sweep", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
 
     app.upsert_push_registration(
@@ -18883,19 +18145,9 @@ async fn a_drained_disband_performs_the_terminal_push_sweep() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_drained_invalidation_event_withdraws_the_timeline_record() {
     let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://drained-invalidation.example")
-        .with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("drained invalidation", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (account, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://drained-invalidation.example"]).await;
+    let group_id = create_test_group(&mut client, "drained invalidation", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     let source_message_id = MessageId::new(vec![0x5c; 32]);
     let source_message_id_hex = hex::encode(source_message_id.as_slice());
@@ -19005,19 +18257,9 @@ async fn a_drained_invalidation_event_withdraws_the_timeline_record() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replaying_a_drained_batch_the_seam_already_applied_is_a_no_op() {
     let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://drained-replay.example")
-        .with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("drained replay", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (account, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://drained-replay.example"]).await;
+    let group_id = create_test_group(&mut client, "drained replay", &[]).await;
     // The replay fixture represents an already terminal canonical copy the
     // account was removed from, so the account is off its roster.
     let storage = app.account_storage("alice").unwrap();
@@ -19105,19 +18347,9 @@ async fn replaying_a_drained_batch_the_seam_already_applied_is_a_no_op() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_drained_state_change_synthesizes_the_system_row_the_live_seam_does() {
     let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://drained-system-rows.example")
-        .with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("drained system rows", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (account, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://drained-system-rows.example"]).await;
+    let group_id = create_test_group(&mut client, "drained system rows", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     let actor = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
 
@@ -19205,19 +18437,9 @@ async fn a_drained_state_change_synthesizes_the_system_row_the_live_seam_does() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retained_event_resend_revives_the_row_its_failed_send_retracted() {
     let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://same-second-resend.example")
-        .with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("same second resend", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (account, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://same-second-resend.example"]).await;
+    let group_id = create_test_group(&mut client, "same second resend", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     let sender = account.account_id_hex.clone();
 
@@ -19413,19 +18635,9 @@ async fn a_drained_batch_leaves_no_live_system_row_for_a_commit_it_supersedes() 
     use superseded_system_row_shapes::{SUPERSEDED, batch, renamed, superseded, system_row};
 
     let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://drained-superseded-rows.example")
-        .with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("drained superseded rows", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (account, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://drained-superseded-rows.example"]).await;
+    let group_id = create_test_group(&mut client, "drained superseded rows", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     let actor = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
 
@@ -19534,19 +18746,9 @@ async fn account_open_repairs_a_branch_selection_announcement_a_crash_lost() {
     use cgka_traits::storage::MessageStorage;
 
     let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://crash-repair.example")
-        .with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("crash repair", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (account, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://crash-repair.example"]).await;
+    let group_id = create_test_group(&mut client, "crash repair", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     let actor = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
 
@@ -19681,19 +18883,9 @@ async fn a_batch_that_flips_its_verdict_projects_the_last_one() {
     };
 
     let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://flipped-verdict-rows.example")
-        .with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("flipped verdict rows", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (account, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://flipped-verdict-rows.example"]).await;
+    let group_id = create_test_group(&mut client, "flipped verdict rows", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     let actor = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
 
@@ -19783,19 +18975,9 @@ async fn a_live_batch_leaves_no_live_system_row_for_a_commit_it_supersedes() {
     use superseded_system_row_shapes::{SUPERSEDED, batch, renamed, superseded, system_row};
 
     let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://live-superseded-rows.example")
-        .with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("live superseded rows", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (account, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://live-superseded-rows.example"]).await;
+    let group_id = create_test_group(&mut client, "live superseded rows", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     let actor = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
 
@@ -20049,6 +19231,57 @@ fn installed_group_routes(client: &AppClient, group_id: &GroupId) -> usize {
         .count()
 }
 
+fn joined_removal_groups(
+    app: &MarmotApp,
+    plane: &MarmotRelayPlane,
+    bob: &AccountSummary,
+    removed_name: &str,
+    kept_name: &str,
+) -> impl std::future::Future<Output = (AppClient, AppClient, GroupId, GroupId)> {
+    crate::client::boxed(move || async move {
+        let (mut alice, mut bob_client) = clients_for_invite(app, plane).await;
+        let members = &[bob.account_id_hex.as_str()];
+        let removed_group = create_test_group(&mut alice, removed_name, members).await;
+        let kept_group = create_test_group(&mut alice, kept_name, members).await;
+        let joined = bob_client.sync().await.unwrap().joined_groups;
+        assert!(
+            joined.contains(&removed_group) && joined.contains(&kept_group),
+            "bob must join both groups before the removal commit"
+        );
+        (alice, bob_client, removed_group, kept_group)
+    })
+}
+
+fn settle_removal(
+    relay: &ScriptedPushRelayClient,
+    bob_client: &mut AppClient,
+    group_id: &GroupId,
+) -> impl std::future::Future<Output = ()> {
+    crate::client::boxed(move || async move {
+        // The native group lane waits for the current REQ's stored-history
+        // boundary before admitting the real locally published removal commit.
+        // It lands in bob's current epoch and buffers for convergence.
+        relay.replies_handled().await;
+        while bob_client.admit_native_turn(None).await.unwrap() {}
+        // The scheduled-convergence path the account worker drives. This is the
+        // field case: the removal was adopted through convergence, not inline.
+        // Adoption cannot freeze until the settlement quiescence window closes, so
+        // poll it the way the runtime's own convergence tests do.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !bob_client.runtime.group_record(group_id).unwrap().removed {
+            bob_client
+                .advance_convergence_after_runtime_sync(group_id)
+                .await
+                .unwrap();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "convergence did not adopt the removal commit within the deadline"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+}
+
 /// A realized voluntary leave must stop routing, exactly as an eviction does.
 ///
 /// The deferred open is the path the field device ran (mdk#1161), and it is
@@ -20062,65 +19295,17 @@ fn installed_group_routes(client: &AppClient, group_id: &GroupId) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deferred_open_never_subscribes_a_departed_groups_route() {
     let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    home.create_account("alice").unwrap();
-    let bob = home.create_account("bob").unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+    let (_home, bob, relay, app) = alice_and_bob(&dir);
     let plane = MarmotRelayPlane::new(None, relay.clone());
 
-    let mut alice = app
-        .client_with_relay_plane("alice", &plane, None)
-        .await
-        .unwrap();
-    let mut bob_client = app
-        .client_with_relay_plane("bob", &plane, None)
-        .await
-        .unwrap();
-    bob_client.sync().await.unwrap();
-    let removed_group = alice
-        .create_group("deferred removal", &[bob.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let kept_group = alice
-        .create_group("deferred keeper", &[bob.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let joined = bob_client.sync().await.unwrap().joined_groups;
-    assert!(
-        joined.contains(&removed_group) && joined.contains(&kept_group),
-        "bob must join both groups before the removal commit"
-    );
+    let (mut alice, mut bob_client, removed_group, kept_group) =
+        joined_removal_groups(&app, &plane, &bob, "deferred removal", "deferred keeper").await;
 
     alice
         .remove_members(&removed_group, &[bob.account_id_hex.as_str()])
         .await
         .unwrap();
-    relay.replies_handled().await;
-    while bob_client.admit_native_turn(None).await.unwrap() {}
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !bob_client
-        .runtime
-        .group_record(&removed_group)
-        .unwrap()
-        .removed
-    {
-        bob_client
-            .advance_convergence_after_runtime_sync(&removed_group)
-            .await
-            .unwrap();
-        assert!(
-            std::time::Instant::now() < deadline,
-            "convergence did not adopt the removal commit within the deadline"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    settle_removal(&relay, &mut bob_client, &removed_group).await;
 
     let subscriptions_before_reopen = group_subscriptions(&relay, &removed_group);
     drop(bob_client);
@@ -20172,39 +19357,11 @@ async fn a_deferred_open_never_subscribes_a_departed_groups_route() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_committed_leave_stops_routing_the_group_across_a_reopen() {
     let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    home.create_account("alice").unwrap();
-    let bob = home.create_account("bob").unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+    let (_home, bob, relay, app) = alice_and_bob(&dir);
     let plane = MarmotRelayPlane::new(None, relay.clone());
 
-    let mut alice = app
-        .client_with_relay_plane("alice", &plane, None)
-        .await
-        .unwrap();
-    let mut bob_client = app
-        .client_with_relay_plane("bob", &plane, None)
-        .await
-        .unwrap();
-    bob_client.sync().await.unwrap();
-    let group_id = alice
-        .create_group("leaving for good", &[bob.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    assert!(
-        bob_client
-            .sync()
-            .await
-            .unwrap()
-            .joined_groups
-            .contains(&group_id),
-        "bob must join before he leaves"
-    );
+    let (mut alice, mut bob_client, group_id) =
+        joined_group(&app, &plane, &bob, "leaving for good").await;
 
     // Bob publishes the SelfRemove proposal; the admin auto-commits it; bob
     // folds that commit through convergence and realizes his own departure.
@@ -20258,39 +19415,10 @@ async fn a_committed_leave_stops_routing_the_group_across_a_reopen() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_leave_request_keeps_its_group_route_across_a_reopen() {
     let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    home.create_account("alice").unwrap();
-    let bob = home.create_account("bob").unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+    let (_home, bob, relay, app) = alice_and_bob(&dir);
     let plane = MarmotRelayPlane::new(None, relay.clone());
 
-    let mut alice = app
-        .client_with_relay_plane("alice", &plane, None)
-        .await
-        .unwrap();
-    let mut bob_client = app
-        .client_with_relay_plane("bob", &plane, None)
-        .await
-        .unwrap();
-    bob_client.sync().await.unwrap();
-    let group_id = alice
-        .create_group("leaving", &[bob.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    assert!(
-        bob_client
-            .sync()
-            .await
-            .unwrap()
-            .joined_groups
-            .contains(&group_id),
-        "bob must join before he asks to leave"
-    );
+    let (_alice, mut bob_client, group_id) = joined_group(&app, &plane, &bob, "leaving").await;
 
     bob_client.leave_group(&group_id).await.unwrap();
     assert_eq!(
@@ -20328,44 +19456,12 @@ async fn a_pending_leave_request_keeps_its_group_route_across_a_reopen() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_admin_removal_clears_the_removed_devices_group_routes() {
     let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    home.create_account("alice").unwrap();
-    let bob = home.create_account("bob").unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+    let (_home, bob, relay, app) = alice_and_bob(&dir);
     // One shared plane so alice's publishes fan out into bob's routes.
     let plane = MarmotRelayPlane::new(None, relay.clone());
 
-    let mut alice = app
-        .client_with_relay_plane("alice", &plane, None)
-        .await
-        .unwrap();
-    let mut bob_client = app
-        .client_with_relay_plane("bob", &plane, None)
-        .await
-        .unwrap();
-    // Register bob's inbox route before the welcomes publish.
-    bob_client.sync().await.unwrap();
-
-    let removed_group = alice
-        .create_group("removal target", &[bob.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let kept_group = alice
-        .create_group("still a member", &[bob.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let joined = bob_client.sync().await.unwrap().joined_groups;
-    assert!(
-        joined.contains(&removed_group) && joined.contains(&kept_group),
-        "bob must join both groups before the removal commit"
-    );
+    let (mut alice, mut bob_client, removed_group, kept_group) =
+        joined_removal_groups(&app, &plane, &bob, "removal target", "still a member").await;
     assert!(
         installed_group_routes(&bob_client, &removed_group) > 0,
         "a joined group must be routed"
@@ -20377,32 +19473,7 @@ async fn an_admin_removal_clears_the_removed_devices_group_routes() {
         .remove_members(&removed_group, &[bob.account_id_hex.as_str()])
         .await
         .unwrap();
-    // The native group lane waits for the current REQ's stored-history
-    // boundary before admitting the real locally published removal commit.
-    // It lands in bob's current epoch and buffers for convergence.
-    relay.replies_handled().await;
-    while bob_client.admit_native_turn(None).await.unwrap() {}
-    // The scheduled-convergence path the account worker drives. This is the
-    // field case: the removal was adopted through convergence, not inline.
-    // Adoption cannot freeze until the settlement quiescence window closes, so
-    // poll it the way the runtime's own convergence tests do.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !bob_client
-        .runtime
-        .group_record(&removed_group)
-        .unwrap()
-        .removed
-    {
-        bob_client
-            .advance_convergence_after_runtime_sync(&removed_group)
-            .await
-            .unwrap();
-        assert!(
-            std::time::Instant::now() < deadline,
-            "convergence did not adopt the removal commit within the deadline"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    settle_removal(&relay, &mut bob_client, &removed_group).await;
 
     assert_eq!(
         installed_group_routes(&bob_client, &removed_group),
@@ -20447,66 +19518,17 @@ async fn an_admin_removal_clears_the_removed_devices_group_routes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_routing_rebuild_after_a_removal_does_not_resubscribe_the_removed_group() {
     let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    home.create_account("alice").unwrap();
-    let bob = home.create_account("bob").unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+    let (_home, bob, relay, app) = alice_and_bob(&dir);
     let plane = MarmotRelayPlane::new(None, relay.clone());
 
-    let mut alice = app
-        .client_with_relay_plane("alice", &plane, None)
-        .await
-        .unwrap();
-    let mut bob_client = app
-        .client_with_relay_plane("bob", &plane, None)
-        .await
-        .unwrap();
-    bob_client.sync().await.unwrap();
-
-    let removed_group = alice
-        .create_group("removal target", &[bob.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let kept_group = alice
-        .create_group("still a member", &[bob.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let joined = bob_client.sync().await.unwrap().joined_groups;
-    assert!(
-        joined.contains(&removed_group) && joined.contains(&kept_group),
-        "bob must join both groups before the removal commit"
-    );
+    let (mut alice, mut bob_client, removed_group, kept_group) =
+        joined_removal_groups(&app, &plane, &bob, "removal target", "still a member").await;
 
     alice
         .remove_members(&removed_group, &[bob.account_id_hex.as_str()])
         .await
         .unwrap();
-    relay.replies_handled().await;
-    while bob_client.admit_native_turn(None).await.unwrap() {}
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !bob_client
-        .runtime
-        .group_record(&removed_group)
-        .unwrap()
-        .removed
-    {
-        bob_client
-            .advance_convergence_after_runtime_sync(&removed_group)
-            .await
-            .unwrap();
-        assert!(
-            std::time::Instant::now() < deadline,
-            "convergence did not adopt the removal commit within the deadline"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    settle_removal(&relay, &mut bob_client, &removed_group).await;
     assert_eq!(
         installed_group_routes(&bob_client, &removed_group),
         0,
@@ -20546,62 +19568,18 @@ async fn a_routing_rebuild_after_a_removal_does_not_resubscribe_the_removed_grou
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removed_device_fails_a_composer_send_before_projecting_a_row() {
     let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    home.create_account("alice").unwrap();
-    let bob = home.create_account("bob").unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+    let (_home, bob, relay, app) = alice_and_bob(&dir);
     let plane = MarmotRelayPlane::new(None, relay.clone());
 
-    let mut alice = app
-        .client_with_relay_plane("alice", &plane, None)
-        .await
-        .unwrap();
-    let mut bob_client = app
-        .client_with_relay_plane("bob", &plane, None)
-        .await
-        .unwrap();
-    bob_client.sync().await.unwrap();
-
-    let group_id = alice
-        .create_group("removal target", &[bob.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (mut alice, mut bob_client, group_id) =
+        joined_group(&app, &plane, &bob, "removal target").await;
     let group_id_hex = hex::encode(group_id.as_slice());
-    assert!(
-        bob_client
-            .sync()
-            .await
-            .unwrap()
-            .joined_groups
-            .contains(&group_id),
-        "bob must join the group before the removal commit"
-    );
 
     alice
         .remove_members(&group_id, &[bob.account_id_hex.as_str()])
         .await
         .unwrap();
-    relay.replies_handled().await;
-    while bob_client.admit_native_turn(None).await.unwrap() {}
-    // The removal lands in the epoch bob still holds, so convergence adopts it
-    // rather than the inline commit-apply path.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !bob_client.runtime.group_record(&group_id).unwrap().removed {
-        bob_client
-            .advance_convergence_after_runtime_sync(&group_id)
-            .await
-            .unwrap();
-        assert!(
-            std::time::Instant::now() < deadline,
-            "convergence did not adopt the removal commit within the deadline"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    settle_removal(&relay, &mut bob_client, &group_id).await;
 
     let mut optimistic_projection_count = 0usize;
     let error = bob_client
@@ -20639,19 +19617,9 @@ async fn a_removed_device_fails_a_composer_send_before_projecting_a_row() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_delete_compensation_preserves_primary_error_and_attempts_route_restore() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("compensation", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, relay, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "compensation", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     let routes_before = client.routing.snapshot().group_routes;
 
@@ -20709,18 +19677,8 @@ async fn local_delete_compensation_preserves_primary_error_and_attempts_route_re
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_delete_restart_preserves_rotated_route_relay_pairs_for_resurrection() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://old.example").with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("rotated local delete", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, app, mut client) = scripted_client(&dir, "alice", &["wss://old.example"]).await;
+    let group_id = create_test_group(&mut client, "rotated local delete", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     let old_route = app
         .group("alice", &group_id_hex)
@@ -20886,19 +19844,9 @@ async fn local_delete_batch_suppresses_historical_chat_in_both_event_orders() {
     for (fresh_first, fresh_thread) in [(false, false), (true, false), (false, true), (true, true)]
     {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app =
-            MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
-        let mut client = app.client("alice").await.unwrap();
-        let group_id = client
-            .create_group("batch frontier", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (_, _, app, mut client) =
+            scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+        let group_id = create_test_group(&mut client, "batch frontier", &[]).await;
         let group_id_hex = hex::encode(group_id.as_slice());
         let sender_hex = app.account_home().account("alice").unwrap().account_id_hex;
         let sender = MemberId::new(hex::decode(&sender_hex).unwrap());
@@ -21013,19 +19961,8 @@ async fn account_open_recovers_first_fresh_chat_after_protocol_projection_crash(
     use cgka_traits::storage::MessageStorage;
 
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app =
-        MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("crash recovery", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, app, mut client) = scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "crash recovery", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     let sender_hex = app.account_home().account("alice").unwrap().account_id_hex;
     let sender = MemberId::new(hex::decode(&sender_hex).unwrap());
@@ -21108,19 +20045,8 @@ async fn recreate_after_local_delete(
     use cgka_traits::storage::{GroupStorage as _, MessageStorage};
 
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app =
-        MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("recreated invitation", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, app, mut client) = scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "recreated invitation", &[]).await;
     drop(client);
     let group_id_hex = hex::encode(group_id.as_slice());
     let mut state = app.load_state("alice").unwrap();
@@ -21245,19 +20171,8 @@ async fn local_delete_recreation_keeps_an_accepted_invitation_and_its_inviter() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_delete_recreation_by_a_new_welcome_keeps_that_welcome() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app =
-        MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("re-invited", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, app, mut client) = scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "re-invited", &[]).await;
     let mut row = client.state_group_record(&group_id).unwrap();
     row.pending_confirmation = true;
     row.welcomer_account_id_hex = Some("bb".repeat(32));
@@ -21298,19 +20213,8 @@ async fn account_open_keeps_first_fresh_chat_pending_when_group_projection_is_un
     use cgka_traits::storage::MessageStorage;
 
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app =
-        MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("crash recovery", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, app, mut client) = scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "crash recovery", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     let sender_hex = app.account_home().account("alice").unwrap().account_id_hex;
     let sender = MemberId::new(hex::decode(&sender_hex).unwrap());
@@ -21441,12 +20345,7 @@ async fn an_escalation_recorded_before_a_failing_sync_is_reported_by_the_next_sy
     app.set_audit_log_settings(AuditLogSettings { enabled: true })
         .unwrap();
     let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("escalation redelivery", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_test_group(&mut client, "escalation redelivery", &[]).await;
 
     let escalated = client
         .sync()
@@ -21566,12 +20465,7 @@ async fn a_resource_refusal_for_a_terminal_group_arms_no_recovery() {
     app.set_audit_log_settings(AuditLogSettings { enabled: true })
         .unwrap();
     let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("terminal refusal", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_test_group(&mut client, "terminal refusal", &[]).await;
     // Disbanded rather than removed: the sweep gate already stops the removed
     // copy, so this is the shape that actually reaches the arm site.
     make_group_terminal(&client, &group_id, true);
@@ -21629,6 +20523,28 @@ fn audit_rows_of_kind(app: &MarmotApp, kind: &str) -> usize {
         .count()
 }
 
+fn recovery_arm_fixture(
+    root: &std::path::Path,
+    relay_url: &str,
+    group_name: &str,
+) -> impl Future<Output = (MarmotApp, AppClient, GroupId)> {
+    crate::client::boxed(|| async move {
+        AccountHome::open(root).create_account("alice").unwrap();
+        let app = MarmotApp::with_relay(root, relay_url)
+            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        app.set_audit_log_settings(AuditLogSettings { enabled: true })
+            .unwrap();
+        let mut client = app.client("alice").await.unwrap();
+        let group_id = client
+            .create_group(group_name, &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        (app, client, group_id)
+    })
+}
+
 /// A resource refusal carried by a drained-effects pass must arm epoch-gap
 /// recovery even when that same pass's publish check fails it.
 ///
@@ -21641,45 +20557,11 @@ fn audit_rows_of_kind(app: &MarmotApp, kind: &str) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publish_failure_in_the_session_event_drain_still_arms_recovery() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://drain-arm.example")
-        .with_test_relay_client(relay.clone());
-    app.set_audit_log_settings(AuditLogSettings { enabled: true })
-        .unwrap();
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("drain arm ordering", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, mut client, group_id) =
+        recovery_arm_fixture(dir.path(), "wss://drain-arm.example", "drain arm ordering").await;
     assert_eq!(audit_rows_of_kind(&app, "epoch_stall_backfill_armed"), 0);
 
-    // One drained batch that carries both a resource refusal for the live group
-    // and a hard publish failure (its pending commit rolled back).
-    let mut effects = marmot_session::AccountDeviceEffects::default();
-    effects.events.push(
-        cgka_traits::engine::GroupEvent::TransportObjectResourceRefused {
-            group_id: group_id.clone(),
-            message_id: cgka_traits::MessageId::new(vec![0xab; 32]),
-            resource: cgka_traits::ingest::InboundResourceLimit::TransportDeferredCapacity,
-        },
-    );
-    effects.failures.push(marmot_session::PublishFailure {
-        oversized: None,
-        no_usable_relay: false,
-        message_id: cgka_traits::MessageId::new(vec![0xab; 32]),
-        reason: "injected publish failure".to_owned(),
-    });
-    effects
-        .pending
-        .push(marmot_session::PendingResolution::RolledBack {
-            pending: cgka_traits::engine_state::PendingStateRef::new(7),
-        });
-
+    let effects = a_refusal_riding_a_rolled_back_publish(&group_id);
     let result = client.observe_drained_session_events(&effects).await;
 
     assert!(
@@ -21736,21 +20618,12 @@ fn a_refusal_riding_a_rolled_back_publish(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publish_failure_after_scheduled_convergence_still_arms_recovery() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://advance-arm.example")
-        .with_test_relay_client(relay.clone());
-    app.set_audit_log_settings(AuditLogSettings { enabled: true })
-        .unwrap();
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("advance arm ordering", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, mut client, group_id) = recovery_arm_fixture(
+        dir.path(),
+        "wss://advance-arm.example",
+        "advance arm ordering",
+    )
+    .await;
     assert_eq!(audit_rows_of_kind(&app, "epoch_stall_backfill_armed"), 0);
 
     let effects = a_refusal_riding_a_rolled_back_publish(&group_id);
@@ -21780,18 +20653,9 @@ async fn a_publish_failure_after_scheduled_convergence_still_arms_recovery() {
 async fn invite_recovery_failure_preserves_committed_effects_and_results() {
     for (maintenance, failed_publish) in [(true, false), (false, false), (false, true)] {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://recovery-failure.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = app.client("alice").await.unwrap();
-        let group_id = client
-            .create_group("committed effects", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (_, _, app, mut client) =
+            scripted_client(&dir, "alice", &["wss://recovery-failure.example"]).await;
+        let group_id = create_test_group(&mut client, "committed effects", &[]).await;
         let epoch = client.runtime.group_record(&group_id).unwrap().epoch;
         client.pending_group_projection_updates.clear();
         let mut effects = a_refusal_riding_a_rolled_back_publish(&group_id);
@@ -21917,12 +20781,7 @@ async fn assert_mixed_publish_batch_finalizes_successful_message(
         runtime
     };
     let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("mixed publish", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_test_group(&mut client, "mixed publish", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     let app_event_id = "successful-app-message";
     let failed_app_event_id = "failed-app-message";
@@ -22210,12 +21069,7 @@ async fn published_message_acknowledgement_failure_retries_cleanup_without_repub
     )
     .with_test_relay_client(relay.clone());
     let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("acknowledgement failure", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_test_group(&mut client, "acknowledgement failure", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     let publish_attempts_before = relay.attempted_event_ids().len();
 
@@ -22292,19 +21146,9 @@ async fn accepted_projection_retries() {
          BEGIN SELECT RAISE(ABORT, 'injected chat-list refresh failure'); END;",
     ] {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app = MarmotApp::with_relay(dir.path(), "wss://projection-failure.example")
-            .with_test_relay_client(relay.clone());
-        let mut client = app.client("alice").await.unwrap();
-        let group_id = client
-            .create_group("projection failure", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (_, relay, app, mut client) =
+            scripted_client(&dir, "alice", &["wss://projection-failure.example"]).await;
+        let group_id = create_test_group(&mut client, "projection failure", &[]).await;
         let path = app.account_storage_path("alice");
         let keys = app.account_home().load_signing_keys("alice").unwrap();
         let key = app
@@ -22395,21 +21239,8 @@ async fn accepted_projection_retries() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publish_failure_during_a_convergence_retry_still_arms_recovery() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://retry-arm.example")
-        .with_test_relay_client(relay.clone());
-    app.set_audit_log_settings(AuditLogSettings { enabled: true })
-        .unwrap();
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("retry arm ordering", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, mut client, group_id) =
+        recovery_arm_fixture(dir.path(), "wss://retry-arm.example", "retry arm ordering").await;
     assert_eq!(audit_rows_of_kind(&app, "epoch_stall_backfill_armed"), 0);
 
     let effects = a_refusal_riding_a_rolled_back_publish(&group_id);
@@ -22473,21 +21304,8 @@ fn a_refusal_riding_a_confirmed_but_partial_publish(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publish_failure_on_the_send_path_still_arms_recovery() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://send-arm.example")
-        .with_test_relay_client(relay.clone());
-    app.set_audit_log_settings(AuditLogSettings { enabled: true })
-        .unwrap();
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("send arm ordering", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, mut client, group_id) =
+        recovery_arm_fixture(dir.path(), "wss://send-arm.example", "send arm ordering").await;
     assert_eq!(audit_rows_of_kind(&app, "epoch_stall_backfill_armed"), 0);
 
     let effects = a_refusal_riding_a_rolled_back_publish(&group_id);
@@ -22516,21 +21334,12 @@ async fn a_publish_failure_on_the_send_path_still_arms_recovery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_confirmed_but_partial_send_publish_still_passes_the_arming_gate() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://send-soft-arm.example")
-        .with_test_relay_client(relay.clone());
-    app.set_audit_log_settings(AuditLogSettings { enabled: true })
-        .unwrap();
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("send soft arm ordering", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, mut client, group_id) = recovery_arm_fixture(
+        dir.path(),
+        "wss://send-soft-arm.example",
+        "send soft arm ordering",
+    )
+    .await;
 
     let effects = a_refusal_riding_a_confirmed_but_partial_publish(&group_id);
     let result = client
@@ -22559,18 +21368,9 @@ async fn a_confirmed_but_partial_send_publish_still_passes_the_arming_gate() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_send_is_not_failed_by_an_unrelated_failure_in_its_batch() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://queued-send-gate.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("queued send gate", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, _app, mut client) =
+        scripted_client(&dir, "alice", &["wss://queued-send-gate.example"]).await;
+    let group_id = create_test_group(&mut client, "queued send gate", &[]).await;
     let queued_for = |group_id: &cgka_traits::GroupId| marmot_session::QueuedIntentRef {
         group_id: group_id.clone(),
         intent_id: cgka_traits::MessageId::new(vec![0x22; 32]),
@@ -22624,18 +21424,9 @@ async fn discarding_a_failed_send_waits_for_the_groups_sends_then_drops_it() {
     use cgka_traits::storage::{OutboundIntentStorage, QueuedOutboundIntent};
 
     let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://discard-failed-send.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("discard", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (account, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://discard-failed-send.example"]).await;
+    let group_id = create_test_group(&mut client, "discard", &[]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     let failed = "44".repeat(32);
     app.record_account_app_event(
@@ -22743,12 +21534,8 @@ async fn discarding_a_failed_send_waits_for_the_groups_sends_then_drops_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relay_accepted_send_revives_its_local_publish_failure() {
     let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://revive-accepted-send.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
+    let (account, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://revive-accepted-send.example"]).await;
     let created_at = unix_now_seconds();
     let poll = |app_event_id: &str, group_id: &cgka_traits::GroupId| AppMessageProjection {
         authority: None,
@@ -22806,12 +21593,7 @@ async fn a_relay_accepted_send_revives_its_local_publish_failure() {
         assert!(row.poll.is_none(), "a retracted poll has no projection");
     };
 
-    let live = client
-        .create_group("revive live", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let live = create_test_group(&mut client, "revive live", &[]).await;
     let live_event = "11".repeat(32);
     retracted(&live_event, &live);
     client
@@ -22832,12 +21614,7 @@ async fn a_relay_accepted_send_revives_its_local_publish_failure() {
     );
     assert!(row.poll.is_some(), "the revived poll projects again");
 
-    let terminal = client
-        .create_group("revive terminal", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let terminal = create_test_group(&mut client, "revive terminal", &[]).await;
     let terminal_event = "22".repeat(32);
     retracted(&terminal_event, &terminal);
     make_group_terminal(&client, &terminal, false);
@@ -22903,19 +21680,9 @@ async fn a_relay_accepted_send_revives_its_local_publish_failure() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_arming_publish_gate_classifies_exactly_as_the_bare_publish_check() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://gate-parity.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("gate parity", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _relay, _app, mut client) =
+        scripted_client(&dir, "alice", &["wss://gate-parity.example"]).await;
+    let group_id = create_test_group(&mut client, "gate parity", &[]).await;
 
     let clean = marmot_session::AccountDeviceEffects::default();
     let mut failure_without_pending = marmot_session::AccountDeviceEffects::default();
@@ -23013,19 +21780,9 @@ fn a_convergence_reorg(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_convergence_reorg_ends_the_unrecovered_arm_run() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://convergence-reorg.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("convergence reorg", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _relay, _app, mut client) =
+        scripted_client(&dir, "alice", &["wss://convergence-reorg.example"]).await;
+    let group_id = create_test_group(&mut client, "convergence reorg", &[]).await;
 
     // Two arms of one run, at two epochs the device armed at.
     assert_eq!(
@@ -23089,19 +21846,9 @@ async fn a_convergence_reorg_ends_the_unrecovered_arm_run() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_maintenance_tick_reports_its_own_epoch_passage_to_the_stall_detector() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://maintenance-passage.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("maintenance passage", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _relay, _app, mut client) =
+        scripted_client(&dir, "alice", &["wss://maintenance-passage.example"]).await;
+    let group_id = create_test_group(&mut client, "maintenance passage", &[]).await;
 
     // The group is stuck and arms once, at epoch 10.
     assert_eq!(
@@ -23178,19 +21925,9 @@ async fn a_maintenance_tick_reports_its_own_epoch_passage_to_the_stall_detector(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_confirmed_local_publish_reports_its_epoch_passage_through_the_publish_gate() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://own-publish-passage.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("own publish passage", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _relay, _app, mut client) =
+        scripted_client(&dir, "alice", &["wss://own-publish-passage.example"]).await;
+    let group_id = create_test_group(&mut client, "own publish passage", &[]).await;
 
     // The group is stuck and arms once, at epoch 10.
     assert_eq!(
@@ -23261,20 +21998,10 @@ async fn a_confirmed_local_publish_reports_its_epoch_passage_through_the_publish
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_escalation_recorded_during_a_received_delivery_rides_that_seam() {
     let dir = tempfile::tempdir().unwrap();
-    let account_id_hex = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap()
-        .account_id_hex;
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://ingest-seam.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("ingest seam", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (account, _relay, _app, mut client) =
+        scripted_client(&dir, "alice", &["wss://ingest-seam.example"]).await;
+    let account_id_hex = account.account_id_hex;
+    let group_id = create_test_group(&mut client, "ingest seam", &[]).await;
 
     client.apply_backfill_decision(
         &group_id,
@@ -23340,42 +22067,13 @@ enum FailedDeliveryRecovery {
 #[cfg(feature = "test-policy-overrides")]
 async fn assert_failed_cursor_pin(recovery: FailedDeliveryRecovery) {
     let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    home.create_account("alice").unwrap();
-    let bob = home.create_account("bob").unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+    let (_home, bob, relay, app) = alice_and_bob(&dir);
     // One shared plane for both clients, so a publish fans out locally into
     // the other account's registered routes (`deliver_local_publish`).
     let plane = MarmotRelayPlane::new(Some(Duration::from_secs(30)), relay.clone());
 
-    let mut alice = app
-        .client_with_relay_plane("alice", &plane, None)
-        .await
-        .unwrap();
-    let mut bob_client = app
-        .client_with_relay_plane("bob", &plane, None)
-        .await
-        .unwrap();
-    // Register bob's inbox route before the welcome publishes.
-    bob_client.sync().await.unwrap();
-    let group_id = alice
-        .create_group("retryable failed ingest", &[bob.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    assert!(
-        bob_client
-            .sync()
-            .await
-            .unwrap()
-            .joined_groups
-            .contains(&group_id),
-        "bob must join before the failing application message",
-    );
+    let (mut alice, mut bob_client, group_id) =
+        joined_group(&app, &plane, &bob, "retryable failed ingest").await;
     relay.replies_handled().await;
     while bob_client.admit_native_turn(None).await.unwrap() {}
     bob_client.take_pending_projection_updates();
@@ -23650,12 +22348,7 @@ pub(crate) async fn undecryptable_probe_route(
         MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay.clone(), true);
 
     let mut client = client_on_app_relay_plane(&app, "alice").await;
-    let group_id = client
-        .create_group("undecryptable retention cap", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_test_group(&mut client, "undecryptable retention cap", &[]).await;
     let nostr_group_id_hex = app
         .group("alice", &hex::encode(group_id.as_slice()))
         .unwrap()
@@ -23928,12 +22621,7 @@ fn a_transport_deferred_delivery_is_still_marked_seen() {
             true,
         );
         let mut client = client_on_app_relay_plane(&app, "alice").await;
-        let group_id = client
-            .create_group("deferred fence", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group_id = create_test_group(&mut client, "deferred fence", &[]).await;
         let route = UndecryptableProbeRoute {
             account_id_hex,
             nostr_group_id_hex: app
@@ -24688,19 +23376,9 @@ fn a_retained_send_reports_accepted_pending_rather_than_an_empty_publish() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_send_that_reaches_the_transport_reports_published() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://accept-disposition.example")
-        .with_test_relay_client(relay.clone());
-    let mut setup_client = app.client("alice").await.unwrap();
-    let group_id = setup_client
-        .create_group("accept disposition", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _relay, app, mut setup_client) =
+        scripted_client(&dir, "alice", &["wss://accept-disposition.example"]).await;
+    let group_id = create_test_group(&mut setup_client, "accept disposition", &[]).await;
     drop(setup_client);
 
     let runtime = MarmotAppRuntime::new(app.clone());
@@ -24722,19 +23400,9 @@ async fn a_send_that_reaches_the_transport_reports_published() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unavailable_send_retries_the_exact_event_after_transport_recovers() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("sender")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://send-recovery.example")
-        .with_test_relay_client(relay.clone());
-    let mut setup_client = app.client("sender").await.unwrap();
-    let group_id = setup_client
-        .create_group("send recovery", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, relay, app, mut setup_client) =
+        scripted_client(&dir, "sender", &["wss://send-recovery.example"]).await;
+    let group_id = create_test_group(&mut setup_client, "send recovery", &[]).await;
     drop(setup_client);
 
     let runtime = MarmotAppRuntime::new(app.clone());
@@ -24834,19 +23502,9 @@ async fn unavailable_send_retries_the_exact_event_after_transport_recovers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connectivity_restored_wakes_a_retained_send_before_the_retry_timer() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("sender")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://send-recovery-wake.example")
-        .with_test_relay_client(relay.clone());
-    let mut setup_client = app.client("sender").await.unwrap();
-    let group_id = setup_client
-        .create_group("send recovery wake", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, relay, app, mut setup_client) =
+        scripted_client(&dir, "sender", &["wss://send-recovery-wake.example"]).await;
+    let group_id = create_test_group(&mut setup_client, "send recovery wake", &[]).await;
     drop(setup_client);
 
     let runtime = MarmotAppRuntime::new(app.clone());
@@ -24924,19 +23582,9 @@ async fn consumer_exit_automatically_reactivates_and_retries_the_retained_send()
 
 async fn retained_send_recovers_after_reconnect(host_wake: bool) {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("sender")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://reconnect-send-recovery.example")
-        .with_test_relay_client(relay.clone());
-    let mut setup_client = app.client("sender").await.unwrap();
-    let group_id = setup_client
-        .create_group("reconnect send recovery", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, relay, app, mut setup_client) =
+        scripted_client(&dir, "sender", &["wss://reconnect-send-recovery.example"]).await;
+    let group_id = create_test_group(&mut setup_client, "reconnect send recovery", &[]).await;
     drop(setup_client);
 
     let runtime = MarmotAppRuntime::new(app.clone());
@@ -25042,19 +23690,9 @@ async fn retained_send_recovers_after_reconnect(host_wake: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn eventless_drain_projects_every_retained_send_it_publishes() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("sender")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://eventless-drain.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("sender").await.unwrap();
-    let group_id = client
-        .create_group("eventless drain", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, relay, app, mut client) =
+        scripted_client(&dir, "sender", &["wss://eventless-drain.example"]).await;
+    let group_id = create_test_group(&mut client, "eventless drain", &[]).await;
     relay.fail_publishes_as_unavailable();
 
     for plaintext in ["first eventless retained", "second eventless retained"] {
@@ -25134,19 +23772,9 @@ async fn eventless_drain_projects_every_retained_send_it_publishes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_unavailable_sends_retry_once_in_order_after_transport_recovers() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("sender")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://ordered-recovery.example")
-        .with_test_relay_client(relay.clone());
-    let mut setup_client = app.client("sender").await.unwrap();
-    let group_id = setup_client
-        .create_group("ordered recovery", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, relay, app, mut setup_client) =
+        scripted_client(&dir, "sender", &["wss://ordered-recovery.example"]).await;
+    let group_id = create_test_group(&mut setup_client, "ordered recovery", &[]).await;
     drop(setup_client);
 
     let runtime = MarmotAppRuntime::new(app.clone());
@@ -25311,29 +23939,10 @@ struct UnresolvedInvite {
 
 async fn unresolved_invite() -> UnresolvedInvite {
     let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    home.create_account("alice").unwrap();
-    let bob = home.create_account("bob").unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+    let (_home, bob, relay, app) = alice_and_bob(&dir);
     let plane = MarmotRelayPlane::new(None, relay.clone());
-    let mut alice = app
-        .client_with_relay_plane("alice", &plane, None)
-        .await
-        .unwrap();
-    let mut bob_client = app
-        .client_with_relay_plane("bob", &plane, None)
-        .await
-        .unwrap();
-    bob_client.sync().await.unwrap();
-    let group = alice
-        .create_group("unresolved invite", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (mut alice, bob_client) = clients_for_invite(&app, &plane).await;
+    let group = create_test_group(&mut alice, "unresolved invite", &[]).await;
     let attempted_before = relay.attempted_events().len();
     relay.fail_publishes_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE);
     UnresolvedInvite {
@@ -25515,20 +24124,9 @@ async fn retained_invite_leaves_no_welcome_for_a_later_create_to_send() {
 fn encrypted_media_warm_skips_authoritative_rechecks_at_an_unchanged_epoch() {
     run_composed_app_runtime_test("encrypted-media-warm-epoch-skip", || async {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-
-        let mut client = app.client("alice").await.unwrap();
-        let group_id = client
-            .create_group("warm pass", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (_, _relay, _app, mut client) =
+            scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+        let group_id = create_test_group(&mut client, "warm pass", &[]).await;
         let group_id_hex = hex::encode(group_id.as_slice());
         assert_eq!(client.state.groups.len(), 1);
         assert!(client.state.groups[0].encrypted_media.required);
@@ -25665,29 +24263,8 @@ async fn check_received_media_source_epoch_secret(carried_secret: bool) {
     .with_test_relay_client(relay.clone());
     remember_test_member_inbox(&app, &bob_account.account_id_hex, "wss://relay.example");
     let plane = MarmotRelayPlane::new(None, relay.clone());
-    let mut alice = app
-        .client_with_relay_plane("alice", &plane, None)
-        .await
-        .unwrap();
-    let mut client = app
-        .client_with_relay_plane("bob", &plane, None)
-        .await
-        .unwrap();
-    client.sync().await.unwrap();
-    let group_id = alice
-        .create_group("left epoch media", &[&bob_account.account_id_hex])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    assert!(
-        client
-            .sync()
-            .await
-            .unwrap()
-            .joined_groups
-            .contains(&group_id)
-    );
+    let (mut alice, mut client, group_id) =
+        joined_group(&app, &plane, &bob_account, "left epoch media").await;
     client.accept_group_invite(&group_id).unwrap();
     let group_id_hex = hex::encode(group_id.as_slice());
     let storage = app.account_storage("bob").unwrap().app_storage();
@@ -25906,20 +24483,9 @@ async fn check_received_media_source_epoch_secret(carried_secret: bool) {
 fn idle_sync_skips_the_checkpoint_route_recomputation() {
     run_composed_app_runtime_test("idle-sync-checkpoint-skip", || async {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-
-        let mut client = app.client("alice").await.unwrap();
-        client
-            .create_group("idle sync", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (_, _relay, _app, mut client) =
+            scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+        create_test_group(&mut client, "idle sync", &[]).await;
 
         // Settle startup/replay traffic, then reset the counter: syncs below
         // drain an empty channel, so nothing can have changed routing.
@@ -25940,20 +24506,9 @@ fn idle_sync_skips_the_checkpoint_route_recomputation() {
 fn member_ids_page_reads_admins_from_the_durable_group_projection() {
     run_composed_app_runtime_test("member-ids-page-durable-admins", || async {
         let dir = tempfile::tempdir().unwrap();
-        let alice = AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-
-        let mut client = app.client("alice").await.unwrap();
-        let group_id = client
-            .create_group("durable admins", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (alice, _relay, _app, mut client) =
+            scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+        let group_id = create_test_group(&mut client, "durable admins", &[]).await;
         assert_eq!(
             client.admin_policy_for_group(&group_id).admins,
             vec![alice.account_id_hex.clone()],
@@ -26191,12 +24746,7 @@ async fn direct_miss_skips_unhydrated() {
         .with_test_relay_client(relay.clone());
     let unrelated = {
         let mut client = app.client("alice").await.unwrap();
-        client
-            .create_group("unrelated", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members")
+        create_test_group(&mut client, "unrelated", &[]).await
     };
     let missing = {
         let failing = MarmotApp::with_relay_and_config(
@@ -26207,18 +24757,8 @@ async fn direct_miss_skips_unhydrated() {
         .with_test_relay_client(relay.clone());
         let mut client = failing.client("alice").await.unwrap();
         [
-            client
-                .create_group("unprojected", &[])
-                .await
-                .unwrap()
-                .operation
-                .expect("eligible fixture members"),
-            client
-                .create_group("", &[])
-                .await
-                .unwrap()
-                .operation
-                .expect("eligible fixture members"),
+            create_test_group(&mut client, "unprojected", &[]).await,
+            create_test_group(&mut client, "", &[]).await,
         ]
     };
     assert_eq!(app.groups("alice").unwrap().len(), 1);
@@ -26311,14 +24851,7 @@ async fn every_direct_candidate_class_answers_without_waiting_body() {
         let mut created = Vec::new();
         for _ in 0..6 {
             bob.publish_key_package().await.unwrap();
-            created.push(
-                alice
-                    .create_group("", &[bob_id.as_str()])
-                    .await
-                    .unwrap()
-                    .operation
-                    .expect("eligible fixture members"),
-            );
+            created.push(create_test_group(&mut alice, "", &[bob_id.as_str()]).await);
         }
         created.try_into().unwrap()
     };
@@ -26429,10 +24962,9 @@ async fn every_direct_candidate_class_answers_without_waiting_body() {
 }
 
 #[cfg(feature = "test-policy-overrides")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn direct_retry_blocks_quarantine() {
-    use cgka_traits::storage::GroupStorage;
-    let dir = tempfile::tempdir().unwrap();
+fn unprojected_direct_app(
+    dir: &tempfile::TempDir,
+) -> (AccountSummary, Arc<ScriptedPushRelayClient>, MarmotApp) {
     let home = AccountHome::open(dir.path());
     home.create_account("alice").unwrap();
     let bob = home.create_account("bob").unwrap();
@@ -26444,10 +24976,17 @@ async fn direct_retry_blocks_quarantine() {
     )
     .with_test_relay_client(relay.clone());
     remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+    (bob, relay, app)
+}
+
+#[cfg(feature = "test-policy-overrides")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_retry_blocks_quarantine() {
+    use cgka_traits::storage::GroupStorage;
+    let dir = tempfile::tempdir().unwrap();
+    let (bob, relay, app) = unprojected_direct_app(&dir);
     let group_id = {
-        let mut peer = app.client("bob").await.unwrap();
-        peer.publish_key_package().await.unwrap();
-        let mut alice = app.client("alice").await.unwrap();
+        let (_bob, mut alice) = clients_with_bob_key_package(&app).await;
         alice
             .create_group_with_options(
                 "",
@@ -26521,27 +25060,10 @@ async fn direct_retry_blocks_quarantine() {
 async fn direct_retry_skips_removed() {
     use cgka_traits::storage::GroupStorage;
     let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    home.create_account("alice").unwrap();
-    let bob = home.create_account("bob").unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.example",
-        MarmotAppConfig::white_noise().with_dev_fail_create_local_projection(true),
-    )
-    .with_test_relay_client(relay.clone());
-    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+    let (bob, relay, app) = unprojected_direct_app(&dir);
     let group_id = {
-        let mut peer = app.client("bob").await.unwrap();
-        peer.publish_key_package().await.unwrap();
-        let mut alice = app.client("alice").await.unwrap();
-        alice
-            .create_group("", &[&bob.account_id_hex])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members")
+        let (_bob, mut alice) = clients_with_bob_key_package(&app).await;
+        create_test_group(&mut alice, "", &[&bob.account_id_hex]).await
     };
     let storage = app.account_storage("alice").unwrap();
     let mut removed = storage.get_group(&group_id).unwrap();
@@ -26606,15 +25128,8 @@ async fn reconcile_repairs_stale_three_member_count_on_two_member_direct_body() 
     remember_test_member_inbox(&app, &bob_id, "wss://relay.example");
     let group_id_hex;
     {
-        let mut bob = app.client("bob").await.unwrap();
-        bob.publish_key_package().await.unwrap();
-        let mut alice = app.client("alice").await.unwrap();
-        let group_id = alice
-            .create_group("", &[bob_id.as_str()])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (_bob, mut alice) = clients_with_bob_key_package(&app).await;
+        let group_id = create_test_group(&mut alice, "", &[bob_id.as_str()]).await;
         group_id_hex = hex::encode(group_id.as_slice());
     }
 
@@ -26678,12 +25193,8 @@ async fn reconcile_repairs_stale_two_member_count_on_three_member_group_body() {
         let mut carol = app.client("carol").await.unwrap();
         carol.publish_key_package().await.unwrap();
         let mut alice = app.client("alice").await.unwrap();
-        let group_id = alice
-            .create_group("", &[bob_id.as_str(), carol_id.as_str()])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group_id =
+            create_test_group(&mut alice, "", &[bob_id.as_str(), carol_id.as_str()]).await;
         group_id_hex = hex::encode(group_id.as_slice());
     }
 
@@ -27118,15 +25629,12 @@ async fn assert_peer_leave_behind_fanout(remove_observer: bool) {
         .unwrap();
     alice.sync().await.unwrap();
     bob_client.sync().await.unwrap();
-    let group_id = carol
-        .create_group(
-            "leave behind backoff",
-            &[&alice_account.account_id_hex, &bob.account_id_hex],
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_test_group(
+        &mut carol,
+        "leave behind backoff",
+        &[&alice_account.account_id_hex, &bob.account_id_hex],
+    )
+    .await;
     assert!(
         bob_client
             .sync()
@@ -27324,18 +25832,8 @@ fn plant_parked_convergence_pass(app: &MarmotApp, group_id: &cgka_traits::GroupI
 async fn a_parked_convergence_pass_owes_hosts_one_notice_per_change() {
     use cgka_traits::storage::ConvergencePassStorage;
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("parked", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, app, mut client) = scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "parked", &[]).await;
     let epoch = client.group_mls_state(&group_id).unwrap().epoch;
     assert!(client.take_convergence_park_notices().is_empty());
     plant_parked_convergence_pass(&app, &group_id, epoch);
@@ -27386,18 +25884,8 @@ async fn a_parked_convergence_pass_owes_hosts_one_notice_per_change() {
 async fn an_explicit_convergence_retry_whose_advance_fails_still_wakes_the_group() {
     use cgka_traits::storage::ConvergencePassStorage;
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("parked", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, app, mut client) = scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "parked", &[]).await;
     let epoch = client.group_mls_state(&group_id).unwrap().epoch;
     plant_parked_convergence_pass(&app, &group_id, epoch);
     client.take_pending_convergence_groups();
@@ -27427,18 +25915,8 @@ async fn an_explicit_convergence_retry_whose_advance_fails_still_wakes_the_group
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn voluntary_left_classification_survives_reopen_but_resets_on_rejoin() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("departure attribution", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, app, mut client) = scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "departure attribution", &[]).await;
     let group_hex = hex::encode(group_id.as_slice());
     app.set_group_self_membership("alice", &group_hex, SelfMembership::Left)
         .unwrap();
@@ -27502,15 +25980,12 @@ async fn due_peer_leave_does_not_shorten_a_collecting_convergence_pass() {
         .unwrap();
     bob_client.sync().await.unwrap();
     carol_client.sync().await.unwrap();
-    let group_id = alice
-        .create_group(
-            "leave during collection",
-            &[&bob.account_id_hex, &carol.account_id_hex],
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_test_group(
+        &mut alice,
+        "leave during collection",
+        &[&bob.account_id_hex, &carol.account_id_hex],
+    )
+    .await;
     assert!(
         bob_client
             .sync()
@@ -27569,18 +26044,8 @@ async fn due_peer_leave_does_not_shorten_a_collecting_convergence_pass() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn diagnostics_maintenance_reuses_failed_obligation_levels_across_ticks() {
     let root = tempfile::tempdir().unwrap();
-    AccountHome::open(root.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(root.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("maintenance", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, _app, mut client) = scripted_client(&root, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "maintenance", &[]).await;
     client
         .runtime
         .schedule_manual_self_update(&group_id)
@@ -27616,13 +26081,7 @@ fn presentation_worker_refreshes_without_screen_subscribers_and_recovers_notific
  {
     run_composed_app_runtime_test("presentation-worker-recovery", || async {
         let dir = tempfile::tempdir().unwrap();
-        let home = AccountHome::open(dir.path());
-        home.create_account("alice").unwrap();
-        let bob = home.create_account("bob").unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-        remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+        let (home, bob, _relay, app) = alice_and_bob(&dir);
         let runtime = MarmotAppRuntime::new(app.clone());
         runtime.reconcile_accounts().await.unwrap();
         runtime.catch_up_accounts().await.unwrap();
@@ -27750,15 +26209,8 @@ fn presentation_quarantine_preserves_existing_chat_kind_and_direct_reuse() {
         remember_test_member_inbox(&app, &bob_account.account_id_hex, "wss://relay.example");
         let group_id;
         {
-            let mut bob = app.client("bob").await.unwrap();
-            bob.publish_key_package().await.unwrap();
-            let mut alice = app.client("alice").await.unwrap();
-            group_id = alice
-                .create_group("", &[&bob_account.account_id_hex])
-                .await
-                .unwrap()
-                .operation
-                .expect("eligible fixture members");
+            let (_bob, mut alice) = clients_with_bob_key_package(&app).await;
+            group_id = create_test_group(&mut alice, "", &[&bob_account.account_id_hex]).await;
         }
         let id = hex::encode(group_id.as_slice());
         let storage = app.account_storage("alice").unwrap();
@@ -27842,13 +26294,8 @@ fn assert_group_catching_up<T: std::fmt::Debug>(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_app_due_read_holds_epoch_gaps_and_wakes_for_expiries() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
+    let (_, _relay, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://relay.example"]).await;
     let group_id = client
         .create_group("behind", &[])
         .await
@@ -27903,13 +26350,8 @@ async fn parked_unrecoverable_group_and_manual_rejoin_offer_do_not_keep_maintena
     use cgka_traits::welcome::{PendingWelcome, RejoinWelcome};
 
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
+    let (_, _relay, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://relay.example"]).await;
     let group_id = client
         .create_group("live-with-offer", &[])
         .await
@@ -28005,19 +26447,9 @@ async fn parked_unrecoverable_group_and_manual_rejoin_offer_do_not_keep_maintena
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_changes_refuse_while_epoch_gap_recovery_holds_the_group() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("behind", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, relay, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "behind", &[]).await;
     let group_hex = hex::encode(group_id.as_slice());
     let epoch = client.runtime.group_record(&group_id).unwrap().epoch;
     let storage = app.account_storage("alice").unwrap().app_storage();
@@ -28195,19 +26627,9 @@ async fn group_changes_refuse_while_epoch_gap_recovery_holds_the_group() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_catching_up_lifts_when_parked_dismissed_or_past_hold_window() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("bounded gate", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _relay, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "bounded gate", &[]).await;
     let group_hex = hex::encode(group_id.as_slice());
     let epoch = client.runtime.group_record(&group_id).unwrap().epoch;
     let account_storage = app.account_storage("alice").unwrap();
@@ -28326,27 +26748,15 @@ async fn group_catching_up_lifts_when_parked_dismissed_or_past_hold_window() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_changes_refuse_while_the_last_commit_is_owed_to_a_relay() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relays(
-        dir.path(),
-        vec![
-            "wss://relay-a.example".to_owned(),
-            "wss://relay-b.example".to_owned(),
-        ],
+    let (_, relay, _app, mut client) = scripted_client(
+        &dir,
+        "alice",
+        &["wss://relay-a.example", "wss://relay-b.example"],
     )
-    .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
+    .await;
     // Refuse as soon as a relay is owed instead of after the grace.
     client.commit_delivery_gate_grace_secs = 0;
-    let group_id = client
-        .create_group("owed", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_test_group(&mut client, "owed", &[]).await;
     let group_hex = hex::encode(group_id.as_slice());
     assert_eq!(client.group_commit_delivery(&group_id).unwrap(), None);
     assert!(
@@ -28414,25 +26824,13 @@ async fn group_changes_refuse_while_the_last_commit_is_owed_to_a_relay() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_quick_follow_up_change_is_not_refused_within_the_delivery_grace() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relays(
-        dir.path(),
-        vec![
-            "wss://relay-a.example".to_owned(),
-            "wss://relay-b.example".to_owned(),
-        ],
+    let (_, relay, _app, mut client) = scripted_client(
+        &dir,
+        "alice",
+        &["wss://relay-a.example", "wss://relay-b.example"],
     )
-    .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("grace", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    .await;
+    let group_id = create_test_group(&mut client, "grace", &[]).await;
     relay.make_endpoints_unavailable(&["wss://relay-b.example"]);
     client
         .update_group_profile(&group_id, Some("first"), None)
@@ -28451,27 +26849,15 @@ async fn a_quick_follow_up_change_is_not_refused_within_the_delivery_grace() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn both_advisory_gates_can_be_acknowledged_in_turn() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relays(
-        dir.path(),
-        vec![
-            "wss://relay-a.example".to_owned(),
-            "wss://relay-b.example".to_owned(),
-        ],
+    let (_, relay, app, mut client) = scripted_client(
+        &dir,
+        "alice",
+        &["wss://relay-a.example", "wss://relay-b.example"],
     )
-    .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
+    .await;
     // Refuse as soon as a relay is owed instead of after the grace.
     client.commit_delivery_gate_grace_secs = 0;
-    let group_id = client
-        .create_group("both gates", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_test_group(&mut client, "both gates", &[]).await;
     relay.make_endpoints_unavailable(&["wss://relay-b.example"]);
     client
         .update_group_profile(&group_id, Some("owed"), None)
@@ -28520,25 +26906,13 @@ async fn both_advisory_gates_can_be_acknowledged_in_turn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relay_refusal_refuses_group_changes_at_once_until_acknowledged() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relays(
-        dir.path(),
-        vec![
-            "wss://relay-a.example".to_owned(),
-            "wss://relay-b.example".to_owned(),
-        ],
+    let (_, relay, _app, mut client) = scripted_client(
+        &dir,
+        "alice",
+        &["wss://relay-a.example", "wss://relay-b.example"],
     )
-    .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("refused", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    .await;
+    let group_id = create_test_group(&mut client, "refused", &[]).await;
     let group_hex = hex::encode(group_id.as_slice());
     relay.refuse_publishes_of_kind_at(
         445,
@@ -28618,26 +26992,17 @@ async fn a_relay_refusal_refuses_group_changes_at_once_until_acknowledged() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_acknowledgement_covers_an_owed_and_a_refused_commit() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relays(
-        dir.path(),
-        vec![
-            "wss://relay-a.example".to_owned(),
-            "wss://relay-b.example".to_owned(),
-            "wss://relay-c.example".to_owned(),
+    let (_, relay, _app, mut client) = scripted_client(
+        &dir,
+        "alice",
+        &[
+            "wss://relay-a.example",
+            "wss://relay-b.example",
+            "wss://relay-c.example",
         ],
     )
-    .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("mixed", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    .await;
+    let group_id = create_test_group(&mut client, "mixed", &[]).await;
     // The first commit stays owed to B; the second is owed to B and refused
     // by C. Inside the grace, the owed commit does not hold the second.
     relay.make_endpoints_unavailable(&["wss://relay-b.example"]);
@@ -28719,26 +27084,14 @@ fn assert_group_commit_pending<T: std::fmt::Debug>(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_commit_refuses_group_changes_ahead_of_the_delivery_gate() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relays(
-        dir.path(),
-        vec![
-            "wss://relay-a.example".to_owned(),
-            "wss://relay-b.example".to_owned(),
-        ],
+    let (_, relay, _app, mut client) = scripted_client(
+        &dir,
+        "alice",
+        &["wss://relay-a.example", "wss://relay-b.example"],
     )
-    .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
+    .await;
     client.commit_delivery_gate_grace_secs = 0;
-    let group_id = client
-        .create_group("pending", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_test_group(&mut client, "pending", &[]).await;
     let group_hex = hex::encode(group_id.as_slice());
     assert_eq!(client.group_pending_commit(&group_id).unwrap(), None);
 
@@ -28880,26 +27233,17 @@ async fn a_pending_commit_refuses_group_changes_ahead_of_the_delivery_gate() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_an_owed_and_a_pending_commit_each_answer_their_own_read() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relays(
-        dir.path(),
-        vec![
-            "wss://relay-a.example".to_owned(),
-            "wss://relay-b.example".to_owned(),
-            "wss://relay-c.example".to_owned(),
+    let (_, relay, _app, mut client) = scripted_client(
+        &dir,
+        "alice",
+        &[
+            "wss://relay-a.example",
+            "wss://relay-b.example",
+            "wss://relay-c.example",
         ],
     )
-    .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("three-way", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    .await;
+    let group_id = create_test_group(&mut client, "three-way", &[]).await;
     let group_hex = hex::encode(group_id.as_slice());
     let last_commit_id = |relay: &ScriptedPushRelayClient| {
         relay
@@ -29051,37 +27395,9 @@ async fn a_refused_an_owed_and_a_pending_commit_each_answer_their_own_read() {
 async fn a_pending_commit_refuses_a_members_leave_and_decline() {
     use cgka_traits::storage::LeaveRequestStorage as _;
     let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    home.create_account("alice").unwrap();
-    let bob = home.create_account("bob").unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+    let (_home, bob, relay, app) = alice_and_bob(&dir);
     let plane = MarmotRelayPlane::new(None, relay.clone());
-    let mut alice = app
-        .client_with_relay_plane("alice", &plane, None)
-        .await
-        .unwrap();
-    let mut bob_client = app
-        .client_with_relay_plane("bob", &plane, None)
-        .await
-        .unwrap();
-    bob_client.sync().await.unwrap();
-    let group_id = alice
-        .create_group("member", &[&bob.account_id_hex])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    assert!(
-        bob_client
-            .sync()
-            .await
-            .unwrap()
-            .joined_groups
-            .contains(&group_id)
-    );
+    let (_alice, mut bob_client, group_id) = joined_group(&app, &plane, &bob, "member").await;
     let group_hex = hex::encode(group_id.as_slice());
 
     // Bob's self-update is due now and reaches no relay for sure.
@@ -29131,18 +27447,8 @@ async fn a_pending_commit_refuses_a_members_leave_and_decline() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn epoch_gap_below_the_local_epoch_does_not_hold_group_changes() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("moved on", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, _, app, mut client) = scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "moved on", &[]).await;
     let stalled = client.runtime.group_record(&group_id).unwrap().epoch;
     client
         .update_group_profile(&group_id, Some("first"), None)
@@ -29166,25 +27472,10 @@ async fn epoch_gap_below_the_local_epoch_does_not_hold_group_changes() {
 async fn forget_group_local_stops_work_and_survives_reopen() {
     use cgka_traits::storage::GroupStorage;
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let forgotten = client
-        .create_group("forgotten", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let kept = client
-        .create_group("kept", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_, relay, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let forgotten = create_test_group(&mut client, "forgotten", &[]).await;
+    let kept = create_test_group(&mut client, "kept", &[]).await;
     let group_hex = hex::encode(forgotten.as_slice());
     let publishes = relay.published_event_ids().len();
     client.pending_convergence_groups.insert(forgotten.clone());
@@ -29245,30 +27536,12 @@ async fn forget_group_local_stops_work_and_survives_reopen() {
 async fn forget_group_local_rejects_old_welcome_then_rejoins_from_fresh_invitation() {
     for initially_joined in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let home = AccountHome::open(dir.path());
-        home.create_account("alice").unwrap();
-        let bob = home.create_account("bob").unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-        remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+        let (home, bob, relay, app) = alice_and_bob(&dir);
         let plane = MarmotRelayPlane::new(None, relay.clone());
         // The scripted relay has no socket forwarder to finish native stored input.
-        let mut alice = app
-            .client_with_relay_plane("alice", &plane, None)
-            .await
-            .unwrap();
-        let mut bob_client = app
-            .client_with_relay_plane("bob", &plane, None)
-            .await
-            .unwrap();
-        bob_client.sync().await.unwrap();
-        let group = alice
-            .create_group("abandoned", &[bob.account_id_hex.as_str()])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (mut alice, mut bob_client) = clients_for_invite(&app, &plane).await;
+        let group =
+            create_test_group(&mut alice, "abandoned", &[bob.account_id_hex.as_str()]).await;
         let welcome = relay
             .published_events
             .lock()
@@ -29612,18 +27885,9 @@ fn legacy_directory_label() {
 async fn authenticated_system_previews_keep_actor_subject_and_multi_commit_row_identity() {
     use cgka_traits::engine::{GroupEvent, GroupStateChange};
     let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("system previews", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (account, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+    let group_id = create_test_group(&mut client, "system previews", &[]).await;
     let group_hex = hex::encode(group_id.as_slice());
     let actor = MemberId::new(vec![0xbb; 32]);
     let peer = MemberId::new(vec![0xcc; 32]);
@@ -30070,4 +28334,24 @@ pub(crate) fn published_primary_key_package<'a>(
         kp.source = Some(cgka_traits::engine::KeyPackageSource { event_id });
         kp
     })
+}
+
+pub(crate) async fn test_resolve_member_key_packages<
+    R: nostr_directory::DirectoryResources + nostr_directory::DirectoryObserver,
+>(
+    directory: &nostr_directory::Directory<R>,
+    member_refs: &[&str],
+) -> Result<Vec<cgka_traits::engine::KeyPackage>, nostr_directory::error::DirectoryError> {
+    let member_refs = member_refs
+        .iter()
+        .map(|member_ref| (*member_ref).to_owned())
+        .collect();
+    Ok(directory
+        .resolve_member_key_packages_for_purpose_for_test(
+            member_refs,
+            nostr_directory::MemberResolutionPurpose::Commit,
+            None,
+        )
+        .await?
+        .key_packages)
 }

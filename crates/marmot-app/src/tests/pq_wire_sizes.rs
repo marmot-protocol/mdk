@@ -150,15 +150,14 @@ fn bind(
     sealed.into_iter().map(|sealed| sealed.message).collect()
 }
 
-fn commit(
-    engine: &mut Engine<SqliteAccountStorage>,
-    intent: SendIntent,
-) -> (
+type Commit = (
     TransportMessage,
     Vec<OutboundWelcome>,
     cgka_traits::PendingStateRef,
-) {
-    match engine.send(intent).unwrap() {
+);
+
+fn expect_commit(result: SendResult) -> Commit {
+    match result {
         SendResult::GroupEvolution {
             msg,
             welcomes,
@@ -167,6 +166,10 @@ fn commit(
         } => (msg, welcomes, pending),
         other => panic!("expected a Commit, got {other:?}"),
     }
+}
+
+fn commit(engine: &mut Engine<SqliteAccountStorage>, intent: SendIntent) -> Commit {
+    expect_commit(engine.send(intent).unwrap())
 }
 
 /// Apply a peer's Commit and settle on it at once.
@@ -281,27 +284,16 @@ fn reference_invite(
     alice: &mut Engine<SqliteAccountStorage>,
     group: &GroupId,
     key_packages: Vec<KeyPackage>,
-) -> (
-    TransportMessage,
-    Vec<OutboundWelcome>,
-    cgka_traits::PendingStateRef,
-) {
-    match alice
-        .send_host_change_with_ratchet_tree_mode_and_audit_context(
-            invite(group, key_packages),
-            OutboundRatchetTreeMode::ExternalReference,
-            None,
-        )
-        .unwrap()
-    {
-        SendResult::GroupEvolution {
-            msg,
-            welcomes,
-            pending,
-            ..
-        } => (msg, welcomes, pending),
-        other => panic!("expected a Commit, got {other:?}"),
-    }
+) -> Commit {
+    expect_commit(
+        alice
+            .send_host_change_with_ratchet_tree_mode_and_audit_context(
+                invite(group, key_packages),
+                OutboundRatchetTreeMode::ExternalReference,
+                None,
+            )
+            .unwrap(),
+    )
 }
 
 /// A ratchet-tree reference naming two Blossom copies, as White Noise

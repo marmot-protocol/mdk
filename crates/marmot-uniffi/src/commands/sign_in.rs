@@ -16,13 +16,7 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<UnrecognizedSignInFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .unrecognized_sign_ins(&account_ref)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(self.runtime.unrecognized_sign_ins(&account_ref).await)
     }
 
     /// Answer the unrecognized sign-in in `slot_id_hex`. `Reject` records it
@@ -46,13 +40,7 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<UnrecognizedSignInFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .check_sign_ins(&account_ref)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(self.runtime.check_sign_ins(&account_ref).await)
     }
 
     /// Start this device without the devices its first check found ("No,

@@ -246,14 +246,7 @@ impl SqliteAppStorage {
                 "SELECT broadcast_at, broadcast_tip, request_owed, answer_owed
                  FROM small_state_sync WHERE id = 1",
                 [],
-                |row| {
-                    Ok((
-                        row.get::<_, Option<i64>>(0)?,
-                        row.get::<_, Option<i64>>(1)?,
-                        row.get::<_, bool>(2)?,
-                        row.get::<_, bool>(3)?,
-                    ))
-                },
+                |row| <(Option<i64>, Option<i64>, bool, bool)>::try_from(row),
             )
             .optional()
             .storage()?;
@@ -647,13 +640,7 @@ fn furthest_delivered_message_tx(
                 u64_to_i64(MARMOT_APP_EVENT_KIND_EDIT)?,
                 u64_to_i64(MAX_SMALL_STATE_NUMBER)?,
             ],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
+            |row| row.try_into(),
         )
         .optional()
         .storage()?;
@@ -679,13 +666,7 @@ fn latest_delivered_message_tx(
                 u64_to_i64(MARMOT_APP_EVENT_KIND_EDIT)?,
                 u64_to_i64(MAX_SMALL_STATE_NUMBER)?,
             ],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
+            |row| row.try_into(),
         )
         .optional()
         .storage()?;

@@ -1,15 +1,7 @@
 //! Literal HTML and code escaping through the test renderer.
 //! Parser structure is covered directly by the unit and golden suites.
 
-use marmot_markdown::parse;
-
-use crate::common;
-use common::render::render;
-
-fn check(md: &str, expected: &str) {
-    let got = render(&parse(md));
-    assert_eq!(got, expected, "input: {md:?}");
-}
+use crate::common::render::check;
 
 #[test]
 fn inline_code_escapes_lt() {

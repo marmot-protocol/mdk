@@ -667,23 +667,16 @@ impl SqliteAppStorage {
                 }
             }
             let mut changed = false;
-            for token in to_hold {
-                changed |= conn
-                    .execute(
-                        "UPDATE avatar_acquisition SET policy_held = 1 WHERE token = ?1",
-                        [&token],
-                    )
-                    .storage()?
-                    > 0;
-            }
-            for token in to_release {
-                changed |= conn
-                    .execute(
-                        "UPDATE avatar_acquisition SET policy_held = 0 WHERE token = ?1",
-                        [&token],
-                    )
-                    .storage()?
-                    > 0;
+            for (tokens, held) in [(to_hold, true), (to_release, false)] {
+                for token in tokens {
+                    changed |= conn
+                        .execute(
+                            "UPDATE avatar_acquisition SET policy_held = ?2 WHERE token = ?1",
+                            params![token, held],
+                        )
+                        .storage()?
+                        > 0;
+                }
             }
             Ok(changed)
         })

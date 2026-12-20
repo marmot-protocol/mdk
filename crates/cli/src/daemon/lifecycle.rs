@@ -676,6 +676,7 @@ pub(crate) async fn status_daemon(json: bool, socket: &Path) -> CliOutput {
                 last_runtime_activity: None,
                 relay_health: None,
                 device_groups: false,
+                client_token_send: false,
             }
         }
     };
@@ -770,6 +771,7 @@ pub(crate) async fn server_status(
         relay_health,
         // The daemon built its runtime config from this same variable.
         device_groups: crate::wn_device_groups(),
+        client_token_send: true,
     }
 }
 

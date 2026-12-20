@@ -2,14 +2,14 @@
 
 use super::*;
 use futures::{SinkExt, StreamExt};
-use nostr_sdk::prelude::{Client as SdkClient, EventBuilder, FinalizeEvent, Keys, Kind};
+use nostr_sdk::prelude::{
+    Client as SdkClient, EventBuilder, EventId, Filter, FinalizeEvent, Keys, Kind, RelayUrl,
+};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
-use transport_nostr_adapter::{
-    NostrAcquisitionCancellation, NostrAcquisitionEnd, NostrAcquisitionLimits,
-    NostrAcquisitionRequest, NostrAcquisitionScope, NostrRelayClient, NostrSdkRelayClient,
-};
+use tokio_util::sync::CancellationToken;
+use transport_nostr_adapter::{FiniteEnd, FiniteLimits, FiniteReply, NostrSdkRelayClient};
 
 #[derive(Clone, Copy, Default, Debug)]
 struct TextBoundary {
@@ -153,31 +153,43 @@ async fn acquire_exact(
     items: usize,
     bytes: usize,
     duration: Duration,
-) -> transport_nostr_adapter::NostrAcquisitionResult {
+) -> Vec<FiniteReply> {
     let sdk = NostrSdkRelayClient::from_builder(SdkClient::builder());
-    let request = NostrAcquisitionRequest {
-        account_id: cgka_traits::MemberId::new(vec![7; 32]),
-        scope: NostrAcquisitionScope::KnownEventIds(vec![id]),
-        endpoints: endpoints
-            .iter()
-            .cloned()
-            .map(cgka_traits::TransportEndpoint)
-            .collect(),
-        limits: NostrAcquisitionLimits {
-            max_endpoints: 2,
-            max_requested_event_ids: 1,
-            max_received_items_per_endpoint: items,
-            max_serialized_event_bytes_per_endpoint: bytes,
-            max_duration: duration,
-        },
+    let urls = endpoints
+        .iter()
+        .map(|endpoint| RelayUrl::parse(endpoint).unwrap())
+        .collect::<Vec<_>>();
+    for url in &urls {
+        assert!(sdk.ensure_read_relay(url).await);
+    }
+    sdk.client().connect().await;
+    let finite = sdk
+        .finite_requests()
+        .expect("builder installs finite requests");
+    let filter = Filter::new().ids([EventId::from_byte_array(id)]).limit(1);
+    let cancel = CancellationToken::new();
+    let limits = FiniteLimits {
+        max_items: items,
+        max_event_bytes: bytes,
+        timeout: duration,
     };
     timeout(
         duration + Duration::from_secs(2),
-        sdk.acquire_history(request, NostrAcquisitionCancellation::new()),
+        futures::future::join_all(urls.iter().map(|url| {
+            let sdk = &sdk;
+            let finite = &finite;
+            let filter = &filter;
+            let cancel = &cancel;
+            async move {
+                let relay = sdk.client().relay(url).await.unwrap().unwrap();
+                finite
+                    .fetch(&relay, vec![filter.clone()], limits, cancel)
+                    .await
+            }
+        })),
     )
     .await
     .expect("bounded SDK call returns")
-    .expect("valid exact request")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -193,12 +205,11 @@ async fn exact_no_data_has_an_absolute_text_budget_and_no_retained_input() {
         Duration::from_secs(3),
     )
     .await;
-    assert_eq!(result.endpoints.len(), 2);
-    for endpoint in result.endpoints {
-        assert_eq!(endpoint.end, NostrAcquisitionEnd::RequestPolicySatisfied);
-        assert!(endpoint.events.is_empty());
-        assert_eq!(endpoint.stats.received_items, 0);
-        assert_eq!(endpoint.stats.retained_high_water_items, 0);
+    assert_eq!(result.len(), 2);
+    for reply in result {
+        assert_eq!(reply.end, FiniteEnd::Eose);
+        assert!(reply.events.is_empty());
+        assert_eq!(reply.received_items, 0);
     }
     let left = left.snapshot();
     let right = right.snapshot();
@@ -224,18 +235,12 @@ async fn one_missing_eose_returns_partial_input_and_incomplete_endpoint() {
     let (left_url, left) = counted_exact_relay(Some(event), 1, true).await;
     let (right_url, right) = counted_exact_relay(None, 0, false).await;
     let result = acquire_exact(&[left_url, right_url], id, 4, 4096, Duration::from_secs(2)).await;
-    assert_eq!(result.endpoints.len(), 2);
-    assert_eq!(
-        result.endpoints[0].end,
-        NostrAcquisitionEnd::RequestPolicySatisfied
-    );
-    assert_eq!(result.endpoints[0].events.len(), 1);
-    assert_eq!(
-        result.endpoints[0].stats.retained_high_water_event_bytes,
-        event_bytes
-    );
-    assert_eq!(result.endpoints[1].end, NostrAcquisitionEnd::Deadline);
-    assert!(result.endpoints[1].events.is_empty());
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].end, FiniteEnd::Eose);
+    assert_eq!(result[0].events.len(), 1);
+    assert_eq!(result[0].kept_event_bytes, event_bytes);
+    assert_eq!(result[1].end, FiniteEnd::TimedOut);
+    assert!(result[1].events.is_empty());
     assert_eq!(left.snapshot().sent_events, 1);
     assert_eq!(right.snapshot().sent_events, 0);
     assert_eq!(right.snapshot().received_requests, 1);
@@ -263,15 +268,14 @@ async fn duplicate_notifications_spend_item_budget_before_retention_deduplicatio
         Duration::from_secs(3),
     )
     .await;
-    assert_eq!(result.endpoints.len(), 2);
-    for endpoint in result.endpoints {
-        assert_eq!(endpoint.end, NostrAcquisitionEnd::ItemLimitReached);
-        assert_eq!(endpoint.events.len(), 1);
-        assert_eq!(endpoint.stats.received_items, 5);
-        assert_eq!(endpoint.stats.duplicates, 3);
-        assert_eq!(endpoint.stats.retained_high_water_items, 1);
-        assert_eq!(endpoint.stats.retained_high_water_event_bytes, event_bytes);
-        assert_eq!(endpoint.stats.serialized_event_bytes, 5 * event_bytes);
+    assert_eq!(result.len(), 2);
+    for reply in result {
+        assert_eq!(reply.end, FiniteEnd::ItemLimit);
+        assert_eq!(reply.events.len(), 1);
+        assert_eq!(reply.received_items, 5);
+        assert_eq!(reply.duplicates, 3);
+        assert_eq!(reply.kept_event_bytes, event_bytes);
+        assert_eq!(reply.event_bytes, 5 * event_bytes);
     }
 }
 
@@ -283,12 +287,11 @@ async fn oversized_event_exhausts_byte_budget_without_retention() {
     let (left_url, left) = counted_exact_relay(Some(event.clone()), 1, true).await;
     let (right_url, right) = counted_exact_relay(Some(event), 1, true).await;
     let result = acquire_exact(&[left_url, right_url], id, 4, 1024, Duration::from_secs(3)).await;
-    for endpoint in result.endpoints {
-        assert_eq!(endpoint.end, NostrAcquisitionEnd::ByteLimitReached);
-        assert!(endpoint.events.is_empty());
-        assert_eq!(endpoint.stats.received_items, 1);
-        assert_eq!(endpoint.stats.serialized_event_bytes, event_bytes);
-        assert_eq!(endpoint.stats.retained_high_water_items, 0);
+    for reply in result {
+        assert_eq!(reply.end, FiniteEnd::ByteLimit);
+        assert!(reply.events.is_empty());
+        assert_eq!(reply.received_items, 1);
+        assert_eq!(reply.event_bytes, event_bytes);
     }
     // The SDK can receive the frame before its writer records the send.
     timeout(Duration::from_secs(5), async {

@@ -61,7 +61,7 @@ WORKSPACE = metadata(
         "wn-cli": ("crates/cli", ["marmot-app"]),
         "cgka-conformance-simulator": ("crates/cgka-conformance-simulator", ["marmot-app"]),
         "marmot-markdown": ("crates/marmot-markdown", []),
-        "marmot-markdown-ast": ("crates/marmot-markdown/ast", []),
+        "marmot-app-tests": ("crates/marmot-app/tests", []),
     }
 )
 
@@ -75,6 +75,21 @@ def features(command: list[str]) -> list[str]:
 
 
 class DependentsNextestTests(unittest.TestCase):
+    def test_c_build_inputs_run_workspace_c_tests(self):
+        graph = metadata({
+            "marmot-c-bindgen": ("crates/marmot-c-bindgen", []),
+            "marmot-c": ("crates/marmot-c", []),
+        })
+        for path, expected in (
+            ("crates/marmot-c-bindgen/src/main.rs", ["marmot-c", "marmot-c-bindgen"]),
+            ("scripts/check_c_binding_parity.py", ["marmot-c"]),
+            ("scripts/c_record_parity.py", ["marmot-c"]),
+            ("crates/marmot-c/tests/c_abi/main.rs", ["marmot-c"]),
+        ):
+            with self.subTest(path=path):
+                command, = nextest_commands([path], graph, FEATURES)
+                self.assertEqual(packages(command), expected)
+
     def test_a_lower_crate_change_runs_every_crate_that_depends_on_it(self):
         # #3814 changed `transport-nostr` and broke `marmot-app` tests; local checks ran
         # only `transport-nostr`.
@@ -106,8 +121,8 @@ class DependentsNextestTests(unittest.TestCase):
         self.assertNotIn("--features", markdown)
 
     def test_a_nested_crate_change_belongs_to_the_innermost_crate(self):
-        command = nextest_command(["crates/marmot-markdown/ast/src/lib.rs"], WORKSPACE, FEATURES)
-        self.assertEqual(packages(command), ["marmot-markdown-ast"])
+        command = nextest_command(["crates/marmot-app/tests/app/main.rs"], WORKSPACE, FEATURES)
+        self.assertEqual(packages(command), ["marmot-app-tests"])
 
     def test_shared_build_inputs_select_the_whole_workspace_except_the_simulator(self):
         for shared in ("Cargo.lock", "Cargo.toml", ".cargo/config.toml", "rust-toolchain.toml", ".config/nextest.toml"):

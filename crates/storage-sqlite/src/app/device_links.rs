@@ -127,7 +127,7 @@ impl SqliteAppStorage {
             .query_row_cached(
                 &format!("{SELECT_LINK} WHERE group_id_hex = ?1 AND slot_hex = ?2"),
                 params![group_id_hex.as_ref(), slot_hex],
-                device_link_row,
+                |row| row.try_into(),
             )
             .optional()
             .storage()?
@@ -144,7 +144,7 @@ impl SqliteAppStorage {
             ))
             .storage()?;
         let rows = stmt
-            .query_map([], device_link_row)
+            .query_map([], |row| row.try_into())
             .storage()?
             .collect::<Result<Vec<_>, _>>()
             .storage()?;
@@ -249,19 +249,6 @@ type DeviceLinkRow = (
     Option<i64>,
     bool,
 );
-
-fn device_link_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceLinkRow> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-        row.get(6)?,
-        row.get(7)?,
-    ))
-}
 
 fn device_link_record(
     (

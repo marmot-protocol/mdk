@@ -17,7 +17,6 @@ use sha2::{Digest, Sha256};
 use super::PushGossipGate;
 use crate::AppError;
 use crate::client::AppClient;
-use crate::messages::AppMessageIntent;
 use crate::notifications::{self, PushGossipVersion, PushHave, PushPlatform};
 
 /// How many ranked leaves reply to one announce.
@@ -149,54 +148,98 @@ impl PushRepairs {
     }
 }
 
+type PushEntry = (PushRecordKey, PushStamp);
+
+fn token_entry(record: &notifications::GroupPushTokenRecord, digest: String) -> PushEntry {
+    (
+        PushRecordKey::V1(
+            record.member_id_hex.clone(),
+            record.leaf_index,
+            record.platform,
+            record.server_pubkey_hex.clone(),
+        ),
+        PushStamp::V1(record.owner_ts, digest),
+    )
+}
+
+fn removal_entry(removal: &notifications::PushTokenRemovalRecord, digest: String) -> PushEntry {
+    (
+        PushRecordKey::V1(
+            removal.member_id_hex.clone(),
+            removal.leaf_index,
+            removal.platform,
+            removal.server_pubkey_hex.clone(),
+        ),
+        PushStamp::V1(removal.owner_ts, digest),
+    )
+}
+
+fn token_entry_v2(stored: &notifications::StoredGroupPushTokenV2) -> PushEntry {
+    let record = &stored.record;
+    (
+        PushRecordKey::V2(
+            record.member_id_hex.clone(),
+            record.leaf_index,
+            record.leaf_instance_id_hex.clone(),
+            stored.leaf_sig_key_hash_hex.clone(),
+            record.platform,
+            record.server_pubkey_hex.clone(),
+        ),
+        PushStamp::V2(record.owner_ts, stored.record_digest.clone()),
+    )
+}
+
+fn removal_entry_v2(tombstone: &notifications::StoredPushTokenTombstoneV2) -> PushEntry {
+    let removal = &tombstone.removal;
+    (
+        PushRecordKey::V2(
+            removal.member_id_hex.clone(),
+            removal.leaf_index,
+            removal.leaf_instance_id_hex.clone(),
+            tombstone.leaf_sig_key_hash_hex.clone(),
+            removal.platform,
+            removal.server_pubkey_hex.clone(),
+        ),
+        PushStamp::V2(removal.owner_ts, tombstone.record_digest.clone()),
+    )
+}
+
 /// The relayable entries `group_id_hex` holds for one wire version: each record
 /// matching its eligibility/digest invariants and each relayable tombstone.
 enum PushRelayable {
     V1 {
-        records: Vec<(
-            PushRecordKey,
-            PushStamp,
-            notifications::StoredGroupPushToken,
-        )>,
-        tombstones: Vec<(
-            PushRecordKey,
-            PushStamp,
-            notifications::StoredPushTokenTombstone,
-        )>,
+        records: Vec<(PushEntry, notifications::StoredGroupPushToken)>,
+        tombstones: Vec<(PushEntry, notifications::StoredPushTokenTombstone)>,
     },
     V2 {
-        records: Vec<(
-            PushRecordKey,
-            PushStamp,
-            notifications::StoredGroupPushTokenV2,
-        )>,
-        tombstones: Vec<(
-            PushRecordKey,
-            PushStamp,
-            notifications::StoredPushTokenTombstoneV2,
-        )>,
+        records: Vec<(PushEntry, notifications::StoredGroupPushTokenV2)>,
+        tombstones: Vec<(PushEntry, notifications::StoredPushTokenTombstoneV2)>,
     },
 }
 
 impl PushRelayable {
-    fn entries(&self) -> Vec<(&PushRecordKey, &PushStamp)> {
+    fn lacking(self, ask: &PushRepairAsk) -> HashMap<PushRecordKey, PushStamp> {
+        fn missing<T, U>(
+            records: Vec<(PushEntry, T)>,
+            tombstones: Vec<(PushEntry, U)>,
+            ask: &PushRepairAsk,
+        ) -> HashMap<PushRecordKey, PushStamp> {
+            records
+                .into_iter()
+                .map(|(entry, _)| entry)
+                .chain(tombstones.into_iter().map(|(entry, _)| entry))
+                .filter(|(key, stamp)| ask.lacks(stamp.digest()) && !ask.covers(key, stamp))
+                .collect()
+        }
         match self {
             Self::V1 {
                 records,
                 tombstones,
-            } => records
-                .iter()
-                .map(|(key, stamp, _)| (key, stamp))
-                .chain(tombstones.iter().map(|(key, stamp, _)| (key, stamp)))
-                .collect(),
+            } => missing(records, tombstones, ask),
             Self::V2 {
                 records,
                 tombstones,
-            } => records
-                .iter()
-                .map(|(key, stamp, _)| (key, stamp))
-                .chain(tombstones.iter().map(|(key, stamp, _)| (key, stamp)))
-                .collect(),
+            } => missing(records, tombstones, ask),
         }
     }
 }
@@ -331,31 +374,14 @@ impl AppClient {
         let entries = match action {
             notifications::PushGossipAction::Upsert(records) => records
                 .iter()
-                .filter_map(|record| {
-                    let digest = record.record_digest().ok()?;
-                    Some((
-                        PushRecordKey::V1(
-                            record.member_id_hex.clone(),
-                            record.leaf_index,
-                            record.platform,
-                            record.server_pubkey_hex.clone(),
-                        ),
-                        PushStamp::V1(record.owner_ts, digest),
-                    ))
-                })
+                .filter_map(|record| Some(token_entry(record, record.record_digest().ok()?)))
                 .collect::<Vec<_>>(),
             notifications::PushGossipAction::Remove(removals) => removals
                 .iter()
                 .filter_map(|removal| {
-                    let digest = removal.record_digest(&group_id_hex).ok()?;
-                    Some((
-                        PushRecordKey::V1(
-                            removal.member_id_hex.clone(),
-                            removal.leaf_index,
-                            removal.platform,
-                            removal.server_pubkey_hex.clone(),
-                        ),
-                        PushStamp::V1(removal.owner_ts, digest),
+                    Some(removal_entry(
+                        removal,
+                        removal.record_digest(&group_id_hex).ok()?,
                     ))
                 })
                 .collect(),
@@ -377,34 +403,8 @@ impl AppClient {
         }
         let entries = tokens
             .iter()
-            .map(|stored| {
-                let record = &stored.record;
-                (
-                    PushRecordKey::V2(
-                        record.member_id_hex.clone(),
-                        record.leaf_index,
-                        record.leaf_instance_id_hex.clone(),
-                        stored.leaf_sig_key_hash_hex.clone(),
-                        record.platform,
-                        record.server_pubkey_hex.clone(),
-                    ),
-                    PushStamp::V2(record.owner_ts, stored.record_digest.clone()),
-                )
-            })
-            .chain(tombstones.iter().map(|tombstone| {
-                let removal = &tombstone.removal;
-                (
-                    PushRecordKey::V2(
-                        removal.member_id_hex.clone(),
-                        removal.leaf_index,
-                        removal.leaf_instance_id_hex.clone(),
-                        tombstone.leaf_sig_key_hash_hex.clone(),
-                        removal.platform,
-                        removal.server_pubkey_hex.clone(),
-                    ),
-                    PushStamp::V2(removal.owner_ts, tombstone.record_digest.clone()),
-                )
-            }))
+            .map(token_entry_v2)
+            .chain(tombstones.iter().map(removal_entry_v2))
             .collect::<Vec<_>>();
         self.apply_push_repair_cover(group_id, epoch, PushGossipVersion::V2, &entries);
     }
@@ -428,7 +428,7 @@ impl AppClient {
         group_id: &GroupId,
         epoch: u64,
         version: PushGossipVersion,
-        entries: &[(PushRecordKey, PushStamp)],
+        entries: &[PushEntry],
     ) {
         for ((group, _, ask_version), ask) in &mut self.push_repairs.asks {
             if group != group_id || *ask_version != version || ask.epoch > epoch {
@@ -570,10 +570,9 @@ impl AppClient {
                 }
                 Err(error) => {
                     // The next announce of that leaf draws a new ranking.
-                    tracing::warn!(
-                        target: "marmot_app::notifications",
-                        method = "decide_push_repairs",
-                        error_kind = error.privacy_safe_kind(),
+                    super::push_warning(
+                        "decide_push_repairs",
+                        &error,
                         "push repair decision failed",
                     );
                     self.push_repairs.asks.remove(&peer);
@@ -621,12 +620,7 @@ impl AppClient {
             return Ok(None);
         }
         let relayable = self.relayable_push_entries(group_id, *version, &ctx)?;
-        let lacking = relayable
-            .entries()
-            .into_iter()
-            .filter(|(key, stamp)| ask.lacks(stamp.digest()) && !ask.covers(key, stamp))
-            .map(|(key, stamp)| (key.clone(), stamp.clone()))
-            .collect::<HashMap<_, _>>();
+        let lacking = relayable.lacking(ask);
         if lacking.is_empty() {
             return Ok(None);
         }
@@ -697,10 +691,9 @@ impl AppClient {
                 return false;
             }
             Err(error) => {
-                tracing::warn!(
-                    target: "marmot_app::notifications",
-                    method = "send_push_repair",
-                    error_kind = error.privacy_safe_kind(),
+                super::push_warning(
+                    "send_push_repair",
+                    &error,
                     "push repair reply preparation failed",
                 );
                 self.push_repairs.asks.remove(peer);
@@ -709,18 +702,7 @@ impl AppClient {
         };
         let token_lists = lists.token_lists.len();
         let removal_lists = lists.removal_lists.len();
-        let intents = lists
-            .token_lists
-            .into_iter()
-            .map(|content| AppMessageIntent::PushTokenList { version, content })
-            .chain(
-                lists
-                    .removal_lists
-                    .into_iter()
-                    .map(|content| AppMessageIntent::PushTokenRemoval { version, content }),
-            )
-            .collect::<Vec<_>>();
-        for intent in intents {
+        for intent in lists.intents(version) {
             match self.send_app_event(group_id, intent).await {
                 Ok(_) => {}
                 // The group's state changed since it was checked; its next
@@ -734,10 +716,9 @@ impl AppClient {
                     return false;
                 }
                 Err(error) => {
-                    tracing::warn!(
-                        target: "marmot_app::notifications",
-                        method = "send_push_repair",
-                        error_kind = error.privacy_safe_kind(),
+                    super::push_warning(
+                        "send_push_repair",
+                        &error,
                         "push repair reply remains owed",
                     );
                     return true;
@@ -779,6 +760,16 @@ impl AppClient {
         // Each item is sent as this device now holds it, unless entries
         // others sent since cover what it holds: a cover of the item as
         // decided does not cover a newer entry for its key.
+        fn selected<T>(
+            entries: Vec<(PushEntry, T)>,
+            wanted: impl Fn(&PushRecordKey, &PushStamp) -> bool,
+        ) -> Vec<T> {
+            entries
+                .into_iter()
+                .filter(|((key, stamp), _)| wanted(key, stamp))
+                .map(|(_, item)| item)
+                .collect()
+        }
         let wanted = |key: &PushRecordKey, stamp: &PushStamp| {
             reply.lacking.get(key).is_some_and(|item| {
                 stamp >= item && !ask.covers(key, stamp) && ask.lacks(stamp.digest())
@@ -795,16 +786,8 @@ impl AppClient {
                 records,
                 tombstones,
             } => {
-                let tokens = records
-                    .into_iter()
-                    .filter(|(key, stamp, _)| wanted(key, stamp))
-                    .map(|(_, _, stored)| stored)
-                    .collect::<Vec<_>>();
-                let tombstones = tombstones
-                    .into_iter()
-                    .filter(|(key, stamp, _)| wanted(key, stamp))
-                    .map(|(_, _, tombstone)| tombstone)
-                    .collect::<Vec<_>>();
+                let tokens = selected(records, wanted);
+                let tombstones = selected(tombstones, wanted);
                 if tokens.is_empty() && tombstones.is_empty() {
                     return Ok(None);
                 }
@@ -819,16 +802,8 @@ impl AppClient {
                 records,
                 tombstones,
             } => {
-                let tokens = records
-                    .into_iter()
-                    .filter(|(key, stamp, _)| wanted(key, stamp))
-                    .map(|(_, _, stored)| stored)
-                    .collect::<Vec<_>>();
-                let tombstones = tombstones
-                    .into_iter()
-                    .filter(|(key, stamp, _)| wanted(key, stamp))
-                    .map(|(_, _, tombstone)| tombstone)
-                    .collect::<Vec<_>>();
+                let tokens = selected(records, wanted);
+                let tombstones = selected(tombstones, wanted);
                 if tokens.is_empty() && tombstones.is_empty() {
                     return Ok(None);
                 }
@@ -863,18 +838,8 @@ impl AppClient {
                     .stored_group_push_tokens(&self.state.label, &group_id_hex)?
                     .into_iter()
                     .filter_map(|stored| {
-                        let digest = stored.record_digest.clone()?;
-                        let record = &stored.record;
-                        Some((
-                            PushRecordKey::V1(
-                                record.member_id_hex.clone(),
-                                record.leaf_index,
-                                record.platform,
-                                record.server_pubkey_hex.clone(),
-                            ),
-                            PushStamp::V1(record.owner_ts, digest),
-                            stored,
-                        ))
+                        let entry = token_entry(&stored.record, stored.record_digest.clone()?);
+                        Some((entry, stored))
                     })
                     .collect();
                 let tombstones = self
@@ -882,17 +847,11 @@ impl AppClient {
                     .group_push_token_tombstones(&self.state.label, &group_id_hex)?
                     .into_iter()
                     .filter_map(|tombstone| {
-                        let removal = tombstone.removal.as_ref()?;
-                        Some((
-                            PushRecordKey::V1(
-                                removal.member_id_hex.clone(),
-                                removal.leaf_index,
-                                removal.platform,
-                                removal.server_pubkey_hex.clone(),
-                            ),
-                            PushStamp::V1(removal.owner_ts, tombstone.record_digest.clone()),
-                            tombstone,
-                        ))
+                        let entry = removal_entry(
+                            tombstone.removal.as_ref()?,
+                            tombstone.record_digest.clone(),
+                        );
+                        Some((entry, tombstone))
                     })
                     .collect();
                 Ok(PushRelayable::V1 {
@@ -907,21 +866,7 @@ impl AppClient {
                     .active_group_push_tokens_v2(&self.state.label, &group_id_hex)?
                     .into_iter()
                     .filter(|stored| super::push_v2_token_matches_canonical(stored, &canonical))
-                    .map(|stored| {
-                        let record = &stored.record;
-                        (
-                            PushRecordKey::V2(
-                                record.member_id_hex.clone(),
-                                record.leaf_index,
-                                record.leaf_instance_id_hex.clone(),
-                                stored.leaf_sig_key_hash_hex.clone(),
-                                record.platform,
-                                record.server_pubkey_hex.clone(),
-                            ),
-                            PushStamp::V2(record.owner_ts, stored.record_digest.clone()),
-                            stored,
-                        )
-                    })
+                    .map(|stored| (token_entry_v2(&stored), stored))
                     .collect();
                 let tombstones = self
                     .app
@@ -930,21 +875,7 @@ impl AppClient {
                     .filter(|tombstone| {
                         super::push_v2_tombstone_matches_canonical(tombstone, &canonical)
                     })
-                    .map(|tombstone| {
-                        let removal = &tombstone.removal;
-                        (
-                            PushRecordKey::V2(
-                                removal.member_id_hex.clone(),
-                                removal.leaf_index,
-                                removal.leaf_instance_id_hex.clone(),
-                                tombstone.leaf_sig_key_hash_hex.clone(),
-                                removal.platform,
-                                removal.server_pubkey_hex.clone(),
-                            ),
-                            PushStamp::V2(removal.owner_ts, tombstone.record_digest.clone()),
-                            tombstone,
-                        )
-                    })
+                    .map(|tombstone| (removal_entry_v2(&tombstone), tombstone))
                     .collect();
                 Ok(PushRelayable::V2 {
                     records,

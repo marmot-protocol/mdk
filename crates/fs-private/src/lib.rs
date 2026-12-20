@@ -106,18 +106,7 @@ pub fn try_acquire_private_exclusive_file_lease(
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .map_err(|error| io_context("open private lease file", path, error))?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| io_context("read private lease file metadata", path, error))?;
-    if !metadata.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "validate private lease file at {}: target must be a regular file",
-                path.display()
-            ),
-        ));
-    }
+    validate_lease_file(&file, path)?;
     let mut overlapped = Overlapped {
         internal: 0,
         internal_high: 0,
@@ -152,14 +141,8 @@ pub fn try_acquire_private_exclusive_file_lease(
     Ok(PrivateExclusiveFileLease { _file: file })
 }
 
-#[cfg(unix)]
-fn finish_private_exclusive_file_lease(
-    file: std::fs::File,
-    path: &Path,
-    operation: libc::c_int,
-) -> io::Result<PrivateExclusiveFileLease> {
-    use std::os::fd::AsRawFd;
-
+#[cfg(any(unix, windows))]
+fn validate_lease_file(file: &std::fs::File, path: &Path) -> io::Result<()> {
     let metadata = file
         .metadata()
         .map_err(|error| io_context("read private lease file metadata", path, error))?;
@@ -172,6 +155,18 @@ fn finish_private_exclusive_file_lease(
             ),
         ));
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn finish_private_exclusive_file_lease(
+    file: std::fs::File,
+    path: &Path,
+    operation: libc::c_int,
+) -> io::Result<PrivateExclusiveFileLease> {
+    use std::os::fd::AsRawFd;
+
+    validate_lease_file(&file, path)?;
     set_handle_private(&file)
         .map_err(|error| io_context("set private lease file mode", path, error))?;
 
@@ -391,53 +386,41 @@ fn walk_directory_path(
 
     #[cfg(target_vendor = "apple")]
     let (mut current, components, mut current_path) = open_apple_authorized_ancestor(path)?;
-    // Android denies private-root ancestors; OpenBSD unveil hides them.
-    // Start at an authorized directory, then keep the descriptor-relative walk.
-    #[cfg(any(target_os = "android", target_os = "openbsd"))]
+    #[cfg(not(target_vendor = "apple"))]
     let (mut current, mut current_path): (OwnedFd, PathBuf) = {
-        let start = if path.is_absolute() {
-            Path::new("/")
-        } else {
-            Path::new(".")
-        };
-        let mut options = OpenOptions::new();
         use std::os::unix::fs::OpenOptionsExt;
+        let start = Path::new(if path.is_absolute() { "/" } else { "." });
+        let mut options = OpenOptions::new();
         options.read(true).custom_flags(
             libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         );
-        let (depth, directory, anchor) =
-            open_walk_anchor(start, &components, |prefix| options.open(prefix)).map_err(
-                |error| io_context("locate openable directory-walk anchor", path, error),
-            )?;
-        #[cfg(target_os = "openbsd")]
-        if depth > 0 {
-            verify_unveil_anchor(&anchor, &directory)?;
+        // Android denies private-root ancestors; OpenBSD unveil hides them.
+        // Start at an authorized directory, then keep the descriptor-relative walk.
+        #[cfg(any(target_os = "android", target_os = "openbsd"))]
+        {
+            let (depth, directory, anchor) =
+                open_walk_anchor(start, &components, |prefix| options.open(prefix)).map_err(
+                    |error| io_context("locate openable directory-walk anchor", path, error),
+                )?;
+            #[cfg(target_os = "openbsd")]
+            if depth > 0 {
+                verify_unveil_anchor(&anchor, &directory)?;
+            }
+            components.drain(..depth);
+            (directory.into(), anchor)
         }
-        components.drain(..depth);
-        (directory.into(), anchor)
-    };
-    #[cfg(not(any(target_vendor = "apple", target_os = "android", target_os = "openbsd")))]
-    let (mut current, mut current_path): (OwnedFd, PathBuf) = {
-        let start = if path.is_absolute() {
-            Path::new("/")
-        } else {
-            Path::new(".")
-        };
-        let mut options = OpenOptions::new();
-        use std::os::unix::fs::OpenOptionsExt;
-        options.read(true).custom_flags(
-            libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        );
-        let directory = options
-            .open(start)
-            .map(Into::into)
-            .map_err(|error| io_context("open directory-walk anchor", start, error))?;
-        (directory, start.to_owned())
+        #[cfg(not(any(target_os = "android", target_os = "openbsd")))]
+        {
+            let directory = options
+                .open(start)
+                .map_err(|error| io_context("open directory-walk anchor", start, error))?;
+            (directory.into(), start.to_owned())
+        }
     };
     let mut leaf_created = false;
 
-    for (index, component) in components.iter().enumerate() {
-        let component_path = current_path.join(component);
+    for component in &components {
+        current_path.push(component);
         let component = CString::new(component.as_bytes()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -461,7 +444,7 @@ fn walk_directory_path(
                     if mkdir_error.kind() != io::ErrorKind::AlreadyExists {
                         return Err(io_context(
                             "create directory component",
-                            &component_path,
+                            &current_path,
                             mkdir_error,
                         ));
                     }
@@ -469,29 +452,21 @@ fn walk_directory_path(
                 open_directory_at(current.as_raw_fd(), &component).map_err(|error| {
                     io_context(
                         "open newly created directory component",
-                        &component_path,
+                        &current_path,
                         error,
                     )
                 })?
             }
             Err(error) => {
-                return Err(io_context(
-                    "open directory component",
-                    &component_path,
-                    error,
-                ));
+                return Err(io_context("open directory component", &current_path, error));
             }
         };
         if created {
-            fchmod_directory(next.as_raw_fd(), platform_mode).map_err(|error| {
-                io_context("set created directory mode", &component_path, error)
-            })?;
+            fchmod_directory(next.as_raw_fd(), platform_mode)
+                .map_err(|error| io_context("set created directory mode", &current_path, error))?;
         }
-        if index + 1 == components.len() {
-            leaf_created = created;
-        }
+        leaf_created = created;
         current = next;
-        current_path = component_path;
     }
 
     if policy == ExistingDirectoryMode::Enforce && !leaf_created {
@@ -873,8 +848,8 @@ fn resolve_platform_directory_aliases(
         if !trusted.contains(&facts.uid) {
             return Err(untrusted_alias(&resolved, "symlink is not trusted-owned"));
         }
-        let parent = resolved.parent().unwrap_or(Path::new("/")).to_owned();
-        verify_trusted_directory_chain(&parent, trusted, &mut inspect)?;
+        let parent = resolved.parent().unwrap_or(Path::new("/"));
+        verify_trusted_directory_chain(parent, trusted, &mut inspect)?;
         let target = resolve_link_target(&resolved, &target)?;
         verify_trusted_directory_chain(&target, trusted, &mut inspect)?;
         resolved = target;
@@ -972,9 +947,7 @@ pub fn create_dir_all_private(path: &Path) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        builder.create(path)
+        std::fs::DirBuilder::new().recursive(true).create(path)
     }
 }
 
@@ -992,9 +965,7 @@ pub fn create_missing_dirs_private(path: &Path) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        builder.create(path)
+        std::fs::DirBuilder::new().recursive(true).create(path)
     }
 }
 
@@ -1002,12 +973,7 @@ pub fn create_missing_dirs_private(path: &Path) -> io::Result<()> {
 /// file and tightens a pre-existing file to 0600 before truncating and writing.
 pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
-    let mut options = OpenOptions::new();
-    options.write(true).create(true);
-    set_private_file_mode(&mut options);
-    let mut file = options.open(path)?;
-    verify_regular_file(&file)?;
-    set_handle_private(&file)?;
+    let mut file = open_private_for_write(path, OpenOptions::new().write(true))?;
     file.set_len(0)?;
     file.write_all(bytes)?;
     file.sync_all()
@@ -1016,9 +982,12 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Open `path` for appending, creating it 0600; verifies it is a regular file
 /// and tightens a pre-existing file to 0600.
 pub fn open_private_append(path: &Path) -> io::Result<std::fs::File> {
-    let mut options = OpenOptions::new();
-    options.create(true).append(true);
-    set_private_file_mode(&mut options);
+    open_private_for_write(path, OpenOptions::new().append(true))
+}
+
+fn open_private_for_write(path: &Path, options: &mut OpenOptions) -> io::Result<std::fs::File> {
+    options.create(true);
+    set_private_file_mode(options);
     let file = options.open(path)?;
     verify_regular_file(&file)?;
     set_handle_private(&file)?;
@@ -1040,12 +1009,7 @@ pub fn create_new_private(path: &Path) -> io::Result<std::fs::File> {
 /// Opens and closes a descriptor on the file. Never use it for a SQLite
 /// database or sidecar: use [`ensure_private_db_files`].
 pub fn ensure_private_file(path: &Path) -> io::Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true);
-    set_private_file_mode(&mut options);
-    let file = options.open(path)?;
-    verify_regular_file(&file)?;
-    set_handle_private(&file)
+    open_private_for_write(path, OpenOptions::new().write(true)).map(drop)
 }
 
 /// Tighten an existing regular file at `path` to 0600; `Ok(())` when it does
@@ -1056,9 +1020,7 @@ pub fn ensure_private_file(path: &Path) -> io::Result<()> {
 pub fn tighten_existing_private_file(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        let mut options = OpenOptions::new();
-        options.read(true);
-        match open_existing_regular_nofollow(path, &mut options) {
+        match open_existing_regular_nofollow(path, OpenOptions::new().read(true)) {
             Ok(file) => set_handle_private(&file),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err),
@@ -1240,21 +1202,15 @@ fn set_handle_private(file: &std::fs::File) -> io::Result<()> {
 pub fn parse_octal_mode(value: &str) -> Result<u32, String> {
     let trimmed = value.trim();
     let digits = trimmed.strip_prefix("0o").unwrap_or(trimmed);
-    if digits.is_empty()
-        || !digits
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() && byte < b'8')
-    {
+    if digits.is_empty() || !digits.bytes().all(|byte| matches!(byte, b'0'..=b'7')) {
         return Err(format!(
             "expected octal digits (e.g. 0600), got {trimmed:?}"
         ));
     }
-    let mode = u32::from_str_radix(digits, 8)
-        .map_err(|_| format!("octal mode out of range, got {trimmed:?}"))?;
-    if mode > MAX_MODE {
-        return Err(format!("octal mode out of range, got {trimmed:?}"));
-    }
-    Ok(mode)
+    u32::from_str_radix(digits, 8)
+        .ok()
+        .filter(|mode| *mode <= MAX_MODE)
+        .ok_or_else(|| format!("octal mode out of range, got {trimmed:?}"))
 }
 
 /// Device/inode identity of a bound Unix socket path entry.
@@ -1596,7 +1552,41 @@ mod tests {
 #[cfg(all(test, unix))]
 mod unix_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn set_mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn write_permissive(path: &Path, contents: &[u8]) {
+        std::fs::write(path, contents).unwrap();
+        set_mode(path, 0o644);
+    }
+
+    fn directory_symlink(root: &Path, name: &str) -> (PathBuf, PathBuf) {
+        let target = root.join("target");
+        let link = root.join(name);
+        std::fs::create_dir(&target).unwrap();
+        set_mode(&target, 0o755);
+        symlink(&target, &link).unwrap();
+        (target, link)
+    }
+
+    fn create_fifo(path: &Path, mode: libc::mode_t) {
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), mode) }, 0);
+    }
+
+    #[track_caller]
+    fn private_file_errors(path: &Path, contents: &[u8]) -> [io::Error; 4] {
+        [
+            write_private(path, contents).unwrap_err(),
+            open_private_append(path).unwrap_err(),
+            ensure_private_file(path).unwrap_err(),
+            tighten_existing_private_file(path).unwrap_err(),
+        ]
+    }
 
     fn mode_of(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
@@ -1623,8 +1613,7 @@ mod unix_tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"secret");
 
         // An existing permissive file is tightened and truncated.
-        std::fs::write(&path, b"a longer, older secret").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_permissive(&path, b"a longer, older secret");
         write_private(&path, b"new").unwrap();
         assert_eq!(mode_of(&path), 0o600);
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
@@ -1639,8 +1628,7 @@ mod unix_tests {
         drop(open_private_append(&path).unwrap());
         assert_eq!(mode_of(&path), 0o600);
 
-        std::fs::write(&path, b"first\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_permissive(&path, b"first\n");
         open_private_append(&path)
             .unwrap()
             .write_all(b"second\n")
@@ -1656,20 +1644,17 @@ mod unix_tests {
         drop(try_acquire_private_exclusive_file_lease(&path).unwrap());
         assert_eq!(mode_of(&path), 0o600);
 
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        set_mode(&path, 0o644);
         drop(try_acquire_private_exclusive_file_lease(&path).unwrap());
         assert_eq!(mode_of(&path), 0o600);
     }
 
     #[test]
     fn private_exclusive_file_lease_refuses_a_non_regular_file() {
-        use std::os::unix::ffi::OsStrExt;
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("runtime.lock");
-        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        create_fifo(&path, 0o600);
+        set_mode(&path, 0o644);
 
         let error = try_acquire_private_exclusive_file_lease(&path).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -1751,8 +1736,7 @@ mod unix_tests {
     fn ensure_private_file_tightens_existing_mode() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db.sqlite");
-        std::fs::write(&path, b"data").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_permissive(&path, b"data");
         ensure_private_file(&path).unwrap();
         assert_eq!(mode_of(&path), 0o600);
         assert_eq!(std::fs::read(&path).unwrap(), b"data", "contents untouched");
@@ -1767,29 +1751,20 @@ mod unix_tests {
         let path = dir.path().join("db.sqlite-wal");
         tighten_existing_private_file(&path).unwrap();
         assert!(!path.exists(), "a missing file stays missing");
-        std::fs::write(&path, b"wal").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_permissive(&path, b"wal");
         tighten_existing_private_file(&path).unwrap();
         assert_eq!(mode_of(&path), 0o600);
     }
 
     #[test]
     fn private_file_helpers_do_not_follow_final_symlinks() {
-        use std::os::unix::fs::symlink;
-
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target.txt");
         let link = dir.path().join("artifact");
-        std::fs::write(&target, b"unchanged").unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_permissive(&target, b"unchanged");
         symlink(&target, &link).unwrap();
 
-        for error in [
-            write_private(&link, b"replacement").unwrap_err(),
-            open_private_append(&link).unwrap_err(),
-            ensure_private_file(&link).unwrap_err(),
-            tighten_existing_private_file(&link).unwrap_err(),
-        ] {
+        for error in private_file_errors(&link, b"replacement") {
             assert!(refused_symlink(&error), "{error}");
         }
         assert_eq!(std::fs::read(&target).unwrap(), b"unchanged");
@@ -1800,14 +1775,13 @@ mod unix_tests {
     fn ensure_private_db_files_tightens_main_db_and_stale_sidecars() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("cache.sqlite");
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let path = dir.path().join(format!("cache.sqlite{suffix}"));
-            std::fs::write(&path, b"x").unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for suffix in DB_FILE_SUFFIXES {
+            let path = db_file(&db, suffix);
+            write_permissive(&path, b"x");
         }
         ensure_private_db_files(&db).unwrap();
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let path = dir.path().join(format!("cache.sqlite{suffix}"));
+        for suffix in DB_FILE_SUFFIXES {
+            let path = db_file(&db, suffix);
             assert_eq!(mode_of(&path), 0o600, "suffix {suffix:?}");
         }
         // Missing sidecars are fine.
@@ -1824,20 +1798,15 @@ mod unix_tests {
 
     #[test]
     fn ensure_private_db_files_refuses_symlinks_without_touching_targets() {
-        use std::os::unix::fs::symlink;
-
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target.txt");
-        std::fs::write(&target, b"unchanged").unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
-        for (index, suffix) in ["", "-wal", "-shm", "-journal"].into_iter().enumerate() {
+        write_permissive(&target, b"unchanged");
+        for (index, suffix) in DB_FILE_SUFFIXES.into_iter().enumerate() {
             let db = dir.path().join(format!("{index}.sqlite"));
             if !suffix.is_empty() {
                 std::fs::write(&db, b"").unwrap();
             }
-            let mut link = db.as_os_str().to_owned();
-            link.push(suffix);
-            symlink(&target, &link).unwrap();
+            symlink(&target, db_file(&db, suffix)).unwrap();
             let error = ensure_private_db_files(&db).unwrap_err();
             assert_eq!(
                 error.kind(),
@@ -1857,12 +1826,9 @@ mod unix_tests {
     /// `lstat` validated it.
     #[test]
     fn db_chmod_after_a_symlink_swap_leaves_the_target_alone() {
-        use std::os::unix::fs::symlink;
-
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target.txt");
-        std::fs::write(&target, b"unchanged").unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_permissive(&target, b"unchanged");
         let swapped = dir.path().join("db.sqlite-wal");
         symlink(&target, &swapped).unwrap();
 
@@ -1871,7 +1837,6 @@ mod unix_tests {
         assert_eq!(mode_of(&target), 0o644);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            use std::os::unix::ffi::OsStrExt;
             let c_path = std::ffi::CString::new(swapped.as_os_str().as_bytes()).unwrap();
             assert!(chmod_private_through_o_path(&c_path).is_err());
             assert_eq!(mode_of(&target), 0o644);
@@ -1940,7 +1905,7 @@ mod unix_tests {
                 let path = db_file(&db, suffix);
                 std::fs::write(&path, b"x").unwrap();
                 // Permissive, so the tightening path runs under the lock.
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+                set_mode(&path, 0o644);
                 let file = OpenOptions::new().read(true).open(&path).unwrap();
                 fcntl_lock(&file, libc::F_RDLCK as _).unwrap();
                 file
@@ -1954,9 +1919,8 @@ mod unix_tests {
         // The old-glibc fallback must be just as lock-safe.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         for suffix in DB_FILE_SUFFIXES {
-            use std::os::unix::ffi::OsStrExt;
             let path = db_file(&db, suffix);
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            set_mode(&path, 0o644);
             let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
             chmod_private_through_o_path(&c_path).unwrap();
             assert_eq!(mode_of(&path), 0o600, "suffix {suffix:?}");
@@ -1993,7 +1957,7 @@ mod unix_tests {
         let leaf = ancestor.join("private");
         std::fs::create_dir_all(&leaf).unwrap();
         for existing in [&ancestor, &leaf] {
-            std::fs::set_permissions(existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+            set_mode(existing, 0o755);
         }
         create_dir_all_private(&leaf).unwrap();
         assert_eq!(mode_of(&leaf), 0o700);
@@ -2005,7 +1969,7 @@ mod unix_tests {
         let dir = tempfile::tempdir().unwrap();
         let shared = dir.path().join("shared");
         std::fs::create_dir(&shared).unwrap();
-        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        set_mode(&shared, 0o755);
 
         let leaf = shared.join("a").join("b");
         create_missing_dirs_private(&leaf).unwrap();
@@ -2023,14 +1987,8 @@ mod unix_tests {
 
     #[test]
     fn create_dir_all_private_does_not_follow_final_symlink() {
-        use std::os::unix::fs::symlink;
-
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("target");
-        let link = dir.path().join("private");
-        std::fs::create_dir(&target).unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
-        symlink(&target, &link).unwrap();
+        let (target, link) = directory_symlink(dir.path(), "private");
 
         let error = create_dir_all_private(&link).unwrap_err();
         assert!(refused_symlink(&error), "{error}");
@@ -2039,15 +1997,8 @@ mod unix_tests {
 
     #[test]
     fn create_dir_all_private_rejects_intermediate_symlinks_and_fifos() {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::symlink;
-
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("target");
-        let link = dir.path().join("link");
-        std::fs::create_dir(&target).unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
-        symlink(&target, &link).unwrap();
+        let (target, link) = directory_symlink(dir.path(), "link");
 
         let error = create_dir_all_private(&link.join("child")).unwrap_err();
         assert_untrusted_alias_refusal(&error);
@@ -2055,9 +2006,8 @@ mod unix_tests {
         assert_eq!(mode_of(&target), 0o755);
 
         let fifo = dir.path().join("fifo");
-        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
-        std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o644)).unwrap();
+        create_fifo(&fifo, 0o644);
+        set_mode(&fifo, 0o644);
 
         let error = create_dir_all_private(&fifo).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotADirectory, "{error}");
@@ -2085,14 +2035,12 @@ mod unix_tests {
 
     #[test]
     fn private_file_helpers_reject_fifos_without_hanging_or_tightening() {
-        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::OpenOptionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("artifact.fifo");
-        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
-        std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o644)).unwrap();
+        create_fifo(&fifo, 0o644);
+        set_mode(&fifo, 0o644);
 
         // Hold an open peer descriptor first so even an open that succeeds
         // without ENXIO must still be rejected by the regular-file check.
@@ -2103,24 +2051,14 @@ mod unix_tests {
             .open(&fifo)
             .unwrap();
 
-        for error in [
-            write_private(&fifo, b"secret").unwrap_err(),
-            open_private_append(&fifo).unwrap_err(),
-            ensure_private_file(&fifo).unwrap_err(),
-            tighten_existing_private_file(&fifo).unwrap_err(),
-        ] {
+        for error in private_file_errors(&fifo, b"secret") {
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
         }
         assert_eq!(mode_of(&fifo), 0o644, "FIFO mode must remain untouched");
         drop(peer);
 
         // With no peer attached, O_NONBLOCK keeps every helper non-blocking.
-        for error in [
-            write_private(&fifo, b"secret").unwrap_err(),
-            open_private_append(&fifo).unwrap_err(),
-            ensure_private_file(&fifo).unwrap_err(),
-            tighten_existing_private_file(&fifo).unwrap_err(),
-        ] {
+        for error in private_file_errors(&fifo, b"secret") {
             assert!(
                 error.kind() == io::ErrorKind::InvalidInput
                     || error.raw_os_error() == Some(libc::ENXIO),
@@ -2135,7 +2073,7 @@ mod unix_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("shared");
         std::fs::create_dir(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
+        set_mode(&path, 0o750);
 
         let preserved = prepare_directory_path(&path, 0o700, ExistingDirectoryMode::Preserve)
             .expect("preserve existing directory");
@@ -2171,10 +2109,10 @@ mod unix_tests {
         let dir = tempfile::tempdir().unwrap();
         let parent = std::fs::canonicalize(dir.path()).unwrap().join("read-only");
         std::fs::create_dir(&parent).unwrap();
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+        set_mode(&parent, 0o500);
         let child = parent.join("child");
         let result = prepare_directory_path(&child, 0o700, ExistingDirectoryMode::Preserve);
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        set_mode(&parent, 0o700);
         let error = result.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(
@@ -2230,14 +2168,8 @@ mod unix_tests {
 
     #[test]
     fn prepare_directory_path_rejects_symlinks_in_any_component() {
-        use std::os::unix::fs::symlink;
-
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("target");
-        let link = dir.path().join("link");
-        std::fs::create_dir(&target).unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
-        symlink(&target, &link).unwrap();
+        let (target, link) = directory_symlink(dir.path(), "link");
 
         // Alias verification refuses a symlinked prefix the user owns before
         // the walk runs; the walk's no-follow open refuses a symlinked leaf.
@@ -2274,12 +2206,10 @@ mod unix_tests {
 
     #[test]
     fn inspect_directory_path_checks_without_creating_or_changing() {
-        use std::os::unix::fs::symlink;
-
         let dir = tempfile::tempdir().unwrap();
         let existing = dir.path().join("existing");
         std::fs::create_dir(&existing).unwrap();
-        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o777)).unwrap();
+        set_mode(&existing, 0o777);
         let inspected = inspect_directory_path(&existing)
             .expect("inspect existing directory")
             .expect("existing directory is reported");
@@ -2339,11 +2269,11 @@ mod unix_tests {
         let inner = blocked.join("inner");
         std::fs::create_dir_all(inner.join("leaf")).unwrap();
         // Traversal without read, as Android grants on `/data`.
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o111)).unwrap();
+        set_mode(&blocked, 0o111);
 
         let anchor = walk_anchor(dir.path(), &["blocked", "inner", "leaf"]);
 
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        set_mode(&blocked, 0o700);
         assert_eq!(
             anchor.expect("anchor below the traverse-only ancestor"),
             (2, inner)
@@ -2359,11 +2289,11 @@ mod unix_tests {
         let blocked = dir.path().join("readable").join("blocked");
         let inner = blocked.join("inner");
         std::fs::create_dir_all(&inner).unwrap();
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o111)).unwrap();
+        set_mode(&blocked, 0o111);
 
         let anchor = walk_anchor(dir.path(), &["readable", "blocked", "inner"]);
 
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        set_mode(&blocked, 0o700);
         assert_eq!(
             anchor.expect("anchor below the blocked ancestor"),
             (3, inner)
@@ -2374,8 +2304,7 @@ mod unix_tests {
     #[test]
     fn unveil_directory_walk() {
         use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::symlink;
+
         use std::process::Command;
 
         let Some(root) = std::env::var_os("FS_PRIVATE_UNVEIL_ROOT") else {
@@ -2472,8 +2401,6 @@ mod unix_tests {
 
     #[test]
     fn open_walk_anchor_rejects_a_symlinked_prefix_component() {
-        use std::os::unix::fs::symlink;
-
         let dir = tempfile::tempdir().unwrap();
         let outside = dir.path().join("outside");
         std::fs::create_dir_all(outside.join("leaf")).unwrap();
@@ -2497,8 +2424,6 @@ mod unix_tests {
 
     #[test]
     fn open_walk_anchor_rejects_a_symlink_below_a_denied_ancestor() {
-        use std::os::unix::fs::symlink;
-
         if effectively_root() {
             return;
         }
@@ -2509,11 +2434,11 @@ mod unix_tests {
         std::fs::create_dir(&blocked).unwrap();
         symlink(&outside, blocked.join("link")).unwrap();
         // Traversal without read, as Android grants on `/data`.
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o111)).unwrap();
+        set_mode(&blocked, 0o111);
 
         let (anchor, probed) = walk_anchor_probing(dir.path(), &["blocked", "link", "leaf"]);
 
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        set_mode(&blocked, 0o700);
         let error = anchor.expect_err("symlink below a denied ancestor");
         // The denial is forgiven, the symlink below it is not.
         assert_ne!(error.kind(), io::ErrorKind::PermissionDenied);
@@ -2564,26 +2489,14 @@ mod unix_tests {
         ]
     }
 
-    fn replacing(
-        tree: Vec<(&'static str, PathFacts)>,
-        path: &str,
-        facts: PathFacts,
-    ) -> Vec<(&'static str, PathFacts)> {
-        tree.into_iter()
-            .map(|(candidate, existing)| {
-                if candidate == path {
-                    (candidate, facts.clone())
-                } else {
-                    (candidate, existing)
-                }
-            })
-            .collect()
-    }
-
-    fn without(tree: Vec<(&'static str, PathFacts)>, path: &str) -> Vec<(&'static str, PathFacts)> {
-        tree.into_iter()
-            .filter(|(candidate, _)| *candidate != path)
-            .collect()
+    fn replacing(path: &str, facts: PathFacts) -> Vec<(&'static str, PathFacts)> {
+        let mut tree = android_namespace();
+        let (_, entry) = tree
+            .iter_mut()
+            .find(|(candidate, _)| *candidate == path)
+            .expect("known Android path");
+        *entry = facts;
+        tree
     }
 
     fn inspector(
@@ -2635,40 +2548,28 @@ mod unix_tests {
 
     #[test]
     fn resolve_platform_directory_aliases_rejects_an_untrusted_alias_owner() {
-        let tree = replacing(
-            android_namespace(),
-            "/data/user/0",
-            symlink_facts("/data/data", 10491),
-        );
+        let tree = replacing("/data/user/0", symlink_facts("/data/data", 10491));
         let error = resolve_aliases(ALIASED_PATH, tree).expect_err("app-owned alias");
         assert_alias_refused(&error, "/data/user/0", "symlink is not trusted-owned");
     }
 
     #[test]
     fn resolve_platform_directory_aliases_rejects_an_untrusted_group_writable_ancestor() {
-        let tree = replacing(
-            android_namespace(),
-            "/data",
-            directory_facts(0, 2000, 0o775),
-        );
+        let tree = replacing("/data", directory_facts(0, 2000, 0o775));
         let error = resolve_aliases(ALIASED_PATH, tree).expect_err("group-writable ancestor");
         assert_alias_refused(&error, "/data", "component is not trusted-owned");
     }
 
     #[test]
     fn resolve_platform_directory_aliases_rejects_a_world_writable_ancestor() {
-        let tree = replacing(android_namespace(), "/data", directory_facts(0, 0, 0o777));
+        let tree = replacing("/data", directory_facts(0, 0, 0o777));
         let error = resolve_aliases(ALIASED_PATH, tree).expect_err("world-writable ancestor");
         assert_alias_refused(&error, "/data", "component is not trusted-owned");
     }
 
     #[test]
     fn resolve_platform_directory_aliases_rejects_an_untrusted_alias_target() {
-        let tree = replacing(
-            android_namespace(),
-            "/data/data",
-            directory_facts(10491, 10491, 0o700),
-        );
+        let tree = replacing("/data/data", directory_facts(10491, 10491, 0o700));
         let error = resolve_aliases(ALIASED_PATH, tree).expect_err("app-owned alias target");
         assert_alias_refused(&error, "/data/data", "component is not trusted-owned");
     }
@@ -2697,15 +2598,11 @@ mod unix_tests {
             gid: 0,
             mode: 0o755,
         };
-        let tree = replacing(android_namespace(), "/data/data", symlinked_target);
+        let tree = replacing("/data/data", symlinked_target);
         let error = resolve_aliases(ALIASED_PATH, tree).expect_err("symlinked alias target");
         assert_alias_refused(&error, "/data/data", "component is not a directory");
 
-        let tree = replacing(
-            android_namespace(),
-            "/data/user/0",
-            symlink_facts("../data", 0),
-        );
+        let tree = replacing("/data/user/0", symlink_facts("../data", 0));
         let error = resolve_aliases(ALIASED_PATH, tree).expect_err("`..` in the alias target");
         assert_alias_refused(&error, "/data/user/0", "target is not a plain path");
     }
@@ -2729,7 +2626,8 @@ mod unix_tests {
 
     #[test]
     fn resolve_platform_directory_aliases_keeps_components_below_a_missing_one() {
-        let tree = without(android_namespace(), "/data/data/pkg");
+        let mut tree = android_namespace();
+        tree.retain(|(path, _)| *path != "/data/data/pkg");
         assert_eq!(
             resolve_aliases(ALIASED_PATH, tree).expect("alias above a missing component"),
             Some(PathBuf::from(CANONICAL_PATH))
@@ -2759,8 +2657,6 @@ mod unix_tests {
 
     #[test]
     fn resolve_platform_directory_aliases_rejects_a_real_untrusted_symlinked_prefix() {
-        use std::os::unix::fs::symlink;
-
         if effectively_root() {
             return;
         }
@@ -2830,8 +2726,6 @@ mod unix_tests {
 
     #[test]
     fn prepared_directory_lease_rejects_invalid_names_and_symlink_targets() {
-        use std::os::unix::fs::symlink;
-
         let dir = tempfile::tempdir().unwrap();
         let prepared = prepare_directory_path(
             dir.path(),
@@ -2861,8 +2755,7 @@ mod unix_tests {
 
         let target = dir.path().join("target");
         let link = dir.path().join("lease-link");
-        std::fs::write(&target, b"unchanged").unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_permissive(&target, b"unchanged");
         symlink(&target, &link).unwrap();
 
         let error = prepared
@@ -2954,9 +2847,6 @@ mod unix_tests {
 
     #[test]
     fn open_existing_regular_nofollow_rejects_symlinks_directories_and_fifos() {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::symlink;
-
         let dir = tempfile::tempdir().unwrap();
         let regular = dir.path().join("regular");
         std::fs::write(&regular, b"ok").unwrap();
@@ -2978,8 +2868,7 @@ mod unix_tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
 
         let fifo = dir.path().join("fifo");
-        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        create_fifo(&fifo, 0o600);
         let err = open_existing_regular_nofollow(&fifo, OpenOptions::new().read(true)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
     }

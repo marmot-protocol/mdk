@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use marmot_app::{
     AppAccountDevicesActivation, AppBlobEndpoint, AppDisbandFailureReason, AppDisbandRequest,
     AppGroupAdminPolicyComponent, AppGroupConversationSnapshot, AppGroupEncryptedMediaComponent,
-    AppGroupHydrationQuarantineReason, AppGroupLifecycleState, AppGroupMemberIds,
-    AppGroupMemberRecord, AppGroupMlsState, AppGroupNostrRoutingComponent,
+    AppGroupEncryptionStatus, AppGroupHydrationQuarantineReason, AppGroupLifecycleState,
+    AppGroupMemberIds, AppGroupMemberRecord, AppGroupMlsState, AppGroupNostrRoutingComponent,
     AppGroupProfileComponent, AppGroupRecord, AppGroupRoster, AppProtocolProfile,
     AppQuarantinedGroup, AppReInitSuccessorStatus, CreatedGroup, ExternalTreeInviteAcceptOutcome,
     ExternalTreeInviteHost, GroupInviteDeclineResult, PendingExternalTreeInvite,
@@ -1434,16 +1434,19 @@ impl From<ExternalTreeInviteAcceptOutcome> for ExternalTreeInviteAcceptOutcomeFf
     }
 }
 
+fn member_npub(account_id_hex: &str) -> Result<String, MarmotKitError> {
+    npub_for_account_id(account_id_hex).map_err(|err| MarmotKitError::InvalidIdentity {
+        details: err.to_string(),
+    })
+}
+
 pub(crate) fn normalize_member_ref_ffi(member_ref: &str) -> Result<MemberRefFfi, MarmotKitError> {
     let canonical = canonical_member_ref_input(member_ref);
     let account_id_hex =
-        account_id_hex_from_ref(&canonical).map_err(|err| MarmotKitError::InvalidIdentity {
+        account_id_hex_from_ref(canonical).map_err(|err| MarmotKitError::InvalidIdentity {
             details: err.to_string(),
         })?;
-    let npub =
-        npub_for_account_id(&account_id_hex).map_err(|err| MarmotKitError::InvalidIdentity {
-            details: err.to_string(),
-        })?;
+    let npub = member_npub(&account_id_hex)?;
     Ok(MemberRefFfi {
         member_ref: account_id_hex.clone(),
         account_id_hex,
@@ -1451,7 +1454,7 @@ pub(crate) fn normalize_member_ref_ffi(member_ref: &str) -> Result<MemberRefFfi,
     })
 }
 
-fn canonical_member_ref_input(member_ref: &str) -> String {
+fn canonical_member_ref_input(member_ref: &str) -> &str {
     let trimmed = member_ref.trim();
     let without_nostr = trimmed.strip_prefix("nostr:").unwrap_or(trimmed);
     let without_profile = without_nostr
@@ -1463,7 +1466,6 @@ fn canonical_member_ref_input(member_ref: &str) -> String {
         .unwrap_or(without_profile)
         .trim_matches('/')
         .trim()
-        .to_string()
 }
 
 pub(crate) fn group_details_ffi(
@@ -1473,15 +1475,11 @@ pub(crate) fn group_details_ffi(
     my_account_id_hex: &str,
     display_names: HashMap<String, String>,
 ) -> Result<GroupDetailsFfi, MarmotKitError> {
-    let admin_ids = group.admins.iter().cloned().collect::<HashSet<_>>();
+    let admin_ids = group.admins.iter().collect::<HashSet<_>>();
     let members = members
         .into_iter()
         .map(|member| {
-            let npub = npub_for_account_id(&member.member_id_hex).map_err(|err| {
-                MarmotKitError::InvalidIdentity {
-                    details: err.to_string(),
-                }
-            })?;
+            let npub = member_npub(&member.member_id_hex)?;
             Ok(GroupMemberDetailsFfi {
                 is_admin: admin_ids.contains(&member.member_id_hex),
                 is_self: member.member_id_hex == my_account_id_hex,
@@ -1532,11 +1530,7 @@ pub(crate) fn group_roster_ffi(roster: AppGroupRoster) -> Result<GroupRosterFfi,
         .members
         .into_iter()
         .map(|member| {
-            let npub = npub_for_account_id(&member.member_id_hex).map_err(|err| {
-                MarmotKitError::InvalidIdentity {
-                    details: err.to_string(),
-                }
-            })?;
+            let npub = member_npub(&member.member_id_hex)?;
             Ok(GroupMemberDetailsFfi {
                 member_id_hex: member.member_id_hex,
                 account: member.account,
@@ -1655,6 +1649,29 @@ pub(crate) fn group_conversation_snapshot_ffi(
     }
 }
 
+/// Derived encryption classification for a group's active MLS ciphersuite.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
+pub enum GroupEncryptionStatusFfi {
+    /// Terminal record (removed, disbanded, or reinitialized) or no live,
+    /// recognized MLS ciphersuite is present.
+    #[default]
+    Unavailable,
+    /// Active group operating on a classical MLS ciphersuite.
+    Classical,
+    /// Active group operating on a post-quantum MLS ciphersuite.
+    PostQuantum,
+}
+
+impl From<AppGroupEncryptionStatus> for GroupEncryptionStatusFfi {
+    fn from(value: AppGroupEncryptionStatus) -> Self {
+        match value {
+            AppGroupEncryptionStatus::Unavailable => Self::Unavailable,
+            AppGroupEncryptionStatus::Classical => Self::Classical,
+            AppGroupEncryptionStatus::PostQuantum => Self::PostQuantum,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum GroupLifecycleStateFfi {
     Stable,
@@ -1756,6 +1773,10 @@ pub struct AppGroupMlsStateFfi {
     /// queued meanwhile.
     #[uniffi(default = false)]
     pub convergence_parked: bool,
+    /// Derived encryption classification for the group's active MLS
+    /// ciphersuite. `Unavailable` for terminal records (removed, disbanded, or
+    /// reinitialized) or when no live, recognized MLS ciphersuite is present.
+    pub encryption_status: GroupEncryptionStatusFfi,
 }
 
 impl From<AppGroupMlsState> for AppGroupMlsStateFfi {
@@ -1775,6 +1796,7 @@ impl From<AppGroupMlsState> for AppGroupMlsStateFfi {
             disbanding_blockers: value.disbanding_blockers,
             disband_request: value.disband_request.map(Into::into),
             convergence_parked: value.convergence_parked,
+            encryption_status: value.encryption_status.into(),
         }
     }
 }
@@ -1982,6 +2004,22 @@ mod group_state_tests {
             AppProtocolProfileFfi::from(AppProtocolProfile::Legacy),
             AppProtocolProfileFfi::Legacy
         ));
+        for (native, expected) in [
+            (
+                AppGroupEncryptionStatus::Unavailable,
+                GroupEncryptionStatusFfi::Unavailable,
+            ),
+            (
+                AppGroupEncryptionStatus::Classical,
+                GroupEncryptionStatusFfi::Classical,
+            ),
+            (
+                AppGroupEncryptionStatus::PostQuantum,
+                GroupEncryptionStatusFfi::PostQuantum,
+            ),
+        ] {
+            assert_eq!(GroupEncryptionStatusFfi::from(native), expected);
+        }
     }
 
     #[test]
@@ -2107,6 +2145,10 @@ mod group_state_tests {
         assert_eq!(
             details.mls_state.lifecycle_state,
             GroupLifecycleStateFfi::Stable
+        );
+        assert_eq!(
+            details.mls_state.encryption_status,
+            GroupEncryptionStatusFfi::PostQuantum
         );
         assert!(group_management_state_ffi(self_id, &details, false).can_disband);
 

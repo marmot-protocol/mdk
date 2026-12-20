@@ -7,150 +7,6 @@ mod media_open_upgrade_tests;
 pub(crate) use baseline::BASELINE_VERSION;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use baseline::RENEWED_PER_DATABASE;
-#[path = "migrations/0001_initial_schema.rs"]
-mod migration_0001_initial_schema;
-#[path = "migrations/0002_account_device_signers.rs"]
-mod migration_0002_account_device_signers;
-#[path = "migrations/0003_group_foreign_keys.rs"]
-mod migration_0003_group_foreign_keys;
-#[path = "migrations/0004_app_timeline.rs"]
-mod migration_0004_app_timeline;
-#[path = "migrations/0005_account_projection.rs"]
-mod migration_0005_account_projection;
-#[path = "migrations/0006_chat_list_projection.rs"]
-mod migration_0006_chat_list_projection;
-#[path = "migrations/0007_timeline_projection_indexes.rs"]
-mod migration_0007_timeline_projection_indexes;
-#[path = "migrations/0008_timeline_invalidation_status.rs"]
-mod migration_0008_timeline_invalidation_status;
-#[path = "migrations/0009_app_event_source_epoch.rs"]
-mod migration_0009_app_event_source_epoch;
-#[path = "migrations/0010_encrypted_media_epoch_secrets.rs"]
-mod migration_0010_encrypted_media_epoch_secrets;
-#[path = "migrations/0011_chat_list_avatar_url.rs"]
-mod migration_0011_chat_list_avatar_url;
-#[path = "migrations/0012_app_event_origin_commit.rs"]
-mod migration_0012_app_event_origin_commit;
-#[path = "migrations/0013_app_event_kind_order_index.rs"]
-mod migration_0013_app_event_kind_order_index;
-#[path = "migrations/0014_message_timeline_reply_lookup_index.rs"]
-mod migration_0014_message_timeline_reply_lookup_index;
-#[path = "migrations/0015_member_validation_cache.rs"]
-mod migration_0015_member_validation_cache;
-#[path = "migrations/0016_leave_requests.rs"]
-mod migration_0016_leave_requests;
-#[path = "migrations/0017_notification_settings_default_on.rs"]
-mod migration_0017_notification_settings_default_on;
-#[path = "migrations/0018_account_group_self_membership.rs"]
-mod migration_0018_account_group_self_membership;
-#[path = "migrations/0019_chat_list_unread_mention_count.rs"]
-mod migration_0019_chat_list_unread_mention_count;
-#[path = "migrations/0020_message_modifier_edges.rs"]
-mod migration_0020_message_modifier_edges;
-#[path = "migrations/0021_push_token_owner_signatures.rs"]
-mod migration_0021_push_token_owner_signatures;
-#[path = "migrations/0022_chat_list_self_membership.rs"]
-mod migration_0022_chat_list_self_membership;
-#[path = "migrations/0023_chat_list_projection_version.rs"]
-mod migration_0023_chat_list_projection_version;
-#[path = "migrations/0024_pending_welcome_delivery.rs"]
-mod migration_0024_pending_welcome_delivery;
-#[path = "migrations/0025_chat_notification_settings.rs"]
-mod migration_0025_chat_notification_settings;
-#[path = "migrations/0026_message_drafts.rs"]
-mod migration_0026_message_drafts;
-#[path = "migrations/0027_app_event_moderation_grant.rs"]
-mod migration_0027_app_event_moderation_grant;
-#[path = "migrations/0028_ingress_dedup.rs"]
-mod migration_0028_ingress_dedup;
-#[path = "migrations/0029_app_event_retention_decision.rs"]
-mod migration_0029_app_event_retention_decision;
-#[path = "migrations/0030_prior_nostr_routes.rs"]
-mod migration_0030_prior_nostr_routes;
-#[path = "migrations/0031_outbound_fanout.rs"]
-mod migration_0031_outbound_fanout;
-#[path = "migrations/0032_encrypted_media_secret_references.rs"]
-mod migration_0032_encrypted_media_secret_references;
-#[path = "migrations/0033_push_registration_gossip_outbox.rs"]
-mod migration_0033_push_registration_gossip_outbox;
-#[path = "migrations/0034_maintenance_publication.rs"]
-mod migration_0034_maintenance_publication;
-#[path = "migrations/0035_durable_convergence_passes.rs"]
-mod migration_0035_durable_convergence_passes;
-#[path = "migrations/0036_agent_stream_publisher_sequences.rs"]
-mod migration_0036_agent_stream_publisher_sequences;
-#[path = "migrations/0037_chat_list_semantic_timestamps.rs"]
-mod migration_0037_chat_list_semantic_timestamps;
-#[path = "migrations/0038_chat_list_interaction_state.rs"]
-mod migration_0038_chat_list_interaction_state;
-#[path = "migrations/0039_chat_pin_positions.rs"]
-mod migration_0039_chat_pin_positions;
-#[path = "migrations/0040_disband_requests.rs"]
-mod migration_0040_disband_requests;
-#[path = "migrations/0041_secure_delete_checkpoint_intents.rs"]
-mod migration_0041_secure_delete_checkpoint_intents;
-#[path = "migrations/0042_group_state_checkpoints.rs"]
-mod migration_0042_group_state_checkpoints;
-#[path = "migrations/0043_transport_group_routes.rs"]
-mod migration_0043_transport_group_routes;
-#[path = "migrations/0044_local_group_deletion_frontiers.rs"]
-mod migration_0044_local_group_deletion_frontiers;
-#[path = "migrations/0045_timeline_canonical_order.rs"]
-mod migration_0045_timeline_canonical_order;
-#[path = "migrations/0046_message_group_state_epoch_index.rs"]
-mod migration_0046_message_group_state_epoch_index;
-#[path = "migrations/0047_normalized_message_records.rs"]
-mod migration_0047_normalized_message_records;
-#[path = "migrations/0048_deferred_peel_generations.rs"]
-mod migration_0048_deferred_peel_generations;
-#[path = "migrations/0049_pending_invite_index.rs"]
-mod migration_0049_pending_invite_index;
-#[path = "migrations/0050_direct_conversation_members.rs"]
-mod migration_0050_direct_conversation_members;
-#[path = "migrations/0051_prepared_group_image_uploads.rs"]
-mod migration_0051_prepared_group_image_uploads;
-#[path = "migrations/0052_epoch_backfill_intents.rs"]
-mod migration_0052_epoch_backfill_intents;
-#[path = "migrations/0053_account_delivery_recovery.rs"]
-mod migration_0053_account_delivery_recovery;
-#[path = "migrations/0054_transport_reconciliation_items.rs"]
-mod migration_0054_transport_reconciliation_items;
-#[path = "migrations/0055_epoch_stall_evidence.rs"]
-mod migration_0055_epoch_stall_evidence;
-#[path = "migrations/0056_chat_list_accepted_activity_high_water.rs"]
-mod migration_0056_chat_list_accepted_activity_high_water;
-#[path = "migrations/0057_openmls_values_msgpack.rs"]
-mod migration_0057_openmls_values_msgpack;
-#[path = "migrations/0058_processed_transport_ids.rs"]
-mod migration_0058_processed_transport_ids;
-#[path = "migrations/0059_chat_list_unread_membership.rs"]
-mod migration_0059_chat_list_unread_membership;
-#[path = "migrations/0060_released_transport_receipts.rs"]
-mod migration_0060_released_transport_receipts;
-#[path = "migrations/0061_transport_reconciliation_replay_cursor.rs"]
-mod migration_0061_transport_reconciliation_replay_cursor;
-#[path = "migrations/0062_chat_list_preview_indexes.rs"]
-mod migration_0062_chat_list_preview_indexes;
-#[path = "migrations/0063_query_indexes.rs"]
-mod migration_0063_query_indexes;
-#[path = "migrations/0064_own_commit_intents.rs"]
-mod migration_0064_own_commit_intents;
-#[path = "migrations/0065_chat_presentation.rs"]
-mod migration_0065_chat_presentation;
-#[path = "migrations/0066_chat_presentation_maintenance.rs"]
-mod migration_0066_chat_presentation_maintenance;
-#[path = "migrations/0067_invitation_recovery.rs"]
-mod migration_0067_invitation_recovery;
-#[path = "migrations/0068_media_epoch_index.rs"]
-mod migration_0068_media_epoch_index;
-#[path = "migrations/0069_chat_readiness_index.rs"]
-mod migration_0069_chat_readiness_index;
-#[path = "migrations/0070_forgotten_groups.rs"]
-mod migration_0070_forgotten_groups;
-#[path = "migrations/0071_group_reset_cutoff.rs"]
-mod migration_0071_group_reset_cutoff;
-#[path = "migrations/0072_chat_list_pages.rs"]
-mod migration_0072_chat_list_pages;
 #[cfg(test)]
 #[path = "migrations/query_work_tests.rs"]
 mod query_work_tests;
@@ -169,196 +25,6 @@ use crate::SqliteResultExt;
 use cgka_traits::storage::{StorageError, StorageResult};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-#[path = "migrations/0073_message_draft_revisions.rs"]
-mod migration_0073_message_draft_revisions;
-
-#[path = "migrations/0074_chat_list_invite_attention.rs"]
-mod migration_0074_chat_list_invite_attention;
-#[path = "migrations/0075_user_blocks.rs"]
-mod migration_0075_user_blocks;
-#[path = "migrations/0076_accepted_edits.rs"]
-mod migration_0076_accepted_edits;
-#[path = "migrations/0077_avatar_cache.rs"]
-mod migration_0077_avatar_cache;
-#[path = "migrations/0078_avatar_acquisition.rs"]
-mod migration_0078_avatar_acquisition;
-#[path = "migrations/0079_content_reports.rs"]
-mod migration_0079_content_reports;
-#[path = "migrations/0080_avatar_target_lookup.rs"]
-mod migration_0080_avatar_target_lookup;
-#[path = "migrations/0081_attachment_history.rs"]
-mod migration_0081_attachment_history;
-#[path = "migrations/0083_attachment_acquisition.rs"]
-mod migration_0083_attachment_acquisition;
-#[path = "migrations/0084_attachment_worker_demand.rs"]
-mod migration_0084_attachment_worker_demand;
-#[path = "migrations/0085_attachment_partials.rs"]
-mod migration_0085_attachment_partials;
-#[path = "migrations/0086_attachment_controls.rs"]
-mod migration_0086_attachment_controls;
-#[path = "migrations/0089_local_submissions.rs"]
-mod migration_0089_local_submissions;
-#[path = "migrations/0090_poll_response_edges.rs"]
-mod migration_0090_poll_response_edges;
-#[path = "migrations/0091_account_local_identity.rs"]
-mod migration_0091_account_local_identity;
-#[path = "migrations/0092_account_recovery_owner.rs"]
-mod migration_0092_account_recovery_owner;
-#[path = "migrations/0093_recovery_route_snapshot.rs"]
-mod migration_0093_recovery_route_snapshot;
-#[path = "migrations/0094_qualified_stall_observations.rs"]
-mod migration_0094_qualified_stall_observations;
-#[path = "migrations/0095_recovery_comparison.rs"]
-mod migration_0095_recovery_comparison;
-#[path = "migrations/0096_account_delivery_spill.rs"]
-mod migration_0096_account_delivery_spill;
-#[path = "migrations/0097_loss_created_at_bound.rs"]
-mod migration_0097_loss_created_at_bound;
-#[path = "migrations/0098_recovery_history_notices.rs"]
-mod migration_0098_recovery_history_notices;
-#[path = "migrations/0099_attachment_preparation_deferrals.rs"]
-mod migration_0099_attachment_preparation_deferrals;
-#[path = "migrations/0100_attachment_explicit_priority.rs"]
-mod migration_0100_attachment_explicit_priority;
-#[path = "migrations/0101_outgoing_attachment_uploads.rs"]
-mod migration_0101_outgoing_attachment_uploads;
-#[path = "migrations/0102_attachment_emoji_role.rs"]
-mod migration_0102_attachment_emoji_role;
-#[path = "migrations/0103_outgoing_attachment_upload_bodies.rs"]
-mod migration_0103_outgoing_attachment_upload_bodies;
-#[path = "migrations/0104_file_attachment_retention.rs"]
-mod migration_0104_file_attachment_retention;
-#[path = "migrations/0105_file_attachment_partials.rs"]
-mod migration_0105_file_attachment_partials;
-#[path = "migrations/0106_retained_attachment_chunks.rs"]
-mod migration_0106_retained_attachment_chunks;
-#[path = "migrations/0107_moderation_report_outbox.rs"]
-mod migration_0107_moderation_report_outbox;
-#[path = "migrations/0108_account_attachment_history.rs"]
-mod migration_0108_account_attachment_history;
-#[path = "migrations/0109_attachment_storage_block.rs"]
-mod migration_0109_attachment_storage_block;
-#[path = "migrations/0110_media_files.rs"]
-mod migration_0110_media_files;
-#[path = "migrations/0111_message_openmls_content.rs"]
-mod migration_0111_message_openmls_content;
-#[path = "migrations/0112_wire_partials.rs"]
-mod migration_0112_wire_partials;
-#[path = "migrations/0113_staged_media.rs"]
-mod migration_0113_staged_media;
-#[path = "migrations/0114_avatar_media_files.rs"]
-mod migration_0114_avatar_media_files;
-#[path = "migrations/0115_recovery_replay_admission.rs"]
-mod migration_0115_recovery_replay_admission;
-#[path = "migrations/0116_attachment_keep_media.rs"]
-mod migration_0116_attachment_keep_media;
-#[path = "migrations/0117_push_token_reshare_repair.rs"]
-mod migration_0117_push_token_reshare_repair;
-#[path = "migrations/0118_push_token_gossip_state.rs"]
-mod migration_0118_push_token_gossip_state;
-#[path = "migrations/0119_push_snapshot_owed.rs"]
-mod migration_0119_push_snapshot_owed;
-#[path = "migrations/0120_member_count_accounts.rs"]
-mod migration_0120_member_count_accounts;
-#[path = "migrations/0121_drop_member_capabilities.rs"]
-mod migration_0121_drop_member_capabilities;
-#[path = "migrations/0122_push_join_window.rs"]
-mod migration_0122_push_join_window;
-#[path = "migrations/0123_recovery_coverage_ledger.rs"]
-mod migration_0123_recovery_coverage_ledger;
-#[path = "migrations/0124_recovery_attempt_cap.rs"]
-mod migration_0124_recovery_attempt_cap;
-#[path = "migrations/0125_device_groups.rs"]
-mod migration_0125_device_groups;
-#[path = "migrations/0126_recovery_coverage_uncovers.rs"]
-mod migration_0126_recovery_coverage_uncovers;
-#[path = "migrations/0127_recovery_units.rs"]
-mod migration_0127_recovery_units;
-#[path = "migrations/0128_loss_evidence_routes.rs"]
-mod migration_0128_loss_evidence_routes;
-#[path = "migrations/0129_device_group_welcome_expectations.rs"]
-mod migration_0129_device_group_welcome_expectations;
-#[path = "migrations/0130_recovery_coverage_remainders.rs"]
-mod migration_0130_recovery_coverage_remainders;
-#[path = "migrations/0131_account_sign_ins.rs"]
-mod migration_0131_account_sign_ins;
-#[path = "migrations/0132_loss_import_revision.rs"]
-mod migration_0132_loss_import_revision;
-#[path = "migrations/0133_device_links.rs"]
-mod migration_0133_device_links;
-#[path = "migrations/0134_recovery_recheck_revision.rs"]
-mod migration_0134_recovery_recheck_revision;
-#[path = "migrations/0135_recovery_unit_fences.rs"]
-mod migration_0135_recovery_unit_fences;
-#[path = "migrations/0136_recovery_conversion.rs"]
-mod migration_0136_recovery_conversion;
-#[path = "migrations/0137_device_renames.rs"]
-mod migration_0137_device_renames;
-#[path = "migrations/0138_account_device_history_keys.rs"]
-mod migration_0138_account_device_history_keys;
-#[path = "migrations/0139_app_event_imports.rs"]
-mod migration_0139_app_event_imports;
-#[path = "migrations/0140_private_key_packages.rs"]
-mod migration_0140_private_key_packages;
-#[path = "migrations/0141_sonar_stickers.rs"]
-mod migration_0141_sonar_stickers;
-#[path = "migrations/0142_sticker_asset_history.rs"]
-mod migration_0142_sticker_asset_history;
-#[path = "migrations/0143_device_activity.rs"]
-mod migration_0143_device_activity;
-#[path = "migrations/0144_announced_key_packages.rs"]
-mod migration_0144_announced_key_packages;
-#[path = "migrations/0145_roster_tag_keys.rs"]
-mod migration_0145_roster_tag_keys;
-#[path = "migrations/0146_device_removals.rs"]
-mod migration_0146_device_removals;
-#[path = "migrations/0147_device_removed_membership.rs"]
-mod migration_0147_device_removed_membership;
-#[path = "migrations/0148_compromise_warning.rs"]
-mod migration_0148_compromise_warning;
-#[path = "migrations/0149_history_deliveries.rs"]
-mod migration_0149_history_deliveries;
-#[path = "migrations/0150_epoch_gap_retries.rs"]
-mod migration_0150_epoch_gap_retries;
-#[path = "migrations/0151_recovery_unit_saturated_second.rs"]
-mod migration_0151_recovery_unit_saturated_second;
-#[path = "migrations/0152_reopened_epoch_gaps.rs"]
-mod migration_0152_reopened_epoch_gaps;
-#[path = "migrations/0153_recovery_copies.rs"]
-mod migration_0153_recovery_copies;
-#[path = "migrations/0160_sibling_welcomes.rs"]
-mod migration_0160_sibling_welcomes;
-#[path = "migrations/0161_small_state.rs"]
-mod migration_0161_small_state;
-#[path = "migrations/0162_imported_media_file_keys.rs"]
-mod migration_0162_imported_media_file_keys;
-#[path = "migrations/0163_backup_recovery_key.rs"]
-mod migration_0163_backup_recovery_key;
-#[path = "migrations/0164_backup_ledger.rs"]
-mod migration_0164_backup_ledger;
-#[path = "migrations/0165_drop_announced_key_packages.rs"]
-mod migration_0165_drop_announced_key_packages;
-#[path = "migrations/0166_blossom_history_deliveries.rs"]
-mod migration_0166_blossom_history_deliveries;
-#[path = "migrations/0168_backup_restore.rs"]
-mod migration_0168_backup_restore;
-#[path = "migrations/0169_sibling_welcome_resends.rs"]
-mod migration_0169_sibling_welcome_resends;
-#[path = "migrations/0170_invitation_decisions.rs"]
-mod migration_0170_invitation_decisions;
-#[path = "migrations/0172_group_rejoin.rs"]
-mod migration_0172_group_rejoin;
-#[path = "migrations/0175_pending_ref_watermark.rs"]
-mod migration_0175_pending_ref_watermark;
-
-#[path = "migrations/0082_deletion_provenance.rs"]
-mod migration_0082_deletion_provenance;
-
-#[path = "migrations/0087_attachment_automatic_history.rs"]
-mod migration_0087_attachment_automatic_history;
-#[path = "migrations/0088_draft_attachment_descriptors.rs"]
-mod migration_0088_draft_attachment_descriptors;
-
 #[derive(Clone, Copy)]
 pub(crate) struct Migration {
     pub(crate) version: i64,
@@ -368,1595 +34,523 @@ pub(crate) struct Migration {
     pub(crate) apply: fn(&Transaction<'_>) -> StorageResult<()>,
 }
 
-#[path = "migrations/0167_reaction_attachment_sources.rs"]
-mod migration_0167_reaction_attachment_sources;
-#[path = "migrations/0171_device_edit_settings.rs"]
-mod migration_0171_device_edit_settings;
-#[path = "migrations/0173_recipient_confirmed_sends.rs"]
-mod migration_0173_recipient_confirmed_sends;
+macro_rules! register_migrations {
+    ($(
+        #[path = $path:literal]
+        $(#[$scope:ident])?
+        mod $module:ident;
+    )+) => {
+        $(
+            #[path = $path]
+            mod $module;
+        )+
 
-#[path = "migrations/0174_heartbeat_welcome_repair.rs"]
-mod migration_0174_heartbeat_welcome_repair;
-#[path = "migrations/0176_device_group_moves.rs"]
-mod migration_0176_device_group_moves;
-#[path = "migrations/0177_welcome_failure_size_class.rs"]
-mod migration_0177_welcome_failure_size_class;
-#[path = "migrations/0178_emoji_sets.rs"]
-mod migration_0178_emoji_sets;
-#[path = "migrations/0179_chat_list_kind.rs"]
-mod migration_0179_chat_list_kind;
-#[path = "migrations/0180_removal_validation.rs"]
-mod migration_0180_removal_validation;
-#[path = "migrations/0200_chat_list_search_text.rs"]
-mod migration_0200_chat_list_search_text;
-#[path = "migrations/0201_device_inactivity_clock.rs"]
-mod migration_0201_device_inactivity_clock;
-#[path = "migrations/0202_sticker_pack_relays.rs"]
-mod migration_0202_sticker_pack_relays;
-#[path = "migrations/0203_prepared_group_member_outcomes.rs"]
-mod migration_0203_prepared_group_member_outcomes;
-#[path = "migrations/0204_deleted_failed_sends.rs"]
-mod migration_0204_deleted_failed_sends;
-#[path = "migrations/0205_attachment_storage_readmitted.rs"]
-mod migration_0205_attachment_storage_readmitted;
-#[path = "migrations/0206_committed_rosters.rs"]
-mod migration_0206_committed_rosters;
-#[path = "migrations/0207_commit_refusals.rs"]
-mod migration_0207_commit_refusals;
-#[path = "migrations/0208_nip22_comments.rs"]
-mod migration_0208_nip22_comments;
-#[path = "migrations/0209_file_backed_draft_attachments.rs"]
-mod migration_0209_file_backed_draft_attachments;
-#[path = "migrations/0210_changes_not_delivered.rs"]
-mod migration_0210_changes_not_delivered;
-#[path = "migrations/0211_sign_in_removals.rs"]
-mod migration_0211_sign_in_removals;
-#[path = "migrations/0212_attachment_body_removals.rs"]
-mod migration_0212_attachment_body_removals;
-#[path = "migrations/0213_epoch_gap_visit_window.rs"]
-mod migration_0213_epoch_gap_visit_window;
-#[path = "migrations/0214_link_chat_progress.rs"]
-mod migration_0214_link_chat_progress;
-#[path = "migrations/0215_released_receipt_stall_evidence.rs"]
-mod migration_0215_released_receipt_stall_evidence;
-#[path = "migrations/0216_welcome_key_package_event_id.rs"]
-mod migration_0216_welcome_key_package_event_id;
-#[path = "migrations/0217_untyped_thread_messages.rs"]
-mod migration_0217_untyped_thread_messages;
-#[path = "migrations/0218_retired_agent_text_streams.rs"]
-mod migration_0218_retired_agent_text_streams;
-#[path = "migrations/0219_agent_item_order.rs"]
-mod migration_0219_agent_item_order;
-#[path = "migrations/0220_chat_activity_creation_fallback.rs"]
-mod migration_0220_chat_activity_creation_fallback;
-#[path = "migrations/0221_agent_item_expired_targets.rs"]
-mod migration_0221_agent_item_expired_targets;
-#[path = "migrations/0222_small_state_broadcast_devices.rs"]
-mod migration_0222_small_state_broadcast_devices;
-#[path = "migrations/0223_local_deletion_invitation.rs"]
-mod migration_0223_local_deletion_invitation;
-#[path = "migrations/0224_epoch_gap_evidence_floor.rs"]
-mod migration_0224_epoch_gap_evidence_floor;
-#[path = "migrations/0225_welcome_delivery_ledger.rs"]
-mod migration_0225_welcome_delivery_ledger;
-#[path = "migrations/0226_local_submission_refused.rs"]
-mod migration_0226_local_submission_refused;
-#[path = "migrations/0227_welcome_expiry_mark.rs"]
-mod migration_0227_welcome_expiry_mark;
-#[path = "migrations/0228_canonicalize_group_id_hex.rs"]
-mod migration_0228_canonicalize_group_id_hex;
-#[path = "migrations/0229_unsealed_welcome.rs"]
-mod migration_0229_unsealed_welcome;
-#[path = "migrations/0230_recovery_hot_path_indexes.rs"]
-mod migration_0230_recovery_hot_path_indexes;
-#[path = "migrations/0231_link_chat_closed_count.rs"]
-mod migration_0231_link_chat_closed_count;
-#[path = "migrations/0232_epoch_gap_gen3.rs"]
-mod migration_0232_epoch_gap_gen3;
-#[path = "migrations/0233_drop_gen2_recovery_tables.rs"]
-mod migration_0233_drop_gen2_recovery_tables;
-#[path = "migrations/0234_chat_list_unread_mentions.rs"]
-mod migration_0234_chat_list_unread_mentions;
-#[path = "migrations/0235_openmls_write_epoch.rs"]
-mod migration_0235_openmls_write_epoch;
-#[path = "migrations/0236_recovery_route_pacing.rs"]
-mod migration_0236_recovery_route_pacing;
-#[path = "migrations/0237_transport_fanout_schedule.rs"]
-mod migration_0237_transport_fanout_schedule;
-#[path = "migrations/0238_local_submission_media_receipt.rs"]
-mod migration_0238_local_submission_media_receipt;
-#[path = "migrations/0239_multi_suite_lifecycle_and_history_keys.rs"]
-mod migration_0239_multi_suite_lifecycle_and_history_keys;
-#[path = "migrations/0240_durable_invite_plans.rs"]
-mod migration_0240_durable_invite_plans;
-#[path = "migrations/0241_drop_legacy_attachment_partials.rs"]
-mod migration_0241_drop_legacy_attachment_partials;
-#[path = "migrations/0242_cache_schema_versions.rs"]
-mod migration_0242_cache_schema_versions;
-#[path = "migrations/0243_chat_activity_anchors.rs"]
-mod migration_0243_chat_activity_anchors;
-#[path = "migrations/0244_sign_in_ciphersuite.rs"]
-mod migration_0244_sign_in_ciphersuite;
-#[path = "migrations/0245_ratchet_tree_reference_receive.rs"]
-mod migration_0245_ratchet_tree_reference_receive;
-#[path = "migrations/0246_widen_backup_recovery_keys.rs"]
-mod migration_0246_widen_backup_recovery_keys;
-#[path = "migrations/0247_ratchet_tree_reference_send.rs"]
-mod migration_0247_ratchet_tree_reference_send;
-#[path = "migrations/0248_group_reinit_lineage.rs"]
-mod migration_0248_group_reinit_lineage;
-#[path = "migrations/0249_app_event_retention_expiry_index.rs"]
-mod migration_0249_app_event_retention_expiry_index;
-#[path = "migrations/0250_account_groups_reinitialized.rs"]
-mod migration_0250_account_groups_reinitialized;
-#[path = "migrations/0251_app_group_reinit_continuity.rs"]
-mod migration_0251_app_group_reinit_continuity;
-#[path = "migrations/0252_push_v2_state.rs"]
-mod migration_0252_push_v2_state;
-#[path = "migrations/0253_held_chat_avatars.rs"]
-mod migration_0253_held_chat_avatars;
-#[path = "migrations/0254_peer_pq_key_pins.rs"]
-mod migration_0254_peer_pq_key_pins;
-#[path = "migrations/0255_sign_in_pq_key.rs"]
-mod migration_0255_sign_in_pq_key;
-#[path = "migrations/0256_leaf_pq_key_incarnation.rs"]
-mod migration_0256_leaf_pq_key_incarnation;
-#[path = "migrations/0257_leaf_pq_key_held.rs"]
-mod migration_0257_leaf_pq_key_held;
-#[path = "migrations/0258_peer_pq_key_pin_sets.rs"]
-mod migration_0258_peer_pq_key_pin_sets;
-#[path = "migrations/0259_external_tree_invite_consent.rs"]
-mod migration_0259_external_tree_invite_consent;
-#[path = "migrations/0260_automatic_fetch_policy.rs"]
-mod migration_0260_automatic_fetch_policy;
-#[path = "migrations/0261_salted_push_token_fingerprints.rs"]
-mod migration_0261_salted_push_token_fingerprints;
-#[path = "migrations/0262_app_event_content_scrubbed.rs"]
-mod migration_0262_app_event_content_scrubbed;
-#[path = "migrations/0263_openmls_values_v3.rs"]
-mod migration_0263_openmls_values_v3;
-#[path = "migrations/0264_binary_group_fanout_records.rs"]
-mod migration_0264_binary_group_fanout_records;
+        const MIGRATIONS: &[Migration] = &[
+            $({
+                let name = stringify!($module).split_at("migration_".len()).1;
+                let Ok(version) = i64::from_str_radix(name.split_at(4).0, 10) else {
+                    panic!("expected a four-digit migration version");
+                };
+                Migration {
+                    version,
+                    name,
+                    suspend_foreign_keys: register_migrations!(@scope $module $($scope)?),
+                    apply: $module::apply,
+                }
+            },)+
+        ];
+    };
+    (@scope $module:ident) => { &[] };
+    (@scope $module:ident suspend_foreign_keys) => { $module::SUSPEND_FOREIGN_KEYS };
+}
 
-const MIGRATIONS: &[Migration] = &[
-    Migration {
-        version: 1,
-        name: "0001_initial_schema",
-        suspend_foreign_keys: &[],
-        apply: migration_0001_initial_schema::apply,
-    },
-    Migration {
-        version: 2,
-        name: "0002_account_device_signers",
-        suspend_foreign_keys: &[],
-        apply: migration_0002_account_device_signers::apply,
-    },
-    Migration {
-        version: 3,
-        name: "0003_group_foreign_keys",
-        suspend_foreign_keys: &[],
-        apply: migration_0003_group_foreign_keys::apply,
-    },
-    Migration {
-        version: 4,
-        name: "0004_app_timeline",
-        suspend_foreign_keys: &[],
-        apply: migration_0004_app_timeline::apply,
-    },
-    Migration {
-        version: 5,
-        name: "0005_account_projection",
-        suspend_foreign_keys: &[],
-        apply: migration_0005_account_projection::apply,
-    },
-    Migration {
-        version: 6,
-        name: "0006_chat_list_projection",
-        suspend_foreign_keys: &[],
-        apply: migration_0006_chat_list_projection::apply,
-    },
-    Migration {
-        version: 7,
-        name: "0007_timeline_projection_indexes",
-        suspend_foreign_keys: &[],
-        apply: migration_0007_timeline_projection_indexes::apply,
-    },
-    Migration {
-        version: 8,
-        name: "0008_timeline_invalidation_status",
-        suspend_foreign_keys: &[],
-        apply: migration_0008_timeline_invalidation_status::apply,
-    },
-    Migration {
-        version: 9,
-        name: "0009_app_event_source_epoch",
-        suspend_foreign_keys: &[],
-        apply: migration_0009_app_event_source_epoch::apply,
-    },
-    Migration {
-        version: 10,
-        name: "0010_encrypted_media_epoch_secrets",
-        suspend_foreign_keys: &[],
-        apply: migration_0010_encrypted_media_epoch_secrets::apply,
-    },
-    Migration {
-        version: 11,
-        name: "0011_chat_list_avatar_url",
-        suspend_foreign_keys: &[],
-        apply: migration_0011_chat_list_avatar_url::apply,
-    },
-    Migration {
-        version: 12,
-        name: "0012_app_event_origin_commit",
-        suspend_foreign_keys: &[],
-        apply: migration_0012_app_event_origin_commit::apply,
-    },
-    Migration {
-        version: 13,
-        name: "0013_app_event_kind_order_index",
-        suspend_foreign_keys: &[],
-        apply: migration_0013_app_event_kind_order_index::apply,
-    },
-    Migration {
-        version: 14,
-        name: "0014_message_timeline_reply_lookup_index",
-        suspend_foreign_keys: &[],
-        apply: migration_0014_message_timeline_reply_lookup_index::apply,
-    },
-    Migration {
-        version: 15,
-        name: "0015_member_validation_cache",
-        suspend_foreign_keys: &[],
-        apply: migration_0015_member_validation_cache::apply,
-    },
-    Migration {
-        version: 16,
-        name: "0016_leave_requests",
-        suspend_foreign_keys: &[],
-        apply: migration_0016_leave_requests::apply,
-    },
-    Migration {
-        version: 17,
-        name: "0017_notification_settings_default_on",
-        suspend_foreign_keys: &[],
-        apply: migration_0017_notification_settings_default_on::apply,
-    },
-    Migration {
-        version: 18,
-        name: "0018_account_group_self_membership",
-        suspend_foreign_keys: &[],
-        apply: migration_0018_account_group_self_membership::apply,
-    },
-    Migration {
-        version: 19,
-        name: "0019_chat_list_unread_mention_count",
-        suspend_foreign_keys: &[],
-        apply: migration_0019_chat_list_unread_mention_count::apply,
-    },
-    Migration {
-        version: 20,
-        name: "0020_message_modifier_edges",
-        suspend_foreign_keys: &[],
-        apply: migration_0020_message_modifier_edges::apply,
-    },
-    Migration {
-        version: 21,
-        name: "0021_push_token_owner_signatures",
-        suspend_foreign_keys: &[],
-        apply: migration_0021_push_token_owner_signatures::apply,
-    },
-    Migration {
-        version: 22,
-        name: "0022_chat_list_self_membership",
-        suspend_foreign_keys: &[],
-        apply: migration_0022_chat_list_self_membership::apply,
-    },
-    Migration {
-        version: 23,
-        name: "0023_chat_list_projection_version",
-        suspend_foreign_keys: &[],
-        apply: migration_0023_chat_list_projection_version::apply,
-    },
-    Migration {
-        version: 24,
-        name: "0024_pending_welcome_delivery",
-        suspend_foreign_keys: &[],
-        apply: migration_0024_pending_welcome_delivery::apply,
-    },
-    Migration {
-        version: 25,
-        name: "0025_chat_notification_settings",
-        suspend_foreign_keys: &[],
-        apply: migration_0025_chat_notification_settings::apply,
-    },
-    Migration {
-        version: 26,
-        name: "0026_message_drafts",
-        suspend_foreign_keys: &[],
-        apply: migration_0026_message_drafts::apply,
-    },
-    Migration {
-        version: 27,
-        name: "0027_app_event_moderation_grant",
-        suspend_foreign_keys: &[],
-        apply: migration_0027_app_event_moderation_grant::apply,
-    },
-    Migration {
-        version: 28,
-        name: "0028_ingress_dedup",
-        suspend_foreign_keys: &[],
-        apply: migration_0028_ingress_dedup::apply,
-    },
-    Migration {
-        version: 29,
-        name: "0029_app_event_retention_decision",
-        suspend_foreign_keys: &[],
-        apply: migration_0029_app_event_retention_decision::apply,
-    },
-    Migration {
-        version: 30,
-        name: "0030_prior_nostr_routes",
-        suspend_foreign_keys: &[],
-        apply: migration_0030_prior_nostr_routes::apply,
-    },
-    Migration {
-        version: 31,
-        name: "0031_outbound_fanout",
-        suspend_foreign_keys: &[],
-        apply: migration_0031_outbound_fanout::apply,
-    },
-    Migration {
-        version: 32,
-        name: "0032_encrypted_media_secret_references",
-        suspend_foreign_keys: &[],
-        apply: migration_0032_encrypted_media_secret_references::apply,
-    },
-    Migration {
-        version: 33,
-        name: "0033_push_registration_gossip_outbox",
-        suspend_foreign_keys: &[],
-        apply: migration_0033_push_registration_gossip_outbox::apply,
-    },
-    Migration {
-        version: 34,
-        name: "0034_maintenance_publication",
-        suspend_foreign_keys: &[],
-        apply: migration_0034_maintenance_publication::apply,
-    },
-    Migration {
-        version: 35,
-        name: "0035_durable_convergence_passes",
-        suspend_foreign_keys: &[],
-        apply: migration_0035_durable_convergence_passes::apply,
-    },
-    Migration {
-        version: 36,
-        name: "0036_agent_stream_publisher_sequences",
-        suspend_foreign_keys: &[],
-        apply: migration_0036_agent_stream_publisher_sequences::apply,
-    },
-    Migration {
-        version: 37,
-        name: "0037_chat_list_semantic_timestamps",
-        suspend_foreign_keys: &[],
-        apply: migration_0037_chat_list_semantic_timestamps::apply,
-    },
-    Migration {
-        version: 38,
-        name: "0038_chat_list_interaction_state",
-        suspend_foreign_keys: &[],
-        apply: migration_0038_chat_list_interaction_state::apply,
-    },
-    Migration {
-        version: 39,
-        name: "0039_chat_pin_positions",
-        suspend_foreign_keys: &[],
-        apply: migration_0039_chat_pin_positions::apply,
-    },
-    Migration {
-        version: 40,
-        name: "0040_disband_requests",
-        suspend_foreign_keys: &[],
-        apply: migration_0040_disband_requests::apply,
-    },
-    Migration {
-        version: 41,
-        name: "0041_secure_delete_checkpoint_intents",
-        suspend_foreign_keys: &[],
-        apply: migration_0041_secure_delete_checkpoint_intents::apply,
-    },
-    Migration {
-        version: 42,
-        name: "0042_group_state_checkpoints",
-        suspend_foreign_keys: &[],
-        apply: migration_0042_group_state_checkpoints::apply,
-    },
-    Migration {
-        version: 43,
-        name: "0043_transport_group_routes",
-        suspend_foreign_keys: &[],
-        apply: migration_0043_transport_group_routes::apply,
-    },
-    Migration {
-        version: 44,
-        name: "0044_local_group_deletion_frontiers",
-        suspend_foreign_keys: &[],
-        apply: migration_0044_local_group_deletion_frontiers::apply,
-    },
-    Migration {
-        version: 45,
-        name: "0045_timeline_canonical_order",
-        suspend_foreign_keys: &[],
-        apply: migration_0045_timeline_canonical_order::apply,
-    },
-    Migration {
-        version: 46,
-        name: "0046_message_group_state_epoch_index",
-        suspend_foreign_keys: &[],
-        apply: migration_0046_message_group_state_epoch_index::apply,
-    },
-    Migration {
-        version: 47,
-        name: "0047_normalized_message_records",
-        suspend_foreign_keys: &[],
-        apply: migration_0047_normalized_message_records::apply,
-    },
-    Migration {
-        version: 48,
-        name: "0048_deferred_peel_generations",
-        suspend_foreign_keys: &[],
-        apply: migration_0048_deferred_peel_generations::apply,
-    },
-    Migration {
-        version: 49,
-        name: "0049_pending_invite_index",
-        suspend_foreign_keys: &[],
-        apply: migration_0049_pending_invite_index::apply,
-    },
-    Migration {
-        version: 50,
-        name: "0050_direct_conversation_members",
-        suspend_foreign_keys: &[],
-        apply: migration_0050_direct_conversation_members::apply,
-    },
-    Migration {
-        version: 51,
-        name: "0051_prepared_group_image_uploads",
-        suspend_foreign_keys: &[],
-        apply: migration_0051_prepared_group_image_uploads::apply,
-    },
-    Migration {
-        version: 52,
-        name: "0052_epoch_backfill_intents",
-        suspend_foreign_keys: &[],
-        apply: migration_0052_epoch_backfill_intents::apply,
-    },
-    Migration {
-        version: 53,
-        name: "0053_account_delivery_recovery",
-        suspend_foreign_keys: &[],
-        apply: migration_0053_account_delivery_recovery::apply,
-    },
-    Migration {
-        version: 54,
-        name: "0054_transport_reconciliation_items",
-        suspend_foreign_keys: &[],
-        apply: migration_0054_transport_reconciliation_items::apply,
-    },
-    Migration {
-        version: 55,
-        name: "0055_epoch_stall_evidence",
-        suspend_foreign_keys: &[],
-        apply: migration_0055_epoch_stall_evidence::apply,
-    },
-    Migration {
-        version: 56,
-        name: "0056_chat_list_accepted_activity_high_water",
-        suspend_foreign_keys: &[],
-        apply: migration_0056_chat_list_accepted_activity_high_water::apply,
-    },
-    Migration {
-        version: 57,
-        name: "0057_openmls_values_msgpack",
-        suspend_foreign_keys: &[],
-        apply: migration_0057_openmls_values_msgpack::apply,
-    },
-    Migration {
-        version: 58,
-        name: "0058_processed_transport_ids",
-        suspend_foreign_keys: &[],
-        apply: migration_0058_processed_transport_ids::apply,
-    },
-    Migration {
-        version: 59,
-        name: "0059_chat_list_unread_membership",
-        suspend_foreign_keys: &[],
-        apply: migration_0059_chat_list_unread_membership::apply,
-    },
-    Migration {
-        version: 60,
-        name: "0060_released_transport_receipts",
-        suspend_foreign_keys: &[],
-        apply: migration_0060_released_transport_receipts::apply,
-    },
-    Migration {
-        version: 61,
-        name: "0061_transport_reconciliation_replay_cursor",
-        suspend_foreign_keys: &[],
-        apply: migration_0061_transport_reconciliation_replay_cursor::apply,
-    },
-    Migration {
-        version: 62,
-        name: "0062_chat_list_preview_indexes",
-        suspend_foreign_keys: &[],
-        apply: migration_0062_chat_list_preview_indexes::apply,
-    },
-    Migration {
-        version: 63,
-        name: "0063_query_indexes",
-        suspend_foreign_keys: &[],
-        apply: migration_0063_query_indexes::apply,
-    },
-    Migration {
-        version: 64,
-        name: "0064_own_commit_intents",
-        suspend_foreign_keys: &[],
-        apply: migration_0064_own_commit_intents::apply,
-    },
-    Migration {
-        version: 65,
-        name: "0065_chat_presentation",
-        suspend_foreign_keys: &[],
-        apply: migration_0065_chat_presentation::apply,
-    },
-    Migration {
-        version: 66,
-        name: "0066_chat_presentation_maintenance",
-        suspend_foreign_keys: &[],
-        apply: migration_0066_chat_presentation_maintenance::apply,
-    },
-    Migration {
-        version: 67,
-        name: "0067_invitation_recovery",
-        suspend_foreign_keys: &[],
-        apply: migration_0067_invitation_recovery::apply,
-    },
-    Migration {
-        version: 68,
-        name: "0068_media_epoch_index",
-        suspend_foreign_keys: &[],
-        apply: migration_0068_media_epoch_index::apply,
-    },
-    Migration {
-        version: 69,
-        name: "0069_chat_readiness_index",
-        suspend_foreign_keys: &[],
-        apply: migration_0069_chat_readiness_index::apply,
-    },
-    Migration {
-        version: 70,
-        name: "0070_forgotten_groups",
-        suspend_foreign_keys: &[],
-        apply: migration_0070_forgotten_groups::apply,
-    },
-    Migration {
-        version: 71,
-        name: "0071_group_reset_cutoff",
-        suspend_foreign_keys: &[],
-        apply: migration_0071_group_reset_cutoff::apply,
-    },
-    Migration {
-        version: 72,
-        name: "0072_chat_list_pages",
-        suspend_foreign_keys: &[],
-        apply: migration_0072_chat_list_pages::apply,
-    },
-    Migration {
-        version: 73,
-        name: "0073_message_draft_revisions",
-        suspend_foreign_keys: &[],
-        apply: migration_0073_message_draft_revisions::apply,
-    },
-    Migration {
-        version: 74,
-        name: "0074_chat_list_invite_attention",
-        suspend_foreign_keys: &[],
-        apply: migration_0074_chat_list_invite_attention::apply,
-    },
-    Migration {
-        version: 75,
-        name: "0075_user_blocks",
-        suspend_foreign_keys: &[],
-        apply: migration_0075_user_blocks::apply,
-    },
-    Migration {
-        version: 76,
-        name: "0076_accepted_edits",
-        suspend_foreign_keys: &[],
-        apply: migration_0076_accepted_edits::apply,
-    },
-    Migration {
-        version: 77,
-        name: "0077_avatar_cache",
-        suspend_foreign_keys: &[],
-        apply: migration_0077_avatar_cache::apply,
-    },
-    Migration {
-        version: 78,
-        name: "0078_avatar_acquisition",
-        suspend_foreign_keys: &[],
-        apply: migration_0078_avatar_acquisition::apply,
-    },
-    Migration {
-        version: 79,
-        name: "0079_content_reports",
-        suspend_foreign_keys: &[],
-        apply: migration_0079_content_reports::apply,
-    },
-    Migration {
-        version: 80,
-        name: "0080_avatar_target_lookup",
-        suspend_foreign_keys: &[],
-        apply: migration_0080_avatar_target_lookup::apply,
-    },
-    Migration {
-        version: 81,
-        name: "0081_attachment_history",
-        suspend_foreign_keys: &[],
-        apply: migration_0081_attachment_history::apply,
-    },
-    Migration {
-        version: 82,
-        name: "0082_deletion_provenance",
-        suspend_foreign_keys: &[],
-        apply: migration_0082_deletion_provenance::apply,
-    },
-    Migration {
-        version: 83,
-        name: "0083_attachment_acquisition",
-        suspend_foreign_keys: &[],
-        apply: migration_0083_attachment_acquisition::apply,
-    },
-    Migration {
-        version: 84,
-        name: "0084_attachment_worker_demand",
-        suspend_foreign_keys: &[],
-        apply: migration_0084_attachment_worker_demand::apply,
-    },
-    Migration {
-        version: 85,
-        name: "0085_attachment_partials",
-        suspend_foreign_keys: &[],
-        apply: migration_0085_attachment_partials::apply,
-    },
-    Migration {
-        version: 86,
-        name: "0086_attachment_controls",
-        suspend_foreign_keys: &[],
-        apply: migration_0086_attachment_controls::apply,
-    },
-    Migration {
-        version: 87,
-        name: "0087_attachment_automatic_history",
-        suspend_foreign_keys: &[],
-        apply: migration_0087_attachment_automatic_history::apply,
-    },
-    Migration {
-        version: 88,
-        name: "0088_draft_attachment_descriptors",
-        suspend_foreign_keys: &[],
-        apply: migration_0088_draft_attachment_descriptors::apply,
-    },
-    Migration {
-        version: 89,
-        name: "0089_local_submissions",
-        suspend_foreign_keys: &[],
-        apply: migration_0089_local_submissions::apply,
-    },
-    Migration {
-        version: 90,
-        name: "0090_poll_response_edges",
-        suspend_foreign_keys: &[],
-        apply: migration_0090_poll_response_edges::apply,
-    },
-    Migration {
-        version: 91,
-        name: "0091_account_local_identity",
-        suspend_foreign_keys: &[],
-        apply: migration_0091_account_local_identity::apply,
-    },
-    Migration {
-        version: 92,
-        name: "0092_account_recovery_owner",
-        suspend_foreign_keys: &[],
-        apply: migration_0092_account_recovery_owner::apply,
-    },
-    Migration {
-        version: 93,
-        name: "0093_recovery_route_snapshot",
-        suspend_foreign_keys: &[],
-        apply: migration_0093_recovery_route_snapshot::apply,
-    },
-    Migration {
-        version: 94,
-        name: "0094_qualified_stall_observations",
-        suspend_foreign_keys: &[],
-        apply: migration_0094_qualified_stall_observations::apply,
-    },
-    Migration {
-        version: 95,
-        name: "0095_recovery_comparison",
-        suspend_foreign_keys: &[],
-        apply: migration_0095_recovery_comparison::apply,
-    },
-    Migration {
-        version: 96,
-        name: "0096_account_delivery_spill",
-        suspend_foreign_keys: &[],
-        apply: migration_0096_account_delivery_spill::apply,
-    },
-    Migration {
-        version: 97,
-        name: "0097_loss_created_at_bound",
-        suspend_foreign_keys: &[],
-        apply: migration_0097_loss_created_at_bound::apply,
-    },
-    Migration {
-        version: 98,
-        name: "0098_recovery_history_notices",
-        suspend_foreign_keys: &[],
-        apply: migration_0098_recovery_history_notices::apply,
-    },
-    Migration {
-        version: 99,
-        name: "0099_attachment_preparation_deferrals",
-        suspend_foreign_keys: &[],
-        apply: migration_0099_attachment_preparation_deferrals::apply,
-    },
-    Migration {
-        version: 100,
-        name: "0100_attachment_explicit_priority",
-        suspend_foreign_keys: &[],
-        apply: migration_0100_attachment_explicit_priority::apply,
-    },
-    Migration {
-        version: 101,
-        name: "0101_outgoing_attachment_uploads",
-        suspend_foreign_keys: &[],
-        apply: migration_0101_outgoing_attachment_uploads::apply,
-    },
-    Migration {
-        version: 102,
-        name: "0102_attachment_emoji_role",
-        suspend_foreign_keys: &[],
-        apply: migration_0102_attachment_emoji_role::apply,
-    },
-    Migration {
-        version: 103,
-        name: "0103_outgoing_attachment_upload_bodies",
-        suspend_foreign_keys: &[],
-        apply: migration_0103_outgoing_attachment_upload_bodies::apply,
-    },
-    Migration {
-        version: 104,
-        name: "0104_file_attachment_retention",
-        suspend_foreign_keys: &[],
-        apply: migration_0104_file_attachment_retention::apply,
-    },
-    Migration {
-        version: 105,
-        name: "0105_file_attachment_partials",
-        suspend_foreign_keys:
-            crate::base::migrations::migration_0105_file_attachment_partials::SUSPEND_FOREIGN_KEYS,
-        apply: migration_0105_file_attachment_partials::apply,
-    },
-    Migration {
-        version: 106,
-        name: "0106_retained_attachment_chunks",
-        suspend_foreign_keys: &[],
-        apply: migration_0106_retained_attachment_chunks::apply,
-    },
-    Migration {
-        version: 107,
-        name: "0107_moderation_report_outbox",
-        suspend_foreign_keys: &[],
-        apply: migration_0107_moderation_report_outbox::apply,
-    },
-    Migration {
-        version: 108,
-        name: "0108_account_attachment_history",
-        suspend_foreign_keys: &[],
-        apply: migration_0108_account_attachment_history::apply,
-    },
-    Migration {
-        version: 109,
-        name: "0109_attachment_storage_block",
-        suspend_foreign_keys: &[],
-        apply: migration_0109_attachment_storage_block::apply,
-    },
-    Migration {
-        version: 110,
-        name: "0110_media_files",
-        suspend_foreign_keys: &[],
-        apply: migration_0110_media_files::apply,
-    },
-    Migration {
-        version: 111,
-        name: "0111_message_openmls_content",
-        suspend_foreign_keys: &[],
-        apply: migration_0111_message_openmls_content::apply,
-    },
-    Migration {
-        version: 112,
-        name: "0112_wire_partials",
-        suspend_foreign_keys: &[],
-        apply: migration_0112_wire_partials::apply,
-    },
-    Migration {
-        version: 113,
-        name: "0113_staged_media",
-        suspend_foreign_keys:
-            crate::base::migrations::migration_0113_staged_media::SUSPEND_FOREIGN_KEYS,
-        apply: migration_0113_staged_media::apply,
-    },
-    Migration {
-        version: 114,
-        name: "0114_avatar_media_files",
-        suspend_foreign_keys:
-            crate::base::migrations::migration_0114_avatar_media_files::SUSPEND_FOREIGN_KEYS,
-        apply: migration_0114_avatar_media_files::apply,
-    },
-    Migration {
-        version: 115,
-        name: "0115_recovery_replay_admission",
-        suspend_foreign_keys: migration_0115_recovery_replay_admission::SUSPEND_FOREIGN_KEYS,
-        apply: migration_0115_recovery_replay_admission::apply,
-    },
-    Migration {
-        version: 116,
-        name: "0116_attachment_keep_media",
-        suspend_foreign_keys: &[],
-        apply: migration_0116_attachment_keep_media::apply,
-    },
-    Migration {
-        version: 117,
-        name: "0117_push_token_reshare_repair",
-        suspend_foreign_keys: &[],
-        apply: migration_0117_push_token_reshare_repair::apply,
-    },
-    Migration {
-        version: 118,
-        name: "0118_push_token_gossip_state",
-        suspend_foreign_keys: &[],
-        apply: migration_0118_push_token_gossip_state::apply,
-    },
-    Migration {
-        version: 119,
-        name: "0119_push_snapshot_owed",
-        suspend_foreign_keys: &[],
-        apply: migration_0119_push_snapshot_owed::apply,
-    },
-    Migration {
-        version: 120,
-        name: "0120_member_count_accounts",
-        suspend_foreign_keys: &[],
-        apply: migration_0120_member_count_accounts::apply,
-    },
-    Migration {
-        version: 121,
-        name: "0121_drop_member_capabilities",
-        suspend_foreign_keys: &[],
-        apply: migration_0121_drop_member_capabilities::apply,
-    },
-    Migration {
-        version: 122,
-        name: "0122_push_join_window",
-        suspend_foreign_keys: &[],
-        apply: migration_0122_push_join_window::apply,
-    },
-    Migration {
-        version: 123,
-        name: "0123_recovery_coverage_ledger",
-        suspend_foreign_keys: &[],
-        apply: migration_0123_recovery_coverage_ledger::apply,
-    },
-    Migration {
-        version: 124,
-        name: "0124_recovery_attempt_cap",
-        suspend_foreign_keys: &[],
-        apply: migration_0124_recovery_attempt_cap::apply,
-    },
-    Migration {
-        version: 125,
-        name: "0125_device_groups",
-        suspend_foreign_keys: &[],
-        apply: migration_0125_device_groups::apply,
-    },
-    Migration {
-        version: 126,
-        name: "0126_recovery_coverage_uncovers",
-        suspend_foreign_keys: &[],
-        apply: migration_0126_recovery_coverage_uncovers::apply,
-    },
-    Migration {
-        version: 127,
-        name: "0127_recovery_units",
-        suspend_foreign_keys: &[],
-        apply: migration_0127_recovery_units::apply,
-    },
-    Migration {
-        version: 128,
-        name: "0128_loss_evidence_routes",
-        suspend_foreign_keys: &[],
-        apply: migration_0128_loss_evidence_routes::apply,
-    },
-    Migration {
-        version: 129,
-        name: "0129_device_group_welcome_expectations",
-        suspend_foreign_keys: &[],
-        apply: migration_0129_device_group_welcome_expectations::apply,
-    },
-    Migration {
-        version: 130,
-        name: "0130_recovery_coverage_remainders",
-        suspend_foreign_keys: &[],
-        apply: migration_0130_recovery_coverage_remainders::apply,
-    },
-    Migration {
-        version: 131,
-        name: "0131_account_sign_ins",
-        suspend_foreign_keys: &[],
-        apply: migration_0131_account_sign_ins::apply,
-    },
-    Migration {
-        version: 132,
-        name: "0132_loss_import_revision",
-        suspend_foreign_keys: &[],
-        apply: migration_0132_loss_import_revision::apply,
-    },
-    Migration {
-        version: 133,
-        name: "0133_device_links",
-        suspend_foreign_keys: &[],
-        apply: migration_0133_device_links::apply,
-    },
-    Migration {
-        version: 134,
-        name: "0134_recovery_recheck_revision",
-        suspend_foreign_keys: &[],
-        apply: migration_0134_recovery_recheck_revision::apply,
-    },
-    Migration {
-        version: 135,
-        name: "0135_recovery_unit_fences",
-        suspend_foreign_keys: &[],
-        apply: migration_0135_recovery_unit_fences::apply,
-    },
-    Migration {
-        version: 136,
-        name: "0136_recovery_conversion",
-        suspend_foreign_keys: &[],
-        apply: migration_0136_recovery_conversion::apply,
-    },
-    Migration {
-        version: 137,
-        name: "0137_device_renames",
-        suspend_foreign_keys: &[],
-        apply: migration_0137_device_renames::apply,
-    },
-    Migration {
-        version: 138,
-        name: "0138_account_device_history_keys",
-        suspend_foreign_keys: &[],
-        apply: migration_0138_account_device_history_keys::apply,
-    },
-    Migration {
-        version: 139,
-        name: "0139_app_event_imports",
-        suspend_foreign_keys: &[],
-        apply: migration_0139_app_event_imports::apply,
-    },
-    Migration {
-        version: 140,
-        name: "0140_private_key_packages",
-        suspend_foreign_keys: &[],
-        apply: migration_0140_private_key_packages::apply,
-    },
-    Migration {
-        version: 141,
-        name: "0141_sonar_stickers",
-        suspend_foreign_keys: &[],
-        apply: migration_0141_sonar_stickers::apply,
-    },
-    Migration {
-        version: 142,
-        name: "0142_sticker_asset_history",
-        suspend_foreign_keys: &[],
-        apply: migration_0142_sticker_asset_history::apply,
-    },
-    Migration {
-        version: 143,
-        name: "0143_device_activity",
-        suspend_foreign_keys: &[],
-        apply: migration_0143_device_activity::apply,
-    },
-    Migration {
-        version: 144,
-        name: "0144_announced_key_packages",
-        suspend_foreign_keys: &[],
-        apply: migration_0144_announced_key_packages::apply,
-    },
-    Migration {
-        version: 145,
-        name: "0145_roster_tag_keys",
-        suspend_foreign_keys: &[],
-        apply: migration_0145_roster_tag_keys::apply,
-    },
-    Migration {
-        version: 146,
-        name: "0146_device_removals",
-        suspend_foreign_keys: &[],
-        apply: migration_0146_device_removals::apply,
-    },
-    Migration {
-        version: 147,
-        name: "0147_device_removed_membership",
-        suspend_foreign_keys: &[],
-        apply: migration_0147_device_removed_membership::apply,
-    },
-    Migration {
-        version: 148,
-        name: "0148_compromise_warning",
-        suspend_foreign_keys: &[],
-        apply: migration_0148_compromise_warning::apply,
-    },
-    Migration {
-        version: 149,
-        name: "0149_history_deliveries",
-        suspend_foreign_keys: &[],
-        apply: migration_0149_history_deliveries::apply,
-    },
-    Migration {
-        version: 150,
-        name: "0150_epoch_gap_retries",
-        suspend_foreign_keys: &[],
-        apply: migration_0150_epoch_gap_retries::apply,
-    },
-    Migration {
-        version: 151,
-        name: "0151_recovery_unit_saturated_second",
-        suspend_foreign_keys: &[],
-        apply: migration_0151_recovery_unit_saturated_second::apply,
-    },
-    Migration {
-        version: 152,
-        name: "0152_reopened_epoch_gaps",
-        suspend_foreign_keys: &[],
-        apply: migration_0152_reopened_epoch_gaps::apply,
-    },
-    Migration {
-        version: 153,
-        name: "0153_recovery_copies",
-        suspend_foreign_keys: &[],
-        apply: migration_0153_recovery_copies::apply,
-    },
-    Migration {
-        version: 160,
-        name: "0160_sibling_welcomes",
-        suspend_foreign_keys: &[],
-        apply: migration_0160_sibling_welcomes::apply,
-    },
-    Migration {
-        version: 161,
-        name: "0161_small_state",
-        suspend_foreign_keys: &[],
-        apply: migration_0161_small_state::apply,
-    },
-    Migration {
-        version: 162,
-        name: "0162_imported_media_file_keys",
-        suspend_foreign_keys: &[],
-        apply: migration_0162_imported_media_file_keys::apply,
-    },
-    Migration {
-        version: 163,
-        name: "0163_backup_recovery_key",
-        suspend_foreign_keys: &[],
-        apply: migration_0163_backup_recovery_key::apply,
-    },
-    Migration {
-        version: 164,
-        name: "0164_backup_ledger",
-        suspend_foreign_keys: &[],
-        apply: migration_0164_backup_ledger::apply,
-    },
-    Migration {
-        version: 165,
-        name: "0165_drop_announced_key_packages",
-        suspend_foreign_keys: &[],
-        apply: migration_0165_drop_announced_key_packages::apply,
-    },
-    Migration {
-        version: 166,
-        name: "0166_blossom_history_deliveries",
-        suspend_foreign_keys: &[],
-        apply: migration_0166_blossom_history_deliveries::apply,
-    },
-    Migration {
-        version: 167,
-        name: "0167_reaction_attachment_sources",
-        suspend_foreign_keys: &[],
-        apply: migration_0167_reaction_attachment_sources::apply,
-    },
-    Migration {
-        version: 168,
-        name: "0168_backup_restore",
-        suspend_foreign_keys: &[],
-        apply: migration_0168_backup_restore::apply,
-    },
-    Migration {
-        version: 169,
-        name: "0169_sibling_welcome_resends",
-        suspend_foreign_keys: &[],
-        apply: migration_0169_sibling_welcome_resends::apply,
-    },
-    Migration {
-        version: 170,
-        name: "0170_invitation_decisions",
-        suspend_foreign_keys: &[],
-        apply: migration_0170_invitation_decisions::apply,
-    },
-    Migration {
-        version: 171,
-        name: "0171_device_edit_settings",
-        suspend_foreign_keys: &[],
-        apply: migration_0171_device_edit_settings::apply,
-    },
-    Migration {
-        version: 172,
-        name: "0172_group_rejoin",
-        suspend_foreign_keys: &[],
-        apply: migration_0172_group_rejoin::apply,
-    },
-    Migration {
-        version: 173,
-        name: "0173_recipient_confirmed_sends",
-        suspend_foreign_keys: &[],
-        apply: migration_0173_recipient_confirmed_sends::apply,
-    },
-    Migration {
-        version: 174,
-        name: "0174_heartbeat_welcome_repair",
-        suspend_foreign_keys: &[],
-        apply: migration_0174_heartbeat_welcome_repair::apply,
-    },
-    Migration {
-        version: 175,
-        name: "0175_pending_ref_watermark",
-        suspend_foreign_keys: &[],
-        apply: migration_0175_pending_ref_watermark::apply,
-    },
-    Migration {
-        version: 176,
-        name: "0176_device_group_moves",
-        suspend_foreign_keys: &[],
-        apply: migration_0176_device_group_moves::apply,
-    },
-    Migration {
-        version: 177,
-        name: "0177_welcome_failure_size_class",
-        suspend_foreign_keys: &[],
-        apply: migration_0177_welcome_failure_size_class::apply,
-    },
-    Migration {
-        version: 178,
-        name: "0178_emoji_sets",
-        suspend_foreign_keys: &[],
-        apply: migration_0178_emoji_sets::apply,
-    },
-    Migration {
-        version: 179,
-        name: "0179_chat_list_kind",
-        suspend_foreign_keys: &[],
-        apply: migration_0179_chat_list_kind::apply,
-    },
-    Migration {
-        version: 180,
-        name: "0180_removal_validation",
-        suspend_foreign_keys: &[],
-        apply: migration_0180_removal_validation::apply,
-    },
-    Migration {
-        version: 200,
-        name: "0200_chat_list_search_text",
-        suspend_foreign_keys: &[],
-        apply: migration_0200_chat_list_search_text::apply,
-    },
-    Migration {
-        version: 201,
-        name: "0201_device_inactivity_clock",
-        suspend_foreign_keys: &[],
-        apply: migration_0201_device_inactivity_clock::apply,
-    },
-    Migration {
-        version: 202,
-        name: "0202_sticker_pack_relays",
-        suspend_foreign_keys: &[],
-        apply: migration_0202_sticker_pack_relays::apply,
-    },
-    Migration {
-        version: 203,
-        name: "0203_prepared_group_member_outcomes",
-        suspend_foreign_keys: &[],
-        apply: migration_0203_prepared_group_member_outcomes::apply,
-    },
-    Migration {
-        version: 204,
-        name: "0204_deleted_failed_sends",
-        suspend_foreign_keys: &[],
-        apply: migration_0204_deleted_failed_sends::apply,
-    },
-    Migration {
-        version: 205,
-        name: "0205_attachment_storage_readmitted",
-        suspend_foreign_keys: &[],
-        apply: migration_0205_attachment_storage_readmitted::apply,
-    },
-    Migration {
-        version: 206,
-        name: "0206_committed_rosters",
-        suspend_foreign_keys: &[],
-        apply: migration_0206_committed_rosters::apply,
-    },
-    Migration {
-        version: 207,
-        name: "0207_commit_refusals",
-        suspend_foreign_keys: &[],
-        apply: migration_0207_commit_refusals::apply,
-    },
-    Migration {
-        version: 208,
-        name: "0208_nip22_comments",
-        suspend_foreign_keys: &[],
-        apply: migration_0208_nip22_comments::apply,
-    },
-    Migration {
-        version: 209,
-        name: "0209_file_backed_draft_attachments",
-        suspend_foreign_keys: &[],
-        apply: migration_0209_file_backed_draft_attachments::apply,
-    },
-    Migration {
-        version: 210,
-        name: "0210_changes_not_delivered",
-        suspend_foreign_keys: &[],
-        apply: migration_0210_changes_not_delivered::apply,
-    },
-    Migration {
-        version: 211,
-        name: "0211_sign_in_removals",
-        suspend_foreign_keys: &[],
-        apply: migration_0211_sign_in_removals::apply,
-    },
-    Migration {
-        version: 212,
-        name: "0212_attachment_body_removals",
-        suspend_foreign_keys: &[],
-        apply: migration_0212_attachment_body_removals::apply,
-    },
-    Migration {
-        version: 213,
-        name: "0213_epoch_gap_visit_window",
-        suspend_foreign_keys: &[],
-        apply: migration_0213_epoch_gap_visit_window::apply,
-    },
-    Migration {
-        version: 214,
-        name: "0214_link_chat_progress",
-        suspend_foreign_keys: &[],
-        apply: migration_0214_link_chat_progress::apply,
-    },
-    Migration {
-        version: 215,
-        name: "0215_released_receipt_stall_evidence",
-        suspend_foreign_keys: &[],
-        apply: migration_0215_released_receipt_stall_evidence::apply,
-    },
-    Migration {
-        version: 216,
-        name: "0216_welcome_key_package_event_id",
-        suspend_foreign_keys: &[],
-        apply: migration_0216_welcome_key_package_event_id::apply,
-    },
-    Migration {
-        version: 217,
-        name: "0217_untyped_thread_messages",
-        suspend_foreign_keys: &[],
-        apply: migration_0217_untyped_thread_messages::apply,
-    },
-    Migration {
-        version: 218,
-        name: "0218_retired_agent_text_streams",
-        suspend_foreign_keys: &[],
-        apply: migration_0218_retired_agent_text_streams::apply,
-    },
-    Migration {
-        version: 219,
-        name: "0219_agent_item_order",
-        suspend_foreign_keys: &[],
-        apply: migration_0219_agent_item_order::apply,
-    },
-    Migration {
-        version: 220,
-        name: "0220_chat_activity_creation_fallback",
-        suspend_foreign_keys: &[],
-        apply: migration_0220_chat_activity_creation_fallback::apply,
-    },
-    Migration {
-        version: 221,
-        name: "0221_agent_item_expired_targets",
-        suspend_foreign_keys: &[],
-        apply: migration_0221_agent_item_expired_targets::apply,
-    },
-    Migration {
-        version: 222,
-        name: "0222_small_state_broadcast_devices",
-        suspend_foreign_keys: &[],
-        apply: migration_0222_small_state_broadcast_devices::apply,
-    },
-    Migration {
-        version: 223,
-        name: "0223_local_deletion_invitation",
-        suspend_foreign_keys: &[],
-        apply: migration_0223_local_deletion_invitation::apply,
-    },
-    Migration {
-        version: 224,
-        name: "0224_epoch_gap_evidence_floor",
-        suspend_foreign_keys: &[],
-        apply: migration_0224_epoch_gap_evidence_floor::apply,
-    },
-    Migration {
-        version: 225,
-        name: "0225_welcome_delivery_ledger",
-        suspend_foreign_keys: &[],
-        apply: migration_0225_welcome_delivery_ledger::apply,
-    },
-    Migration {
-        version: 226,
-        name: "0226_local_submission_refused",
-        suspend_foreign_keys: &[],
-        apply: migration_0226_local_submission_refused::apply,
-    },
-    Migration {
-        version: 227,
-        name: "0227_welcome_expiry_mark",
-        suspend_foreign_keys: &[],
-        apply: migration_0227_welcome_expiry_mark::apply,
-    },
-    Migration {
-        version: 228,
-        name: "0228_canonicalize_group_id_hex",
-        suspend_foreign_keys: &[],
-        apply: migration_0228_canonicalize_group_id_hex::apply,
-    },
-    Migration {
-        version: 229,
-        name: "0229_unsealed_welcome",
-        suspend_foreign_keys: &[],
-        apply: migration_0229_unsealed_welcome::apply,
-    },
-    Migration {
-        version: 230,
-        name: "0230_recovery_hot_path_indexes",
-        suspend_foreign_keys: &[],
-        apply: migration_0230_recovery_hot_path_indexes::apply,
-    },
-    Migration {
-        version: 231,
-        name: "0231_link_chat_closed_count",
-        suspend_foreign_keys: &[],
-        apply: migration_0231_link_chat_closed_count::apply,
-    },
-    Migration {
-        version: 232,
-        name: "0232_epoch_gap_gen3",
-        suspend_foreign_keys: &[],
-        apply: migration_0232_epoch_gap_gen3::apply,
-    },
-    Migration {
-        version: 233,
-        name: "0233_drop_gen2_recovery_tables",
-        suspend_foreign_keys: &[],
-        apply: migration_0233_drop_gen2_recovery_tables::apply,
-    },
-    Migration {
-        version: 234,
-        name: "0234_chat_list_unread_mentions",
-        suspend_foreign_keys: &[],
-        apply: migration_0234_chat_list_unread_mentions::apply,
-    },
-    Migration {
-        version: 235,
-        name: "0235_openmls_write_epoch",
-        suspend_foreign_keys: &[],
-        apply: migration_0235_openmls_write_epoch::apply,
-    },
-    Migration {
-        version: 236,
-        name: "0236_recovery_route_pacing",
-        suspend_foreign_keys: &[],
-        apply: migration_0236_recovery_route_pacing::apply,
-    },
-    Migration {
-        version: 237,
-        name: "0237_transport_fanout_schedule",
-        suspend_foreign_keys: &[],
-        apply: migration_0237_transport_fanout_schedule::apply,
-    },
-    Migration {
-        version: 238,
-        name: "0238_local_submission_media_receipt",
-        suspend_foreign_keys: &[],
-        apply: migration_0238_local_submission_media_receipt::apply,
-    },
-    Migration {
-        version: 239,
-        name: "0239_multi_suite_lifecycle_and_history_keys",
-        suspend_foreign_keys: &[],
-        apply: migration_0239_multi_suite_lifecycle_and_history_keys::apply,
-    },
-    Migration {
-        version: 240,
-        name: "0240_durable_invite_plans",
-        suspend_foreign_keys: &[],
-        apply: migration_0240_durable_invite_plans::apply,
-    },
-    Migration {
-        version: 241,
-        name: "0241_drop_legacy_attachment_partials",
-        suspend_foreign_keys: &[],
-        apply: migration_0241_drop_legacy_attachment_partials::apply,
-    },
-    Migration {
-        version: 242,
-        name: "0242_cache_schema_versions",
-        suspend_foreign_keys: &[],
-        apply: migration_0242_cache_schema_versions::apply,
-    },
-    Migration {
-        version: 243,
-        name: "0243_chat_activity_anchors",
-        suspend_foreign_keys: &[],
-        apply: migration_0243_chat_activity_anchors::apply,
-    },
-    Migration {
-        version: 244,
-        name: "0244_sign_in_ciphersuite",
-        suspend_foreign_keys: &[],
-        apply: migration_0244_sign_in_ciphersuite::apply,
-    },
-    Migration {
-        version: 245,
-        name: "0245_ratchet_tree_reference_receive",
-        suspend_foreign_keys: &[],
-        apply: migration_0245_ratchet_tree_reference_receive::apply,
-    },
-    Migration {
-        version: 246,
-        name: "0246_widen_backup_recovery_keys",
-        suspend_foreign_keys: migration_0246_widen_backup_recovery_keys::SUSPEND_FOREIGN_KEYS,
-        apply: migration_0246_widen_backup_recovery_keys::apply,
-    },
-    Migration {
-        version: 247,
-        name: "0247_ratchet_tree_reference_send",
-        suspend_foreign_keys: &[],
-        apply: migration_0247_ratchet_tree_reference_send::apply,
-    },
-    Migration {
-        version: 248,
-        name: "0248_group_reinit_lineage",
-        suspend_foreign_keys: &[],
-        apply: migration_0248_group_reinit_lineage::apply,
-    },
-    Migration {
-        version: 249,
-        name: "0249_app_event_retention_expiry_index",
-        suspend_foreign_keys: &[],
-        apply: migration_0249_app_event_retention_expiry_index::apply,
-    },
-    Migration {
-        version: 250,
-        name: "0250_account_groups_reinitialized",
-        suspend_foreign_keys: &[],
-        apply: migration_0250_account_groups_reinitialized::apply,
-    },
-    Migration {
-        version: 251,
-        name: "0251_app_group_reinit_continuity",
-        suspend_foreign_keys: &[],
-        apply: migration_0251_app_group_reinit_continuity::apply,
-    },
-    Migration {
-        version: 252,
-        name: "0252_push_v2_state",
-        suspend_foreign_keys: &[],
-        apply: migration_0252_push_v2_state::apply,
-    },
-    Migration {
-        version: 253,
-        name: "0253_held_chat_avatars",
-        suspend_foreign_keys: &[],
-        apply: migration_0253_held_chat_avatars::apply,
-    },
-    Migration {
-        version: 254,
-        name: "0254_peer_pq_key_pins",
-        suspend_foreign_keys: &[],
-        apply: migration_0254_peer_pq_key_pins::apply,
-    },
-    Migration {
-        version: 255,
-        name: "0255_sign_in_pq_key",
-        suspend_foreign_keys: &[],
-        apply: migration_0255_sign_in_pq_key::apply,
-    },
-    Migration {
-        version: 256,
-        name: "0256_leaf_pq_key_incarnation",
-        suspend_foreign_keys: &[],
-        apply: migration_0256_leaf_pq_key_incarnation::apply,
-    },
-    Migration {
-        version: 257,
-        name: "0257_leaf_pq_key_held",
-        suspend_foreign_keys: &[],
-        apply: migration_0257_leaf_pq_key_held::apply,
-    },
-    Migration {
-        version: 258,
-        name: "0258_peer_pq_key_pin_sets",
-        suspend_foreign_keys: &[],
-        apply: migration_0258_peer_pq_key_pin_sets::apply,
-    },
-    Migration {
-        version: 259,
-        name: "0259_external_tree_invite_consent",
-        suspend_foreign_keys: &[],
-        apply: migration_0259_external_tree_invite_consent::apply,
-    },
-    Migration {
-        version: 260,
-        name: "0260_automatic_fetch_policy",
-        suspend_foreign_keys: &[],
-        apply: migration_0260_automatic_fetch_policy::apply,
-    },
-    Migration {
-        version: 261,
-        name: "0261_salted_push_token_fingerprints",
-        suspend_foreign_keys: &[],
-        apply: migration_0261_salted_push_token_fingerprints::apply,
-    },
-    Migration {
-        version: 262,
-        name: "0262_app_event_content_scrubbed",
-        suspend_foreign_keys: &[],
-        apply: migration_0262_app_event_content_scrubbed::apply,
-    },
-    Migration {
-        version: 263,
-        name: "0263_openmls_values_v3",
-        suspend_foreign_keys: &[],
-        apply: migration_0263_openmls_values_v3::apply,
-    },
-    Migration {
-        version: 264,
-        name: "0264_binary_group_fanout_records",
-        suspend_foreign_keys: &[],
-        apply: migration_0264_binary_group_fanout_records::apply,
-    },
-];
+register_migrations! {
+    #[path = "migrations/0001_initial_schema.rs"]
+    mod migration_0001_initial_schema;
+    #[path = "migrations/0002_account_device_signers.rs"]
+    mod migration_0002_account_device_signers;
+    #[path = "migrations/0003_group_foreign_keys.rs"]
+    mod migration_0003_group_foreign_keys;
+    #[path = "migrations/0004_app_timeline.rs"]
+    mod migration_0004_app_timeline;
+    #[path = "migrations/0005_account_projection.rs"]
+    mod migration_0005_account_projection;
+    #[path = "migrations/0006_chat_list_projection.rs"]
+    mod migration_0006_chat_list_projection;
+    #[path = "migrations/0007_timeline_projection_indexes.rs"]
+    mod migration_0007_timeline_projection_indexes;
+    #[path = "migrations/0008_timeline_invalidation_status.rs"]
+    mod migration_0008_timeline_invalidation_status;
+    #[path = "migrations/0009_app_event_source_epoch.rs"]
+    mod migration_0009_app_event_source_epoch;
+    #[path = "migrations/0010_encrypted_media_epoch_secrets.rs"]
+    mod migration_0010_encrypted_media_epoch_secrets;
+    #[path = "migrations/0011_chat_list_avatar_url.rs"]
+    mod migration_0011_chat_list_avatar_url;
+    #[path = "migrations/0012_app_event_origin_commit.rs"]
+    mod migration_0012_app_event_origin_commit;
+    #[path = "migrations/0013_app_event_kind_order_index.rs"]
+    mod migration_0013_app_event_kind_order_index;
+    #[path = "migrations/0014_message_timeline_reply_lookup_index.rs"]
+    mod migration_0014_message_timeline_reply_lookup_index;
+    #[path = "migrations/0015_member_validation_cache.rs"]
+    mod migration_0015_member_validation_cache;
+    #[path = "migrations/0016_leave_requests.rs"]
+    mod migration_0016_leave_requests;
+    #[path = "migrations/0017_notification_settings_default_on.rs"]
+    mod migration_0017_notification_settings_default_on;
+    #[path = "migrations/0018_account_group_self_membership.rs"]
+    mod migration_0018_account_group_self_membership;
+    #[path = "migrations/0019_chat_list_unread_mention_count.rs"]
+    mod migration_0019_chat_list_unread_mention_count;
+    #[path = "migrations/0020_message_modifier_edges.rs"]
+    mod migration_0020_message_modifier_edges;
+    #[path = "migrations/0021_push_token_owner_signatures.rs"]
+    mod migration_0021_push_token_owner_signatures;
+    #[path = "migrations/0022_chat_list_self_membership.rs"]
+    mod migration_0022_chat_list_self_membership;
+    #[path = "migrations/0023_chat_list_projection_version.rs"]
+    mod migration_0023_chat_list_projection_version;
+    #[path = "migrations/0024_pending_welcome_delivery.rs"]
+    mod migration_0024_pending_welcome_delivery;
+    #[path = "migrations/0025_chat_notification_settings.rs"]
+    mod migration_0025_chat_notification_settings;
+    #[path = "migrations/0026_message_drafts.rs"]
+    mod migration_0026_message_drafts;
+    #[path = "migrations/0027_app_event_moderation_grant.rs"]
+    mod migration_0027_app_event_moderation_grant;
+    #[path = "migrations/0028_ingress_dedup.rs"]
+    mod migration_0028_ingress_dedup;
+    #[path = "migrations/0029_app_event_retention_decision.rs"]
+    mod migration_0029_app_event_retention_decision;
+    #[path = "migrations/0030_prior_nostr_routes.rs"]
+    mod migration_0030_prior_nostr_routes;
+    #[path = "migrations/0031_outbound_fanout.rs"]
+    mod migration_0031_outbound_fanout;
+    #[path = "migrations/0032_encrypted_media_secret_references.rs"]
+    mod migration_0032_encrypted_media_secret_references;
+    #[path = "migrations/0033_push_registration_gossip_outbox.rs"]
+    mod migration_0033_push_registration_gossip_outbox;
+    #[path = "migrations/0034_maintenance_publication.rs"]
+    mod migration_0034_maintenance_publication;
+    #[path = "migrations/0035_durable_convergence_passes.rs"]
+    mod migration_0035_durable_convergence_passes;
+    #[path = "migrations/0036_agent_stream_publisher_sequences.rs"]
+    mod migration_0036_agent_stream_publisher_sequences;
+    #[path = "migrations/0037_chat_list_semantic_timestamps.rs"]
+    mod migration_0037_chat_list_semantic_timestamps;
+    #[path = "migrations/0038_chat_list_interaction_state.rs"]
+    mod migration_0038_chat_list_interaction_state;
+    #[path = "migrations/0039_chat_pin_positions.rs"]
+    mod migration_0039_chat_pin_positions;
+    #[path = "migrations/0040_disband_requests.rs"]
+    mod migration_0040_disband_requests;
+    #[path = "migrations/0041_secure_delete_checkpoint_intents.rs"]
+    mod migration_0041_secure_delete_checkpoint_intents;
+    #[path = "migrations/0042_group_state_checkpoints.rs"]
+    mod migration_0042_group_state_checkpoints;
+    #[path = "migrations/0043_transport_group_routes.rs"]
+    mod migration_0043_transport_group_routes;
+    #[path = "migrations/0044_local_group_deletion_frontiers.rs"]
+    mod migration_0044_local_group_deletion_frontiers;
+    #[path = "migrations/0045_timeline_canonical_order.rs"]
+    mod migration_0045_timeline_canonical_order;
+    #[path = "migrations/0046_message_group_state_epoch_index.rs"]
+    mod migration_0046_message_group_state_epoch_index;
+    #[path = "migrations/0047_normalized_message_records.rs"]
+    mod migration_0047_normalized_message_records;
+    #[path = "migrations/0048_deferred_peel_generations.rs"]
+    mod migration_0048_deferred_peel_generations;
+    #[path = "migrations/0049_pending_invite_index.rs"]
+    mod migration_0049_pending_invite_index;
+    #[path = "migrations/0050_direct_conversation_members.rs"]
+    mod migration_0050_direct_conversation_members;
+    #[path = "migrations/0051_prepared_group_image_uploads.rs"]
+    mod migration_0051_prepared_group_image_uploads;
+    #[path = "migrations/0052_epoch_backfill_intents.rs"]
+    mod migration_0052_epoch_backfill_intents;
+    #[path = "migrations/0053_account_delivery_recovery.rs"]
+    mod migration_0053_account_delivery_recovery;
+    #[path = "migrations/0054_transport_reconciliation_items.rs"]
+    mod migration_0054_transport_reconciliation_items;
+    #[path = "migrations/0055_epoch_stall_evidence.rs"]
+    mod migration_0055_epoch_stall_evidence;
+    #[path = "migrations/0056_chat_list_accepted_activity_high_water.rs"]
+    mod migration_0056_chat_list_accepted_activity_high_water;
+    #[path = "migrations/0057_openmls_values_msgpack.rs"]
+    mod migration_0057_openmls_values_msgpack;
+    #[path = "migrations/0058_processed_transport_ids.rs"]
+    mod migration_0058_processed_transport_ids;
+    #[path = "migrations/0059_chat_list_unread_membership.rs"]
+    mod migration_0059_chat_list_unread_membership;
+    #[path = "migrations/0060_released_transport_receipts.rs"]
+    mod migration_0060_released_transport_receipts;
+    #[path = "migrations/0061_transport_reconciliation_replay_cursor.rs"]
+    mod migration_0061_transport_reconciliation_replay_cursor;
+    #[path = "migrations/0062_chat_list_preview_indexes.rs"]
+    mod migration_0062_chat_list_preview_indexes;
+    #[path = "migrations/0063_query_indexes.rs"]
+    mod migration_0063_query_indexes;
+    #[path = "migrations/0064_own_commit_intents.rs"]
+    mod migration_0064_own_commit_intents;
+    #[path = "migrations/0065_chat_presentation.rs"]
+    mod migration_0065_chat_presentation;
+    #[path = "migrations/0066_chat_presentation_maintenance.rs"]
+    mod migration_0066_chat_presentation_maintenance;
+    #[path = "migrations/0067_invitation_recovery.rs"]
+    mod migration_0067_invitation_recovery;
+    #[path = "migrations/0068_media_epoch_index.rs"]
+    mod migration_0068_media_epoch_index;
+    #[path = "migrations/0069_chat_readiness_index.rs"]
+    mod migration_0069_chat_readiness_index;
+    #[path = "migrations/0070_forgotten_groups.rs"]
+    mod migration_0070_forgotten_groups;
+    #[path = "migrations/0071_group_reset_cutoff.rs"]
+    mod migration_0071_group_reset_cutoff;
+    #[path = "migrations/0072_chat_list_pages.rs"]
+    mod migration_0072_chat_list_pages;
+    #[path = "migrations/0073_message_draft_revisions.rs"]
+    mod migration_0073_message_draft_revisions;
+    #[path = "migrations/0074_chat_list_invite_attention.rs"]
+    mod migration_0074_chat_list_invite_attention;
+    #[path = "migrations/0075_user_blocks.rs"]
+    mod migration_0075_user_blocks;
+    #[path = "migrations/0076_accepted_edits.rs"]
+    mod migration_0076_accepted_edits;
+    #[path = "migrations/0077_avatar_cache.rs"]
+    mod migration_0077_avatar_cache;
+    #[path = "migrations/0078_avatar_acquisition.rs"]
+    mod migration_0078_avatar_acquisition;
+    #[path = "migrations/0079_content_reports.rs"]
+    mod migration_0079_content_reports;
+    #[path = "migrations/0080_avatar_target_lookup.rs"]
+    mod migration_0080_avatar_target_lookup;
+    #[path = "migrations/0081_attachment_history.rs"]
+    mod migration_0081_attachment_history;
+    #[path = "migrations/0082_deletion_provenance.rs"]
+    mod migration_0082_deletion_provenance;
+    #[path = "migrations/0083_attachment_acquisition.rs"]
+    mod migration_0083_attachment_acquisition;
+    #[path = "migrations/0084_attachment_worker_demand.rs"]
+    mod migration_0084_attachment_worker_demand;
+    #[path = "migrations/0085_attachment_partials.rs"]
+    mod migration_0085_attachment_partials;
+    #[path = "migrations/0086_attachment_controls.rs"]
+    mod migration_0086_attachment_controls;
+    #[path = "migrations/0087_attachment_automatic_history.rs"]
+    mod migration_0087_attachment_automatic_history;
+    #[path = "migrations/0088_draft_attachment_descriptors.rs"]
+    mod migration_0088_draft_attachment_descriptors;
+    #[path = "migrations/0089_local_submissions.rs"]
+    mod migration_0089_local_submissions;
+    #[path = "migrations/0090_poll_response_edges.rs"]
+    mod migration_0090_poll_response_edges;
+    #[path = "migrations/0091_account_local_identity.rs"]
+    mod migration_0091_account_local_identity;
+    #[path = "migrations/0092_account_recovery_owner.rs"]
+    mod migration_0092_account_recovery_owner;
+    #[path = "migrations/0093_recovery_route_snapshot.rs"]
+    mod migration_0093_recovery_route_snapshot;
+    #[path = "migrations/0094_qualified_stall_observations.rs"]
+    mod migration_0094_qualified_stall_observations;
+    #[path = "migrations/0095_recovery_comparison.rs"]
+    mod migration_0095_recovery_comparison;
+    #[path = "migrations/0096_account_delivery_spill.rs"]
+    mod migration_0096_account_delivery_spill;
+    #[path = "migrations/0097_loss_created_at_bound.rs"]
+    mod migration_0097_loss_created_at_bound;
+    #[path = "migrations/0098_recovery_history_notices.rs"]
+    mod migration_0098_recovery_history_notices;
+    #[path = "migrations/0099_attachment_preparation_deferrals.rs"]
+    mod migration_0099_attachment_preparation_deferrals;
+    #[path = "migrations/0100_attachment_explicit_priority.rs"]
+    mod migration_0100_attachment_explicit_priority;
+    #[path = "migrations/0101_outgoing_attachment_uploads.rs"]
+    mod migration_0101_outgoing_attachment_uploads;
+    #[path = "migrations/0102_attachment_emoji_role.rs"]
+    mod migration_0102_attachment_emoji_role;
+    #[path = "migrations/0103_outgoing_attachment_upload_bodies.rs"]
+    mod migration_0103_outgoing_attachment_upload_bodies;
+    #[path = "migrations/0104_file_attachment_retention.rs"]
+    mod migration_0104_file_attachment_retention;
+    #[path = "migrations/0105_file_attachment_partials.rs"]
+    #[suspend_foreign_keys]
+    mod migration_0105_file_attachment_partials;
+    #[path = "migrations/0106_retained_attachment_chunks.rs"]
+    mod migration_0106_retained_attachment_chunks;
+    #[path = "migrations/0107_moderation_report_outbox.rs"]
+    mod migration_0107_moderation_report_outbox;
+    #[path = "migrations/0108_account_attachment_history.rs"]
+    mod migration_0108_account_attachment_history;
+    #[path = "migrations/0109_attachment_storage_block.rs"]
+    mod migration_0109_attachment_storage_block;
+    #[path = "migrations/0110_media_files.rs"]
+    mod migration_0110_media_files;
+    #[path = "migrations/0111_message_openmls_content.rs"]
+    mod migration_0111_message_openmls_content;
+    #[path = "migrations/0112_wire_partials.rs"]
+    mod migration_0112_wire_partials;
+    #[path = "migrations/0113_staged_media.rs"]
+    #[suspend_foreign_keys]
+    mod migration_0113_staged_media;
+    #[path = "migrations/0114_avatar_media_files.rs"]
+    #[suspend_foreign_keys]
+    mod migration_0114_avatar_media_files;
+    #[path = "migrations/0115_recovery_replay_admission.rs"]
+    #[suspend_foreign_keys]
+    mod migration_0115_recovery_replay_admission;
+    #[path = "migrations/0116_attachment_keep_media.rs"]
+    mod migration_0116_attachment_keep_media;
+    #[path = "migrations/0117_push_token_reshare_repair.rs"]
+    mod migration_0117_push_token_reshare_repair;
+    #[path = "migrations/0118_push_token_gossip_state.rs"]
+    mod migration_0118_push_token_gossip_state;
+    #[path = "migrations/0119_push_snapshot_owed.rs"]
+    mod migration_0119_push_snapshot_owed;
+    #[path = "migrations/0120_member_count_accounts.rs"]
+    mod migration_0120_member_count_accounts;
+    #[path = "migrations/0121_drop_member_capabilities.rs"]
+    mod migration_0121_drop_member_capabilities;
+    #[path = "migrations/0122_push_join_window.rs"]
+    mod migration_0122_push_join_window;
+    #[path = "migrations/0123_recovery_coverage_ledger.rs"]
+    mod migration_0123_recovery_coverage_ledger;
+    #[path = "migrations/0124_recovery_attempt_cap.rs"]
+    mod migration_0124_recovery_attempt_cap;
+    #[path = "migrations/0125_device_groups.rs"]
+    mod migration_0125_device_groups;
+    #[path = "migrations/0126_recovery_coverage_uncovers.rs"]
+    mod migration_0126_recovery_coverage_uncovers;
+    #[path = "migrations/0127_recovery_units.rs"]
+    mod migration_0127_recovery_units;
+    #[path = "migrations/0128_loss_evidence_routes.rs"]
+    mod migration_0128_loss_evidence_routes;
+    #[path = "migrations/0129_device_group_welcome_expectations.rs"]
+    mod migration_0129_device_group_welcome_expectations;
+    #[path = "migrations/0130_recovery_coverage_remainders.rs"]
+    mod migration_0130_recovery_coverage_remainders;
+    #[path = "migrations/0131_account_sign_ins.rs"]
+    mod migration_0131_account_sign_ins;
+    #[path = "migrations/0132_loss_import_revision.rs"]
+    mod migration_0132_loss_import_revision;
+    #[path = "migrations/0133_device_links.rs"]
+    mod migration_0133_device_links;
+    #[path = "migrations/0134_recovery_recheck_revision.rs"]
+    mod migration_0134_recovery_recheck_revision;
+    #[path = "migrations/0135_recovery_unit_fences.rs"]
+    mod migration_0135_recovery_unit_fences;
+    #[path = "migrations/0136_recovery_conversion.rs"]
+    mod migration_0136_recovery_conversion;
+    #[path = "migrations/0137_device_renames.rs"]
+    mod migration_0137_device_renames;
+    #[path = "migrations/0138_account_device_history_keys.rs"]
+    mod migration_0138_account_device_history_keys;
+    #[path = "migrations/0139_app_event_imports.rs"]
+    mod migration_0139_app_event_imports;
+    #[path = "migrations/0140_private_key_packages.rs"]
+    mod migration_0140_private_key_packages;
+    #[path = "migrations/0141_sonar_stickers.rs"]
+    mod migration_0141_sonar_stickers;
+    #[path = "migrations/0142_sticker_asset_history.rs"]
+    mod migration_0142_sticker_asset_history;
+    #[path = "migrations/0143_device_activity.rs"]
+    mod migration_0143_device_activity;
+    #[path = "migrations/0144_announced_key_packages.rs"]
+    mod migration_0144_announced_key_packages;
+    #[path = "migrations/0145_roster_tag_keys.rs"]
+    mod migration_0145_roster_tag_keys;
+    #[path = "migrations/0146_device_removals.rs"]
+    mod migration_0146_device_removals;
+    #[path = "migrations/0147_device_removed_membership.rs"]
+    mod migration_0147_device_removed_membership;
+    #[path = "migrations/0148_compromise_warning.rs"]
+    mod migration_0148_compromise_warning;
+    #[path = "migrations/0149_history_deliveries.rs"]
+    mod migration_0149_history_deliveries;
+    #[path = "migrations/0150_epoch_gap_retries.rs"]
+    mod migration_0150_epoch_gap_retries;
+    #[path = "migrations/0151_recovery_unit_saturated_second.rs"]
+    mod migration_0151_recovery_unit_saturated_second;
+    #[path = "migrations/0152_reopened_epoch_gaps.rs"]
+    mod migration_0152_reopened_epoch_gaps;
+    #[path = "migrations/0153_recovery_copies.rs"]
+    mod migration_0153_recovery_copies;
+    #[path = "migrations/0160_sibling_welcomes.rs"]
+    mod migration_0160_sibling_welcomes;
+    #[path = "migrations/0161_small_state.rs"]
+    mod migration_0161_small_state;
+    #[path = "migrations/0162_imported_media_file_keys.rs"]
+    mod migration_0162_imported_media_file_keys;
+    #[path = "migrations/0163_backup_recovery_key.rs"]
+    mod migration_0163_backup_recovery_key;
+    #[path = "migrations/0164_backup_ledger.rs"]
+    mod migration_0164_backup_ledger;
+    #[path = "migrations/0165_drop_announced_key_packages.rs"]
+    mod migration_0165_drop_announced_key_packages;
+    #[path = "migrations/0166_blossom_history_deliveries.rs"]
+    mod migration_0166_blossom_history_deliveries;
+    #[path = "migrations/0167_reaction_attachment_sources.rs"]
+    mod migration_0167_reaction_attachment_sources;
+    #[path = "migrations/0168_backup_restore.rs"]
+    mod migration_0168_backup_restore;
+    #[path = "migrations/0169_sibling_welcome_resends.rs"]
+    mod migration_0169_sibling_welcome_resends;
+    #[path = "migrations/0170_invitation_decisions.rs"]
+    mod migration_0170_invitation_decisions;
+    #[path = "migrations/0171_device_edit_settings.rs"]
+    mod migration_0171_device_edit_settings;
+    #[path = "migrations/0172_group_rejoin.rs"]
+    mod migration_0172_group_rejoin;
+    #[path = "migrations/0173_recipient_confirmed_sends.rs"]
+    mod migration_0173_recipient_confirmed_sends;
+    #[path = "migrations/0174_heartbeat_welcome_repair.rs"]
+    mod migration_0174_heartbeat_welcome_repair;
+    #[path = "migrations/0175_pending_ref_watermark.rs"]
+    mod migration_0175_pending_ref_watermark;
+    #[path = "migrations/0176_device_group_moves.rs"]
+    mod migration_0176_device_group_moves;
+    #[path = "migrations/0177_welcome_failure_size_class.rs"]
+    mod migration_0177_welcome_failure_size_class;
+    #[path = "migrations/0178_emoji_sets.rs"]
+    mod migration_0178_emoji_sets;
+    #[path = "migrations/0179_chat_list_kind.rs"]
+    mod migration_0179_chat_list_kind;
+    #[path = "migrations/0180_removal_validation.rs"]
+    mod migration_0180_removal_validation;
+    #[path = "migrations/0200_chat_list_search_text.rs"]
+    mod migration_0200_chat_list_search_text;
+    #[path = "migrations/0201_device_inactivity_clock.rs"]
+    mod migration_0201_device_inactivity_clock;
+    #[path = "migrations/0202_sticker_pack_relays.rs"]
+    mod migration_0202_sticker_pack_relays;
+    #[path = "migrations/0203_prepared_group_member_outcomes.rs"]
+    mod migration_0203_prepared_group_member_outcomes;
+    #[path = "migrations/0204_deleted_failed_sends.rs"]
+    mod migration_0204_deleted_failed_sends;
+    #[path = "migrations/0205_attachment_storage_readmitted.rs"]
+    mod migration_0205_attachment_storage_readmitted;
+    #[path = "migrations/0206_committed_rosters.rs"]
+    mod migration_0206_committed_rosters;
+    #[path = "migrations/0207_commit_refusals.rs"]
+    mod migration_0207_commit_refusals;
+    #[path = "migrations/0208_nip22_comments.rs"]
+    mod migration_0208_nip22_comments;
+    #[path = "migrations/0209_file_backed_draft_attachments.rs"]
+    mod migration_0209_file_backed_draft_attachments;
+    #[path = "migrations/0210_changes_not_delivered.rs"]
+    mod migration_0210_changes_not_delivered;
+    #[path = "migrations/0211_sign_in_removals.rs"]
+    mod migration_0211_sign_in_removals;
+    #[path = "migrations/0212_attachment_body_removals.rs"]
+    mod migration_0212_attachment_body_removals;
+    #[path = "migrations/0213_epoch_gap_visit_window.rs"]
+    mod migration_0213_epoch_gap_visit_window;
+    #[path = "migrations/0214_link_chat_progress.rs"]
+    mod migration_0214_link_chat_progress;
+    #[path = "migrations/0215_released_receipt_stall_evidence.rs"]
+    mod migration_0215_released_receipt_stall_evidence;
+    #[path = "migrations/0216_welcome_key_package_event_id.rs"]
+    mod migration_0216_welcome_key_package_event_id;
+    #[path = "migrations/0217_untyped_thread_messages.rs"]
+    mod migration_0217_untyped_thread_messages;
+    #[path = "migrations/0218_retired_agent_text_streams.rs"]
+    mod migration_0218_retired_agent_text_streams;
+    #[path = "migrations/0219_agent_item_order.rs"]
+    mod migration_0219_agent_item_order;
+    #[path = "migrations/0220_chat_activity_creation_fallback.rs"]
+    mod migration_0220_chat_activity_creation_fallback;
+    #[path = "migrations/0221_agent_item_expired_targets.rs"]
+    mod migration_0221_agent_item_expired_targets;
+    #[path = "migrations/0222_small_state_broadcast_devices.rs"]
+    mod migration_0222_small_state_broadcast_devices;
+    #[path = "migrations/0223_local_deletion_invitation.rs"]
+    mod migration_0223_local_deletion_invitation;
+    #[path = "migrations/0224_epoch_gap_evidence_floor.rs"]
+    mod migration_0224_epoch_gap_evidence_floor;
+    #[path = "migrations/0225_welcome_delivery_ledger.rs"]
+    mod migration_0225_welcome_delivery_ledger;
+    #[path = "migrations/0226_local_submission_refused.rs"]
+    mod migration_0226_local_submission_refused;
+    #[path = "migrations/0227_welcome_expiry_mark.rs"]
+    mod migration_0227_welcome_expiry_mark;
+    #[path = "migrations/0228_canonicalize_group_id_hex.rs"]
+    mod migration_0228_canonicalize_group_id_hex;
+    #[path = "migrations/0229_unsealed_welcome.rs"]
+    mod migration_0229_unsealed_welcome;
+    #[path = "migrations/0230_recovery_hot_path_indexes.rs"]
+    mod migration_0230_recovery_hot_path_indexes;
+    #[path = "migrations/0231_link_chat_closed_count.rs"]
+    mod migration_0231_link_chat_closed_count;
+    #[path = "migrations/0232_epoch_gap_gen3.rs"]
+    mod migration_0232_epoch_gap_gen3;
+    #[path = "migrations/0233_drop_gen2_recovery_tables.rs"]
+    mod migration_0233_drop_gen2_recovery_tables;
+    #[path = "migrations/0234_chat_list_unread_mentions.rs"]
+    mod migration_0234_chat_list_unread_mentions;
+    #[path = "migrations/0235_openmls_write_epoch.rs"]
+    mod migration_0235_openmls_write_epoch;
+    #[path = "migrations/0236_recovery_route_pacing.rs"]
+    mod migration_0236_recovery_route_pacing;
+    #[path = "migrations/0237_transport_fanout_schedule.rs"]
+    mod migration_0237_transport_fanout_schedule;
+    #[path = "migrations/0238_local_submission_media_receipt.rs"]
+    mod migration_0238_local_submission_media_receipt;
+    #[path = "migrations/0239_multi_suite_lifecycle_and_history_keys.rs"]
+    mod migration_0239_multi_suite_lifecycle_and_history_keys;
+    #[path = "migrations/0240_durable_invite_plans.rs"]
+    mod migration_0240_durable_invite_plans;
+    #[path = "migrations/0241_drop_legacy_attachment_partials.rs"]
+    mod migration_0241_drop_legacy_attachment_partials;
+    #[path = "migrations/0242_cache_schema_versions.rs"]
+    mod migration_0242_cache_schema_versions;
+    #[path = "migrations/0243_chat_activity_anchors.rs"]
+    mod migration_0243_chat_activity_anchors;
+    #[path = "migrations/0244_sign_in_ciphersuite.rs"]
+    mod migration_0244_sign_in_ciphersuite;
+    #[path = "migrations/0245_ratchet_tree_reference_receive.rs"]
+    mod migration_0245_ratchet_tree_reference_receive;
+    #[path = "migrations/0246_widen_backup_recovery_keys.rs"]
+    #[suspend_foreign_keys]
+    mod migration_0246_widen_backup_recovery_keys;
+    #[path = "migrations/0247_ratchet_tree_reference_send.rs"]
+    mod migration_0247_ratchet_tree_reference_send;
+    #[path = "migrations/0248_group_reinit_lineage.rs"]
+    mod migration_0248_group_reinit_lineage;
+    #[path = "migrations/0249_app_event_retention_expiry_index.rs"]
+    mod migration_0249_app_event_retention_expiry_index;
+    #[path = "migrations/0250_account_groups_reinitialized.rs"]
+    mod migration_0250_account_groups_reinitialized;
+    #[path = "migrations/0251_app_group_reinit_continuity.rs"]
+    mod migration_0251_app_group_reinit_continuity;
+    #[path = "migrations/0252_push_v2_state.rs"]
+    mod migration_0252_push_v2_state;
+    #[path = "migrations/0253_held_chat_avatars.rs"]
+    mod migration_0253_held_chat_avatars;
+    #[path = "migrations/0254_peer_pq_key_pins.rs"]
+    mod migration_0254_peer_pq_key_pins;
+    #[path = "migrations/0255_sign_in_pq_key.rs"]
+    mod migration_0255_sign_in_pq_key;
+    #[path = "migrations/0256_leaf_pq_key_incarnation.rs"]
+    mod migration_0256_leaf_pq_key_incarnation;
+    #[path = "migrations/0257_leaf_pq_key_held.rs"]
+    mod migration_0257_leaf_pq_key_held;
+    #[path = "migrations/0258_peer_pq_key_pin_sets.rs"]
+    mod migration_0258_peer_pq_key_pin_sets;
+    #[path = "migrations/0259_external_tree_invite_consent.rs"]
+    mod migration_0259_external_tree_invite_consent;
+    #[path = "migrations/0260_automatic_fetch_policy.rs"]
+    mod migration_0260_automatic_fetch_policy;
+    #[path = "migrations/0261_salted_push_token_fingerprints.rs"]
+    mod migration_0261_salted_push_token_fingerprints;
+    #[path = "migrations/0262_app_event_content_scrubbed.rs"]
+    mod migration_0262_app_event_content_scrubbed;
+    #[path = "migrations/0263_openmls_values_v3.rs"]
+    mod migration_0263_openmls_values_v3;
+    #[path = "migrations/0264_binary_group_fanout_records.rs"]
+    mod migration_0264_binary_group_fanout_records;
+    #[path = "migrations/0265_reinit_dismissed_chat_list_scope.rs"]
+    mod migration_0265_reinit_dismissed_chat_list_scope;
+}
 
 /// Run migration 0204's deleted-failed-send settle and drop on an open database,
 /// so a test can compare it with the live projector. Test support only.
@@ -1993,11 +587,16 @@ pub(crate) fn run(connection: &mut Connection, migrations: &[Migration]) -> Stor
 /// Leave the schema as a build whose last migration was `version` did.
 #[cfg(test)]
 pub(crate) fn run_through(connection: &mut Connection, version: i64) -> StorageResult<()> {
+    run(connection, migrations_through(version))
+}
+
+#[cfg(test)]
+fn migrations_through(version: i64) -> &'static [Migration] {
     let applied = MIGRATIONS
         .iter()
         .take_while(|migration| migration.version <= version)
         .count();
-    run(connection, &MIGRATIONS[..applied])
+    &MIGRATIONS[..applied]
 }
 
 /// Run a registry with the same validation and transaction rules but no progress callback.
@@ -2374,6 +973,90 @@ impl Drop for MigrationForeignKeys<'_> {
 }
 
 #[cfg(test)]
+mod fixtures {
+    use super::{Connection, StorageError, run_through};
+    use rusqlite::{Error, Row, types::FromSql};
+
+    #[track_caller]
+    pub(super) fn schema_at(version: i64) -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_through(&mut conn, version).unwrap();
+        conn
+    }
+
+    #[track_caller]
+    pub(super) fn schema_at_fk(version: i64) -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        run_through(&mut conn, version).unwrap();
+        conn
+    }
+
+    #[track_caller]
+    pub(super) fn assert_downgrade_refused(found: i64, latest_supported: i64) {
+        let mut connection = schema_at(found);
+        let before = connection.total_changes();
+        assert!(matches!(
+            run_through(&mut connection, latest_supported),
+            Err(StorageError::UnsupportedSchemaVersion { found: actual, latest_supported: supported })
+                if actual == found && supported == latest_supported
+        ));
+        assert_eq!(connection.total_changes(), before);
+    }
+
+    #[track_caller]
+    pub(super) fn table_exists(conn: &Connection, name: &str) -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [name],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[track_caller]
+    pub(super) fn count(conn: &Connection, query: &str) -> i64 {
+        query_value(conn, query)
+    }
+
+    #[track_caller]
+    pub(super) fn query_value<T: FromSql>(conn: &Connection, sql: &str) -> T {
+        conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    #[track_caller]
+    pub(super) fn query_tuple<T>(conn: &Connection, sql: &str) -> T
+    where
+        T: for<'a> TryFrom<&'a Row<'a>, Error = Error>,
+    {
+        conn.query_row(sql, [], |row| row.try_into()).unwrap()
+    }
+
+    #[track_caller]
+    pub(super) fn query_tuples<T>(conn: &Connection, sql: &str) -> Vec<T>
+    where
+        T: for<'a> TryFrom<&'a Row<'a>, Error = Error>,
+    {
+        conn.prepare(sql)
+            .unwrap()
+            .query_map([], |row| row.try_into())
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[track_caller]
+    pub(super) fn query_column<T: FromSql>(conn: &Connection, sql: &str) -> Vec<T> {
+        conn.prepare(sql)
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+}
+
+#[cfg(test)]
 #[expect(
     clippy::disallowed_methods,
     reason = "test fixtures create files, directories and sockets under temporary directories"
@@ -2402,6 +1085,9 @@ fn migration_crash_pause(version: i64) {
     reason = "test fixtures create files, directories and sockets under temporary directories"
 )]
 mod tests {
+    use super::fixtures::{
+        query_column, query_tuple, query_tuples, query_value, schema_at, schema_at_fk,
+    };
     use super::*;
     use crate::base::test_support::{gid, mid, sample_group, sample_message};
     use crate::{
@@ -2462,7 +1148,7 @@ mod tests {
 
     const CRASH_DATABASE_ENV: &str = "MDK_STORAGE_TEST_CRASH_DATABASE";
     const CRASH_READY_FILE_ENV: &str = "MDK_STORAGE_TEST_CRASH_READY_FILE";
-    const TEST_DATABASE_KEY: &str = "storage format migration crash key";
+    const TEST_DATABASE_KEY: [u8; 32] = [0x4d; 32];
     const V0_9_12_FIXTURE_KEY: &str = "mdk storage v1 fixture key";
     const V0_9_12_FIXTURE: &[u8] = include_bytes!("../../fixtures/storage-v1-v0.9.12.bin");
 
@@ -2564,21 +1250,17 @@ mod tests {
     /// intention and must never be synthesized by upgrading a database.
     #[test]
     fn migration_0171_keeps_legacy_renames_label_only() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 166).unwrap();
+        let mut conn = schema_at(166);
         conn.execute(
             "INSERT INTO device_renames VALUES ('aa', 'Laptop', ?1, ?2)",
             params![vec![3_u8; 16], vec![0_u8; 17]],
         )
         .unwrap();
         run_through(&mut conn, 171).unwrap();
-        let row: (String, Vec<u8>, Vec<u8>, Option<u8>) = conn
-            .query_row(
-                "SELECT label, written, replaced, settings FROM device_renames WHERE slot_id_hex = 'aa'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .unwrap();
+        let row: (String, Vec<u8>, Vec<u8>, Option<u8>) = query_tuple(
+            &conn,
+            "SELECT label, written, replaced, settings FROM device_renames WHERE slot_id_hex = 'aa'",
+        );
         assert_eq!(row, ("Laptop".into(), vec![3; 16], vec![0; 17], None));
         conn.execute("UPDATE device_renames SET settings = 5", [])
             .unwrap();
@@ -2596,8 +1278,7 @@ mod tests {
     /// epoch, while a freshly installed local group qualifies immediately.
     #[test]
     fn migration_0169_freezes_existing_group_activity_floor_without_changing_initial_delivery() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 166).unwrap();
+        let mut conn = schema_at(166);
         conn.execute_batch(
             "INSERT INTO cgka_groups(id, epoch, record) VALUES(x'aa', 7, x'00');
             INSERT INTO cgka_processed_transport_ids(id, group_id) VALUES(x'bb', x'aa');",
@@ -2609,18 +1290,15 @@ mod tests {
             INSERT INTO cgka_groups(id, epoch, record) VALUES(x'cc', 0, x'00');",
         )
         .unwrap();
-        let floors: Vec<i64> = conn
-            .prepare("SELECT sibling_resend_after_epoch FROM cgka_groups ORDER BY id")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let floors: Vec<i64> = query_column(
+            &conn,
+            "SELECT sibling_resend_after_epoch FROM cgka_groups ORDER BY id",
+        );
         assert_eq!(floors, vec![7, -1]);
-        let legacy: (Option<Vec<u8>>, Option<i64>) = conn.query_row(
-            "SELECT content_id, source_observed_order FROM cgka_processed_transport_ids WHERE id = x'bb'", [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        ).unwrap();
+        let legacy: (Option<Vec<u8>>, Option<i64>) = query_tuple(
+            &conn,
+            "SELECT content_id, source_observed_order FROM cgka_processed_transport_ids WHERE id = x'bb'",
+        );
         assert_eq!(legacy, (None, None));
     }
 
@@ -2628,8 +1306,7 @@ mod tests {
     /// device group's authoritative record. Exercise a populated upgrade.
     #[test]
     fn migration_0165_drops_announced_key_packages_and_keeps_the_group() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 164).unwrap();
+        let mut conn = schema_at(164);
         conn.execute_batch(
             "INSERT INTO cgka_groups(id, epoch, record) VALUES (x'aa', 7, x'00');
              INSERT INTO cgka_announced_key_packages
@@ -2640,25 +1317,19 @@ mod tests {
 
         run_through(&mut conn, 165).unwrap();
 
-        let objects: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name IN
+        let objects: i64 = query_value(
+            &conn,
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN
                  ('cgka_announced_key_packages', 'cgka_announced_key_packages_by_age')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(
             objects, 0,
             "the retired table and its age index must be gone"
         );
-        let group: (i64, Vec<u8>) = conn
-            .query_row(
-                "SELECT epoch, record FROM cgka_groups WHERE id = x'aa'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        let group: (i64, Vec<u8>) = query_tuple(
+            &conn,
+            "SELECT epoch, record FROM cgka_groups WHERE id = x'aa'",
+        );
         assert_eq!(group, (7, vec![0]));
     }
 
@@ -2668,8 +1339,7 @@ mod tests {
     /// summaries keep their state.
     #[test]
     fn migration_0173_settles_only_sends_a_peer_reacted_to() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 172).unwrap();
+        let mut conn = schema_at(172);
         let reactions = |senders: &[&str]| {
             let user_reactions = senders
                 .iter()
@@ -2761,7 +1431,7 @@ mod tests {
                 "SELECT invalidation_status, recipient_confirmed FROM message_timeline
                  WHERE message_id_hex = ?1",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.try_into(),
             )
             .unwrap()
         };
@@ -2775,20 +1445,16 @@ mod tests {
         assert_eq!(state("accepted_peer"), (None, 0));
         assert_eq!(state("received_peer"), (None, 0));
         assert_eq!(state("damaged"), (failed, 0));
-        let index_sql: String = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE name = 'idx_message_timeline_chat_preview'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let index_sql: String = query_value(
+            &conn,
+            "SELECT sql FROM sqlite_master WHERE name = 'idx_message_timeline_chat_preview'",
+        );
         assert!(index_sql.contains("recipient_confirmed = 1"));
     }
 
     #[test]
     fn presentation_upgrade_adds_durable_storage_without_rewriting_group_names() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..64]).unwrap();
+        let mut conn = schema_at(64);
         conn.execute_batch(
             "INSERT INTO account_groups(group_id_hex, endpoint, profile_name, updated_at)
                             VALUES ('aa', 'fixture', 'Deliberately chosen name', 7);
@@ -2802,33 +1468,33 @@ mod tests {
             super::migration_0065_chat_presentation::apply(&tx).unwrap();
             tx.rollback().unwrap();
         }
-        let columns: i64 = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('chat_list_rows') WHERE name = 'presentation_json'", [], |r| r.get(0)).unwrap();
+        let columns: i64 = query_value(
+            &conn,
+            "SELECT COUNT(*) FROM pragma_table_info('chat_list_rows') WHERE name = 'presentation_json'",
+        );
         assert_eq!(columns, 0);
         run_all(&mut conn).unwrap();
         run_all(&mut conn).unwrap();
-        let present: bool = conn.query_row(
+        let present: bool = query_value(
+            &conn,
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('chat_list_rows') WHERE name = 'presentation_json')",
-            [], |row| row.get(0),
-        ).unwrap();
+        );
         assert!(
             present,
             "chat rows must persist selected presentation in the account database"
         );
-        let name: String = conn
-            .query_row(
-                "SELECT profile_name FROM account_groups WHERE group_id_hex = 'aa'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let name: String = query_value(
+            &conn,
+            "SELECT profile_name FROM account_groups WHERE group_id_hex = 'aa'",
+        );
         assert_eq!(name, "Deliberately chosen name");
-        let preserved: (i64, i64, bool) = conn.query_row("SELECT activity_sort_at, length(presentation_row_epoch), presentation_json IS NULL FROM chat_list_rows WHERE group_id_hex = 'aa'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        let preserved: (i64, i64, bool) = query_tuple(
+            &conn,
+            "SELECT activity_sort_at, length(presentation_row_epoch), presentation_json IS NULL FROM chat_list_rows WHERE group_id_hex = 'aa'",
+        );
         assert_eq!(preserved, (19, 16, true));
         assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM chat_presentation_members", [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .unwrap(),
+            query_value::<i64>(&conn, "SELECT COUNT(*) FROM chat_presentation_members"),
             2
         );
     }
@@ -2858,14 +1524,11 @@ mod tests {
         .unwrap();
 
         run(&mut conn, &MIGRATIONS[..through(141)]).unwrap();
-        let (preview, tags): (String, Option<String>) = conn
-            .query_row(
-                "SELECT last_message_preview, last_message_tags_json
+        let (preview, tags): (String, Option<String>) = query_tuple(
+            &conn,
+            "SELECT last_message_preview, last_message_tags_json
                  FROM visible_chat_list_rows WHERE group_id_hex = 'aa'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(preview, "hello");
         assert_eq!(tags, None, "an existing preview has no tags until rebuilt");
         conn.execute_batch(
@@ -2880,14 +1543,11 @@ mod tests {
 
         run_all(&mut conn).unwrap();
         run_all(&mut conn).unwrap();
-        let copied: (String, String, String) = conn
-            .query_row(
-                "SELECT shortcode, sha256, url FROM app_sticker_assets
+        let copied: (String, String, String) = query_tuple(
+            &conn,
+            "SELECT shortcode, sha256, url FROM app_sticker_assets
                  WHERE pack_coordinate = 'pack'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(
             copied,
             (
@@ -2896,16 +1556,13 @@ mod tests {
                 "https://cdn.example/h".to_owned()
             )
         );
-        let chat_rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM chat_list_rows", [], |row| row.get(0))
-            .unwrap();
+        let chat_rows: i64 = query_value(&conn, "SELECT COUNT(*) FROM chat_list_rows");
         assert_eq!(chat_rows, 1);
     }
 
     #[test]
     fn sticker_relays_upgrade() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 201).unwrap();
+        let mut conn = schema_at(201);
         conn.execute_batch(
             "INSERT INTO app_sticker_packs(
                 coordinate, author_pubkey_hex, identifier, event_id_hex, created_at, title
@@ -2913,14 +1570,11 @@ mod tests {
         )
         .unwrap();
         run_through(&mut conn, 202).unwrap();
-        let row: (String, i64, String, String) = conn
-            .query_row(
-                "SELECT event_id_hex, created_at, title, relays_json
+        let row: (String, i64, String, String) = query_tuple(
+            &conn,
+            "SELECT event_id_hex, created_at, title, relays_json
                  FROM app_sticker_packs WHERE coordinate = 'pack'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(
             row,
             ("ee".to_owned(), 42, "Cats".to_owned(), "[]".to_owned())
@@ -2929,8 +1583,7 @@ mod tests {
 
     #[test]
     fn seen_recency_index_upgrade() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..62]).unwrap();
+        let mut conn = schema_at(62);
         conn.execute_batch(
             "INSERT INTO seen_events(rowid, event_id, seen_at) VALUES
              (2, 'old', 1), (5, 'tie-first', 9), (11, 'tie-last', 9);",
@@ -2967,9 +1620,7 @@ mod tests {
 
     #[test]
     fn recovery_completion_migration_preserves_populated_state() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 91).unwrap();
+        let mut conn = schema_at_fk(91);
         conn.execute_batch(
             "INSERT INTO account_state(label,updated_at) VALUES ('alice',100);
             INSERT INTO cgka_groups(id,epoch,record) VALUES (x'aa',7,x'00');
@@ -3040,8 +1691,7 @@ mod tests {
 
     #[test]
     fn recovery_completion_migration_refuses_duplicate_explicit_rows_without_losing_debt() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..92]).unwrap();
+        let mut conn = schema_at(92);
         // The published foundation has no explicit-demand writer. Unexpected
         // preexisting rows still fail closed rather than silently discarding debt.
         conn.execute_batch(
@@ -3064,9 +1714,7 @@ mod tests {
 
     #[test]
     fn recovery_owner_migration_preserves_populated_demand_and_evidence() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 91).unwrap();
+        let mut conn = schema_at_fk(91);
         conn.execute_batch(
             "INSERT INTO account_state(label, updated_at) VALUES ('alice', 100);
              INSERT INTO cgka_groups(id, epoch, record) VALUES (x'aa', 7, x'00');
@@ -3110,42 +1758,33 @@ mod tests {
                 "{table} changed during migration"
             );
         }
-        let demands: Vec<(i64, Option<i64>, Option<i64>)> = conn
-            .prepare("SELECT cause, stalled_epoch, marker_token FROM account_recovery_obligations ORDER BY cause, stalled_epoch")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let demands: Vec<(i64, Option<i64>, Option<i64>)> = query_tuples(
+            &conn,
+            "SELECT cause, stalled_epoch, marker_token FROM account_recovery_obligations ORDER BY cause, stalled_epoch",
+        );
         assert_eq!(
             demands,
             vec![(0, None, Some(42)), (1, Some(3), None), (1, Some(7), None)]
         );
         assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM account_recovery_scopes WHERE snapshot_state = 0",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
+            query_value::<i64>(
+                &conn,
+                "SELECT count(*) FROM account_recovery_scopes WHERE snapshot_state = 0"
+            ),
             3
         );
         assert_eq!(
-            conn.query_row(
-                "SELECT dropped_count FROM account_delivery_loss_evidence",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
+            query_value::<i64>(
+                &conn,
+                "SELECT dropped_count FROM account_delivery_loss_evidence"
+            ),
             9
         );
     }
 
     #[test]
     fn history_notice_migration_preserves_parked_debt() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 97).unwrap();
+        let mut conn = schema_at_fk(97);
         // A parked queue loss and a pending epoch gap written by 0097.
         conn.execute_batch(
             "INSERT INTO account_state(label,updated_at) VALUES ('alice',100);
@@ -3202,9 +1841,7 @@ mod tests {
 
     #[test]
     fn invitation_recovery_upgrade_preserves_existing_data() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 66).unwrap();
+        let mut conn = schema_at_fk(66);
         conn.execute_batch(
             "INSERT INTO cgka_groups(id, epoch, record) VALUES (x'aa', 1, x'00');
             INSERT INTO cgka_own_commit_intents(commit_id, group_id, insert_order, record)
@@ -3216,39 +1853,19 @@ mod tests {
         )
         .unwrap();
         run_through(&mut conn, 67).unwrap();
-        let intent: Vec<u8> = conn
-            .query_row("SELECT record FROM cgka_own_commit_intents", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
+        let intent: Vec<u8> = query_value(&conn, "SELECT record FROM cgka_own_commit_intents");
         assert_eq!(intent, [0xbb]);
-        let checkpoint: (i64, Vec<u8>) = conn
-            .query_row(
-                "SELECT generation, state FROM chat_presentation_checkpoint WHERE id=1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        let checkpoint: (i64, Vec<u8>) = query_tuple(
+            &conn,
+            "SELECT generation, state FROM chat_presentation_checkpoint WHERE id=1",
+        );
         assert_eq!(checkpoint, (7, vec![0xca, 0xfe]));
-        let count: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM app_group_recovery_failures",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let count: i64 = query_value(&conn, "SELECT count(*) FROM app_group_recovery_failures");
         assert_eq!(count, 0, "upgrading must not invent recovery failures");
     }
 
     fn applied_migrations(store: &SqliteAccountStorage) -> Vec<(i64, String)> {
-        let conn = store.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT version, name FROM cgka_schema_migrations ORDER BY version")
-            .unwrap();
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
+        applied_migrations_from_connection(&store.lock().unwrap())
     }
 
     fn expected_migrations() -> Vec<(i64, String)> {
@@ -3268,37 +1885,26 @@ mod tests {
             "INSERT INTO account_groups(group_id_hex, endpoint, profile_name, updated_at, member_count)
              VALUES('aabb', 'fixture', 'Retained group', 7, 2);"
         ).unwrap();
-        let before: Vec<u8> = conn
-            .query_row(
-                "SELECT store_epoch FROM chat_presentation_meta WHERE id=1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let before: Vec<u8> = query_value(
+            &conn,
+            "SELECT store_epoch FROM chat_presentation_meta WHERE id=1",
+        );
         run_all(&mut conn).unwrap();
         assert_eq!(run_all(&mut conn).unwrap(), 0);
-        let count: i64 = conn
-            .query_row("SELECT count(*) FROM avatar_assets", [], |r| r.get(0))
-            .unwrap();
+        let count: i64 = query_value(&conn, "SELECT count(*) FROM avatar_assets");
         assert_eq!(count, 0);
         drop(conn);
         let mut reopened = keyed_connection(&path);
         assert_eq!(run_all(&mut reopened).unwrap(), 0);
-        let after: Vec<u8> = reopened
-            .query_row(
-                "SELECT store_epoch FROM chat_presentation_meta WHERE id=1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let after: Vec<u8> = query_value(
+            &reopened,
+            "SELECT store_epoch FROM chat_presentation_meta WHERE id=1",
+        );
         assert_eq!(before, after);
-        let name: String = reopened
-            .query_row(
-                "SELECT profile_name FROM account_groups WHERE group_id_hex='aabb'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let name: String = query_value(
+            &reopened,
+            "SELECT profile_name FROM account_groups WHERE group_id_hex='aabb'",
+        );
         assert_eq!(name, "Retained group");
     }
 
@@ -3328,7 +1934,7 @@ mod tests {
         conn.execute("UPDATE chat_list_rows SET presentation_json = ?1, presentation_applied_source_revision = presentation_source_revision WHERE group_id_hex = 'aabb'", [bytes]).unwrap();
         run_all(&mut conn).unwrap();
         drop(conn);
-        let key = SqlCipherKey::new(TEST_DATABASE_KEY).unwrap();
+        let key = SqlCipherKey::raw(TEST_DATABASE_KEY);
         let storage = crate::SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         let app = storage.app_storage();
         assert!(!app.bootstrap_avatar_acquisition().unwrap());
@@ -3360,19 +1966,17 @@ mod tests {
 
     fn keyed_connection(path: &Path) -> rusqlite::Connection {
         let connection = rusqlite::Connection::open(path).unwrap();
-        let key = SqlCipherKey::new(TEST_DATABASE_KEY).unwrap();
+        let key = SqlCipherKey::raw(TEST_DATABASE_KEY);
         open_hardened_sqlcipher(&connection, &key, SqlCipherHardening::live_cache()).unwrap();
         connection.busy_timeout(Duration::from_secs(1)).unwrap();
         connection
             .pragma_update(None, "foreign_keys", true)
             .unwrap();
-        let _: String = connection
-            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
-            .unwrap();
+        let _: String = query_value(&connection, "PRAGMA journal_mode = WAL");
         connection
     }
 
-    fn seed_file_backed_v1_database(path: &Path, message_count: u8) -> Vec<MessageRecord> {
+    fn legacy_database(path: &Path) -> (Connection, cgka_traits::group::Group) {
         let mut connection = keyed_connection(path);
         run(&mut connection, &MIGRATIONS[..46]).unwrap();
         let group = sample_group(gid(1), 0, 0);
@@ -3386,6 +1990,11 @@ mod tests {
                 ],
             )
             .unwrap();
+        (connection, group)
+    }
+
+    fn seed_file_backed_v1_database(path: &Path, message_count: u8) -> Vec<MessageRecord> {
+        let (connection, group) = legacy_database(path);
         let messages = (1..=message_count)
             .map(|id| {
                 let mut message = sample_message(mid(id), group.id.clone(), 0);
@@ -3443,19 +2052,7 @@ mod tests {
     }
 
     fn seed_file_backed_v1_benchmark_database(path: &Path, message_count: usize) -> usize {
-        let mut connection = keyed_connection(path);
-        run(&mut connection, &MIGRATIONS[..46]).unwrap();
-        let group = sample_group(gid(1), 0, 0);
-        connection
-            .execute(
-                "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, ?2, ?3)",
-                params![
-                    group.id.as_slice(),
-                    epoch_to_i64(group.epoch).unwrap(),
-                    serialize(&group).unwrap()
-                ],
-            )
-            .unwrap();
+        let (mut connection, group) = legacy_database(path);
         let tx = connection.transaction().unwrap();
         let mut representative_record_bytes = 0;
         for index in 1..=message_count {
@@ -3586,7 +2183,7 @@ mod tests {
             return;
         }
         let path = std::env::var_os(CRASH_DATABASE_ENV).unwrap();
-        let key = SqlCipherKey::new(TEST_DATABASE_KEY).unwrap();
+        let key = SqlCipherKey::raw(TEST_DATABASE_KEY);
         let store = SqliteAccountStorage::open_encrypted(Path::new(&path), &key).unwrap();
         store.promote_legacy_message_rows(3).unwrap();
         panic!("promotion crash point was not reached");
@@ -3633,21 +2230,13 @@ mod tests {
         )
         .unwrap();
         run(&mut conn, MIGRATIONS).unwrap();
-        let state: (i64, Option<Vec<u8>>) = conn
-            .query_row(
-                "SELECT inventory_since, replay_after FROM transport_reconciliation_route_state",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        let state: (i64, Option<Vec<u8>>) = query_tuple(
+            &conn,
+            "SELECT inventory_since, replay_after FROM transport_reconciliation_route_state",
+        );
         assert_eq!(state, (123, None));
         assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM transport_reconciliation_items",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
+            query_value::<i64>(&conn, "SELECT count(*) FROM transport_reconciliation_items"),
             1
         );
         conn.execute(
@@ -3656,13 +2245,10 @@ mod tests {
         )
         .unwrap();
         run(&mut conn, MIGRATIONS).unwrap();
-        let cursor: Vec<u8> = conn
-            .query_row(
-                "SELECT replay_after FROM transport_reconciliation_route_state",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let cursor: Vec<u8> = query_value(
+            &conn,
+            "SELECT replay_after FROM transport_reconciliation_route_state",
+        );
         assert_eq!(cursor, [8; 32]);
         assert!(
             conn.execute(
@@ -3679,7 +2265,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("v1-upgrade.sqlite3");
         let expected = seed_file_backed_v1_database(&database, 1);
-        let key = SqlCipherKey::new(TEST_DATABASE_KEY).unwrap();
+        let key = SqlCipherKey::raw(TEST_DATABASE_KEY);
 
         let store = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
         assert_eq!(
@@ -3691,9 +2277,7 @@ mod tests {
         store.close().unwrap();
 
         let mut older_connection = keyed_connection(&database);
-        let before: i64 = older_connection
-            .query_row("SELECT count(*) FROM cgka_messages", [], |row| row.get(0))
-            .unwrap();
+        let before: i64 = query_value(&older_connection, "SELECT count(*) FROM cgka_messages");
         let error = run(&mut older_connection, &MIGRATIONS[..46]).unwrap_err();
         assert!(matches!(
             error,
@@ -3702,9 +2286,7 @@ mod tests {
                 latest_supported: 46,
             } if found == MIGRATIONS.last().unwrap().version
         ));
-        let after: i64 = older_connection
-            .query_row("SELECT count(*) FROM cgka_messages", [], |row| row.get(0))
-            .unwrap();
+        let after: i64 = query_value(&older_connection, "SELECT count(*) FROM cgka_messages");
         assert_eq!(
             after, before,
             "downgrade refusal must not touch account rows"
@@ -3775,7 +2357,7 @@ mod tests {
         let representative_record_bytes =
             seed_file_backed_v1_benchmark_database(&database, message_count);
         let before_bytes = database_footprint(&database);
-        let key = SqlCipherKey::new(TEST_DATABASE_KEY).unwrap();
+        let key = SqlCipherKey::raw(TEST_DATABASE_KEY);
 
         let (store, migration_duration, migration_peak_bytes) =
             measure_database_operation(&database, || {
@@ -3890,21 +2472,16 @@ mod tests {
 
         let connection = keyed_connection(&database);
         assert_eq!(applied_name(&connection, 47).unwrap(), None);
-        let storage_format_columns: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM pragma_table_info('cgka_messages') WHERE name = 'storage_format'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let storage_format_columns: i64 = query_value(
+            &connection,
+            "SELECT count(*) FROM pragma_table_info('cgka_messages') WHERE name = 'storage_format'",
+        );
         assert_eq!(storage_format_columns, 0);
-        let count: i64 = connection
-            .query_row("SELECT count(*) FROM cgka_messages", [], |row| row.get(0))
-            .unwrap();
+        let count: i64 = query_value(&connection, "SELECT count(*) FROM cgka_messages");
         assert_eq!(count, 2, "killed migration must retain every v1 row");
         drop(connection);
 
-        let key = SqlCipherKey::new(TEST_DATABASE_KEY).unwrap();
+        let key = SqlCipherKey::raw(TEST_DATABASE_KEY);
         let store = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
         assert_eq!(store.get_message(&mid(1)).unwrap(), expected[0]);
         assert_eq!(store.get_message(&mid(2)).unwrap(), expected[1]);
@@ -3916,7 +2493,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("promotion-kill.sqlite3");
         let expected = seed_file_backed_v1_database(&database, 3);
-        let key = SqlCipherKey::new(TEST_DATABASE_KEY).unwrap();
+        let key = SqlCipherKey::raw(TEST_DATABASE_KEY);
         SqliteAccountStorage::open_encrypted(&database, &key)
             .unwrap()
             .close()
@@ -3932,13 +2509,10 @@ mod tests {
         );
 
         let connection = keyed_connection(&database);
-        let legacy: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM cgka_messages WHERE storage_format = 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let legacy: i64 = query_value(
+            &connection,
+            "SELECT count(*) FROM cgka_messages WHERE storage_format = 1",
+        );
         assert_eq!(legacy, 3, "killed promotion batch must roll back every row");
         drop(connection);
 
@@ -3963,11 +2537,7 @@ mod tests {
 
     #[test]
     fn normalized_message_migration_preserves_legacy_rows_without_backfill() {
-        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
-        connection
-            .pragma_update(None, "foreign_keys", true)
-            .unwrap();
-        run(&mut connection, &MIGRATIONS[..46]).unwrap();
+        let mut connection = schema_at_fk(46);
         connection
             .execute(
                 "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 0, ?2)",
@@ -4025,11 +2595,7 @@ mod tests {
 
     #[test]
     fn local_group_deletion_frontier_migration_preserves_absent_live_groups() {
-        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
-        connection
-            .pragma_update(None, "foreign_keys", true)
-            .unwrap();
-        run(&mut connection, &MIGRATIONS[..43]).unwrap();
+        let mut connection = schema_at_fk(43);
         connection
             .execute(
                 "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 0, ?2)",
@@ -4046,25 +2612,19 @@ mod tests {
 
         run(&mut connection, MIGRATIONS).unwrap();
 
-        let frontier: i64 = connection
-            .query_row(
-                "SELECT message_insert_order
+        let frontier: i64 = query_value(
+            &connection,
+            "SELECT message_insert_order
                  FROM local_group_deletion_frontiers
                  WHERE group_id_hex = 'aa'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(frontier, 1);
-        let retained_routes: String = connection
-            .query_row(
-                "SELECT prior_nostr_routes_json
+        let retained_routes: String = query_value(
+            &connection,
+            "SELECT prior_nostr_routes_json
                  FROM local_group_deletion_frontiers
                  WHERE group_id_hex = 'aa'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(retained_routes, "[]");
         let pending_application_event_columns = connection
             .prepare("PRAGMA table_info(pending_application_events)")
@@ -4082,11 +2642,7 @@ mod tests {
 
     #[test]
     fn canonical_timeline_order_migration_backfills_read_anchor_and_virtual_keys() {
-        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
-        connection
-            .pragma_update(None, "foreign_keys", true)
-            .unwrap();
-        run(&mut connection, &MIGRATIONS[..44]).unwrap();
+        let mut connection = schema_at_fk(44);
         connection
             .execute(
                 "INSERT INTO account_groups (group_id_hex, endpoint, updated_at)
@@ -4123,34 +2679,18 @@ mod tests {
 
         run(&mut connection, MIGRATIONS).unwrap();
 
-        let read_anchor: (i64, i64) = connection
-            .query_row(
-                "SELECT last_read_order_class, last_read_order_primary
+        let read_anchor: (i64, i64) = query_tuple(
+            &connection,
+            "SELECT last_read_order_class, last_read_order_primary
                  FROM conversation_read_state WHERE group_id_hex = 'aa'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(read_anchor, (1, 8));
-        let keys = connection
-            .prepare(
-                "SELECT message_id_hex, timeline_order_class, timeline_order_primary,
+        let keys = query_tuples::<(String, i64, i64, i64, i64)>(
+            &connection,
+            "SELECT message_id_hex, timeline_order_class, timeline_order_primary,
                         timeline_order_phase, timeline_order_at
                  FROM message_timeline ORDER BY message_id_hex",
-            )
-            .unwrap()
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            })
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        );
         assert_eq!(
             keys,
             vec![
@@ -4163,11 +2703,7 @@ mod tests {
 
     #[test]
     fn media_secret_reference_migration_backfills_known_rows_conservatively() {
-        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
-        connection
-            .pragma_update(None, "foreign_keys", true)
-            .unwrap();
-        run(&mut connection, &MIGRATIONS[..28]).unwrap();
+        let mut connection = schema_at_fk(28);
         let media_tags =
             serde_json::to_string(&[vec!["imeta".to_owned(), "v encrypted-media-v1".to_owned()]])
                 .unwrap();
@@ -4194,35 +2730,25 @@ mod tests {
 
         run(&mut connection, MIGRATIONS).unwrap();
 
-        let references: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM encrypted_media_epoch_secret_references
+        let references: i64 = query_value(
+            &connection,
+            "SELECT count(*) FROM encrypted_media_epoch_secret_references
                  WHERE group_id_hex = 'aa' AND message_id_hex = 'media'
                    AND component_id = 32776 AND source_epoch = 7",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(references, 1);
-        let managed = connection
-            .prepare(
-                "SELECT source_epoch, retention_managed
+        let managed = query_tuples::<(i64, i64)>(
+            &connection,
+            "SELECT source_epoch, retention_managed
                  FROM encrypted_media_epoch_secrets
                  ORDER BY source_epoch",
-            )
-            .unwrap()
-            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        );
         assert_eq!(managed, vec![(7, 1), (8, 0)]);
     }
 
     #[test]
     fn chat_list_semantic_timestamps_backfill_from_durable_history() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run(&mut conn, &MIGRATIONS[..35]).unwrap();
+        let mut conn = schema_at_fk(35);
         conn.execute(
             "INSERT INTO account_groups (group_id_hex, endpoint, updated_at)
              VALUES ('never-messaged', 'relay', 100),
@@ -4302,22 +2828,11 @@ mod tests {
 
         run(&mut conn, MIGRATIONS).unwrap();
 
-        let rows = conn
-            .prepare(
-                "SELECT group_id_hex, conversation_created_at, activity_sort_at
+        let rows = query_tuples::<(String, i64, i64)>(
+            &conn,
+            "SELECT group_id_hex, conversation_created_at, activity_sort_at
                  FROM chat_list_rows ORDER BY group_id_hex",
-            )
-            .unwrap()
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        );
         assert_eq!(
             rows,
             vec![
@@ -4329,16 +2844,11 @@ mod tests {
         );
 
         run(&mut conn, MIGRATIONS).unwrap();
-        let after_second_run: Vec<(String, i64, i64)> = conn
-            .prepare(
-                "SELECT group_id_hex, conversation_created_at, activity_sort_at
+        let after_second_run: Vec<(String, i64, i64)> = query_tuples(
+            &conn,
+            "SELECT group_id_hex, conversation_created_at, activity_sort_at
                  FROM chat_list_rows ORDER BY group_id_hex",
-            )
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        );
         assert_eq!(after_second_run, rows);
 
         let store = SqliteAccountStorage::from_connection_with_options(
@@ -4369,11 +2879,9 @@ mod tests {
 
     #[test]
     fn accepted_activity_high_water_migration_backfills_existing_chat_history() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
         // Versions 1-55 are the schema immediately before the durable preview
         // demotion boundary.
-        run(&mut conn, &MIGRATIONS[..55]).unwrap();
+        let mut conn = schema_at_fk(55);
         conn.execute(
             "INSERT INTO account_groups (group_id_hex, endpoint, profile_name, updated_at)
              VALUES ('active', 'relay', 'Migration group', 1)",
@@ -4409,26 +2917,20 @@ mod tests {
             [],
         )
         .unwrap();
-        let accepted_insert_order: i64 = conn
-            .query_row(
-                "SELECT insert_order FROM app_events
+        let accepted_insert_order: i64 = query_value(
+            &conn,
+            "SELECT insert_order FROM app_events
                  WHERE group_id_hex = 'active' AND message_id_hex = 'accepted'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
 
         run(&mut conn, MIGRATIONS).unwrap();
 
         // Migration 0243 moved the high water to `chat_activity_anchors`.
-        let high_water: i64 = conn
-            .query_row(
-                "SELECT accepted_activity_insert_order FROM chat_activity_anchors
+        let high_water: i64 = query_value(
+            &conn,
+            "SELECT accepted_activity_insert_order FROM chat_activity_anchors
                  WHERE group_id_hex = 'active'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(high_water, accepted_insert_order);
     }
 
@@ -4445,9 +2947,7 @@ mod tests {
 
     #[test]
     fn chat_pin_positions_are_migrated_with_archive_cleanup() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run(&mut conn, &MIGRATIONS[..38]).unwrap();
+        let mut conn = schema_at_fk(38);
         conn.execute(
             "INSERT INTO account_groups
                 (group_id_hex, endpoint, archived, updated_at)
@@ -4471,16 +2971,13 @@ mod tests {
             "chat_pin_positions",
             "idx_chat_pin_positions_order"
         ));
-        let trigger_exists = conn
-            .query_row(
-                "SELECT EXISTS(
+        let trigger_exists = query_value::<bool>(
+            &conn,
+            "SELECT EXISTS(
                     SELECT 1 FROM sqlite_master
                     WHERE type = 'trigger' AND name = 'unpin_chat_when_archived'
                  )",
-                [],
-                |row| row.get::<_, bool>(0),
-            )
-            .unwrap();
+        );
         assert!(trigger_exists);
 
         conn.execute(
@@ -4494,11 +2991,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let pin_count = conn
-            .query_row("SELECT COUNT(*) FROM chat_pin_positions", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap();
+        let pin_count = query_value::<i64>(&conn, "SELECT COUNT(*) FROM chat_pin_positions");
         assert_eq!(pin_count, 0);
     }
 
@@ -4534,16 +3027,13 @@ mod tests {
     fn secure_delete_checkpoint_intents_table_is_migrated() {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let conn = store.lock().unwrap();
-        let exists: i64 = conn
-            .query_row(
-                "SELECT EXISTS(
+        let exists: i64 = query_value(
+            &conn,
+            "SELECT EXISTS(
                     SELECT 1 FROM sqlite_master
                     WHERE type = 'table' AND name = 'secure_delete_checkpoint_intents'
                  )",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(exists, 1);
         let columns = conn
             .prepare("PRAGMA table_info(secure_delete_checkpoint_intents)")
@@ -4568,11 +3058,9 @@ mod tests {
 
     #[test]
     fn notification_settings_default_migration_preserves_existing_choices() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
         // Versions 1-16 are the schema state immediately before
         // 0017_notification_settings_default_on.
-        run(&mut conn, &MIGRATIONS[..16]).unwrap();
+        let mut conn = schema_at_fk(16);
         assert_eq!(
             column_default(
                 &conn,
@@ -4611,25 +3099,19 @@ mod tests {
             .as_deref(),
             Some("1")
         );
-        let preserved_disabled: i64 = conn
-            .query_row(
-                "SELECT local_notifications_enabled
+        let preserved_disabled: i64 = query_value(
+            &conn,
+            "SELECT local_notifications_enabled
                  FROM notification_settings
                  WHERE account_label = 'legacy-default'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(preserved_disabled, 0);
-        let preserved_enabled: i64 = conn
-            .query_row(
-                "SELECT local_notifications_enabled
+        let preserved_enabled: i64 = query_value(
+            &conn,
+            "SELECT local_notifications_enabled
                  FROM notification_settings
                  WHERE account_label = 'explicit-on'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(preserved_enabled, 1);
 
         conn.execute(
@@ -4640,25 +3122,20 @@ mod tests {
             [],
         )
         .unwrap();
-        let new_default: i64 = conn
-            .query_row(
-                "SELECT local_notifications_enabled
+        let new_default: i64 = query_value(
+            &conn,
+            "SELECT local_notifications_enabled
                  FROM notification_settings
                  WHERE account_label = 'new-default'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(new_default, 1);
     }
 
     #[test]
     fn account_group_self_membership_migration_defaults_existing_rows_to_member() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
         // Versions 1-17 are the schema state immediately before
         // 0018_account_group_self_membership.
-        run(&mut conn, &MIGRATIONS[..17]).unwrap();
+        let mut conn = schema_at_fk(17);
         assert!(!connection_has_column(
             &conn,
             "account_groups",
@@ -4682,21 +3159,16 @@ mod tests {
             column_default(&conn, "account_groups", "self_membership").as_deref(),
             Some("'member'")
         );
-        let legacy_membership: String = conn
-            .query_row(
-                "SELECT self_membership FROM account_groups WHERE group_id_hex = '11'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let legacy_membership: String = query_value(
+            &conn,
+            "SELECT self_membership FROM account_groups WHERE group_id_hex = '11'",
+        );
         assert_eq!(legacy_membership, "member");
     }
 
     #[test]
     fn prior_nostr_routes_migration_defaults_existing_groups_to_empty_history() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run(&mut conn, &MIGRATIONS[..29]).unwrap();
+        let mut conn = schema_at_fk(29);
         conn.execute(
             "INSERT INTO account_groups (group_id_hex, endpoint, updated_at)
              VALUES ('11', 'relay', 1)",
@@ -4714,23 +3186,18 @@ mod tests {
             column_default(&conn, "account_groups", "nostr_routing_last_epoch").as_deref(),
             Some("0")
         );
-        let history: String = conn
-            .query_row(
-                "SELECT prior_nostr_routes_json FROM account_groups WHERE group_id_hex = '11'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let history: String = query_value(
+            &conn,
+            "SELECT prior_nostr_routes_json FROM account_groups WHERE group_id_hex = '11'",
+        );
         assert_eq!(history, "[]");
     }
 
     #[test]
     fn chat_list_self_membership_migration_adds_member_defaulted_column() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
         // Versions 1-21 are the schema state immediately before
         // 0022_chat_list_self_membership.
-        run(&mut conn, &MIGRATIONS[..21]).unwrap();
+        let mut conn = schema_at_fk(21);
         assert!(!connection_has_column(
             &conn,
             "chat_list_rows",
@@ -4752,11 +3219,9 @@ mod tests {
 
     #[test]
     fn message_modifier_edges_migration_backfills_existing_reaction_and_delete_rows() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
         // Versions 1-19 are the schema state immediately before
         // 0020_message_modifier_edges.
-        run(&mut conn, &MIGRATIONS[..19]).unwrap();
+        let mut conn = schema_at_fk(19);
 
         let group = "11".repeat(32);
         // A reaction app_event referencing one target via an "e" tag.
@@ -4803,12 +3268,10 @@ mod tests {
                      ORDER BY modifier_message_id_hex, target_message_id_hex",
                 )
                 .unwrap();
-            stmt.query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
+            stmt.query_map([], |row| row.try_into())
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
         };
 
         assert_eq!(
@@ -4840,7 +3303,7 @@ mod tests {
     fn encrypted_reopen_does_not_reapply_migrations() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("marmot.sqlite");
-        let key = SqlCipherKey::new("migration key").unwrap();
+        let key = SqlCipherKey::raw([0x61; 32]);
         let group = sample_group(gid(1), 0, 0);
 
         {
@@ -4863,12 +3326,7 @@ mod tests {
             .filter(|migration| {
                 migration.version <= 179 && !migration.name.ends_with("_removal_validation")
             })
-            .map(|migration| Migration {
-                version: migration.version,
-                name: migration.name,
-                suspend_foreign_keys: migration.suspend_foreign_keys,
-                apply: migration.apply,
-            })
+            .copied()
             .collect();
         assert_eq!(old179.last().unwrap().version, 179);
         fs_private::ensure_private_db_files(&path).unwrap();
@@ -4907,7 +3365,7 @@ mod tests {
     fn migration_0264_refuses_downgrade_to_schema_263_before_reading_binary_records() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("binary-records-0264.sqlite");
-        let key = SqlCipherKey::new("binary-records-0264-key").unwrap();
+        let key = SqlCipherKey::raw([0x64; 32]);
 
         let group = sample_group(gid(0x64), 0, 0);
         {
@@ -4916,16 +3374,7 @@ mod tests {
             storage.close().unwrap();
         }
 
-        let old_263: Vec<Migration> = MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version <= 263)
-            .map(|migration| Migration {
-                version: migration.version,
-                name: migration.name,
-                suspend_foreign_keys: migration.suspend_foreign_keys,
-                apply: migration.apply,
-            })
-            .collect();
+        let old_263 = migrations_through(263);
         assert_eq!(old_263.last().unwrap().version, 263);
 
         let mut older = Connection::open(&path).unwrap();
@@ -4940,7 +3389,7 @@ mod tests {
         assert!(before_record.starts_with(b"MDKGR\0\x01"));
         let before_ledger = applied_migrations_from_connection(&older);
 
-        let error = run(&mut older, &old_263)
+        let error = run(&mut older, old_263)
             .expect_err("a schema-263 binary must refuse a schema-264 binary-record database");
         assert!(matches!(
             error,
@@ -5007,17 +3456,12 @@ mod tests {
 
         run_through(&mut conn, 264).unwrap();
 
-        let indexed: Vec<(Vec<u8>, Vec<u8>)> = conn
-            .prepare(
-                "SELECT outbound_message_id, welcome_id
+        let indexed: Vec<(Vec<u8>, Vec<u8>)> = query_tuples(
+            &conn,
+            "SELECT outbound_message_id, welcome_id
                  FROM cgka_outbound_fanout_pending_welcomes
                  ORDER BY outbound_message_id, welcome_id",
-            )
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        );
         assert_eq!(
             indexed,
             vec![
@@ -5037,8 +3481,7 @@ mod tests {
 
     #[test]
     fn canonical_pre_avatar_database_upgrades_through_current_migrations() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..8]).unwrap();
+        let mut conn = schema_at(8);
         assert_eq!(
             applied_name(&conn, 8).unwrap().as_deref(),
             Some("0008_timeline_invalidation_status")
@@ -5171,8 +3614,7 @@ mod tests {
     /// skipped as applied.
     #[test]
     fn a_version_applied_under_another_name_refuses_the_upgrade() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 2).unwrap();
+        let mut conn = schema_at(2);
         conn.execute(
             "UPDATE cgka_schema_migrations SET name = '0002_other_build' WHERE version = 2",
             [],
@@ -5237,8 +3679,7 @@ mod tests {
 
     #[test]
     fn retention_migration_keeps_legacy_app_events_unknown_and_safe() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..28]).unwrap();
+        let mut conn = schema_at(28);
         conn.execute(
             "INSERT INTO app_events (
                 group_id_hex, message_id_hex, direction, sender, plaintext,
@@ -5251,15 +3692,12 @@ mod tests {
 
         run(&mut conn, MIGRATIONS).unwrap();
 
-        let decision = conn
-            .query_row(
-                "SELECT retention_seconds, retention_expires_at
+        let decision = query_tuple::<(Option<i64>, Option<i64>)>(
+            &conn,
+            "SELECT retention_seconds, retention_expires_at
                  FROM app_events
                  WHERE group_id_hex = 'aa' AND message_id_hex = 'legacy'",
-                [],
-                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(decision, (None, None));
         assert!(connection_has_index(
             &conn,
@@ -5270,9 +3708,7 @@ mod tests {
 
     #[test]
     fn push_registration_gossip_outbox_migration_backfills_joined_groups() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run(&mut conn, &MIGRATIONS[..32]).unwrap();
+        let mut conn = schema_at_fk(32);
         conn.execute(
             "INSERT INTO account_groups (
                 group_id_hex, endpoint, self_membership, updated_at
@@ -5305,41 +3741,26 @@ mod tests {
 
         run(&mut conn, MIGRATIONS).unwrap();
 
-        let pending = conn
-            .query_row(
-                "SELECT group_id_hex, token_fingerprint, registration_updated_at_ms,
+        let pending = query_tuple::<(String, String, i64, i64)>(
+            &conn,
+            "SELECT group_id_hex, token_fingerprint, registration_updated_at_ms,
                         queued_at_ms
                  FROM pending_push_registration_shares",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                },
-            )
-            .unwrap();
+        );
         assert_eq!(
             pending,
             ("joined".to_owned(), "fingerprint".to_owned(), 11, 11)
         );
-        let last_shared_at_ms: Option<i64> = conn
-            .query_row(
-                "SELECT last_shared_at_ms FROM push_registration WHERE account_label = 'alice'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let last_shared_at_ms: Option<i64> = query_value(
+            &conn,
+            "SELECT last_shared_at_ms FROM push_registration WHERE account_label = 'alice'",
+        );
         assert_eq!(last_shared_at_ms, None);
         assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM pending_push_registration_removals",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
+            query_value::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM pending_push_registration_removals"
+            ),
             0
         );
     }
@@ -5433,13 +3854,8 @@ mod tests {
 
         run(&mut conn, &migrations).unwrap();
 
-        let transformed: String = conn
-            .query_row(
-                "SELECT value FROM transform_fixture WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let transformed: String =
+            query_value(&conn, "SELECT value FROM transform_fixture WHERE id = 1");
         assert_eq!(transformed, "did-transform");
     }
 
@@ -5556,13 +3972,10 @@ mod tests {
     }
 
     fn applied_migrations_from_connection(conn: &rusqlite::Connection) -> Vec<(i64, String)> {
-        let mut stmt = conn
-            .prepare("SELECT version, name FROM cgka_schema_migrations ORDER BY version")
-            .unwrap();
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
+        query_tuples(
+            conn,
+            "SELECT version, name FROM cgka_schema_migrations ORDER BY version",
+        )
     }
 
     #[test]
@@ -5571,20 +3984,11 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         run_through(&mut conn, 263).unwrap();
 
-        let pre_v3: Vec<Migration> = MIGRATIONS
-            .iter()
-            .filter(|m| m.version <= 262)
-            .map(|m| Migration {
-                version: m.version,
-                name: m.name,
-                suspend_foreign_keys: m.suspend_foreign_keys,
-                apply: m.apply,
-            })
-            .collect();
+        let pre_v3 = migrations_through(262);
         assert_eq!(pre_v3.last().unwrap().version, 262);
 
         let before_ledger = applied_migrations_from_connection(&conn);
-        let error = run(&mut conn, &pre_v3)
+        let error = run(&mut conn, pre_v3)
             .expect_err("a build ending at migration 262 must refuse a v3 openmls_values database");
         assert!(
             matches!(
@@ -5635,12 +4039,12 @@ mod tests {
 
 #[cfg(test)]
 mod group_reset_tests {
+    use super::fixtures::{query_tuple, query_value, schema_at};
     use super::*;
 
     #[test]
     fn permanent_forget_marker_migrates_to_awaiting_fresh_welcome() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..70]).unwrap();
+        let mut conn = schema_at(70);
         conn.execute(
             "INSERT INTO locally_forgotten_groups(group_id) VALUES (x'aa')",
             [],
@@ -5648,10 +4052,10 @@ mod group_reset_tests {
         .unwrap();
         let before = crate::base::codec::unix_now_seconds_i64();
         run(&mut conn, MIGRATIONS).unwrap();
-        let (cutoff, awaiting): (i64, bool) = conn.query_row(
+        let (cutoff, awaiting): (i64, bool) = query_tuple(
+            &conn,
             "SELECT forgotten_at, awaiting_welcome FROM locally_forgotten_groups WHERE group_id = x'aa'",
-            [], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).unwrap();
+        );
         assert!(cutoff >= before && cutoff <= crate::base::codec::unix_now_seconds_i64());
         assert!(awaiting);
         assert!(
@@ -5663,19 +4067,17 @@ mod group_reset_tests {
         );
         // Upgrading/reopening again must not advance the user's reset boundary.
         run(&mut conn, MIGRATIONS).unwrap();
-        let unchanged: i64 = conn
-            .query_row(
-                "SELECT forgotten_at FROM locally_forgotten_groups WHERE group_id = x'aa'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let unchanged: i64 = query_value(
+            &conn,
+            "SELECT forgotten_at FROM locally_forgotten_groups WHERE group_id = x'aa'",
+        );
         assert_eq!(unchanged, cutoff);
     }
 }
 
 #[cfg(test)]
 mod content_reports_tests {
+    use super::fixtures::{query_tuple, query_value};
     use super::*;
     #[test]
     fn adds_reports_without_resetting_history_or_legacy_deletions() {
@@ -5693,38 +4095,32 @@ mod content_reports_tests {
                 VALUES('group',?1,'received','author','retained history',?2,'[]',1,1,?3)",rusqlite::params![id,kind,grant]).unwrap();
         }
         run(&mut conn, MIGRATIONS).unwrap();
-        let count: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM app_events WHERE plaintext='retained history'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let count: i64 = query_value(
+            &conn,
+            "SELECT count(*) FROM app_events WHERE plaintext='retained history'",
+        );
         assert_eq!(count, 5);
-        let legacy:(i64,i64)=conn.query_row("SELECT moderation_grant,authority_state FROM app_events WHERE message_id_hex='legacy-delete'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        let legacy: (i64, i64) = query_tuple(
+            &conn,
+            "SELECT moderation_grant,authority_state FROM app_events WHERE message_id_hex='legacy-delete'",
+        );
         assert_eq!(legacy, (1, 0));
         for id in ["label", "removal"] {
             let verdict: (i64, i64, Option<Vec<u8>>) = conn.query_row(
                 "SELECT moderation_grant,authority_state,authority_context FROM app_events WHERE message_id_hex=?1",
-                [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                [id], |row| row.try_into(),
             ).unwrap();
             assert_eq!(verdict, (0, 1, None));
         }
-        let report_state: i64 = conn
-            .query_row(
-                "SELECT authority_state FROM app_events WHERE message_id_hex='report'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let report_state: i64 = query_value(
+            &conn,
+            "SELECT authority_state FROM app_events WHERE message_id_hex='report'",
+        );
         assert_eq!(report_state, 0);
-        let progress: (i64, i64) = conn
-            .query_row(
-                "SELECT after_order,through_order FROM content_report_backfill",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
+        let progress: (i64, i64) = query_tuple(
+            &conn,
+            "SELECT after_order,through_order FROM content_report_backfill",
+        );
         assert_eq!(progress, (0, 5));
         assert!(conn.prepare("SELECT * FROM content_moderation").is_err());
         assert!(
@@ -5737,9 +4133,7 @@ mod content_reports_tests {
         );
         run(&mut conn, MIGRATIONS).unwrap();
         assert_eq!(
-            conn.query_row("SELECT count(*) FROM app_events", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
+            query_value::<i64>(&conn, "SELECT count(*) FROM app_events"),
             5
         );
     }
@@ -5747,12 +4141,12 @@ mod content_reports_tests {
 
 #[cfg(test)]
 mod deletion_provenance_tests {
+    use super::fixtures::{query_tuple, schema_at};
     use super::*;
 
     #[test]
     fn deletion_provenance_migration_preserves_legacy_tombstones() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..81]).unwrap();
+        let mut conn = schema_at(81);
         conn.execute_batch(
             "INSERT INTO message_timeline (
                 group_id_hex, message_id_hex, direction, sender, plaintext, kind,
@@ -5765,14 +4159,11 @@ mod deletion_provenance_tests {
         )
         .unwrap();
         run(&mut conn, MIGRATIONS).unwrap();
-        let row: (bool, String, String, String) = conn
-            .query_row(
-                "SELECT deleted, plaintext, deleted_by_message_id_hex, deletion_source
+        let row: (bool, String, String, String) = query_tuple(
+            &conn,
+            "SELECT deleted, plaintext, deleted_by_message_id_hex, deletion_source
              FROM message_timeline",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(
             row,
             (
@@ -5788,12 +4179,12 @@ mod deletion_provenance_tests {
 
 #[cfg(test)]
 mod attachment_history_tests {
+    use super::fixtures::{query_value, schema_at};
     use super::*;
 
     #[test]
     fn attachment_history_upgrade_indexes_existing_delivered_slots_and_tracks_removal() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..80]).unwrap();
+        let mut conn = schema_at(80);
         conn.execute_batch(r#"
             INSERT INTO message_timeline(group_id_hex,message_id_hex,source_message_id_hex,
                 direction,sender,plaintext,kind,tags_json,timeline_at,received_at,reactions_json,media_json)
@@ -5801,9 +4192,7 @@ mod attachment_history_tests {
                 '{"imeta":[["imeta","url https://example.com/a"],null]}');
         "#).unwrap();
         run(&mut conn, MIGRATIONS).unwrap();
-        let count: i64 = conn
-            .query_row("SELECT count(*) FROM attachment_history", [], |r| r.get(0))
-            .unwrap();
+        let count: i64 = query_value(&conn, "SELECT count(*) FROM attachment_history");
         assert_eq!(
             count, 2,
             "legacy delivered slots, including a rejected slot, stay discoverable"
@@ -5814,9 +4203,7 @@ mod attachment_history_tests {
         )
         .unwrap();
         assert_eq!(
-            conn.query_row("SELECT count(*) FROM attachment_history", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
+            query_value::<i64>(&conn, "SELECT count(*) FROM attachment_history"),
             0
         );
     }
@@ -5824,7 +4211,15 @@ mod attachment_history_tests {
 
 #[cfg(test)]
 mod poll_response_edge_tests {
+    use super::fixtures::{query_column, query_tuple, query_value, schema_at};
     use super::*;
+    use crate::base::test_support::gid;
+    use cgka_traits::app_components::DEVICE_ROSTER_COMPONENT_ID;
+    use cgka_traits::group::{
+        AcceptedReInitWelcome, DisbandTombstone, Group, GroupReInitLineage, ProtocolProfile,
+        ReInitTombstone,
+    };
+    use cgka_traits::types::{EpochId, GroupId, MemberId};
 
     #[test]
     fn poll_response_upgrade_backfills_edges_and_removes_legacy_timeline_rows() {
@@ -5854,44 +4249,28 @@ mod poll_response_edge_tests {
 
         run(&mut conn, MIGRATIONS).unwrap();
 
-        let edge: (String, String, i64) = conn
-            .query_row(
-                "SELECT modifier_message_id_hex, target_message_id_hex, kind
+        let edge: (String, String, i64) = query_tuple(
+            &conn,
+            "SELECT modifier_message_id_hex, target_message_id_hex, kind
                  FROM message_modifier_edges",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(edge, ("response".into(), "poll".into(), 1018));
         assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM message_timeline WHERE kind = 1018",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
+            query_value::<i64>(
+                &conn,
+                "SELECT count(*) FROM message_timeline WHERE kind = 1018"
+            ),
             0
         );
         assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM app_events WHERE kind = 1018",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
+            query_value::<i64>(&conn, "SELECT count(*) FROM app_events WHERE kind = 1018"),
             1
         );
     }
 
-    #[test]
-    fn migration_0245_creates_ratchet_tree_reference_tables_at_version_245() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 245).unwrap();
-        for table in [
-            "held_ratchet_tree_welcomes",
-            "ratchet_tree_blobs",
-            "expired_ratchet_tree_invites",
-        ] {
+    fn assert_tables_at(version: i64, tables: &[&str]) {
+        let conn = schema_at(version);
+        for &table in tables {
             let count: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -5899,105 +4278,120 @@ mod poll_response_edge_tests {
                     |row| row.get(0),
                 )
                 .unwrap();
-            assert_eq!(count, 1, "missing table {table} after run_through(245)");
+            assert_eq!(
+                count, 1,
+                "missing table {table} after run_through({version})"
+            );
         }
     }
 
     #[test]
+    fn migration_0245_creates_ratchet_tree_reference_tables_at_version_245() {
+        assert_tables_at(
+            245,
+            &[
+                "held_ratchet_tree_welcomes",
+                "ratchet_tree_blobs",
+                "expired_ratchet_tree_invites",
+            ],
+        );
+    }
+
+    #[test]
     fn migration_0247_creates_ratchet_tree_custody_tables_at_version_247() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 247).unwrap();
-        for table in [
-            "cgka_outbound_ratchet_tree_blobs",
-            "cgka_ratchet_tree_invite_custody",
-        ] {
-            let count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                    params![table],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(count, 1, "missing table {table} after run_through(247)");
+        assert_tables_at(
+            247,
+            &[
+                "cgka_outbound_ratchet_tree_blobs",
+                "cgka_ratchet_tree_invite_custody",
+            ],
+        );
+    }
+
+    fn reinit_group(id: GroupId, epoch: u64, device: bool) -> Group {
+        let mut group = Group {
+            id,
+            name: String::new(),
+            description: String::new(),
+            epoch: EpochId(epoch),
+            members: Vec::new(),
+            required_capabilities: Default::default(),
+            protocol_profile: ProtocolProfile::Current,
+            removed: false,
+            unrecoverable: false,
+            disbanded: None,
+            join_epoch: EpochId(1),
+            local_copy_install_epoch: EpochId(1),
+            self_removed_sibling_slots: Default::default(),
+            local_copy_welcome_created_at: None,
+            local_copy_welcome_created_at_is_lower_bound: false,
+            device_roster_departures: Vec::new(),
+            leaf_incarnations: Default::default(),
+            reinit_offers: Vec::new(),
+            reinitialized: None,
+            reinit_origin: None,
+        };
+        if device {
+            group
+                .required_capabilities
+                .app_components
+                .insert(DEVICE_ROSTER_COMPONENT_ID);
+        }
+        group
+    }
+
+    fn reinit_tombstone(new_group_id: GroupId, epoch: u64, suite: u16, at: u64) -> ReInitTombstone {
+        ReInitTombstone {
+            old_group_epoch: EpochId(epoch),
+            old_ciphersuite: 0x0001,
+            new_group_id,
+            new_version: 1,
+            new_ciphersuite: suite,
+            new_extensions_tls: Vec::new(),
+            primary_creator: MemberId::new(vec![0x11; 32]),
+            old_creator_leaf_index: 0,
+            primary_creator_signature_key: vec![0x22; 32],
+            local_was_committer_leaf: false,
+            old_leaf_keys: Vec::new(),
+            former_members: Vec::new(),
+            origin_commit_id: None,
+            commit_digest: [0u8; 32],
+            openmls_reinit_info: None,
+            resumption_psk_erased: false,
+            staged_creator_offers: None,
+            settled_at: at,
+            abandonment_deadline: at + 100,
+            dismissed: false,
+            announced: true,
+            accepted_reinit_welcomes: Vec::new(),
         }
     }
 
     #[test]
     fn migration_0248_creates_and_backfills_group_reinit_lineage_at_version_248() {
-        use crate::base::test_support::gid;
-        use crate::epoch_to_i64;
-        use cgka_traits::app_components::DEVICE_ROSTER_COMPONENT_ID;
-        use cgka_traits::capabilities::GroupCapabilities;
-        use cgka_traits::group::{
-            AcceptedReInitWelcome, Group, GroupReInitLineage, ProtocolProfile, ReInitTombstone,
-        };
-        use cgka_traits::types::{EpochId, MemberId};
-
-        let make_tomb =
-            |new_id: cgka_traits::types::GroupId,
-             old_suite: u16,
-             epoch: u64,
-             suite: u16,
-             at: u64,
-             local_creator: bool,
-             erased: bool,
-             accepted: Vec<AcceptedReInitWelcome>| ReInitTombstone {
+        let origin = |old_group_id, epoch, welcome_digest, verified| {
+            Some(GroupReInitLineage {
+                old_group_id,
                 old_group_epoch: EpochId(epoch),
-                old_ciphersuite: old_suite,
-                new_group_id: new_id,
-                new_version: 1,
-                new_ciphersuite: suite,
-                new_extensions_tls: Vec::new(),
-                primary_creator: MemberId::new(vec![0x11; 32]),
-                old_creator_leaf_index: 0,
-                primary_creator_signature_key: vec![0x22; 32],
-                local_was_committer_leaf: local_creator,
-                old_leaf_keys: Vec::new(),
-                former_members: Vec::new(),
-                origin_commit_id: None,
-                commit_digest: [0u8; 32],
-                openmls_reinit_info: None,
+                welcome_digest,
+                epoch1_external_ratchet_tree: None,
+                reinit_welcome_verified: verified,
+            })
+        };
+        let creator = |new_id, epoch, suite, at, erased| {
+            Some(ReInitTombstone {
+                local_was_committer_leaf: true,
                 resumption_psk_erased: erased,
-                staged_creator_offers: None,
-                settled_at: at,
-                abandonment_deadline: at + 100,
-                dismissed: false,
-                announced: true,
-                accepted_reinit_welcomes: accepted,
-            };
-        let make_group = |id: cgka_traits::types::GroupId,
-                          epoch: u64,
-                          is_device: bool,
-                          reinitialized: Option<ReInitTombstone>,
-                          reinit_origin: Option<GroupReInitLineage>| {
-            let mut required_capabilities = GroupCapabilities::default();
-            if is_device {
-                required_capabilities
-                    .app_components
-                    .insert(DEVICE_ROSTER_COMPONENT_ID);
-            }
-            Group {
-                id,
-                name: String::new(),
-                description: String::new(),
-                epoch: EpochId(epoch),
-                members: Vec::new(),
-                required_capabilities,
-                protocol_profile: ProtocolProfile::Current,
-                removed: false,
-                unrecoverable: false,
-                disbanded: None,
-                join_epoch: EpochId(1),
-                local_copy_install_epoch: EpochId(1),
-                self_removed_sibling_slots: Default::default(),
-                local_copy_welcome_created_at: None,
-                local_copy_welcome_created_at_is_lower_bound: false,
-                device_roster_departures: Vec::new(),
-                leaf_incarnations: Default::default(),
-                reinit_offers: Vec::new(),
-                reinitialized,
-                reinit_origin,
-            }
+                ..reinit_tombstone(new_id, epoch, suite, at)
+            })
+        };
+        let accepted = |new_id: &GroupId, epoch, suite, at, digest| ReInitTombstone {
+            resumption_psk_erased: true,
+            accepted_reinit_welcomes: vec![AcceptedReInitWelcome {
+                new_group_id: new_id.clone(),
+                welcome_digest: digest,
+            }],
+            ..reinit_tombstone(new_id.clone(), epoch, suite, at)
         };
         let insert_group_context = |conn: &Connection,
                                     gid_val: &cgka_traits::types::GroupId,
@@ -6050,8 +4444,7 @@ mod poll_response_edge_tests {
             .unwrap();
         };
 
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 247).unwrap();
+        let mut conn = schema_at(247);
 
         let g1 = gid(1);
         let g2 = gid(2);
@@ -6079,262 +4472,99 @@ mod poll_response_edge_tests {
 
         let seed_groups = [
             // Positive Case A: creator Phase 2 (`G1 -> G2`) + settled intermediate hop (`G2.old_ciphersuite = 0x0020`).
-            make_group(
-                g1.clone(),
-                4,
-                false,
-                Some(make_tomb(
-                    g2.clone(),
-                    0x0001,
-                    4,
-                    0x0020,
-                    100,
-                    true,
-                    true,
-                    Vec::new(),
-                )),
-                None,
-            ),
+            Group {
+                reinitialized: creator(g2.clone(), 4, 0x0020, 100, true),
+                ..reinit_group(g1.clone(), 4, false)
+            },
             // Positive Case B: accepted ReInit/Sibling Welcome (`G2 -> G3`) + MessagePack v2 GroupContext (0x0021).
-            make_group(
-                g2.clone(),
-                9,
-                false,
-                Some(make_tomb(
-                    g3.clone(),
-                    0x0020,
-                    9,
-                    0x0021,
-                    200,
-                    false,
-                    true,
-                    vec![AcceptedReInitWelcome {
-                        new_group_id: g3.clone(),
-                        welcome_digest: digest_23,
-                    }],
-                )),
-                Some(GroupReInitLineage {
-                    old_group_id: g1.clone(),
-                    old_group_epoch: EpochId(4),
-                    welcome_digest: None,
-                    epoch1_external_ratchet_tree: None,
-                    reinit_welcome_verified: false,
+            Group {
+                reinitialized: Some(ReInitTombstone {
+                    old_ciphersuite: 0x0020,
+                    ..accepted(&g3, 9, 0x0021, 200, digest_23)
                 }),
-            ),
-            make_group(
-                g3.clone(),
-                1,
-                false,
-                None,
-                Some(GroupReInitLineage {
-                    old_group_id: g2.clone(),
-                    old_group_epoch: EpochId(9),
-                    welcome_digest: Some(digest_23),
-                    epoch1_external_ratchet_tree: None,
-                    reinit_welcome_verified: true,
-                }),
-            ),
+                reinit_origin: origin(g1.clone(), 4, None, false),
+                ..reinit_group(g2.clone(), 9, false)
+            },
+            Group {
+                reinit_origin: origin(g2.clone(), 9, Some(digest_23), true),
+                ..reinit_group(g3.clone(), 1, false)
+            },
             // Positive Case C: accepted Welcome + legacy JSON GroupContext (`0x0003`).
-            make_group(
-                g10_json.clone(),
-                2,
-                false,
-                Some(make_tomb(
-                    g11_json.clone(),
-                    0x0001,
-                    2,
-                    0x0003,
-                    250,
-                    false,
-                    true,
-                    vec![AcceptedReInitWelcome {
-                        new_group_id: g11_json.clone(),
-                        welcome_digest: digest_10_11,
-                    }],
-                )),
-                None,
-            ),
-            make_group(
-                g11_json.clone(),
-                1,
-                false,
-                None,
-                Some(GroupReInitLineage {
-                    old_group_id: g10_json.clone(),
-                    old_group_epoch: EpochId(2),
-                    welcome_digest: Some(digest_10_11),
-                    epoch1_external_ratchet_tree: None,
-                    reinit_welcome_verified: true,
-                }),
-            ),
+            Group {
+                reinitialized: Some(accepted(&g11_json, 2, 0x0003, 250, digest_10_11)),
+                ..reinit_group(g10_json.clone(), 2, false)
+            },
+            Group {
+                reinit_origin: origin(g10_json.clone(), 2, Some(digest_10_11), true),
+                ..reinit_group(g11_json.clone(), 1, false)
+            },
             // Negative Case 1 (codex #2 attack): ordinary Epoch >= 2 Delivery after abandonment
             // (matching origin & suite, created_locally = 0, accepted_reinit_welcomes = []) -> MUST NOT backfill.
-            make_group(
-                g_abandoned.clone(),
-                3,
-                false,
-                Some(make_tomb(
-                    g_delivery.clone(),
-                    0x0001,
-                    3,
-                    0x0020,
-                    260,
-                    false,
-                    true,
-                    Vec::new(),
-                )),
-                None,
-            ),
-            make_group(
-                g_delivery.clone(),
-                2,
-                false,
-                None,
-                Some(GroupReInitLineage {
-                    old_group_id: g_abandoned,
-                    old_group_epoch: EpochId(3),
-                    welcome_digest: Some(digest_abandoned),
-                    epoch1_external_ratchet_tree: None,
-                    reinit_welcome_verified: false,
+            Group {
+                reinitialized: Some(ReInitTombstone {
+                    resumption_psk_erased: true,
+                    ..reinit_tombstone(g_delivery.clone(), 3, 0x0020, 260)
                 }),
-            ),
+                ..reinit_group(g_abandoned.clone(), 3, false)
+            },
+            Group {
+                reinit_origin: origin(g_abandoned, 3, Some(digest_abandoned), false),
+                ..reinit_group(g_delivery.clone(), 2, false)
+            },
             // Negative Case 2 (codex #2 suite mismatch): verified Welcome, but GroupContext has 0x0001 instead of 0x0020.
-            make_group(
-                g_bad_suite_old.clone(),
-                5,
-                false,
-                Some(make_tomb(
-                    g_bad_suite_new.clone(),
-                    0x0001,
-                    5,
-                    0x0020,
-                    270,
-                    false,
-                    true,
-                    vec![AcceptedReInitWelcome {
-                        new_group_id: g_bad_suite_new.clone(),
-                        welcome_digest: digest_bad_suite,
-                    }],
-                )),
-                None,
-            ),
-            make_group(
-                g_bad_suite_new.clone(),
-                1,
-                false,
-                None,
-                Some(GroupReInitLineage {
-                    old_group_id: g_bad_suite_old,
-                    old_group_epoch: EpochId(5),
-                    welcome_digest: Some(digest_bad_suite),
-                    epoch1_external_ratchet_tree: None,
-                    reinit_welcome_verified: true,
-                }),
-            ),
+            Group {
+                reinitialized: Some(accepted(&g_bad_suite_new, 5, 0x0020, 270, digest_bad_suite)),
+                ..reinit_group(g_bad_suite_old.clone(), 5, false)
+            },
+            Group {
+                reinit_origin: origin(g_bad_suite_old, 5, Some(digest_bad_suite), true),
+                ..reinit_group(g_bad_suite_new.clone(), 1, false)
+            },
             // Negative Case 3: verified Welcome, but missing GroupContext and not settled intermediate -> MUST NOT backfill.
-            make_group(
-                g_missing_ctx_old.clone(),
-                6,
-                false,
-                Some(make_tomb(
-                    g_missing_ctx_new.clone(),
-                    0x0001,
+            Group {
+                reinitialized: Some(accepted(
+                    &g_missing_ctx_new,
                     6,
                     0x0020,
                     280,
-                    false,
-                    true,
-                    vec![AcceptedReInitWelcome {
-                        new_group_id: g_missing_ctx_new.clone(),
-                        welcome_digest: digest_missing_ctx,
-                    }],
+                    digest_missing_ctx,
                 )),
-                None,
-            ),
-            make_group(
-                g_missing_ctx_new,
-                1,
-                false,
-                None,
-                Some(GroupReInitLineage {
-                    old_group_id: g_missing_ctx_old,
-                    old_group_epoch: EpochId(6),
-                    welcome_digest: Some(digest_missing_ctx),
-                    epoch1_external_ratchet_tree: None,
-                    reinit_welcome_verified: true,
-                }),
-            ),
+                ..reinit_group(g_missing_ctx_old.clone(), 6, false)
+            },
+            Group {
+                reinit_origin: origin(g_missing_ctx_old, 6, Some(digest_missing_ctx), true),
+                ..reinit_group(g_missing_ctx_new, 1, false)
+            },
             // Unjoined predecessor: has tombstone, no G_new row in cgka_groups -> must not backfill.
-            make_group(
-                g4_unjoined,
-                3,
-                false,
-                Some(make_tomb(
-                    g4_missing,
-                    0x0001,
-                    3,
-                    0x0021,
-                    300,
-                    true,
-                    false,
-                    Vec::new(),
-                )),
-                None,
-            ),
+            Group {
+                reinitialized: creator(g4_missing, 3, 0x0021, 300, false),
+                ..reinit_group(g4_unjoined, 3, false)
+            },
             // Mismatched pair: G6 lacks reinit_origin pointing to G5 -> must not backfill.
-            make_group(
-                g5_no_origin,
-                2,
-                false,
-                Some(make_tomb(
-                    g6_no_origin.clone(),
-                    0x0001,
-                    2,
-                    0x0021,
-                    400,
-                    true,
-                    true,
-                    Vec::new(),
-                )),
-                None,
-            ),
-            make_group(g6_no_origin, 1, false, None, None),
+            Group {
+                reinitialized: creator(g6_no_origin.clone(), 2, 0x0021, 400, true),
+                ..reinit_group(g5_no_origin, 2, false)
+            },
+            reinit_group(g6_no_origin, 1, false),
             // Device group pair (0x800e) -> excluded from lineage table.
-            make_group(
-                d1.clone(),
-                5,
-                true,
-                Some(make_tomb(
-                    d2.clone(),
-                    0x0001,
-                    5,
-                    0x0021,
-                    500,
-                    true,
-                    true,
-                    Vec::new(),
-                )),
-                None,
-            ),
-            make_group(
-                d2,
-                1,
-                true,
-                None,
-                Some(GroupReInitLineage {
-                    old_group_id: d1,
-                    old_group_epoch: EpochId(5),
-                    welcome_digest: None,
-                    epoch1_external_ratchet_tree: None,
-                    reinit_welcome_verified: false,
-                }),
-            ),
+            Group {
+                reinitialized: creator(d2.clone(), 5, 0x0021, 500, true),
+                ..reinit_group(d1.clone(), 5, true)
+            },
+            Group {
+                reinit_origin: origin(d1, 5, None, false),
+                ..reinit_group(d2, 1, true)
+            },
         ];
         for g in &seed_groups {
             let encoded = serde_json::to_vec(g).unwrap();
             conn.execute(
                 "INSERT INTO cgka_groups(id, epoch, record) VALUES (?1, ?2, ?3)",
-                params![g.id.as_slice(), epoch_to_i64(g.epoch).unwrap(), encoded],
+                params![
+                    g.id.as_slice(),
+                    crate::epoch_to_i64(g.epoch).unwrap(),
+                    encoded
+                ],
             )
             .unwrap();
         }
@@ -6378,13 +4608,10 @@ mod poll_response_edge_tests {
         .unwrap();
 
         run_through(&mut conn, 248).unwrap();
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'cgka_group_reinit_lineage'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let count: i64 = query_value(
+            &conn,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'cgka_group_reinit_lineage'",
+        );
         assert_eq!(
             count, 1,
             "missing cgka_group_reinit_lineage after run_through(248)"
@@ -6450,16 +4677,12 @@ mod poll_response_edge_tests {
     /// the account-wide retention reads seek (mdk#3986).
     #[test]
     fn migration_0249_creates_the_expiry_leading_retention_index_at_version_249() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 249).unwrap();
-        let index_sql: String = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master
+        let conn = schema_at(249);
+        let index_sql: String = query_value(
+            &conn,
+            "SELECT sql FROM sqlite_master
                  WHERE type = 'index' AND name = 'idx_app_events_retention_expiry'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert!(
             index_sql.contains("app_events(retention_expires_at, group_id_hex)")
                 && index_sql.contains("WHERE retention_expires_at IS NOT NULL"),
@@ -6469,80 +4692,16 @@ mod poll_response_edge_tests {
 
     #[test]
     fn migration_0250_adds_reinitialized_and_backfills_and_retires_push_at_version_250() {
-        use crate::base::test_support::gid;
-        use cgka_traits::app_components::DEVICE_ROSTER_COMPONENT_ID;
-        use cgka_traits::capabilities::GroupCapabilities;
-        use cgka_traits::group::{DisbandTombstone, Group, ProtocolProfile, ReInitTombstone};
-        use cgka_traits::types::{EpochId, MemberId};
+        fn insert_group(conn: &Connection, group: &Group) {
+            conn.execute(
+                "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 3, ?2)",
+                params![group.id.as_slice(), serde_json::to_vec(group).unwrap()],
+            )
+            .unwrap();
+        }
 
-        let make_tomb = |new_id: cgka_traits::types::GroupId| ReInitTombstone {
-            old_group_epoch: EpochId(3),
-            old_ciphersuite: 0x0001,
-            new_group_id: new_id,
-            new_version: 1,
-            new_ciphersuite: 0x0020,
-            new_extensions_tls: Vec::new(),
-            primary_creator: MemberId::new(vec![0x11; 32]),
-            old_creator_leaf_index: 0,
-            primary_creator_signature_key: vec![0x22; 32],
-            local_was_committer_leaf: false,
-            old_leaf_keys: Vec::new(),
-            former_members: Vec::new(),
-            origin_commit_id: None,
-            commit_digest: [0u8; 32],
-            openmls_reinit_info: None,
-            resumption_psk_erased: false,
-            staged_creator_offers: None,
-            settled_at: 100,
-            abandonment_deadline: 200,
-            dismissed: false,
-            announced: true,
-            accepted_reinit_welcomes: Vec::new(),
-        };
-        let make_group = |id: cgka_traits::types::GroupId,
-                          is_device: bool,
-                          disbanded: bool,
-                          reinitialized: Option<ReInitTombstone>| {
-            let mut required_capabilities = GroupCapabilities::default();
-            if is_device {
-                required_capabilities
-                    .app_components
-                    .insert(DEVICE_ROSTER_COMPONENT_ID);
-            }
-            Group {
-                id,
-                name: String::new(),
-                description: String::new(),
-                epoch: EpochId(3),
-                members: Vec::new(),
-                required_capabilities,
-                protocol_profile: ProtocolProfile::Current,
-                removed: false,
-                unrecoverable: false,
-                disbanded: disbanded.then_some(DisbandTombstone {
-                    epoch: EpochId(3),
-                    actor: MemberId::new(vec![0x11; 32]),
-                    origin_commit_id: None,
-                    commit_digest: [0u8; 32],
-                    local_was_committer_leaf: false,
-                    former_members: Vec::new(),
-                    announced: true,
-                }),
-                join_epoch: EpochId(1),
-                local_copy_install_epoch: EpochId(1),
-                self_removed_sibling_slots: Default::default(),
-                local_copy_welcome_created_at: None,
-                local_copy_welcome_created_at_is_lower_bound: false,
-                device_roster_departures: Vec::new(),
-                leaf_incarnations: Default::default(),
-                reinit_offers: Vec::new(),
-                reinitialized,
-                reinit_origin: None,
-            }
-        };
-
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 249).unwrap();
+        let make_tomb = |new_id| Some(reinit_tombstone(new_id, 3, 0x0020, 100));
+        let mut conn = schema_at(249);
 
         let g1_wiped_pred = gid(1);
         let g1_succ = gid(2);
@@ -6570,61 +4729,42 @@ mod poll_response_edge_tests {
         .unwrap();
 
         // Seed cgka_groups rows for G2..G6 (G1 was wiped from cgka_groups).
-        conn.execute(
-            "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 3, ?2)",
-            params![
-                g2_unjoined_pred.as_slice(),
-                serde_json::to_vec(&make_group(
-                    g2_unjoined_pred.clone(),
-                    false,
-                    false,
-                    Some(make_tomb(g2_succ)),
-                ))
-                .unwrap(),
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 3, ?2)",
-            params![
-                g3_active.as_slice(),
-                serde_json::to_vec(&make_group(g3_active.clone(), false, false, None)).unwrap(),
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 3, ?2)",
-            params![
-                g4_disbanded.as_slice(),
-                serde_json::to_vec(&make_group(
-                    g4_disbanded.clone(),
-                    false,
-                    true,
-                    Some(make_tomb(gid(99))),
-                ))
-                .unwrap(),
-            ],
-        )
-        .unwrap();
+        insert_group(
+            &conn,
+            &Group {
+                reinitialized: make_tomb(g2_succ),
+                ..reinit_group(g2_unjoined_pred, 3, false)
+            },
+        );
+        insert_group(&conn, &reinit_group(g3_active, 3, false));
+        insert_group(
+            &conn,
+            &Group {
+                disbanded: Some(DisbandTombstone {
+                    epoch: EpochId(3),
+                    actor: MemberId::new(vec![0x11; 32]),
+                    origin_commit_id: None,
+                    commit_digest: [0u8; 32],
+                    local_was_committer_leaf: false,
+                    former_members: Vec::new(),
+                    announced: true,
+                }),
+                reinitialized: make_tomb(gid(99)),
+                ..reinit_group(g4_disbanded.clone(), 3, false)
+            },
+        );
         conn.execute(
             "INSERT INTO cgka_disband_tombstones (group_id, record) VALUES (?1, x'01')",
             params![g4_disbanded.as_slice()],
         )
         .unwrap();
-        conn.execute(
-            "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 3, ?2)",
-            params![
-                g5_device.as_slice(),
-                serde_json::to_vec(&make_group(
-                    g5_device.clone(),
-                    true,
-                    false,
-                    Some(make_tomb(gid(100))),
-                ))
-                .unwrap(),
-            ],
-        )
-        .unwrap();
+        insert_group(
+            &conn,
+            &Group {
+                reinitialized: make_tomb(gid(100)),
+                ..reinit_group(g5_device, 3, true)
+            },
+        );
         conn.execute(
             "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 3, ?2)",
             params![g6_malformed.as_slice(), b"{not-json".as_slice()],
@@ -6695,15 +4835,10 @@ mod poll_response_edge_tests {
             "group_push_gossip_state",
             "group_push_tokens",
         ] {
-            let remaining: Vec<String> = conn
-                .prepare(&format!(
-                    "SELECT group_id_hex FROM {table} ORDER BY group_id_hex"
-                ))
-                .unwrap()
-                .query_map([], |row| row.get(0))
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap();
+            let remaining: Vec<String> = query_column(
+                &conn,
+                &format!("SELECT group_id_hex FROM {table} ORDER BY group_id_hex"),
+            );
             assert_eq!(remaining, vec![g3_hex.clone()], "table {table}");
         }
     }
@@ -6711,8 +4846,7 @@ mod poll_response_edge_tests {
     #[test]
     fn migration_0251_creates_app_reinit_continuity_and_updates_chat_list_triggers_at_version_251()
     {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 250).unwrap();
+        let mut conn = schema_at(250);
 
         let g_reinit_hex = hex::encode([0xab; 16]);
         let g_active_hex = hex::encode([0xcd; 16]);
@@ -6736,7 +4870,7 @@ mod poll_response_edge_tests {
             conn.query_row(
                 "SELECT list_scope, list_unread FROM chat_list_rows WHERE group_id_hex = ?1",
                 params![group_hex],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.try_into(),
             )
             .unwrap()
         };
@@ -6824,8 +4958,7 @@ mod poll_response_edge_tests {
 
     #[test]
     fn migration_0253_drops_avatar_work_queued_for_held_chats() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 252).unwrap();
+        let mut conn = schema_at(252);
         // A pending invitation, a chat this account left, and an accepted chat,
         // each with its chat avatar queued as before this migration.
         for (index, (group, pending, membership)) in
@@ -6899,24 +5032,16 @@ mod poll_response_edge_tests {
             .unwrap();
         }
         run_through(&mut conn, 253).unwrap();
-        let queued: Vec<Vec<u8>> = conn
-            .prepare("SELECT token FROM avatar_acquisition ORDER BY token")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let queued: Vec<Vec<u8>> =
+            query_column(&conn, "SELECT token FROM avatar_acquisition ORDER BY token");
         assert_eq!(queued, vec![vec![2_u8; 16], vec![5_u8; 16]]);
-        let assets: i64 = conn
-            .query_row("SELECT count(*) FROM avatar_assets", [], |row| row.get(0))
-            .unwrap();
+        let assets: i64 = query_value(&conn, "SELECT count(*) FROM avatar_assets");
         assert_eq!(assets, 6, "held chats keep their bound sources");
     }
 
     #[test]
     fn migration_0252_creates_push_v2_tables_and_enforces_checks_at_version_252() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 251).unwrap();
+        let mut conn = schema_at(251);
         run_through(&mut conn, 252).unwrap();
 
         let hex_32 = "aa".repeat(32);
@@ -7004,5 +5129,230 @@ mod poll_response_edge_tests {
             params![&hex_32, &hex_32, &hex_32_b, &hex_32_b, &hex_32, &valid_sig, &hex_32],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn migration_0265_keeps_unstitched_reinitialized_chats_visible_until_dismissed_or_stitched() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_through(&mut conn, 264).unwrap();
+
+        let g_awaiting = [0x11; 16];
+        let g_archived = [0x22; 16];
+        let g_dismissed = [0x33; 16];
+        let g_stitched = [0x44; 16];
+        let g_succ = [0x55; 16];
+
+        let g_awaiting_hex = hex::encode(g_awaiting);
+        let g_archived_hex = hex::encode(g_archived);
+        let g_dismissed_hex = hex::encode(g_dismissed);
+        let g_stitched_hex = hex::encode(g_stitched);
+        let g_succ_hex = hex::encode(g_succ);
+
+        use cgka_traits::group::ReInitTombstone;
+        use cgka_traits::types::{EpochId, GroupId, MemberId};
+
+        let make_tombstone = |new_id: [u8; 16], dismissed: bool| ReInitTombstone {
+            old_group_epoch: EpochId(2),
+            old_ciphersuite: 0x0001,
+            new_group_id: GroupId::new(new_id.to_vec()),
+            new_version: 1,
+            new_ciphersuite: 0x0020,
+            new_extensions_tls: Vec::new(),
+            primary_creator: MemberId::new(vec![0xaa; 32]),
+            old_creator_leaf_index: 0,
+            primary_creator_signature_key: vec![0xbb; 32],
+            local_was_committer_leaf: false,
+            old_leaf_keys: Vec::new(),
+            former_members: Vec::new(),
+            origin_commit_id: None,
+            commit_digest: [0; 32],
+            openmls_reinit_info: None,
+            resumption_psk_erased: dismissed,
+            staged_creator_offers: None,
+            settled_at: 100,
+            abandonment_deadline: 200,
+            dismissed,
+            announced: true,
+            accepted_reinit_welcomes: Vec::new(),
+        };
+
+        let insert_cgka = |conn: &Connection, id: [u8; 16], tomb: Option<ReInitTombstone>| {
+            let group = cgka_traits::group::Group {
+                id: GroupId::new(id.to_vec()),
+                name: String::new(),
+                description: String::new(),
+                epoch: EpochId(2),
+                members: Vec::new(),
+                required_capabilities: Default::default(),
+                protocol_profile: cgka_traits::group::ProtocolProfile::Current,
+                removed: false,
+                unrecoverable: false,
+                disbanded: None,
+                join_epoch: EpochId(0),
+                local_copy_install_epoch: EpochId(0),
+                self_removed_sibling_slots: Default::default(),
+                local_copy_welcome_created_at: None,
+                local_copy_welcome_created_at_is_lower_bound: false,
+                device_roster_departures: Vec::new(),
+                leaf_incarnations: Default::default(),
+                reinit_offers: Vec::new(),
+                reinitialized: tomb,
+                reinit_origin: None,
+            };
+            let encoded = crate::protocol::storage::record_codec::encode_group(&group).unwrap();
+            conn.execute(
+                "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, ?2, ?3)",
+                params![id.as_slice(), 2_i64, encoded.as_slice()],
+            )
+            .unwrap();
+        };
+        insert_cgka(&conn, g_awaiting, Some(make_tombstone([0x91; 16], false)));
+        insert_cgka(&conn, g_archived, Some(make_tombstone([0x92; 16], false)));
+        insert_cgka(&conn, g_dismissed, Some(make_tombstone([0x93; 16], true)));
+        insert_cgka(&conn, g_stitched, Some(make_tombstone(g_succ, false)));
+
+        conn.execute(
+            "INSERT INTO account_groups (group_id_hex, endpoint, archived, reinitialized, updated_at)
+             VALUES (?1, '', 0, 1, 100), (?2, '', 1, 1, 100), (?3, '', 0, 1, 100), (?4, '', 0, 1, 100), (?5, '', 0, 0, 100)",
+            params![
+                &g_awaiting_hex,
+                &g_archived_hex,
+                &g_dismissed_hex,
+                &g_stitched_hex,
+                &g_succ_hex
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_list_rows (group_id_hex, archived, updated_at)
+             VALUES (?1, 0, 100), (?2, 1, 100), (?3, 0, 100), (?4, 0, 100), (?5, 0, 100)",
+            params![
+                &g_awaiting_hex,
+                &g_archived_hex,
+                &g_dismissed_hex,
+                &g_stitched_hex,
+                &g_succ_hex
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO app_group_reinit_continuity
+             (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+             VALUES (?1, ?2, 2, 32, 150)",
+            params![&g_stitched_hex, &g_succ_hex],
+        )
+        .unwrap();
+
+        // Seed premature kind-1210 `group_reinitialized` rows on both an
+        // unstitched predecessor (g_awaiting) and a stitched predecessor
+        // (g_stitched), plus an ordinary chat row on g_awaiting that must survive.
+        let reinit_tags = format!(
+            r#"[["{}","{}"]]"#,
+            cgka_traits::app_event::GROUP_SYSTEM_TYPE_TAG,
+            cgka_traits::app_event::GROUP_SYSTEM_TYPE_GROUP_REINITIALIZED,
+        );
+        let reinit_body =
+            r#"{"v":1,"system_type":"group_reinitialized","text":"Group reinitialized"}"#;
+        for (group_hex, msg_id) in [
+            (&g_awaiting_hex, "sys-awaiting"),
+            (&g_stitched_hex, "sys-stitched"),
+        ] {
+            conn.execute(
+                "INSERT INTO app_events
+                 (group_id_hex, message_id_hex, direction, sender, plaintext, kind, tags_json, recorded_at, received_at, source_epoch)
+                 VALUES (?1, ?2, 'system', 'aa', ?3, 1210, ?4, 100, 100, 2)",
+                params![group_hex, msg_id, reinit_body, reinit_tags],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_timeline
+                 (group_id_hex, message_id_hex, direction, sender, plaintext, kind, tags_json, timeline_at, received_at, reactions_json, source_epoch)
+                 VALUES (?1, ?2, 'system', 'aa', ?3, 1210, ?4, 100, 100, '{}', 2)",
+                params![group_hex, msg_id, reinit_body, reinit_tags],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO app_events
+             (group_id_hex, message_id_hex, direction, sender, plaintext, kind, tags_json, recorded_at, received_at, source_epoch)
+             VALUES (?1, 'chat-awaiting', 'received', 'aa', 'hello', 9, '[]', 90, 90, 1)",
+            params![&g_awaiting_hex],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_timeline
+             (group_id_hex, message_id_hex, direction, sender, plaintext, kind, tags_json, timeline_at, received_at, reactions_json, source_epoch)
+             VALUES (?1, 'chat-awaiting', 'received', 'aa', 'hello', 9, '[]', 90, 90, '{}', 1)",
+            params![&g_awaiting_hex],
+        )
+        .unwrap();
+
+        let scope = |conn: &Connection, group_hex: &str| -> i64 {
+            conn.query_row(
+                "SELECT list_scope FROM chat_list_rows WHERE group_id_hex = ?1",
+                params![group_hex],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        // Pre-0265: all unstitched reinitialized groups were dumped into Left (2).
+        assert_eq!(scope(&conn, &g_awaiting_hex), 2);
+        assert_eq!(scope(&conn, &g_archived_hex), 2);
+        assert_eq!(scope(&conn, &g_dismissed_hex), 2);
+        assert_eq!(scope(&conn, &g_stitched_hex), 3);
+
+        run_through(&mut conn, 265).unwrap();
+
+        // Post-0265: awaiting returns to Active (0), archived returns to Archived (1),
+        // dismissed backfills reinit_dismissed = 1 and stays in Left (2), stitched stays hidden (3).
+        assert_eq!(scope(&conn, &g_awaiting_hex), 0);
+        assert_eq!(scope(&conn, &g_archived_hex), 1);
+        assert_eq!(scope(&conn, &g_dismissed_hex), 2);
+        assert_eq!(scope(&conn, &g_stitched_hex), 3);
+
+        let count_row = |table: &str, group_hex: &str, msg_id: &str| -> i64 {
+            conn.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM {table} WHERE group_id_hex = ?1 AND message_id_hex = ?2"
+                ),
+                params![group_hex, msg_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count_row("app_events", &g_awaiting_hex, "sys-awaiting"), 0);
+        // `message_timeline` is a `TableClass::Cache` table, so migration 0265
+        // leaves it untouched; `app::caches::install_caches` cleans it separately.
+        assert_eq!(
+            count_row("message_timeline", &g_awaiting_hex, "sys-awaiting"),
+            1
+        );
+        assert_eq!(count_row("app_events", &g_awaiting_hex, "chat-awaiting"), 1);
+        assert_eq!(
+            count_row("message_timeline", &g_awaiting_hex, "chat-awaiting"),
+            1
+        );
+        assert_eq!(count_row("app_events", &g_stitched_hex, "sys-stitched"), 1);
+        assert_eq!(
+            count_row("message_timeline", &g_stitched_hex, "sys-stitched"),
+            1
+        );
+
+        let dismissed_col: i64 = conn
+            .query_row(
+                "SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = ?1",
+                params![&g_dismissed_hex],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(dismissed_col, 1);
+
+        // Explicitly dismissing g_awaiting moves it to Left (2).
+        conn.execute(
+            "UPDATE account_groups SET reinit_dismissed = 1 WHERE group_id_hex = ?1",
+            params![&g_awaiting_hex],
+        )
+        .unwrap();
+        assert_eq!(scope(&conn, &g_awaiting_hex), 2);
     }
 }

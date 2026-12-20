@@ -43,7 +43,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 marmot-app = { workspace = true, features = ["test-support"] }
-nostr-sdk.workspace = true
+nostr-sdk = { workspace = true, features = ["local-relay"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 workspace-hack.workspace = true

@@ -15,7 +15,7 @@ use crate::details::{
     summary_inner_is_empty,
 };
 use crate::tables::{
-    is_ascii_punct, is_blank, is_control_char, measure_indent, skip_inline_ws,
+    fast_trim, is_ascii_punct, is_blank, is_control_char, measure_indent, skip_inline_ws,
     skip_ws_and_one_newline, trim_ascii_ws, with_normalized_label,
 };
 use crate::{MAX_CONTAINER_DEPTH, MAX_SOURCE_BLANK_LINES};
@@ -179,15 +179,6 @@ impl<'a> SummaryRaw<'a> {
             Self::Many(v) => v.as_slice(),
         }
     }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        match self {
-            Self::Empty => true,
-            Self::One(_) => false,
-            Self::Many(v) => v.is_empty(),
-        }
-    }
 }
 
 struct DetailsContainer<'a> {
@@ -296,28 +287,6 @@ enum Leaf<'a> {
     },
 }
 
-impl Leaf<'_> {
-    #[inline]
-    fn is_paragraph(&self) -> bool {
-        matches!(self, Self::Paragraph { .. })
-    }
-
-    #[inline]
-    fn is_indented(&self) -> bool {
-        matches!(self, Self::Indented { .. })
-    }
-
-    #[inline]
-    fn is_verbatim(&self) -> bool {
-        matches!(self, Self::Fenced { .. } | Self::Math { .. })
-    }
-
-    #[inline]
-    fn is_table(&self) -> bool {
-        matches!(self, Self::Table { .. })
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Cursor {
     col: usize,
@@ -406,22 +375,7 @@ impl<'a, const NOSTR_ONLY: bool> BlockParser<'a, NOSTR_ONLY> {
 
     #[inline]
     fn leaf_is_paragraph(&self) -> bool {
-        self.leaf.as_ref().is_some_and(Leaf::is_paragraph)
-    }
-
-    #[inline]
-    fn leaf_is_indented(&self) -> bool {
-        self.leaf.as_ref().is_some_and(Leaf::is_indented)
-    }
-
-    #[inline]
-    fn leaf_is_verbatim(&self) -> bool {
-        self.leaf.as_ref().is_some_and(Leaf::is_verbatim)
-    }
-
-    #[inline]
-    fn leaf_is_table(&self) -> bool {
-        self.leaf.as_ref().is_some_and(Leaf::is_table)
+        matches!(self.leaf, Some(Leaf::Paragraph { .. }))
     }
 
     #[inline]
@@ -461,10 +415,9 @@ impl<'a, const NOSTR_ONLY: bool> BlockParser<'a, NOSTR_ONLY> {
         };
 
         let blank = is_blank(&line.as_bytes()[cursor.off..]);
-        let verbatim = self.leaf_is_verbatim();
+        let verbatim = matches!(self.leaf, Some(Leaf::Fenced { .. } | Leaf::Math { .. }));
 
         if blank {
-            let mut mark_blank = true;
             if let Some(Leaf::Indented { pending, .. }) = self.leaf.as_mut() {
                 pending.pending_blanks += 1;
                 if self.containers.is_empty() {
@@ -482,7 +435,6 @@ impl<'a, const NOSTR_ONLY: bool> BlockParser<'a, NOSTR_ONLY> {
                     );
                     record_list(&mut pending.pending_lists, &self.containers, matched_depth);
                 }
-                mark_blank = false;
             } else if verbatim {
                 if !NOSTR_ONLY
                     && let Some(Leaf::Fenced { content, .. } | Leaf::Math { content, .. }) =
@@ -490,11 +442,8 @@ impl<'a, const NOSTR_ONLY: bool> BlockParser<'a, NOSTR_ONLY> {
                 {
                     content.push('\n');
                 }
-                mark_blank = false;
             } else {
                 self.close_leaf();
-            }
-            if mark_blank {
                 self.flush_summary();
                 if self.containers.is_empty() {
                     self.inc_gap(0);
@@ -525,13 +474,10 @@ impl<'a, const NOSTR_ONLY: bool> BlockParser<'a, NOSTR_ONLY> {
             return;
         }
 
-        if self.leaf_is_table() {
+        if let Some(Leaf::Table { header, cells, .. }) = &mut self.leaf {
             let rest = &line[cursor.off..];
             if rest.as_bytes().contains(&b'|') {
-                if let Some(Leaf::Table { header, cells, .. }) = self.leaf.as_mut() {
-                    let cols = header.len();
-                    split_table_row_fixed(rest, cols, &mut self.text_buf, cells);
-                }
+                split_table_row(rest, Some(header.len()), &mut self.text_buf, cells);
                 return;
             }
             self.close_leaf();
@@ -683,17 +629,15 @@ impl<'a, const NOSTR_ONLY: bool> BlockParser<'a, NOSTR_ONLY> {
                 }
                 self.end_summary_awaiting();
                 let stripped = indented_strip(line, off);
-                if self.leaf_is_indented() {
-                    if let Some(Leaf::Indented { content, pending }) = self.leaf.as_mut() {
-                        if !NOSTR_ONLY {
-                            for _ in 0..pending.pending_blanks {
-                                content.push('\n');
-                            }
-                            content.push_str(stripped);
+                if let Some(Leaf::Indented { content, pending }) = self.leaf.as_mut() {
+                    if !NOSTR_ONLY {
+                        for _ in 0..pending.pending_blanks {
                             content.push('\n');
                         }
-                        pending.reset();
+                        content.push_str(stripped);
+                        content.push('\n');
                     }
+                    pending.reset();
                 } else {
                     self.close_leaf();
                     self.leaf_gap = self.take_gap();
@@ -840,7 +784,7 @@ impl<'a, const NOSTR_ONLY: bool> BlockParser<'a, NOSTR_ONLY> {
             return false;
         };
         let mut header = Vec::with_capacity(alignments.len());
-        split_table_row_into(prev, &mut self.text_buf, &mut header);
+        split_table_row(prev, None, &mut self.text_buf, &mut header);
         if header.len() != alignments.len() {
             return false;
         }
@@ -1110,23 +1054,22 @@ impl<'a, const NOSTR_ONLY: bool> BlockParser<'a, NOSTR_ONLY> {
     // --- Details handling ---
 
     fn details_parent(&self) -> bool {
-        let n = self.containers.len();
-        if n == 0 {
-            return false;
-        }
-        if self.containers[n - 1].is_details() {
-            return true;
-        }
-        self.containers[n - 1].is_list() && n > 1 && self.containers[n - 2].is_details()
+        matches!(
+            self.containers.as_slice(),
+            [.., ContainerKind::Details] | [.., ContainerKind::Details, ContainerKind::List { .. }]
+        )
+    }
+
+    #[inline]
+    fn in_details(&self) -> bool {
+        self.containers
+            .last()
+            .is_some_and(ContainerKind::is_details)
     }
 
     #[inline]
     fn top_details(&self) -> Option<&DetailsContainer<'a>> {
-        if self
-            .containers
-            .last()
-            .is_some_and(ContainerKind::is_details)
-        {
+        if self.in_details() {
             self.details_stack.last()
         } else {
             None
@@ -1135,11 +1078,7 @@ impl<'a, const NOSTR_ONLY: bool> BlockParser<'a, NOSTR_ONLY> {
 
     #[inline]
     fn top_details_mut(&mut self) -> Option<&mut DetailsContainer<'a>> {
-        if self
-            .containers
-            .last()
-            .is_some_and(ContainerKind::is_details)
-        {
+        if self.in_details() {
             self.details_stack.last_mut()
         } else {
             None
@@ -1162,11 +1101,7 @@ impl<'a, const NOSTR_ONLY: bool> BlockParser<'a, NOSTR_ONLY> {
     }
 
     fn details_gap(&self) -> u8 {
-        if self
-            .containers
-            .last()
-            .is_some_and(ContainerKind::is_details)
-        {
+        if self.in_details() {
             self.pending_gaps[self.containers.len()]
         } else {
             0
@@ -1174,23 +1109,15 @@ impl<'a, const NOSTR_ONLY: bool> BlockParser<'a, NOSTR_ONLY> {
     }
 
     fn details_pre_gap(&self) -> u8 {
-        if let Some(d) = self.top_details() {
-            if d.pre_summary_gap > 0 {
-                d.pre_summary_gap
-            } else {
-                self.details_gap()
-            }
-        } else {
-            0
+        match self.top_details() {
+            Some(d) if d.pre_summary_gap > 0 => d.pre_summary_gap,
+            Some(_) => self.details_gap(),
+            None => 0,
         }
     }
 
     fn clear_details_gap(&mut self) {
-        if self
-            .containers
-            .last()
-            .is_some_and(ContainerKind::is_details)
-        {
+        if self.in_details() {
             let idx = self.containers.len();
             self.pending_gaps[idx] = 0;
             self.pending_gaps_mask &= !(1u128 << idx);
@@ -1207,7 +1134,7 @@ impl<'a, const NOSTR_ONLY: bool> BlockParser<'a, NOSTR_ONLY> {
         }
     }
 
-    fn summary_complete_one(&mut self, inner: Cow<'a, str>, raw_line: &'a str) {
+    fn set_summary(&mut self, inner: Cow<'a, str>, raw: SummaryRaw<'a>) {
         let gap = self.details_gap();
         let summary_text = if summary_inner_is_empty(&inner) {
             RawText::Borrowed("")
@@ -1219,39 +1146,22 @@ impl<'a, const NOSTR_ONLY: bool> BlockParser<'a, NOSTR_ONLY> {
         };
         if let Some(d) = self.top_details_mut() {
             d.summary_inner = summary_text;
-            d.summary_raw = SummaryRaw::One(raw_line);
+            d.summary_raw = raw;
             d.pre_summary_gap = gap;
             d.summary_state = SummaryState::Done;
         }
         self.clear_details_gap();
     }
 
-    fn summary_complete(&mut self, inner: String, raw: Vec<&'a str>, leftover_count: usize) {
-        let (summary_lines, leftover_raw) = if leftover_count > 0 && leftover_count <= raw.len() {
-            let split = raw.len() - leftover_count;
-            (raw[..split].to_vec(), raw[split..].to_vec())
+    fn summary_complete(&mut self, inner: String, mut raw: Vec<&'a str>, leftover: usize) {
+        let tail = if leftover > 0 && leftover <= raw.len() {
+            raw.split_off(raw.len() - leftover)
         } else {
-            (raw, Vec::new())
+            Vec::new()
         };
-        let gap = self.details_gap();
-        let summary_text = if summary_inner_is_empty(&inner) {
-            RawText::Borrowed("")
-        } else {
-            self.push_buf_str(&inner)
-        };
-        if let Some(d) = self.top_details_mut() {
-            d.summary_inner = summary_text;
-            d.summary_raw = if summary_lines.is_empty() {
-                SummaryRaw::Empty
-            } else {
-                SummaryRaw::Many(summary_lines)
-            };
-            d.pre_summary_gap = gap;
-            d.summary_state = SummaryState::Done;
-        }
-        self.clear_details_gap();
-        if !leftover_raw.is_empty() {
-            self.replay(&leftover_raw, 0);
+        self.set_summary(Cow::Owned(inner), SummaryRaw::Many(raw));
+        if !tail.is_empty() {
+            self.replay(&tail, 0);
         }
     }
 
@@ -1273,32 +1183,21 @@ impl<'a, const NOSTR_ONLY: bool> BlockParser<'a, NOSTR_ONLY> {
         if !self.details_parent() {
             return false;
         }
-        if self.collecting_summary() {
-            let finalized = if let Some(d) = self.top_details() {
-                if let Some(ref collector) = d.collector {
-                    if collector.has_unmatched() {
-                        return false;
-                    }
-                    collector.finalize()
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if let Some((inner, leftover)) = finalized {
+        if self.collecting_summary()
+            && let Some(collector) = self.top_details().and_then(|d| d.collector.as_deref())
+        {
+            if collector.has_unmatched() {
+                return false;
+            }
+            if let Some((inner, leftover)) = collector.finalize() {
                 let raw = self.take_summary_raw();
-                self.summary_complete(inner, raw, leftover.len());
+                self.summary_complete(inner, raw, leftover);
             }
         }
         self.close_leaf();
         self.close_lists();
         let end = self.line_start + probe_off + close.tag_end;
-        if self
-            .containers
-            .last()
-            .is_some_and(ContainerKind::is_details)
-        {
+        if self.in_details() {
             self.containers.pop();
             if let Some(closed) = self.details_stack.pop() {
                 self.finish_details(closed, trim_ascii_ws(rest), end, true);
@@ -1393,28 +1292,21 @@ impl<'a, const NOSTR_ONLY: bool> BlockParser<'a, NOSTR_ONLY> {
                 false
             }
             SummaryLine::Complete(inner) => {
-                self.summary_complete_one(inner, rest);
+                self.set_summary(inner, SummaryRaw::One(rest));
                 true
             }
-            SummaryLine::OpenOnly(after_open) => {
-                if !extends_past {
-                    let gap = self.details_gap();
-                    if let Some(d) = self.top_details_mut() {
-                        d.collector = Some(Box::new(SummaryCollector::from_after_open(after_open)));
-                        d.summary_state = SummaryState::Collecting;
-                        d.pre_summary_gap = gap;
-                        d.collecting_raw.push(rest);
-                    }
-                    self.clear_details_gap();
-                    return true;
-                }
+            SummaryLine::OpenOnly(after_open) if !extends_past => {
+                let gap = self.details_gap();
                 if let Some(d) = self.top_details_mut() {
-                    d.failed = true;
-                    d.summary_state = SummaryState::Done;
+                    d.collector = Some(Box::new(SummaryCollector::from_after_open(after_open)));
+                    d.summary_state = SummaryState::Collecting;
+                    d.pre_summary_gap = gap;
+                    d.collecting_raw.push(rest);
                 }
-                false
+                self.clear_details_gap();
+                true
             }
-            SummaryLine::Malformed => {
+            SummaryLine::OpenOnly(_) | SummaryLine::Malformed => {
                 if let Some(d) = self.top_details_mut() {
                     d.failed = true;
                     d.summary_state = SummaryState::Done;
@@ -1434,7 +1326,7 @@ impl<'a, const NOSTR_ONLY: bool> BlockParser<'a, NOSTR_ONLY> {
             .and_then(SummaryCollector::finalize);
         if let Some((inner, leftover)) = finalized {
             let raw = self.take_summary_raw();
-            self.summary_complete(inner, raw, leftover.len());
+            self.summary_complete(inner, raw, leftover);
             return;
         }
         let raw = self.take_summary_raw();
@@ -1467,17 +1359,12 @@ impl<'a, const NOSTR_ONLY: bool> BlockParser<'a, NOSTR_ONLY> {
         let collecting = summary_state == SummaryState::Collecting;
         let matched = !failed && !collecting && has_closer && end <= self.details_window;
         if !matched {
-            let has_raw = if collecting {
-                !collecting_raw.is_empty()
+            let raw_slice = if collecting {
+                collecting_raw.as_slice()
             } else {
-                !summary_raw.is_empty()
+                summary_raw.as_slice()
             };
-            if !summary_replayed && has_raw {
-                let raw_slice = if collecting {
-                    collecting_raw.as_slice()
-                } else {
-                    summary_raw.as_slice()
-                };
+            if !summary_replayed && !raw_slice.is_empty() {
                 let (restored, restored_gaps) = self.parse_ordinary(raw_slice, pre_summary_gap);
                 self.push(RawBlock::Paragraph(RawText::Borrowed(opener_raw)), leading);
                 for (block, g) in restored.into_iter().zip(restored_gaps) {
@@ -1557,7 +1444,7 @@ impl<'a, const NOSTR_ONLY: bool> BlockParser<'a, NOSTR_ONLY> {
         {
             return false;
         }
-        if (first == b'`' || first == b'~') && is_fence_open_check(rest) {
+        if fence_marker(rest).is_some() {
             return false;
         }
         if first == b'$' && is_math_fence(rest) {
@@ -1632,12 +1519,10 @@ fn record_blank<'a>(
     mut owners: u128,
 ) {
     if physical {
-        let mut inner_from = 0usize;
-        for (i, c) in containers.iter().enumerate() {
-            if c.is_details() {
-                inner_from = i + 1;
-            }
-        }
+        let inner_from = containers
+            .iter()
+            .rposition(ContainerKind::is_details)
+            .map_or(0, |i| i + 1);
         if inner_from == 0 {
             gaps[0] = gaps[0].saturating_add(1).min(MAX_SOURCE_BLANK_LINES);
             *mask |= 1u128;
@@ -1851,22 +1736,7 @@ fn parse_setext_underline(s: &str) -> Option<u8> {
     Some(if first == b'=' { 1 } else { 2 })
 }
 
-fn is_fence_open_check(s: &str) -> bool {
-    let b = s.as_bytes();
-    let Some(&first) = b.first() else {
-        return false;
-    };
-    if first != b'`' && first != b'~' {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < b.len() && b[i] == first {
-        i += 1;
-    }
-    i >= 3 && (first != b'`' || !b[i..].contains(&b'`'))
-}
-
-fn parse_fence_open<'a>(s: &'a str, text_buf: &mut String) -> Option<(u8, usize, RawText<'a>)> {
+fn fence_marker(s: &str) -> Option<(u8, usize)> {
     let b = s.as_bytes();
     let first = *b.first()?;
     if first != b'`' && first != b'~' {
@@ -1879,7 +1749,13 @@ fn parse_fence_open<'a>(s: &'a str, text_buf: &mut String) -> Option<(u8, usize,
     if i < 3 || (first == b'`' && b[i..].contains(&b'`')) {
         return None;
     }
+    Some((first, i))
+}
+
+fn parse_fence_open<'a>(s: &'a str, text_buf: &mut String) -> Option<(u8, usize, RawText<'a>)> {
+    let (first, i) = fence_marker(s)?;
     let info = trim_ascii_ws(&s[i..]);
+
     if let Some((first_ctrl, _)) = info.char_indices().find(|&(_, ch)| is_control_char(ch)) {
         let start = text_buf.len();
         text_buf.push_str(&info[..first_ctrl]);
@@ -1935,24 +1811,6 @@ fn strip_n_leading_spaces(s: &str, n: usize) -> &str {
     &s[i..]
 }
 
-#[inline]
-fn fast_trim_str(s: &str) -> &str {
-    let b = s.as_bytes();
-    let mut lo = 0;
-    let mut hi = b.len();
-    while lo < hi && matches!(b[lo], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
-        lo += 1;
-    }
-    while hi > lo && matches!(b[hi - 1], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
-        hi -= 1;
-    }
-    if lo < hi && (b[lo] >= 0x80 || b[hi - 1] >= 0x80) {
-        s[lo..hi].trim()
-    } else {
-        &s[lo..hi]
-    }
-}
-
 fn parse_table_delim_row(line: &str) -> Option<Vec<Alignment>> {
     let b = line.as_bytes();
     let mut has_dash = false;
@@ -1966,56 +1824,26 @@ fn parse_table_delim_row(line: &str) -> Option<Vec<Alignment>> {
     if !has_dash {
         return None;
     }
-    let mut lo = 0usize;
-    let mut hi = b.len();
-    while lo < hi && (b[lo] == b' ' || b[lo] == b'\t') {
-        lo += 1;
-    }
-    while hi > lo && (b[hi - 1] == b' ' || b[hi - 1] == b'\t') {
-        hi -= 1;
-    }
-    if lo < hi && b[lo] == b'|' {
-        lo += 1;
-    }
-    if hi > lo && b[hi - 1] == b'|' && (hi < 2 || b[hi - 2] != b'\\') {
-        hi -= 1;
-    }
+    let (lo, hi) = table_row_bounds(b);
     let mut alignments = Vec::new();
-    let mut start = lo;
-    let mut k = lo;
-    loop {
-        if k == hi || b[k] == b'|' {
-            if alignments.len() >= MAX_TABLE_COLUMNS {
-                return None;
-            }
-            let s = fast_trim_str(&line[start..k]).as_bytes();
-            if s.is_empty() {
-                return None;
-            }
-            let left = s[0] == b':';
-            let right = s[s.len() - 1] == b':';
-            let slo = usize::from(left);
-            let shi = s.len() - usize::from(right);
-            if slo >= shi || !s[slo..shi].iter().all(|&c| c == b'-') {
-                return None;
-            }
-            alignments.push(match (left, right) {
-                (true, true) => Alignment::Center,
-                (true, false) => Alignment::Left,
-                (false, true) => Alignment::Right,
-                (false, false) => Alignment::None,
-            });
-            if k == hi {
-                break;
-            }
-            k += 1;
-            start = k;
-        } else {
-            k += 1;
+    for cell in line[lo..hi].split('|') {
+        if alignments.len() >= MAX_TABLE_COLUMNS {
+            return None;
         }
-    }
-    if alignments.is_empty() {
-        return None;
+        let cell = fast_trim(cell).0.as_bytes();
+        let left = cell.starts_with(b":");
+        let right = cell.ends_with(b":");
+        let start = usize::from(left);
+        let end = cell.len() - usize::from(right);
+        if start >= end || !cell[start..end].iter().all(|&c| c == b'-') {
+            return None;
+        }
+        alignments.push(match (left, right) {
+            (true, true) => Alignment::Center,
+            (true, false) => Alignment::Left,
+            (false, true) => Alignment::Right,
+            (false, false) => Alignment::None,
+        });
     }
     Some(alignments)
 }
@@ -2039,11 +1867,20 @@ fn table_row_bounds(b: &[u8]) -> (usize, usize) {
     (lo, hi)
 }
 
-/// Split a table header row into `out`, appending any `\|`-escaped cells into
-/// the shared `text_buf` slab (zero per-cell `String` allocations).
-fn split_table_row_into<'a>(line: &'a str, text_buf: &mut String, out: &mut Vec<RawText<'a>>) {
+/// Append the full header or exactly `cols` body cells, padding short rows
+/// and truncating long ones. Escaped pipes use the shared text slab.
+fn split_table_row<'a>(
+    line: &'a str,
+    cols: Option<usize>,
+    text_buf: &mut String,
+    out: &mut Vec<RawText<'a>>,
+) {
     let b = line.as_bytes();
     let (lo, hi) = table_row_bounds(b);
+    let end = cols.map(|n| {
+        out.reserve(n);
+        out.len() + n
+    });
     let mut esc_start: Option<usize> = None;
     let mut start = lo;
     let mut k = lo;
@@ -2065,6 +1902,9 @@ fn split_table_row_into<'a>(line: &'a str, text_buf: &mut String, out: &mut Vec<
                 &line[start..k],
                 text_buf,
             ));
+            if Some(out.len()) == end {
+                return;
+            }
             k += 1;
             start = k;
             continue;
@@ -2072,80 +1912,8 @@ fn split_table_row_into<'a>(line: &'a str, text_buf: &mut String, out: &mut Vec<
         k += 1;
     }
     out.push(finish_table_cell(esc_start, &line[start..hi], text_buf));
-}
-
-/// Split a table body row directly into the flat `cells` vector, writing
-/// exactly `cols` entries (truncating extra columns or padding with `""`).
-fn split_table_row_fixed<'a>(
-    line: &'a str,
-    cols: usize,
-    text_buf: &mut String,
-    cells: &mut Vec<RawText<'a>>,
-) {
-    let b = line.as_bytes();
-    let (lo, hi) = table_row_bounds(b);
-    cells.reserve(cols);
-    let mut written = 0usize;
-    let mut esc_start: Option<usize> = None;
-    let mut start = lo;
-    let mut k = lo;
-    while k < hi {
-        if written == cols {
-            return;
-        }
-        let byte = b[k];
-        if byte == b'\\' && k + 1 < hi && b[k + 1] == b'|' {
-            if esc_start.is_none() {
-                esc_start = Some(text_buf.len());
-            }
-            text_buf.push_str(&line[start..k]);
-            text_buf.push('|');
-            k += 2;
-            start = k;
-            continue;
-        }
-        if byte == b'|' {
-            cells.push(finish_table_cell(
-                esc_start.take(),
-                &line[start..k],
-                text_buf,
-            ));
-            written += 1;
-            k += 1;
-            start = k;
-            continue;
-        }
-        k += 1;
-    }
-    if written < cols {
-        cells.push(finish_table_cell(esc_start, &line[start..hi], text_buf));
-        written += 1;
-        while written < cols {
-            cells.push(RawText::Borrowed(""));
-            written += 1;
-        }
-    }
-}
-
-#[inline]
-fn fast_trim_bounds(s: &str) -> (usize, usize) {
-    let b = s.as_bytes();
-    let mut lo = 0;
-    let mut hi = b.len();
-    while lo < hi && matches!(b[lo], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
-        lo += 1;
-    }
-    while hi > lo && matches!(b[hi - 1], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
-        hi -= 1;
-    }
-    if lo < hi && (b[lo] >= 0x80 || b[hi - 1] >= 0x80) {
-        let sub = &s[lo..hi];
-        let trimmed_start = sub.trim_start();
-        let lead = sub.len() - trimmed_start.len();
-        let trimmed = trimmed_start.trim_end();
-        (lo + lead, lo + lead + trimmed.len())
-    } else {
-        (lo, hi)
+    if let Some(end) = end {
+        out.resize(end, RawText::Borrowed(""));
     }
 }
 
@@ -2158,10 +1926,11 @@ fn finish_table_cell<'a>(
     match esc_start {
         Some(buf_start) => {
             text_buf.push_str(tail);
-            let (lead, end) = fast_trim_bounds(&text_buf[buf_start..]);
-            RawText::Buf(buf_start + lead, buf_start + end)
+            let (cell, leading) = fast_trim(&text_buf[buf_start..]);
+            let start = buf_start + leading;
+            RawText::Buf(start, start + cell.len())
         }
-        None => RawText::Borrowed(fast_trim_str(tail)),
+        None => RawText::Borrowed(fast_trim(tail).0),
     }
 }
 

@@ -12,10 +12,9 @@ import g6_bindings_cli as rules
 C_LIB = """
 use crate::ffi_guard;
 
-c_enum! {
-    /// Mode.
-    MarmotMode from ModeFfi { A, B, }
-}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub enum MarmotMode { A, B }
 
 pub struct MarmotInput {
     pub automatic: u8,
@@ -48,9 +47,8 @@ CLEAN = {
     "crates/marmot-c/c-bindings.sh": "cargo build -p marmot-c --features otlp-export\n",
     "crates/marmot-uniffi/Cargo.toml": '[package]\nname = "marmot-uniffi"\n[dependencies]\nmarmot-app.workspace = true\n',
     "crates/marmot-uniffi/xcframework.sh": "cargo build -p marmot-uniffi\n",
-    "crates/marmot-markdown/Cargo.toml": '[package]\nname = "marmot-markdown"\n[dependencies]\nmarmot-markdown-ast.workspace = true\n'
+    "crates/marmot-markdown/Cargo.toml": '[package]\nname = "marmot-markdown"\n[dependencies]\nserde.workspace = true\n'
     '[dev-dependencies]\nserde_json.workspace = true\n',
-    "crates/marmot-markdown-ast/Cargo.toml": '[package]\nname = "marmot-markdown-ast"\n[dependencies]\nserde.workspace = true\n',
     "crates/marmot-uniffi/README.md": "# K\n\n## Contents\n\n- [Kotlin / Android](#kotlin--android)\n\n"
     "## Kotlin / Android\n\nThe call returns rows.\n\n```sh\n## not a heading\n```\n",
     "crates/marmot-c/README.md": "# C\n\n## Contents\n\n- [Build](#build)\n\n## Build\n\nBuild it.\n",
@@ -99,6 +97,16 @@ class G6RulesTest(unittest.TestCase):
     def test_clean_tree_passes(self):
         self.assertEqual(rules.check(self.tree()), [])
 
+    def test_cargo_output_checks_input_layouts_in_the_crate(self):
+        root = self.tree({"crates/marmot-c/src/lib.rs": "pub struct MarmotInput { pub automatic: bool, }"})
+        out = root / "out"
+        out.mkdir()
+        (out / "generated.rs").write_text(
+            '#[unsafe(no_mangle)] pub extern "C" fn marmot_read(input: *const MarmotInput) { read(input) }'
+        )
+        problems = rules.check_c_exports(root, out)
+        self.assertEqual({p.split("[")[-1] for p in problems}, {"c-ffi-guard]", "c-abi-integer-inputs]"})
+
     def test_unguarded_export(self):
         lib = C_LIB + '\n#[unsafe(no_mangle)]\npub extern "C" fn marmot_bad() -> u32 {\n    compute()\n}\n'
         problems = self.assert_rule({"crates/marmot-c/src/lib.rs": lib}, "c-ffi-guard")
@@ -114,7 +122,7 @@ class G6RulesTest(unittest.TestCase):
         self.assertEqual(len(self.assert_rule({"crates/marmot-c/src/lib.rs": lib}, "c-abi-integer-inputs")), 2)
         mirror = C_LIB.replace(
             "pub struct MarmotInput {\n    pub automatic: u8,\n    pub mode: u32,\n}",
-            "c_mirror! {\n    MarmotInput from InputFfi {\n        opt_copy has_limit/limit: u64,\n    }\n}",
+            "#[repr(C)] pub struct MarmotInput { pub has_limit: bool, pub limit: u64 }",
         )
         self.assert_rule({"crates/marmot-c/src/lib.rs": mirror}, "c-abi-integer-inputs")
 
@@ -126,9 +134,9 @@ class G6RulesTest(unittest.TestCase):
                              "binding-dependency-direction")
 
     def test_dependency_allowlists(self):
-        self.assert_rule({"crates/marmot-markdown/Cargo.toml": '[package]\nname = "m"\n[dependencies]\nmarmot-markdown-ast.workspace = true\n'
+        self.assert_rule({"crates/marmot-markdown/Cargo.toml": '[package]\nname = "m"\n[dependencies]\nserde.workspace = true\n'
                           'serde_json.workspace = true\n'}, "markdown-deps")
-        self.assert_rule({"crates/marmot-markdown-ast/Cargo.toml": '[package]\nname = "a"\n[target.\'cfg(unix)\'.dependencies]\nlibc = "1"\n'},
+        self.assert_rule({"crates/marmot-markdown/Cargo.toml": '[package]\nname = "m"\n[target.\'cfg(unix)\'.dependencies]\nlibc = "1"\n'},
                          "markdown-deps")
 
     def test_packager_test_policy(self):

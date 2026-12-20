@@ -18,7 +18,7 @@ mod store;
 
 #[cfg(any(test, feature = "catalog-conformance"))]
 pub mod conformance;
-#[cfg(any(test, feature = "catalog-conformance"))]
+#[cfg(any(test, feature = "catalog-conformance", feature = "test-support"))]
 pub mod memory;
 
 pub use catalog::{

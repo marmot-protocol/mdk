@@ -28,6 +28,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::query_value;
     use crate::base::migrations::{MIGRATIONS, run};
     use rusqlite::Connection;
 
@@ -45,21 +46,9 @@ mod tests {
         )
         .unwrap();
         run(&mut conn, &MIGRATIONS[..end + 1]).unwrap();
-        let no_progress: i64 = conn
-            .query_row(
-                "SELECT no_progress FROM account_recovery_units",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let no_progress: i64 = query_value(&conn, "SELECT no_progress FROM account_recovery_units");
         assert_eq!(no_progress, 2);
-        let fences: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM account_recovery_unit_fences",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let fences: i64 = query_value(&conn, "SELECT COUNT(*) FROM account_recovery_unit_fences");
         assert_eq!(fences, 0);
         let fence = |since: i64, until: i64| {
             conn.execute(

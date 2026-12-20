@@ -54,39 +54,32 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, query_value, schema_at};
     use crate::base::migrations::run_through;
     use rusqlite::Connection;
 
     fn marker(conn: &Connection) -> (i64, i64, i64) {
-        conn.query_row(
+        query_tuple(
+            conn,
             "SELECT step, notices_changed, report_pending FROM account_recovery_conversion",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .unwrap()
     }
 
     /// A database from before the migration and a new one both start with the
     /// conversion pending, nothing to announce and no report.
     #[test]
     fn every_database_starts_with_the_conversion_pending() {
-        let mut upgraded = Connection::open_in_memory().unwrap();
-        run_through(&mut upgraded, 135).unwrap();
+        let mut upgraded = schema_at(135);
         run_through(&mut upgraded, 136).unwrap();
         assert_eq!(marker(&upgraded), (0, 0, 0));
 
-        let mut fresh = Connection::open_in_memory().unwrap();
-        run_through(&mut fresh, 136).unwrap();
+        let fresh = schema_at(136);
         assert_eq!(marker(&fresh), (0, 0, 0));
         for table in [
             "account_recovery_conversion_counts",
             "account_recovery_conversion_loss",
         ] {
-            let rows: i64 = fresh
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
+            let rows: i64 = query_value(&fresh, &format!("SELECT COUNT(*) FROM {table}"));
             assert_eq!(rows, 0, "{table}");
         }
     }

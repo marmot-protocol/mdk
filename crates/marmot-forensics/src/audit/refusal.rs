@@ -1,6 +1,5 @@
 //! Closed vocabularies for the relay subscription refusal row
-//! (`subscription_refused`). The kind exists only in audit v5; a v4 recorder
-//! drops it (see `AuditEventKind::is_v5_only`).
+//! (`subscription_refused`).
 //!
 //! Each enum mirrors a name the Nostr transport adapter already uses
 //! (`SubscriptionRouteKind`, `TransportEndpointRejectionCategory`,

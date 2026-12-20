@@ -72,7 +72,7 @@ jobs:
           RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
           if [[ -z "${RELEASE_TOKEN:-}" ]]; then
-            echo "error: live Stable promotion requires secrets.RELEASE_TOKEN (for ruleset-protected formal tags and triggering Required CI on the sync PR)" >&2
+            echo "error: live Stable promotion requires secrets.RELEASE_TOKEN (with workflow scope, for ruleset-protected formal tags, creating release refs across workflow diffs, and triggering Required CI on the sync PR)" >&2
             exit 1
           fi
 
@@ -133,6 +133,7 @@ jobs:
           name: promote-notes-${{ steps.plan.outputs.stable_version }}
           path: ${{ runner.temp }}/release-notes.md
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
       - name: Push GitHub-signed release commit to release branch
@@ -140,6 +141,7 @@ jobs:
         if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           RC_VERSION: ${{ steps.plan.outputs.rc_version }}
           STABLE_VERSION: ${{ steps.plan.outputs.stable_version }}
           SOURCE_SHA: ${{ steps.plan.outputs.source_sha }}
@@ -243,6 +245,7 @@ jobs:
       - name: Open signed docs and next-dev sync PR back to master
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           PR_GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           STABLE_VERSION: ${{ needs.prepare.outputs.stable_version }}
           RC_VERSION: ${{ needs.prepare.outputs.rc_version }}

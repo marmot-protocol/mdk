@@ -68,17 +68,6 @@ const OWED_COLUMNS: &str =
 const PARKED_COLUMNS: &str = "app_event_id, group_id_hex, sender_slot_hex, sealed, bundle, \
      blossom, received_at, fetch_due_at, fetch_attempts";
 
-fn owed_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OwedRow> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-    ))
-}
-
 type OwedRow = (String, String, i64, i64, Option<i64>, i64);
 
 fn owed_delivery(
@@ -105,20 +94,6 @@ type ParkedRow = (
     Option<i64>,
     i64,
 );
-
-fn parked_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ParkedRow> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-        row.get(6)?,
-        row.get(7)?,
-        row.get(8)?,
-    ))
-}
 
 fn parked_delivery(
     (
@@ -276,7 +251,7 @@ impl SqliteAppStorage {
             ))
             .storage()?;
         let row = stmt
-            .query_row(params![app_event_id], owed_row)
+            .query_row(params![app_event_id], |row| row.try_into())
             .optional()
             .storage()?;
         row.map(owed_delivery).transpose()
@@ -292,11 +267,32 @@ impl SqliteAppStorage {
             ))
             .storage()?;
         let rows = stmt
-            .query_map([], owed_row)
+            .query_map([], |row| row.try_into())
             .storage()?
             .collect::<Result<Vec<_>, _>>()
             .storage()?;
         rows.into_iter().map(owed_delivery).collect()
+    }
+
+    fn update_owed_delivery(
+        &self,
+        owed: &OwedHistoryDelivery,
+        at: u64,
+        sql: &str,
+    ) -> StorageResult<()> {
+        let group_id_hex = canonical_group_id_hex(&owed.group_id_hex);
+        self.lock()?
+            .execute_cached(
+                sql,
+                params![
+                    group_id_hex.as_ref(),
+                    owed.receiver_slot_hex,
+                    u64_to_i64(owed.revision)?,
+                    u64_to_i64(at)?
+                ],
+            )
+            .storage()?;
+        Ok(())
     }
 
     /// Send `owed` through Blossom from `now`, if it is still owed as it was
@@ -306,21 +302,13 @@ impl SqliteAppStorage {
         owed: &OwedHistoryDelivery,
         now: u64,
     ) -> StorageResult<()> {
-        let group_id_hex = canonical_group_id_hex(&owed.group_id_hex);
-        self.lock()?
-            .execute_cached(
-                "UPDATE history_deliveries_owed SET blossom_due_at = ?4
+        self.update_owed_delivery(
+            owed,
+            now,
+            "UPDATE history_deliveries_owed SET blossom_due_at = ?4
                  WHERE group_id_hex = ?1 AND receiver_slot_hex = ?2
                    AND revision = ?3 AND sent_at IS NULL AND blossom_due_at IS NULL",
-                params![
-                    group_id_hex.as_ref(),
-                    owed.receiver_slot_hex,
-                    u64_to_i64(owed.revision)?,
-                    u64_to_i64(now)?
-                ],
-            )
-            .storage()?;
-        Ok(())
+        )
     }
 
     /// The histories to send through Blossom whose upload is due at `now`,
@@ -338,7 +326,7 @@ impl SqliteAppStorage {
             ))
             .storage()?;
         let rows = stmt
-            .query_map(params![u64_to_i64(now)?], owed_row)
+            .query_map(params![u64_to_i64(now)?], |row| row.try_into())
             .storage()?
             .collect::<Result<Vec<_>, _>>()
             .storage()?;
@@ -352,22 +340,14 @@ impl SqliteAppStorage {
         owed: &OwedHistoryDelivery,
         until: u64,
     ) -> StorageResult<()> {
-        let group_id_hex = canonical_group_id_hex(&owed.group_id_hex);
-        self.lock()?
-            .execute_cached(
-                "UPDATE history_deliveries_owed
+        self.update_owed_delivery(
+            owed,
+            until,
+            "UPDATE history_deliveries_owed
                  SET blossom_due_at = ?4, blossom_attempts = blossom_attempts + 1
                  WHERE group_id_hex = ?1 AND receiver_slot_hex = ?2
                    AND revision = ?3 AND sent_at IS NULL AND blossom_due_at IS NOT NULL",
-                params![
-                    group_id_hex.as_ref(),
-                    owed.receiver_slot_hex,
-                    u64_to_i64(owed.revision)?,
-                    u64_to_i64(until)?
-                ],
-            )
-            .storage()?;
-        Ok(())
+        )
     }
 
     /// Mark `owed` sent at `now`, if it is still owed as it was read: a
@@ -378,21 +358,13 @@ impl SqliteAppStorage {
         owed: &OwedHistoryDelivery,
         now: u64,
     ) -> StorageResult<()> {
-        let group_id_hex = canonical_group_id_hex(&owed.group_id_hex);
-        self.lock()?
-            .execute_cached(
-                "UPDATE history_deliveries_owed SET sent_at = ?4
+        self.update_owed_delivery(
+            owed,
+            now,
+            "UPDATE history_deliveries_owed SET sent_at = ?4
                  WHERE group_id_hex = ?1 AND receiver_slot_hex = ?2
                    AND revision = ?3 AND sent_at IS NULL",
-                params![
-                    group_id_hex.as_ref(),
-                    owed.receiver_slot_hex,
-                    u64_to_i64(owed.revision)?,
-                    u64_to_i64(now)?
-                ],
-            )
-            .storage()?;
-        Ok(())
+        )
     }
 
     /// Forget `owed`, if it is still owed as it was read, once it can no
@@ -514,7 +486,7 @@ impl SqliteAppStorage {
             ))
             .storage()?;
         let rows = stmt
-            .query_map(params![group_id_hex.as_ref()], parked_row)
+            .query_map(params![group_id_hex.as_ref()], |row| row.try_into())
             .storage()?
             .collect::<Result<Vec<_>, _>>()
             .storage()?;
@@ -539,7 +511,7 @@ impl SqliteAppStorage {
         let rows = stmt
             .query_map(
                 params![u64_to_i64(now)?, i64::try_from(limit).unwrap_or(i64::MAX)],
-                parked_row,
+                |row| row.try_into(),
             )
             .storage()?
             .collect::<Result<Vec<_>, _>>()
@@ -631,6 +603,11 @@ mod tests {
     use crate::SqliteAccountStorage;
 
     const DAY: u64 = 24 * 60 * 60;
+
+    #[track_caller]
+    fn park(store: &SqliteAppStorage, delivery: ParkedHistoryDelivery) {
+        store.park_history_delivery(&delivery).unwrap();
+    }
 
     fn parked(id: &str, chat: &str, at: u64) -> ParkedHistoryDelivery {
         ParkedHistoryDelivery {
@@ -772,15 +749,9 @@ mod tests {
     #[test]
     fn a_parked_blossom_delivery_is_fetched_when_due_and_deferred_on_failure() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        store
-            .park_history_delivery(&parked("e1", "aa", 10))
-            .unwrap();
-        store
-            .park_history_delivery(&located("e2", "aa", 12))
-            .unwrap();
-        store
-            .park_history_delivery(&located("e3", "bb", 11))
-            .unwrap();
+        park(&store, parked("e1", "aa", 10));
+        park(&store, located("e2", "aa", 12));
+        park(&store, located("e3", "bb", 11));
         assert_eq!(
             store.parked_history_deliveries("aa").unwrap(),
             [parked("e1", "aa", 10), located("e2", "aa", 12)]
@@ -832,18 +803,12 @@ mod tests {
     #[test]
     fn a_parked_delivery_is_kept_once_per_event_and_found_by_its_chat() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        store
-            .park_history_delivery(&parked("e1", "aa", 10))
-            .unwrap();
+        park(&store, parked("e1", "aa", 10));
         let mut duplicate = parked("e1", "aa", 11);
         duplicate.bundle = ParkedBundle::Inline(vec![9]);
         store.park_history_delivery(&duplicate).unwrap();
-        store
-            .park_history_delivery(&parked("e2", "bb", 12))
-            .unwrap();
-        store
-            .park_history_delivery(&parked("e3", "aa", 13))
-            .unwrap();
+        park(&store, parked("e2", "bb", 12));
+        park(&store, parked("e3", "aa", 13));
 
         assert_eq!(store.parked_history_delivery_chats().unwrap(), ["aa", "bb"]);
         assert_eq!(
@@ -877,12 +842,8 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
         store.owe_history_delivery("aa", "s1", DAY).unwrap();
         store.owe_history_delivery("bb", "s1", 2 * DAY).unwrap();
-        store
-            .park_history_delivery(&parked("old", "aa", DAY))
-            .unwrap();
-        store
-            .park_history_delivery(&parked("kept", "aa", 2 * DAY))
-            .unwrap();
+        park(&store, parked("old", "aa", DAY));
+        park(&store, parked("kept", "aa", 2 * DAY));
         store
             .record_history_delivery_send("e1", "aa", "s1", DAY)
             .unwrap();
@@ -898,9 +859,7 @@ mod tests {
         );
 
         for index in 0..MAX_PARKED_HISTORY_DELIVERIES {
-            store
-                .park_history_delivery(&parked(&format!("e{index}"), "cc", 3 * DAY))
-                .unwrap();
+            park(&store, parked(&format!("e{index}"), "cc", 3 * DAY));
         }
         assert!(store.parked_history_deliveries("aa").unwrap().is_empty());
         assert_eq!(

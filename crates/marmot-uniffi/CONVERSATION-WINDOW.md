@@ -183,7 +183,9 @@ root pointer. Never pass `&snapshot->draft`: that inline field and its children 
 released by `marmot_conversation_window_snapshot_free`.
 
 Use `send_message_draft` with the prepared attachment references matching the
-selected descriptors. MDK clears only that revision on durable acceptance; never
+selected draft attachments in order, including `plaintext_sha256` (hosts that
+transcode before uploading must save the final upload bytes as a new draft
+revision before uploading). MDK clears only that revision on durable acceptance; never
 independently delete it when delivery finishes. Later edits and failed acceptance
 remain intact. The local attachment accessor distinguishes missing bytes from an
 empty attachment and refuses stale revisions.
@@ -210,8 +212,8 @@ encrypted-media blob limit, so no full-size buffer crosses the binding:
    `release_attachment_handoff`. `message_draft_attachment_if_revision` refuses
    file-backed attachments.
 4. Upload with `upload_message_draft_attachments`, then pass the references to
-   `send_message_draft` with the same revision. The references describe the
-   draft's attachments in order, so they match its descriptors; durable
+   `send_message_draft` with the same revision. The references match the
+   draft's attachments in order, including `plaintext_sha256`; durable
    acceptance clears the draft and releases its files.
 
 The draft owns its files across restarts. Clearing or deleting the draft releases

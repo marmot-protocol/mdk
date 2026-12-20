@@ -2,7 +2,6 @@
 //! Prepare and finish run under the account root lease. The owned batch can be
 //! sent after releasing that lease. One attempt contains original, complete JSONL lines.
 
-use crate::audit::{AUDIT_LOG_SCHEMA_VERSION, AuditEvent};
 use crate::v5::Record as V5Record;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1698,13 +1697,7 @@ fn valid_event(line: &[u8]) -> bool {
     let Some(body) = line.strip_suffix(b"\n") else {
         return false;
     };
-    if V5Record::from_json(body).is_ok() {
-        return true;
-    }
-    std::str::from_utf8(body)
-        .ok()
-        .and_then(|text| serde_json::from_str::<AuditEvent>(text).ok())
-        .is_some_and(|event| event.schema_version == AUDIT_LOG_SCHEMA_VERSION)
+    V5Record::from_json(body).is_ok()
 }
 
 fn checked_bodies(bytes: &[u8]) -> io::Result<Vec<Vec<u8>>> {
@@ -1729,8 +1722,26 @@ fn checked_bodies(bytes: &[u8]) -> io::Result<Vec<Vec<u8>>> {
 mod tests {
     use super::*;
     use crate::audit::{
-        AuditEventKind, AuditRecord, ForensicRecorder, JsonlRecorder, default_jsonl_path,
+        AuditEventKind, AuditRecord, ForensicRecorder, JsonlRecorder, default_v5_jsonl_path,
     };
+    use crate::v5::{BuildProfile, Platform, Producer};
+
+    const TEST_ENGINE_ID: &str = "0123456789abcdef0123456789abcdef";
+
+    fn open_test_recorder(path: &Path) -> JsonlRecorder {
+        JsonlRecorder::open_v5_with_account_ref(
+            path,
+            TEST_ENGINE_ID.into(),
+            None,
+            Producer {
+                mdk_revision: None,
+                build_profile: BuildProfile::Debug,
+                platform: Platform::Other,
+                host_build: None,
+            },
+        )
+        .unwrap()
+    }
     use tempfile::TempDir;
 
     #[derive(Default)]
@@ -1757,9 +1768,9 @@ mod tests {
 
     fn setup() -> (TempDir, PathBuf, PathBuf, JsonlRecorder) {
         let dir = TempDir::new().unwrap();
-        let active = default_jsonl_path(dir.path(), "engine-abc");
+        let active = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
         let state_dir = dir.path().join("delivery");
-        let recorder = JsonlRecorder::open(&active, "engine-abc".into()).unwrap();
+        let recorder = open_test_recorder(&active);
         (dir, active, state_dir, recorder)
     }
 
@@ -2302,23 +2313,57 @@ mod tests {
     #[test]
     fn version_one_cursor_near_the_size_cap_upgrades_and_resumes() {
         let (_dir, active, state_dir, recorder) = setup();
-        seal_segments(&recorder, &active, 1, 3400);
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        // The stalled device: most segments delivered, a backlog behind them.
-        let backlog = worker.state.journals.len() - 10;
-        for journal in &mut worker.state.journals[..backlog] {
-            journal.acknowledged = journal.observed_len;
+        // Size the v1 cursor to this host's actual serialized row width:
+        // Windows NTFS volume serials and 64-bit file indexes have more
+        // decimal digits than typical Unix dev/ino values, so a fixed segment
+        // count can cross MAX_STATE_BYTES on Windows (#4635).
+        let encode_legacy = |state: &State| {
+            let mut legacy = serde_json::to_value(state).unwrap();
+            legacy["version"] = 1.into();
+            legacy.as_object_mut().unwrap().remove("source");
+            for journal in legacy["journals"].as_array_mut().unwrap() {
+                journal.as_object_mut().unwrap().remove("change_time");
+            }
+            serde_json::to_vec(&legacy).unwrap()
+        };
+        let calibration = 10u32;
+        seal_segments(&recorder, &active, 1, calibration);
+        let sample = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
+        let row_bytes = encode_legacy(&sample.state).len() / sample.state.journals.len();
+        drop(sample);
+        // Target 15/16 of the cap (comfortably above 7/8 and strictly <= cap),
+        // padding 4 bytes per row for 4-digit generation/index growth.
+        let target_total = ((MAX_STATE_BYTES as usize * 15 / 16) / (row_bytes + 4)) as u32;
+        let mut sealed = calibration;
+        if target_total > sealed {
+            seal_segments(&recorder, &active, sealed + 1, target_total - sealed);
+            sealed = target_total;
         }
-        let mut legacy = serde_json::to_value(&worker.state).unwrap();
-        legacy["version"] = 1.into();
-        legacy.as_object_mut().unwrap().remove("source");
-        for journal in legacy["journals"].as_array_mut().unwrap() {
-            journal.as_object_mut().unwrap().remove("change_time");
+        loop {
+            // Re-discover from scratch so `active` stays the final journal
+            // behind all sealed segments, matching a fresh stalled device.
+            fs::remove_file(state_dir.join("local-delivery.json")).unwrap();
+            let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
+            // The stalled device: most segments delivered, a backlog behind them.
+            let backlog = worker.state.journals.len() - 10;
+            for journal in &mut worker.state.journals[..backlog] {
+                journal.acknowledged = journal.observed_len;
+            }
+            let legacy = encode_legacy(&worker.state);
+            if legacy.len() as u64 > MAX_STATE_BYTES * 7 / 8 {
+                assert!(
+                    legacy.len() as u64 <= MAX_STATE_BYTES,
+                    "v1 cursor must fit within MAX_STATE_BYTES ({} > {MAX_STATE_BYTES})",
+                    legacy.len()
+                );
+                drop(worker);
+                fs::write(state_dir.join("local-delivery.json"), legacy).unwrap();
+                break;
+            }
+            drop(worker);
+            seal_segments(&recorder, &active, sealed + 1, 50);
+            sealed += 50;
         }
-        let legacy = serde_json::to_vec(&legacy).unwrap();
-        assert!(legacy.len() as u64 > MAX_STATE_BYTES * 7 / 8);
-        drop(worker);
-        fs::write(state_dir.join("local-delivery.json"), legacy).unwrap();
         record(&recorder, "after-upgrade");
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
         let mut sink = FakeReceiver::default();
@@ -2683,7 +2728,7 @@ mod tests {
         let mut legacy = serde_json::to_value(&worker.state).unwrap();
         legacy["version"] = 1.into();
         legacy.as_object_mut().unwrap().remove("source");
-        legacy["gaps"] = (0..9000u64)
+        legacy["gaps"] = (0..7000u64)
             .map(|index| {
                 serde_json::json!({
                     "generation": 1,
@@ -2702,7 +2747,7 @@ mod tests {
         .unwrap();
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
         assert_eq!(worker.gaps().len(), MAX_GAPS);
-        assert_eq!(worker.state.dropped_gaps, 9000 - MAX_GAPS as u64);
+        assert_eq!(worker.state.dropped_gaps, 7000 - MAX_GAPS as u64);
         record(&recorder, "two");
         drain(&mut worker, &mut FakeReceiver::default());
         assert!(state_len(&state_dir) < 64 * 1024);
@@ -2910,7 +2955,7 @@ mod tests {
                 .run_once_with_after_discover(&mut sink, || {
                     drop(recorder);
                     fs::rename(&active, &segment).unwrap();
-                    let next = JsonlRecorder::open(&active, "engine-abc".into()).unwrap();
+                    let next = open_test_recorder(&active);
                     record(&next, "after_roll");
                 })
                 .unwrap(),
@@ -2935,7 +2980,7 @@ mod tests {
             let stem = active.file_stem().unwrap().to_str().unwrap();
             let segment = active.with_file_name(format!("{stem}-seg000001.jsonl"));
             fs::rename(&active, &segment).unwrap();
-            let next = JsonlRecorder::open(&active, "engine-abc".into()).unwrap();
+            let next = open_test_recorder(&active);
             record(&next, "live_active");
             let mut sink = FakeReceiver::default();
             assert_eq!(
@@ -3099,7 +3144,9 @@ mod tests {
             let bytes = fs::read(path).unwrap();
             let line = bytes.split(|byte| *byte == b'\n').next().unwrap();
             serde_json::from_slice::<serde_json::Value>(line).unwrap()["wall_time_ms"]
-                .as_u64()
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
                 .unwrap()
         }
         let (_dir, active, state_dir, recorder) = setup();
@@ -3108,7 +3155,7 @@ mod tests {
         let sealed = active.with_file_name(format!("{stem}-seg000001.jsonl"));
         drop(recorder);
         fs::rename(&active, &sealed).unwrap();
-        let recorder = JsonlRecorder::open(&active, "engine-abc".into()).unwrap();
+        let recorder = open_test_recorder(&active);
         record(&recorder, "active");
         let sealed_len = fs::metadata(&sealed).unwrap().len();
         let active_len = fs::metadata(&active).unwrap().len();
@@ -3143,7 +3190,7 @@ mod tests {
         drop(recorder);
         let lost = active.with_file_name(format!("{stem}-seg000002.jsonl"));
         fs::rename(&active, &lost).unwrap();
-        let _recorder = JsonlRecorder::open(&active, "engine-abc".into()).unwrap();
+        let _recorder = open_test_recorder(&active);
         fs::remove_file(&lost).unwrap();
         assert_eq!(
             worker.prepare_once().unwrap(),
@@ -3169,12 +3216,12 @@ mod tests {
         for index in 0..1000 {
             let sealed = dir
                 .path()
-                .join(format!("audit-engine-abc-v4-seg{index:06}.jsonl"));
+                .join(format!("audit-{TEST_ENGINE_ID}-v5-seg{index:06}.jsonl"));
             // The recorder is not used while the test simulates its atomic
             // daily rename. Reopen restores the actual writer for each turn.
             drop(recorder);
             fs::rename(&active, &sealed).unwrap();
-            let next = JsonlRecorder::open(&active, "engine-abc".into()).unwrap();
+            let next = open_test_recorder(&active);
             drain(&mut worker, &mut sink);
             let batches_before = sink.batches.len();
             fs::remove_file(&sealed).unwrap();
@@ -3250,7 +3297,7 @@ mod tests {
             // The delivery status reports the loss, not a backlog it still owes.
             let backlog = worker.backlog();
             assert_eq!((backlog.gaps, backlog.undelivered_bytes), (1, 0));
-            let recorder = JsonlRecorder::open(&active, "engine-abc".into()).unwrap();
+            let recorder = open_test_recorder(&active);
             record(&recorder, "after-expiry");
             let before = sink.batches.len();
             drain(&mut worker, &mut sink);
@@ -3295,7 +3342,9 @@ mod tests {
         let adopted = seal_segments(&recorder, &active, 3, 1).remove(0);
         worker.discover().unwrap();
         let unadopted = seal_segments(&recorder, &active, 4, 1).remove(0);
-        let other = dir.path().join("audit-engine-old-v4-seg000001.jsonl");
+        let other = dir
+            .path()
+            .join("audit-fedcba9876543210fedcba9876543210-v5-seg000001.jsonl");
         fs::write(&other, b"previous identity").unwrap();
 
         let view = DeliveryCursorView::load(&state_dir).unwrap();
@@ -3547,7 +3596,7 @@ mod tests {
                 .unwrap()
         );
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let recorder = JsonlRecorder::open(&active, "engine-abc".into()).unwrap();
+        let recorder = open_test_recorder(&active);
         record(&recorder, "after-split");
         let before = sink.batches.len();
         drain(&mut worker, &mut sink);
@@ -3632,9 +3681,11 @@ mod tests {
         let mut sink = FakeReceiver::default();
         drain(&mut worker, &mut sink);
         drop(recorder);
-        let sealed = dir.path().join("audit-engine-abc-v4-seg000003.jsonl");
+        let sealed = dir
+            .path()
+            .join(format!("audit-{TEST_ENGINE_ID}-v5-seg000003.jsonl"));
         fs::rename(&active, &sealed).unwrap();
-        let _new = JsonlRecorder::open(&active, "engine-abc".into()).unwrap();
+        let _new = open_test_recorder(&active);
         assert!(
             crate::NoopRecorder
                 .expire_file_before(&sealed, u64::MAX, &mut |p| retention::expire_closed_source(

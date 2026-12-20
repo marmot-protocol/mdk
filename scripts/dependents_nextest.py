@@ -54,6 +54,9 @@ def changed_packages(files: list[str], dirs: dict[str, Path]) -> set[str]:
             return set(dirs)
         if file.endswith(".md") and file not in EXECUTABLE_MARKDOWN and not file.startswith(EXECUTABLE_MARKDOWN_PREFIXES):
             continue
+        # Cargo metadata cannot see the host tool invoked by marmot-c/build.rs.
+        if file in ("scripts/check_c_binding_parity.py", "scripts/c_record_parity.py"):
+            file = "crates/marmot-c"
         path = Path(file)
         owners = [name for name, d in dirs.items() if d != Path(".") and d in (path, *path.parents)]
         if owners:
@@ -79,6 +82,8 @@ def nextest_commands(files: list[str], metadata: dict, features: list[str]) -> l
     for name, its_deps in deps.items():
         for dep in its_deps:
             rdeps[dep].add(name)
+    if "marmot-c-bindgen" in rdeps and "marmot-c" in rdeps:
+        rdeps["marmot-c-bindgen"].add("marmot-c")
     selected = sorted(closure(changed_packages(files, dirs), rdeps) - EXCLUDED_PACKAGES)
     if not selected:
         return []

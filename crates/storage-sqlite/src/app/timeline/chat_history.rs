@@ -1010,6 +1010,15 @@ mod tests {
         }
     }
 
+    fn keys(s: &SqliteAppStorage, event: &StoredAppEvent) -> Vec<ImportedFileKey> {
+        s.imported_media_file_keys(GROUP, &event.message_id_hex)
+            .unwrap()
+    }
+
+    fn message(s: &SqliteAppStorage, event: &StoredAppEvent) -> Option<TimelineMessageRecord> {
+        s.timeline_message(GROUP, &event.message_id_hex).unwrap()
+    }
+
     fn file_key(ciphertext: u8, key: u8) -> ImportedFileKey {
         ImportedFileKey {
             ciphertext_sha256: hex::encode([ciphertext; 32]),
@@ -1043,21 +1052,13 @@ mod tests {
         assert!(
             matches!(error, StorageError::Backend(ref text) if text.contains("backup_atomic_abort"))
         );
-        assert!(
-            s.timeline_message(GROUP, &event.message_id_hex)
-                .unwrap()
-                .is_none()
-        );
+        assert!(message(&s, &event).is_none());
         assert_eq!(
             s.app_event_import_provenance(GROUP, &event.message_id_hex)
                 .unwrap(),
             None
         );
-        assert!(
-            s.imported_media_file_keys(GROUP, &event.message_id_hex)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(keys(&s, &event).is_empty());
         s.lock()
             .unwrap()
             .execute_batch("DROP TRIGGER abort_backup_key")
@@ -1084,10 +1085,7 @@ mod tests {
             s.latest_history_imports().unwrap().is_empty(),
             "no invented sibling source"
         );
-        let row = s
-            .timeline_message(GROUP, &event.message_id_hex)
-            .unwrap()
-            .unwrap();
+        let row = message(&s, &event).unwrap();
         assert_eq!(row.plaintext, "restored");
         assert_eq!(row.imported_from, None);
         assert_eq!(row.history_import_provenance, Some(source.clone()));
@@ -1117,11 +1115,7 @@ mod tests {
             Some(source)
         );
         assert_eq!(row.source_message_id_hex, None);
-        assert_eq!(
-            s.imported_media_file_keys(GROUP, &event.message_id_hex)
-                .unwrap(),
-            vec![file_key(0xbb, 2)]
-        );
+        assert_eq!(keys(&s, &event), vec![file_key(0xbb, 2)]);
     }
 
     // mdk#2628 4.2a: a key is stored only with a row the import adds, and it
@@ -1144,16 +1138,8 @@ mod tests {
         )
         .unwrap();
 
-        assert!(
-            s.imported_media_file_keys(GROUP, &held.message_id_hex)
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            s.imported_media_file_keys(GROUP, &new.message_id_hex)
-                .unwrap(),
-            vec![file_key(0xbb, 2)]
-        );
+        assert!(keys(&s, &held).is_empty());
+        assert_eq!(keys(&s, &new), vec![file_key(0xbb, 2)]);
         assert_eq!(
             s.imported_media_file_key(GROUP, &new.message_id_hex, &hex::encode([0xbb; 32]))
                 .unwrap()
@@ -1200,11 +1186,7 @@ mod tests {
             .unwrap();
         drop(conn);
         assert_eq!(removed, vec![vec![0; 32]]);
-        assert!(
-            s.imported_media_file_keys(GROUP, &new.message_id_hex)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(keys(&s, &new).is_empty());
     }
 
     fn attachment_slots(s: &SqliteAppStorage) -> Vec<(String, String)> {
@@ -1294,21 +1276,9 @@ mod tests {
             NOW,
         )
         .unwrap();
-        assert_eq!(
-            s.imported_media_file_keys(GROUP, &first.message_id_hex)
-                .unwrap(),
-            vec![file_key(0xaa, 1)]
-        );
-        assert_eq!(
-            s.imported_media_file_keys(GROUP, &same.message_id_hex)
-                .unwrap(),
-            vec![file_key(0xaa, 1)]
-        );
-        assert!(
-            s.imported_media_file_keys(GROUP, &other.message_id_hex)
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(keys(&s, &first), vec![file_key(0xaa, 1)]);
+        assert_eq!(keys(&s, &same), vec![file_key(0xaa, 1)]);
+        assert!(keys(&s, &other).is_empty());
     }
 
     // mdk#2628 4.2a: an import skips a row this device holds, a repeat within
@@ -1364,10 +1334,7 @@ mod tests {
             )]
         );
 
-        let kept = s
-            .timeline_message(GROUP, &held.message_id_hex)
-            .unwrap()
-            .unwrap();
+        let kept = message(&s, &held).unwrap();
         assert_eq!(kept.plaintext, "live");
         assert_eq!(kept.source_message_id_hex, held.source_message_id_hex);
         assert_eq!(
@@ -1376,10 +1343,7 @@ mod tests {
             None
         );
 
-        let added = s
-            .timeline_message(GROUP, &old.message_id_hex)
-            .unwrap()
-            .unwrap();
+        let added = message(&s, &old).unwrap();
         assert_eq!(added.plaintext, "imported");
         assert_eq!(added.direction, "received");
         assert_eq!(added.source_message_id_hex, None);
@@ -1390,11 +1354,7 @@ mod tests {
                 .unwrap(),
             Some(source)
         );
-        assert!(
-            s.timeline_message(GROUP, &expired.message_id_hex)
-                .unwrap()
-                .is_none()
-        );
+        assert!(message(&s, &expired).is_none());
     }
     // mdk#2628 4.2d: an imported row names its source by the name last given
     // for it on this connection, and a live row names none. Each chat's

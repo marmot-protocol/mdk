@@ -290,7 +290,16 @@ async fn observations_keep_pending_invites_until_an_explicit_tick() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retained_relay_control_resolves_immediate_app_publication_action_ids() {
     let clients = vec!["alice".to_owned(), "bob".to_owned()];
+    let bob = vec!["bob".to_owned()];
+    let selector = |action_id: &str| ScenarioMessageSelectorV2 {
+        action_id: Some(action_id.into()),
+        ..ScenarioMessageSelectorV2::default()
+    };
+
     let mut subject = AppRuntimeHarness::new(&clients).await.unwrap();
+    // Keep bob offline while alice creates the group so hiding "create"
+    // demonstrably withholds the Welcome until it is restored.
+    subject.set_online("bob", false).await.unwrap();
     subject.select_scenario_group("main", true).unwrap();
     subject
         .create_group(cgka_conformance_simulator::SubjectCreateGroup {
@@ -304,7 +313,34 @@ async fn retained_relay_control_resolves_immediate_app_publication_action_ids() 
         })
         .await
         .unwrap();
-    subject.tick(&clients).await.unwrap();
+    subject.set_online("alice", false).await.unwrap();
+
+    subject
+        .set_relay_event_visibility("relay:shared", &selector("create"), &clients, false)
+        .unwrap();
+    subject.set_online("bob", true).await.unwrap();
+    subject.repair_full_history(&bob).await.unwrap();
+    subject.tick(&bob).await.unwrap();
+    let hidden_create = subject
+        .observations(&bob)
+        .await
+        .expect_err("bob must not join while the create Welcome is hidden");
+    assert_eq!(hidden_create.code, "unknown_group");
+
+    subject.set_online("bob", false).await.unwrap();
+    subject
+        .set_relay_event_visibility("relay:shared", &selector("create"), &clients, true)
+        .unwrap();
+    subject.set_online("bob", true).await.unwrap();
+    subject.repair_full_history(&bob).await.unwrap();
+    subject.tick(&bob).await.unwrap();
+    let joined = subject.observations(&bob).await.unwrap();
+    assert_eq!(joined[0].protocol.group_name, "relay action ids");
+
+    // Publish rename + application while bob is offline, then hide both and
+    // restore them one by one to prove each action_id addresses its own event.
+    subject.set_online("bob", false).await.unwrap();
+    subject.set_online("alice", true).await.unwrap();
     subject
         .update_group_data(cgka_conformance_simulator::SubjectUpdateGroupData {
             action_id: "rename",
@@ -323,21 +359,48 @@ async fn retained_relay_control_resolves_immediate_app_publication_action_ids() 
         })
         .await
         .unwrap();
-
     subject.set_online("alice", false).await.unwrap();
-    subject.set_online("bob", false).await.unwrap();
-    for action_id in ["create", "rename", "send"] {
-        let selector = ScenarioMessageSelectorV2 {
-            action_id: Some(action_id.into()),
-            ..ScenarioMessageSelectorV2::default()
-        };
+
+    for action_id in ["rename", "send"] {
         subject
-            .set_relay_event_visibility("relay:shared", &selector, &clients, false)
+            .set_relay_event_visibility("relay:shared", &selector(action_id), &clients, false)
             .unwrap_or_else(|error| panic!("{action_id}: {error}"));
-        subject
-            .set_relay_event_visibility("relay:shared", &selector, &clients, true)
-            .unwrap();
     }
+    subject.set_online("bob", true).await.unwrap();
+    subject.repair_full_history(&bob).await.unwrap();
+    let both_hidden = subject.observations(&bob).await.unwrap();
+    assert_eq!(both_hidden[0].protocol.group_name, "relay action ids");
+    assert!(both_hidden[0].application.visible_plaintexts.is_empty());
+
+    subject.set_online("bob", false).await.unwrap();
+    subject
+        .set_relay_event_visibility("relay:shared", &selector("rename"), &clients, true)
+        .unwrap();
+    subject.set_online("bob", true).await.unwrap();
+    subject.repair_full_history(&bob).await.unwrap();
+    let rename_restored = subject.observations(&bob).await.unwrap();
+    assert_eq!(rename_restored[0].protocol.group_name, "renamed");
+    assert!(rename_restored[0].application.visible_plaintexts.is_empty());
+
+    subject.set_online("bob", false).await.unwrap();
+    subject
+        .set_relay_event_visibility("relay:shared", &selector("send"), &clients, true)
+        .unwrap();
+    subject.set_online("bob", true).await.unwrap();
+    subject.repair_full_history(&bob).await.unwrap();
+    let all_restored = subject.observations(&bob).await.unwrap();
+    assert_eq!(all_restored[0].protocol.group_name, "renamed");
+    assert_eq!(
+        all_restored[0].application.visible_plaintexts,
+        ["action-addressed application"]
+    );
+
+    subject.set_online("bob", false).await.unwrap();
+    let unknown = subject
+        .set_relay_event_visibility("relay:shared", &selector("unknown-action"), &clients, false)
+        .expect_err("unknown action id must fail closed");
+    assert_eq!(unknown.code, "relay_event_not_found");
+
     subject.shutdown().await.expect("app shutdown");
 }
 
@@ -829,4 +892,53 @@ async fn pq_external_ratchet_tree_welcome_uses_loopback_blossom_and_recovers_fro
     }
 
     subject.shutdown().await.expect("harness shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subject_set_client_online_settles_startup_catch_up() {
+    use cgka_conformance_simulator::ConvergenceSubject;
+
+    let clients = vec!["alice".to_owned()];
+    let mut subject = AppRuntimeHarness::new(&clients).await.unwrap();
+    subject.select_scenario_group("main", true).unwrap();
+    subject
+        .create_group(cgka_conformance_simulator::SubjectCreateGroup {
+            action_id: "create",
+            creator: "alice",
+            name: "catch-up-settle",
+            invitees: &[],
+            required_features: &[],
+            initial_admins: &["alice".into()],
+            pending: "create",
+        })
+        .await
+        .unwrap();
+    async fn catch_up_attempts(subject: &mut AppRuntimeHarness, clients: &[String]) -> u64 {
+        subject.observations(clients).await.unwrap()[0]
+            .local
+            .catch_up_attempts
+    }
+    assert_eq!(catch_up_attempts(&mut subject, &clients).await, 0);
+
+    // Direct `set_online` and `ConvergenceSubject::restart` keep cold-reopen
+    // semantics (local readiness without waiting on startup catch-up).
+    subject.set_online("alice", false).await.unwrap();
+    subject.set_online("alice", true).await.unwrap();
+    assert_eq!(catch_up_attempts(&mut subject, &clients).await, 0);
+    ConvergenceSubject::restart(&mut subject, "alice").unwrap();
+    assert_eq!(catch_up_attempts(&mut subject, &clients).await, 0);
+
+    // Scenario-level `ReconnectClient` (`set_client_online(..., true)`)
+    // settles startup catch-up before returning; going offline does not.
+    ConvergenceSubject::set_client_online(&mut subject, "alice", false).unwrap();
+    assert_eq!(catch_up_attempts(&mut subject, &clients).await, 0);
+    ConvergenceSubject::set_client_online(&mut subject, "alice", true).unwrap();
+    assert_eq!(catch_up_attempts(&mut subject, &clients).await, 1);
+
+    // `ReconnectClient` on an already-online participant reopens a fresh
+    // runtime and settles that runtime's startup catch-up too.
+    ConvergenceSubject::set_client_online(&mut subject, "alice", true).unwrap();
+    assert_eq!(catch_up_attempts(&mut subject, &clients).await, 2);
+
+    subject.shutdown().await.unwrap();
 }

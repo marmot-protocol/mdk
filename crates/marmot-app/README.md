@@ -303,8 +303,7 @@ are cached:
 connected account**, including un-promoted profiles from previous searches, without relay access or group membership
 reads. A profile learned during a search under one account is intentionally searchable under another. Private
 labels/nicknames do not participate. `is_followed_by_searcher` is relative only to the selected account; another
-account's follows never confer that label. The older `search_user_directory` remains the explicit offline graph-radius
-query.
+account's follows never confer that label.
 
 **Streaming search.** `search_users` emits a `CachedResultsFound` batch, then streams Vertex (Open Ranking) profile
 discovery independently of the bounded follow-graph traversal. The runtime resolves group co-members on the graph path,
@@ -550,8 +549,7 @@ when reconciling those changes. The existing `messages_with_query` limit selects
   retained read state, and the selected draft in one initial/live handle. It opens at first unread or latest, follows
   new arrivals in latest mode, preserves explicit/history anchors, and serializes paging with refreshes. Capture
   failures keep timed retries; account teardown and subscription drop close the handle. It never marks read or loads
-  attachment bytes. UniFFI and C expose the same handle. See the
-  [live conversation contract](../../docs/marmot-architecture/further-context/conversation-live-window-plan.md).
+  attachment bytes. UniFFI and C expose the same handle.
 
 `MarmotAppRuntime::submit_media_attachments` admits previously uploaded references
 with an optional `reply_to_message_id` before its client-token argument. A target

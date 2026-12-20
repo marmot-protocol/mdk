@@ -81,6 +81,74 @@ impl QueryPolicy for HeldSweeps {
     }
 }
 
+async fn single_relay_fixture() -> Fixture {
+    crate::client::history_recovery::recovery_coverage::scenario_tests::fixture_on(
+        vec!["wss://a.example".into()],
+        None,
+        Some(Duration::from_secs(120)),
+    )
+    .await
+}
+
+async fn held_routes(
+    fixture: &Fixture,
+) -> std::collections::BTreeSet<TransportReconciliationRoute> {
+    fixture.client.recovery_runner_live_counts().await.held
+}
+
+async fn empty_group(client: &mut AppClient, name: &str) -> cgka_traits::GroupId {
+    client
+        .create_group(name, &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members")
+}
+
+async fn published_bob(url: &str) -> (tempfile::TempDir, String, crate::MarmotApp) {
+    let dir = tempfile::tempdir().unwrap();
+    let bob = crate::AccountHome::open(dir.path())
+        .create_account("bob")
+        .unwrap();
+    let app = process_app(dir.path(), url);
+    let mut client = app.client("bob").await.unwrap();
+    client.publish_key_package().await.unwrap();
+    client.sync().await.unwrap();
+    drop(client);
+    app.inner.relay_plane.shutdown().await;
+    (dir, bob.account_id_hex, app)
+}
+
+async fn invite_bob(
+    alice: &mut AppClient,
+    name: &str,
+    bob: &str,
+    url: &str,
+) -> cgka_traits::GroupId {
+    alice
+        .create_group_with_options(
+            name,
+            &[bob],
+            crate::AppCreateGroupOptions {
+                relays: Some(vec![url.to_owned()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members")
+}
+
+fn group_route(client: &AppClient, group: &cgka_traits::GroupId) -> TransportReconciliationRoute {
+    client
+        .recovery_runner_routes()
+        .into_iter()
+        .find(|route| route.group_id.as_deref() == Some(group.as_slice()))
+        .unwrap()
+        .route
+}
+
 fn group_routes(client: &AppClient) -> Vec<TransportReconciliationRoute> {
     client
         .recovery_runner_routes()
@@ -339,6 +407,135 @@ async fn a_debt_turn_parks_a_capture_older_than_the_retention_window() {
     only_the_aged_capture_parked(&fixture, &route, aged);
 }
 
+async fn saturated_capture() -> (Fixture, UnitKey, storage_sqlite::RecoveryCoverageRange, u64) {
+    let mut fixture = single_relay_fixture().await;
+    let ledger = fixture.storage.app_storage();
+    let route = group_routes(&fixture.client).pop().unwrap();
+    let relay = transport_nostr::canonical_relay("wss://a.example");
+    // Settle initial route/copy housekeeping once before measuring the
+    // unit's actual first owed second so the subsequent `debt_turn` does
+    // not widen `goal_since` earlier than `saturated_second`.
+    let _ = debt_turn_fences(&mut fixture.client).await;
+    let now = unix_now_seconds();
+    ledger
+        .widen_recovery_coverage_goals(
+            std::slice::from_ref(&route),
+            now - 3600,
+            storage_sqlite::CopyFloorReason::Clamp,
+        )
+        .unwrap();
+    let first_owed = ledger
+        .recovery_unit_debt(&route, &relay, now)
+        .unwrap()
+        .first()
+        .expect("route has uncovered debt")
+        .since_seconds;
+    let owed = storage_sqlite::RecoveryCoverageRange {
+        since_seconds: first_owed,
+        until_seconds: now - 60,
+    };
+    ledger
+        .set_recovery_unit_fences(&route, &relay, &[owed])
+        .unwrap();
+    let old_caps = storage_sqlite::RecoveryRelayCaps {
+        max_limit: Some(100),
+        negentropy: false,
+    };
+    ledger
+        .record_recovery_relay_caps(&relay, Some(old_caps), now)
+        .unwrap();
+    let policy = RecoveryRunnerPolicy::default();
+    ledger
+        .begin_recovery_unit_attempt(&route, &relay, Some(old_caps), now)
+        .unwrap();
+    ledger
+        .settle_recovery_unit_saturated(
+            &route,
+            &relay,
+            storage_sqlite::RecoveryUnitOutcome::NoProgress,
+            Some(owed.since_seconds),
+            &policy.unit,
+            now,
+        )
+        .unwrap();
+    (fixture, UnitKey { route, relay }, owed, now)
+}
+
+fn saturated_candidate(
+    key: UnitKey,
+    owed: storage_sqlite::RecoveryCoverageRange,
+    now: u64,
+) -> super::super::select::Candidate {
+    super::super::select::Candidate {
+        key,
+        group_id: None,
+        best_effort: false,
+        fetch_until: Some(now),
+        owed_seconds: owed.until_seconds - owed.since_seconds + 1,
+        position: owed.since_seconds,
+        first_until: owed.until_seconds,
+        last_served_at: None,
+        due_at: 0,
+        route_demoted: false,
+        route_due_at: 0,
+        relay_unreachable_streak: 0,
+        relay_cooldown: None,
+        relay_observed_cap: None,
+        blocked: false,
+        recheck: false,
+    }
+}
+
+async fn begin_with_limit(
+    host: &Arc<AccountRunnerHost>,
+    turns: &mut tokio::sync::mpsc::Receiver<RunnerTurn>,
+    client: &mut AppClient,
+    candidate: super::super::select::Candidate,
+    limit: u32,
+) {
+    let host = host.clone();
+    let caps = transport_nostr_adapter::sweep::RelayCaps {
+        max_limit: Some(limit),
+        negentropy: false,
+    };
+    let policy = RecoveryRunnerPolicy::default();
+    let begun = tokio::spawn(async move {
+        host.begin_turn(move |turn, admission| {
+            super::super::select::begin_batch(
+                turn,
+                admission,
+                &candidate,
+                &[],
+                Some(caps),
+                false,
+                &policy,
+                None,
+            )
+        })
+        .await
+        .expect("begin_turn was served")
+        .expect("begin_batch succeeded")
+    });
+    turns.recv().await.unwrap().serve(client).await;
+    let _ = begun.await.unwrap();
+}
+
+async fn serve_debt_turn(
+    host: &Arc<AccountRunnerHost>,
+    turns: &mut tokio::sync::mpsc::Receiver<RunnerTurn>,
+    client: &mut AppClient,
+) {
+    let host = host.clone();
+    let seeded = tokio::spawn(async move {
+        host.debt_turn(|_, _| Ok(()))
+            .await
+            .expect("debt_turn served")
+            .expect("debt_turn ok");
+    });
+    turns.recv().await.unwrap().serve(client).await;
+    seeded.await.unwrap();
+}
+
 /// Per-lane `begin_turn` skips account-level housekeeping (such as retention
 /// pruning) while still refreshing live-frame fences after a successful turn so
 /// NIP-11 caps changes that rearm broken units OR clear `saturated_second` on
@@ -377,12 +574,7 @@ async fn a_begin_turn_skips_housekeeping_while_refreshing_live_fences() {
             "begin_turn must not run retention pruning housekeeping"
         );
         assert!(
-            fixture
-                .client
-                .recovery_runner_live_counts()
-                .await
-                .held
-                .contains(&route),
+            held_routes(&fixture).await.contains(&route),
             "begin_turn must still push live fences for active persisted debt"
         );
 
@@ -392,12 +584,7 @@ async fn a_begin_turn_skips_housekeeping_while_refreshing_live_fences() {
         );
         only_the_aged_capture_parked(&fixture, &route, aged);
         assert!(
-            fixture
-                .client
-                .recovery_runner_live_counts()
-                .await
-                .held
-                .is_empty(),
+            held_routes(&fixture).await.is_empty(),
             "debt_turn must clear live fences after housekeeping prunes the aged capture"
         );
     }
@@ -407,63 +594,10 @@ async fn a_begin_turn_skips_housekeeping_while_refreshing_live_fences() {
     // `saturated_second` puts the unit back on the group's frontier and
     // `begin_turn` must immediately re-arm the live fence.
     {
-        use crate::client::history_recovery::recovery_coverage::scenario_tests::fixture_on;
-        let mut fixture = fixture_on(
-            vec!["wss://a.example".into()],
-            None,
-            Some(Duration::from_secs(120)),
-        )
-        .await;
+        let (mut fixture, key, owed, now) = saturated_capture().await;
         let ledger = fixture.storage.app_storage();
-        let route = group_routes(&fixture.client).pop().unwrap();
-        let relay = transport_nostr::canonical_relay("wss://a.example");
-        // Settle initial route/copy housekeeping once before measuring the
-        // unit's actual first owed second so the subsequent `debt_turn` does
-        // not widen `goal_since` earlier than `saturated_second`.
-        let _ = debt_turn_fences(&mut fixture.client).await;
-        let now = unix_now_seconds();
-        ledger
-            .widen_recovery_coverage_goals(
-                std::slice::from_ref(&route),
-                now - 3600,
-                storage_sqlite::CopyFloorReason::Clamp,
-            )
-            .unwrap();
-        let first_owed = ledger
-            .recovery_unit_debt(&route, &relay, now)
-            .unwrap()
-            .first()
-            .expect("route has uncovered debt")
-            .since_seconds;
-        let owed = storage_sqlite::RecoveryCoverageRange {
-            since_seconds: first_owed,
-            until_seconds: now - 60,
-        };
-        ledger
-            .set_recovery_unit_fences(&route, &relay, &[owed])
-            .unwrap();
-        let old_caps = storage_sqlite::RecoveryRelayCaps {
-            max_limit: Some(100),
-            negentropy: false,
-        };
-        ledger
-            .record_recovery_relay_caps(&relay, Some(old_caps), now)
-            .unwrap();
-        let policy = RecoveryRunnerPolicy::default();
-        ledger
-            .begin_recovery_unit_attempt(&route, &relay, Some(old_caps), now)
-            .unwrap();
-        ledger
-            .settle_recovery_unit_saturated(
-                &route,
-                &relay,
-                storage_sqlite::RecoveryUnitOutcome::NoProgress,
-                Some(owed.since_seconds),
-                &policy.unit,
-                now,
-            )
-            .unwrap();
-        let before = ledger.recovery_unit(&route, &relay).unwrap().unwrap();
+        let UnitKey { route, relay } = &key;
+        let before = ledger.recovery_unit(route, relay).unwrap().unwrap();
         assert_eq!(before.state, storage_sqlite::RecoveryUnitState::Active);
         assert_eq!(before.saturated_second, Some(owed.since_seconds));
 
@@ -473,12 +607,7 @@ async fn a_begin_turn_skips_housekeeping_while_refreshing_live_fences() {
             Vec::<u64>::new()
         );
         assert!(
-            fixture
-                .client
-                .recovery_runner_live_counts()
-                .await
-                .held
-                .is_empty(),
+            held_routes(&fixture).await.is_empty(),
             "saturated unit must release its live fence before caps change"
         );
 
@@ -487,64 +616,22 @@ async fn a_begin_turn_skips_housekeeping_while_refreshing_live_fences() {
         let AccountRunner {
             runner, mut turns, ..
         } = fixture.client.build_recovery_runner().await;
-        let host = runner.host.clone();
-        let candidate = super::super::select::Candidate {
-            key: super::super::UnitKey {
-                route: route.clone(),
-                relay: relay.clone(),
-            },
-            group_id: None,
-            best_effort: false,
-            fetch_until: Some(now),
-            owed_seconds: owed.until_seconds - owed.since_seconds + 1,
-            position: owed.since_seconds,
-            first_until: owed.until_seconds,
-            last_served_at: None,
-            due_at: 0,
-            route_demoted: false,
-            route_due_at: 0,
-            relay_unreachable_streak: 0,
-            relay_cooldown: None,
-            relay_observed_cap: None,
-            blocked: false,
-            recheck: false,
-        };
-        let new_caps = transport_nostr_adapter::sweep::RelayCaps {
-            max_limit: Some(500),
-            negentropy: false,
-        };
-        let begun = tokio::spawn(async move {
-            host.begin_turn(move |turn, admission| {
-                super::super::select::begin_batch(
-                    turn,
-                    admission,
-                    &candidate,
-                    &[],
-                    Some(new_caps),
-                    false,
-                    &policy,
-                    None,
-                )
-            })
-            .await
-            .expect("begin_turn was served")
-            .expect("begin_batch succeeded")
-        });
-        turns.recv().await.unwrap().serve(&mut fixture.client).await;
-        let _ = begun.await.unwrap();
+        begin_with_limit(
+            &runner.host,
+            &mut turns,
+            &mut fixture.client,
+            saturated_candidate(key.clone(), owed, now),
+            500,
+        )
+        .await;
 
-        let after = ledger.recovery_unit(&route, &relay).unwrap().unwrap();
+        let after = ledger.recovery_unit(route, relay).unwrap().unwrap();
         assert_eq!(
             after.saturated_second, None,
             "updated NIP-11 caps must clear saturation on the active unit"
         );
         assert!(
-            fixture
-                .client
-                .recovery_runner_live_counts()
-                .await
-                .held
-                .contains(&route),
+            held_routes(&fixture).await.contains(route),
             "begin_turn must immediately restore the live fence when caps clear saturation"
         );
     }
@@ -591,13 +678,7 @@ async fn aged_capture() -> (
     TransportReconciliationRoute,
     storage_sqlite::RecoveryCoverageRange,
 ) {
-    use crate::client::history_recovery::recovery_coverage::scenario_tests::fixture_on;
-    let fixture = fixture_on(
-        vec!["wss://a.example".into()],
-        None,
-        Some(Duration::from_secs(120)),
-    )
-    .await;
+    let fixture = single_relay_fixture().await;
     let ledger = fixture.storage.app_storage();
     let route = group_routes(&fixture.client).pop().unwrap();
     let relay = transport_nostr::canonical_relay("wss://a.example");
@@ -806,36 +887,20 @@ async fn cursor_reopen_owes_restart_gap(fail_open_write: bool) {
 /// runner selects work, with no restart or epoch-gap demand (mdk#2862).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_current_route_gets_a_standing_goal_before_the_runner_selects_it() {
-    use crate::client::history_recovery::recovery_coverage::scenario_tests::fixture_on;
     let Fixture {
         mut client,
         storage,
         group,
         _dir,
         relay: _relay,
-    } = fixture_on(
-        vec!["wss://a.example".into()],
-        None,
-        Some(Duration::from_secs(120)),
-    )
-    .await;
+    } = single_relay_fixture().await;
     let ledger = storage.app_storage();
     let first_route = group_routes(&client).pop().unwrap();
     restart_goal_survey(&mut client).await;
     let first_goal = ledger.recovery_coverage_goal(&first_route).unwrap();
     assert!(first_goal.is_some());
-    let second_group = client
-        .create_group("after the first survey", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let route = client
-        .recovery_runner_routes()
-        .into_iter()
-        .find(|route| route.group_id.as_deref() == Some(second_group.as_slice()))
-        .unwrap()
-        .route;
+    let second_group = empty_group(&mut client, "after the first survey").await;
+    let route = group_route(&client, &second_group);
     let before = unix_now_seconds();
     let mut settling_wake = wake(&client);
     let survey = restart_goal_survey(&mut client).await;
@@ -881,18 +946,8 @@ async fn a_direct_clients_pass_serves_each_due_unit_once() {
     client.sync().await.unwrap();
     assert_eq!(passes(&client), 1, "an explicit sync runs one pass");
 
-    client
-        .create_group("first", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    client
-        .create_group("second", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    empty_group(&mut client, "first").await;
+    empty_group(&mut client, "second").await;
     let groups = group_routes(&client);
     assert_eq!(groups.len(), 2);
     let storage = app.account_storage("alice").unwrap().app_storage();
@@ -953,30 +1008,9 @@ async fn a_direct_clients_pass_serves_each_due_unit_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_crash_before_the_inventory_write_readmits_the_held_message() {
     let (_relay, url) = published_relay::mock_relay().await;
-    let bob_dir = tempfile::tempdir().unwrap();
-    let bob = crate::AccountHome::open(bob_dir.path())
-        .create_account("bob")
-        .unwrap();
-    let app = process_app(bob_dir.path(), &url);
-    let mut client = app.client("bob").await.unwrap();
-    client.publish_key_package().await.unwrap();
-    client.sync().await.unwrap();
-    drop(client);
-    app.inner.relay_plane.shutdown().await;
+    let (bob_dir, bob, _bob_app) = published_bob(&url).await;
     let (_alice_dir, _alice_app, mut alice) = direct_client_on(url.clone()).await;
-    let group = alice
-        .create_group_with_options(
-            "crash",
-            &[bob.account_id_hex.as_str()],
-            crate::AppCreateGroupOptions {
-                relays: Some(vec![url.clone()]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = invite_bob(&mut alice, "crash", &bob, &url).await;
     let joined = one_shot_sync(bob_dir.path(), &url).await;
     assert_eq!(joined.joined_groups, std::slice::from_ref(&group));
     alice.send(&group, b"held across a crash").await.unwrap();
@@ -1001,12 +1035,7 @@ async fn a_crash_before_the_inventory_write_readmits_the_held_message() {
     let reopen = || process_app(bob_dir.path(), &url);
     let app = reopen();
     // Members share the group's Nostr route.
-    let route = alice
-        .recovery_runner_routes()
-        .into_iter()
-        .find(|candidate| candidate.group_id.as_deref() == Some(group.as_slice()))
-        .unwrap()
-        .route;
+    let route = group_route(&alice, &group);
     app.account_storage("bob")
         .unwrap()
         .app_storage()
@@ -1113,31 +1142,10 @@ use crate::tests::limited_relay as published_relay;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_shot_syncs_read_what_their_pass_released() {
     let (_relay, url) = published_relay::relay_publishing(None).await;
-    let bob_dir = tempfile::tempdir().unwrap();
-    let bob = crate::AccountHome::open(bob_dir.path())
-        .create_account("bob")
-        .unwrap();
-    let app = process_app(bob_dir.path(), &url);
-    let mut client = app.client("bob").await.unwrap();
-    client.publish_key_package().await.unwrap();
-    client.sync().await.unwrap();
-    drop(client);
-    app.inner.relay_plane.shutdown().await;
+    let (bob_dir, bob, _bob_app) = published_bob(&url).await;
 
     let (_alice_dir, _alice_app, mut alice) = direct_client_on(url.clone()).await;
-    let group = alice
-        .create_group_with_options(
-            "one shot",
-            &[bob.account_id_hex.as_str()],
-            crate::AppCreateGroupOptions {
-                relays: Some(vec![url.clone()]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = invite_bob(&mut alice, "one shot", &bob, &url).await;
     let joined = one_shot_sync(bob_dir.path(), &url).await;
     assert_eq!(joined.joined_groups, std::slice::from_ref(&group));
 
@@ -1184,19 +1192,13 @@ async fn failed_route_goal_writes_retry_without_spinning_or_a_new_wake() {
 }
 
 async fn failed_route_goal_writes(failed_steps: usize) {
-    use crate::client::history_recovery::recovery_coverage::scenario_tests::fixture_on;
     let Fixture {
         mut client,
         storage,
         _dir,
         relay: _relay,
         ..
-    } = fixture_on(
-        vec!["wss://a.example".into()],
-        None,
-        Some(Duration::from_secs(120)),
-    )
-    .await;
+    } = single_relay_fixture().await;
     let ledger = storage.app_storage();
     restart_goal_survey(&mut client).await;
     let now = unix_now_seconds();
@@ -1217,18 +1219,8 @@ async fn failed_route_goal_writes(failed_steps: usize) {
         }
     }
     let mut account = client.build_recovery_runner().await;
-    let group = client
-        .create_group("goal write failure", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let route = client
-        .recovery_runner_routes()
-        .into_iter()
-        .find(|route| route.group_id.as_deref() == Some(group.as_slice()))
-        .unwrap()
-        .route;
+    let group = empty_group(&mut client, "goal write failure").await;
+    let route = group_route(&client, &group);
     let previous_status = client
         .routing
         .subscribe_recovery_runner_catching_up()
@@ -1319,7 +1311,6 @@ async fn failed_route_goal_writes(failed_steps: usize) {
 /// the copy has no hint: a broad goal could never narrow after recovery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unreadable_welcome_metadata_never_widens_the_goal() {
-    use crate::client::history_recovery::recovery_coverage::scenario_tests::fixture_on;
     use cgka_traits::storage::{GroupStorage, StorageError};
     let Fixture {
         mut client,
@@ -1327,12 +1318,7 @@ async fn unreadable_welcome_metadata_never_widens_the_goal() {
         group,
         _dir,
         relay: _relay,
-    } = fixture_on(
-        vec!["wss://a.example".into()],
-        None,
-        Some(Duration::from_secs(120)),
-    )
-    .await;
+    } = single_relay_fixture().await;
     let ledger = storage.app_storage();
     let route = group_routes(&client).pop().unwrap();
     clear_coverage_goals(&client);
@@ -1405,12 +1391,7 @@ async fn held_client(
         .build();
     relay.run().await.unwrap();
     let (dir, app, mut client) = direct_client_on(relay.url().await.to_string()).await;
-    client
-        .create_group("held", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    empty_group(&mut client, "held").await;
     let storage = app.account_storage("alice").unwrap().app_storage();
     // A loss owes the last hour: the quiet group's live REQ, which its relay
     // answered with nothing, already proved it.
@@ -2057,12 +2038,7 @@ async fn each_chokepoint_wakes_the_runner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_route_changes_are_kept_before_the_runner_is_built() {
     let (_dir, _relay, app, mut client) = direct_client().await;
-    let group = client
-        .create_group("untracked", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = empty_group(&mut client, "untracked").await;
     app.inner
         .relay_plane
         .deactivate_account_context(client.adapter.account_id())
@@ -2097,12 +2073,7 @@ async fn a_relay_dropped_from_its_route_retires_once_confirmed() {
     use cgka_traits::TransportEndpoint;
     use storage_sqlite::{RecoverySpanRetirement, RecoveryUnitState};
     let (_dir, _relay, app, mut client) = direct_client().await;
-    let group = client
-        .create_group("gone", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = empty_group(&mut client, "gone").await;
     let storage = app.account_storage("alice").unwrap().app_storage();
     let installed = client
         .routing
@@ -2325,7 +2296,6 @@ async fn a_run_of_turns_never_starves_a_repairs_cancel() {
 /// back both causes' reclamation; retry never certifies the missing history.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runner_loss_handoff_restores_the_guard_after_reclaim_failure() {
-    use crate::client::history_recovery::recovery_coverage::scenario_tests::fixture_on;
     use storage_sqlite::RecoveryLossCause;
     let Fixture {
         mut client,
@@ -2333,12 +2303,7 @@ async fn runner_loss_handoff_restores_the_guard_after_reclaim_failure() {
         _dir,
         relay: _relay,
         ..
-    } = fixture_on(
-        vec!["wss://a.example".into()],
-        None,
-        Some(Duration::from_secs(120)),
-    )
-    .await;
+    } = single_relay_fixture().await;
     let app = storage.app_storage();
     let route = group_routes(&client).pop().unwrap();
     let since = unix_now_seconds() - 100;
@@ -2373,7 +2338,7 @@ async fn runner_loss_handoff_restores_the_guard_after_reclaim_failure() {
             ))
     );
     // Same durable-marker adoption boundary the plane uses on reopen.
-    client.adapter.start_delivery_overflow_recovery(77);
+    client.adapter.restore_delivery_overflow_guard(77);
     assert!(client.adapter.delivery_loss_blocks_cursor());
     let faults = fault_connection(&client);
     faults
@@ -2496,12 +2461,7 @@ async fn an_upgraded_accounts_old_loss_converts_before_the_runner_covers_it() {
     )
     .with_unvouched_relay_replies_for_test();
     let mut client = app.client("alice").await.unwrap();
-    client
-        .create_group("upgrade", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    empty_group(&mut client, "upgrade").await;
     let storage = app.account_storage("alice").unwrap().app_storage();
     // The new group's own history first, so what the reopen owes is the
     // conversion's.
@@ -2574,24 +2534,9 @@ async fn an_upgraded_accounts_certified_epoch_gap_is_visited_only_while_its_grou
         crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
     );
     let mut client = app.client("alice").await.unwrap();
-    let stalled = client
-        .create_group("stalled", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let recovered = client
-        .create_group("recovered", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let left = client
-        .create_group("left", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let stalled = empty_group(&mut client, "stalled").await;
+    let recovered = empty_group(&mut client, "recovered").await;
+    let left = empty_group(&mut client, "left").await;
     client
         .update_group_profile(&recovered, Some("moved on"), None)
         .await
@@ -2854,31 +2799,10 @@ async fn admit_staged_coalesces_plain_checkpoints_and_recovers_from_flush_failur
         Some(500),
     )
     .await;
-    let bob_dir = tempfile::tempdir().unwrap();
-    let bob = crate::AccountHome::open(bob_dir.path())
-        .create_account("bob")
-        .unwrap();
-    let app = process_app(bob_dir.path(), &url);
-    let mut client = app.client("bob").await.unwrap();
-    client.publish_key_package().await.unwrap();
-    client.sync().await.unwrap();
-    drop(client);
-    app.inner.relay_plane.shutdown().await;
+    let (bob_dir, bob, _bob_app) = published_bob(&url).await;
 
     let (_alice_dir, _alice_app, mut alice) = direct_client_on(url.clone()).await;
-    let group = alice
-        .create_group_with_options(
-            "coalesce-admit",
-            &[bob.account_id_hex.as_str()],
-            crate::AppCreateGroupOptions {
-                relays: Some(vec![url.clone()]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = invite_bob(&mut alice, "coalesce-admit", &bob, &url).await;
     let joined = one_shot_sync(bob_dir.path(), &url).await;
     assert_eq!(joined.joined_groups, std::slice::from_ref(&group));
 
@@ -2890,12 +2814,7 @@ async fn admit_staged_coalesces_plain_checkpoints_and_recovers_from_flush_failur
             .await
             .unwrap();
     }
-    let route = alice
-        .recovery_runner_routes()
-        .into_iter()
-        .find(|candidate| candidate.group_id.as_deref() == Some(group.as_slice()))
-        .unwrap()
-        .route;
+    let route = group_route(&alice, &group);
     let app = process_app(bob_dir.path(), &url);
     let mut client = app.client("bob").await.unwrap();
     let storage = app.account_storage("bob").unwrap().app_storage();
@@ -2955,19 +2874,7 @@ async fn admit_staged_coalesces_plain_checkpoints_and_recovers_from_flush_failur
     captured.0.lock().unwrap().clear();
     alice.send(&group, b"mixed-before-0").await.unwrap();
     alice.send(&group, b"mixed-before-1").await.unwrap();
-    let group2 = alice
-        .create_group_with_options(
-            "joined-mid-batch",
-            &[bob.account_id_hex.as_str()],
-            crate::AppCreateGroupOptions {
-                relays: Some(vec![url.clone()]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group2 = invite_bob(&mut alice, "joined-mid-batch", &bob, &url).await;
     alice.send(&group, b"mixed-after-0").await.unwrap();
     let raw_events = std::mem::take(&mut *captured.0.lock().unwrap());
     let AccountRunner {
@@ -3112,7 +3019,6 @@ async fn next_second() {
 /// when changed caps clear `saturated_second` (#4446).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_begin_turn_skips_live_fences_rescan_on_noop_caps_and_rescans_on_change() {
-    use crate::client::history_recovery::recovery_coverage::scenario_tests::fixture_on;
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
     use std::cell::Cell;
 
@@ -3129,134 +3035,30 @@ async fn a_begin_turn_skips_live_fences_rescan_on_noop_caps_and_rescans_on_chang
         }
     }
 
-    let mut fixture = fixture_on(
-        vec!["wss://a.example".into()],
-        None,
-        Some(Duration::from_secs(120)),
-    )
-    .await;
+    let (mut fixture, key, owed, now) = saturated_capture().await;
     let ledger = fixture.storage.app_storage();
-    let route = group_routes(&fixture.client).pop().unwrap();
-    let relay = transport_nostr::canonical_relay("wss://a.example");
-    let _ = debt_turn_fences(&mut fixture.client).await;
-    let now = unix_now_seconds();
-    ledger
-        .widen_recovery_coverage_goals(
-            std::slice::from_ref(&route),
-            now - 3600,
-            storage_sqlite::CopyFloorReason::Clamp,
-        )
-        .unwrap();
-    let first_owed = ledger
-        .recovery_unit_debt(&route, &relay, now)
-        .unwrap()
-        .first()
-        .expect("route has uncovered debt")
-        .since_seconds;
-    let owed = storage_sqlite::RecoveryCoverageRange {
-        since_seconds: first_owed,
-        until_seconds: now - 60,
-    };
-    ledger
-        .set_recovery_unit_fences(&route, &relay, &[owed])
-        .unwrap();
-    let old_caps = storage_sqlite::RecoveryRelayCaps {
-        max_limit: Some(100),
-        negentropy: false,
-    };
-    ledger
-        .record_recovery_relay_caps(&relay, Some(old_caps), now)
-        .unwrap();
+    let UnitKey { route, relay } = &key;
     let policy = RecoveryRunnerPolicy::default();
-    ledger
-        .begin_recovery_unit_attempt(&route, &relay, Some(old_caps), now)
-        .unwrap();
-    ledger
-        .settle_recovery_unit_saturated(
-            &route,
-            &relay,
-            storage_sqlite::RecoveryUnitOutcome::NoProgress,
-            Some(owed.since_seconds),
-            &policy.unit,
-            now,
-        )
-        .unwrap();
-
     let AccountRunner {
         runner, mut turns, ..
     } = fixture.client.build_recovery_runner().await;
-    let host = runner.host.clone();
-
-    let make_candidate = || super::super::select::Candidate {
-        key: super::super::UnitKey {
-            route: route.clone(),
-            relay: relay.clone(),
-        },
-        group_id: None,
-        best_effort: false,
-        fetch_until: Some(now),
-        owed_seconds: owed.until_seconds - owed.since_seconds + 1,
-        position: owed.since_seconds,
-        first_until: owed.until_seconds,
-        last_served_at: None,
-        due_at: 0,
-        route_demoted: false,
-        route_due_at: 0,
-        relay_unreachable_streak: 0,
-        relay_cooldown: None,
-        relay_observed_cap: None,
-        blocked: false,
-        recheck: false,
-    };
+    let host = &runner.host;
+    let make_candidate = || saturated_candidate(key.clone(), owed, now);
 
     // Align to a fresh wall-clock second (retrying if the pair happens to
     // straddle a tick under load) so `debt_turn` and `begin_turn` share the
     // same unix second and the no-op skip is deterministic.
-    let same_caps = transport_nostr_adapter::sweep::RelayCaps {
-        max_limit: Some(100),
-        negentropy: false,
-    };
     let mut noop_verified = false;
     for _ in 0..3 {
         next_second().await;
         let sec_before = unix_now_seconds();
-        let host_debt = host.clone();
-        let seeded = tokio::spawn(async move {
-            host_debt
-                .debt_turn(|_, _| Ok(()))
-                .await
-                .expect("debt_turn served")
-                .expect("debt_turn ok");
-        });
-        turns.recv().await.unwrap().serve(&mut fixture.client).await;
-        seeded.await.unwrap();
+        serve_debt_turn(host, &mut turns, &mut fixture.client).await;
         fixture
             .storage
             .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_fence_reads))
             .unwrap();
         FENCE_READS.with(|c| c.set(0));
-        let host_noop = host.clone();
-        let candidate = make_candidate();
-        let noop = tokio::spawn(async move {
-            host_noop
-                .begin_turn(move |turn, admission| {
-                    super::super::select::begin_batch(
-                        turn,
-                        admission,
-                        &candidate,
-                        &[],
-                        Some(same_caps),
-                        false,
-                        &policy,
-                        None,
-                    )
-                })
-                .await
-                .expect("begin_turn served")
-                .expect("begin_batch ok")
-        });
-        turns.recv().await.unwrap().serve(&mut fixture.client).await;
-        let _ = noop.await.unwrap();
+        begin_with_limit(host, &mut turns, &mut fixture.client, make_candidate(), 100).await;
         let sec_after = unix_now_seconds();
         if sec_before == sec_after {
             assert_eq!(
@@ -3275,32 +3077,7 @@ async fn a_begin_turn_skips_live_fences_rescan_on_noop_caps_and_rescans_on_chang
 
     // Changed caps that clear `saturated_second` must rescan and restore the fence.
     FENCE_READS.with(|c| c.set(0));
-    let host_changed = host.clone();
-    let candidate = make_candidate();
-    let new_caps = transport_nostr_adapter::sweep::RelayCaps {
-        max_limit: Some(500),
-        negentropy: false,
-    };
-    let changed = tokio::spawn(async move {
-        host_changed
-            .begin_turn(move |turn, admission| {
-                super::super::select::begin_batch(
-                    turn,
-                    admission,
-                    &candidate,
-                    &[],
-                    Some(new_caps),
-                    false,
-                    &policy,
-                    None,
-                )
-            })
-            .await
-            .expect("begin_turn served")
-            .expect("begin_batch ok")
-    });
-    turns.recv().await.unwrap().serve(&mut fixture.client).await;
-    let _ = changed.await.unwrap();
+    begin_with_limit(host, &mut turns, &mut fixture.client, make_candidate(), 500).await;
     assert!(
         FENCE_READS.with(Cell::get) >= 1,
         "begin_turn with caps clearing saturation must rescan account_recovery_unit_fences"
@@ -3310,12 +3087,7 @@ async fn a_begin_turn_skips_live_fences_rescan_on_noop_caps_and_rescans_on_chang
         .trace_queries_for_test(TraceEventCodes::empty(), None)
         .unwrap();
     assert!(
-        fixture
-            .client
-            .recovery_runner_live_counts()
-            .await
-            .held
-            .contains(&route),
+        held_routes(&fixture).await.contains(route),
         "live fence must be restored after caps change clears saturation"
     );
 
@@ -3325,8 +3097,8 @@ async fn a_begin_turn_skips_live_fences_rescan_on_noop_caps_and_rescans_on_chang
     ledger
         .record_recovery_coverage(
             &[storage_sqlite::RecoveryCoverageSlice {
-                route: &route,
-                relay: &relay,
+                route,
+                relay,
                 since_seconds: owed.since_seconds,
                 until_seconds: now,
                 proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
@@ -3334,29 +3106,15 @@ async fn a_begin_turn_skips_live_fences_rescan_on_noop_caps_and_rescans_on_chang
             now,
         )
         .unwrap();
-    let host_debt2 = host.clone();
-    let cleared = tokio::spawn(async move {
-        host_debt2
-            .debt_turn(|_, _| Ok(()))
-            .await
-            .expect("debt_turn served")
-            .expect("debt_turn ok");
-    });
-    turns.recv().await.unwrap().serve(&mut fixture.client).await;
-    cleared.await.unwrap();
+    serve_debt_turn(host, &mut turns, &mut fixture.client).await;
     assert!(
-        fixture
-            .client
-            .recovery_runner_live_counts()
-            .await
-            .held
-            .is_empty(),
+        held_routes(&fixture).await.is_empty(),
         "covered capture must release its live fence before uncover"
     );
     let rev_before_uncover = ledger.recovery_fence_revision();
     ledger
         .uncover_recovery_coverage(
-            std::slice::from_ref(&route),
+            std::slice::from_ref(route),
             owed.since_seconds,
             storage_sqlite::CopyFloorReason::Loss,
         )
@@ -3370,28 +3128,7 @@ async fn a_begin_turn_skips_live_fences_rescan_on_noop_caps_and_rescans_on_chang
         .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_fence_reads))
         .unwrap();
     FENCE_READS.with(|c| c.set(0));
-    let host_after_uncover = host.clone();
-    let candidate = make_candidate();
-    let after_uncover = tokio::spawn(async move {
-        host_after_uncover
-            .begin_turn(move |turn, admission| {
-                super::super::select::begin_batch(
-                    turn,
-                    admission,
-                    &candidate,
-                    &[],
-                    Some(new_caps),
-                    false,
-                    &policy,
-                    None,
-                )
-            })
-            .await
-            .expect("begin_turn served")
-            .expect("begin_batch ok")
-    });
-    turns.recv().await.unwrap().serve(&mut fixture.client).await;
-    let _ = after_uncover.await.unwrap();
+    begin_with_limit(host, &mut turns, &mut fixture.client, make_candidate(), 500).await;
     assert!(
         FENCE_READS.with(Cell::get) >= 1,
         "begin_turn after interleaved uncover must rescan account_recovery_unit_fences"
@@ -3401,12 +3138,7 @@ async fn a_begin_turn_skips_live_fences_rescan_on_noop_caps_and_rescans_on_chang
         .trace_queries_for_test(TraceEventCodes::empty(), None)
         .unwrap();
     assert!(
-        fixture
-            .client
-            .recovery_runner_live_counts()
-            .await
-            .held
-            .contains(&route),
+        held_routes(&fixture).await.contains(route),
         "live fence must be restored after interleaved uncover with unchanged caps and ticket"
     );
 
@@ -3416,8 +3148,8 @@ async fn a_begin_turn_skips_live_fences_rescan_on_noop_caps_and_rescans_on_chang
     let rev_before_unreachable = ledger.recovery_fence_revision();
     ledger
         .settle_recovery_unit(
-            &route,
-            &relay,
+            route,
+            relay,
             storage_sqlite::RecoveryUnitOutcome::Unreachable,
             &policy.unit,
             now,
@@ -3427,8 +3159,8 @@ async fn a_begin_turn_skips_live_fences_rescan_on_noop_caps_and_rescans_on_chang
     let rev_before_advanced = ledger.recovery_fence_revision();
     ledger
         .settle_recovery_unit(
-            &route,
-            &relay,
+            route,
+            relay,
             storage_sqlite::RecoveryUnitOutcome::Advanced,
             &policy.unit,
             now,
@@ -3440,28 +3172,7 @@ async fn a_begin_turn_skips_live_fences_rescan_on_noop_caps_and_rescans_on_chang
         .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_fence_reads))
         .unwrap();
     FENCE_READS.with(|c| c.set(0));
-    let host_after_settle = host.clone();
-    let candidate = make_candidate();
-    let after_settle = tokio::spawn(async move {
-        host_after_settle
-            .begin_turn(move |turn, admission| {
-                super::super::select::begin_batch(
-                    turn,
-                    admission,
-                    &candidate,
-                    &[],
-                    Some(new_caps),
-                    false,
-                    &policy,
-                    None,
-                )
-            })
-            .await
-            .expect("begin_turn served")
-            .expect("begin_batch ok")
-    });
-    turns.recv().await.unwrap().serve(&mut fixture.client).await;
-    let _ = after_settle.await.unwrap();
+    begin_with_limit(host, &mut turns, &mut fixture.client, make_candidate(), 500).await;
     assert!(
         FENCE_READS.with(Cell::get) >= 1,
         "begin_turn after interleaved settlement must rescan account_recovery_unit_fences"
@@ -3610,12 +3321,7 @@ async fn a_begin_turn_rescans_at_next_second_when_tailless_sibling_debt_grows() 
         );
         if unix_now_seconds() == t {
             assert!(
-                fixture
-                    .client
-                    .recovery_runner_live_counts()
-                    .await
-                    .held
-                    .is_empty(),
+                held_routes(&fixture).await.is_empty(),
                 "at second T, covered tail-less sibling B must prevent stranding A's fence"
             );
             seeded_unfenced = true;
@@ -3644,12 +3350,7 @@ async fn a_begin_turn_rescans_at_next_second_when_tailless_sibling_debt_grows() 
     begun.await.unwrap();
 
     assert!(
-        fixture
-            .client
-            .recovery_runner_live_counts()
-            .await
-            .held
-            .contains(&route),
+        held_routes(&fixture).await.contains(&route),
         "at second T + 1, unchanged-input begin_turn must rescan and restore A's fence once B owes T + 1"
     );
 }

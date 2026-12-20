@@ -4482,7 +4482,6 @@ mod tests {
         assert!(ReInitKeyPackageOfferV1::decode_binary(&extra).is_err());
     }
 
-    #[cfg(feature = "pq-ciphersuites-experimental")]
     #[test]
     fn ciphersuite_upgrade_ordering_prevents_downgrade() {
         let cs0001 = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;

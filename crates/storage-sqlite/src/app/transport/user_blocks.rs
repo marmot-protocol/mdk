@@ -311,37 +311,35 @@ fn json_error(_: serde_json::Error) -> cgka_traits::storage::StorageError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn adopt(store: &SqliteAccountStorage, id: &str, at: u64, entries: &[(&str, bool)]) -> bool {
-        store
-            .app_storage()
-            .adopt_block_list(
-                &StoredBlockList {
-                    event_id: id.into(),
-                    event_created_at: at,
-                    ..Default::default()
-                },
-                &entries
-                    .iter()
-                    .map(|(k, p)| (k.to_string(), *p))
-                    .collect::<Vec<_>>(),
-                100,
-                "local",
-                &|_, _| false,
-            )
-            .unwrap()
+    fn adopt(app: &SqliteAppStorage, id: &str, at: u64, entries: &[(&str, bool)]) -> bool {
+        app.adopt_block_list(
+            &StoredBlockList {
+                event_id: id.into(),
+                event_created_at: at,
+                ..Default::default()
+            },
+            &entries
+                .iter()
+                .map(|(k, p)| (k.to_string(), *p))
+                .collect::<Vec<_>>(),
+            100,
+            "local",
+            &|_, _| false,
+        )
+        .unwrap()
     }
     #[test]
     fn user_blocks_versions_and_public_precedence() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        assert!(!store.app_storage().has_blocked_users().unwrap());
+        let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        assert!(!app.has_blocked_users().unwrap());
         assert!(adopt(
-            &store,
+            &app,
             "bb",
             10,
             &[("alice", true), ("alice", false), ("bob", true)]
         ));
-        let first = store.app_storage().block_list_snapshot().unwrap();
-        assert!(store.app_storage().has_blocked_users().unwrap());
+        let first = app.block_list_snapshot().unwrap();
+        assert!(app.has_blocked_users().unwrap());
         assert_eq!(
             first
                 .users
@@ -351,33 +349,25 @@ mod tests {
             ["alice", "bob"]
         );
         assert!(!first.users[0].is_private);
-        assert!(!adopt(&store, "cc", 10, &[]));
-        assert!(!adopt(&store, "aa", 9, &[]));
-        assert_eq!(store.app_storage().block_list_snapshot().unwrap(), first);
-        assert!(store.app_storage().has_blocked_users().unwrap());
-        assert!(adopt(&store, "aa", 10, &[]));
-        assert!(
-            store
-                .app_storage()
-                .block_list_snapshot()
-                .unwrap()
-                .users
-                .is_empty()
-        );
+        assert!(!adopt(&app, "cc", 10, &[]));
+        assert!(!adopt(&app, "aa", 9, &[]));
+        assert_eq!(app.block_list_snapshot().unwrap(), first);
+        assert!(app.has_blocked_users().unwrap());
+        assert!(adopt(&app, "aa", 10, &[]));
+        assert!(app.block_list_snapshot().unwrap().users.is_empty());
         assert_eq!(
-            store.app_storage().block_list_snapshot().unwrap().revision,
+            app.block_list_snapshot().unwrap().revision,
             first.revision + 1
         );
-        assert!(!store.app_storage().has_blocked_users().unwrap());
+        assert!(!app.has_blocked_users().unwrap());
     }
     #[test]
     fn unreadable_block_replacements_use_newest_timestamp_then_lowest_id() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
+        let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
         assert!(!app.block_list_has_unreadable_replacement().unwrap());
         app.record_unreadable_block_list("cc", 9).unwrap();
         assert!(app.block_list_has_unreadable_replacement().unwrap());
-        assert!(adopt(&store, "bb", 10, &[]));
+        assert!(adopt(&app, "bb", 10, &[]));
         assert!(!app.block_list_has_unreadable_replacement().unwrap());
         for (incoming_id, incoming_at, kept_id, kept_at, blocks_edit) in [
             ("aa", 8, "cc", 9, false),
@@ -407,22 +397,30 @@ mod tests {
         }
         // Resolving the exact event, a lower equal-time id, or a newer readable
         // list must all supersede the previously unreadable replacement.
-        assert!(adopt(&store, "zz", 11, &[]));
+        assert!(adopt(&app, "zz", 11, &[]));
         assert!(!app.block_list_has_unreadable_replacement().unwrap());
-        assert!(adopt(&store, "yy", 11, &[]));
+        assert!(adopt(&app, "yy", 11, &[]));
         assert!(!app.block_list_has_unreadable_replacement().unwrap());
         app.record_unreadable_block_list("xx", 11).unwrap();
         assert!(app.block_list_has_unreadable_replacement().unwrap());
-        assert!(adopt(&store, "aa", 12, &[]));
+        assert!(adopt(&app, "aa", 12, &[]));
         assert!(!app.block_list_has_unreadable_replacement().unwrap());
     }
     #[test]
     fn user_blocks_transaction_failure_preserves_list_and_revision() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        adopt(&store, "a", 1, &[("alice", true)]);
-        let before = store.app_storage().block_list_snapshot().unwrap();
-        store.lock().unwrap().execute_batch("CREATE TRIGGER fail_block_version BEFORE UPDATE ON user_block_list BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
-        let refused = store.app_storage().adopt_block_list(
+        let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        adopt(&app, "a", 1, &[("alice", true)]);
+        let before = app.block_list_snapshot().unwrap();
+        app.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_block_version BEFORE UPDATE ON user_block_list
+                 BEGIN
+                    SELECT RAISE(ABORT,'injected');
+                 END;",
+            )
+            .unwrap();
+        let refused = app.adopt_block_list(
             &StoredBlockList {
                 event_id: "b".into(),
                 event_created_at: 2,
@@ -441,7 +439,7 @@ mod tests {
             ),
             "{refused:?}"
         );
-        assert_eq!(store.app_storage().block_list_snapshot().unwrap(), before);
+        assert_eq!(app.block_list_snapshot().unwrap(), before);
     }
     /// mdk#3046: the account engine writes to the same file through its own
     /// connection. Adopting a block list while that connection holds the write
@@ -459,7 +457,7 @@ mod tests {
         let path = dir.path().join("account.sqlite");
         let key = crate::SqlCipherKey::raw([7; 32]);
         let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
-        adopt(&store, "b", 1, &[("alice", true)]);
+        adopt(&store.app_storage(), "b", 1, &[("alice", true)]);
         let engine = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         engine
             .lock()
@@ -539,7 +537,7 @@ mod tests {
             !app.suppress_blocked_notification("alice", "group", "already-received")
                 .unwrap()
         );
-        adopt(&store, "a", 1, &[("alice", true)]);
+        adopt(&app, "a", 1, &[("alice", true)]);
         assert!(
             app.suppress_blocked_notification("alice", "group", "already-received")
                 .unwrap()
@@ -552,27 +550,19 @@ mod tests {
             !app.blocked_notification_suppressed("another-group", "already-received")
                 .unwrap()
         );
-        store
-            .app_storage()
-            .stage_block_publication(&PendingBlockPublication {
-                target: "bob".into(),
-                blocked: true,
-                event_json: "signed bytes".into(),
-            })
-            .unwrap();
-        store
-            .app_storage()
-            .dismiss_blocked_welcome("welcome")
-            .unwrap();
+        app.stage_block_publication(&PendingBlockPublication {
+            target: "bob".into(),
+            blocked: true,
+            event_json: "signed bytes".into(),
+        })
+        .unwrap();
+        app.dismiss_blocked_welcome("welcome").unwrap();
         drop(app);
         drop(store);
         let reopened = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
-        assert!(reopened.app_storage().is_user_blocked("alice").unwrap());
-        let pending = reopened
-            .app_storage()
-            .pending_block_publication()
-            .unwrap()
-            .unwrap();
+        let app = reopened.app_storage();
+        assert!(app.is_user_blocked("alice").unwrap());
+        let pending = app.pending_block_publication().unwrap().unwrap();
         assert_eq!(
             (
                 pending.target.as_str(),
@@ -581,13 +571,7 @@ mod tests {
             ),
             ("bob", true, "signed bytes")
         );
-        assert!(
-            reopened
-                .app_storage()
-                .is_blocked_welcome_dismissed("welcome")
-                .unwrap()
-        );
-        let app = reopened.app_storage();
+        assert!(app.is_blocked_welcome_dismissed("welcome").unwrap());
         assert!(
             app.blocked_notification_suppressed("group", "already-received")
                 .unwrap()
@@ -595,7 +579,7 @@ mod tests {
         app.clear_block_publication().unwrap();
         assert!(app.pending_block_publication().unwrap().is_none());
         assert!(app.is_user_blocked("alice").unwrap());
-        assert!(adopt(&reopened, "b", 2, &[]));
+        assert!(adopt(&app, "b", 2, &[]));
         assert!(
             app.suppress_blocked_notification("alice", "group", "already-received")
                 .unwrap()

@@ -3,14 +3,14 @@
 use marmot_markdown::{Block, Inline, parse};
 
 use crate::common;
-use common::{code, paragraph, t};
+use common::{code, list_items, paragraph, quote_parts, render::collect_text, t};
 
 fn texts(doc: &marmot_markdown::Document) -> String {
     fn walk_blocks(blocks: &[Block], out: &mut String) {
         for block in blocks {
             match block {
                 Block::Paragraph { inlines } | Block::Heading { inlines, .. } => {
-                    walk_inlines(inlines, out);
+                    collect_text(inlines, out, '\n');
                 }
                 Block::BlockQuote { blocks, .. } => walk_blocks(blocks, out),
                 Block::List { items, .. } => {
@@ -19,7 +19,7 @@ fn texts(doc: &marmot_markdown::Document) -> String {
                     }
                 }
                 Block::Details { summary, body, .. } => {
-                    walk_inlines(summary, out);
+                    collect_text(summary, out, '\n');
                     walk_blocks(body, out);
                 }
                 Block::CodeBlock { content, .. } | Block::MathBlock { content } => {
@@ -27,7 +27,7 @@ fn texts(doc: &marmot_markdown::Document) -> String {
                 }
                 Block::Table { header, rows, .. } => {
                     for cell in header.iter().chain(rows.iter().flatten()) {
-                        walk_inlines(&cell.inlines, out);
+                        collect_text(&cell.inlines, out, '\n');
                     }
                 }
                 Block::ThematicBreak => {}
@@ -35,33 +35,17 @@ fn texts(doc: &marmot_markdown::Document) -> String {
             out.push('\n');
         }
     }
-    fn walk_inlines(inlines: &[Inline], out: &mut String) {
-        for inline in inlines {
-            match inline {
-                Inline::Text(s) | Inline::Code(s) => out.push_str(s),
-                Inline::Emph(c) | Inline::Strong(c) | Inline::Strikethrough(c) => {
-                    walk_inlines(c, out);
-                }
-                Inline::Link { children, .. } => walk_inlines(children, out),
-                Inline::SoftBreak | Inline::HardBreak => out.push('\n'),
-                Inline::Image { alt, .. } => walk_inlines(alt, out),
-                Inline::Autolink { url, .. } => out.push_str(url),
-                Inline::Math(s) => out.push_str(s),
-                Inline::NostrMention(entity) | Inline::NostrUri(entity) => {
-                    out.push_str(&entity.bech32);
-                }
-                Inline::Timestamp {
-                    unix_seconds,
-                    style,
-                } => {
-                    out.push_str(&common::render::timestamp_text(*unix_seconds, *style));
-                }
-            }
-        }
-    }
     let mut out = String::new();
     walk_blocks(&doc.blocks, &mut out);
     out
+}
+
+#[track_caller]
+fn details(block: &Block) -> (&[Inline], &[Block]) {
+    let Block::Details { summary, body, .. } = block else {
+        panic!("expected Details, got {block:?}");
+    };
+    (summary, body)
 }
 
 fn has_details(doc: &marmot_markdown::Document) -> bool {
@@ -94,9 +78,7 @@ fn eof_fallback_preserves_completed_summary() {
 fn container_loss_preserves_completed_summary() {
     let doc = parse("> <details>\n> <summary>KEEP **THIS**</summary>\n> body\n</details>\n# After");
     assert!(!has_details(&doc));
-    let Block::BlockQuote { blocks, .. } = &doc.blocks[0] else {
-        panic!("quote");
-    };
+    let (blocks, _) = quote_parts(&doc.blocks[0]);
     assert!(
         texts(&doc).contains("KEEP"),
         "quoted fallback must keep the completed summary: {doc:?}"
@@ -139,37 +121,24 @@ fn scan_refusal_preserves_completed_summary() {
 
 #[test]
 fn summary_accepts_three_consecutive_lines() {
-    let (_, summary, body, _) = {
-        let doc = parse("<details>\n<summary>\nMore **information**\n</summary>\nbody\n</details>");
-        match &doc.blocks[0] {
-            Block::Details { summary, body, .. } => (true, summary.clone(), body.clone(), ()),
-            other => panic!("expected Details, got {other:?}"),
-        }
-    };
+    let doc = parse("<details>\n<summary>\nMore **information**\n</summary>\nbody\n</details>");
+    let (summary, body) = details(&doc.blocks[0]);
     assert!(
         summary
             .iter()
             .any(|inline| matches!(inline, Inline::Strong(_)))
     );
-    assert!(
-        texts(&marmot_markdown::Document {
-            blocks: vec![Block::Paragraph {
-                inlines: summary.clone()
-            }],
-            blank_lines_before: vec![0],
-        })
-        .contains("More")
-    );
-    assert_eq!(body, vec![paragraph("body")]);
+    let mut text = String::new();
+    collect_text(summary, &mut text, '\n');
+    assert!(text.contains("More"));
+    assert_eq!(body, &[paragraph("body")]);
 }
 
 #[test]
 fn summary_code_spans_can_cross_a_line() {
     let doc =
         parse("<details>\n<summary>use `literal\n</summary>` here</summary>\nbody\n</details>");
-    let Block::Details { summary, .. } = &doc.blocks[0] else {
-        panic!("expected Details, got {doc:?}");
-    };
+    let (summary, _) = details(&doc.blocks[0]);
     assert_eq!(
         summary,
         &[t("use "), code("literal </summary>"), t(" here"),]
@@ -180,9 +149,7 @@ fn summary_code_spans_can_cross_a_line() {
 fn indented_code_before_summary_prevents_extraction() {
     let doc =
         parse("<details>\n    code\n<summary>ordinary later text</summary>\nbody\n</details>");
-    let Block::Details { summary, body, .. } = &doc.blocks[0] else {
-        panic!("expected Details, got {doc:?}");
-    };
+    let (summary, body) = details(&doc.blocks[0]);
     assert!(
         summary.is_empty(),
         "later summary must not be promoted: {summary:?}"
@@ -307,9 +274,7 @@ fn fallback_multiline_keeps_lists_code_refs_and_siblings() {
 fn fallback_blank_before_summary_on_container_loss_and_scan_refusal() {
     let listed = parse("- <details>\n\n  <summary>sum</summary>\n  body\n# After");
     assert!(!has_details(&listed));
-    let Block::List { items, .. } = &listed.blocks[0] else {
-        panic!("list: {listed:?}");
-    };
+    let items = list_items(&listed.blocks[0]);
     assert!(
         items[0].blank_lines_before.get(1) == Some(&1),
         "container-loss fallback must keep the blank before summary: {listed:?}"
@@ -331,24 +296,20 @@ fn fallback_blank_before_summary_on_container_loss_and_scan_refusal() {
 #[test]
 fn summary_code_protects_details_delimiter() {
     let doc = parse("<details>\n<summary>`one\n</details>\ntwo`\n</summary>\nbody\n</details>");
-    let Block::Details { summary, body, .. } = &doc.blocks[0] else {
-        panic!("expected Details, got {doc:?}");
-    };
+    let (summary, body) = details(&doc.blocks[0]);
     assert!(
         summary
             .iter()
             .any(|inline| matches!(inline, Inline::Code(s) if s.contains("</details>"))),
         "code span must protect the details delimiter: {summary:?}"
     );
-    assert_eq!(body, &vec![paragraph("body")]);
+    assert_eq!(body, &[paragraph("body")]);
 }
 
 #[test]
 fn code_span_can_protect_earlier_line_summary_closer() {
     let doc = parse("<details>\n<summary>`one\n</summary>\ntwo`</summary>\nbody\n</details>");
-    let Block::Details { summary, .. } = &doc.blocks[0] else {
-        panic!("expected Details, got {doc:?}");
-    };
+    let (summary, _) = details(&doc.blocks[0]);
     assert_eq!(
         summary,
         &[code("one </summary> two")],
@@ -359,9 +320,7 @@ fn code_span_can_protect_earlier_line_summary_closer() {
 #[test]
 fn summary_retains_hard_break() {
     let doc = parse("<details>\n<summary>one  \ntwo</summary>\nbody\n</details>");
-    let Block::Details { summary, .. } = &doc.blocks[0] else {
-        panic!("expected Details, got {doc:?}");
-    };
+    let (summary, _) = details(&doc.blocks[0]);
     assert!(
         summary
             .iter()
@@ -375,9 +334,7 @@ fn summary_code_span_protects_delimiter_only_interior_lines() {
     let doc = parse(
         "<details>\n<summary>`one\n</summary>\n</details>\ntwo`\n</summary>\nbody\n</details>",
     );
-    let Block::Details { summary, body, .. } = &doc.blocks[0] else {
-        panic!("expected Details, got {doc:?}");
-    };
+    let (summary, body) = details(&doc.blocks[0]);
     assert!(
         summary.iter().any(|inline| matches!(
             inline,
@@ -385,15 +342,13 @@ fn summary_code_span_protects_delimiter_only_interior_lines() {
         )),
         "delimiter-only interior lines must stay inside the code span: {summary:?}"
     );
-    assert_eq!(body, &vec![paragraph("body")]);
+    assert_eq!(body, &[paragraph("body")]);
     assert_eq!(doc.blocks.len(), 1);
 
     let crlf = parse(
         "<details>\r\n<summary>`one\r\n</summary>\r\n</details>\r\ntwo`\r\n</summary>\r\nbody\r\n</details>\r\n",
     );
-    let Block::Details { summary, body, .. } = &crlf.blocks[0] else {
-        panic!("expected CRLF Details, got {crlf:?}");
-    };
+    let (summary, body) = details(&crlf.blocks[0]);
     assert!(
         summary.iter().any(|inline| matches!(
             inline,
@@ -401,43 +356,28 @@ fn summary_code_span_protects_delimiter_only_interior_lines() {
         )),
         "CRLF delimiter-only lines must stay inside the code span: {summary:?}"
     );
-    assert_eq!(body, &vec![paragraph("body")]);
+    assert_eq!(body, &[paragraph("body")]);
 }
 
 #[test]
 fn summary_code_span_can_span_three_lines_and_crlf() {
-    let doc = parse("<details>\n<summary>`one\n</summary>\ntwo`</summary>\nbody\n</details>");
-    let Block::Details { summary, .. } = &doc.blocks[0] else {
-        panic!("expected Details, got {doc:?}");
-    };
-    assert!(
-        summary
-            .iter()
-            .any(|inline| matches!(inline, Inline::Code(_)))
-    );
-
     let crlf = parse(
         "<details>\r\n<summary>`one\r\n</summary>\r\ntwo`</summary>\r\nbody\r\n</details>\r\n",
     );
-    let Block::Details { summary, .. } = &crlf.blocks[0] else {
-        panic!("expected CRLF Details, got {crlf:?}");
-    };
-    assert!(
-        summary
-            .iter()
-            .any(|inline| matches!(inline, Inline::Code(_)))
+    let (summary, body) = details(&crlf.blocks[0]);
+    assert_eq!(
+        summary,
+        &[code("one </summary> two")],
+        "three-line CRLF code span must protect the earlier closer and normalize newlines: {summary:?}"
     );
+    assert_eq!(body, &[paragraph("body")]);
 }
 
 #[test]
 fn indented_code_then_summary_in_quote() {
     let doc = parse("> <details>\n>     code\n>\n> <summary>later</summary>\n> body\n> </details>");
-    let Block::BlockQuote { blocks, .. } = &doc.blocks[0] else {
-        panic!("quote");
-    };
-    let Block::Details { summary, body, .. } = &blocks[0] else {
-        panic!("details in quote: {blocks:?}");
-    };
+    let (blocks, _) = quote_parts(&doc.blocks[0]);
+    let (summary, body) = details(&blocks[0]);
     assert!(summary.is_empty());
     assert!(
         body.iter()

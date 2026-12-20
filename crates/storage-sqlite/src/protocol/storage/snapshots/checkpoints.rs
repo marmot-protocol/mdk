@@ -1,31 +1,18 @@
 use super::{capture, format as snapshot_format, restore};
 use crate::base::connection::CachedSql;
-use crate::{
-    SqliteAccountStorage, SqliteResultExt, base::codec::SensitiveBytes,
-    base::connection::retry_on_busy, epoch_to_i64,
-};
+use crate::{SqliteAccountStorage, SqliteResultExt, base::codec::SensitiveBytes, epoch_to_i64};
 use cgka_traits::storage::{GroupStateCheckpointRef, StorageError, StorageResult};
 use cgka_traits::types::{EpochId, GroupId};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, params};
 
-pub(super) fn create_group_state_checkpoint(
+pub(in crate::protocol::storage) fn create_group_state_checkpoint(
     store: &SqliteAccountStorage,
     group_id: &GroupId,
     checkpoint: &GroupStateCheckpointRef,
 ) -> StorageResult<()> {
-    if store.connection.is_current_thread_transaction_owner() {
-        let conn = store.lock()?;
+    store.with_immediate_write(|conn| {
         store.connection.note_openmls_write_keeping_group_state();
-        return create_on_connection(&conn, group_id, checkpoint);
-    }
-    retry_on_busy(|| {
-        let mut conn = store.lock()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .storage()?;
-        store.connection.note_openmls_write_keeping_group_state();
-        create_on_connection(&tx, group_id, checkpoint)?;
-        tx.commit().storage()
+        create_on_connection(conn, group_id, checkpoint)
     })
 }
 
@@ -82,31 +69,24 @@ fn create_on_connection(
     Ok(())
 }
 
-pub(super) fn restore_group_state_checkpoint(
+pub(in crate::protocol::storage) fn restore_group_state_checkpoint(
     store: &SqliteAccountStorage,
     group_id: &GroupId,
     checkpoint_id: &str,
 ) -> StorageResult<()> {
-    if store.connection.is_current_thread_transaction_owner() {
-        let conn = store.lock()?;
+    store.with_immediate_write(|conn| {
         store.connection.note_openmls_write();
-        return restore_on_connection(&conn, group_id, checkpoint_id);
-    }
-    retry_on_busy(|| {
-        let mut conn = store.lock()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .storage()?;
-        store.connection.note_openmls_write();
-        restore_on_connection(&tx, group_id, checkpoint_id)?;
-        tx.commit().storage()
+        restore_on_connection(conn, group_id, checkpoint_id)
     })
 }
+
+const READ_CHECKPOINT: &str = "SELECT checkpoint FROM cgka_group_state_checkpoints
+             WHERE group_id = ?1 AND checkpoint_id = ?2";
 
 /// Load a branch-addressed group-state checkpoint into an isolated, ephemeral
 /// in-memory `SqliteOpenMlsStorage` without mutating `store` or taking a
 /// SQLite write lock.
-pub(super) fn load_group_state_checkpoint_readonly(
+pub(crate) fn load_group_state_checkpoint_readonly(
     store: &SqliteAccountStorage,
     group_id: &GroupId,
     checkpoint_id: &str,
@@ -115,20 +95,7 @@ pub(super) fn load_group_state_checkpoint_readonly(
         crate::protocol::openmls_storage::SqliteOpenMlsStorage,
     >,
 > {
-    let blob = {
-        let conn = store.lock()?;
-        SensitiveBytes::new(
-            conn.query_row_cached(
-                "SELECT checkpoint FROM cgka_group_state_checkpoints
-                 WHERE group_id = ?1 AND checkpoint_id = ?2",
-                params![group_id.as_slice(), checkpoint_id],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()
-            .storage()?
-            .ok_or_else(|| StorageError::SnapshotMissing(checkpoint_id.to_owned()))?,
-        )
-    };
+    let blob = super::read_blob(&*store.lock()?, READ_CHECKPOINT, group_id, checkpoint_id)?;
     let checkpoint = snapshot_format::decode_checkpoint(blob.as_slice())?;
     let openmls = restore::build_ephemeral_openmls_storage(&checkpoint.openmls_values)?;
     Ok(cgka_traits::storage::GroupCheckpointImage {
@@ -143,22 +110,12 @@ fn restore_on_connection(
     group_id: &GroupId,
     checkpoint_id: &str,
 ) -> StorageResult<()> {
-    let blob = SensitiveBytes::new(
-        conn.query_row_cached(
-            "SELECT checkpoint FROM cgka_group_state_checkpoints
-             WHERE group_id = ?1 AND checkpoint_id = ?2",
-            params![group_id.as_slice(), checkpoint_id],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .optional()
-        .storage()?
-        .ok_or_else(|| StorageError::SnapshotMissing(checkpoint_id.to_owned()))?,
-    );
+    let blob = super::read_blob(conn, READ_CHECKPOINT, group_id, checkpoint_id)?;
     let checkpoint = snapshot_format::decode_checkpoint(blob.as_slice())?;
     restore::restore_group_state(conn, group_id, &checkpoint)
 }
 
-pub(super) fn list_group_state_checkpoints(
+pub(in crate::protocol::storage) fn list_group_state_checkpoints(
     store: &SqliteAccountStorage,
     group_id: &GroupId,
 ) -> StorageResult<Vec<GroupStateCheckpointRef>> {
@@ -189,7 +146,7 @@ pub(super) fn list_group_state_checkpoints(
     .storage()
 }
 
-pub(super) fn release_group_state_checkpoint(
+pub(in crate::protocol::storage) fn release_group_state_checkpoint(
     store: &SqliteAccountStorage,
     group_id: &GroupId,
     checkpoint_id: &str,
@@ -209,9 +166,5 @@ pub(super) fn release_group_state_checkpoint(
         }
         Ok(())
     };
-    if store.connection.is_current_thread_transaction_owner() {
-        delete()
-    } else {
-        retry_on_busy(delete)
-    }
+    store.retry_write(delete)
 }

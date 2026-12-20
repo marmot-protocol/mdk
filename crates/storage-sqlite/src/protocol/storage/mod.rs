@@ -1,3 +1,10 @@
+use crate::base::connection::{CachedSql, retry_on_busy};
+use crate::{SqliteAccountStorage, SqliteResultExt, deserialize};
+use cgka_traits::storage::StorageResult;
+use rusqlite::{Connection, OptionalExtension, Params};
+use serde::de::DeserializeOwned;
+use std::collections::HashMap;
+
 mod account_device_history_key;
 mod account_device_signer;
 mod capabilities;
@@ -30,6 +37,113 @@ mod transport_routes;
 mod welcome_delivery_ledger;
 mod welcomes;
 
+fn read_record<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl Params,
+    decode: impl FnOnce(&[u8]) -> StorageResult<T>,
+) -> StorageResult<Option<T>> {
+    conn.query_row_cached(sql, params, |row| row.get::<_, Vec<u8>>(0))
+        .optional()
+        .storage()?
+        .as_deref()
+        .map(decode)
+        .transpose()
+}
+
+fn requests_by_group_hex<T: DeserializeOwned>(
+    conn: &Connection,
+    sql: &str,
+) -> StorageResult<HashMap<String, T>> {
+    let mut statement = conn.prepare_cached(sql).storage()?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .storage()?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .storage()?;
+    rows.into_iter()
+        .map(|(group_id, record)| Ok((hex::encode(group_id), deserialize(&record)?)))
+        .collect()
+}
+
+impl SqliteAccountStorage {
+    fn with_immediate_write<T>(
+        &self,
+        mutate: impl Fn(&rusqlite::Connection) -> StorageResult<T>,
+    ) -> StorageResult<T> {
+        // #424: when this runs inside an engine `with_transaction` (convergence
+        // apply path), the outer SQL transaction is already open and owns
+        // commit/rollback, so we must not start a nested one. Mirror the
+        // openmls value-store pattern: operate directly on the locked
+        // connection when we're the transaction owner, otherwise wrap our own.
+        if self.connection.is_current_thread_transaction_owner() {
+            let conn = self.lock()?;
+            mutate(&conn)
+        } else {
+            // #484: own a fresh transaction here, so retry the whole
+            // read-modify-write on transient lock contention. SQLite rolls the
+            // transaction back on SQLITE_BUSY, so re-running from BEGIN is safe
+            // and idempotent.
+            retry_on_busy(|| {
+                let mut conn = self.lock()?;
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .storage()?;
+                let value = mutate(&tx)?;
+                tx.commit().storage()?;
+                Ok(value)
+            })
+        }
+    }
+
+    fn list_records<T>(
+        &self,
+        sql: &str,
+        params: impl Params,
+        decode: impl Fn(&[u8]) -> StorageResult<T>,
+    ) -> StorageResult<Vec<T>> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare_cached(sql).storage()?;
+        let records = statement
+            .query_map(params, |row| row.get::<_, Vec<u8>>(0))
+            .storage()?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .storage()?;
+        records.iter().map(|bytes| decode(bytes)).collect()
+    }
+
+    fn retry_write<T>(&self, op: impl Fn() -> StorageResult<T>) -> StorageResult<T> {
+        if self.connection.is_current_thread_transaction_owner() {
+            op()
+        } else {
+            retry_on_busy(op)
+        }
+    }
+}
+
+#[cfg(test)]
+fn message_event(
+    group_id: cgka_traits::GroupId,
+    message_id: cgka_traits::MessageId,
+    epoch: u64,
+) -> cgka_traits::engine::GroupEvent {
+    use cgka_traits::engine::GroupEvent;
+    use cgka_traits::types::{EpochId, MemberId};
+    GroupEvent::MessageReceived {
+        authority: None,
+        group_id,
+        message_id,
+        sender: MemberId::new(vec![7; 32]),
+        sender_leaf_index: None,
+        epoch: EpochId(epoch),
+        payload: b"authenticated chat".to_vec(),
+        retention: None,
+        encrypted_media_secret: None,
+    }
+}
+
 /// A database file that a test opens twice, so one connection can hold the
 /// write lock while the store under test works on the other.
 ///
@@ -46,7 +160,7 @@ pub(crate) mod write_contention {
     use std::thread::JoinHandle;
     use std::time::Duration;
 
-    const KEY: &str = "write contention test key";
+    const KEY: [u8; 32] = [0x83; 32];
 
     /// Busy-handler calls, each after a 1 ms sleep, before the first attempt
     /// under [`Release::AfterAFailedAttempt`] gives up with `SQLITE_BUSY`.
@@ -150,7 +264,7 @@ pub(crate) mod write_contention {
     }
 
     fn open(path: &Path) -> SqliteAccountStorage {
-        let key = SqlCipherKey::new(KEY).unwrap();
+        let key = SqlCipherKey::raw(KEY);
         SqliteAccountStorage::open_encrypted_with_options(
             path,
             &key,

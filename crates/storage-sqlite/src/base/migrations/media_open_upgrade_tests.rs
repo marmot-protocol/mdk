@@ -8,7 +8,7 @@ fn encrypted_fixture() -> (tempfile::TempDir, Connection) {
     let path = directory.path().join("fixture.sqlite");
     fs_private::ensure_private_db_files(&path).unwrap();
     let connection = Connection::open(path).unwrap();
-    let key = SqlCipherKey::new("synthetic-upgrade-regression".to_owned()).unwrap();
+    let key = SqlCipherKey::raw([0x71; 32]);
     open_hardened_sqlcipher(&connection, &key, SqlCipherHardening::live_cache()).unwrap();
     connection.execute_batch("PRAGMA foreign_keys=ON;
         CREATE TABLE attachment_acquisition(token BLOB PRIMARY KEY,state INTEGER,cancelled INTEGER DEFAULT 0,permission_paused INTEGER DEFAULT 0);
@@ -391,7 +391,7 @@ fn failed_parent_rebuild_rolls_back_and_restores_foreign_key_enforcement() {
 #[test]
 fn observer_faults_do_not_change_storage_results_and_progress_names_the_migration() {
     let root = tempfile::tempdir().unwrap();
-    let key = SqlCipherKey::new("synthetic-observation".to_owned()).unwrap();
+    let key = SqlCipherKey::raw([0x72; 32]);
     let progress = std::cell::RefCell::new(Vec::new());
     let observer = |value| {
         progress.borrow_mut().push(value);
@@ -460,7 +460,7 @@ fn media_layout_fixture(
     let path = root.path().join("prior.sqlite");
     fs_private::ensure_private_db_files(&path).unwrap();
     let mut connection = Connection::open(&path).unwrap();
-    let key = SqlCipherKey::new("synthetic-prior-store".to_owned()).unwrap();
+    let key = SqlCipherKey::raw([0x73; 32]);
     open_hardened_sqlcipher(&connection, &key, SqlCipherHardening::live_cache()).unwrap();
     connection
         .execute_batch(include_str!("../../../fixtures/account-v0.10.4.sql"))

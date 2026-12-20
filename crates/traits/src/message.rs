@@ -1,6 +1,6 @@
 //! Stored message records and their state machine.
 //!
-//! The state machine matches `cgka-engine-design.md:48-54`: messages live in
+//! Messages live in
 //! a typed state that the engine + coordinator walk through as processing
 //! progresses. Kept here (and not inside the engine) so the storage backend
 //! can query "what's retryable?" without cracking engine internals.

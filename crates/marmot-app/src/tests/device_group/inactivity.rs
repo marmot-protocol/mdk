@@ -6,6 +6,7 @@
 //! its own mark, and a device that can no longer catch up is offered the
 //! explicit reset (D112).
 
+use super::devices::{published_count, status_of};
 use super::heartbeats::{age_heartbeat, devices_storage, entry_of, heartbeat_sent, listed};
 use super::*;
 use crate::DeviceLinkOp;
@@ -96,8 +97,8 @@ fn age_sibling(reader: &mut AppClient, device: &AppClient, age: u64, last_caught
         .unwrap();
 }
 
-fn status_of(reader: &AppClient, group: &GroupId, device: &AppClient) -> DeviceStatusV1 {
-    roster(reader, group).devices[&slot_of(device)].status
+fn assert_laptop_status(devices: &Devices, group: &GroupId, expected: DeviceStatusV1) {
+    assert_eq!(status_of(&devices.phone, group, &devices.laptop), expected);
 }
 
 /// A sibling is marked `inactive` once its clock reaches 30 days, but only
@@ -116,20 +117,14 @@ async fn a_sibling_is_marked_after_thirty_caught_up_days_and_clears_its_own_mark
         60,
     );
 
-    let before = removal::published_count(&devices.relay);
+    let before = published_count(&devices.relay);
     devices.phone.run_due_maintenance().await.unwrap();
-    assert_eq!(removal::published_count(&devices.relay), before);
-    assert_eq!(
-        status_of(&devices.phone, &group, &devices.laptop),
-        DeviceStatusV1::Active
-    );
+    assert_eq!(published_count(&devices.relay), before);
+    assert_laptop_status(&devices, &group, DeviceStatusV1::Active);
 
     prove_history(&devices.phone, &group);
     devices.phone.run_due_maintenance().await.unwrap();
-    assert_eq!(
-        status_of(&devices.phone, &group, &devices.laptop),
-        DeviceStatusV1::Inactive
-    );
+    assert_laptop_status(&devices, &group, DeviceStatusV1::Inactive);
     assert_eq!(
         listed(&mut devices.phone, &devices.laptop).status,
         LinkedDeviceStatus::Inactive
@@ -160,18 +155,12 @@ async fn a_sibling_is_marked_after_thirty_caught_up_days_and_clears_its_own_mark
     // The phone has counted no heartbeat of the laptop's, so only the clear
     // keeps it from marking the laptop again.
     deliver_all(&mut devices.phone, &devices.relay).await;
-    assert_eq!(
-        status_of(&devices.phone, &group, &devices.laptop),
-        DeviceStatusV1::Active
-    );
-    let before = removal::published_count(&devices.relay);
+    assert_laptop_status(&devices, &group, DeviceStatusV1::Active);
+    let before = published_count(&devices.relay);
     devices.phone.run_due_maintenance().await.unwrap();
     devices.phone.run_due_maintenance().await.unwrap();
-    assert_eq!(removal::published_count(&devices.relay), before);
-    assert_eq!(
-        status_of(&devices.phone, &group, &devices.laptop),
-        DeviceStatusV1::Active
-    );
+    assert_eq!(published_count(&devices.relay), before);
+    assert_laptop_status(&devices, &group, DeviceStatusV1::Active);
 }
 
 /// A marked device back after more than a day restarts its clock on the
@@ -247,10 +236,7 @@ async fn a_gap_of_more_than_a_day_between_caught_up_passes_restarts_every_clock(
         RUNNING_GAP_SECS + 60,
     );
     devices.phone.run_due_maintenance().await.unwrap();
-    assert_eq!(
-        status_of(&devices.phone, &group, &devices.laptop),
-        DeviceStatusV1::Active
-    );
+    assert_laptop_status(&devices, &group, DeviceStatusV1::Active);
     let clock = devices_storage(&devices.phone)
         .device_inactivity_clock()
         .unwrap()
@@ -264,10 +250,7 @@ async fn a_gap_of_more_than_a_day_between_caught_up_passes_restarts_every_clock(
         RUNNING_GAP_SECS - 60,
     );
     devices.phone.run_due_maintenance().await.unwrap();
-    assert_eq!(
-        status_of(&devices.phone, &group, &devices.laptop),
-        DeviceStatusV1::Inactive
-    );
+    assert_laptop_status(&devices, &group, DeviceStatusV1::Inactive);
 }
 
 /// History since the clock last restarted that the retention floor overtook
@@ -299,10 +282,7 @@ async fn a_remainder_since_the_last_restart_restarts_every_clock() {
         60,
     );
     devices.phone.run_due_maintenance().await.unwrap();
-    assert_eq!(
-        status_of(&devices.phone, &group, &devices.laptop),
-        DeviceStatusV1::Active
-    );
+    assert_laptop_status(&devices, &group, DeviceStatusV1::Active);
     let clock = storage.device_inactivity_clock().unwrap().unwrap();
     assert!(clock.caught_up_at >= now, "the pass was caught up");
     assert_eq!(clock.restarted_at, clock.caught_up_at);
@@ -344,10 +324,7 @@ async fn an_inactive_sibling_is_removed_at_ninety_days_unless_kept() {
         60,
     );
     devices.phone.run_due_maintenance().await.unwrap();
-    assert_eq!(
-        status_of(&devices.phone, &group, &devices.laptop),
-        DeviceStatusV1::Inactive
-    );
+    assert_laptop_status(&devices, &group, DeviceStatusV1::Inactive);
     devices.phone.run_due_maintenance().await.unwrap();
     assert!(
         roster(&devices.phone, &group)
@@ -409,10 +386,10 @@ async fn a_device_stuck_behind_a_missed_commit_is_offered_the_reset() {
         .rename_linked_device(&phone_slot, "Phone")
         .await
         .unwrap();
-    let mut cursor = removal::published_count(&devices.relay);
+    let mut cursor = published_count(&devices.relay);
     super::heartbeats::age_heartbeat(&devices.phone);
     devices.phone.run_due_maintenance().await.unwrap();
-    assert!(removal::published_count(&devices.relay) > cursor);
+    assert!(published_count(&devices.relay) > cursor);
     deliver_new(&mut devices.laptop, &devices.relay, &mut cursor).await;
     devices.laptop.sync().await.unwrap();
     assert_eq!(

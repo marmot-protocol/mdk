@@ -144,7 +144,7 @@ pub(crate) use push::{TestPushOverride, TestPushOverrideGuard};
 pub(crate) use sync::epoch_stall_now_ms;
 pub(crate) use sync::{
     CommittedSyncProgress, ConvergenceScheduleState, DrainCompletion, DrainYieldSignal,
-    EpochBackfillRunOutcome, LiveDeliveryOutcome, RetainedSendWake, SyncMode,
+    EpochBackfillRunOutcome, LiveDeliveryOutcome, RetainedSendWake,
 };
 
 #[cfg(test)]
@@ -1175,6 +1175,15 @@ pub(crate) enum BackupEligibility {
     KeptKey(bool),
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PendingStitchedReInitDivider {
+    pub(crate) predecessor_group_id_hex: String,
+    pub(crate) successor_group_id_hex: String,
+    pub(crate) old_group_epoch: u64,
+    pub(crate) new_ciphersuite: u16,
+    pub(crate) stitched_at: Option<i64>,
+}
+
 pub struct AppClient {
     /// Runs once right after the next projection checkpoint's save, before
     /// anything else reads storage.
@@ -1412,6 +1421,10 @@ pub struct AppClient {
     /// Predecessor/intermediate hops whose push retirement remains to be run
     /// after `stitch_all_pending_reinit_continuity` committed in SQLite.
     pub(crate) pending_stitch_retire_hops: Vec<String>,
+    /// Stitched continuity edges whose `group_reinitialized` system divider
+    /// still needs to be projected after `stitch_all_pending_reinit_continuity`
+    /// committed in SQLite.
+    pub(crate) pending_stitch_reinit_system_rows: Vec<PendingStitchedReInitDivider>,
     /// Head hops whose push share / chat-list refresh remains to be run after
     /// `stitch_all_pending_reinit_continuity` committed in SQLite.
     pub(crate) pending_stitch_head_syncs: Vec<String>,
@@ -1918,6 +1931,22 @@ pub(crate) enum MaintenancePasses {
 }
 
 impl AppClient {
+    fn account_storage(&self) -> Result<storage_sqlite::SqliteAccountStorage, AppError> {
+        self.app.account_storage(&self.state.label)
+    }
+
+    fn app_storage(&self) -> Result<storage_sqlite::SqliteAppStorage, AppError> {
+        Ok(self.account_storage()?.app_storage())
+    }
+
+    fn group_action(&self, action: &'static str) -> marmot_observability::ObservedOperation {
+        self.app.inner.product_analytics.observed(
+            crate::ProductFamily::Group,
+            action,
+            crate::ProductUnit::Action,
+        )
+    }
+
     pub(crate) fn lane_step(&self, operation: crate::RuntimePerformanceOperation) -> LaneStep {
         LaneStep(
             self.runtime_telemetry
@@ -2120,22 +2149,19 @@ impl AppClient {
             }
             // `None` while the primary is not out; otherwise whether this
             // suite's KeyPackage is.
-            let state = self
-                .app
-                .account_storage(&self.state.label)
-                .and_then(|storage| {
-                    if !storage
-                        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
-                        .is_some_and(|primary| primary.authored_event_id.is_some())
-                    {
-                        return Ok(None);
-                    }
-                    Ok(Some(
-                        storage
-                            .key_package_lifecycle(suite)?
-                            .is_some_and(|lifecycle| published(&lifecycle)),
-                    ))
-                });
+            let state = self.account_storage().and_then(|storage| {
+                if !storage
+                    .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
+                    .is_some_and(|primary| primary.authored_event_id.is_some())
+                {
+                    return Ok(None);
+                }
+                Ok(Some(
+                    storage
+                        .key_package_lifecycle(suite)?
+                        .is_some_and(|lifecycle| published(&lifecycle)),
+                ))
+            });
             let result = match state {
                 Ok(Some(false)) => {
                     // Open-time automatic maintenance retries only an
@@ -2196,8 +2222,7 @@ impl AppClient {
                 continue;
             }
             let published = self
-                .app
-                .account_storage(&self.state.label)
+                .account_storage()
                 .and_then(|storage| Ok(storage.key_package_lifecycle(suite)?))
                 .map(|lifecycle| {
                     lifecycle.is_some_and(|lifecycle| lifecycle.authored_event_id.is_some())
@@ -2244,8 +2269,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<cgka_traits::GroupMaintenanceStatus, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         Ok(self.runtime.maintenance_status(group_id)?)
     }
 
@@ -2268,8 +2292,7 @@ impl AppClient {
     }
 
     pub fn schedule_manual_self_update(&mut self, group_id: &GroupId) -> Result<String, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         Ok(hex::encode(
             self.runtime
                 .schedule_manual_self_update(group_id)?
@@ -2741,9 +2764,7 @@ impl AppClient {
             recorded_at: now,
             updated_at: now,
         };
-        self.app
-            .account_storage(&self.state.label)?
-            .app_storage()
+        self.app_storage()?
             .stage_prepared_group_image_upload(&record)?;
         Ok(prepared_group_image_status(&record.status()))
     }
@@ -2753,9 +2774,7 @@ impl AppClient {
         upload_id: &str,
     ) -> Result<AppPreparedGroupImageUpload, AppError> {
         let record = self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
+            .app_storage()?
             .prepared_group_image_upload(upload_id)?
             .ok_or_else(|| {
                 AppError::InvalidEncryptedMedia("prepared group image upload was not found".into())
@@ -2767,9 +2786,7 @@ impl AppClient {
         &self,
     ) -> Result<Vec<AppPreparedGroupImageUpload>, AppError> {
         Ok(self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
+            .app_storage()?
             .list_prepared_group_image_upload_statuses()?
             .iter()
             .map(prepared_group_image_status)
@@ -2784,9 +2801,7 @@ impl AppClient {
         &self,
     ) -> Result<(Vec<AppPreparedGroupImageUpload>, HashSet<String>), AppError> {
         let checked = self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
+            .app_storage()?
             .list_prepared_group_image_upload_statuses_with_record_check()?;
         let unread = checked
             .iter()
@@ -2806,7 +2821,7 @@ impl AppClient {
         server: Option<String>,
         allow_loopback_http: bool,
     ) -> Result<PreparedGroupImageUploadStart, AppError> {
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         let record = storage
             .prepared_group_image_upload(upload_id)?
             .ok_or_else(|| {
@@ -2901,7 +2916,7 @@ impl AppClient {
         upload_id: &str,
         result: &Result<(), AppError>,
     ) -> Result<AppPreparedGroupImageUpload, AppError> {
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         let now = unix_now_seconds();
         match result {
             Ok(()) => storage.mark_prepared_group_image_upload_uploaded(upload_id, now)?,
@@ -2949,7 +2964,7 @@ impl AppClient {
             missing
                 .retain(|group_id| !projected.contains(hex::encode(group_id.as_slice()).as_str()));
         }
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         let local = self.app.member_id(&self.state.label)?;
         let peer = self.app.member_id(peer_account_id_hex)?;
         for group_id in missing {
@@ -3160,7 +3175,7 @@ impl AppClient {
         upload_id: &str,
         telemetry: &PerformanceRecorder,
     ) -> Result<crate::GroupMemberResult<CanonicalCreatedGroup>, AppError> {
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         let record = storage
             .prepared_group_image_upload(upload_id)?
             .ok_or_else(|| {
@@ -3309,11 +3324,7 @@ impl AppClient {
         if name.trim().is_empty()
             && member_refs.len() == 1
             && let Ok(member) = crate::ids::account_id_hex_from_ref(member_refs[0])
-            && self
-                .app
-                .account_storage(&self.state.label)?
-                .app_storage()
-                .is_user_blocked(&member)?
+            && self.app_storage()?.is_user_blocked(&member)?
         {
             return Err(AppError::UserBlocked);
         }
@@ -3553,13 +3564,10 @@ impl AppClient {
 
         request.members = members;
         if let Some(upload_id) = prepared_upload_id.as_deref() {
-            self.app
-                .account_storage(&self.state.label)?
-                .app_storage()
-                .save_prepared_image_members(
-                    upload_id,
-                    &serde_json::to_string(&(PREPARED_MEMBER_REPORT_VERSION, &member_outcomes))?,
-                )?;
+            self.app_storage()?.save_prepared_image_members(
+                upload_id,
+                &serde_json::to_string(&(PREPARED_MEMBER_REPORT_VERSION, &member_outcomes))?,
+            )?;
         }
         let preview_siblings = self.preview_founding_sibling_key_packages(
             &request,
@@ -3610,19 +3618,16 @@ impl AppClient {
         // If this best-effort write fails, retry scans the authoritative engine
         // component state above before attempting another create.
         if let Some(upload_id) = prepared_upload_id.as_deref()
-            && let Err(error) = self
-                .app
-                .account_storage(&self.state.label)
-                .and_then(|storage| {
-                    storage
-                        .app_storage()
-                        .consume_prepared_group_image_upload(
-                            upload_id,
-                            &hex::encode(group_id.as_slice()),
-                            unix_now_seconds(),
-                        )
-                        .map_err(AppError::from)
-                })
+            && let Err(error) = self.account_storage().and_then(|storage| {
+                storage
+                    .app_storage()
+                    .consume_prepared_group_image_upload(
+                        upload_id,
+                        &hex::encode(group_id.as_slice()),
+                        unix_now_seconds(),
+                    )
+                    .map_err(AppError::from)
+            })
         {
             tracing::warn!(
                 target: "marmot_app::client",
@@ -3798,16 +3803,12 @@ impl AppClient {
     }
 
     fn delete_pre_commit_founding_invite_plan(&self, plan_id: &str) {
-        if let Err(error) = self
-            .app
-            .account_storage(&self.state.label)
-            .and_then(|storage| {
-                storage
-                    .app_storage()
-                    .delete_invite_plan(plan_id)
-                    .map_err(AppError::from)
-            })
-        {
+        if let Err(error) = self.account_storage().and_then(|storage| {
+            storage
+                .app_storage()
+                .delete_invite_plan(plan_id)
+                .map_err(AppError::from)
+        }) {
             tracing::warn!(
                 target: "marmot_app::client",
                 method = "delete_pre_commit_founding_invite_plan",
@@ -4268,8 +4269,7 @@ impl AppClient {
         group_id: &GroupId,
         profiles: &HashMap<String, String>,
     ) -> Result<Vec<AppGroupMemberRecord>, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         self.members_with_profiles_unchecked(group_id, profiles)
     }
 
@@ -4296,8 +4296,7 @@ impl AppClient {
     }
 
     pub fn group_mls_state(&self, group_id: &GroupId) -> Result<AppGroupMlsState, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         self.group_mls_state_unchecked(group_id)
     }
 
@@ -4405,6 +4404,11 @@ impl AppClient {
         } else {
             self.runtime.group_ciphersuite_id(group_id)?
         };
+        let encryption_status = if group.is_terminal() {
+            crate::AppGroupEncryptionStatus::Unavailable
+        } else {
+            crate::AppGroupEncryptionStatus::from_live_ciphersuite(ciphersuite)
+        };
         let leaf_count = u32::try_from(group.members.len()).unwrap_or(u32::MAX);
         Ok(AppGroupMlsState {
             group_id_hex: hex::encode(group_id.as_slice()),
@@ -4412,6 +4416,7 @@ impl AppClient {
             lifecycle_state,
             epoch: group.epoch.0,
             ciphersuite,
+            encryption_status,
             member_count: crate::groups::member_account_count(&group.members),
             leaf_count,
             unrecoverable: group.unrecoverable,
@@ -4490,8 +4495,7 @@ impl AppClient {
         group_id: &GroupId,
         component_id: cgka_traits::AppComponentId,
     ) -> Result<SecretBytes, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         Ok(self.runtime.safe_export_secret(group_id, component_id)?)
     }
 
@@ -4501,8 +4505,7 @@ impl AppClient {
         label: &str,
         length: usize,
     ) -> Result<SecretBytes, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         Ok(self.runtime.exporter_secret(group_id, label, length)?)
     }
 
@@ -4636,6 +4639,40 @@ impl AppClient {
         .await
     }
 
+    fn invite_audit_context(
+        admins: &[cgka_traits::MemberId],
+        accounts: usize,
+    ) -> AuditEventContext {
+        let mut fields = vec!["members"];
+        let mut components = Vec::new();
+        if !admins.is_empty() {
+            fields.push("admins");
+            components.push(GROUP_ADMIN_POLICY_COMPONENT_ID);
+        }
+        Self::local_human_action_context(
+            "invite_members",
+            fields,
+            components,
+            Some(accounts as u64),
+        )
+    }
+
+    async fn invite_pre_send_sync(
+        &mut self,
+        group_id: &GroupId,
+        telemetry: Option<&PerformanceRecorder>,
+    ) -> Result<(), AppError> {
+        let started_at = PerformanceTimer::start();
+        let sync = self.sync_runtime_group_for_send(Some(group_id)).await;
+        record_app_performance(
+            telemetry,
+            AppPerformanceOperation::GroupInvitePreSendSync,
+            started_at.elapsed(),
+            sync.is_ok(),
+        );
+        self.tolerate_pre_send_sync_failure("invite_members", sync)
+    }
+
     pub(crate) async fn invite_members_with_plan_optional_telemetry(
         &mut self,
         group_id: &GroupId,
@@ -4645,23 +4682,10 @@ impl AppClient {
         allow_durable_plan: bool,
         telemetry: Option<&PerformanceRecorder>,
     ) -> Result<crate::AppInviteMembersOutcome, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         let has_active_plan = self.has_active_invite_plan_for_group(group_id)?;
         if allow_durable_plan && has_active_plan {
-            if let Ok(group) = self.runtime.group_record(group_id)
-                && group.is_terminal()
-            {
-                let group_id_hex = hex::encode(group_id.as_slice());
-                return Err(if group.removed {
-                    AppError::GroupRemoved(group_id_hex)
-                } else {
-                    AppError::GroupDisbanding(group_id_hex)
-                });
-            }
-            if self.runtime.disbanding_in_progress(group_id)? {
-                return Err(AppError::GroupDisbanding(hex::encode(group_id.as_slice())));
-            }
+            self.require_active_group(group_id)?;
         } else {
             self.ensure_group_commit_admitted(group_id)?;
             if !allow_durable_plan && has_active_plan {
@@ -4774,34 +4798,13 @@ impl AppClient {
         );
         routing_refresh?;
 
-        let mut affected_fields = vec!["members"];
-        let mut affected_components = Vec::new();
-        if !initial_admins.is_empty() {
-            affected_fields.push("admins");
-            affected_components.push(GROUP_ADMIN_POLICY_COMPONENT_ID);
-        }
         // The people invited, not their devices' KeyPackages.
-        let audit_context = Self::local_human_action_context(
-            "invite_members",
-            affected_fields,
-            affected_components,
-            Some(
-                member_outcomes
-                    .iter()
-                    .filter(|outcome| outcome.status == crate::MemberResolutionStatus::Selected)
-                    .count() as u64,
-            ),
-        );
-
-        let pre_send_sync_started_at = PerformanceTimer::start();
-        let pre_send_sync = self.sync_runtime_group_for_send(Some(group_id)).await;
-        record_app_performance(
-            telemetry,
-            AppPerformanceOperation::GroupInvitePreSendSync,
-            pre_send_sync_started_at.elapsed(),
-            pre_send_sync.is_ok(),
-        );
-        self.tolerate_pre_send_sync_failure("invite_members", pre_send_sync)?;
+        let selected_count = member_outcomes
+            .iter()
+            .filter(|outcome| outcome.status == crate::MemberResolutionStatus::Selected)
+            .count();
+        let audit_context = Self::invite_audit_context(&initial_admins, selected_count);
+        self.invite_pre_send_sync(group_id, telemetry).await?;
 
         let result = match if allow_durable_plan {
             self.maybe_plan_durable_invite(
@@ -4847,10 +4850,6 @@ impl AppClient {
                 // Preserve key packages across the fast path only when durable
                 // planning is enabled and multiple accounts are selected so an
                 // unexpected runtime EventTooLarge can bisect cleanly.
-                let selected_count = member_outcomes
-                    .iter()
-                    .filter(|outcome| outcome.status == crate::MemberResolutionStatus::Selected)
-                    .count();
                 let fallback_inputs = (allow_durable_plan && selected_count > 1)
                     .then(|| (key_packages.clone(), initial_admins.clone()));
 
@@ -4875,24 +4874,14 @@ impl AppClient {
                             plan: None,
                         })
                     }
-                    invite_plans::StagedInviteCommitOutcome::Refused(error) => {
-                        self.finish_or_bisect_fast_path_refusal(
-                            group_id,
-                            error,
-                            fallback_inputs,
-                            member_outcomes,
-                            has_active_plan,
-                            telemetry,
-                        )
-                        .await
-                    }
                     invite_plans::StagedInviteCommitOutcome::PublishFailed {
-                        commit_id_hex,
+                        ref commit_id_hex,
                         error,
-                    } => {
-                        if self.invite_plan_commit_is_still_pending(group_id, &commit_id_hex)? {
-                            return Err(error);
-                        }
+                    } if self.invite_plan_commit_is_still_pending(group_id, commit_id_hex)? => {
+                        return Err(error);
+                    }
+                    invite_plans::StagedInviteCommitOutcome::PublishFailed { error, .. }
+                    | invite_plans::StagedInviteCommitOutcome::Refused(error) => {
                         self.finish_or_bisect_fast_path_refusal(
                             group_id,
                             error,
@@ -4947,16 +4936,10 @@ impl AppClient {
         group_id: &GroupId,
         member_refs: &[&str],
     ) -> Result<SendSummary, AppError> {
-        let observed = self.app.inner.product_analytics.observed(
-            crate::ProductFamily::Group,
-            "remove_members",
-            crate::ProductUnit::Action,
-        );
-        observed
+        self.group_action("remove_members")
             .run_async(
                 boxed(move || async move {
-                    let group_id = &self.resolve_group_id(group_id)?;
-                    self.ensure_group(group_id)?;
+                    let group_id = &self.resolve_existing_group(group_id)?;
                     self.ensure_group_commit_admitted(group_id)?;
                     let mut members = Vec::with_capacity(member_refs.len());
                     for member in member_refs {
@@ -4978,19 +4961,15 @@ impl AppClient {
                     let wake_snapshot =
                         self.snapshot_group_push_tokens_for_members(group_id, &target_hexes);
                     let effects = self
-                        .runtime
-                        .send_host_change_with_audit_context(
+                        .send_group_change(
+                            group_id,
                             SendIntent::RemoveMembers {
                                 group_id: group_id.clone(),
                                 members,
                             },
-                            audit_context.clone(),
+                            audit_context,
                         )
                         .await?;
-                    self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-                        .await?;
-                    self.record_human_action_succeeded(group_id, &audit_context, &effects);
-                    self.remember_published_reports(&effects);
                     self.refresh_group(group_id);
                     self.cleanup_stale_push_tokens_best_effort(group_id);
                     self.save_state_with_pending_local_group_deletion_frontier_clears()?;
@@ -5023,8 +5002,7 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<sign_out::SignOutLeave, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         if self
             .runtime
             .leave_in_progress(group_id)
@@ -5065,8 +5043,7 @@ impl AppClient {
     /// (`reconcile_canonical_self_membership`), so if this write fails the
     /// next account open finishes it.
     pub fn cancel_leave(&mut self, group_id: &GroupId) -> Result<(), AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         self.runtime.cancel_leave(group_id)?;
         self.pending_convergence_groups.insert(group_id.clone());
         self.reconcile_canonical_self_membership(group_id)?;
@@ -5083,6 +5060,15 @@ impl AppClient {
     pub fn dismiss_reinit_successor_notice(&mut self, group_id: &GroupId) -> Result<(), AppError> {
         self.ensure_group(group_id)?;
         self.runtime.dismiss_reinit_predecessor(group_id)?;
+        let group_id_hex = hex::encode(group_id.as_slice());
+        if self
+            .app
+            .account_storage(&self.state.label)?
+            .app_storage()
+            .mark_group_reinit_dismissed(&group_id_hex)?
+        {
+            self.app.invalidate_chat_list_projection(&self.state.label);
+        }
         Ok(())
     }
 
@@ -5091,12 +5077,7 @@ impl AppClient {
         group_id: &GroupId,
         reason: AccountLeaveReason<'_>,
     ) -> Result<SendSummary, AppError> {
-        let observed = self.app.inner.product_analytics.observed(
-            crate::ProductFamily::Group,
-            "leave",
-            crate::ProductUnit::Action,
-        );
-        observed
+        self.group_action("leave")
             .run_async(
                 boxed(move || async move {
                     let group_id = &self.resolve_group_id(group_id)?;
@@ -5119,8 +5100,7 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<SendSummary, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         self.ensure_group_commit_admitted(group_id)?;
         let audit_context = Self::local_human_action_context(
             "enable_group_disbanding",
@@ -5134,20 +5114,15 @@ impl AppClient {
         self.sync_runtime_groups_for_send("enable_group_disbanding", Some(group_id))
             .await?;
         let effects = self
-            .runtime
-            .send_host_change_with_audit_context(
+            .send_group_change(
+                group_id,
                 SendIntent::EnableDisbanding {
                     group_id: group_id.clone(),
                 },
-                audit_context.clone(),
+                audit_context,
             )
             .await?;
-        self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-            .await?;
-        self.record_human_action_succeeded(group_id, &audit_context, &effects);
-        self.remember_published_reports(&effects);
-        self.refresh_group(group_id);
-        self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        self.refresh_and_save_group(group_id)?;
         // Enabling lifecycle-v1 changes eligibility, not group history. It
         // intentionally emits no kind-1210 system row.
         Ok(send_summary_from_effects(&effects))
@@ -5163,8 +5138,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<crate::AppAccountDevicesReadiness, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         let activation = self
             .runtime
             .account_devices_activation_refusal(group_id)?
@@ -5206,8 +5180,7 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<SendSummary, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         self.ensure_group_commit_admitted(group_id)?;
         let audit_context = Self::local_human_action_context(
             "enable_account_devices",
@@ -5221,20 +5194,15 @@ impl AppClient {
         self.sync_runtime_groups_for_send("enable_account_devices", Some(group_id))
             .await?;
         let effects = self
-            .runtime
-            .send_host_change_with_audit_context(
+            .send_group_change(
+                group_id,
                 SendIntent::EnableAccountDevices {
                     group_id: group_id.clone(),
                 },
-                audit_context.clone(),
+                audit_context,
             )
             .await?;
-        self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-            .await?;
-        self.record_human_action_succeeded(group_id, &audit_context, &effects);
-        self.remember_published_reports(&effects);
-        self.refresh_group(group_id);
-        self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        self.refresh_and_save_group(group_id)?;
         // Like enabling disbanding, this changes what the group allows, not
         // its history, so it emits no kind-1210 system row.
         Ok(send_summary_from_effects(&effects))
@@ -5246,16 +5214,10 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<AppDisbandRequest, AppError> {
-        let observed = self.app.inner.product_analytics.observed(
-            crate::ProductFamily::Group,
-            "disband",
-            crate::ProductUnit::Action,
-        );
-        observed
+        self.group_action("disband")
             .run_async(
                 boxed(move || async move {
-                    let group_id = &self.resolve_group_id(group_id)?;
-                    self.ensure_group(group_id)?;
+                    let group_id = &self.resolve_existing_group(group_id)?;
                     self.ensure_group_change_admitted(group_id)?;
                     let audit_context = Self::local_human_action_context(
                         "disband_group",
@@ -5305,8 +5267,7 @@ impl AppClient {
     }
 
     pub fn acknowledge_disband_failure(&mut self, group_id: &GroupId) -> Result<bool, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         Ok(self.runtime.acknowledge_disband_failure(group_id)?)
     }
 
@@ -5383,26 +5344,10 @@ impl AppClient {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|(group, _), _| group != group_hex);
-            self.pending_group_projection_updates.remove(group_hex);
-            self.pending_local_group_deletion_frontier_clears
-                .remove(group_hex);
+            self.clear_pending_group_projection(group_hex);
             self.encrypted_media_not_required_epochs.remove(group_hex);
         }
-        self.pending_projection_updates
-            .retain(|update| !chain_hex.contains(&update.group_id_hex));
-        self.pending_stitch_projection_updates
-            .retain(|update| !chain_hex.contains(&update.group_id_hex));
-        self.pending_stitch_retire_hops
-            .retain(|hop| !chain_hex.contains(hop));
-        self.pending_stitch_head_syncs
-            .retain(|hop| !chain_hex.contains(hop));
-        if changed {
-            self.reinit_lineage_revision = self.reinit_lineage_revision.wrapping_add(1);
-            self.app
-                .inner
-                .reinit_lineage_generation
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-        }
+        self.clear_pending_chain_projections(&chain_hex, changed);
         self.pending_welcome_delivery_events
             .retain(|event| !chain_hex.contains(&event.group_id_hex));
         self.app
@@ -5424,10 +5369,7 @@ impl AppClient {
     pub(crate) fn is_group_forgotten(&self, group_id: &GroupId) -> Result<bool, AppError> {
         use cgka_traits::storage::GroupStorage;
         let group_id = &self.resolve_group_id(group_id)?;
-        Ok(self
-            .app
-            .account_storage(&self.state.label)?
-            .is_group_forgotten(group_id)?)
+        Ok(self.account_storage()?.is_group_forgotten(group_id)?)
     }
 
     /// Delete only this group's app-local data. This intentionally does not send
@@ -5439,12 +5381,7 @@ impl AppClient {
     /// restored without restoring the projection. The durable deletion frontier
     /// filters historical replay until a strictly newer app message arrives.
     pub async fn delete_group_local(&mut self, group_id: &GroupId) -> Result<bool, AppError> {
-        let observed = self.app.inner.product_analytics.observed(
-            crate::ProductFamily::Group,
-            "delete",
-            crate::ProductUnit::Action,
-        );
-        observed
+        self.group_action("delete")
             .run_async(
                 boxed(move || async move {
                     let group_id = &self.resolve_group_id(group_id)?;
@@ -5517,25 +5454,9 @@ impl AppClient {
                         self.forget_pending_effect_projections(&hop);
                     }
                     for hop_hex in &chain_hex {
-                        self.pending_group_projection_updates.remove(hop_hex);
-                        self.pending_local_group_deletion_frontier_clears
-                            .remove(hop_hex);
+                        self.clear_pending_group_projection(hop_hex);
                     }
-                    self.pending_projection_updates
-                        .retain(|update| !chain_hex.contains(&update.group_id_hex));
-                    self.pending_stitch_projection_updates
-                        .retain(|update| !chain_hex.contains(&update.group_id_hex));
-                    self.pending_stitch_retire_hops
-                        .retain(|hop| !chain_hex.contains(hop));
-                    self.pending_stitch_head_syncs
-                        .retain(|hop| !chain_hex.contains(hop));
-                    if result {
-                        self.reinit_lineage_revision = self.reinit_lineage_revision.wrapping_add(1);
-                        self.app
-                            .inner
-                            .reinit_lineage_generation
-                            .fetch_add(1, std::sync::atomic::Ordering::Release);
-                    }
+                    self.clear_pending_chain_projections(&chain_hex, result);
                     if was_live {
                         // The wipe has committed. Route restoration is a best-effort
                         // post-success step: a transient adapter failure must not report
@@ -5567,6 +5488,32 @@ impl AppClient {
                 marmot_observability::success_or_failure,
             )
             .await
+    }
+
+    fn clear_pending_group_projection(&mut self, group_hex: &str) {
+        self.pending_group_projection_updates.remove(group_hex);
+        self.pending_local_group_deletion_frontier_clears
+            .remove(group_hex);
+    }
+
+    fn clear_pending_chain_projections(&mut self, chain_hex: &HashSet<String>, changed: bool) {
+        self.pending_projection_updates
+            .retain(|update| !chain_hex.contains(&update.group_id_hex));
+        self.pending_stitch_projection_updates
+            .retain(|update| !chain_hex.contains(&update.group_id_hex));
+        self.pending_stitch_retire_hops
+            .retain(|hop| !chain_hex.contains(hop));
+        self.pending_stitch_reinit_system_rows
+            .retain(|edge| !chain_hex.contains(&edge.predecessor_group_id_hex));
+        self.pending_stitch_head_syncs
+            .retain(|hop| !chain_hex.contains(hop));
+        if changed {
+            self.reinit_lineage_revision = self.reinit_lineage_revision.wrapping_add(1);
+            self.app
+                .inner
+                .reinit_lineage_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 
     async fn restore_local_group_after_failed_delete(
@@ -5853,7 +5800,7 @@ impl AppClient {
         )? {
             return Ok(());
         }
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         let unindexed = storage.unindexed_direct_conversation_group_ids()?;
         let mut hydration_pending = false;
         for group_id_hex in unindexed {
@@ -5903,11 +5850,7 @@ impl AppClient {
             .exact_group(&self.state.label, &group_id_hex)?
             .ok_or_else(|| AppError::UnknownGroup(group_id_hex.clone()))?;
         if let Some(sender) = &authoritative.welcomer_account_id_hex
-            && self
-                .app
-                .account_storage(&self.state.label)?
-                .app_storage()
-                .is_user_blocked(sender)?
+            && self.app_storage()?.is_user_blocked(sender)?
         {
             return Err(AppError::UserBlocked);
         }
@@ -5949,12 +5892,7 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<GroupInviteDeclineResult, AppError> {
-        let observed = self.app.inner.product_analytics.observed(
-            crate::ProductFamily::Group,
-            "decline_invite",
-            crate::ProductUnit::Action,
-        );
-        observed
+        self.group_action("decline_invite")
             .run_async(
                 boxed(move || async move {
                     let requested = group_id;
@@ -5996,16 +5934,10 @@ impl AppClient {
         group_id: &GroupId,
         member_ref: &str,
     ) -> Result<SendSummary, AppError> {
-        let observed = self.app.inner.product_analytics.observed(
-            crate::ProductFamily::Group,
-            "promote_admin",
-            crate::ProductUnit::Action,
-        );
-        observed
+        self.group_action("promote_admin")
             .run_async(
                 boxed(move || async move {
-                    let group_id = &self.resolve_group_id(group_id)?;
-                    self.ensure_group(group_id)?;
+                    let group_id = &self.resolve_existing_group(group_id)?;
                     let member_id = self.app.member_id(member_ref)?;
                     let mut admins = self.runtime.admin_pubkeys(group_id)?;
                     admins.push(admin_pubkey_from_member_id(&member_id)?);
@@ -6029,16 +5961,10 @@ impl AppClient {
         group_id: &GroupId,
         member_ref: &str,
     ) -> Result<SendSummary, AppError> {
-        let observed = self.app.inner.product_analytics.observed(
-            crate::ProductFamily::Group,
-            "demote_admin",
-            crate::ProductUnit::Action,
-        );
-        observed
+        self.group_action("demote_admin")
             .run_async(
                 boxed(move || async move {
-                    let group_id = &self.resolve_group_id(group_id)?;
-                    self.ensure_group(group_id)?;
+                    let group_id = &self.resolve_existing_group(group_id)?;
                     let member_id = self.app.member_id(member_ref)?;
                     let target = admin_pubkey_from_member_id(&member_id)?;
                     let mut admins = self.runtime.admin_pubkeys(group_id)?;
@@ -6059,16 +5985,10 @@ impl AppClient {
     }
 
     pub async fn self_demote_admin(&mut self, group_id: &GroupId) -> Result<SendSummary, AppError> {
-        let observed = self.app.inner.product_analytics.observed(
-            crate::ProductFamily::Group,
-            "demote_admin",
-            crate::ProductUnit::Action,
-        );
-        observed
+        self.group_action("demote_admin")
             .run_async(
                 boxed(move || async move {
-                    let group_id = &self.resolve_group_id(group_id)?;
-                    self.ensure_group(group_id)?;
+                    let group_id = &self.resolve_existing_group(group_id)?;
                     let account = self.app.account_home().account(&self.state.label)?;
                     let local = admin_pubkey_from_account_id_hex(&account.account_id_hex)?;
                     let mut admins = self.runtime.admin_pubkeys(group_id)?;
@@ -6104,34 +6024,11 @@ impl AppClient {
 
         self.sync_runtime_groups_for_send("update_admin_policy", Some(group_id))
             .await?;
-        self.send_admin_policy_component(group_id, component, audit_context, wake_targets)
-            .await
-    }
-
-    async fn send_admin_policy_component(
-        &mut self,
-        group_id: &GroupId,
-        component: cgka_traits::app_components::AppComponentData,
-        audit_context: AuditEventContext,
-        wake_targets: &[String],
-    ) -> Result<SendSummary, AppError> {
         let wake_snapshot = self.snapshot_group_push_tokens_for_members(group_id, wake_targets);
         let effects = self
-            .runtime
-            .send_host_change_with_audit_context(
-                SendIntent::UpdateAppComponents {
-                    group_id: group_id.clone(),
-                    updates: vec![component],
-                },
-                audit_context.clone(),
-            )
+            .send_app_component_update(group_id, component, audit_context)
             .await?;
-        self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-            .await?;
-        self.record_human_action_succeeded(group_id, &audit_context, &effects);
-        self.remember_published_reports(&effects);
-        self.refresh_group(group_id);
-        self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        self.refresh_and_save_group(group_id)?;
         self.publish_targeted_group_state_wake_best_effort(
             group_id,
             wake_snapshot,
@@ -6141,6 +6038,44 @@ impl AppClient {
         Ok(send_summary_from_effects(&effects))
     }
 
+    fn send_app_component_update<'a>(
+        &'a mut self,
+        group_id: &'a GroupId,
+        component: AppComponentData,
+        audit_context: AuditEventContext,
+    ) -> impl Future<Output = Result<marmot_session::AccountDeviceEffects, AppError>> + 'a {
+        self.send_group_change(
+            group_id,
+            SendIntent::UpdateAppComponents {
+                group_id: group_id.clone(),
+                updates: vec![component],
+            },
+            audit_context,
+        )
+    }
+
+    async fn send_group_change(
+        &mut self,
+        group_id: &GroupId,
+        intent: SendIntent,
+        audit_context: AuditEventContext,
+    ) -> Result<marmot_session::AccountDeviceEffects, AppError> {
+        let effects = self
+            .runtime
+            .send_host_change_with_audit_context(intent, audit_context.clone())
+            .await?;
+        self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
+            .await?;
+        self.record_human_action_succeeded(group_id, &audit_context, &effects);
+        self.remember_published_reports(&effects);
+        Ok(effects)
+    }
+
+    fn refresh_and_save_group(&mut self, group_id: &GroupId) -> Result<(), AppError> {
+        self.refresh_group(group_id);
+        self.save_state_with_pending_local_group_deletion_frontier_clears()
+    }
+
     /// Read opaque application-owned group state. Absent and empty differ.
     pub fn group_app_component(
         &self,
@@ -6148,8 +6083,7 @@ impl AppClient {
         component_id: u16,
     ) -> Result<Option<Vec<u8>>, AppError> {
         validate_app_component(component_id, &[])?;
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         Ok(self.runtime.app_component(group_id, component_id)?)
     }
 
@@ -6161,8 +6095,7 @@ impl AppClient {
         data: Vec<u8>,
     ) -> Result<SendSummary, AppError> {
         validate_app_component(component_id, &data)?;
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         self.ensure_group_commit_admitted(group_id)?;
         self.sync_runtime_groups_for_send("update_app_component", Some(group_id))
             .await?;
@@ -6189,22 +6122,11 @@ impl AppClient {
             vec![component_id],
             None,
         );
+        let component = AppComponentData { component_id, data };
         let effects = self
-            .runtime
-            .send_host_change_with_audit_context(
-                SendIntent::UpdateAppComponents {
-                    group_id: group_id.clone(),
-                    updates: vec![AppComponentData { component_id, data }],
-                },
-                audit_context.clone(),
-            )
+            .send_app_component_update(group_id, component, audit_context)
             .await?;
-        self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-            .await?;
-        self.record_human_action_succeeded(group_id, &audit_context, &effects);
-        self.remember_published_reports(&effects);
-        self.refresh_group(group_id);
-        self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        self.refresh_and_save_group(group_id)?;
         Ok(send_summary_from_effects(&effects))
     }
 
@@ -6213,16 +6135,10 @@ impl AppClient {
         group_id: &GroupId,
         disappearing_message_secs: u64,
     ) -> Result<SendSummary, AppError> {
-        let observed = self.app.inner.product_analytics.observed(
-            crate::ProductFamily::Group,
-            "retention",
-            crate::ProductUnit::Action,
-        );
-        observed
+        self.group_action("retention")
             .run_async(
                 boxed(move || async move {
-                    let group_id = &self.resolve_group_id(group_id)?;
-                    self.ensure_group(group_id)?;
+                    let group_id = &self.resolve_existing_group(group_id)?;
                     self.ensure_group_commit_admitted(group_id)?;
                     let component =
                         AppGroupMessageRetentionComponent::new(disappearing_message_secs)
@@ -6237,19 +6153,8 @@ impl AppClient {
                     self.sync_runtime_groups_for_send("update_message_retention", Some(group_id))
                         .await?;
                     let effects = self
-                        .runtime
-                        .send_host_change_with_audit_context(
-                            SendIntent::UpdateAppComponents {
-                                group_id: group_id.clone(),
-                                updates: vec![component],
-                            },
-                            audit_context.clone(),
-                        )
+                        .send_app_component_update(group_id, component, audit_context)
                         .await?;
-                    self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-                        .await?;
-                    self.record_human_action_succeeded(group_id, &audit_context, &effects);
-                    self.remember_published_reports(&effects);
                     self.refresh_group(group_id);
                     self.prune_plaintext_retention_for_group(group_id)?;
                     self.save_state_with_pending_local_group_deletion_frontier_clears()?;
@@ -6265,8 +6170,7 @@ impl AppClient {
         group_id: &GroupId,
         endpoints: Vec<AppBlobEndpoint>,
     ) -> Result<SendSummary, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         self.ensure_group_commit_admitted(group_id)?;
         let endpoint_count = endpoints.len() as u64;
         let mut allowed_locator_kinds = Vec::new();
@@ -6315,21 +6219,9 @@ impl AppClient {
         self.sync_runtime_groups_for_send("replace_encrypted_media_blob_endpoints", Some(group_id))
             .await?;
         let effects = self
-            .runtime
-            .send_host_change_with_audit_context(
-                SendIntent::UpdateAppComponents {
-                    group_id: group_id.clone(),
-                    updates: vec![component],
-                },
-                audit_context.clone(),
-            )
+            .send_app_component_update(group_id, component, audit_context)
             .await?;
-        self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-            .await?;
-        self.record_human_action_succeeded(group_id, &audit_context, &effects);
-        self.remember_published_reports(&effects);
-        self.refresh_group(group_id);
-        self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        self.refresh_and_save_group(group_id)?;
         Ok(send_summary_from_effects(&effects))
     }
 
@@ -6343,8 +6235,7 @@ impl AppClient {
         dim: Option<String>,
         thumbhash: Option<String>,
     ) -> Result<SendSummary, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         self.ensure_group_commit_admitted(group_id)?;
         let component = match url {
             Some(url) if !url.is_empty() => {
@@ -6362,21 +6253,9 @@ impl AppClient {
         self.sync_runtime_groups_for_send("update_group_avatar_url", Some(group_id))
             .await?;
         let effects = self
-            .runtime
-            .send_host_change_with_audit_context(
-                SendIntent::UpdateAppComponents {
-                    group_id: group_id.clone(),
-                    updates: vec![component],
-                },
-                audit_context.clone(),
-            )
+            .send_app_component_update(group_id, component, audit_context)
             .await?;
-        self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-            .await?;
-        self.record_human_action_succeeded(group_id, &audit_context, &effects);
-        self.remember_published_reports(&effects);
-        self.refresh_group(group_id);
-        self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        self.refresh_and_save_group(group_id)?;
         Ok(send_summary_from_effects(&effects))
     }
 
@@ -6492,9 +6371,7 @@ impl AppClient {
             )?;
         let intent = if let Some(original_token) = edit_of_client_token {
             let original = self
-                .app
-                .account_storage(&self.state.label)?
-                .app_storage()
+                .app_storage()?
                 .local_submission(&submission.group_id_hex, &original_token)?
                 .ok_or_else(|| {
                     AppError::InvalidAppMessagePayload("original local send was not found".into())
@@ -6631,7 +6508,7 @@ impl AppClient {
             if prepared.is_none()
                 && let AppMessageIntent::Sticker { sticker_ref, .. } = &intent
             {
-                let storage = self.app.account_storage(&self.state.label)?.app_storage();
+                let storage = self.app_storage()?;
                 MarmotApp::authorize_sticker_ref(&storage, sticker_ref)?;
             }
             // Capture the human-action descriptor before `Unreact` is rewritten to
@@ -6653,7 +6530,7 @@ impl AppClient {
                     explanation,
                     ..
                 } => {
-                    let storage = self.app.account_storage(&self.state.label)?;
+                    let storage = self.account_storage()?;
                     let group_hex = hex::encode(group_id.as_slice());
                     let author = storage
                         .app_storage()
@@ -6676,7 +6553,7 @@ impl AppClient {
                             "group admin authority required".into(),
                         ));
                     }
-                    let storage = self.app.account_storage(&self.state.label)?;
+                    let storage = self.account_storage()?;
                     for id in report_ids {
                         if !storage
                             .app_storage()
@@ -6701,9 +6578,7 @@ impl AppClient {
                     ref target_message_id,
                     ..
                 } if prepared.is_none() => {
-                    self.app
-                        .account_storage(&self.state.label)?
-                        .app_storage()
+                    self.app_storage()?
                         .timeline_message(&hex::encode(group_id.as_slice()), target_message_id)?
                         .filter(|target| {
                             (target.kind == cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT
@@ -6732,7 +6607,7 @@ impl AppClient {
                             .await?;
                         self.validate_draft_media_references(group_id, &attachments)?;
                     }
-                    let storage = self.app.account_storage(&self.state.label)?.app_storage();
+                    let storage = self.app_storage()?;
                     let placement = crate::thread_placement::thread_placement(
                         &storage,
                         &hex::encode(group_id.as_slice()),
@@ -6747,7 +6622,7 @@ impl AppClient {
                     }
                 }
                 AppMessageIntent::Delete { target_message_id } => {
-                    let storage = self.app.account_storage(&self.state.label)?.app_storage();
+                    let storage = self.app_storage()?;
                     let target = storage
                         .app_message(&hex::encode(group_id.as_slice()), &target_message_id)?;
                     // An admin retracts their own message as its author (kind 5),
@@ -6825,7 +6700,7 @@ impl AppClient {
                         option_ids,
                         created_at,
                     )?;
-                    let storage = self.app.account_storage(&self.state.label)?.app_storage();
+                    let storage = self.app_storage()?;
                     if option_ids.is_empty()
                         && storage
                             .poll_vote_time(&group_id_hex, poll_event_id, &sender)?
@@ -6865,7 +6740,7 @@ impl AppClient {
                 // every device. Advance `created_at` past any already-recorded
                 // reaction id in this group so re-reacting always mints a fresh id.
                 if matches!(intent, AppMessageIntent::Reaction { .. }) {
-                    let storage = self.app.account_storage(&self.state.label)?.app_storage();
+                    let storage = self.app_storage()?;
                     let mut bumped_at = created_at;
                     while storage.app_message(&group_id_hex, &event.id)?.is_some() {
                         bumped_at = bumped_at.checked_add(1).ok_or_else(|| {
@@ -7507,7 +7382,7 @@ impl AppClient {
         };
         let head = self.resolve_group_id(group_id)?;
         let head_hex = hex::encode(head.as_slice());
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         let failed = storage
             .timeline_message(&head_hex, message_id_hex)?
             .is_some_and(|row| {
@@ -7551,8 +7426,11 @@ impl AppClient {
     }
 
     /// Submit exactly the selected composer revision. Media references must be
-    /// prepared in selected attachment order. Durable outbox acceptance clears
-    /// only that revision; a later delivery error does not restore the composer.
+    /// prepared in selected attachment order and match each attachment's
+    /// filename, media type, and `plaintext_sha256` against the selected draft
+    /// revision (save transcoded upload bytes as a new draft revision before
+    /// uploading). Durable outbox acceptance clears only that revision; a later
+    /// delivery error does not restore the composer.
     #[cfg_attr(
         not(any(test, feature = "test-support")),
         expect(
@@ -7591,25 +7469,17 @@ impl AppClient {
         let draft = selected
             .draft
             .ok_or_else(|| AppError::InvalidMessageDraft("draft is empty".into()))?;
-        if draft.media_attachments.len() != attachments.len() {
-            return Err(AppError::InvalidMessageDraft(
-                "every draft attachment requires a prepared media reference".into(),
-            ));
-        }
-        if draft
-            .media_attachments
-            .iter()
-            .zip(&attachments)
-            .any(|(draft, prepared)| {
-                !crate::media::outgoing::describes_draft_attachment(
-                    &draft.file_name,
-                    &draft.media_type,
-                    prepared,
-                )
-            })
+        if (!attachments.is_empty() || !draft.media_attachments.is_empty())
+            && !self.app.draft_media_matches_refs(
+                &self.state.label,
+                &self.app.account_storage(&self.state.label)?,
+                &revision,
+                &draft,
+                &attachments,
+            )?
         {
             return Err(AppError::InvalidMessageDraft(
-                "prepared media metadata must match the selected draft attachment order".into(),
+                "prepared media must match the selected draft".into(),
             ));
         }
         let (intent, media_reply) = if attachments.is_empty() {
@@ -7867,7 +7737,7 @@ impl AppClient {
                 (None, crate::media::UploadRules::Bytes)
             }
         };
-        let storage = self.app.account_storage(&self.state.label)?;
+        let storage = self.account_storage()?;
         let media = self.app.account_media_store(&self.state.label, &storage)?;
         let account_dir = self.app.account_dir(&self.state.label);
         let fallback_policy =
@@ -8022,7 +7892,7 @@ impl AppClient {
         let (source_epoch, media_secret) = self.encrypted_media_secret(&group_id)?;
         // As in prepare: no await or engine mutation separates these reads.
         let source_pin = self.runtime.epoch_pin(&group_id)?;
-        let storage = self.app.account_storage(&self.state.label)?;
+        let storage = self.account_storage()?;
         let media = self.app.account_media_store(&self.state.label, &storage)?;
         finish.group_id = group_id.clone();
         finish.source_epoch = source_epoch;
@@ -8162,7 +8032,7 @@ impl AppClient {
         message_id_hex: Option<&str>,
         reference: &MediaAttachmentReference,
     ) -> Result<(), AppError> {
-        let storage = self.app.account_storage(&self.state.label)?;
+        let storage = self.account_storage()?;
         let app = storage.app_storage();
         let group_id_hex = hex::encode(group_id.as_slice());
         let blocked = match message_id_hex {
@@ -8216,9 +8086,7 @@ impl AppClient {
         };
         let head_hex = hex::encode(head_group_id.as_slice());
         if let Some(origin_hex) = self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
+            .app_storage()?
             .message_origin_group_id_hex(&head_hex, message_id_hex)?
         {
             return Ok(GroupId::new(hex::decode(&origin_hex)?));
@@ -8246,8 +8114,7 @@ impl AppClient {
         max_bytes: u64,
         allow_untrusted_locators: bool,
     ) -> Result<Option<EncryptedMediaDownloadHttp>, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         let policy = self
             .state
             .groups
@@ -8257,7 +8124,7 @@ impl AppClient {
             .encrypted_media
             .endpoint_policy()?;
         let version = EncryptedMediaVersion::parse(&reference.version)?;
-        let storage = self.app.account_storage(&self.state.label)?;
+        let storage = self.account_storage()?;
         let origin_group_id = self.resolve_message_origin_group_id(group_id, message_id_hex)?;
         let secret = if storage
             .app_storage()
@@ -8312,8 +8179,7 @@ impl AppClient {
         message_id_hex: &str,
         reference: &MediaAttachmentReference,
     ) -> Result<(), AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         let origin_group_id =
             self.resolve_message_origin_group_id(group_id, Some(message_id_hex))?;
         let component_id = EncryptedMediaVersion::parse(&reference.version)?.component_id();
@@ -8342,15 +8208,11 @@ impl AppClient {
         message_id_hex: &str,
         reference: &MediaAttachmentReference,
     ) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, AppError> {
-        Ok(self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
-            .imported_media_file_key(
-                &hex::encode(group_id.as_slice()),
-                message_id_hex,
-                &reference.ciphertext_sha256.to_ascii_lowercase(),
-            )?)
+        Ok(self.app_storage()?.imported_media_file_key(
+            &hex::encode(group_id.as_slice()),
+            message_id_hex,
+            &reference.ciphertext_sha256.to_ascii_lowercase(),
+        )?)
     }
 
     pub(crate) async fn prepare_encrypted_media_download(
@@ -8370,15 +8232,11 @@ impl AppClient {
         // epochs restart at each ReInit, so the hop comes from the chat's
         // attachment history; the head when no earlier hop names this file.
         let ciphertext_sha256 = reference.ciphertext_sha256.to_ascii_lowercase();
-        let key_group_id = match self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
-            .attachment_ciphertext_hop(
-                &hex::encode(group_id.as_slice()),
-                reference.source_epoch,
-                &ciphertext_sha256,
-            )? {
+        let key_group_id = match self.app_storage()?.attachment_ciphertext_hop(
+            &hex::encode(group_id.as_slice()),
+            reference.source_epoch,
+            &ciphertext_sha256,
+        )? {
             Some(hop) => GroupId::new(hex::decode(hop)?),
             None => group_id.clone(),
         };
@@ -8392,17 +8250,15 @@ impl AppClient {
             reference_version.component_id(),
         )? {
             EpochMediaSecret::Available(secret) => MediaDownloadKey::EpochSecret(secret),
-            EpochMediaSecret::Unavailable(error) => match self
-                .app
-                .account_storage(&self.state.label)?
-                .app_storage()
-                .imported_media_file_key_for_ciphertext(
+            EpochMediaSecret::Unavailable(error) => {
+                match self.app_storage()?.imported_media_file_key_for_ciphertext(
                     &hex::encode(group_id.as_slice()),
                     &ciphertext_sha256,
                 )? {
-                Some(key) => MediaDownloadKey::File(key),
-                None => return Err(error),
-            },
+                    Some(key) => MediaDownloadKey::File(key),
+                    None => return Err(error),
+                }
+            }
         };
         Ok(EncryptedMediaDownloadHttp {
             reference,
@@ -8425,12 +8281,7 @@ impl AppClient {
         plaintext: Vec<u8>,
         media_type: &str,
     ) -> Result<SendSummary, AppError> {
-        let observed = self.app.inner.product_analytics.observed(
-            crate::ProductFamily::Group,
-            "image_update",
-            crate::ProductUnit::Action,
-        );
-        observed
+        self.group_action("image_update")
             .run_async(
                 boxed(move || async move {
                     let group_id = &self.resolve_group_id(group_id)?;
@@ -8462,26 +8313,15 @@ impl AppClient {
                     };
                     let component = AppGroupImageComponent::new(input);
                     let data = hex::decode(&component.data_hex)?;
+                    let update = AppComponentData {
+                        component_id: GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
+                        data,
+                    };
                     let effects = self
-                        .runtime
-                        .send_host_change_with_audit_context(
-                            SendIntent::UpdateAppComponents {
-                                group_id: group_id.clone(),
-                                updates: vec![AppComponentData {
-                                    component_id: GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
-                                    data,
-                                }],
-                            },
-                            audit_context.clone(),
-                        )
+                        .send_app_component_update(group_id, update, audit_context)
                         .await?;
-                    self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-                        .await?;
-                    self.record_human_action_succeeded(group_id, &audit_context, &effects);
-                    self.remember_published_reports(&effects);
                     let summary = send_summary_from_effects(&effects);
-                    self.refresh_group(group_id);
-                    self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+                    self.refresh_and_save_group(group_id)?;
                     Ok(summary)
                 }),
                 marmot_observability::success_or_failure,
@@ -8493,8 +8333,7 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<GroupImageDownloadHttp, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         self.sync_runtime_groups_for_send("prepare_group_image_download", Some(group_id))
             .await?;
         let mut input = self.image_for_group(group_id);
@@ -8548,8 +8387,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
-                    let group_id = &self.resolve_group_id(group_id)?;
-                    self.ensure_group(group_id)?;
+                    let group_id = &self.resolve_existing_group(group_id)?;
 
                     // Unlike a send, a convergence retry needs live subscriptions, and its
                     // pass re-syncs routes before checkpointing. Refuse it up front rather
@@ -8604,12 +8442,7 @@ impl AppClient {
         name: Option<&str>,
         description: Option<&str>,
     ) -> Result<SendSummary, AppError> {
-        let observed = self.app.inner.product_analytics.observed(
-            crate::ProductFamily::Group,
-            "profile_update",
-            crate::ProductUnit::Action,
-        );
-        observed
+        self.group_action("profile_update")
             .run_async(
                 boxed(move || async move {
                     if name.is_none() && description.is_none() {
@@ -8618,8 +8451,7 @@ impl AppClient {
                         ));
                     }
                     validate_group_profile(name.unwrap_or(""), description.unwrap_or(""))?;
-                    let group_id = &self.resolve_group_id(group_id)?;
-                    self.ensure_group(group_id)?;
+                    let group_id = &self.resolve_existing_group(group_id)?;
                     self.ensure_group_commit_admitted(group_id)?;
                     let mut fields = Vec::new();
                     if name.is_some() {
@@ -8696,9 +8528,7 @@ impl AppClient {
         }
         let requested_hex = hex::encode(group_id.as_slice());
         let chain = self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
+            .app_storage()?
             .reinit_lineage_chain_hex_rw(&requested_hex)?;
         for hop_hex in chain.into_iter().rev() {
             if self.state.groups.get_hex(&hop_hex).is_some()
@@ -8726,17 +8556,18 @@ impl AppClient {
             .storage_closed
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            for hop_hex in self
-                .app
-                .account_storage(&self.state.label)?
-                .app_storage()
-                .reinit_lineage_chain_hex_rw(&head_hex)?
-            {
+            for hop_hex in self.app_storage()?.reinit_lineage_chain_hex_rw(&head_hex)? {
                 push_hex(hop_hex);
             }
         }
         push_hex(hex::encode(group_id.as_slice()));
         Ok(chain)
+    }
+
+    fn resolve_existing_group(&self, group_id: &GroupId) -> Result<GroupId, AppError> {
+        let group = self.resolve_group_id(group_id)?;
+        self.ensure_group(&group)?;
+        Ok(group)
     }
 
     fn ensure_group(&self, group_id: &GroupId) -> Result<(), AppError> {
@@ -8754,8 +8585,7 @@ impl AppClient {
     /// consumes the acknowledgement whether or not it commits. Returns `false`, recording
     /// nothing, when the group is not catching up.
     pub fn acknowledge_group_catching_up(&mut self, group_id: &GroupId) -> Result<bool, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         let epoch = self.runtime.group_record(group_id)?.epoch;
         let now_ms = recovery::wall_now_ms()?;
         if !self.group_change_catching_up(group_id, epoch, now_ms)? {
@@ -8941,8 +8771,7 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<bool, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         let (undelivered, _) = self.runtime.undelivered_commits_in(group_id, None)?;
         if undelivered.is_empty() {
             self.undelivered_commit_acknowledgements.remove(group_id);
@@ -8967,8 +8796,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<Vec<crate::GroupChangeNotDelivered>, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         Ok(self
             .runtime
             .group_changes_not_delivered(group_id)?
@@ -8986,8 +8814,7 @@ impl AppClient {
         commit_id_hex: &str,
     ) -> Result<bool, AppError> {
         let commit_id = cgka_traits::MessageId::new(hex::decode(commit_id_hex)?);
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         Ok(self
             .runtime
             .acknowledge_change_not_delivered(group_id, &commit_id)?)
@@ -9001,8 +8828,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<Option<crate::GroupPendingCommit>, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         Ok(self
             .runtime
             .pending_commit(group_id)?
@@ -9019,8 +8845,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<Option<crate::GroupCommitDelivery>, AppError> {
-        let group_id = &self.resolve_group_id(group_id)?;
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_existing_group(group_id)?;
         Ok(self.group_commit_delivery_until(group_id, None)?.0)
     }
 
@@ -9070,7 +8895,7 @@ impl AppClient {
         epoch: cgka_traits::EpochId,
         now_ms: u64,
     ) -> Result<bool, AppError> {
-        let app = self.app.account_storage(&self.state.label)?.app_storage();
+        let app = self.app_storage()?;
         let Some(since) = app.epoch_gap_recovery_open_since(group_id.as_slice(), epoch.0)? else {
             return Ok(false);
         };
@@ -9087,9 +8912,7 @@ impl AppClient {
         epoch: cgka_traits::EpochId,
     ) -> Result<Option<u64>, AppError> {
         Ok(self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
+            .app_storage()?
             .epoch_gap_recovery_open_since(group_id.as_slice(), epoch.0)?)
     }
 
@@ -9131,13 +8954,15 @@ impl AppClient {
     ) -> Result<(), AppError> {
         self.ensure_group(group_id)?;
         if self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
+            .app_storage()?
             .direct_conversation_has_blocked_user(&hex::encode(group_id.as_slice()))?
         {
             return Err(AppError::UserBlocked);
         }
+        self.require_active_group(group_id)
+    }
+
+    fn require_active_group(&self, group_id: &GroupId) -> Result<(), AppError> {
         // One `is_terminal` gate, two errors. Both terminal reasons block the
         // send, but they are not the same news for the user: disbanded means
         // the group is gone for everyone, removed means it goes on without
@@ -9263,9 +9088,7 @@ impl AppClient {
     ) -> Result<EpochMediaSecret, AppError> {
         let group_id_hex = hex::encode(group_id.as_slice());
         if !self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
+            .app_storage()?
             .encrypted_media_epoch_secret_may_be_served(&group_id_hex, source_epoch)?
         {
             return Ok(EpochMediaSecret::Unavailable(
@@ -9536,15 +9359,12 @@ impl AppClient {
         source_epoch: u64,
         secret: &[u8],
     ) -> Result<(), AppError> {
-        self.app
-            .account_storage(&self.state.label)?
-            .app_storage()
-            .remember_encrypted_media_epoch_secret(
-                &hex::encode(group_id.as_slice()),
-                component_id,
-                source_epoch,
-                secret,
-            )?;
+        self.app_storage()?.remember_encrypted_media_epoch_secret(
+            &hex::encode(group_id.as_slice()),
+            component_id,
+            source_epoch,
+            secret,
+        )?;
         Ok(())
     }
 
@@ -9554,15 +9374,11 @@ impl AppClient {
         component_id: u16,
         source_epoch: u64,
     ) -> Result<Option<Vec<u8>>, AppError> {
-        Ok(self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
-            .encrypted_media_epoch_secret(
-                &hex::encode(group_id.as_slice()),
-                component_id,
-                source_epoch,
-            )?)
+        Ok(self.app_storage()?.encrypted_media_epoch_secret(
+            &hex::encode(group_id.as_slice()),
+            component_id,
+            source_epoch,
+        )?)
     }
 
     /// The encrypted-media component for a new group, or `None` when the
@@ -9832,22 +9648,19 @@ impl AppClient {
             let message_id_hex = hex::encode(failure.message_id.as_slice());
             let group_id_hex = hex::encode(group_id.as_slice());
             let recipient_hex = hex::encode(failure.recipient.as_slice());
-            let recorded = self
-                .app
-                .account_storage(&self.state.label)
-                .and_then(|storage| {
-                    Ok(storage
-                        .app_storage()
-                        .record_pending_welcome_delivery_failure(
-                            &storage_sqlite::PendingWelcomeDeliveryRecord {
-                                message_id_hex: message_id_hex.clone(),
-                                group_id_hex: group_id_hex.clone(),
-                                recipient_hex: recipient_hex.clone(),
-                                recorded_at,
-                                size_class: failure.size_class,
-                            },
-                        )?)
-                });
+            let recorded = self.account_storage().and_then(|storage| {
+                Ok(storage
+                    .app_storage()
+                    .record_pending_welcome_delivery_failure(
+                        &storage_sqlite::PendingWelcomeDeliveryRecord {
+                            message_id_hex: message_id_hex.clone(),
+                            group_id_hex: group_id_hex.clone(),
+                            recipient_hex: recipient_hex.clone(),
+                            recorded_at,
+                            size_class: failure.size_class,
+                        },
+                    )?)
+            });
             if let Err(error) = recorded {
                 tracing::warn!(
                     target: "marmot_app::client",
@@ -9932,7 +9745,7 @@ impl AppClient {
         if message_ids.is_empty() {
             return Ok(());
         }
-        let storage = self.app.account_storage(&self.state.label)?;
+        let storage = self.account_storage()?;
         for message_id_hex in message_ids {
             let delivered = effects.reports.iter().any(|report| {
                 hex::encode(report.message_id.as_slice()) == *message_id_hex
@@ -9965,7 +9778,7 @@ impl AppClient {
             .into_iter()
             .map(|id| hex::encode(id.as_slice()))
             .collect::<HashSet<_>>();
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         let existing = storage.list_pending_welcome_deliveries()?;
         let outstanding_ids = outstanding
             .iter()
@@ -10039,9 +9852,7 @@ impl AppClient {
     pub fn pending_welcome_deliveries(&self) -> Result<Vec<PendingWelcomeDelivery>, AppError> {
         self.reconcile_pending_welcome_delivery_index()?;
         Ok(self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
+            .app_storage()?
             .list_pending_welcome_deliveries()?
             .into_iter()
             .filter(|record| self.host_may_see_group_hex(&record.group_id_hex))
@@ -10168,7 +9979,7 @@ impl AppClient {
                             publish_failure_error(&effects.failures)
                         });
                     }
-                    let storage = self.app.account_storage(&self.state.label)?;
+                    let storage = self.account_storage()?;
                     self.clear_confirmed_welcome_intent(&storage.app_storage(), message_id_hex)?;
                     Ok(send_summary_from_effects(&effects))
                 }),
@@ -10195,8 +10006,7 @@ impl AppClient {
             )))
         };
         let record = self
-            .app
-            .account_storage(&self.state.label)?
+            .account_storage()?
             .get_message(message_id)
             .map_err(engine_storage_error)?;
         if !self.host_may_see_group(&record.group_id) {
@@ -10204,6 +10014,23 @@ impl AppClient {
         }
         Ok(())
     }
+}
+
+fn staged_commit_id<'a>(
+    prepared: &'a marmot_session::PreparedSessionCommit,
+    missing: &'static str,
+) -> Result<&'a MessageId, AppError> {
+    prepared
+        .effects()
+        .publish
+        .iter()
+        .find_map(|work| match work {
+            PublishWork::GroupEvolution { msg, .. } => Some(&msg.id),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            marmot_session::SessionError::from(EngineError::Backend(missing.into())).into()
+        })
 }
 
 fn maintenance_run_summary_from_account(
@@ -10512,14 +10339,59 @@ mod app_component_gate_tests {
 }
 
 #[cfg(test)]
-mod self_membership_backfill_tests {
-    use super::{SelfMembership, local_account_removed_from_roster};
+mod fixture {
+    use super::{AppClient, GroupId, MarmotApp};
     use crate::tests::ScriptedPushRelayClient;
-    use crate::{AccountHome, MarmotApp};
+    use marmot_account::{AccountHome, AccountSummary};
+    use std::sync::Arc;
+
+    pub(super) fn app(
+        dir: &tempfile::TempDir,
+        url: &str,
+    ) -> (MarmotApp, Arc<ScriptedPushRelayClient>, AccountSummary) {
+        let account = AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let app = MarmotApp::with_relay(dir.path(), url).with_test_relay_client(relay.clone());
+        (app, relay, account)
+    }
+
+    pub(super) async fn group(client: &mut AppClient, name: &str) -> GroupId {
+        client
+            .create_group(name, &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members")
+    }
+
+    pub(super) fn session_connection(app: &MarmotApp, writes: bool) -> rusqlite::Connection {
+        let path = app.account_storage_path("alice");
+        let keys = app.account_home().load_signing_keys("alice").unwrap();
+        let key = app
+            .sqlcipher_key("alice", &keys, &path, crate::SqlcipherDatabaseKind::Session)
+            .unwrap();
+        if writes {
+            storage_sqlite::expect_uncounted_writes_for_test(&path);
+        }
+        let conn = rusqlite::Connection::open(path).unwrap();
+        storage_sqlite::open_hardened_sqlcipher(
+            &conn,
+            &key,
+            storage_sqlite::SqlCipherHardening::cipher_only(),
+        )
+        .unwrap();
+        conn
+    }
+}
+
+#[cfg(test)]
+mod self_membership_backfill_tests {
+    use super::{SelfMembership, fixture, local_account_removed_from_roster};
     use cgka_traits::MemberId;
     use cgka_traits::group::Member;
     use cgka_traits::storage::GroupStorage;
-    use std::sync::Arc;
 
     fn member(id_hex: &str) -> Member {
         Member {
@@ -10556,18 +10428,9 @@ mod self_membership_backfill_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pending_publish_defers_self_membership_backfill() {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let (app, _, _) = fixture::app(&dir, "wss://relay.example");
         let mut client = app.client("alice").await.unwrap();
-        let group_id = client
-            .create_group("pending group", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group_id = fixture::group(&mut client, "pending group").await;
         let group_id_hex = hex::encode(group_id.as_slice());
         let storage = app.account_storage("alice").unwrap();
         storage
@@ -10618,30 +10481,11 @@ mod self_membership_backfill_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn removed_copy_with_its_account_on_the_roster_backfills_device_removed() {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let (app, _, _) = fixture::app(&dir, "wss://relay.example");
         let mut client = app.client("alice").await.unwrap();
-        let removed = client
-            .create_group("removed device", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        let removed_account = client
-            .create_group("removed account", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        let live = client
-            .create_group("live device", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let removed = fixture::group(&mut client, "removed device").await;
+        let removed_account = fixture::group(&mut client, "removed account").await;
+        let live = fixture::group(&mut client, "live device").await;
         let storage = app.account_storage("alice").unwrap();
         storage
             .app_storage()
@@ -10684,18 +10528,9 @@ mod self_membership_backfill_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn incomplete_ordinary_roster_read_never_persists_a_removal() {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let (app, _, _) = fixture::app(&dir, "wss://relay.example");
         let mut client = app.client("alice").await.unwrap();
-        let group_id = client
-            .create_group("large group", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group_id = fixture::group(&mut client, "large group").await;
         let group_id_hex = hex::encode(group_id.as_slice());
         let storage = app.account_storage("alice").unwrap();
         let mut incomplete = storage.get_group(&group_id).unwrap();

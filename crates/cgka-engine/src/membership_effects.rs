@@ -293,14 +293,11 @@ mod tests {
     use cgka_traits::GroupStorage;
     use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendResult};
 
-    /// Selected historical metadata must agree with the authenticated live leaf,
-    /// without inventing restoration when the source copy was already active.
-    #[test]
-    fn active_selection_normalizes_removed_metadata_without_false_restoration() {
+    fn confirmed_group(name: &str) -> (Engine<storage_sqlite::SqliteAccountStorage>, GroupId) {
         let mut engine = test_engine();
         let (group, created) = engine
             .create_group(CreateGroupRequest {
-                name: "selected membership".into(),
+                name: name.into(),
                 description: String::new(),
                 members: vec![],
                 required_features: vec![],
@@ -313,6 +310,14 @@ mod tests {
         };
         engine.confirm_published(pending).unwrap();
         engine.drain_events();
+        (engine, group)
+    }
+
+    /// Selected historical metadata must agree with the authenticated live leaf,
+    /// without inventing restoration when the source copy was already active.
+    #[test]
+    fn active_selection_normalizes_removed_metadata_without_false_restoration() {
+        let (mut engine, group) = confirmed_group("selected membership");
         for source_removed in [false, true] {
             for selected_removed in [false, true] {
                 let mut record = engine.storage.get_group(&group).unwrap();
@@ -344,22 +349,7 @@ mod tests {
     /// authenticated leaf key changes. Replayed unchanged prefixes stay silent.
     #[test]
     fn membership_effects_distinguish_reused_leaf_keys_and_suppress_common_prefix() {
-        let mut engine = test_engine();
-        let (group, created) = engine
-            .create_group(CreateGroupRequest {
-                name: "device effects".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::GroupCreated { pending, .. } = created else {
-            panic!("legacy creation");
-        };
-        engine.confirm_published(pending).unwrap();
-        engine.drain_events();
+        let (mut engine, group) = confirmed_group("device effects");
         let unchanged = engine.canonical_membership_snapshot(&group).unwrap();
         engine
             .emit_canonical_membership_effects(&group, &unchanged)

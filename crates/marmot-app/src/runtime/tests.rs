@@ -655,7 +655,8 @@ async fn device_link_activity_reads_only_the_selected_workers_published_view() {
     runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Only the held-transaction fallback checks use the paused clock; SQLite open and shutdown use real time.
+#[tokio::test(flavor = "current_thread")]
 async fn worker_lookup_skips_reconcile() {
     let root = tempfile::tempdir().unwrap();
     let app = MarmotApp::with_relays(root.path(), vec![]);
@@ -682,7 +683,7 @@ async fn worker_lookup_skips_reconcile() {
     );
     // A lifecycle transaction for another account must not hold up this worker.
     let transaction = manager.worker_transactions.lock().await;
-    let found = timeout(Duration::from_millis(100), async {
+    let found = timeout(Duration::from_secs(5), async {
         assert!(
             manager
                 .worker_commands("alice")
@@ -703,6 +704,7 @@ async fn worker_lookup_skips_reconcile() {
     assert!(found.0.same_channel(&commands));
     drop(found);
 
+    tokio::time::pause();
     for ready in [false, true] {
         manager
             .workers
@@ -736,6 +738,7 @@ async fn worker_lookup_skips_reconcile() {
             .await
             .is_err()
     );
+    tokio::time::resume();
     drop(transaction);
     worker.shutdown().await;
     runtime.shutdown().await;
@@ -1359,15 +1362,36 @@ async fn an_unlinked_device_stops_its_account_for_good() {
             }
         }
     }
-    assert!(
-        timeout(
-            Duration::from_millis(500),
-            device_unlinked(&mut events, &account.account_id_hex)
-        )
-        .await
-        .is_err(),
-        "no host hears the unlink before the account is signed out"
-    );
+    let telemetry = runtime.shared.observer.performance();
+    let lock_wait_in_flight = || {
+        telemetry
+            .snapshot()
+            .runtime_operations
+            .into_iter()
+            .find(|sample| sample.operation == RuntimeOp::LifecycleLockWait)
+            .map_or(0, |sample| sample.in_flight)
+    };
+    timeout(Duration::from_secs(5), async {
+        while lock_wait_in_flight() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("deactivation waits on the held lifecycle transaction");
+    loop {
+        match events.try_recv() {
+            Ok(event) => assert!(
+                !matches!(
+                    event,
+                    MarmotAppEvent::DeviceUnlinked { ref account_id_hex, .. }
+                        if account_id_hex == &account.account_id_hex
+                ),
+                "no host hears the unlink before the account is signed out"
+            ),
+            Err(broadcast::error::TryRecvError::Empty) => break,
+            Err(error) => panic!("unexpected runtime event stream error: {error}"),
+        }
+    }
     drop(held);
 
     timeout(
@@ -1403,13 +1427,24 @@ async fn an_unlinked_device_stops_its_account_for_good() {
 
     // The account's publish stop went with it: linked again here, it
     // publishes.
+    let published = Arc::new(tokio::sync::Notify::new());
+    let notify_published = published.clone();
+    *relay.on_published.lock().unwrap() = Some(Box::new(move |_| {
+        notify_published.notify_waiters();
+    }));
     app.account_home()
         .import_nostr_account_idempotent(&keys.secret_key().to_secret_hex())
         .unwrap();
     runtime.reconcile_accounts().await.unwrap();
     timeout(Duration::from_secs(10), async {
-        while relay.attempted_events().len() == attempted {
-            sleep(Duration::from_millis(10)).await;
+        loop {
+            let notified = published.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if relay.attempted_events().len() > attempted {
+                break;
+            }
+            notified.await;
         }
     })
     .await
@@ -1475,6 +1510,7 @@ async fn an_unlinked_wipe_that_keeps_its_secret_still_lets_a_new_link_publish() 
     )
     .with_test_relay_client(relay.clone());
     let runtime = app.runtime();
+    let mut events = runtime.subscribe();
     runtime.reconcile_accounts().await.unwrap();
     let managed = || runtime.accounts().managed_accounts().unwrap();
     runtime
@@ -1483,25 +1519,43 @@ async fn an_unlinked_wipe_that_keeps_its_secret_still_lets_a_new_link_publish() 
         .await
         .unwrap();
     timeout(Duration::from_secs(10), async {
-        while managed()[0].running {
-            sleep(Duration::from_millis(10)).await;
+        loop {
+            match events.recv().await {
+                Ok(MarmotAppEvent::DeviceUnlinked { .. }) => break,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => {
+                    panic!("runtime event stream closed before DeviceUnlinked")
+                }
+            }
         }
     })
     .await
     .expect("the runtime deactivates the account");
+    assert!(!managed()[0].running);
 
     let outcome = runtime.sign_out_and_wipe("alice").await.unwrap();
     assert!(!outcome.local_cleanup.completed, "the secret is kept");
     assert!(app.account_home().accounts().unwrap().is_empty());
 
     let attempted = relay.attempted_events().len();
+    let published = Arc::new(tokio::sync::Notify::new());
+    let notify_published = published.clone();
+    *relay.on_published.lock().unwrap() = Some(Box::new(move |_| {
+        notify_published.notify_waiters();
+    }));
     app.account_home()
         .import_nostr_account_idempotent(&keys.secret_key().to_secret_hex())
         .unwrap();
     runtime.reconcile_accounts().await.unwrap();
     timeout(Duration::from_secs(10), async {
-        while relay.attempted_events().len() == attempted {
-            sleep(Duration::from_millis(10)).await;
+        loop {
+            let notified = published.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if relay.attempted_events().len() > attempted {
+                break;
+            }
+            notified.await;
         }
     })
     .await
@@ -4587,11 +4641,19 @@ async fn cancelled_startup_is_reaped() {
     };
 
     let retrying = manager.clone();
-    let mut lookup = tokio::spawn(async move { retrying.worker_commands("alice").await });
-    // The requested lookup waits for its old session guard.
-    let premature = timeout(Duration::from_millis(50), &mut lookup).await;
+    let lookup = tokio::spawn(async move { retrying.worker_commands("alice").await });
+    // Wait until the requested lookup holds `worker_transactions` and blocks on
+    // its old session guard.
+    timeout(Duration::from_secs(5), async {
+        while !lookup.is_finished() && manager.worker_transactions.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("requested lookup enters reconcile");
+    let premature = lookup.is_finished();
     proceed.send(()).unwrap();
-    assert!(premature.is_err());
+    assert!(!premature);
     let commands = timeout(Duration::from_secs(10), lookup)
         .await
         .expect("replacement opens after the old session releases")
@@ -6345,7 +6407,7 @@ async fn failed_account_startup_preserves_ready_sibling() {
     })
     .await
     .expect("Bob becomes ready while Alice still waits");
-    let bob_commands = timeout(Duration::from_secs(1), manager.worker_commands("bob"))
+    let bob_commands = timeout(Duration::from_secs(5), manager.worker_commands("bob"))
         .await
         .expect("Bob must not wait for Alice's lifecycle transaction")
         .expect("Bob serves commands");
@@ -6519,7 +6581,8 @@ async fn signed_out_account_stays_gated_until_explicit_sign_in() {
     runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Only the reaper deadlines use the paused clock; Bob and Alice open on real time.
+#[tokio::test(flavor = "current_thread")]
 async fn stuck_worker_reap_does_not_block_a_healthy_account() {
     let dir = tempfile::tempdir().expect("tempdir");
     let app = MarmotApp::with_relays(dir.path(), vec![]);
@@ -6568,6 +6631,7 @@ async fn stuck_worker_reap_does_not_block_a_healthy_account() {
         bob_ready,
         "Bob must start while Alice's cleanup is unfinished"
     );
+    tokio::time::pause();
     assert!(
         timeout(Duration::from_secs(1), manager.reconcile())
             .await
@@ -6575,9 +6639,22 @@ async fn stuck_worker_reap_does_not_block_a_healthy_account() {
             .is_err()
     );
     let attempts_before_wait = runtime.app_performance_snapshot().account_open.attempts;
-    let first_lookup = timeout(Duration::from_secs(12), manager.worker_commands("alice"))
+    let mut first_lookup = Box::pin(manager.worker_commands("alice"));
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(first_lookup.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "targeted cleanup waits for Alice's reaper deadline"
+    );
+    tokio::time::advance(
+        APP_RUNTIME_ACCOUNT_SHUTDOWN_WAIT
+            .saturating_mul(2)
+            .saturating_add(Duration::from_secs(1)),
+    )
+    .await;
+    let first_lookup = timeout(Duration::from_secs(5), first_lookup)
         .await
-        .expect("targeted cleanup wait is bounded")
+        .expect("reaped lookup completes")
         .expect_err("Alice's old worker still holds the replacement fence");
     assert!(matches!(first_lookup, AppError::BlockingTask(_)));
     manager
@@ -6590,6 +6667,7 @@ async fn stuck_worker_reap_does_not_block_a_healthy_account() {
         .expect("cleanup timeout enters retry backoff")
         .expect_err("Alice is deferred while cleanup is stuck");
     assert!(matches!(second_lookup, AppError::BlockingTask(_)));
+    tokio::time::resume();
     assert_eq!(
         runtime.app_performance_snapshot().account_open.attempts,
         attempts_before_wait,
@@ -6929,9 +7007,13 @@ async fn catch_up_does_not_retry_a_closed_worker_response() {
         };
         drop(respond);
 
-        if let Ok(Some(_)) = timeout(Duration::from_millis(50), worker_rx.recv()).await {
-            panic!("a closed worker response cannot recover on the same channel");
-        }
+        assert!(
+            timeout(Duration::from_secs(5), worker_rx.recv())
+                .await
+                .expect("closed worker response must not enqueue a retry")
+                .is_none(),
+            "a closed worker response cannot recover on the same channel"
+        );
     });
 
     let error = catch_up_account_commands_with_retry(
@@ -7327,7 +7409,7 @@ fn recovery_preserves_persisted_authority_after_reopen() {
     use cgka_traits::app_event::{AppMessageAuthority, MARMOT_APP_EVENT_KIND_REVIEW};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("authority.sqlite");
-    let key = storage_sqlite::SqlCipherKey::new("authority replay test key").unwrap();
+    let key = storage_sqlite::SqlCipherKey::raw([0x58; 32]);
     let evidence = [
         None,
         Some(AppMessageAuthority {

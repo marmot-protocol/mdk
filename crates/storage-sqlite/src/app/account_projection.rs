@@ -67,8 +67,7 @@ impl MergeCheckpointResult for crate::app::timeline::SecurePruneAppEventsResult 
             .saturating_add(other.pruned_media_epoch_secrets);
         let mut hashes = self
             .media_ciphertext_sha256
-            .iter()
-            .cloned()
+            .drain(..)
             .collect::<std::collections::BTreeSet<_>>();
         hashes.extend(other.media_ciphertext_sha256);
         self.media_ciphertext_sha256 = hashes.into_iter().collect();
@@ -159,8 +158,12 @@ pub struct StoredGroupStanding {
 /// `reinitialized` read by [`SqliteAppStorage::account_group_state`]).
 /// `cross::group_writes` counts a change to any of them as a write to the
 /// group's state.
-pub(crate) const GROUP_STANDING_COLUMNS: [&str; 3] =
-    ["self_membership", "pending_confirmation", "reinitialized"];
+pub(crate) const GROUP_STANDING_COLUMNS: [&str; 4] = [
+    "self_membership",
+    "pending_confirmation",
+    "reinitialized",
+    "reinit_dismissed",
+];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StoredAccountState {
@@ -623,6 +626,20 @@ pub struct PushV2ReconcileOutcome {
     pub purged: usize,
 }
 
+fn projection_rows<T>(
+    conn: &Connection,
+    sql: &str,
+    parameters: impl rusqlite::Params,
+    read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> StorageResult<Vec<T>> {
+    conn.prepare_cached(sql)
+        .storage()?
+        .query_map(parameters, read)
+        .storage()?
+        .collect::<Result<Vec<_>, _>>()
+        .storage()
+}
+
 struct RawStoredAccountGroup {
     group_id_hex: String,
     endpoint: String,
@@ -709,21 +726,15 @@ impl SqliteAppStorage {
     /// Load every pending epoch-gap recovery marker for account-open re-arm.
     pub fn pending_epoch_backfill_intents(&self) -> StorageResult<Vec<StoredEpochBackfillIntent>> {
         let conn = self.lock()?;
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT group_id, stalled_epoch
+        let rows = projection_rows(
+            &conn,
+            "SELECT group_id, stalled_epoch
                  FROM account_recovery_epoch_gaps
                  WHERE retired = 0
                  ORDER BY updated_at_ms, group_id",
-            )
-            .storage()?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
+            [],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
+        )?;
         rows.into_iter()
             .map(|(group_id, stalled_epoch)| {
                 Ok(StoredEpochBackfillIntent {
@@ -828,9 +839,9 @@ impl SqliteAppStorage {
         &self,
     ) -> StorageResult<Vec<StoredPendingGroupInvite>> {
         let conn = self.lock()?;
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT group_id_hex, welcomer_account_id_hex
+        projection_rows(
+            &conn,
+            "SELECT group_id_hex, welcomer_account_id_hex
                  FROM account_groups
                  WHERE pending_confirmation = 1 AND archived = 0 AND reinitialized = 0
                    AND NOT EXISTS (
@@ -838,19 +849,14 @@ impl SqliteAppStorage {
                        WHERE c.predecessor_group_id_hex = account_groups.group_id_hex
                    )
                  ORDER BY group_id_hex",
-            )
-            .storage()?;
-        let invites = statement
-            .query_map([], |row| {
+            [],
+            |row| {
                 Ok(StoredPendingGroupInvite {
                     group_id_hex: row.get(0)?,
                     welcomer_account_id_hex: row.get(1)?,
                 })
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        Ok(invites)
+            },
+        )
     }
 
     /// Read projected groups without loading the transport cursor or seen-event window.
@@ -918,23 +924,17 @@ impl SqliteAppStorage {
             .storage()?
             .and_then(|value| u64::try_from(value).ok());
 
-        let mut seen_statement = conn
-            .prepare_cached(
-                "SELECT event_id FROM (
+        let seen_events = projection_rows(
+            &conn,
+            "SELECT event_id FROM (
                     SELECT event_id, seen_at, rowid FROM seen_events
                     ORDER BY seen_at DESC, rowid DESC
                     LIMIT ?1
                  )
                  ORDER BY seen_at, rowid",
-            )
-            .storage()?;
-        let seen_events = seen_statement
-            .query_map(params![usize_to_i64(max_seen_events)?], |row| {
-                row.get::<_, String>(0)
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
+            params![usize_to_i64(max_seen_events)?],
+            |row| row.get::<_, String>(0),
+        )?;
 
         let groups = load_account_groups(&conn, None)?;
 
@@ -1309,28 +1309,7 @@ impl SqliteAppStorage {
                 .storage()?;
 
                 if group_was_new && !group.reinitialized {
-                    let queued = conn
-                        .execute_cached(
-                            "INSERT INTO pending_push_registration_shares (
-                                group_id_hex, token_fingerprint,
-                                registration_updated_at_ms, queued_at_ms,
-                                last_attempted_at_ms
-                             )
-                             SELECT ?1, token_fingerprint, updated_at_ms, ?2, NULL
-                             FROM push_registration
-                             LIMIT 1
-                             ON CONFLICT(group_id_hex) DO UPDATE SET
-                                token_fingerprint = excluded.token_fingerprint,
-                                registration_updated_at_ms = excluded.registration_updated_at_ms,
-                                queued_at_ms = excluded.queued_at_ms,
-                                last_attempted_at_ms = NULL",
-                            params![group_id_hex, unix_now_ms()],
-                        )
-                        .storage()?;
-                    if queued > 0 {
-                        conn.execute_cached("UPDATE push_registration SET last_shared_at_ms = NULL", [])
-                            .storage()?;
-                    }
+                    queue_push_registration_share_on_join_tx(&conn, group_id_hex)?;
                 }
                 // A Welcome that installs or replaces this device's copy opens
                 // its push join window in the group, with the group's row. A
@@ -1647,20 +1626,14 @@ impl SqliteAppStorage {
     /// projection loader reports it.
     pub fn stamp_unrecorded_prior_route_switches(&self, now_secs: u64) -> StorageResult<usize> {
         let unstamped = |conn: &rusqlite::Connection| -> StorageResult<Vec<_>> {
-            let mut statement = conn
-                .prepare_cached(
-                    "SELECT group_id_hex, prior_nostr_routes_json
+            let rows = projection_rows(
+                conn,
+                "SELECT group_id_hex, prior_nostr_routes_json
                      FROM account_groups
                      WHERE prior_nostr_routes_json <> '[]'",
-                )
-                .storage()?;
-            let rows = statement
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .storage()?
-                .collect::<Result<Vec<_>, _>>()
-                .storage()?;
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?;
             Ok(rows
                 .into_iter()
                 .filter_map(|(group_id_hex, routes_json)| {
@@ -1797,37 +1770,7 @@ impl SqliteAppStorage {
             }
             match membership {
                 SelfMembership::Member => {
-                    let queued_at_ms = unix_now_ms();
-                    let queued = conn
-                        .execute_cached(
-                            "INSERT INTO pending_push_registration_shares (
-                                group_id_hex, token_fingerprint,
-                                registration_updated_at_ms, queued_at_ms,
-                                last_attempted_at_ms
-                             )
-                             SELECT account_groups.group_id_hex,
-                                    push_registration.token_fingerprint,
-                                    push_registration.updated_at_ms, ?2, NULL
-                             FROM account_groups
-                             CROSS JOIN push_registration
-                             WHERE account_groups.group_id_hex = ?1
-                               AND account_groups.reinitialized = 0
-                             LIMIT 1
-                             ON CONFLICT(group_id_hex) DO UPDATE SET
-                                token_fingerprint = excluded.token_fingerprint,
-                                registration_updated_at_ms = excluded.registration_updated_at_ms,
-                                queued_at_ms = excluded.queued_at_ms,
-                                last_attempted_at_ms = NULL",
-                            params![group_id_hex.as_ref(), queued_at_ms],
-                        )
-                        .storage()?;
-                    if queued > 0 {
-                        conn.execute_cached(
-                            "UPDATE push_registration SET last_shared_at_ms = NULL",
-                            [],
-                        )
-                        .storage()?;
-                    }
+                    queue_push_registration_share_on_join_tx(&conn, group_id_hex.as_ref())?;
                 }
                 SelfMembership::Left | SelfMembership::Removed | SelfMembership::DeviceRemoved => {
                     conn.execute_cached(
@@ -1873,6 +1816,27 @@ impl SqliteAppStorage {
         })
     }
 
+    /// Persist `reinit_dismissed = 1` (and `reinitialized = 1`) for a
+    /// reinitialized group whose "successor group not received" notice the
+    /// user explicitly dismissed, moving its chat-list row into `Left`
+    /// (`list_scope = 2`).
+    pub fn mark_group_reinit_dismissed(&self, group_id_hex: &str) -> StorageResult<bool> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            let updated = conn
+                .execute_cached(
+                    "UPDATE account_groups
+                     SET reinitialized = 1, reinit_dismissed = 1
+                     WHERE group_id_hex = ?1 AND reinit_dismissed = 0",
+                    params![group_id_hex.as_ref()],
+                )
+                .storage()?
+                > 0;
+            Ok(updated)
+        })
+    }
+
     /// `group_id_hex` of every `account_groups` row whose `self_membership` is
     /// `'member'`. Used only while the account-wide migration marker is absent.
     ///
@@ -1883,20 +1847,15 @@ impl SqliteAppStorage {
     /// membership events run after startup hydration and own later changes.
     pub fn account_group_ids_defaulting_to_member(&self) -> StorageResult<Vec<String>> {
         let conn = self.lock()?;
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT group_id_hex
+        projection_rows(
+            &conn,
+            "SELECT group_id_hex
                  FROM account_groups
                  WHERE self_membership = 'member'
                  ORDER BY group_id_hex",
-            )
-            .storage()?;
-        let ids = statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        Ok(ids)
+            [],
+            |row| row.get::<_, String>(0),
+        )
     }
 
     /// Authoritative `account_groups.self_membership` for one group row.
@@ -2074,11 +2033,12 @@ impl SqliteAppStorage {
             sql.push_str(" LIMIT ?");
             values.push(Value::Integer(usize_to_i64(limit)?));
         }
-        let mut statement = conn.prepare_cached(&sql).storage()?;
-        let rows = statement
-            .query_map(params_from_iter(values.iter()), app_message_from_row)
-            .storage()?;
-        let mut records = rows.collect::<Result<Vec<_>, _>>().storage()?;
+        let mut records = projection_rows(
+            &conn,
+            &sql,
+            params_from_iter(values.iter()),
+            app_message_from_row,
+        )?;
         if reverse_page {
             // DESC reverses every component of the unique replay key. Reversing
             // the selected page avoids copying wide rows through a SQL sorter.
@@ -2363,7 +2323,7 @@ impl SqliteAppStorage {
         if !work_needed && !pending_intent {
             return Ok(crate::app::timeline::ScrubDeletedAppEventsResult::default());
         }
-        let outcome = if work_needed {
+        let mut outcome = if work_needed {
             retry_on_busy(|| {
                 let mut conn = self.lock()?;
                 let original = secure_delete_pragma(&conn)?;
@@ -2374,7 +2334,16 @@ impl SqliteAppStorage {
                         .storage()?;
                     let outcome = scrub(&tx)?;
                     if outcome.did_work() {
-                        merge_secure_scrub_intent_tx(&tx, &group_id_hex, &outcome)?;
+                        merge_checkpoint_intent_tx(
+                            &tx,
+                            SECURE_DELETE_SCRUB_OPERATION,
+                            &group_id_hex,
+                            &outcome,
+                            |merged, other| {
+                                merged.merge_from(other);
+                                merged.erasure_pending = false;
+                            },
+                        )?;
                     }
                     tx.commit().storage()?;
                     Ok(outcome)
@@ -2385,7 +2354,7 @@ impl SqliteAppStorage {
         } else {
             crate::app::timeline::ScrubDeletedAppEventsResult::default()
         };
-        let released_media_files = outcome.released_media_files.clone();
+        let released_media_files = std::mem::take(&mut outcome.released_media_files);
         let finish = finish_secure_delete_checkpoint_intent::<
             crate::app::timeline::ScrubDeletedAppEventsResult,
         >(self, SECURE_DELETE_SCRUB_OPERATION, &group_id_hex)?;
@@ -2518,7 +2487,13 @@ impl SqliteAppStorage {
                     .storage()?;
                 let (outcome, value) = prune(&tx)?;
                 if outcome.pruned_messages > 0 || outcome.pruned_media_epoch_secrets > 0 {
-                    merge_secure_prune_intent_tx(&tx, &group_id_hex, &outcome)?;
+                    merge_checkpoint_intent_tx(
+                        &tx,
+                        SECURE_DELETE_RETENTION_OPERATION,
+                        &group_id_hex,
+                        &outcome,
+                        MergeCheckpointResult::merge_from,
+                    )?;
                 }
                 tx.commit().storage()?;
                 if outcome.pruned_messages != 0 {
@@ -3050,23 +3025,16 @@ impl SqliteAppStorage {
         registration_updated_at_ms: i64,
     ) -> StorageResult<Vec<String>> {
         let conn = self.lock()?;
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT group_id_hex
+        projection_rows(
+            &conn,
+            "SELECT group_id_hex
                  FROM pending_push_registration_shares
                  WHERE token_fingerprint = ?1
                    AND registration_updated_at_ms = ?2
                  ORDER BY group_id_hex",
-            )
-            .storage()?;
-        statement
-            .query_map(
-                params![token_fingerprint, registration_updated_at_ms],
-                |row| row.get(0),
-            )
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()
+            params![token_fingerprint, registration_updated_at_ms],
+            |row| row.get(0),
+        )
     }
 
     pub fn mark_push_registration_share_attempted(
@@ -3306,19 +3274,17 @@ impl SqliteAppStorage {
         &self,
     ) -> StorageResult<Vec<AccountPendingPushRegistrationRemoval>> {
         let conn = self.lock()?;
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT group_id_hex, account_label, account_id_hex, platform,
+        projection_rows(
+            &conn,
+            "SELECT group_id_hex, account_label, account_id_hex, platform,
                         token_fingerprint, server_pubkey_hex, relay_hint,
                         registration_created_at_ms, registration_updated_at_ms,
                         last_attempted_at_ms
                  FROM pending_push_registration_removals
                  ORDER BY queued_at_ms, group_id_hex, platform, server_pubkey_hex,
                           token_fingerprint, registration_updated_at_ms",
-            )
-            .storage()?;
-        statement
-            .query_map([], |row| {
+            [],
+            |row| {
                 Ok(AccountPendingPushRegistrationRemoval {
                     group_id_hex: row.get(0)?,
                     registration: AccountPushRegistration {
@@ -3334,10 +3300,8 @@ impl SqliteAppStorage {
                     },
                     last_attempted_at_ms: row.get(9)?,
                 })
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()
+            },
+        )
     }
 
     pub fn mark_push_registration_removal_attempted(
@@ -3398,39 +3362,7 @@ impl SqliteAppStorage {
     pub fn upsert_group_push_token(&self, token: &AccountGroupPushToken) -> StorageResult<()> {
         let group_id_hex = canonical_group_id_hex(&token.group_id_hex);
         let conn = self.lock()?;
-        conn.execute_cached(
-            "INSERT INTO group_push_tokens (
-                    group_id_hex, member_id_hex, leaf_index, platform, token_fingerprint,
-                    server_pubkey_hex, relay_hint, encrypted_token, owner_ts, owner_sig,
-                    record_digest, updated_at_ms
-                 )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                 ON CONFLICT(group_id_hex, member_id_hex, leaf_index, platform, server_pubkey_hex)
-                 DO UPDATE SET
-                    token_fingerprint = excluded.token_fingerprint,
-                    relay_hint = excluded.relay_hint,
-                    encrypted_token = excluded.encrypted_token,
-                    owner_ts = excluded.owner_ts,
-                    owner_sig = excluded.owner_sig,
-                    record_digest = excluded.record_digest,
-                    updated_at_ms = excluded.updated_at_ms",
-            params![
-                group_id_hex.as_ref(),
-                &token.member_id_hex,
-                u32_to_i64(token.leaf_index),
-                i64::from(token.platform),
-                &token.token_fingerprint,
-                &token.server_pubkey_hex,
-                &token.relay_hint,
-                &token.encrypted_token,
-                token.owner_ts,
-                &token.owner_sig,
-                &token.record_digest,
-                token.updated_at_ms,
-            ],
-        )
-        .storage()?;
-        Ok(())
+        write_push_token(&conn, &group_id_hex, token)
     }
 
     /// Apply an owner-verified inbound token record under the spec's ordering
@@ -3454,44 +3386,10 @@ impl SqliteAppStorage {
             };
             let tombstone = read_push_tombstone_stamp(&tx, key)?;
             let live = read_push_token_stamp(&tx, key)?;
-            let strictly_newer = |stored: &Option<(i64, String)>| {
-                push_stamp_strictly_newer(incoming, stored.as_ref().map(|(t, d)| (*t, d.as_str())))
-            };
-            if !strictly_newer(&tombstone) || !strictly_newer(&live) {
+            if !push_stamp_strictly_newer(incoming, tombstone.as_ref(), live.as_ref()) {
                 return Ok(false);
             }
-            tx.execute_cached(
-                "INSERT INTO group_push_tokens (
-                    group_id_hex, member_id_hex, leaf_index, platform, token_fingerprint,
-                    server_pubkey_hex, relay_hint, encrypted_token, owner_ts, owner_sig,
-                    record_digest, updated_at_ms
-                 )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                 ON CONFLICT(group_id_hex, member_id_hex, leaf_index, platform, server_pubkey_hex)
-                 DO UPDATE SET
-                    token_fingerprint = excluded.token_fingerprint,
-                    relay_hint = excluded.relay_hint,
-                    encrypted_token = excluded.encrypted_token,
-                    owner_ts = excluded.owner_ts,
-                    owner_sig = excluded.owner_sig,
-                    record_digest = excluded.record_digest,
-                    updated_at_ms = excluded.updated_at_ms",
-                params![
-                    group_id_hex.as_ref(),
-                    &token.member_id_hex,
-                    u32_to_i64(token.leaf_index),
-                    i64::from(token.platform),
-                    &token.token_fingerprint,
-                    &token.server_pubkey_hex,
-                    &token.relay_hint,
-                    &token.encrypted_token,
-                    token.owner_ts,
-                    &token.owner_sig,
-                    &token.record_digest,
-                    token.updated_at_ms,
-                ],
-            )
-            .storage()?;
+            write_push_token(&tx, &group_id_hex, token)?;
             delete_push_tombstone(&tx, key)?;
             tx.commit().storage()?;
             Ok(true)
@@ -3521,10 +3419,7 @@ impl SqliteAppStorage {
             };
             let existing = read_push_tombstone_stamp(&tx, key)?;
             let live = read_push_token_stamp(&tx, key)?;
-            let strictly_newer = |stored: &Option<(i64, String)>| {
-                push_stamp_strictly_newer(incoming, stored.as_ref().map(|(t, d)| (*t, d.as_str())))
-            };
-            if !strictly_newer(&existing) || !strictly_newer(&live) {
+            if !push_stamp_strictly_newer(incoming, existing.as_ref(), live.as_ref()) {
                 // An equal stamp is the same signed removal, so it may bring the
                 // proof a tombstone written before migration 0118 lacks.
                 if let Some(proof) = &tombstone.removal_proof
@@ -3540,7 +3435,7 @@ impl SqliteAppStorage {
                         params![
                             key.group_id_hex,
                             key.member_id_hex,
-                            u32_to_i64(key.leaf_index),
+                            i64::from(key.leaf_index),
                             i64::from(key.platform),
                             key.server_pubkey_hex,
                             &proof.token_fingerprint,
@@ -3570,7 +3465,7 @@ impl SqliteAppStorage {
                 params![
                     group_id_hex.as_ref(),
                     &tombstone.member_id_hex,
-                    u32_to_i64(tombstone.leaf_index),
+                    i64::from(tombstone.leaf_index),
                     i64::from(tombstone.platform),
                     &tombstone.server_pubkey_hex,
                     tombstone.owner_ts,
@@ -3594,23 +3489,16 @@ impl SqliteAppStorage {
     ) -> StorageResult<Vec<AccountGroupPushTokenTombstone>> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
         let conn = self.lock()?;
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT group_id_hex, member_id_hex, leaf_index, platform, server_pubkey_hex,
+        projection_rows(
+            &conn,
+            "SELECT group_id_hex, member_id_hex, leaf_index, platform, server_pubkey_hex,
                         owner_ts, record_digest, created_at_ms, token_fingerprint, owner_sig
                  FROM group_push_token_tombstones
                  WHERE group_id_hex = ?1
                  ORDER BY member_id_hex, leaf_index, platform, server_pubkey_hex",
-            )
-            .storage()?;
-        statement
-            .query_map(
-                params![group_id_hex.as_ref()],
-                group_push_token_tombstone_from_row,
-            )
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()
+            params![group_id_hex.as_ref()],
+            group_push_token_tombstone_from_row,
+        )
     }
 
     /// This device's push gossip state in `group_id_hex`, if any is recorded.
@@ -3635,20 +3523,16 @@ impl SqliteAppStorage {
     /// Every group this device owes a push snapshot, in group id order.
     pub fn owed_group_push_snapshots(&self) -> StorageResult<Vec<AccountGroupPushGossipState>> {
         let conn = self.lock()?;
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT group_id_hex, joined_at_ms, last_announced_at_ms, snapshot_owed_after_epoch,
+        projection_rows(
+            &conn,
+            "SELECT group_id_hex, joined_at_ms, last_announced_at_ms, snapshot_owed_after_epoch,
                         joining_since_ms, join_window_counted_ms, announce_owed_at_ms
                  FROM group_push_gossip_state
                  WHERE snapshot_owed_after_epoch IS NOT NULL
                  ORDER BY group_id_hex",
-            )
-            .storage()?;
-        statement
-            .query_map([], group_push_gossip_state_from_row)
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()
+            [],
+            group_push_gossip_state_from_row,
+        )
     }
 
     /// Every group whose push join window this device has open, or whose
@@ -3657,20 +3541,16 @@ impl SqliteAppStorage {
         &self,
     ) -> StorageResult<Vec<AccountGroupPushGossipState>> {
         let conn = self.lock()?;
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT group_id_hex, joined_at_ms, last_announced_at_ms, snapshot_owed_after_epoch,
+        projection_rows(
+            &conn,
+            "SELECT group_id_hex, joined_at_ms, last_announced_at_ms, snapshot_owed_after_epoch,
                         joining_since_ms, join_window_counted_ms, announce_owed_at_ms
                  FROM group_push_gossip_state
                  WHERE joining_since_ms IS NOT NULL
                  ORDER BY group_id_hex",
-            )
-            .storage()?;
-        statement
-            .query_map([], group_push_gossip_state_from_row)
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()
+            [],
+            group_push_gossip_state_from_row,
+        )
     }
 
     /// Every group where this device owes an announce besides the one that
@@ -3679,20 +3559,16 @@ impl SqliteAppStorage {
         &self,
     ) -> StorageResult<Vec<AccountGroupPushGossipState>> {
         let conn = self.lock()?;
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT group_id_hex, joined_at_ms, last_announced_at_ms, snapshot_owed_after_epoch,
+        projection_rows(
+            &conn,
+            "SELECT group_id_hex, joined_at_ms, last_announced_at_ms, snapshot_owed_after_epoch,
                         joining_since_ms, join_window_counted_ms, announce_owed_at_ms
                  FROM group_push_gossip_state
                  WHERE announce_owed_at_ms IS NOT NULL
                  ORDER BY group_id_hex",
-            )
-            .storage()?;
-        statement
-            .query_map([], group_push_gossip_state_from_row)
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()
+            [],
+            group_push_gossip_state_from_row,
+        )
     }
 
     /// Record that this device owes `group_id_hex` an announce as of
@@ -3884,21 +3760,17 @@ impl SqliteAppStorage {
     ) -> StorageResult<Vec<AccountGroupPushToken>> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
         let conn = self.lock()?;
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT group_id_hex, member_id_hex, leaf_index, platform,
+        projection_rows(
+            &conn,
+            "SELECT group_id_hex, member_id_hex, leaf_index, platform,
                         token_fingerprint, server_pubkey_hex, relay_hint,
                         encrypted_token, owner_ts, owner_sig, record_digest, updated_at_ms
                  FROM group_push_tokens
                  WHERE group_id_hex = ?1
                  ORDER BY member_id_hex, leaf_index, platform, server_pubkey_hex",
-            )
-            .storage()?;
-        statement
-            .query_map(params![group_id_hex.as_ref()], group_push_token_from_row)
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()
+            params![group_id_hex.as_ref()],
+            group_push_token_from_row,
+        )
     }
 
     /// Remove destinations for departed device leaves in one transaction. A
@@ -4041,10 +3913,7 @@ impl SqliteAppStorage {
             let incoming = (owner_ts_i64, token.record_digest.as_str());
             let tombstone = read_push_v2_stamp(&tx, true, key)?;
             let live = read_push_v2_stamp(&tx, false, key)?;
-            let strictly_newer = |stored: &Option<(i64, String)>| {
-                push_stamp_strictly_newer(incoming, stored.as_ref().map(|(t, d)| (*t, d.as_str())))
-            };
-            if !strictly_newer(&tombstone) || !strictly_newer(&live) {
+            if !push_stamp_strictly_newer(incoming, tombstone.as_ref(), live.as_ref()) {
                 return Ok(false);
             }
             tx.execute_cached(
@@ -4070,7 +3939,7 @@ impl SqliteAppStorage {
                 params![
                     group_id_hex.as_ref(),
                     &token.member_id_hex,
-                    u32_to_i64(token.leaf_index),
+                    i64::from(token.leaf_index),
                     &token.leaf_instance_id_hex,
                     &token.leaf_sig_key_hash_hex,
                     i64::from(token.platform),
@@ -4116,10 +3985,7 @@ impl SqliteAppStorage {
             let incoming = (owner_ts_i64, tombstone.record_digest.as_str());
             let existing = read_push_v2_stamp(&tx, true, key)?;
             let live = read_push_v2_stamp(&tx, false, key)?;
-            let strictly_newer = |stored: &Option<(i64, String)>| {
-                push_stamp_strictly_newer(incoming, stored.as_ref().map(|(t, d)| (*t, d.as_str())))
-            };
-            if !strictly_newer(&existing) || !strictly_newer(&live) {
+            if !push_stamp_strictly_newer(incoming, existing.as_ref(), live.as_ref()) {
                 return Ok(false);
             }
             delete_push_v2_row(&tx, false, key)?;
@@ -4143,7 +4009,7 @@ impl SqliteAppStorage {
                 params![
                     group_id_hex.as_ref(),
                     &tombstone.member_id_hex,
-                    u32_to_i64(tombstone.leaf_index),
+                    i64::from(tombstone.leaf_index),
                     &tombstone.leaf_instance_id_hex,
                     &tombstone.leaf_sig_key_hash_hex,
                     i64::from(tombstone.platform),
@@ -4170,9 +4036,9 @@ impl SqliteAppStorage {
     ) -> StorageResult<Vec<AccountGroupPushTokenV2>> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
         let conn = self.lock()?;
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex,
+        projection_rows(
+            &conn,
+            "SELECT group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex,
                         leaf_sig_key_hash_hex, platform, server_pubkey_hex, token_fingerprint,
                         relay_hint, encrypted_token, owner_ts, owner_sig, record_digest,
                         updated_at_ms, inactive_since_epoch
@@ -4180,13 +4046,9 @@ impl SqliteAppStorage {
                  WHERE group_id_hex = ?1 AND inactive_since_epoch IS NULL
                  ORDER BY member_id_hex, leaf_index, leaf_instance_id_hex,
                           leaf_sig_key_hash_hex, platform, server_pubkey_hex",
-            )
-            .storage()?;
-        statement
-            .query_map(params![group_id_hex.as_ref()], group_push_token_v2_from_row)
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()
+            params![group_id_hex.as_ref()],
+            group_push_token_v2_from_row,
+        )
     }
 
     /// Every active (`inactive_since_epoch IS NULL`) v2 tombstone in `group_id_hex`,
@@ -4197,25 +4059,18 @@ impl SqliteAppStorage {
     ) -> StorageResult<Vec<AccountGroupPushTokenTombstoneV2>> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
         let conn = self.lock()?;
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex,
+        projection_rows(
+            &conn,
+            "SELECT group_id_hex, member_id_hex, leaf_index, leaf_instance_id_hex,
                         leaf_sig_key_hash_hex, platform, server_pubkey_hex, token_fingerprint,
                         owner_ts, owner_sig, record_digest, created_at_ms, inactive_since_epoch
                  FROM group_push_token_tombstones_v2
                  WHERE group_id_hex = ?1 AND inactive_since_epoch IS NULL
                  ORDER BY member_id_hex, leaf_index, leaf_instance_id_hex,
                           leaf_sig_key_hash_hex, platform, server_pubkey_hex",
-            )
-            .storage()?;
-        statement
-            .query_map(
-                params![group_id_hex.as_ref()],
-                group_push_token_tombstone_v2_from_row,
-            )
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()
+            params![group_id_hex.as_ref()],
+            group_push_token_tombstone_v2_from_row,
+        )
     }
 
     /// Highest stored `owner_ts` (across both active and inactive live/tombstone
@@ -4246,7 +4101,7 @@ impl SqliteAppStorage {
                 params![
                     group_id_hex.as_ref(),
                     &binding.member_id_hex,
-                    u32_to_i64(binding.leaf_index),
+                    i64::from(binding.leaf_index),
                     &binding.leaf_instance_id_hex,
                     &binding.leaf_sig_key_hash_hex,
                     i64::from(platform),
@@ -4419,6 +4274,40 @@ fn read_notice_settings(
         },
     )
     .storage()
+}
+
+// A join queues the stored registration even if notification settings are
+// missing or native push is off.
+fn queue_push_registration_share_on_join_tx(
+    conn: &Connection,
+    group_id_hex: &str,
+) -> StorageResult<()> {
+    let queued = conn
+        .execute_cached(
+            "INSERT INTO pending_push_registration_shares (
+                group_id_hex, token_fingerprint, registration_updated_at_ms,
+                queued_at_ms, last_attempted_at_ms
+             )
+             SELECT ?1, token_fingerprint, updated_at_ms, ?2, NULL
+             FROM push_registration
+             WHERE EXISTS (
+                SELECT 1 FROM account_groups
+                WHERE group_id_hex = ?1 AND self_membership = 'member' AND reinitialized = 0
+             )
+             LIMIT 1
+             ON CONFLICT(group_id_hex) DO UPDATE SET
+                token_fingerprint = excluded.token_fingerprint,
+                registration_updated_at_ms = excluded.registration_updated_at_ms,
+                queued_at_ms = excluded.queued_at_ms,
+                last_attempted_at_ms = NULL",
+            params![group_id_hex, unix_now_ms()],
+        )
+        .storage()?;
+    if queued > 0 {
+        conn.execute_cached("UPDATE push_registration SET last_shared_at_ms = NULL", [])
+            .storage()?;
+    }
+    Ok(())
 }
 
 fn queue_push_registration_shares_with_conn(
@@ -4696,58 +4585,27 @@ fn upsert_secure_delete_intent_tx(
     Ok(())
 }
 
-fn merge_secure_prune_intent_tx(
+fn merge_checkpoint_intent_tx<T>(
     tx: &Connection,
+    operation: &str,
     group_id_hex: &str,
-    new_result: &crate::app::timeline::SecurePruneAppEventsResult,
-) -> StorageResult<()> {
+    new_result: &T,
+    merge: impl Fn(&mut T, T),
+) -> StorageResult<()>
+where
+    T: Clone + Default + Serialize + serde::de::DeserializeOwned,
+{
     let group_id_hex = canonical_group_id_hex(group_id_hex);
-    let mut merged = crate::app::timeline::SecurePruneAppEventsResult::default();
-    if let Some(intent) =
-        secure_delete_intent(tx, SECURE_DELETE_RETENTION_OPERATION, &group_id_hex)?
-    {
-        let existing = serde_json::from_str::<crate::app::timeline::SecurePruneAppEventsResult>(
-            &intent.result_json,
-        )
-        .map_err(|error| StorageError::Serialization(error.to_string()))?;
-        merged.merge_from(existing);
+    let mut merged = T::default();
+    if let Some(intent) = secure_delete_intent(tx, operation, &group_id_hex)? {
+        let existing = serde_json::from_str(&intent.result_json)
+            .map_err(|error| StorageError::Serialization(error.to_string()))?;
+        merge(&mut merged, existing);
     }
-    merged.merge_from(new_result.clone());
-    merged.erasure_pending = false;
+    merge(&mut merged, new_result.clone());
     let result_json = serde_json::to_string(&merged)
         .map_err(|error| StorageError::Serialization(error.to_string()))?;
-    upsert_secure_delete_intent_tx(
-        tx,
-        SECURE_DELETE_RETENTION_OPERATION,
-        &group_id_hex,
-        &result_json,
-    )
-}
-
-fn merge_secure_scrub_intent_tx(
-    tx: &Connection,
-    group_id_hex: &str,
-    new_result: &crate::app::timeline::ScrubDeletedAppEventsResult,
-) -> StorageResult<()> {
-    let group_id_hex = canonical_group_id_hex(group_id_hex);
-    let mut merged = crate::app::timeline::ScrubDeletedAppEventsResult::default();
-    if let Some(intent) = secure_delete_intent(tx, SECURE_DELETE_SCRUB_OPERATION, &group_id_hex)? {
-        let existing = serde_json::from_str::<crate::app::timeline::ScrubDeletedAppEventsResult>(
-            &intent.result_json,
-        )
-        .map_err(|error| StorageError::Serialization(error.to_string()))?;
-        merged.merge_from(existing);
-    }
-    merged.merge_from(new_result.clone());
-    merged.erasure_pending = false;
-    let result_json = serde_json::to_string(&merged)
-        .map_err(|error| StorageError::Serialization(error.to_string()))?;
-    upsert_secure_delete_intent_tx(
-        tx,
-        SECURE_DELETE_SCRUB_OPERATION,
-        &group_id_hex,
-        &result_json,
-    )
+    upsert_secure_delete_intent_tx(tx, operation, &group_id_hex, &result_json)
 }
 
 pub(crate) fn merge_local_group_delete_intent_tx(
@@ -4755,25 +4613,15 @@ pub(crate) fn merge_local_group_delete_intent_tx(
     group_id_hex: &str,
     deleted_rows: usize,
 ) -> StorageResult<()> {
-    let group_id_hex = canonical_group_id_hex(group_id_hex);
-    let mut merged = DeleteLocalGroupDataResult::default();
-    if let Some(intent) =
-        secure_delete_intent(tx, SECURE_DELETE_LOCAL_GROUP_OPERATION, &group_id_hex)?
-    {
-        let existing = serde_json::from_str::<DeleteLocalGroupDataResult>(&intent.result_json)
-            .map_err(|error| StorageError::Serialization(error.to_string()))?;
-        merged.merge_from(existing);
-    }
-    merged.deleted_rows = merged.deleted_rows.saturating_add(deleted_rows);
-    merged.completed_pending_checkpoint = false;
-    merged.erasure_pending = false;
-    let result_json = serde_json::to_string(&merged)
-        .map_err(|error| StorageError::Serialization(error.to_string()))?;
-    upsert_secure_delete_intent_tx(
+    merge_checkpoint_intent_tx(
         tx,
         SECURE_DELETE_LOCAL_GROUP_OPERATION,
-        &group_id_hex,
-        &result_json,
+        group_id_hex,
+        &DeleteLocalGroupDataResult {
+            deleted_rows,
+            ..Default::default()
+        },
+        MergeCheckpointResult::merge_from,
     )
 }
 
@@ -4901,15 +4749,12 @@ fn delete_stale_text_keys(
     delete_prefix_params: &[Value],
     retained_keys: &std::collections::HashSet<&str>,
 ) -> StorageResult<usize> {
-    let mut statement = conn.prepare_cached(existing_keys_sql).storage()?;
-    let existing_keys = statement
-        .query_map(params_from_iter(existing_keys_params.iter()), |row| {
-            row.get::<_, String>(0)
-        })
-        .storage()?
-        .collect::<Result<Vec<_>, _>>()
-        .storage()?;
-    drop(statement);
+    let existing_keys = projection_rows(
+        conn,
+        existing_keys_sql,
+        params_from_iter(existing_keys_params),
+        |row| row.get::<_, String>(0),
+    )?;
 
     let stale_keys = existing_keys
         .into_iter()
@@ -4929,11 +4774,12 @@ fn delete_stale_text_keys(
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!("{delete_sql_prefix} ({placeholders})");
-        let mut values = Vec::with_capacity(delete_prefix_params.len() + chunk.len());
-        values.extend_from_slice(delete_prefix_params);
-        values.extend(chunk.iter().cloned().map(Value::Text));
+        let values = delete_prefix_params
+            .iter()
+            .map(|value| value as &dyn rusqlite::ToSql)
+            .chain(chunk.iter().map(|key| key as &dyn rusqlite::ToSql));
         deleted += conn
-            .execute_cached(&sql, params_from_iter(values.iter()))
+            .execute_cached(&sql, params_from_iter(values))
             .storage()?;
     }
     Ok(deleted)
@@ -4953,18 +4799,12 @@ fn delete_stale_group_components(
         .storage()?;
         return Ok(());
     }
-    let existing_ids = {
-        let mut statement = tx
-            .prepare_cached(
-                "SELECT component_id FROM account_group_app_components WHERE group_id_hex = ?1",
-            )
-            .storage()?;
-        statement
-            .query_map(params![group_id_hex.as_ref()], |row| row.get::<_, i64>(0))
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?
-    };
+    let existing_ids = projection_rows(
+        tx,
+        "SELECT component_id FROM account_group_app_components WHERE group_id_hex = ?1",
+        params![group_id_hex.as_ref()],
+        |row| row.get::<_, i64>(0),
+    )?;
     let retained_ids = components
         .iter()
         .map(|component| i64::from(component.component_id))
@@ -4982,12 +4822,10 @@ fn delete_stale_group_components(
              WHERE group_id_hex = ?
                AND component_id IN ({placeholders})"
         );
-        let mut values = Vec::with_capacity(chunk.len() + 1);
-        values.push(Value::Text(group_id_hex.as_ref().to_owned()));
-        for id in chunk {
-            values.push(Value::Integer(*id));
-        }
-        tx.execute_cached(&sql, params_from_iter(values.iter()))
+        let group = group_id_hex.as_ref();
+        let values = std::iter::once(&group as &dyn rusqlite::ToSql)
+            .chain(chunk.iter().map(|id| id as &dyn rusqlite::ToSql));
+        tx.execute_cached(&sql, params_from_iter(values))
             .storage()?;
     }
     Ok(())
@@ -5094,6 +4932,46 @@ fn stored_push_registration_from_row(
     })
 }
 
+fn write_push_token(
+    conn: &Connection,
+    group_id_hex: &str,
+    token: &AccountGroupPushToken,
+) -> StorageResult<()> {
+    conn.execute_cached(
+        "INSERT INTO group_push_tokens (
+                    group_id_hex, member_id_hex, leaf_index, platform, token_fingerprint,
+                    server_pubkey_hex, relay_hint, encrypted_token, owner_ts, owner_sig,
+                    record_digest, updated_at_ms
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(group_id_hex, member_id_hex, leaf_index, platform, server_pubkey_hex)
+                 DO UPDATE SET
+                    token_fingerprint = excluded.token_fingerprint,
+                    relay_hint = excluded.relay_hint,
+                    encrypted_token = excluded.encrypted_token,
+                    owner_ts = excluded.owner_ts,
+                    owner_sig = excluded.owner_sig,
+                    record_digest = excluded.record_digest,
+                    updated_at_ms = excluded.updated_at_ms",
+        params![
+            group_id_hex,
+            &token.member_id_hex,
+            i64::from(token.leaf_index),
+            i64::from(token.platform),
+            &token.token_fingerprint,
+            &token.server_pubkey_hex,
+            &token.relay_hint,
+            &token.encrypted_token,
+            token.owner_ts,
+            &token.owner_sig,
+            &token.record_digest,
+            token.updated_at_ms,
+        ],
+    )
+    .storage()?;
+    Ok(())
+}
+
 fn group_push_token_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountGroupPushToken> {
     Ok(AccountGroupPushToken {
         group_id_hex: row.get(0)?,
@@ -5148,13 +5026,27 @@ struct PushTokenKey<'a> {
     server_pubkey_hex: &'a str,
 }
 
-/// True when `incoming` is strictly greater than `stored` under the
-/// `(owner_ts, record_digest)` ordering primitive (and always when there is no
-/// stored stamp).
-fn push_stamp_strictly_newer(incoming: (i64, &str), stored: Option<(i64, &str)>) -> bool {
-    match stored {
-        None => true,
-        Some((ts, digest)) => incoming.0 > ts || (incoming.0 == ts && incoming.1 > digest),
+/// Compare the incoming (owner timestamp, record digest) against both kinds of record.
+fn push_stamp_strictly_newer(
+    incoming: (i64, &str),
+    tombstone: Option<&(i64, String)>,
+    live: Option<&(i64, String)>,
+) -> bool {
+    [tombstone, live]
+        .into_iter()
+        .flatten()
+        .all(|(ts, digest)| incoming > (*ts, digest.as_str()))
+}
+
+impl PushTokenKey<'_> {
+    fn params(self) -> impl rusqlite::Params {
+        (
+            self.group_id_hex,
+            self.member_id_hex,
+            self.leaf_index,
+            self.platform,
+            self.server_pubkey_hex,
+        )
     }
 }
 
@@ -5166,13 +5058,7 @@ fn read_push_token_stamp(
         "SELECT owner_ts, record_digest FROM group_push_tokens
          WHERE group_id_hex = ?1 AND member_id_hex = ?2 AND leaf_index = ?3
            AND platform = ?4 AND server_pubkey_hex = ?5",
-        params![
-            key.group_id_hex,
-            key.member_id_hex,
-            u32_to_i64(key.leaf_index),
-            i64::from(key.platform),
-            key.server_pubkey_hex,
-        ],
+        key.params(),
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .optional()
@@ -5187,13 +5073,7 @@ fn read_push_tombstone_stamp(
         "SELECT owner_ts, record_digest FROM group_push_token_tombstones
          WHERE group_id_hex = ?1 AND member_id_hex = ?2 AND leaf_index = ?3
            AND platform = ?4 AND server_pubkey_hex = ?5",
-        params![
-            key.group_id_hex,
-            key.member_id_hex,
-            u32_to_i64(key.leaf_index),
-            i64::from(key.platform),
-            key.server_pubkey_hex,
-        ],
+        key.params(),
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .optional()
@@ -5205,13 +5085,7 @@ fn delete_push_token(tx: &rusqlite::Connection, key: PushTokenKey<'_>) -> Storag
         "DELETE FROM group_push_tokens
          WHERE group_id_hex = ?1 AND member_id_hex = ?2 AND leaf_index = ?3
            AND platform = ?4 AND server_pubkey_hex = ?5",
-        params![
-            key.group_id_hex,
-            key.member_id_hex,
-            u32_to_i64(key.leaf_index),
-            i64::from(key.platform),
-            key.server_pubkey_hex,
-        ],
+        key.params(),
     )
     .storage()?;
     Ok(())
@@ -5222,13 +5096,7 @@ fn delete_push_tombstone(tx: &rusqlite::Connection, key: PushTokenKey<'_>) -> St
         "DELETE FROM group_push_token_tombstones
          WHERE group_id_hex = ?1 AND member_id_hex = ?2 AND leaf_index = ?3
            AND platform = ?4 AND server_pubkey_hex = ?5",
-        params![
-            key.group_id_hex,
-            key.member_id_hex,
-            u32_to_i64(key.leaf_index),
-            i64::from(key.platform),
-            key.server_pubkey_hex,
-        ],
+        key.params(),
     )
     .storage()?;
     Ok(())
@@ -5243,6 +5111,20 @@ struct PushTokenV2Key<'a> {
     leaf_sig_key_hash_hex: &'a str,
     platform: u8,
     server_pubkey_hex: &'a str,
+}
+
+impl PushTokenV2Key<'_> {
+    fn params(self) -> impl rusqlite::Params {
+        (
+            self.group_id_hex,
+            self.member_id_hex,
+            self.leaf_index,
+            self.leaf_instance_id_hex,
+            self.leaf_sig_key_hash_hex,
+            self.platform,
+            self.server_pubkey_hex,
+        )
+    }
 }
 
 fn push_v2_table(is_tombstone: bool) -> &'static str {
@@ -5266,15 +5148,7 @@ fn read_push_v2_stamp(
                AND leaf_instance_id_hex = ?4 AND leaf_sig_key_hash_hex = ?5
                AND platform = ?6 AND server_pubkey_hex = ?7"
         ),
-        params![
-            key.group_id_hex,
-            key.member_id_hex,
-            u32_to_i64(key.leaf_index),
-            key.leaf_instance_id_hex,
-            key.leaf_sig_key_hash_hex,
-            i64::from(key.platform),
-            key.server_pubkey_hex,
-        ],
+        key.params(),
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .optional()
@@ -5294,15 +5168,7 @@ fn delete_push_v2_row(
                AND leaf_instance_id_hex = ?4 AND leaf_sig_key_hash_hex = ?5
                AND platform = ?6 AND server_pubkey_hex = ?7"
         ),
-        params![
-            key.group_id_hex,
-            key.member_id_hex,
-            u32_to_i64(key.leaf_index),
-            key.leaf_instance_id_hex,
-            key.leaf_sig_key_hash_hex,
-            i64::from(key.platform),
-            key.server_pubkey_hex,
-        ],
+        key.params(),
     )
     .storage()?;
     Ok(())
@@ -5373,10 +5239,6 @@ fn optional_i64_to_u64_col(value: Option<i64>, column: usize) -> rusqlite::Resul
     value.map(|val| i64_to_u64_col(val, column)).transpose()
 }
 
-fn u32_to_i64(value: u32) -> i64 {
-    i64::from(value)
-}
-
 fn i64_to_u8(value: i64, column: usize) -> rusqlite::Result<u8> {
     u8::try_from(value).map_err(|err| {
         rusqlite::Error::FromSqlConversionFailure(column, Type::Integer, Box::new(err))
@@ -5416,42 +5278,15 @@ fn i64_to_u32(value: i64, column: usize) -> rusqlite::Result<u32> {
     })
 }
 
-fn load_direct_conversation_members(
+fn members_by_group(
     conn: &Connection,
+    table: &str,
     group_id_hex: Option<&str>,
 ) -> StorageResult<HashMap<String, Vec<String>>> {
     let mut statement = conn
         .prepare_cached(&format!(
             "SELECT group_id_hex, member_id_hex
-             FROM direct_conversation_members
-             {}
-             ORDER BY group_id_hex, member_id_hex",
-            group_filter(group_id_hex),
-        ))
-        .storage()?;
-    let rows = statement
-        .query_map(params_from_iter(group_id_hex), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .storage()?;
-    let mut members_by_group = HashMap::new();
-    for row in rows {
-        let (group_id_hex, member_id_hex) = row.storage()?;
-        members_by_group
-            .entry(group_id_hex)
-            .or_insert_with(Vec::new)
-            .push(member_id_hex);
-    }
-    Ok(members_by_group)
-}
-fn load_presentation_members(
-    conn: &Connection,
-    group_id_hex: Option<&str>,
-) -> StorageResult<HashMap<String, Vec<String>>> {
-    let mut statement = conn
-        .prepare_cached(&format!(
-            "SELECT group_id_hex, member_id_hex
-             FROM chat_presentation_members
+             FROM {table}
              {}
              ORDER BY group_id_hex, member_id_hex",
             group_filter(group_id_hex),
@@ -5532,8 +5367,9 @@ pub(crate) fn load_account_groups(
 ) -> StorageResult<Vec<StoredAccountGroup>> {
     let group_id_hex = canonical_group_id_hex_opt(group_id_hex);
     let group_id_hex = group_id_hex.as_deref();
-    let mut group_statement = conn
-        .prepare_cached(&format!(
+    let raw_groups = projection_rows(
+        conn,
+        &format!(
             "SELECT group_id_hex, endpoint, profile_name, profile_description,
                     image_hash_hex, image_key_hex, image_nonce_hex,
                     image_upload_key_hex, image_media_type, admin_keys_hex,
@@ -5544,10 +5380,9 @@ pub(crate) fn load_account_groups(
              {}
              ORDER BY updated_at, group_id_hex",
             group_filter(group_id_hex),
-        ))
-        .storage()?;
-    let raw_groups = group_statement
-        .query_map(params_from_iter(group_id_hex), |row| {
+        ),
+        params_from_iter(group_id_hex),
+        |row| {
             Ok(RawStoredAccountGroup {
                 group_id_hex: row.get(0)?,
                 endpoint: row.get(1)?,
@@ -5569,15 +5404,13 @@ pub(crate) fn load_account_groups(
                 member_count: row.get(17)?,
                 reinitialized: row.get::<_, i64>(18)? != 0,
             })
-        })
-        .storage()?
-        .collect::<Result<Vec<_>, _>>()
-        .storage()?;
-    drop(group_statement);
+        },
+    )?;
 
     let mut components_by_group = all_account_group_components(conn, group_id_hex)?;
-    let mut members_by_group = load_direct_conversation_members(conn, group_id_hex)?;
-    let mut presentation_members = load_presentation_members(conn, group_id_hex)?;
+    let mut direct_members = members_by_group(conn, "direct_conversation_members", group_id_hex)?;
+    let mut presentation_members =
+        members_by_group(conn, "chat_presentation_members", group_id_hex)?;
     let mut groups = Vec::with_capacity(raw_groups.len());
     for raw in raw_groups {
         let components = components_by_group
@@ -5603,7 +5436,7 @@ pub(crate) fn load_account_groups(
         }
         let prior_nostr_routes = serde_json::from_str(&raw.prior_nostr_routes_json)
             .map_err(|err| StorageError::Serialization(err.to_string()))?;
-        let direct_member_ids_hex = members_by_group.remove(&raw.group_id_hex);
+        let direct_member_ids_hex = direct_members.remove(&raw.group_id_hex);
         let presentation_member_ids_hex = presentation_members.remove(&raw.group_id_hex);
         groups.push(StoredAccountGroup {
             group_id_hex: raw.group_id_hex,

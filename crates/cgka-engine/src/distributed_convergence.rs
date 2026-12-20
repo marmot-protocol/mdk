@@ -500,7 +500,7 @@ impl<S: StorageProvider> Engine<S> {
         self.accept_convergence_policy(&policy)?;
         self.storage
             .put_convergence_policy(group_id, &encode_convergence_policy(&policy)?)
-            .map_err(|e| OpenMlsProjectionError::Storage(format!("{e:?}")))?;
+            .map_err(storage_projection_error)?;
         self.invalidate_deferred_peel_candidate_cache(group_id);
         let mut context = self
             .audit_group_context_snapshot(group_id)
@@ -565,7 +565,7 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<CanonicalizationPolicy, OpenMlsProjectionError> {
         let Some(policy_bytes) = storage
             .convergence_policy(group_id)
-            .map_err(|e| OpenMlsProjectionError::Storage(format!("{e:?}")))?
+            .map_err(storage_projection_error)?
         else {
             // Validate the in-memory default too, so a bad policy set via
             // `set_convergence_policy` fails closed at read rather than driving
@@ -1769,11 +1769,7 @@ impl<S: StorageProvider> Engine<S> {
         // and leave everything untouched; retained inputs replay once repair
         // clears the quarantine (hydration then restores any durable halt).
         if self.quarantined_reason(group_id).is_some() {
-            let epoch = self
-                .epoch_manager
-                .epoch(group_id)
-                .map(|e| e.0)
-                .unwrap_or_default();
+            let epoch = self.epoch_manager.epoch(group_id).unwrap_or_default().0;
             self.audit_group(
                 group_id,
                 marmot_forensics::AuditEventKind::ConvergenceRunState {
@@ -1797,11 +1793,7 @@ impl<S: StorageProvider> Engine<S> {
             .sync_unrecoverable_halt_from_storage(group_id)
             .map_err(|e| OpenMlsProjectionError::Storage(format!("{e:?}")))?
         {
-            let epoch = self
-                .epoch_manager
-                .epoch(group_id)
-                .map(|e| e.0)
-                .unwrap_or_default();
+            let epoch = self.epoch_manager.epoch(group_id).unwrap_or_default().0;
             self.audit_group(
                 group_id,
                 marmot_forensics::AuditEventKind::ConvergenceRunState {
@@ -1829,18 +1821,14 @@ impl<S: StorageProvider> Engine<S> {
         let peel_barrier_active = self
             .storage
             .deferred_peel_generation(group_id)
-            .map_err(|error| OpenMlsProjectionError::Storage(format!("{error:?}")))?
+            .map_err(storage_projection_error)?
             .is_some()
             || self
                 .has_unattempted_contested_deferred_peels(group_id)
                 .map_err(engine_projection_error)?;
         if peel_barrier_active {
             self.schedule_pending_convergence_group(group_id);
-            let epoch = self
-                .epoch_manager
-                .epoch(group_id)
-                .map(|epoch| epoch.0)
-                .unwrap_or_default();
+            let epoch = self.epoch_manager.epoch(group_id).unwrap_or_default().0;
             return Ok(waiting_result(epoch));
         }
 
@@ -1881,8 +1869,8 @@ impl<S: StorageProvider> Engine<S> {
             );
             return Ok(settled_empty_result(previous_tip.0));
         };
-        let mut just_frozen = false;
-        if pass.phase == ConvergencePassPhase::Collecting {
+        let collecting = pass.phase == ConvergencePassPhase::Collecting;
+        let verification = if collecting {
             let cutoff = pass.cutoff_monotonic_ms();
             if now_ms < cutoff {
                 return Ok(waiting_result(previous_tip.0));
@@ -1892,39 +1880,27 @@ impl<S: StorageProvider> Engine<S> {
             // this freeze actually running (remediation-plan telemetry).
             self.engine_metrics
                 .note_pass_frozen_overdue(now_ms.saturating_sub(cutoff));
-            let freeze_result = self.storage.with_transaction(|storage| {
+            self.storage.with_transaction(|storage| {
                 Self::verify_frozen_pass_members_in(storage, &pass)?;
                 storage.put_convergence_pass(&pass)?;
-                Ok::<(), FrozenPassVerificationError>(())
-            });
-            match freeze_result {
-                Ok(()) => {}
-                Err(FrozenPassVerificationError::Storage(error)) => {
-                    return Err(storage_projection_error(error));
-                }
-                Err(FrozenPassVerificationError::Integrity) => {
-                    self.mark_group_unrecoverable_for_frozen_pass(group_id, previous_tip)?;
-                    return Ok(unrecoverable_result(previous_tip.0));
-                }
+                Ok(())
+            })
+        } else if pass.phase == ConvergencePassPhase::Completed {
+            return Ok(settled_empty_result(previous_tip.0));
+        } else {
+            self.verify_frozen_pass_members(&pass)
+        };
+        match verification {
+            Ok(()) if collecting => {
+                crate::test_crash_hooks::pause_if_requested("convergence-pass-frozen-durable");
             }
-            crate::test_crash_hooks::pause_if_requested("convergence-pass-frozen-durable");
-            just_frozen = true;
-        }
-        if !just_frozen
-            && matches!(
-                pass.phase,
-                ConvergencePassPhase::Frozen | ConvergencePassPhase::Resolving
-            )
-        {
-            match self.verify_frozen_pass_members(&pass) {
-                Ok(()) => {}
-                Err(FrozenPassVerificationError::Storage(error)) => {
-                    return Err(storage_projection_error(error));
-                }
-                Err(FrozenPassVerificationError::Integrity) => {
-                    self.mark_group_unrecoverable_for_frozen_pass(group_id, previous_tip)?;
-                    return Ok(unrecoverable_result(previous_tip.0));
-                }
+            Ok(()) => {}
+            Err(FrozenPassVerificationError::Storage(error)) => {
+                return Err(storage_projection_error(error));
+            }
+            Err(FrozenPassVerificationError::Integrity) => {
+                self.mark_group_unrecoverable_for_frozen_pass(group_id, previous_tip)?;
+                return Ok(unrecoverable_result(previous_tip.0));
             }
         }
         if pass.phase == ConvergencePassPhase::Frozen {
@@ -1933,9 +1909,6 @@ impl<S: StorageProvider> Engine<S> {
                 .put_convergence_pass(&pass)
                 .map_err(storage_projection_error)?;
             crate::test_crash_hooks::pause_if_requested("convergence-pass-resolving-durable");
-        }
-        if pass.phase == ConvergencePassPhase::Completed {
-            return Ok(settled_empty_result(previous_tip.0));
         }
         // A failed batch waits out its backoff, and a parked one waits for new
         // selection input or an explicit retry (mdk#2684). This gates new
@@ -2027,7 +2000,7 @@ impl<S: StorageProvider> Engine<S> {
         }
         let origin_commit_id = single_accepted_commit_id(&result);
 
-        let terminalized = if let Some(selected_tip) = result.selected_tip {
+        if let Some(selected_tip) = result.selected_tip {
             let selected_tip = EpochId(selected_tip);
             self.invalidate_deferred_peel_candidate_cache(group_id);
             self.epoch_manager
@@ -2072,44 +2045,21 @@ impl<S: StorageProvider> Engine<S> {
                         .filter(|commit| commit.resulting_epoch < selected_tip),
                 );
             }
-            let disband_settled = self
-                .settle_disband_after_convergence(
+        }
+        let terminalized = self
+            .settle_disband_after_convergence(
+                group_id,
+                &result.accepted_commits,
+                origin_commit_id.as_ref(),
+            )
+            .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?
+            || self
+                .settle_reinit_after_convergence(
                     group_id,
                     &result.accepted_commits,
                     origin_commit_id.as_ref(),
                 )
                 .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?;
-            let reinit_settled = if disband_settled {
-                false
-            } else {
-                self.settle_reinit_after_convergence(
-                    group_id,
-                    &result.accepted_commits,
-                    origin_commit_id.as_ref(),
-                )
-                .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?
-            };
-            disband_settled || reinit_settled
-        } else {
-            let disband_settled = self
-                .settle_disband_after_convergence(
-                    group_id,
-                    &result.accepted_commits,
-                    origin_commit_id.as_ref(),
-                )
-                .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?;
-            let reinit_settled = if disband_settled {
-                false
-            } else {
-                self.settle_reinit_after_convergence(
-                    group_id,
-                    &result.accepted_commits,
-                    origin_commit_id.as_ref(),
-                )
-                .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?
-            };
-            disband_settled || reinit_settled
-        };
         self.events_buf.extend(application_events);
         self.emit_invalidated_app_events(group_id, &result)?;
         self.emit_rejected_proposal_convergence_audits(group_id, &result);
@@ -2199,17 +2149,20 @@ impl<S: StorageProvider> Engine<S> {
         };
 
         let max_rewind_commits = policy.convergence.max_rewind_commits;
-        self.audit_group_with_context(
-            group_id,
-            convergence_run_context(run_id, ConvergencePhase::Started),
-            marmot_forensics::AuditEventKind::ConvergenceRunState {
-                phase: ConvergencePhase::Started,
-                current_tip_epoch: Some(previous_tip.0),
-                retained_anchor_horizon: Some(retained_anchor_epoch),
-                reason: None,
-                error_kind: None,
-            },
-        );
+        let audit_phase = |engine: &Self, phase, reason: Option<&str>, error_kind: Option<&str>| {
+            engine.audit_group_with_context(
+                group_id,
+                convergence_run_context(run_id, phase),
+                marmot_forensics::AuditEventKind::ConvergenceRunState {
+                    phase,
+                    current_tip_epoch: Some(previous_tip.0),
+                    retained_anchor_horizon: Some(retained_anchor_epoch),
+                    reason: reason.map(str::to_owned),
+                    error_kind: error_kind.map(str::to_owned),
+                },
+            );
+        };
+        audit_phase(self, ConvergencePhase::Started, None, None);
         let replay_profile_policy = ReplayProfilePolicy {
             reject_legacy_group_additions: self.new_protocol_profile
                 == cgka_traits::group::ProtocolProfile::Current,
@@ -2224,28 +2177,16 @@ impl<S: StorageProvider> Engine<S> {
             replay_profile: replay_profile_policy,
             admitted_message_ids: Some(&admitted_message_ids),
             shared_seen_message_ids: Some(shared_seen_message_ids),
-            admit_app_witnesses: {
-                #[cfg(feature = "test-policy-overrides")]
-                {
-                    self.admit_app_witnesses
-                }
-                #[cfg(not(feature = "test-policy-overrides"))]
-                {
-                    true
-                }
-            },
-            replay_probe_budget_override: {
-                #[cfg(feature = "test-policy-overrides")]
-                {
-                    self.replay_probe_budget_override
-                }
-                #[cfg(not(feature = "test-policy-overrides"))]
-                {
-                    None
-                }
-            },
+            #[cfg(feature = "test-policy-overrides")]
+            admit_app_witnesses: self.admit_app_witnesses,
+            #[cfg(not(feature = "test-policy-overrides"))]
+            admit_app_witnesses: true,
+            #[cfg(feature = "test-policy-overrides")]
+            replay_probe_budget_override: self.replay_probe_budget_override,
+            #[cfg(not(feature = "test-policy-overrides"))]
+            replay_probe_budget_override: None,
         };
-        let result = if let Some(deadline) = deadline {
+        let mut result = if let Some(deadline) = deadline {
             let mut continuation = self.canonical_replays.remove(group_id);
             let result = crate::openmls_projection::canonicalize_stored_slice(
                 self.storage.as_ref(),
@@ -2288,20 +2229,20 @@ impl<S: StorageProvider> Engine<S> {
             )
             .map_err(ConvergencePassFailure::at(ConvergencePassStep::Select))?
         };
-        let mut result = result;
         #[cfg(feature = "test-conformance-snapshot")]
         {
             self.conformance_replay_probe_count = self
                 .conformance_replay_probe_count
                 .saturating_add(result.replay_probe_count);
         }
-        let evaluated_status = result.convergence_status;
         // Missing dependencies stay retained for the next generation. Once a
         // pass is frozen, later arrivals cannot extend or alter this batch.
-        if matches!(
-            result.convergence_status,
-            ConvergenceStatus::Syncing | ConvergenceStatus::Resolving
-        ) {
+        let waiting = match result.convergence_status {
+            ConvergenceStatus::Resolving => Some("resolving"),
+            ConvergenceStatus::Syncing => Some("syncing"),
+            _ => None,
+        };
+        if waiting.is_some() {
             result.convergence_status = ConvergenceStatus::Settled;
         }
         let error_kinds: Vec<String> = result
@@ -2319,27 +2260,8 @@ impl<S: StorageProvider> Engine<S> {
                 error_kinds.clone(),
             ),
         );
-        if matches!(
-            evaluated_status,
-            ConvergenceStatus::Syncing | ConvergenceStatus::Resolving
-        ) {
-            self.audit_group_with_context(
-                group_id,
-                convergence_run_context(run_id, ConvergencePhase::Waiting),
-                marmot_forensics::AuditEventKind::ConvergenceRunState {
-                    phase: ConvergencePhase::Waiting,
-                    current_tip_epoch: Some(previous_tip.0),
-                    retained_anchor_horizon: Some(retained_anchor_epoch),
-                    reason: Some(
-                        match evaluated_status {
-                            ConvergenceStatus::Resolving => "resolving",
-                            _ => "syncing",
-                        }
-                        .to_string(),
-                    ),
-                    error_kind: None,
-                },
-            );
+        if waiting.is_some() {
+            audit_phase(self, ConvergencePhase::Waiting, waiting, None);
         }
 
         // Missing branch state inside the rollback horizon must leave
@@ -2385,31 +2307,16 @@ impl<S: StorageProvider> Engine<S> {
             self.events_buf.push_back(GroupEvent::GroupUnrecoverable {
                 group_id: group_id.clone(),
             });
-            self.audit_group_with_context(
-                group_id,
-                convergence_run_context(run_id, ConvergencePhase::Unrecoverable),
-                marmot_forensics::AuditEventKind::ConvergenceRunState {
-                    phase: ConvergencePhase::Unrecoverable,
-                    current_tip_epoch: Some(previous_tip.0),
-                    retained_anchor_horizon: Some(retained_anchor_epoch),
-                    reason: None,
-                    error_kind: Some(error_kind.to_string()),
-                },
+            audit_phase(
+                self,
+                ConvergencePhase::Unrecoverable,
+                None,
+                Some(error_kind),
             );
             return Ok(FrozenPassResolution::Finished(Box::new(result)));
         }
         if result.convergence_status == ConvergenceStatus::Blocked {
-            self.audit_group_with_context(
-                group_id,
-                convergence_run_context(run_id, ConvergencePhase::Blocked),
-                marmot_forensics::AuditEventKind::ConvergenceRunState {
-                    phase: ConvergencePhase::Blocked,
-                    current_tip_epoch: Some(previous_tip.0),
-                    retained_anchor_horizon: Some(retained_anchor_epoch),
-                    reason: Some("blocked".to_string()),
-                    error_kind: None,
-                },
-            );
+            audit_phase(self, ConvergencePhase::Blocked, Some("blocked"), None);
             let mut blocked_pass = pass.clone();
             blocked_pass.phase = ConvergencePassPhase::Completed;
             blocked_pass.fairness_slot_available = false;
@@ -3221,26 +3128,9 @@ fn single_accepted_commit_id(result: &CanonicalizationResult) -> Option<MessageI
 /// mutation, `MissingRetainedAnchor` reported, current tip preserved.
 fn unrecoverable_result(current_tip: u64) -> CanonicalizationResult {
     CanonicalizationResult {
-        previous_tip: current_tip,
-        selected_tip: None,
-        selected_fork_epoch: None,
-        selected_branch_id: None,
-        candidate_count: 0,
-        eligible_count: 0,
         convergence_status: ConvergenceStatus::Blocked,
-        accepted_commits: Vec::new(),
-        accepted_proposals: Vec::new(),
-        accepted_app_messages: Vec::new(),
-        deferred_messages: Vec::new(),
-        invalidated_app_messages: Vec::new(),
-        dropped_messages: Vec::new(),
-        already_seen: Vec::new(),
-        queued_outbound_intents: Vec::new(),
-        publishable_outbound_messages: Vec::new(),
         errors: vec![CanonicalizationError::MissingRetainedAnchor],
-        #[cfg(feature = "test-conformance-snapshot")]
-        replay_probe_count: 0,
-        selection_trace: None,
+        ..waiting_result(current_tip)
     }
 }
 
@@ -3272,9 +3162,10 @@ fn waiting_result(current_tip: u64) -> CanonicalizationResult {
 }
 
 fn settled_empty_result(current_tip: u64) -> CanonicalizationResult {
-    let mut result = waiting_result(current_tip);
-    result.convergence_status = ConvergenceStatus::Settled;
-    result
+    CanonicalizationResult {
+        convergence_status: ConvergenceStatus::Settled,
+        ..waiting_result(current_tip)
+    }
 }
 
 /// Blocked no-op result for a hydration-quarantined group: convergence ran
@@ -3282,26 +3173,8 @@ fn settled_empty_result(current_tip: u64) -> CanonicalizationResult {
 /// deliberately frozen, not failing.
 fn quarantined_result(current_tip: u64) -> CanonicalizationResult {
     CanonicalizationResult {
-        previous_tip: current_tip,
-        selected_tip: None,
-        selected_fork_epoch: None,
-        selected_branch_id: None,
-        candidate_count: 0,
-        eligible_count: 0,
         convergence_status: ConvergenceStatus::Blocked,
-        accepted_commits: Vec::new(),
-        accepted_proposals: Vec::new(),
-        accepted_app_messages: Vec::new(),
-        deferred_messages: Vec::new(),
-        invalidated_app_messages: Vec::new(),
-        dropped_messages: Vec::new(),
-        already_seen: Vec::new(),
-        queued_outbound_intents: Vec::new(),
-        publishable_outbound_messages: Vec::new(),
-        errors: Vec::new(),
-        #[cfg(feature = "test-conformance-snapshot")]
-        replay_probe_count: 0,
-        selection_trace: None,
+        ..waiting_result(current_tip)
     }
 }
 

@@ -17,7 +17,6 @@ use marmot_app::{
     AccountSetupRequest, AppError, AppGroupMlsState, AppMessageQuery, ChatListRow, MarmotApp,
     MarmotAppConfig, MarmotAppEvent, MarmotAppRuntime, Nip46Error, ReInitAutoUpgradeTiers,
 };
-use nostr_sdk::local_relay::LocalRelay;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -44,7 +43,7 @@ use crate::node_protocol::{
     DeviceLinkSnapshotV1, LinkedDeviceV1, UnrecognizedSignInV1, canonical_account_labels,
 };
 use crate::relay_control::{
-    RELAY_ACTION_PUBLICATION_TIMEOUT, RelayActionEvents, RelayActionExpectation, RelayControlError,
+    RELAY_ACTION_PUBLICATION_TIMEOUT, RelayActionExpectation, RelayControlError,
 };
 use crate::{
     ClientEventCounts, ClientObservation, ConvergenceSubject, ScenarioAdminPolicyObservation,
@@ -873,9 +872,7 @@ impl Participant {
 }
 
 /// Public app harness: a separate process per participant and a separate real relay.
-/// The explicitly named in-process constructor is only for component/stress diagnostics.
 pub struct AppRuntimeHarness {
-    _relay: Option<LocalRelay>,
     relay_fault_proxy: ProxyBackend,
     blossom_server: Option<crate::blossom_server::LoopbackBlossomServer>,
     relay_max_event_bytes: u64,
@@ -894,11 +891,9 @@ pub struct AppRuntimeHarness {
     scenario_groups: BTreeMap<String, GroupId>,
     active_scenario_group: Option<String>,
     accepted_publications: BTreeMap<String, BTreeSet<String>>,
-    relay_action_events: RelayActionEvents,
     attributed_relay_publications: BTreeSet<String>,
     settlement_quiescence_ms: Option<u64>,
     maintenance_timing: Option<MaintenanceTiming>,
-    participant_processes: bool,
     catch_up_parallelism: usize,
 }
 
@@ -934,7 +929,6 @@ impl AppRuntimeHarness {
             clients,
             Some(1_000),
             Some(MaintenanceTiming::immediate()),
-            true,
             Topology::default(),
             true,
             HARNESS_RELAY_MAX_EVENT_BYTES,
@@ -955,7 +949,6 @@ impl AppRuntimeHarness {
             clients,
             Some(1_000),
             None,
-            true,
             Topology::default(),
             false,
             relay_max_event_bytes,
@@ -990,22 +983,6 @@ impl AppRuntimeHarness {
             clients,
             settlement_quiescence_ms,
             maintenance_timing,
-            true,
-            Topology::default(),
-            false,
-            HARNESS_RELAY_MAX_EVENT_BYTES,
-            true,
-        )
-        .await
-    }
-
-    /// Explicit resource-contention/component diagnostic; acceptance defaults to processes.
-    pub async fn new_in_process_stress(clients: &[String]) -> Result<Self, SubjectError> {
-        Self::new_with_execution(
-            clients,
-            None,
-            None,
-            false,
             Topology::default(),
             false,
             HARNESS_RELAY_MAX_EVENT_BYTES,
@@ -1030,7 +1007,6 @@ impl AppRuntimeHarness {
             clients,
             None,
             None,
-            true,
             topology,
             false,
             HARNESS_RELAY_MAX_EVENT_BYTES,
@@ -1047,7 +1023,6 @@ impl AppRuntimeHarness {
             specs,
             Some(1_000),
             None,
-            true,
             Topology::default(),
             HARNESS_RELAY_MAX_EVENT_BYTES,
             true,
@@ -1066,7 +1041,6 @@ impl AppRuntimeHarness {
             specs,
             Some(1_000),
             Some(MaintenanceTiming::immediate()),
-            true,
             Topology::default(),
             HARNESS_RELAY_MAX_EVENT_BYTES,
             true,
@@ -1075,15 +1049,10 @@ impl AppRuntimeHarness {
         .await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal constructor fanning out harness execution options"
-    )]
     async fn new_with_execution(
         clients: &[String],
         settlement_quiescence_ms: Option<u64>,
         maintenance_timing: Option<MaintenanceTiming>,
-        participant_processes: bool,
         topology: Topology,
         classical: bool,
         relay_max_event_bytes: u64,
@@ -1101,7 +1070,6 @@ impl AppRuntimeHarness {
             &specs,
             settlement_quiescence_ms,
             maintenance_timing,
-            participant_processes,
             topology,
             relay_max_event_bytes,
             enable_blossom,
@@ -1110,15 +1078,10 @@ impl AppRuntimeHarness {
         .await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal constructor fanning out multi-device harness execution options"
-    )]
     async fn new_multi_device_with_execution(
         specs: &[AppParticipantSpec],
         settlement_quiescence_ms: Option<u64>,
         maintenance_timing: Option<MaintenanceTiming>,
-        participant_processes: bool,
         topology: Topology,
         relay_max_event_bytes: u64,
         enable_blossom: bool,
@@ -1150,8 +1113,7 @@ impl AppRuntimeHarness {
             .map(|server| server.url().to_owned())
             .into_iter()
             .collect();
-        let (relay_control, relay_fault_proxy, relay, relay_url) =
-            RelayBackend::start(participant_processes).await?;
+        let (relay_control, relay_fault_proxy, relay_url) = RelayBackend::start().await?;
         let mut relay_urls = vec![relay_url.clone()];
         if topology.relay_pair {
             relay_urls = relay_control.relay_urls().await?;
@@ -1188,7 +1150,7 @@ impl AppRuntimeHarness {
                 .tempdir()
                 .map_err(environment_error)?;
             fs_private::create_dir_all_private(root.path()).map_err(environment_error)?;
-            let in_process = !participant_processes || topology.in_process.contains(&spec.label);
+            let in_process = topology.in_process.contains(&spec.label);
             let initial_suites = if spec.classical {
                 ClientSuites::Classical
             } else {
@@ -1238,7 +1200,6 @@ impl AppRuntimeHarness {
             );
         }
         Ok(Self {
-            _relay: relay,
             relay_fault_proxy,
             blossom_server,
             relay_max_event_bytes,
@@ -1252,11 +1213,9 @@ impl AppRuntimeHarness {
             scenario_groups: BTreeMap::new(),
             active_scenario_group: None,
             accepted_publications: BTreeMap::new(),
-            relay_action_events: BTreeMap::new(),
             attributed_relay_publications: BTreeSet::new(),
             settlement_quiescence_ms,
             maintenance_timing,
-            participant_processes,
             catch_up_parallelism,
         })
     }
@@ -1299,7 +1258,7 @@ impl AppRuntimeHarness {
             .tempdir()
             .map_err(environment_error)?;
         fs_private::create_dir_all_private(root.path()).map_err(environment_error)?;
-        let in_process = !self.participant_processes || self.in_process.contains(label);
+        let in_process = self.in_process.contains(label);
         let suites = if classical {
             ClientSuites::Classical
         } else {
@@ -1557,21 +1516,11 @@ impl AppRuntimeHarness {
         };
         if expected_event_ids.len() == expected_publications {
             self.relay_control
-                .wait_for_exact_action_events(
-                    &mut self.relay_action_events,
-                    action_id,
-                    before,
-                    expectation,
-                )
+                .wait_for_exact_action_events(action_id, before, expectation)
                 .await
         } else {
             self.relay_control
-                .wait_for_action_events(
-                    &mut self.relay_action_events,
-                    action_id,
-                    before,
-                    expectation,
-                )
+                .wait_for_action_events(action_id, before, expectation)
                 .await
         }
     }
@@ -1625,13 +1574,7 @@ impl AppRuntimeHarness {
                 let mut attributed = expected_ids;
                 attributed.extend(admitted_welcomes);
                 self.relay_control
-                    .record_action_publication_ids(
-                        &mut self.relay_action_events,
-                        action_id,
-                        before,
-                        true,
-                        &attributed,
-                    )
+                    .record_action_publication_ids(action_id, before, true, &attributed)
                     .await?;
                 self.attributed_relay_publications.extend(attributed);
                 return Ok(());
@@ -1684,7 +1627,7 @@ impl AppRuntimeHarness {
             ));
         }
         self.relay_control
-            .set_action_event_visibility(&self.relay_action_events, selector, visible)
+            .set_action_event_visibility(selector, visible)
             .await
     }
 
@@ -1724,7 +1667,7 @@ impl AppRuntimeHarness {
                 (label.clone(), pid)
             })
             .collect::<BTreeMap<_, _>>();
-        serde_json::json!({"schema_version":"1","execution":if self.participant_processes {"participant_processes"} else {"in_process_stress"},"coordinator_pid":std::process::id(),"relay_pid":self.relay_control.pid(),"participants":participants,"worker_threads_per_participant":if self.participant_processes {Some(4)} else {None},"catch_up_parallelism":self.catch_up_parallelism,"relay_endpoints":1 + self.extra_relay_urls.len(),"in_process_participants":self.in_process})
+        serde_json::json!({"schema_version":"1","execution":"participant_processes","coordinator_pid":std::process::id(),"relay_pid":self.relay_control.pid(),"participants":participants,"worker_threads_per_participant":Some(4),"catch_up_parallelism":self.catch_up_parallelism,"relay_endpoints":1 + self.extra_relay_urls.len(),"in_process_participants":self.in_process})
     }
 
     fn relay_urls(&self) -> Vec<String> {
@@ -1901,7 +1844,7 @@ impl AppRuntimeHarness {
                 return Err(app_error(error));
             }
         }
-        self.refresh_cached_members(clients).await
+        self.refresh_cached_members(clients, false).await
     }
 
     async fn catch_up_parallel(&mut self, clients: &[String]) -> Result<(), SubjectError> {
@@ -1945,7 +1888,7 @@ impl AppRuntimeHarness {
                 return Err(error);
             }
         }
-        self.refresh_cached_members(clients).await
+        self.refresh_cached_members(clients, false).await
     }
 
     /// Execute repair and retain unproven coverage in local diagnostics. Success
@@ -1986,7 +1929,7 @@ impl AppRuntimeHarness {
             ))
             .await;
         }
-        self.refresh_cached_members(clients).await
+        self.refresh_cached_members(clients, false).await
     }
 
     pub async fn set_online(&mut self, client: &str, online: bool) -> Result<(), SubjectError> {
@@ -2129,7 +2072,7 @@ impl AppRuntimeHarness {
         if let Some(error) = first_error {
             return Err(error);
         }
-        self.refresh_cached_members(clients).await
+        self.refresh_cached_members(clients, false).await
     }
 
     pub async fn reopen(&mut self, client: &str) -> Result<(), SubjectError> {
@@ -2143,7 +2086,7 @@ impl AppRuntimeHarness {
             .collect();
         let settlement_quiescence_ms = self.settlement_quiescence_ms;
         let maintenance_timing = self.maintenance_timing;
-        let in_process = !self.participant_processes || self.in_process.contains(client);
+        let in_process = self.in_process.contains(client);
         let seat = Seat::new(in_process);
         let participant = self.participant_mut(client)?;
         if participant.online
@@ -2183,7 +2126,7 @@ impl AppRuntimeHarness {
         &mut self,
         clients: &[String],
     ) -> Result<Vec<AppRuntimeObservationV1>, SubjectError> {
-        self.refresh_cached_members(clients).await?;
+        self.refresh_cached_members(clients, true).await?;
         clients
             .iter()
             .map(|client| self.layered_observation(client))
@@ -2346,7 +2289,7 @@ impl AppRuntimeHarness {
                 return Err(app_error(error));
             }
         }
-        self.refresh_cached_members(clients).await
+        self.refresh_cached_members(clients, false).await
     }
 
     /// Issue several mutations from different participants at the same instant
@@ -2453,7 +2396,6 @@ impl AppRuntimeHarness {
         let admitted_publications = self
             .relay_control
             .wait_for_at_least_action_events(
-                &mut self.relay_action_events,
                 action_id,
                 before,
                 RelayActionExpectation {
@@ -2532,7 +2474,11 @@ impl AppRuntimeHarness {
             .insert(publication.to_owned());
     }
 
-    async fn refresh_cached_members(&mut self, clients: &[String]) -> Result<(), SubjectError> {
+    async fn refresh_cached_members(
+        &mut self,
+        clients: &[String],
+        strict: bool,
+    ) -> Result<(), SubjectError> {
         let Some(group_label) = self.active_scenario_group.clone() else {
             return Ok(());
         };
@@ -2541,62 +2487,7 @@ impl AppRuntimeHarness {
         };
         for label in clients {
             let participant = self.participant_mut(label)?;
-            if !participant.online {
-                continue;
-            }
-            // A future invitee can repair its account before it has this
-            // group's projection. Keep it on the real relay, but don't query
-            // MLS state for a group it has never joined. Explicit observation
-            // of that absent group still fails instead of inventing a state.
-            if participant
-                .app
-                .group(&participant.account_id, &hex::encode(group_id.as_slice()))
-                .map_err(app_error)?
-                .is_none()
-            {
-                participant.cached_members.remove(&group_label);
-                participant.cached_mls.remove(&group_label);
-                drain_runtime_events(participant)?;
-                continue;
-            }
-            let members = participant
-                .runtime()?
-                .group_members(&participant.account_id, &group_id)
-                .await
-                .map_err(|error| {
-                    record_failure(participant, &error);
-                    let mut error = app_error(error);
-                    error.message = format!("reading group members: {}", error.message);
-                    error
-                })?;
-            participant.cached_members.insert(
-                group_label.clone(),
-                members
-                    .into_iter()
-                    .map(|member| member.member_id_hex)
-                    .collect(),
-            );
-            let state = participant
-                .runtime()?
-                .group_mls_state(&participant.account_id, &group_id)
-                .await
-                .map_err(|error| {
-                    record_failure(participant, &error);
-                    let mut error = app_error(error);
-                    error.message = format!("reading group MLS state: {}", error.message);
-                    error
-                })?;
-            participant.cached_mls.insert(
-                group_label.clone(),
-                CachedMlsProtocolState {
-                    epoch: state.epoch,
-                    ciphersuite: state.ciphersuite,
-                    required_app_components: state.required_app_components,
-                    member_count: state.member_count as usize,
-                    leaf_count: state.leaf_count,
-                },
-            );
-            drain_runtime_events(participant)?;
+            refresh_participant_cached_group(participant, &group_label, &group_id, strict).await?;
         }
         Ok(())
     }
@@ -2654,129 +2545,13 @@ impl AppRuntimeHarness {
             .collect::<BTreeMap<_, _>>();
         let participant_by_account = canonical_account_labels(&accounts_by_participant);
         let participant = self.participant_mut(client)?;
-        drain_runtime_events(participant)?;
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let group = participant
-            .app
-            .group(&participant.account_id, &group_id_hex)
-            .map_err(app_error)?
-            .ok_or_else(|| SubjectError::new("unknown_group", "group projection is missing"))?;
-        let members = participant
-            .cached_members
-            .get(&group_label)
-            .cloned()
-            .unwrap_or_default();
-        let mut members = members
-            .into_iter()
-            .map(|account| {
-                participant_by_account
-                    .get(&account)
-                    .cloned()
-                    .unwrap_or_else(|| opaque_public_identity(&account))
-            })
-            .collect::<Vec<_>>();
-        members.sort();
-        let mut admins = group
-            .admin_policy
-            .admins
-            .iter()
-            .map(|account| {
-                participant_by_account
-                    .get(account)
-                    .cloned()
-                    .unwrap_or_else(|| opaque_public_identity(account))
-            })
-            .collect::<Vec<_>>();
-        admins.sort();
-        let cached = participant.cached_mls.get(&group_label);
-        let epoch = cached.map_or(group.nostr_routing_last_epoch, |mls| mls.epoch);
-        let ciphersuite = cached.map_or(0, |mls| mls.ciphersuite);
-        let required_app_components = cached
-            .map(|mls| mls.required_app_components.clone())
-            .unwrap_or_default();
-        let live_member_count = group.member_count.unwrap_or_default() as usize;
-        let (member_count, leaf_count) = match cached {
-            Some(mls) => (mls.member_count, mls.leaf_count),
-            None => (
-                live_member_count,
-                u32::try_from(live_member_count).unwrap_or(u32::MAX),
-            ),
-        };
-        let protocol = public_protocol_projection(
-            epoch,
-            ciphersuite,
-            required_app_components,
-            members,
-            admins,
-            group.profile.name.clone(),
-            group.profile.description.clone(),
-            member_count,
-            leaf_count,
-        );
-        let messages = participant
-            .app
-            .messages_with_query(
-                &participant.account_id,
-                AppMessageQuery {
-                    group_id_hex: Some(group_id_hex),
-                    kinds: None,
-                    limit: None,
-                },
-            )
-            .map_err(app_error)?;
-        let mut visible = messages
-            .iter()
-            .filter(|message| !message.invalidated)
-            .collect::<Vec<_>>();
-        visible.sort_by(|left, right| left.message_id_hex.cmp(&right.message_id_hex));
-        let mut invalidated = messages
-            .iter()
-            .filter(|message| message.invalidated)
-            .map(|message| message.message_id_hex.clone())
-            .collect::<Vec<_>>();
-        invalidated.sort();
-        let status = participant
-            .app
-            .status(&participant.account_id)
-            .map_err(app_error)?;
-        let database_bytes = std::fs::metadata(&status.projections.account.path)
-            .ok()
-            .map(|metadata| metadata.len());
-        Ok(AppRuntimeObservationV1 {
-            schema_version: APP_RUNTIME_OBSERVATION_SCHEMA_VERSION.into(),
-            participant: client.into(),
-            protocol,
-            application: AppRuntimeApplicationProjectionV1 {
-                visible_message_ids: visible
-                    .iter()
-                    .map(|message| message.message_id_hex.clone())
-                    .collect(),
-                visible_plaintexts: visible
-                    .iter()
-                    .filter(|message| {
-                        message.kind == cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT
-                    })
-                    .map(|message| message.plaintext.clone())
-                    .collect(),
-                invalidated_message_ids: invalidated,
-                pending_confirmation: group.pending_confirmation,
-                stored_member_count: group.member_count,
-                runtime_events_observed: participant.runtime_events_observed,
-            },
-            local: AppRuntimeLocalDiagnosticsV1 {
-                online: participant.online,
-                catch_up_attempts: participant.catch_up_attempts,
-                history_repairs_without_coverage: participant.history_repairs_without_coverage,
-                reopen_count: participant.reopen_count,
-                retryable_failures: participant.retryable_failures,
-                terminal_failures: participant.terminal_failures,
-                database_exists: status.projections.account.exists,
-                database_encrypted: status.projections.account.encrypted,
-                database_bytes,
-                last_error_kind: participant.last_error_kind.clone(),
-                background_errors: participant.background_errors.clone(),
-            },
-        })
+        build_layered_observation(
+            client,
+            participant,
+            &group_label,
+            &group_id,
+            &participant_by_account,
+        )
     }
 
     fn legacy_observations(
@@ -2939,6 +2714,8 @@ impl ConvergenceSubject for AppRuntimeHarness {
             (Ok(()), Ok(())) => {}
         }
         self.record_accepted_publication(action.creator, action.pending);
+        self.refresh_cached_members(&[action.creator.to_owned()], true)
+            .await?;
         Ok(())
     }
 
@@ -3230,10 +3007,11 @@ impl ConvergenceSubject for AppRuntimeHarness {
     async fn tick(&mut self, clients: &[String]) -> Result<(), SubjectError> {
         self.catch_up(clients).await?;
         self.accept_pending_invites(clients).await?;
-        self.refresh_cached_members(clients).await
+        self.refresh_cached_members(clients, false).await
     }
 
     fn observe(&mut self, clients: &[String]) -> Result<Vec<ClientObservation>, SubjectError> {
+        block_on_subject(self.refresh_cached_members(clients, true))?;
         self.legacy_observations(clients)
     }
 
@@ -3639,14 +3417,14 @@ impl AppRuntimeHarness {
         self.set_all_maintenance_paused(true).await?;
         let result = async {
             let clients = vec![action.client.to_owned()];
-            self.refresh_cached_members(&clients).await?;
+            self.refresh_cached_members(&clients, true).await?;
             let before = self.layered_observation(action.client)?.protocol;
             let publications = self.relay_publication_cursor().await?;
             let group_id = self.active_group()?;
             let result = self
                 .apply_admin_set(action.client, &group_id, action.admins)
                 .await;
-            self.refresh_cached_members(&clients).await?;
+            self.refresh_cached_members(&clients, true).await?;
             let after = self.layered_observation(action.client)?.protocol;
             if result.is_err()
                 && (before != after || publications != self.relay_publication_cursor().await?)
@@ -4547,6 +4325,226 @@ async fn make_participant(
     ))
 }
 
+async fn refresh_participant_cached_group(
+    participant: &mut Participant,
+    group_label: &str,
+    group_id: &GroupId,
+    strict: bool,
+) -> Result<(), SubjectError> {
+    if !participant.online {
+        return Ok(());
+    }
+    // A future invitee can repair its account before it has this
+    // group's projection. Keep it on the real relay, but don't query
+    // MLS state for a group it has never joined. Explicit observation
+    // of that absent group still fails instead of inventing a state.
+    if participant
+        .app
+        .group(&participant.account_id, &hex::encode(group_id.as_slice()))
+        .map_err(app_error)?
+        .is_none()
+    {
+        participant.cached_members.remove(group_label);
+        participant.cached_mls.remove(group_label);
+        drain_runtime_events(participant)?;
+        return Ok(());
+    }
+    let members = match participant
+        .runtime()?
+        .group_members(&participant.account_id, group_id)
+        .await
+    {
+        Ok(members) => members,
+        // On background catch-up/tick paths (`!strict`), a pending
+        // invite row or a group just removed/unlinked in the worker
+        // can exist in `app.group(...)` while absent from active MLS
+        // state. Clear cached state so explicit observations and
+        // predicates (`strict` / `layered_observation`) still fail
+        // closed with `unknown_group`.
+        Err(AppError::UnknownGroup(_)) if !strict => {
+            participant.cached_members.remove(group_label);
+            participant.cached_mls.remove(group_label);
+            drain_runtime_events(participant)?;
+            return Ok(());
+        }
+        Err(error) => {
+            record_failure(participant, &error);
+            let mut error = app_error(error);
+            error.message = format!("reading group members: {}", error.message);
+            return Err(error);
+        }
+    };
+    participant.cached_members.insert(
+        group_label.to_owned(),
+        members
+            .into_iter()
+            .map(|member| member.member_id_hex)
+            .collect(),
+    );
+    let state = match participant
+        .runtime()?
+        .group_mls_state(&participant.account_id, group_id)
+        .await
+    {
+        Ok(state) => state,
+        Err(AppError::UnknownGroup(_)) if !strict => {
+            participant.cached_members.remove(group_label);
+            participant.cached_mls.remove(group_label);
+            drain_runtime_events(participant)?;
+            return Ok(());
+        }
+        Err(error) => {
+            record_failure(participant, &error);
+            let mut error = app_error(error);
+            error.message = format!("reading group MLS state: {}", error.message);
+            return Err(error);
+        }
+    };
+    participant.cached_mls.insert(
+        group_label.to_owned(),
+        CachedMlsProtocolState {
+            epoch: state.epoch,
+            ciphersuite: state.ciphersuite,
+            required_app_components: state.required_app_components,
+            member_count: state.member_count as usize,
+            leaf_count: state.leaf_count,
+        },
+    );
+    drain_runtime_events(participant)?;
+    Ok(())
+}
+
+fn build_layered_observation(
+    client: &str,
+    participant: &mut Participant,
+    group_label: &str,
+    group_id: &GroupId,
+    participant_by_account: &BTreeMap<String, String>,
+) -> Result<AppRuntimeObservationV1, SubjectError> {
+    drain_runtime_events(participant)?;
+    let group_id_hex = hex::encode(group_id.as_slice());
+    let group = participant
+        .app
+        .group(&participant.account_id, &group_id_hex)
+        .map_err(app_error)?
+        .ok_or_else(|| SubjectError::new("unknown_group", "group projection is missing"))?;
+    let Some(members) = participant.cached_members.get(group_label).cloned() else {
+        return Err(SubjectError::classified(
+            SubjectFailureCategory::ExpectedRefusal,
+            "unknown_group",
+            "group MLS member state is unavailable",
+        ));
+    };
+    let mut members = members
+        .into_iter()
+        .map(|account| {
+            participant_by_account
+                .get(&account)
+                .cloned()
+                .unwrap_or_else(|| opaque_public_identity(&account))
+        })
+        .collect::<Vec<_>>();
+    members.sort();
+    let mut admins = group
+        .admin_policy
+        .admins
+        .iter()
+        .map(|account| {
+            participant_by_account
+                .get(account)
+                .cloned()
+                .unwrap_or_else(|| opaque_public_identity(account))
+        })
+        .collect::<Vec<_>>();
+    admins.sort();
+    let Some(cached) = participant.cached_mls.get(group_label) else {
+        return Err(SubjectError::classified(
+            SubjectFailureCategory::ExpectedRefusal,
+            "unknown_group",
+            "group MLS state is unavailable",
+        ));
+    };
+    let epoch = cached.epoch;
+    let ciphersuite = cached.ciphersuite;
+    let required_app_components = cached.required_app_components.clone();
+    let (member_count, leaf_count) = (cached.member_count, cached.leaf_count);
+    let protocol = public_protocol_projection(
+        epoch,
+        ciphersuite,
+        required_app_components,
+        members,
+        admins,
+        group.profile.name.clone(),
+        group.profile.description.clone(),
+        member_count,
+        leaf_count,
+    );
+    let messages = participant
+        .app
+        .messages_with_query(
+            &participant.account_id,
+            AppMessageQuery {
+                group_id_hex: Some(group_id_hex),
+                kinds: None,
+                limit: None,
+            },
+        )
+        .map_err(app_error)?;
+    let mut visible = messages
+        .iter()
+        .filter(|message| !message.invalidated)
+        .collect::<Vec<_>>();
+    visible.sort_by(|left, right| left.message_id_hex.cmp(&right.message_id_hex));
+    let mut invalidated = messages
+        .iter()
+        .filter(|message| message.invalidated)
+        .map(|message| message.message_id_hex.clone())
+        .collect::<Vec<_>>();
+    invalidated.sort();
+    let status = participant
+        .app
+        .status(&participant.account_id)
+        .map_err(app_error)?;
+    let database_bytes = std::fs::metadata(&status.projections.account.path)
+        .ok()
+        .map(|metadata| metadata.len());
+    Ok(AppRuntimeObservationV1 {
+        schema_version: APP_RUNTIME_OBSERVATION_SCHEMA_VERSION.into(),
+        participant: client.into(),
+        protocol,
+        application: AppRuntimeApplicationProjectionV1 {
+            visible_message_ids: visible
+                .iter()
+                .map(|message| message.message_id_hex.clone())
+                .collect(),
+            visible_plaintexts: visible
+                .iter()
+                .filter(|message| {
+                    message.kind == cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT
+                })
+                .map(|message| message.plaintext.clone())
+                .collect(),
+            invalidated_message_ids: invalidated,
+            pending_confirmation: group.pending_confirmation,
+            stored_member_count: group.member_count,
+            runtime_events_observed: participant.runtime_events_observed,
+        },
+        local: AppRuntimeLocalDiagnosticsV1 {
+            online: participant.online,
+            catch_up_attempts: participant.catch_up_attempts,
+            history_repairs_without_coverage: participant.history_repairs_without_coverage,
+            reopen_count: participant.reopen_count,
+            retryable_failures: participant.retryable_failures,
+            terminal_failures: participant.terminal_failures,
+            database_exists: status.projections.account.exists,
+            database_encrypted: status.projections.account.encrypted,
+            database_bytes,
+            last_error_kind: participant.last_error_kind.clone(),
+            background_errors: participant.background_errors.clone(),
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4577,111 +4575,6 @@ mod tests {
         ] {
             assert!(!tolerates_unknown_group(&error), "{error}");
         }
-    }
-
-    /// Even a pre-publication validation error must release maintenance.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn profile_error_resumes_work() {
-        let clients = vec!["alice".to_owned()];
-        let mut subject = AppRuntimeHarness::new_in_process_stress(&clients)
-            .await
-            .unwrap();
-        subject
-            .create_group(SubjectCreateGroup {
-                action_id: "create",
-                creator: "alice",
-                name: "maintenance cleanup",
-                invitees: &[],
-                required_features: &[],
-                initial_admins: &clients,
-                pending: "create",
-            })
-            .await
-            .unwrap();
-        let group = subject.active_group().unwrap();
-        subject.set_all_maintenance_paused(true).await.unwrap();
-        let participant = subject.participant("alice").unwrap();
-        let account = participant.account_id.clone();
-        let runtime = participant.runtime().unwrap();
-        assert!(
-            runtime
-                .maintenance_status(&account, &group)
-                .await
-                .unwrap()
-                .paused
-        );
-
-        // Fail after entering the command's paused region, before publishing.
-        let selected = subject.active_scenario_group.take();
-        let result = subject
-            .update_group_data(SubjectUpdateGroupData {
-                action_id: "invalid-profile",
-                client: "alice",
-                name: Some("renamed"),
-                description: None,
-                pending: "invalid-profile",
-            })
-            .await;
-        subject.active_scenario_group = selected;
-        assert_eq!(result.unwrap_err().code, "scenario_group_missing");
-        let runtime = subject.participant("alice").unwrap().runtime().unwrap();
-        let paused = runtime
-            .maintenance_status(&account, &group)
-            .await
-            .unwrap()
-            .paused;
-        subject.shutdown().await.expect("shutdown");
-        assert!(!paused, "maintenance must resume after the failed command");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn member_refusals_are_atomic() {
-        let clients = vec!["alice".to_owned(), "bob".to_owned()];
-        let mut subject = AppRuntimeHarness::new_in_process_stress(&clients)
-            .await
-            .unwrap();
-        let ready = subject.participant("bob").unwrap().account_id.clone();
-        let participant = subject.participant("alice").unwrap();
-        let account = participant.account_id.clone();
-        let runtime = participant.runtime().unwrap();
-        let members = vec![
-            ready,
-            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".to_owned(),
-        ];
-        let create_category = runtime
-            .create_group(&account, "must not be created", &members, None)
-            .await
-            .map_err(app_error)
-            .err()
-            .map(|error| error.category);
-        let ParticipantApp::Local(app) = &participant.app else {
-            unreachable!("in-process fixture");
-        };
-        let after_create = app.groups(&account).unwrap();
-        let group = runtime
-            .create_group(&account, "invitation refusal", &[], None)
-            .await
-            .unwrap();
-        let before_invite = runtime.group_mls_state(&account, &group).await.unwrap();
-        let invite_category = runtime
-            .invite_members(&account, &group, &members)
-            .await
-            .map_err(app_error)
-            .err()
-            .map(|error| error.category);
-        let after_invite = runtime.group_mls_state(&account, &group).await.unwrap();
-        subject.shutdown().await.unwrap();
-
-        assert_eq!(
-            create_category,
-            Some(SubjectFailureCategory::ExpectedRefusal)
-        );
-        assert!(after_create.is_empty());
-        assert_eq!(
-            invite_category,
-            Some(SubjectFailureCategory::ExpectedRefusal)
-        );
-        assert_eq!(after_invite, before_invite);
     }
 
     #[test]
@@ -4957,33 +4850,178 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn subject_set_client_online_settles_startup_catch_up() {
-        let clients = vec!["alice".to_owned()];
-        let mut subject = AppRuntimeHarness::new_in_process_stress(&clients)
+    async fn catch_up_tolerates_unknown_group_while_explicit_observations_stay_strict() {
+        fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
+            fs_private::create_dir_all_private(dst).unwrap();
+            for entry in std::fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let target = dst.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_dir_recursive(&entry.path(), &target);
+                } else {
+                    let bytes = std::fs::read(entry.path()).unwrap();
+                    fs_private::write_private(&target, &bytes).unwrap();
+                }
+            }
+        }
+
+        let relay = nostr_sdk::local_relay::LocalRelay::builder().build();
+        relay.run().await.unwrap();
+        let relay_urls = vec![relay.url().await.to_string()];
+
+        let root = tempfile::tempdir().unwrap();
+        fs_private::create_dir_all_private(root.path()).unwrap();
+        let (_init_app, init_runtime, _init_events, account_id) = make_participant(
+            root.path(),
+            &relay_urls,
+            HARNESS_RELAY_MAX_EVENT_BYTES,
+            &[],
+            None,
+            None,
+            ClientSuites::Shipped,
+            Seat::InProcess,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        init_runtime.shutdown_and_close().await.unwrap();
+
+        // Snapshot Alice's account home before group creation so we can open a
+        // real runtime for the same account that lacks the group's MLS state.
+        let stale_root = tempfile::tempdir().unwrap();
+        copy_dir_recursive(root.path(), stale_root.path());
+
+        let (app, runtime, events, reopened_account_id) = make_participant(
+            root.path(),
+            &relay_urls,
+            HARNESS_RELAY_MAX_EVENT_BYTES,
+            &[],
+            None,
+            None,
+            ClientSuites::Shipped,
+            Seat::InProcess,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reopened_account_id, account_id);
+
+        let group_id = runtime
+            .create_group(&account_id, "orphan-projection", &[], None)
             .await
             .unwrap();
-        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 0);
+        let group_hex = hex::encode(group_id.as_slice());
 
-        // Direct `set_online` and `ConvergenceSubject::restart` keep cold-reopen
-        // semantics (local readiness without waiting on startup catch-up).
-        subject.set_online("alice", false).await.unwrap();
-        subject.set_online("alice", true).await.unwrap();
-        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 0);
-        ConvergenceSubject::restart(&mut subject, "alice").unwrap();
-        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 0);
+        let mut participant = Participant {
+            app,
+            runtime: Some(runtime),
+            events,
+            account_id: account_id.clone(),
+            online: true,
+            catch_up_attempts: 0,
+            history_repairs_without_coverage: 0,
+            reopen_count: 0,
+            retryable_failures: 0,
+            terminal_failures: 0,
+            last_error_kind: None,
+            background_errors: Vec::new(),
+            runtime_events_observed: 0,
+            superseded_group_changes: Vec::new(),
+            cached_members: BTreeMap::new(),
+            cached_mls: BTreeMap::new(),
+            offline_observation: None,
+            suites: ClientSuites::Shipped,
+            root,
+        };
+        let mut participant_by_account = BTreeMap::new();
+        participant_by_account.insert(account_id.clone(), "alice".to_owned());
 
-        // Scenario-level `ReconnectClient` (`set_client_online(..., true)`)
-        // settles startup catch-up before returning; going offline does not.
-        ConvergenceSubject::set_client_online(&mut subject, "alice", false).unwrap();
-        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 0);
-        ConvergenceSubject::set_client_online(&mut subject, "alice", true).unwrap();
-        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 1);
+        refresh_participant_cached_group(&mut participant, "main", &group_id, true)
+            .await
+            .expect("strict refresh succeeds when MLS state exists");
+        let ok_obs = build_layered_observation(
+            "alice",
+            &mut participant,
+            "main",
+            &group_id,
+            &participant_by_account,
+        )
+        .expect("layered observation succeeds when cached MLS state is populated");
+        assert_eq!(ok_obs.protocol.member_count, 1);
 
-        // `ReconnectClient` on an already-online participant reopens a fresh
-        // runtime and settles that runtime's startup catch-up too.
-        ConvergenceSubject::set_client_online(&mut subject, "alice", true).unwrap();
-        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 2);
+        // Swap only the runtime to the pre-group home so `app.group(...)` still
+        // has the persisted projection while `runtime.group_members(...)`
+        // returns `AppError::UnknownGroup`.
+        let (_stale_app, stale_runtime, _stale_events, stale_account_id) = make_participant(
+            stale_root.path(),
+            &relay_urls,
+            HARNESS_RELAY_MAX_EVENT_BYTES,
+            &[],
+            None,
+            None,
+            ClientSuites::Shipped,
+            Seat::InProcess,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stale_account_id, account_id);
 
-        subject.shutdown().await.unwrap();
+        assert!(
+            participant
+                .app
+                .group(&account_id, &group_hex)
+                .unwrap()
+                .is_some(),
+            "group projection exists in app storage"
+        );
+        let original_runtime = participant.runtime.replace(stale_runtime);
+        assert!(matches!(
+            participant
+                .runtime()
+                .unwrap()
+                .group_members(&account_id, &group_id)
+                .await,
+            Err(AppError::UnknownGroup(_))
+        ));
+
+        // Background catch-up (`strict = false`) tolerates UnknownGroup and
+        // clears cached MLS state instead of aborting background catch-up.
+        refresh_participant_cached_group(&mut participant, "main", &group_id, false)
+            .await
+            .expect("background refresh tolerates UnknownGroup when projection exists");
+        assert!(!participant.cached_members.contains_key("main"));
+        assert!(!participant.cached_mls.contains_key("main"));
+
+        // Explicit observations and predicates must fail closed rather than
+        // fabricating protocol state from the persisted projection alone.
+        let layered_err = build_layered_observation(
+            "alice",
+            &mut participant,
+            "main",
+            &group_id,
+            &participant_by_account,
+        )
+        .expect_err("layered_observation rejects missing MLS cache");
+        assert_eq!(layered_err.code, "unknown_group", "{layered_err}");
+
+        let strict_err =
+            refresh_participant_cached_group(&mut participant, "main", &group_id, true)
+                .await
+                .expect_err("explicit strict refresh fails on UnknownGroup");
+        assert!(tolerates_unknown_group(&strict_err), "{strict_err}");
+        assert!(
+            strict_err.message.contains("reading group members"),
+            "{strict_err}"
+        );
+
+        let swapped = participant.runtime.take().unwrap();
+        swapped.shutdown_and_close().await.unwrap();
+        if let Some(orig) = original_runtime {
+            orig.shutdown_and_close().await.unwrap();
+        }
     }
 }

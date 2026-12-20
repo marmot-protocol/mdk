@@ -43,7 +43,7 @@ async fn retained_invite_failing(
     dir: &std::path::Path,
     fail: impl FnOnce(&RecordingAdapter, TransportEndpoint),
 ) -> RetainedInvite {
-    let key = SqlCipherKey::new(STAGED_INVITE_KEY).unwrap();
+    let key = raw_test_key(STAGED_INVITE_KEY);
     let mut alice = session(dir.join("alice.sqlite"), &key, STAGED_INVITE_ALICE);
     let mut bob = session(dir.join("bob.sqlite"), &key, b"bob-staged");
     let mut carol = session(dir.join("carol.sqlite"), &key, b"carol-staged");
@@ -228,7 +228,7 @@ fn reopen_staged_invite_runtime(
 ) -> StagedInviteRuntime {
     let config = mock_session_config(
         dir.join("alice.sqlite"),
-        &SqlCipherKey::new(STAGED_INVITE_KEY).unwrap(),
+        &raw_test_key(STAGED_INVITE_KEY),
         STAGED_INVITE_ALICE,
         sealer,
     );
@@ -263,7 +263,7 @@ enum FoundingRestart {
 
 async fn retry_founding_after_restart(restart: FoundingRestart) {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new(STAGED_INVITE_KEY).unwrap();
+    let key = raw_test_key(STAGED_INVITE_KEY);
     let mut bob = current_session(dir.path().join("bob.sqlite"), &key, b"founding-bob");
     let bob_id = bob.self_id();
     let bob_inbox = TransportEndpoint("wss://bob-inbox.example".into());
@@ -449,7 +449,7 @@ impl InboxSealer for FirstRecipientRefusingSealer {
 #[tokio::test]
 async fn an_unsealable_founding_welcome_holds_back_no_other() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new(STAGED_INVITE_KEY).unwrap();
+    let key = raw_test_key(STAGED_INVITE_KEY);
     let mut bob = current_session(dir.path().join("bob.sqlite"), &key, b"founding-bob-2");
     let mut carol = current_session(dir.path().join("carol.sqlite"), &key, b"founding-carol-2");
     let (bob_id, carol_id) = (bob.self_id(), carol.self_id());
@@ -527,7 +527,7 @@ async fn an_unsealable_founding_welcome_holds_back_no_other() {
 #[tokio::test]
 async fn ready_welcome_before_parked_signer() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new(STAGED_INVITE_KEY).unwrap();
+    let key = raw_test_key(STAGED_INVITE_KEY);
     let mut alice = AccountDeviceSession::open(mock_session_config(
         dir.path().join("alice.sqlite"),
         &key,
@@ -606,7 +606,7 @@ async fn ready_welcome_before_parked_signer() {
 #[tokio::test]
 async fn prepared_send_preserves_a_durably_queued_invite() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new(STAGED_INVITE_KEY).unwrap();
+    let key = raw_test_key(STAGED_INVITE_KEY);
     let mut alice = current_session(dir.path().join("alice.sqlite"), &key, b"queued-alice");
     let mut carol = current_session(dir.path().join("carol.sqlite"), &key, b"queued-carol");
     let created = alice

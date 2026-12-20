@@ -140,6 +140,36 @@ activity. Product duration upper bounds are inclusive: 10/25/50/100/250/500 ms;
 and OTLP separately from the same durations. Custom host events feed product only.
 Product sends neither raw durations nor sums.
 
+### Audit expiry health
+
+`mdk_maintenance_health` reports one observation per completed age sweep of
+closed audit segments. A segment becomes eligible when its modification time
+passes the configured age cutoff. One completed unit is one segment actually
+unlinked. Live writers, size-budget evictions, and files held while an account
+opens do not contribute to due age. Network availability cannot hold this
+local cleanup. The `audit_expiry` attempt durations in `mdk_maintenance_summary`
+cover the local retirement call, without the wait for the blocking pool.
+
+The worker keeps one oldest remaining segment across sweeps. It marks age
+unknown after reopen, a policy change, a gap over two awake hours, a clock
+reversal, or a wall clock that advances over five seconds less than the
+monotonic clock. Sleep and forward wall clock jumps add no stall time. When the deadline predates reliable timing,
+the age is a lower bound from the first continuous observation. A segment is
+stalled after two awake hours as the oldest across completed sweeps,
+even if younger segments were retired. `stalled_with_failure` also records a
+failed retirement in that sweep. These thresholds are reporting policy, not
+incident rates.
+
+`completed_bucket` counts retirements in the sweep, `due_count_bucket` counts
+eligible segments left behind, and `count_bucket` counts observations with
+that combination. An `advancing` observation can still have due work. `due`
+with a zero completion bucket means eligible work remains and the sweep
+retired no segments. The work may have just become due. `empty`
+clears the signal once nothing is due or waiting; `deferred` covers future
+deadlines and the local opening hold. An absent observation is not evidence
+of no progress. Collection may be disabled, revoked, or between sweeps.
+No segment identity or path leaves the worker.
+
 OTLP lifetime counters stay local. Each export collection period subtracts a
 counter/histogram baseline, retains cumulative temporality with the period's
 start time, and recomputes derived ratios. Gauges remain current values. Source

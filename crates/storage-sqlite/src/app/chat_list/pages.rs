@@ -20,7 +20,7 @@ use crate::base::connection::CachedSql;
 use crate::{ChatListRow, SqliteResultExt, deserialize};
 use cgka_traits::storage::StorageError;
 use cgka_traits::storage::{DisbandRequest, DisbandRequestStatus, LeaveRequest};
-use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value};
+use rusqlite::{Connection, OptionalExtension, ToSql, params_from_iter};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,13 +119,23 @@ fn navigation_sql(
     )
 }
 
-fn key_params(key: &SortKey) -> Vec<Value> {
-    vec![
-        key.section.into(),
-        key.pin.into(),
-        key.activity.into(),
-        key.group.clone().into(),
-    ]
+impl SortKey {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            section: row.get(0)?,
+            pin: row.get(1)?,
+            activity: row.get(2)?,
+            group: row.get(3)?,
+        })
+    }
+}
+
+fn filter_params(query: &CompiledQuery) -> impl Iterator<Item = &dyn ToSql> {
+    query.params.iter().map(|value| value as &dyn ToSql)
+}
+
+fn key_params(key: &SortKey) -> [&dyn ToSql; 4] {
+    [&key.section, &key.pin, &key.activity, &key.group]
 }
 
 fn has_rows(
@@ -137,7 +147,7 @@ fn has_rows(
     Ok(tx
         .query_row_cached(
             &navigation_sql(query, Some(relation), ChatListPageDirection::Forward, true),
-            params_from_iter(query.params.iter().cloned().chain(key_params(key))),
+            params_from_iter(filter_params(query).chain(key_params(key))),
             |r| r.get(0),
         )
         .storage()?)
@@ -202,15 +212,8 @@ pub(super) fn read_page_tx(
                         compiled.predicate,
                         compiled.params.len() + 1
                     ),
-                    params_from_iter(compiled.params.iter().cloned().chain([Value::from(group.to_owned())])),
-                    |r| {
-                        Ok(SortKey {
-                            section: r.get(0)?,
-                            pin: r.get(1)?,
-                            activity: r.get(2)?,
-                            group: r.get(3)?,
-                        })
-                    },
+                    params_from_iter(filter_params(&compiled).chain([&group as &dyn ToSql])),
+                    SortKey::from_row,
                 )
                 .optional()
                 .storage()?
@@ -226,21 +229,15 @@ pub(super) fn read_page_tx(
             (ChatListPageDirection::Backward, true) => "<=",
             (ChatListPageDirection::Backward, false) => "<",
         });
-    let mut parameters = compiled.params.clone();
-    parameters.extend(query.boundary.as_ref().map(key_params).unwrap_or_default());
-    parameters.push((query.limit as i64).into());
+    let limit = query.limit as i64;
+    let parameters = filter_params(&compiled)
+        .chain(query.boundary.iter().flat_map(key_params))
+        .chain([&limit as &dyn ToSql]);
     let mut statement = tx
         .prepare_cached(&navigation_sql(&compiled, relation, query.direction, false))
         .storage()?;
     let mut keys = statement
-        .query_map(params_from_iter(parameters), |r| {
-            Ok(SortKey {
-                section: r.get(0)?,
-                pin: r.get(1)?,
-                activity: r.get(2)?,
-                group: r.get(3)?,
-            })
-        })
+        .query_map(params_from_iter(parameters), SortKey::from_row)
         .storage()?
         .collect::<rusqlite::Result<Vec<_>>>()
         .storage()?;

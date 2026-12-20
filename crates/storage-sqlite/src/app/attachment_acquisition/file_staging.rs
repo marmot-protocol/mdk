@@ -1,17 +1,14 @@
 //! Optional outgoing snapshots share immutable chunks with retained assets.
 use super::*;
 
-const UPLOAD_TTL: u64 = 7 * 24 * 3600;
-
 struct Batch<'a> {
     store: &'a SqliteAppStorage,
     reservations: Vec<(Vec<u8>, Vec<u8>)>,
-    finished: bool,
 }
 
 impl Drop for Batch<'_> {
     fn drop(&mut self) {
-        if self.finished {
+        if self.reservations.is_empty() {
             return;
         }
         let result: StorageResult<()> = self.store.connection.with_transaction(|| {
@@ -63,7 +60,7 @@ pub(super) fn stage(
         for source in sources.iter() {
             let (token,nonce): (Vec<u8>,Vec<u8>) = conn.query_row("SELECT randomblob(16),randomblob(16)", [], |r| Ok((r.get(0)?,r.get(1)?))).storage()?;
             conn.execute("INSERT INTO attachment_chunk_bodies(nonce) VALUES(?1)", [&nonce]).storage()?;
-            conn.execute("INSERT INTO outgoing_attachment_uploads(token,group_id_hex,source_epoch,plaintext_digest,bytes,expires_at) VALUES(?1,?2,?3,?4,x'',?5)", params![token,group,u64_to_i64(epoch)?,&source.digest[..],u64_to_i64(now.saturating_add(UPLOAD_TTL))?]).storage()?;
+            conn.execute("INSERT INTO outgoing_attachment_uploads(token,group_id_hex,source_epoch,plaintext_digest,bytes,expires_at) VALUES(?1,?2,?3,?4,x'',?5)", params![token,group,u64_to_i64(epoch)?,&source.digest[..],u64_to_i64(now.saturating_add(outgoing::UPLOAD_TTL_SECONDS))?]).storage()?;
             conn.execute("INSERT INTO outgoing_attachment_upload_files(token,nonce,byte_len) VALUES(?1,?2,?3)", params![token,nonce,u64_to_i64(source.len)?]).storage()?;
             result.push((token,nonce));
         }
@@ -72,7 +69,6 @@ pub(super) fn stage(
     let mut batch = Batch {
         store,
         reservations,
-        finished: false,
     };
     let mut buffer = Zeroizing::new(vec![0u8; 1024 * 1024]);
     for (source, (token, nonce)) in sources.iter_mut().zip(&batch.reservations) {
@@ -97,11 +93,10 @@ pub(super) fn stage(
             hash.update(&buffer[..count]);
             store.connection.with_transaction(|| {
                 let conn = store.lock()?;
-                if !owns(&conn,token,nonce)? { return Err(invalid("outgoing attachment reservation unavailable")); }
-                for (index,chunk) in buffer[..count].chunks(ATTACHMENT_STAGING_CHUNK_BYTES).enumerate() {
-                    conn.execute("INSERT INTO retained_attachment_chunks(token,offset,bytes) VALUES(?1,?2,?3)", params![nonce,u64_to_i64(offset+(index*ATTACHMENT_STAGING_CHUNK_BYTES) as u64)?,chunk]).storage()?;
+                if !owns(&conn, token, nonce)? {
+                    return Err(invalid("outgoing attachment reservation unavailable"));
                 }
-                Ok(())
+                file_import::insert_chunks(&conn, nonce, offset, &buffer[..count])
             })?;
             offset += count as u64;
         }
@@ -130,11 +125,10 @@ pub(super) fn stage(
         }
         Ok(())
     })?;
-    batch.finished = true;
     Ok(batch
         .reservations
-        .iter()
-        .map(|(token, _)| token.clone())
+        .drain(..)
+        .map(|(token, _)| token)
         .collect())
 }
 

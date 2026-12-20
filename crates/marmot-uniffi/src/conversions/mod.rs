@@ -89,6 +89,53 @@ pub use telemetry::*;
 pub use timeline::*;
 
 #[cfg(test)]
+mod media_fixtures {
+    use super::*;
+
+    pub(super) fn imeta_tag(
+        byte: u8,
+        media_type: &str,
+        file_name: &str,
+        extra: &[&str],
+    ) -> Vec<String> {
+        let mut tag = vec![
+            "imeta".to_owned(),
+            "v encrypted-media-v1".to_owned(),
+            format!(
+                "locator blossom-v1 https://media.example/{}.bin",
+                hex::encode([byte; 32])
+            ),
+            format!("ciphertext_sha256 {}", hex::encode([byte; 32])),
+            format!(
+                "plaintext_sha256 {}",
+                hex::encode([byte.wrapping_add(1); 32])
+            ),
+            format!("nonce {}", hex::encode([byte; 12])),
+            format!("m {media_type}"),
+            format!("filename {file_name}"),
+        ];
+        tag.extend(extra.iter().map(|field| (*field).to_owned()));
+        tag
+    }
+
+    pub(super) fn accepted(
+        outcome: &MediaAttachmentOutcomeFfi,
+    ) -> (u32, &MediaAttachmentReferenceFfi) {
+        match outcome {
+            MediaAttachmentOutcomeFfi::Accepted {
+                attachment_index,
+                reference,
+            } => (*attachment_index, reference),
+            other => panic!("expected an accepted attachment, got {other:?}"),
+        }
+    }
+
+    pub(super) fn imeta_metadata(tags: &[Vec<String>]) -> serde_json::Value {
+        serde_json::json!({ "imeta": tags })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn redacting_attachment_and_avatar_records_hide_payloads() {
@@ -276,6 +323,28 @@ mod tests {
         }
     }
 
+    const SELF_ID: &str = "aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4";
+    const BOB_ID: &str = "bb4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4";
+
+    fn admin_details() -> GroupDetailsFfi {
+        GroupDetailsFfi {
+            group: group(vec![SELF_ID]),
+            members: vec![member(SELF_ID, true, true), member(BOB_ID, false, false)],
+            mls_state: mls_state(),
+        }
+    }
+
+    fn action_for<'a>(
+        state: &'a GroupManagementStateFfi,
+        id: &str,
+    ) -> &'a GroupMemberActionStateFfi {
+        state
+            .member_actions
+            .iter()
+            .find(|action| action.member_id_hex == id)
+            .expect("member action")
+    }
+
     fn member(member_id_hex: &str, is_admin: bool, is_self: bool) -> GroupMemberDetailsFfi {
         GroupMemberDetailsFfi {
             member_id_hex: member_id_hex.to_owned(),
@@ -305,14 +374,14 @@ mod tests {
             disbanding_blockers: vec![],
             disband_request: None,
             convergence_parked: false,
+            encryption_status: GroupEncryptionStatusFfi::Classical,
         }
     }
 
     #[test]
     fn conversation_management_suppresses_actions_for_inactive_projection() {
-        let self_id = "aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4";
         for scenario in 0..4 {
-            let mut group = group(vec![self_id]);
+            let mut group = group(vec![SELF_ID]);
             match scenario {
                 0 => group.pending_confirmation = true,
                 1 => group.self_membership = SelfMembershipFfi::Left,
@@ -322,10 +391,10 @@ mod tests {
             let details = GroupDetailsFfi {
                 group,
                 // Retained historical roster is not current mutation authority.
-                members: vec![member(self_id, true, true)],
+                members: vec![member(SELF_ID, true, true)],
                 mls_state: mls_state(),
             };
-            let state = group_management_state_ffi(self_id, &details, false);
+            let state = group_management_state_ffi(SELF_ID, &details, false);
             assert!(!state.can_invite, "inactive scenario {scenario}");
             assert_eq!(state.is_self_admin, matches!(scenario, 0 | 3));
             assert_eq!(state.is_last_admin, matches!(scenario, 0 | 3));
@@ -333,7 +402,7 @@ mod tests {
             // demotes first unless Leave steps it down (mdk#3014 interim).
             assert_eq!(state.requires_self_demote_before_leave, scenario == 0);
             assert!(
-                !group_management_state_ffi(self_id, &details, true)
+                !group_management_state_ffi(SELF_ID, &details, true)
                     .requires_self_demote_before_leave
             );
             assert!(!state.can_disband);
@@ -342,67 +411,47 @@ mod tests {
 
     #[test]
     fn group_management_state_asks_the_host_to_demote_without_device_groups() {
-        let self_id = "aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4";
-        let bob_id = "bb4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4";
-        let mut details = GroupDetailsFfi {
-            group: group(vec![self_id]),
-            members: vec![member(self_id, true, true), member(bob_id, false, false)],
-            mls_state: mls_state(),
-        };
+        let mut details = admin_details();
 
         // Device groups off (mdk#3014 interim): an admin demotes first,
         // as before 0.15, whether or not another admin remains.
-        let state = group_management_state_ffi(self_id, &details, false);
+        let state = group_management_state_ffi(SELF_ID, &details, false);
         assert!(state.is_self_admin);
         assert!(state.is_last_admin);
         assert!(state.can_invite);
         assert!(!state.can_leave);
         assert!(state.requires_self_demote_before_leave);
-        let self_action = state
-            .member_actions
-            .iter()
-            .find(|action| action.member_id_hex == self_id)
-            .expect("self action");
+        let self_action = action_for(&state, SELF_ID);
         assert!(!self_action.can_remove);
         assert!(!self_action.can_demote);
-        let bob_action = state
-            .member_actions
-            .iter()
-            .find(|action| action.member_id_hex == bob_id)
-            .expect("bob action");
+        let bob_action = action_for(&state, BOB_ID);
         assert!(bob_action.can_remove);
         assert!(bob_action.can_promote);
         assert!(!bob_action.can_demote);
         // Device groups on: the last admin still cannot leave, but core
         // performs any eligible demotion (D99).
-        let state = group_management_state_ffi(self_id, &details, true);
+        let state = group_management_state_ffi(SELF_ID, &details, true);
         assert!(!state.can_leave);
         assert!(!state.requires_self_demote_before_leave);
 
-        details.group.admins.push(bob_id.to_owned());
+        details.group.admins.push(BOB_ID.to_owned());
         details.members[1].is_admin = true;
-        let state = group_management_state_ffi(self_id, &details, false);
+        let state = group_management_state_ffi(SELF_ID, &details, false);
         assert!(state.is_self_admin);
         assert!(!state.is_last_admin);
         assert!(!state.can_leave);
         assert!(state.requires_self_demote_before_leave);
         // A coadmin may leave directly with device groups on.
-        let state = group_management_state_ffi(self_id, &details, true);
+        let state = group_management_state_ffi(SELF_ID, &details, true);
         assert!(state.can_leave);
         assert!(!state.requires_self_demote_before_leave);
     }
 
     #[test]
     fn group_conversation_snapshot_derives_management_from_returned_details() {
-        let self_id = "aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4";
-        let bob_id = "bb4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4";
-        let details = GroupDetailsFfi {
-            group: group(vec![self_id]),
-            members: vec![member(self_id, true, true), member(bob_id, false, false)],
-            mls_state: mls_state(),
-        };
+        let details = admin_details();
 
-        let snapshot = group_conversation_snapshot_ffi(self_id, details, false);
+        let snapshot = group_conversation_snapshot_ffi(SELF_ID, details, false);
 
         assert_eq!(snapshot.details.mls_state.epoch, 1);
         assert_eq!(snapshot.details.members.len(), 2);
@@ -421,18 +470,16 @@ mod tests {
         // A non-admin member normally has `can_leave`. Once a leave is durable the
         // engine rejects a second same-epoch request, so the affordance has to go
         // away. A non-admin never needs the demotion flag.
-        let self_id = "aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4";
-        let bob_id = "bb4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4";
-        let mut leaving = group(vec![bob_id]);
+        let mut leaving = group(vec![BOB_ID]);
         leaving.leave_request_pending = true;
         leaving.leave_requested_at_ms = Some(1_700_000_000_123);
         let details = GroupDetailsFfi {
             group: leaving,
-            members: vec![member(self_id, false, true), member(bob_id, true, false)],
+            members: vec![member(SELF_ID, false, true), member(BOB_ID, true, false)],
             mls_state: mls_state(),
         };
 
-        let state = group_management_state_ffi(self_id, &details, false);
+        let state = group_management_state_ffi(SELF_ID, &details, false);
 
         assert!(!state.can_leave);
         assert!(!state.requires_self_demote_before_leave);
@@ -441,11 +488,11 @@ mod tests {
 
         // Same roster without the pending request: Leave is offered again.
         let details = GroupDetailsFfi {
-            group: group(vec![bob_id]),
+            group: group(vec![BOB_ID]),
             members: details.members,
             mls_state: mls_state(),
         };
-        let state = group_management_state_ffi(self_id, &details, false);
+        let state = group_management_state_ffi(SELF_ID, &details, false);
         assert!(state.can_leave);
         assert!(!state.leave_request_pending);
         assert_eq!(state.leave_requested_at_ms, None);
@@ -453,9 +500,7 @@ mod tests {
 
     #[test]
     fn disband_gate_and_terminal_state_disable_every_management_action() {
-        let self_id = "aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4";
-        let bob_id = "bb4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4";
-        let members = vec![member(self_id, true, true), member(bob_id, false, false)];
+        let members = vec![member(SELF_ID, true, true), member(BOB_ID, false, false)];
 
         for terminal in [false, true] {
             let mut mls = mls_state();
@@ -468,9 +513,9 @@ mod tests {
                 });
             }
             let state = group_management_state_ffi(
-                self_id,
+                SELF_ID,
                 &GroupDetailsFfi {
-                    group: group(vec![self_id]),
+                    group: group(vec![SELF_ID]),
                     members: members.clone(),
                     mls_state: mls,
                 },
@@ -493,62 +538,29 @@ mod tests {
 
     #[test]
     fn disband_management_actions_require_admin_support_and_enablement() {
-        let self_id = "aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4";
-        let bob_id = "bb4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4";
-        let group = group(vec![self_id]);
-
-        let mut disabled = mls_state();
-        disabled.disbanding_enabled = false;
-        let state = group_management_state_ffi(
-            self_id,
-            &GroupDetailsFfi {
-                group: group.clone(),
-                members: vec![member(self_id, true, true), member(bob_id, false, false)],
-                mls_state: disabled.clone(),
-            },
-            false,
-        );
+        let mut details = admin_details();
+        details.mls_state.disbanding_enabled = false;
+        let state = group_management_state_ffi(SELF_ID, &details, false);
         assert!(state.can_enable_disbanding);
         assert!(!state.can_disband);
 
         // An account without support holds disbanding back. Only an admin
         // gets the list, so the group-wide flag decides the capability.
-        disabled.has_disbanding_blockers = true;
-        disabled.disbanding_blockers = vec![bob_id.to_owned()];
-        let state = group_management_state_ffi(
-            self_id,
-            &GroupDetailsFfi {
-                group: group.clone(),
-                members: vec![member(self_id, true, true), member(bob_id, false, false)],
-                mls_state: disabled,
-            },
-            false,
-        );
+        details.mls_state.has_disbanding_blockers = true;
+        details.mls_state.disbanding_blockers = vec![BOB_ID.to_owned()];
+        let state = group_management_state_ffi(SELF_ID, &details, false);
         assert!(!state.can_enable_disbanding);
         assert!(!state.can_disband);
-        assert_eq!(state.disbanding_blockers, vec![bob_id]);
+        assert_eq!(state.disbanding_blockers, vec![BOB_ID]);
 
-        let state = group_management_state_ffi(
-            self_id,
-            &GroupDetailsFfi {
-                group: group.clone(),
-                members: vec![member(self_id, true, true), member(bob_id, false, false)],
-                mls_state: mls_state(),
-            },
-            false,
-        );
+        details.mls_state = mls_state();
+        let state = group_management_state_ffi(SELF_ID, &details, false);
         assert!(!state.can_enable_disbanding);
         assert!(state.can_disband);
 
-        let state = group_management_state_ffi(
-            self_id,
-            &GroupDetailsFfi {
-                group,
-                members: vec![member(self_id, false, true), member(bob_id, true, false)],
-                mls_state: mls_state(),
-            },
-            false,
-        );
+        details.members[0].is_admin = false;
+        details.members[1].is_admin = true;
+        let state = group_management_state_ffi(SELF_ID, &details, false);
         assert!(!state.can_enable_disbanding);
         assert!(!state.can_disband);
     }
@@ -556,11 +568,6 @@ mod tests {
     #[test]
     fn timeline_message_record_ffi_preserves_materialized_metadata() {
         let record = TimelineMessageRecord {
-            client_token: None,
-            has_reports: false,
-            group_system: None,
-            poll: None,
-            edit: None,
             message_id_hex: "message-1".to_owned(),
             source_message_id_hex: Some("source-1".to_owned()),
             source_epoch: Some(7),
@@ -591,7 +598,6 @@ mod tests {
                 invalidation_status: Some("LosingBranch".to_owned()),
                 thread: None,
             }),
-            thread: None,
             media: Some(serde_json::json!({
                 "imeta": [["imeta", "url https://blob.example/file"]]
             })),
@@ -606,16 +612,8 @@ mod tests {
                 }],
             },
             deleted: true,
-            deletion_source: Default::default(),
             deleted_by_message_id_hex: Some("delete-1".to_owned()),
-            invalidation_status: None,
-            recipient_confirmed: false,
-            imported_from: None,
-            history_import_provenance: None,
-            agent_item: None,
-            timeline_order_seq: 0,
-            lineage_hop_index: 0,
-            agent_item_first_event_missing: false,
+            ..crate::timeline_record()
         };
 
         let page = TimelinePageFfi::from(TimelinePage {
@@ -692,16 +690,9 @@ mod tests {
         tags.push(vec!["settles".to_owned(), "cc".repeat(32)]);
         let item = cgka_traits::AgentItem::from_tags(&tags).unwrap();
         let record = TimelineMessageRecord {
-            client_token: None,
-            has_reports: false,
-            group_system: None,
-            poll: None,
-            edit: None,
             message_id_hex: "item-1".to_owned(),
             source_message_id_hex: Some("source-1".to_owned()),
             source_epoch: Some(7),
-            retention_seconds: None,
-            retention_expires_at: None,
             direction: "received".to_owned(),
             group_id_hex: "11".repeat(32),
             sender: "aa".repeat(32),
@@ -710,22 +701,9 @@ mod tests {
             tags,
             timeline_at: 10,
             received_at: 11,
-            reply_to_message_id_hex: None,
-            reply_preview: None,
-            thread: None,
-            media: None,
-            reactions: TimelineReactionSummary::default(),
-            deleted: false,
-            deletion_source: Default::default(),
-            deleted_by_message_id_hex: None,
-            invalidation_status: None,
-            recipient_confirmed: false,
-            imported_from: None,
-            history_import_provenance: None,
             agent_item: Some(item),
             timeline_order_seq: 9,
-            lineage_hop_index: 0,
-            agent_item_first_event_missing: false,
+            ..crate::timeline_record()
         };
 
         let message = TimelineMessageRecordFfi::from(record);
@@ -759,21 +737,14 @@ mod tests {
         .to_content()
         .unwrap();
         let record = TimelineMessageRecord {
-            client_token: None,
-            has_reports: false,
             group_system: Some({
                 let mut event =
                     marmot_app::group_system_event_from_message(1210, &content).unwrap();
                 event.provenance = marmot_app::GroupSystemEventProvenance::AuthenticatedGroupState;
                 event
             }),
-            poll: None,
-            edit: None,
             message_id_hex: "system-1".to_owned(),
-            source_message_id_hex: None,
             source_epoch: Some(4),
-            retention_seconds: None,
-            retention_expires_at: None,
             direction: "system".to_owned(),
             group_id_hex: "11".repeat(32),
             sender: "aa".repeat(32),
@@ -782,22 +753,7 @@ mod tests {
             tags: vec![vec!["system".to_owned(), "member_removed".to_owned()]],
             timeline_at: 10,
             received_at: 11,
-            reply_to_message_id_hex: None,
-            reply_preview: None,
-            thread: None,
-            media: None,
-            reactions: TimelineReactionSummary::default(),
-            deleted: false,
-            deletion_source: Default::default(),
-            deleted_by_message_id_hex: None,
-            invalidation_status: None,
-            recipient_confirmed: false,
-            imported_from: None,
-            history_import_provenance: None,
-            agent_item: None,
-            timeline_order_seq: 0,
-            lineage_hop_index: 0,
-            agent_item_first_event_missing: false,
+            ..crate::timeline_record()
         };
 
         let ffi = TimelineMessageRecordFfi::from(record);
@@ -823,16 +779,8 @@ mod tests {
     #[test]
     fn timeline_message_record_ffi_ignores_malformed_group_system_payload() {
         let record = TimelineMessageRecord {
-            client_token: None,
-            has_reports: false,
-            group_system: None,
-            poll: None,
-            edit: None,
             message_id_hex: "system-bad".to_owned(),
-            source_message_id_hex: None,
             source_epoch: Some(4),
-            retention_seconds: None,
-            retention_expires_at: None,
             direction: "system".to_owned(),
             group_id_hex: "11".repeat(32),
             sender: "aa".repeat(32),
@@ -841,22 +789,7 @@ mod tests {
             tags: vec![vec!["system".to_owned(), "member_removed".to_owned()]],
             timeline_at: 10,
             received_at: 11,
-            reply_to_message_id_hex: None,
-            reply_preview: None,
-            thread: None,
-            media: None,
-            reactions: TimelineReactionSummary::default(),
-            deleted: false,
-            deletion_source: Default::default(),
-            deleted_by_message_id_hex: None,
-            invalidation_status: None,
-            recipient_confirmed: false,
-            imported_from: None,
-            history_import_provenance: None,
-            agent_item: None,
-            timeline_order_seq: 0,
-            lineage_hop_index: 0,
-            agent_item_first_event_missing: false,
+            ..crate::timeline_record()
         };
 
         let ffi = TimelineMessageRecordFfi::from(record);
@@ -902,23 +835,17 @@ mod tests {
 
     #[test]
     fn group_management_state_allows_demoting_another_admin_when_one_remains() {
-        let self_id = "aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4";
-        let bob_id = "bb4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4";
         let details = GroupDetailsFfi {
-            group: group(vec![self_id, bob_id]),
-            members: vec![member(self_id, true, true), member(bob_id, true, false)],
+            group: group(vec![SELF_ID, BOB_ID]),
+            members: vec![member(SELF_ID, true, true), member(BOB_ID, true, false)],
             mls_state: mls_state(),
         };
 
-        let state = group_management_state_ffi(self_id, &details, false);
+        let state = group_management_state_ffi(SELF_ID, &details, false);
 
         assert!(state.is_self_admin);
         assert!(!state.is_last_admin);
-        let bob_action = state
-            .member_actions
-            .iter()
-            .find(|action| action.member_id_hex == bob_id)
-            .expect("bob action");
+        let bob_action = action_for(&state, BOB_ID);
         assert!(bob_action.can_remove);
         assert!(!bob_action.can_promote);
         assert!(bob_action.can_demote);
@@ -926,15 +853,14 @@ mod tests {
 
     #[test]
     fn group_management_state_keeps_non_admin_self_to_leave_only() {
-        let self_id = "aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4";
         let alice_id = "cc4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4";
         let details = GroupDetailsFfi {
             group: group(vec![alice_id]),
-            members: vec![member(self_id, false, true), member(alice_id, true, false)],
+            members: vec![member(SELF_ID, false, true), member(alice_id, true, false)],
             mls_state: mls_state(),
         };
 
-        let state = group_management_state_ffi(self_id, &details, false);
+        let state = group_management_state_ffi(SELF_ID, &details, false);
 
         assert!(!state.is_self_admin);
         assert!(!state.is_last_admin);

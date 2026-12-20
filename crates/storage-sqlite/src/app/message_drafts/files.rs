@@ -413,17 +413,13 @@ impl SqliteAppStorage {
     pub fn message_draft_attachment_files(&self, group: &str) -> StorageResult<Vec<FileId>> {
         let conn = self.lock()?;
         let group = crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, group)?;
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT file_id FROM message_draft_attachments
+        let files = crate::app::query_rows(
+            &conn,
+            "SELECT file_id FROM message_draft_attachments
                  WHERE group_id_hex = ?1 AND file_id IS NOT NULL",
-            )
-            .storage()?;
-        let files = statement
-            .query_map([&group], |row| row.get::<_, Vec<u8>>(0))
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
+            [&group],
+            |row| row.get::<_, Vec<u8>>(0),
+        )?;
         files.into_iter().map(file_id).collect()
     }
 }

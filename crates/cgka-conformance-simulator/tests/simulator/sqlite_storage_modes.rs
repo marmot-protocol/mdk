@@ -21,7 +21,7 @@ fn pad32(name: &[u8]) -> Vec<u8> {
 async fn encrypted_file_restart_closes_reopens_and_hydrates_group_state() {
     let dir = tempfile::tempdir().expect("storage directory");
     let path = dir.path().join("alice.sqlite3");
-    let key = SqlCipherKey::new("conformance explicit file key").expect("SQLCipher key");
+    let key = SqlCipherKey::raw([0x62; 32]);
     let bus = TransportBus::ordered();
     let mut alice = ClientBuilder::new(pad32(b"alice"))
         .file_backed_storage(&path, key, SqliteStorageOptions::default())
@@ -57,8 +57,7 @@ async fn encrypted_file_restart_closes_reopens_and_hydrates_group_state() {
     );
 
     let inspection = rusqlite::Connection::open(&path).expect("open inspection connection");
-    let inspection_key =
-        SqlCipherKey::new("conformance explicit file key").expect("inspection SQLCipher key");
+    let inspection_key = SqlCipherKey::raw([0x62; 32]);
     open_hardened_sqlcipher(
         &inspection,
         &inspection_key,
@@ -133,13 +132,13 @@ async fn encrypted_file_harness_write_retries_a_busy_writer() {
         busy_timeout_ms: 50,
         ..SqliteStorageOptions::default()
     };
-    let key = SqlCipherKey::new("conformance busy key").expect("SQLCipher key");
+    let key = SqlCipherKey::raw([0x63; 32]);
     let bus = TransportBus::ordered();
     let mut alice = ClientBuilder::new(pad32(b"alice-busy"))
         .file_backed_storage(&path, key, options.clone())
         .attach(&bus);
 
-    let peer_key = SqlCipherKey::new("conformance busy key").expect("peer SQLCipher key");
+    let peer_key = SqlCipherKey::raw([0x63; 32]);
     let peer = SqliteAccountStorage::open_encrypted_with_options(&path, &peer_key, options)
         .expect("peer storage opens");
     let (ready_tx, ready_rx) = mpsc::channel();

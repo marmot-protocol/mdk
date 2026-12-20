@@ -19,7 +19,7 @@ use crate::catalog::{
     PromoteTarget, PublishTarget, ReadyOutcome, StageTarget,
 };
 use crate::format::MediaFileWriter;
-use crate::store::{MediaStore, PromoteOutcome, PublishOutcome, StageOutcome};
+use crate::store::{InFlight, MediaStore, PromoteOutcome, PublishOutcome, StageOutcome};
 
 /// One fresh catalog with a store root, as an implementation provides it.
 pub trait Harness {
@@ -105,6 +105,23 @@ fn published<H: Harness>(
         PublishOutcome::Published(id) => id,
         other => panic!("expected a new file, got {other:?}"),
     }
+}
+
+fn write_pending<'a, C: MediaCatalog>(
+    store: &'a MediaStore<C>,
+    content: &[u8],
+) -> (FileId, InFlight<'a>) {
+    let digest = digest(content);
+    let len = content.len() as u64;
+    let (id, key, in_flight) = store
+        .insert_pending(Category::Retained, len, &digest, NOW)
+        .unwrap();
+    store
+        .write_body(&id, &key, &mut Cursor::new(content), len, &digest, &|| {
+            false
+        })
+        .unwrap();
+    (id, in_flight)
 }
 
 fn read_all<C: MediaCatalog>(store: &MediaStore<C>, id: &FileId) -> Option<Vec<u8>> {
@@ -255,24 +272,7 @@ pub fn crash_before_the_ready_commit_drops_the_complete_file<H: Harness>(mut har
     let content = body(70_000, 3);
     let id = {
         let store = store(&harness);
-        let (id, key, in_flight) = store
-            .insert_pending(
-                Category::Retained,
-                content.len() as u64,
-                &digest(&content),
-                NOW,
-            )
-            .unwrap();
-        store
-            .write_body(
-                &id,
-                &key,
-                &mut Cursor::new(&content),
-                content.len() as u64,
-                &digest(&content),
-                &|| false,
-            )
-            .unwrap();
+        let (id, in_flight) = write_pending(&store, &content);
         std::mem::forget(in_flight);
         id
     };
@@ -330,24 +330,7 @@ pub fn reuse_skips_a_twin_whose_file_is_gone<H: Harness>(harness: H) {
 pub fn ready_commit_keeps_its_file_when_the_twin_is_gone<H: Harness>(harness: H) {
     let store = store(&harness);
     let content = body(4_000, 6);
-    let (own, key, _in_flight) = store
-        .insert_pending(
-            Category::Retained,
-            content.len() as u64,
-            &digest(&content),
-            NOW,
-        )
-        .unwrap();
-    store
-        .write_body(
-            &own,
-            &key,
-            &mut Cursor::new(&content),
-            content.len() as u64,
-            &digest(&content),
-            &|| false,
-        )
-        .unwrap();
+    let (own, _in_flight) = write_pending(&store, &content);
     let twin = published(&harness, &store, 0, &content);
     std::fs::remove_file(store.path(&twin)).unwrap();
     let outcome = harness
@@ -374,24 +357,7 @@ pub fn a_failed_presence_check_leaves_the_twin_untouched<H: Harness>(harness: H)
             .commit_existing(Category::Retained, &digest(&content), &failing)
             .is_err()
     );
-    let (own, key, _in_flight) = store
-        .insert_pending(
-            Category::Retained,
-            content.len() as u64,
-            &digest(&content),
-            NOW,
-        )
-        .unwrap();
-    store
-        .write_body(
-            &own,
-            &key,
-            &mut Cursor::new(&content),
-            content.len() as u64,
-            &digest(&content),
-            &|| false,
-        )
-        .unwrap();
+    let (own, _in_flight) = write_pending(&store, &content);
     assert!(
         harness
             .target(1)
@@ -403,18 +369,22 @@ pub fn a_failed_presence_check_leaves_the_twin_untouched<H: Harness>(harness: H)
     assert_eq!(read_all(&store, &twin).unwrap(), content);
 }
 
+fn truncate(path: PathBuf, len: u64) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_len(len)
+        .unwrap();
+}
+
 /// A twin whose file is on disk but torn (shorter than its row implies) is
 /// not reused: it is marked lost and the body in hand is stored.
 pub fn a_torn_twin_is_lost_and_the_new_body_kept<H: Harness>(harness: H) {
     let store = store(&harness);
     let content = body(100_000, 10);
     let torn = published(&harness, &store, 0, &content);
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(store.path(&torn))
-        .unwrap();
-    file.set_len(1_000).unwrap();
-    drop(file);
+    truncate(store.path(&torn), 1_000);
     assert_eq!(
         harness
             .target(1)
@@ -512,6 +482,16 @@ pub fn the_sweep_leaves_live_publishes_alone<H: Harness>(harness: H) {
     assert_eq!(sweep_all(&store), (1, 0, 0));
 }
 
+#[track_caller]
+fn append<C: MediaCatalog>(
+    store: &MediaStore<C>,
+    target: &dyn CheckpointTarget,
+    offset: u64,
+    bytes: &[u8],
+) {
+    assert!(store.checkpoint_append(target, offset, bytes).unwrap());
+}
+
 /// The wire file and recorded length of `slot`'s checkpoint.
 fn checkpoint_wire<H: Harness>(harness: &H, slot: u32) -> Option<(FileId, u64)> {
     harness.checkpoint(slot).current().unwrap()
@@ -542,8 +522,8 @@ fn wire_len<C: MediaCatalog>(store: &MediaStore<C>, id: &FileId) -> Option<u64> 
 pub fn checkpoints_append_restore_and_clear<H: Harness>(harness: H) {
     let store = store(&harness);
     let target = harness.checkpoint(0);
-    assert!(store.checkpoint_append(target.as_ref(), 0, b"abc").unwrap());
-    assert!(store.checkpoint_append(target.as_ref(), 3, b"def").unwrap());
+    append(&store, target.as_ref(), 0, b"abc");
+    append(&store, target.as_ref(), 3, b"def");
     let (id, received) = checkpoint_wire(&harness, 0).unwrap();
     assert_eq!(received, 6);
     assert!(
@@ -563,7 +543,7 @@ pub fn checkpoints_append_restore_and_clear<H: Harness>(harness: H) {
 pub fn a_new_checkpoint_replaces_the_old_file<H: Harness>(harness: H) {
     let store = store(&harness);
     let target = harness.checkpoint(0);
-    assert!(store.checkpoint_append(target.as_ref(), 0, b"old").unwrap());
+    append(&store, target.as_ref(), 0, b"old");
     let (old, _) = checkpoint_wire(&harness, 0).unwrap();
     assert!(
         store
@@ -582,7 +562,7 @@ pub fn a_new_checkpoint_replaces_the_old_file<H: Harness>(harness: H) {
 pub fn a_fenced_attempt_cannot_change_the_checkpoint<H: Harness>(harness: H) {
     let store = store(&harness);
     let stale = harness.checkpoint(0);
-    assert!(store.checkpoint_append(stale.as_ref(), 0, b"abc").unwrap());
+    append(&store, stale.as_ref(), 0, b"abc");
     let (id, _) = checkpoint_wire(&harness, 0).unwrap();
     harness.supersede_checkpoint(0);
     assert!(!store.checkpoint_append(stale.as_ref(), 3, b"old").unwrap());
@@ -592,12 +572,17 @@ pub fn a_fenced_attempt_cannot_change_the_checkpoint<H: Harness>(harness: H) {
     assert_eq!(wire_len(&store, &id), Some(3));
     let current = harness.checkpoint(0);
     assert_eq!(restored(&store, current.as_ref()).unwrap(), b"abc");
-    assert!(
-        store
-            .checkpoint_append(current.as_ref(), 3, b"new")
-            .unwrap()
-    );
+    append(&store, current.as_ref(), 3, b"new");
     assert_eq!(restored(&store, current.as_ref()).unwrap(), b"abcnew");
+}
+
+fn append_unrecorded(path: PathBuf) {
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(b"-unrecorded")
+        .unwrap();
 }
 
 /// A crash after an append synced but before its record leaves bytes the row
@@ -605,19 +590,10 @@ pub fn a_fenced_attempt_cannot_change_the_checkpoint<H: Harness>(harness: H) {
 pub fn a_crash_between_append_and_record_is_cut_off<H: Harness>(harness: H) {
     let store = store(&harness);
     let target = harness.checkpoint(0);
-    assert!(
-        store
-            .checkpoint_append(target.as_ref(), 0, b"recorded")
-            .unwrap()
-    );
+    append(&store, target.as_ref(), 0, b"recorded");
     let (id, _) = checkpoint_wire(&harness, 0).unwrap();
     let unrecorded_tail = || {
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(store.wire_path(&id))
-            .unwrap()
-            .write_all(b"-unrecorded")
-            .unwrap();
+        append_unrecorded(store.wire_path(&id));
     };
     unrecorded_tail();
     assert_eq!(sweep_all(&store), (0, 0, 0));
@@ -632,28 +608,15 @@ pub fn a_crash_between_append_and_record_is_cut_off<H: Harness>(harness: H) {
 pub fn a_missing_or_short_wire_file_discards_the_checkpoint<H: Harness>(harness: H) {
     let store = store(&harness);
     let target = harness.checkpoint(0);
-    assert!(
-        store
-            .checkpoint_append(target.as_ref(), 0, b"abcdef")
-            .unwrap()
-    );
+    append(&store, target.as_ref(), 0, b"abcdef");
     let (id, _) = checkpoint_wire(&harness, 0).unwrap();
     std::fs::remove_file(store.wire_path(&id)).unwrap();
     assert_eq!(restored(&store, target.as_ref()), None);
     assert_eq!(checkpoint_wire(&harness, 0), None);
 
-    assert!(
-        store
-            .checkpoint_append(target.as_ref(), 0, b"abcdef")
-            .unwrap()
-    );
+    append(&store, target.as_ref(), 0, b"abcdef");
     let (id, _) = checkpoint_wire(&harness, 0).unwrap();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(store.wire_path(&id))
-        .unwrap()
-        .set_len(2)
-        .unwrap();
+    truncate(store.wire_path(&id), 2);
     assert_eq!(restored(&store, target.as_ref()), None);
     assert_eq!(checkpoint_wire(&harness, 0), None);
     assert_eq!(wire_len(&store, &id), None);
@@ -664,11 +627,7 @@ pub fn a_missing_or_short_wire_file_discards_the_checkpoint<H: Harness>(harness:
 pub fn wire_checkpoints_live_exactly_as_long_as_their_rows<H: Harness>(harness: H) {
     let store = store(&harness);
     let target = harness.checkpoint(0);
-    assert!(
-        store
-            .checkpoint_append(target.as_ref(), 0, b"recorded")
-            .unwrap()
-    );
+    append(&store, target.as_ref(), 0, b"recorded");
     let (id, _) = checkpoint_wire(&harness, 0).unwrap();
     let stray = FileId([0x7a; 16]);
     let stray_path = store.wire_path(&stray);
@@ -690,7 +649,6 @@ pub fn wire_checkpoints_live_exactly_as_long_as_their_rows<H: Harness>(harness: 
 /// attempt or a missing row gets no reader, a short file is discarded, and
 /// reads stop at close.
 pub fn a_checkpoint_reader_reads_the_recorded_bytes_and_outlives_its_row<H: Harness>(harness: H) {
-    use std::io::Read;
     let store = store(&harness);
     assert!(
         store
@@ -699,18 +657,9 @@ pub fn a_checkpoint_reader_reads_the_recorded_bytes_and_outlives_its_row<H: Harn
             .is_none()
     );
     let target = harness.checkpoint(0);
-    assert!(
-        store
-            .checkpoint_append(target.as_ref(), 0, b"recorded")
-            .unwrap()
-    );
+    append(&store, target.as_ref(), 0, b"recorded");
     let (id, _) = checkpoint_wire(&harness, 0).unwrap();
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(store.wire_path(&id))
-        .unwrap()
-        .write_all(b"-unrecorded")
-        .unwrap();
+    append_unrecorded(store.wire_path(&id));
     let mut reader = store.checkpoint_reader(target.as_ref()).unwrap().unwrap();
     assert_eq!(reader.len(), 8);
     let mut bytes = Vec::new();
@@ -735,7 +684,7 @@ pub fn a_checkpoint_reader_reads_the_recorded_bytes_and_outlives_its_row<H: Harn
 
     // While the row remains, finishing keeps the file for its attempt.
     let kept = harness.checkpoint(3);
-    assert!(store.checkpoint_append(kept.as_ref(), 0, b"kept").unwrap());
+    append(&store, kept.as_ref(), 0, b"kept");
     let (kept_id, _) = checkpoint_wire(&harness, 3).unwrap();
     let reader = store.checkpoint_reader(kept.as_ref()).unwrap().unwrap();
     reader.finish().unwrap();
@@ -743,35 +692,33 @@ pub fn a_checkpoint_reader_reads_the_recorded_bytes_and_outlives_its_row<H: Harn
 
     // A fenced attempt gets no reader; a short file is discarded.
     let stale = harness.checkpoint(1);
-    assert!(
-        store
-            .checkpoint_append(stale.as_ref(), 0, b"abcdef")
-            .unwrap()
-    );
+    append(&store, stale.as_ref(), 0, b"abcdef");
     harness.supersede_checkpoint(1);
     assert!(store.checkpoint_reader(stale.as_ref()).unwrap().is_none());
     let current = harness.checkpoint(1);
     let (id, _) = checkpoint_wire(&harness, 1).unwrap();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(store.wire_path(&id))
-        .unwrap()
-        .set_len(2)
-        .unwrap();
+    truncate(store.wire_path(&id), 2);
     assert!(store.checkpoint_reader(current.as_ref()).unwrap().is_none());
     assert_eq!(checkpoint_wire(&harness, 1), None);
 
     // Reads stop once the store closes.
     let target = harness.checkpoint(2);
-    assert!(
-        store
-            .checkpoint_append(target.as_ref(), 0, b"closing")
-            .unwrap()
-    );
+    append(&store, target.as_ref(), 0, b"closing");
     let mut reader = store.checkpoint_reader(target.as_ref()).unwrap().unwrap();
     store.close();
     let mut byte = [0; 1];
     assert!(reader.read(&mut byte).is_err());
+}
+
+fn promote<H: Harness>(
+    harness: &H,
+    store: &MediaStore<H::Catalog>,
+    slot: u32,
+    id: FileId,
+) -> PromoteOutcome {
+    store
+        .promote(harness.promote_target(slot).as_ref(), id)
+        .unwrap()
 }
 
 fn staged<H: Harness>(
@@ -825,12 +772,7 @@ pub fn staged_files_survive_restarts_until_promoted<H: Harness>(mut harness: H) 
     assert_eq!(store.file_state(&id).unwrap(), Some(FileState::Staged));
     assert_eq!(files_on_disk(&harness), 1);
 
-    assert_eq!(
-        store
-            .promote(harness.promote_target(0).as_ref(), id)
-            .unwrap(),
-        PromoteOutcome::Ready
-    );
+    assert_eq!(promote(&harness, &store, 0, id), PromoteOutcome::Ready);
     assert_eq!(store.file_state(&id).unwrap(), Some(FileState::Ready));
     assert_eq!(read_all(&store, &id).unwrap(), content);
     assert!(store.open_staged_reader(&id).unwrap().is_none());
@@ -919,9 +861,7 @@ pub fn promotion_attaches_a_present_twin_instead<H: Harness>(harness: H) {
     let twin = published(&harness, &store, 1, &content);
     let id = staged(&harness, &store, 0, &content);
     assert_eq!(
-        store
-            .promote(harness.promote_target(0).as_ref(), id)
-            .unwrap(),
+        promote(&harness, &store, 0, id),
         PromoteOutcome::Existing(twin)
     );
     assert_eq!(store.file_state(&id).unwrap(), None);
@@ -937,12 +877,7 @@ pub fn promotion_skips_a_twin_whose_file_is_gone<H: Harness>(harness: H) {
     let twin = published(&harness, &store, 1, &content);
     std::fs::remove_file(store.path(&twin)).unwrap();
     let id = staged(&harness, &store, 0, &content);
-    assert_eq!(
-        store
-            .promote(harness.promote_target(0).as_ref(), id)
-            .unwrap(),
-        PromoteOutcome::Ready
-    );
+    assert_eq!(promote(&harness, &store, 0, id), PromoteOutcome::Ready);
     assert_eq!(store.file_state(&twin).unwrap(), Some(FileState::Lost));
     assert_eq!(read_all(&store, &id).unwrap(), content);
 }
@@ -956,9 +891,7 @@ pub fn a_missing_staged_file_is_lost_and_never_promoted<H: Harness>(harness: H) 
     assert!(store.open_staged_reader(&read).unwrap().is_none());
     assert_eq!(store.file_state(&read).unwrap(), Some(FileState::Lost));
     assert_eq!(
-        store
-            .promote(harness.promote_target(0).as_ref(), read)
-            .unwrap(),
+        promote(&harness, &store, 0, read),
         PromoteOutcome::Superseded
     );
 
@@ -972,23 +905,14 @@ pub fn a_missing_staged_file_is_lost_and_never_promoted<H: Harness>(harness: H) 
     let promoted = staged(&harness, &store, 4, &body(20_000, 20));
     std::fs::remove_file(store.path(&promoted)).unwrap();
     assert_eq!(
-        store
-            .promote(harness.promote_target(4).as_ref(), promoted)
-            .unwrap(),
+        promote(&harness, &store, 4, promoted),
         PromoteOutcome::Superseded
     );
     assert_eq!(store.file_state(&promoted).unwrap(), Some(FileState::Lost));
     let short = staged(&harness, &store, 6, &body(20_000, 21));
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(store.path(&short))
-        .unwrap()
-        .set_len(100)
-        .unwrap();
+    truncate(store.path(&short), 100);
     assert_eq!(
-        store
-            .promote(harness.promote_target(6).as_ref(), short)
-            .unwrap(),
+        promote(&harness, &store, 6, short),
         PromoteOutcome::Superseded
     );
     assert_eq!(store.file_state(&short).unwrap(), Some(FileState::Lost));

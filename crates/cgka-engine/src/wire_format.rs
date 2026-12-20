@@ -19,7 +19,7 @@
 //!   Architecturally fine if the outer transport wrap is the trust boundary.
 //! - **B.** Patch OpenMLS upstream to allow mixed outgoing. Narrow change.
 //! - **C.** Replace MIP-03 SelfRemove with a Marmot-custom proposal type
-//!   whose wire-format constraints we control. See `custom_extensions.md`.
+//!   whose wire-format constraints we control. See `docs/marmot-architecture/overview/custom-extensions.md`.
 //!
 //! **Trigger to revisit:** first external consumer asking for pure-ciphertext
 //! MLS, OR OpenMLS shipping mixed-outgoing support.
@@ -58,7 +58,7 @@ pub const DEFAULT_MAXIMUM_FORWARD_DISTANCE: u32 = 1_000;
 
 /// Grep marker: every release checklist item that audits "are we still
 /// shipping pure-plaintext MLS?" should find this. Do NOT remove without
-/// also revisiting `docs/marmot-architecture/further-context/custom_extensions.md`.
+/// also revisiting `docs/marmot-architecture/overview/custom-extensions.md`.
 pub const WIRE_FORMAT_POLICY_REVIEW_REQUIRED: &str =
     "PURE_PLAINTEXT - see cgka-engine/src/wire_format.rs";
 
@@ -134,9 +134,7 @@ fn framed_content_signature_len(ciphersuite: u16) -> usize {
     const LARGEST: usize = 4_627;
     match Ciphersuite::try_from(ciphersuite).map(|suite| suite.signature_algorithm()) {
         Ok(SignatureScheme::ED25519) => 64,
-        #[cfg(feature = "pq-ciphersuites-experimental")]
         Ok(SignatureScheme::MLDSA44) => 2_420,
-        #[cfg(feature = "pq-ciphersuites-experimental")]
         Ok(SignatureScheme::MLDSA65) => 3_309,
         _ => LARGEST,
     }
@@ -161,7 +159,6 @@ mod tests {
         assert_eq!(default_join_config().padding_size(), 0);
         let suites = [
             DEFAULT_CIPHERSUITE,
-            #[cfg(feature = "pq-ciphersuites-experimental")]
             openmls::prelude::Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44,
         ];
         let crypto = crate::provider::new_crypto();

@@ -7,7 +7,7 @@ use cgka_traits::group_recovery::{
     AuthenticatedGroupRecovery, GroupMemberRecovery, GroupRecoveryBody, GroupRecoveryMessage,
     GroupRecoverySource,
 };
-use cgka_traits::storage::{GroupStorage, MessageStorage, OutboundFanoutStorage, StorageProvider};
+use cgka_traits::storage::{GroupStorage, OutboundFanoutStorage, StorageProvider};
 use storage_sqlite::{
     GroupRecoveryPhase as Phase, GroupRecoveryRecord as Record, GroupRecoveryRole as Role,
 };
@@ -75,6 +75,31 @@ where
     R: TransportRoutingPolicy,
     K: KeyPackagePublisher,
 {
+    fn recovery_records(&self) -> SessionResult<Vec<Record>> {
+        Ok(self.session.storage.list_group_recoveries()?)
+    }
+
+    fn store_recovery(&self, record: &Record) -> SessionResult<()> {
+        Ok(self.session.storage.put_group_recovery(record)?)
+    }
+
+    fn delete_recovery(&self, record: &Record) -> SessionResult<()> {
+        Ok(self.session.storage.delete_group_recovery(
+            &record.group_id,
+            record.role,
+            &record.request_id,
+        )?)
+    }
+
+    fn store_recovery_batch(&self, records: &[Record]) -> SessionResult<()> {
+        self.session.storage.with_transaction(|storage| {
+            for record in records {
+                storage.put_group_recovery(record)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Read durable automatic rejoin progress without scheduling network work.
     pub fn group_rejoin_status(&self, group_id: &GroupId) -> AccountResult<GroupRejoinStatus> {
         let group = self.session.group_record(group_id)?;
@@ -82,10 +107,7 @@ where
             return Ok(GroupRejoinStatus::Inactive);
         }
         let record = self
-            .session
-            .storage
-            .list_group_recoveries()
-            .map_err(SessionError::from)?
+            .recovery_records()?
             .into_iter()
             .find(|record| record.role == Role::Recipient && &record.group_id == group_id);
         Ok(match record {
@@ -106,11 +128,7 @@ where
             return Ok(GroupRejoinStatus::Inactive);
         }
         let now = self.wall_clock.now().0;
-        let old = self
-            .session
-            .storage
-            .list_group_recoveries()
-            .map_err(SessionError::from)?;
+        let old = self.recovery_records()?;
         let live = old.iter().find(|record| {
             record.role == Role::Recipient
                 && &record.group_id == group_id
@@ -201,11 +219,7 @@ where
         }
         let now = self.wall_clock.now().0;
         let challenge_hold_until = self.recipient_challenge_hold_until(held, Timestamp(now))?;
-        let records = self
-            .session
-            .storage
-            .list_group_recoveries()
-            .map_err(SessionError::from)?;
+        let records = self.recovery_records()?;
         let mut next = None::<u64>;
         let mut coordinating = false;
         let mut recipient_count = 0usize;
@@ -411,11 +425,7 @@ where
             return Ok(Vec::new());
         }
         let now = self.wall_clock.now().0;
-        let mut records = self
-            .session
-            .storage
-            .list_group_recoveries()
-            .map_err(SessionError::from)?;
+        let mut records = self.recovery_records()?;
         // Quarantine retains publication debt, but grants no scheduling authority.
         records.retain(|record| {
             record.role != Role::Coordinator || !self.recovery_group_quarantined(&record.group_id)
@@ -464,14 +474,9 @@ where
             if fanout.is_some_and(|fanout| fanout.mls_state() == FanoutMlsState::RolledBack) {
                 continue;
             }
-            let message = match self.session.storage.get_message(commit_id) {
-                Ok(message) => message,
-                Err(StorageError::NotFound) => continue,
-                Err(error) => return Err(SessionError::from(error).into()),
-            };
             if matches!(
-                message.state,
-                MessageState::ConvergenceDeferred | MessageState::EpochInvalidated
+                self.session.stored_message_state(commit_id)?,
+                None | Some(MessageState::ConvergenceDeferred | MessageState::EpochInvalidated)
             ) {
                 continue;
             }
@@ -508,10 +513,7 @@ where
                 record.commit_id = Some(commit_id.clone());
                 record.phase = Phase::Publishing;
                 record.retry_at = now;
-                self.session
-                    .storage
-                    .put_group_recovery(record)
-                    .map_err(SessionError::from)?;
+                self.store_recovery(record)?;
             }
         }
         let challenge_held = records
@@ -525,10 +527,7 @@ where
                 }
                 let state = self.recipient_recovery_state(&record.group_id)?;
                 if state.is_none() {
-                    self.session
-                        .storage
-                        .delete_group_recovery(&record.group_id, record.role, &record.request_id)
-                        .map_err(SessionError::from)?;
+                    self.delete_recovery(record)?;
                 } else if let Some(state) = state {
                     let evidence = recipient_recovery_fresh_evidence(record, &state);
                     let defer_held_challenge = record.phase == Phase::Challenge && challenge_held;
@@ -568,32 +567,19 @@ where
                     {
                         let mut parked = record.clone();
                         parked.phase = Phase::Parked;
-                        self.session
-                            .storage
-                            .put_group_recovery(&parked)
-                            .map_err(SessionError::from)?;
+                        self.store_recovery(&parked)?;
                     }
                 }
             } else if is_prunable_coordinator_record(record, now, false) {
-                self.session
-                    .storage
-                    .delete_group_recovery(&record.group_id, record.role, &record.request_id)
-                    .map_err(SessionError::from)?;
+                self.delete_recovery(record)?;
             } else if record.phase == Phase::Complete && self.recovery_commit_withdrawn(record)? {
                 let mut retry = record.clone();
                 retry.phase = Phase::Publishing;
                 retry.retry_at = now;
-                self.session
-                    .storage
-                    .put_group_recovery(&retry)
-                    .map_err(SessionError::from)?;
+                self.store_recovery(&retry)?;
             }
         }
-        records = self
-            .session
-            .storage
-            .list_group_recoveries()
-            .map_err(SessionError::from)?;
+        records = self.recovery_records()?;
         let recipient_count = records
             .iter()
             .filter(|record| record.role == Role::Recipient)
@@ -610,10 +596,7 @@ where
                     continue;
                 }
                 if let Some(record) = self.new_recipient_recovery(&group_id, None, now)? {
-                    self.session
-                        .storage
-                        .put_group_recovery(&record)
-                        .map_err(SessionError::from)?;
+                    self.store_recovery(&record)?;
                     records.push(record);
                     // Start one new recipient per turn; existing jobs retain priority.
                     break;
@@ -682,15 +665,7 @@ where
                 break;
             }
         }
-        self.session
-            .storage
-            .with_transaction(|storage| {
-                for record in &selected {
-                    storage.put_group_recovery(record)?;
-                }
-                Ok::<_, StorageError>(())
-            })
-            .map_err(SessionError::from)?;
+        self.store_recovery_batch(&selected)?;
         self.recovery_turn = selected;
         Ok(peers)
     }
@@ -747,10 +722,7 @@ where
             if record.role == Role::Recipient {
                 let state = self.recipient_recovery_state(&record.group_id)?;
                 if state.is_none() {
-                    self.session
-                        .storage
-                        .delete_group_recovery(&record.group_id, record.role, &record.request_id)
-                        .map_err(SessionError::from)?;
+                    self.delete_recovery(&record)?;
                     continue;
                 }
                 if state.is_some_and(|state| Some(state.token) != record.local_state_token) {
@@ -818,10 +790,7 @@ where
                     }
                     record.phase = Phase::Grant;
                     record.outbound = None;
-                    self.session
-                        .storage
-                        .put_group_recovery(&record)
-                        .map_err(SessionError::from)?;
+                    self.store_recovery(&record)?;
                 }
             } else if record.phase == Phase::Publishing {
                 if !self.recovery_commit_withdrawn(&record)? {
@@ -835,20 +804,14 @@ where
                     output.extend(resumed);
                 }
                 self.reconcile_recovery_commit(&mut record)?;
-                self.session
-                    .storage
-                    .put_group_recovery(&record)
-                    .map_err(SessionError::from)?;
+                self.store_recovery(&record)?;
                 if record.phase != Phase::Challenge {
                     continue;
                 }
             }
             if record.role == Role::Coordinator && record.phase == Phase::Challenge {
                 let ready = self.refresh_recovery_challenge(&mut record)?;
-                self.session
-                    .storage
-                    .put_group_recovery(&record)
-                    .map_err(SessionError::from)?;
+                self.store_recovery(&record)?;
                 if !ready {
                     continue;
                 }
@@ -1056,11 +1019,7 @@ where
             Err(error) => return Err(error.into()),
         };
         let leaf_index = source.leaf_index;
-        let retained = self
-            .session
-            .storage
-            .list_group_recoveries()
-            .map_err(SessionError::from)?;
+        let retained = self.recovery_records()?;
         if retained.iter().any(|record| {
             record.role == Role::Coordinator
                 && record.group_id == message.group_id
@@ -1183,10 +1142,7 @@ where
         record.outbound = None;
         record.retry_at = now;
         record.attempts = 0;
-        self.session
-            .storage
-            .put_group_recovery(&record)
-            .map_err(SessionError::from)?;
+        self.store_recovery(&record)?;
         Ok(true)
     }
 
@@ -1252,10 +1208,7 @@ where
         record.phase = Phase::Grant;
         record.retry_at = now;
         record.attempts = 0;
-        self.session
-            .storage
-            .put_group_recovery(&record)
-            .map_err(SessionError::from)?;
+        self.store_recovery(&record)?;
         Ok(true)
     }
 
@@ -1271,10 +1224,7 @@ where
                 .await
                 .map_err(EngineError::Peeler)?;
             record.outbound = Some(wrapped);
-            self.session
-                .storage
-                .put_group_recovery(record)
-                .map_err(SessionError::from)?;
+            self.store_recovery(record)?;
         }
         let message = record
             .outbound
@@ -1294,10 +1244,7 @@ where
             && record.phase == Phase::Grant
         {
             record.phase = Phase::AwaitWelcome;
-            self.session
-                .storage
-                .put_group_recovery(record)
-                .map_err(SessionError::from)?;
+            self.store_recovery(record)?;
         }
         Ok(())
     }
@@ -1308,11 +1255,7 @@ where
         output: &mut AccountDeviceEffects,
     ) -> AccountResult<()> {
         let now = self.wall_clock.now().0;
-        let retained = self
-            .session
-            .storage
-            .list_group_recoveries()
-            .map_err(SessionError::from)?;
+        let retained = self.recovery_records()?;
         // A batch admitted before any Commit reservation may include several
         // leaves of one account. Later arrivals cannot bypass that account's
         // cooldown, while every already-owned continuation remains resumable.
@@ -1381,10 +1324,7 @@ where
             Err(error) if recovery_expected_refusal(error.as_engine_error()) => {
                 for record in &mut records {
                     self.refresh_recovery_challenge(record)?;
-                    self.session
-                        .storage
-                        .put_group_recovery(record)
-                        .map_err(SessionError::from)?;
+                    self.store_recovery(record)?;
                 }
                 return Ok(());
             }
@@ -1403,25 +1343,16 @@ where
             record.commit_id = Some(commit_id.clone());
             record.phase = Phase::Publishing;
         }
-        let saved = self.session.storage.with_transaction(|storage| {
-            for record in &records {
-                storage.put_group_recovery(record)?;
-            }
-            Ok::<_, StorageError>(())
-        });
-        if let Err(error) = saved {
+        if let Err(error) = self.store_recovery_batch(&records) {
             // No transport call has occurred. Roll back the staged MLS change.
             let rollback = self.session.publish_failed(pending).await?;
             output.extend(self.publish_session_effects(rollback).await?);
-            return Err(SessionError::from(error).into());
+            return Err(error.into());
         }
         output.extend(self.publish_session_effects(effects).await?);
         for record in &mut records {
             self.reconcile_recovery_commit(record)?;
-            self.session
-                .storage
-                .put_group_recovery(record)
-                .map_err(SessionError::from)?;
+            self.store_recovery(record)?;
         }
         Ok(())
     }
@@ -1430,14 +1361,7 @@ where
         let Some(commit_id) = &record.commit_id else {
             return Ok(false);
         };
-        match self.session.storage.get_message(commit_id) {
-            Ok(message) => Ok(matches!(
-                message.state,
-                MessageState::ConvergenceDeferred | MessageState::EpochInvalidated
-            )),
-            Err(StorageError::NotFound) => Ok(false),
-            Err(error) => Err(SessionError::from(error).into()),
-        }
+        self.commit_withdrawn(commit_id)
     }
 
     fn reconcile_recovery_commit(&mut self, record: &mut Record) -> AccountResult<()> {
@@ -1463,15 +1387,11 @@ where
             }
             _ => {}
         }
-        match self.session.storage.get_message(commit_id) {
-            Ok(message) if message.state == MessageState::Processed => {
-                record.phase = Phase::Complete;
-                Ok(())
-            }
-            Ok(_) | Err(StorageError::NotFound) => {
-                self.refresh_recovery_challenge(record).map(|_| ())
-            }
-            Err(error) => Err(SessionError::from(error).into()),
+        if self.session.stored_message_state(commit_id)? == Some(MessageState::Processed) {
+            record.phase = Phase::Complete;
+            Ok(())
+        } else {
+            self.refresh_recovery_challenge(record).map(|_| ())
         }
     }
 

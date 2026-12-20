@@ -36,6 +36,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_column, query_value};
     use crate::base::migrations::{MIGRATIONS, run};
     use rusqlite::Connection;
 
@@ -56,23 +57,15 @@ mod tests {
         )
         .unwrap();
         run(&mut conn, &MIGRATIONS[..=before]).unwrap();
-        let revisions: Vec<Option<i64>> = conn
-            .prepare(
-                "SELECT import_revision FROM account_delivery_loss_evidence ORDER BY marker_token",
-            )
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let revisions: Vec<Option<i64>> = query_column(
+            &conn,
+            "SELECT import_revision FROM account_delivery_loss_evidence ORDER BY marker_token",
+        );
         assert_eq!(revisions, vec![None, Some(5)]);
-        let acknowledged: i64 = conn
-            .query_row(
-                "SELECT acknowledged_import_revision FROM account_recovery_state",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let acknowledged: i64 = query_value(
+            &conn,
+            "SELECT acknowledged_import_revision FROM account_recovery_state",
+        );
         assert_eq!(acknowledged, 5);
     }
 }

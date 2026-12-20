@@ -1,7 +1,6 @@
 //! Opt-in measurements of negative application-discovery scans on SQLCipher.
 use super::*;
-use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
-use cgka_traits::engine::{CgkaEngine, CreateGroupRequest};
+use cgka_traits::engine::CgkaEngine;
 use cgka_traits::storage::{GroupStorage, MessageStorage};
 
 thread_local! {
@@ -15,53 +14,13 @@ fn measure_negative_application_discovery_prefix() {
         let directory = tempfile::tempdir().unwrap();
         let storage = storage_sqlite::SqliteAccountStorage::open_encrypted(
             directory.path().join("account.sqlite"),
-            &storage_sqlite::SqlCipherKey::new("synthetic scan measurement").unwrap(),
+            &storage_sqlite::SqlCipherKey::raw([0x21; 32]),
         )
         .unwrap();
         let mut engine =
             crate::distributed_convergence::tests::test_engine_with_storage(storage.clone());
-        let (group, created) = engine
-            .create_group(CreateGroupRequest {
-                name: "scan measurement".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        if let SendResult::GroupCreated { pending, .. } = created {
-            engine.confirm_published(pending).unwrap();
-        }
-        let payload = MarmotAppEvent::new(
-            hex::encode(engine.self_id().as_slice()),
-            1_700_000_000,
-            MARMOT_APP_EVENT_KIND_CHAT,
-            vec![],
-            "late",
-        )
-        .encode()
-        .unwrap();
-        let SendResult::ApplicationMessage { mut msg, .. } = engine
-            .send(SendIntent::AppMessage {
-                expected_epoch: None,
-                only_to_members: None,
-                group_id: group.clone(),
-                payload,
-            })
-            .unwrap()
-        else {
-            panic!("application");
-        };
-        msg.id = MessageId::new(vec![0xff; 32]);
-        let late = MessageRecord {
-            id: msg.id.clone(),
-            group_id: group.clone(),
-            epoch: engine.epoch(&group).unwrap(),
-            state: MessageState::Created,
-            payload: StoredMessagePayload::openmls_wire(msg).encode().unwrap(),
-            deferred_peel: None,
-        };
+        let group = create_replay_group(&mut engine, "scan measurement");
+        let late = application_row(&mut engine, &group, MessageId::new(vec![0xff; 32]), "late");
         let SendResult::GroupEvolution {
             msg: commit,
             pending,
