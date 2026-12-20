@@ -828,4 +828,179 @@ mod ratchet_tree_delivery_tests {
             "group must return to Stable after maintenance rollback"
         );
     }
+
+    #[tokio::test]
+    async fn failed_retirement_transaction_recovers_without_extra_ratchet_tree_upload() {
+        const TAG: &str = "retire-tx-fail";
+        let mut f = RtdFixture::setup(TAG, UploadBehavior::Fail).await;
+
+        // Bob's SelfUpdate opens a settlement window on Alice.
+        f.bob
+            .send(SendIntent::SelfUpdate {
+                group_id: f.group_id.clone(),
+            })
+            .await
+            .unwrap();
+        let update = f
+            .bob_adapter
+            .publishes()
+            .into_iter()
+            .last()
+            .expect("Bob SelfUpdate")
+            .message;
+        deliver_group_msg(&mut f.alice, &f.group_id, update).await;
+
+        // Queue Carol's Invite and then queue an AppMessage behind it.
+        let endpoints = f.alice.ratchet_tree_upload_endpoints(Some(&f.group_id));
+        let prepared = f
+            .alice
+            .confirm_host_change_without_publish_with_ratchet_tree_mode_and_audit_context(
+                SendIntent::Invite {
+                    group_id: f.group_id.clone(),
+                    key_packages: vec![f.carol_kp.clone()],
+                    initial_admins: vec![],
+                },
+                OutboundRatchetTreeMode::ExternalReference,
+                &endpoints,
+                marmot_forensics::AuditEventContext::default(),
+            )
+            .await
+            .unwrap();
+        let PreparedSessionSend::Queued(session_effects) = prepared else {
+            panic!("expected queued Invite");
+        };
+        f.alice
+            .publish_prepared_session_effects_with_audit_context(
+                session_effects,
+                marmot_forensics::AuditEventContext::default(),
+            )
+            .await
+            .unwrap();
+
+        let app_payload = app_payload_for(
+            &hex::encode(f.alice.session().self_id().as_slice()),
+            b"queued behind failing retirement",
+        );
+        f.alice
+            .send(SendIntent::AppMessage {
+                group_id: f.group_id.clone(),
+                payload: app_payload,
+                expected_epoch: None,
+                only_to_members: None,
+            })
+            .await
+            .unwrap();
+
+        // Settle convergence window and exhaust the first MAX - 1 upload attempts.
+        f.alice_clock.advance_ms(60_000);
+        let publishes_before = f.alice_adapter.publishes().len();
+        f.alice.advance_convergence(&f.group_id).await.unwrap();
+        assert_eq!(f.uploader.attempts(), 1);
+
+        let mut now_secs = RTD_START_SECS;
+        for expected_attempt in 2..QUEUED_RATCHET_TREE_UPLOAD_MAX_ATTEMPTS {
+            let delay_ms = f
+                .alice
+                .queued_ratchet_tree_upload_retry_delay_ms(&f.group_id)
+                .unwrap()
+                .expect("backoff delay must stay armed before final attempt");
+            now_secs = now_secs.saturating_add(delay_ms.div_ceil(1_000).saturating_add(1));
+            f.alice_wall.set(now_secs);
+            f.alice.advance_convergence(&f.group_id).await.unwrap();
+            assert_eq!(f.uploader.attempts(), expected_attempt as usize);
+        }
+
+        // Inject a one-shot storage failure on the retirement DELETE right
+        // before the final upload attempt hits the attempt cap.
+        let connection = rusqlite::Connection::open(f._dir.path().join("alice.db")).unwrap();
+        storage_sqlite::open_hardened_sqlcipher(
+            &connection,
+            &raw_test_key(TAG),
+            storage_sqlite::SqlCipherHardening::cipher_only(),
+        )
+        .unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER fail_intent_retirement BEFORE DELETE ON cgka_queued_outbound
+                 BEGIN SELECT RAISE(ABORT, 'injected intent retirement failure'); END;",
+            )
+            .unwrap();
+
+        let final_delay_ms = f
+            .alice
+            .queued_ratchet_tree_upload_retry_delay_ms(&f.group_id)
+            .unwrap()
+            .expect("backoff delay must stay armed before final attempt");
+        now_secs = now_secs.saturating_add(final_delay_ms.div_ceil(1_000).saturating_add(1));
+        f.alice_wall.set(now_secs);
+
+        let err = f
+            .alice
+            .advance_convergence(&f.group_id)
+            .await
+            .expect_err("injected trigger must fail the retirement transaction");
+        assert!(
+            matches!(
+                err,
+                AccountError::Session(SessionError::Engine(cgka_traits::EngineError::Storage(_)))
+            ),
+            "expected storage error from failed retirement transaction, got {err:?}"
+        );
+        assert_eq!(
+            f.uploader.attempts(),
+            QUEUED_RATCHET_TREE_UPLOAD_MAX_ATTEMPTS as usize
+        );
+        assert!(
+            f.alice.maintenance_due(&[]).unwrap().retry_while_owed,
+            "failed retirement must stay owed in sealing_commits for maintenance recovery"
+        );
+        assert!(
+            f.alice.has_queued_outbound_intents(&f.group_id).unwrap(),
+            "aborted retirement transaction leaves queued intents intact until recovery"
+        );
+
+        // Clear the transient storage fault and run dropped-seal recovery.
+        connection
+            .execute_batch("DROP TRIGGER fail_intent_retirement;")
+            .unwrap();
+        drop(connection);
+
+        let recovered = f.alice.run_due_maintenance().await.unwrap();
+        assert!(
+            recovered.events.iter().any(|event| matches!(
+                event,
+                GroupEvent::QueuedIntentRefused { reason, .. }
+                    if reason == "ratchet_tree_blob_upload_failed"
+            )),
+            "recovery must retire the queued Invite with ratchet_tree_blob_upload_failed"
+        );
+        assert_eq!(
+            f.uploader.attempts(),
+            QUEUED_RATCHET_TREE_UPLOAD_MAX_ATTEMPTS as usize,
+            "recovery must retire the exhausted Invite without performing another upload"
+        );
+        assert_eq!(
+            f.alice
+                .queued_ratchet_tree_upload_retry_delay_ms(&f.group_id)
+                .unwrap(),
+            None,
+            "backoff counter must clear once retirement succeeds"
+        );
+
+        // The queued AppMessage behind the retired Invite now drains cleanly
+        // with no additional Blossom upload attempts.
+        f.alice.advance_convergence(&f.group_id).await.unwrap();
+        assert!(
+            !f.alice.has_queued_outbound_intents(&f.group_id).unwrap(),
+            "queued AppMessage behind retired Invite must drain cleanly"
+        );
+        assert_eq!(
+            f.uploader.attempts(),
+            QUEUED_RATCHET_TREE_UPLOAD_MAX_ATTEMPTS as usize
+        );
+        assert!(
+            f.alice_adapter.publishes().len() > publishes_before,
+            "follow-up AppMessage must publish once the blocked Invite is retired"
+        );
+    }
 }

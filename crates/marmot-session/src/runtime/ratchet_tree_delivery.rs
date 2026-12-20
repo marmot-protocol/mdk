@@ -582,7 +582,7 @@ where
         Ok(earliest_delay)
     }
 
-    fn clear_queued_ratchet_tree_upload_backoff(&mut self, intent_id: &MessageId) {
+    pub(super) fn clear_queued_ratchet_tree_upload_backoff(&mut self, intent_id: &MessageId) {
         self.queued_ratchet_tree_upload_backoff.remove(intent_id);
     }
 
@@ -611,7 +611,17 @@ where
             .get(intent_id)
             .map_or(1, |entry| entry.attempts.saturating_add(1));
         if next_attempts >= QUEUED_RATCHET_TREE_UPLOAD_MAX_ATTEMPTS {
-            self.queued_ratchet_tree_upload_backoff.remove(intent_id);
+            // Keep the exhausted attempt count in place until retirement
+            // commits (cleared by `finish_unstaged_rollback`), with no future
+            // retry delay so dropped-seal recovery runs immediately.
+            self.queued_ratchet_tree_upload_backoff.insert(
+                intent_id.clone(),
+                QueuedRatchetTreeUploadBackoff {
+                    group_id: group_id.clone(),
+                    attempts: next_attempts,
+                    next_retry_at_ms: 0,
+                },
+            );
             return true;
         }
         let delay_ms = queued_ratchet_tree_upload_backoff_ms(next_attempts, intent_id);
@@ -733,12 +743,13 @@ where
         }
 
         if self.record_queued_ratchet_tree_upload_failure(group_id, intent_id) {
-            let rollback = self
-                .session
-                .publish_failed_ratchet_tree_upload_refused(ext_pending)
-                .await;
-            self.finish_unstaged_rollback(ext_pending, &rollback);
-            let effects = rollback?;
+            self.queued_seal_refusals.insert(
+                ext_pending,
+                QueuedSealRefusal::RatchetTreeUploadRefused {
+                    intent_id: intent_id.clone(),
+                },
+            );
+            let effects = self.rollback_sealing_commit(ext_pending).await?;
             self.note_ratchet_tree_custody_changed();
             output.pending.push(PendingResolution::RolledBack {
                 pending: ext_pending,
@@ -811,10 +822,9 @@ where
             && let Some(probed) = self.probed_reference_welcomes(&ext_welcomes, &blob, endpoints)
             && let Some(size_class) = self.welcome_oversized_for_relays(recipients, &probed).await
         {
-            self.clear_queued_ratchet_tree_upload_backoff(intent_id);
             self.queued_seal_refusals.insert(
                 ext_pending,
-                QueuedSealRefusal {
+                QueuedSealRefusal::TooLarge {
                     refusal: InviteRefusal::from(OversizedEvent {
                         artifact: OversizedArtifact::Welcome,
                         size_class,
@@ -823,6 +833,7 @@ where
                 },
             );
             let effects = self.rollback_sealing_commit(ext_pending).await?;
+            self.clear_queued_ratchet_tree_upload_backoff(intent_id);
             self.note_ratchet_tree_custody_changed();
             output.pending.push(PendingResolution::RolledBack {
                 pending: ext_pending,

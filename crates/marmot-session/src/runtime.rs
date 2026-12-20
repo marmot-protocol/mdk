@@ -434,9 +434,14 @@ struct CommitWelcomeSeals {
     audited: HashSet<cgka_traits::MessageId>,
 }
 
-struct QueuedSealRefusal {
-    refusal: InviteRefusal,
-    welcome_ids: Vec<cgka_traits::MessageId>,
+enum QueuedSealRefusal {
+    TooLarge {
+        refusal: InviteRefusal,
+        welcome_ids: Vec<cgka_traits::MessageId>,
+    },
+    RatchetTreeUploadRefused {
+        intent_id: cgka_traits::MessageId,
+    },
 }
 
 #[derive(Default)]
@@ -8598,7 +8603,7 @@ where
             self.note_sealing_commit(pending);
             self.queued_seal_refusals.insert(
                 pending,
-                QueuedSealRefusal {
+                QueuedSealRefusal::TooLarge {
                     refusal,
                     welcome_ids: welcomes.iter().map(|welcome| welcome.id.clone()).collect(),
                 },
@@ -9409,7 +9414,11 @@ where
         {
             self.forget_sealing_commit(pending);
             self.prepared_welcome_seals.remove(&pending);
-            self.queued_seal_refusals.remove(&pending);
+            if let Some(QueuedSealRefusal::RatchetTreeUploadRefused { intent_id }) =
+                self.queued_seal_refusals.remove(&pending)
+            {
+                self.clear_queued_ratchet_tree_upload_backoff(&intent_id);
+            }
         }
     }
 
@@ -9417,29 +9426,47 @@ where
         &mut self,
         pending: PendingStateRef,
     ) -> SessionResult<SessionEffects> {
-        let rollback = if let Some(refused) = self.queued_seal_refusals.get(&pending) {
-            let unretired = self.unretired_welcomes(refused.welcome_ids.iter().cloned());
-            let oversized = refused.refusal.oversized;
-            let rollback = refuse_too_large(
-                &mut self.session,
-                pending,
-                None,
-                oversized,
-                RollbackPass::Staging,
-            )
-            .await;
-            let retired = self.retired_welcomes(unretired);
-            if !retired.is_empty() {
-                let refused = self
-                    .queued_seal_refusals
-                    .remove(&pending)
-                    .expect("known refusal");
-                self.record_v5_welcomes_refused(&retired, &refused.refusal);
-                self.queued_seal_refusals.insert(pending, refused);
+        let rollback = match self.queued_seal_refusals.get(&pending) {
+            Some(QueuedSealRefusal::TooLarge {
+                refusal,
+                welcome_ids,
+            }) => {
+                let unretired = self.unretired_welcomes(welcome_ids.iter().cloned());
+                let oversized = refusal.oversized;
+                let rollback = refuse_too_large(
+                    &mut self.session,
+                    pending,
+                    None,
+                    oversized,
+                    RollbackPass::Staging,
+                )
+                .await;
+                let retired = self.retired_welcomes(unretired);
+                if !retired.is_empty() {
+                    let Some(QueuedSealRefusal::TooLarge {
+                        refusal,
+                        welcome_ids,
+                    }) = self.queued_seal_refusals.remove(&pending)
+                    else {
+                        unreachable!("known TooLarge refusal");
+                    };
+                    self.record_v5_welcomes_refused(&retired, &refusal);
+                    self.queued_seal_refusals.insert(
+                        pending,
+                        QueuedSealRefusal::TooLarge {
+                            refusal,
+                            welcome_ids,
+                        },
+                    );
+                }
+                rollback
             }
-            rollback
-        } else {
-            self.session.publish_failed(pending).await
+            Some(QueuedSealRefusal::RatchetTreeUploadRefused { .. }) => {
+                self.session
+                    .publish_failed_ratchet_tree_upload_refused(pending)
+                    .await
+            }
+            None => self.session.publish_failed(pending).await,
         };
         self.finish_unstaged_rollback(pending, &rollback);
         rollback
