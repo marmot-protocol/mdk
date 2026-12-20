@@ -20,13 +20,7 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<PeerPqKeyAlertFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .peer_pq_key_alerts(&account_ref)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(self.runtime.peer_pq_key_alerts(&account_ref).await)
     }
 
     /// Accept the key an alert observed for `peer_account_id_hex`

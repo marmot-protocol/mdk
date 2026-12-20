@@ -49,12 +49,12 @@ impl Marmot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::test_support as support;
     use crate::conversions::{
         PresentationResolutionFfi, PresentationSourceFfi, PresentationTextFfi, SelectedAvatarFfi,
     };
     use cgka_traits::TransportEndpoint;
-    use marmot_app::{AccountSetupRequest, MarmotApp};
-    use nostr_sdk::local_relay::MockRelay;
+    use marmot_app::MarmotApp;
 
     #[tokio::test]
     async fn presented_peer_and_fallback_survive_native_offline_reopen() {
@@ -65,29 +65,13 @@ mod tests {
         let relay_url = relay.url().await.to_string();
         let dir = tempfile::tempdir().unwrap();
         let app = MarmotApp::with_relays(dir.path(), vec![relay_url.clone()]);
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
-        let request = || AccountSetupRequest {
-            default_relays: vec![TransportEndpoint(relay_url.clone())],
-            bootstrap_relays: vec![TransportEndpoint(relay_url.clone())],
-            publish_missing_relay_lists: true,
-            publish_initial_key_package: true,
-            ..Default::default()
-        };
-        let alice = kit
-            .runtime
-            .create_identity(request())
+        let kit = support::kit(app);
+        let alice = support::create_identity(&kit, relay_url.clone())
             .await
-            .unwrap()
             .account
             .account_id_hex;
-        let bob = kit
-            .runtime
-            .create_identity(request())
+        let bob = support::create_identity(&kit, relay_url.clone())
             .await
-            .unwrap()
             .account
             .account_id_hex;
         kit.runtime
@@ -108,34 +92,16 @@ mod tests {
         kit.refresh_profile(bob.clone(), vec![relay_url.clone()])
             .await
             .unwrap();
-        let direct = kit
-            .create_group(alice.clone(), String::new(), vec![bob.clone()], None)
-            .await
-            .unwrap()
-            .group_id_hex
-            .expect("selected members create a group");
-        let named = kit
-            .create_group(alice.clone(), "Custom pair".into(), vec![bob.clone()], None)
-            .await
-            .unwrap()
-            .group_id_hex
-            .expect("selected members create a group");
-        let fallback = kit
-            .create_group(alice.clone(), String::new(), vec![], None)
-            .await
-            .unwrap()
-            .group_id_hex
-            .expect("selected members create a group");
+        let direct = support::create_group(&kit, &alice, "", vec![bob.clone()]).await;
+        let named = support::create_group(&kit, &alice, "Custom pair", vec![bob.clone()]).await;
+        let fallback = support::create_group(&kit, &alice, "", vec![]).await;
         kit.runtime.shutdown_and_close().await.unwrap();
         drop(kit);
         drop(relay);
 
         // No runtime workers or relay are started on reopen: this is the cached first read.
         let app = MarmotApp::with_relays(dir.path(), vec![relay_url]);
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
+        let kit = support::kit(app);
         let list = kit.presented_chat_list(alice.clone(), false).await.unwrap();
         assert_eq!(list.rows.len(), 3);
         let peer = &list
@@ -215,33 +181,12 @@ mod tests {
 
     #[tokio::test]
     async fn presented_contract_round_trips_snapshot_and_updates_to_native() {
-        let relay = MockRelay::run().await.unwrap();
-        let relay_url = relay.url().await.to_string();
-        let dir = tempfile::tempdir().unwrap();
-        let app = MarmotApp::with_relays(dir.path(), vec![relay_url.clone()]);
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
-        let endpoint = TransportEndpoint(relay_url);
-        let account = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..Default::default()
-            })
+        let (_relay, _dir, kit, relay_url) = support::mock_kit().await;
+        let label = support::create_identity(&kit, relay_url)
             .await
-            .unwrap();
-        let label = account.account.account_id_hex;
-        let group = kit
-            .create_group(label.clone(), "Native name".into(), vec![], None)
-            .await
-            .unwrap()
-            .group_id_hex
-            .expect("selected members create a group");
+            .account
+            .account_id_hex;
+        let group = support::create_group(&kit, &label, "Native name", vec![]).await;
         let sub = kit
             .open_presented_chat_list(label.clone(), false)
             .await

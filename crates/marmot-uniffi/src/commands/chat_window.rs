@@ -100,43 +100,21 @@ impl Marmot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::test_support as support;
     use crate::conversions::*;
-    use cgka_traits::TransportEndpoint;
-    use marmot_app::{AccountSetupRequest, MarmotApp};
     use nostr_sdk::local_relay::MockRelay;
     use std::time::Duration;
 
     /// A kit with one account holding `groups` local groups. Keep the relay and
     /// directory alive for the test's duration.
     async fn kit_with_groups(groups: &[&str]) -> (MockRelay, tempfile::TempDir, Marmot, String) {
-        let relay = MockRelay::run().await.unwrap();
-        let url = relay.url().await.to_string();
-        let dir = tempfile::tempdir().unwrap();
-        let app = MarmotApp::with_relays(dir.path(), vec![url.clone()]);
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
-        let endpoint = TransportEndpoint(url);
-        let account = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..Default::default()
-            })
+        let (relay, dir, kit, url) = support::mock_kit().await;
+        let account = support::create_identity(&kit, url)
             .await
-            .unwrap()
             .account
             .account_id_hex;
         for name in groups {
-            kit.create_group(account.clone(), (*name).into(), vec![], None)
-                .await
-                .unwrap()
-                .group_id_hex
-                .expect("selected members create a group");
+            support::create_group(&kit, &account, name, vec![]).await;
         }
         (relay, dir, kit, account)
     }

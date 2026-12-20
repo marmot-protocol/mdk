@@ -17,13 +17,7 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<CompromiseWarningItemFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .compromise_warning(&account_ref)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(self.runtime.compromise_warning(&account_ref).await)
     }
 
     /// Dismiss the compromise warning on this device: everything it gathers

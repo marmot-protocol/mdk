@@ -227,35 +227,39 @@ pub(crate) async fn group_conversation_snapshot_for(
     result
 }
 
-pub(crate) async fn group_management_state_for(
+async fn group_management_snapshot(
     kit: &Marmot,
     account_ref: &str,
     group_id: &GroupId,
-    _group_id_hex: &str,
-) -> Result<GroupManagementStateFfi, MarmotKitError> {
+) -> Result<(GroupDetailsFfi, GroupManagementStateFfi), MarmotKitError> {
     let account = kit.runtime.accounts().resolve(account_ref)?;
     let details = group_details_for(kit, account_ref, group_id).await?;
-    Ok(group_management_state_ffi(
-        &account.account_id_hex,
-        &details,
-        kit.app.admin_leave_steps_down(),
-    ))
-}
-
-pub(crate) async fn group_mutation_result_for(
-    kit: &Marmot,
-    account_ref: &str,
-    group_id: &GroupId,
-    _group_id_hex: &str,
-    summary: SendSummaryFfi,
-) -> Result<GroupMutationResultFfi, MarmotKitError> {
-    let account = kit.runtime.accounts().resolve(account_ref)?;
-    let details = group_details_for(kit, account_ref, group_id).await?;
-    let management_state = group_management_state_ffi(
+    let management = group_management_state_ffi(
         &account.account_id_hex,
         &details,
         kit.app.admin_leave_steps_down(),
     );
+    Ok((details, management))
+}
+
+async fn group_preflight(
+    kit: &Marmot,
+    account_ref: &str,
+    group_id_hex: &str,
+) -> Result<(GroupId, String, GroupManagementStateFfi), MarmotKitError> {
+    let group_id = group_id_from_hex(group_id_hex)?;
+    let canonical = hex::encode(group_id.as_slice());
+    let (_, state) = group_management_snapshot(kit, account_ref, &group_id).await?;
+    Ok((group_id, canonical, state))
+}
+
+async fn group_mutation_result_for(
+    kit: &Marmot,
+    account_ref: &str,
+    group_id: &GroupId,
+    summary: SendSummaryFfi,
+) -> Result<GroupMutationResultFfi, MarmotKitError> {
+    let (details, management_state) = group_management_snapshot(kit, account_ref, group_id).await?;
     Ok(GroupMutationResultFfi {
         summary,
         details,
@@ -626,13 +630,7 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<PreparedGroupImageUploadFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .prepared_group_images(&account_ref)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(self.runtime.prepared_group_images(&account_ref).await)
     }
 
     /// Fast founding-image create path. `upload_id` must already be uploaded;
@@ -729,13 +727,11 @@ impl Marmot {
             .iter()
             .map(|group_id_hex| group_id_from_hex(group_id_hex))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(self
-            .runtime
-            .group_member_ids_page(&account_ref, &group_ids)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(
+            self.runtime
+                .group_member_ids_page(&account_ref, &group_ids)
+                .await,
+        )
     }
 
     /// Group plus enriched member rows for detail screens, one per member
@@ -781,8 +777,8 @@ impl Marmot {
         group_id_hex: String,
     ) -> Result<GroupManagementStateFfi, MarmotKitError> {
         let group_id = group_id_from_hex(&group_id_hex)?;
-        let group_id_hex = hex::encode(group_id.as_slice());
-        group_management_state_for(self, &account_ref, &group_id, &group_id_hex).await
+        let (_, state) = group_management_snapshot(self, &account_ref, &group_id).await?;
+        Ok(state)
     }
 
     /// Install lifecycle-v1 and require it in one admin Commit.
@@ -791,17 +787,14 @@ impl Marmot {
         account_ref: String,
         group_id_hex: String,
     ) -> Result<GroupMutationResultFfi, MarmotKitError> {
-        let group_id = group_id_from_hex(&group_id_hex)?;
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let state =
-            group_management_state_for(self, &account_ref, &group_id, &group_id_hex).await?;
-        ensure_group_admin(&state, &group_id_hex)?;
+        let (group_id, canonical, state) =
+            group_preflight(self, &account_ref, &group_id_hex).await?;
+        ensure_group_admin(&state, &canonical)?;
         let summary = self
             .runtime
             .enable_group_disbanding(&account_ref, &group_id)
             .await?;
-        group_mutation_result_for(self, &account_ref, &group_id, &group_id_hex, summary.into())
-            .await
+        group_mutation_result_for(self, &account_ref, &group_id, summary.into()).await
     }
 
     /// What turning on account-devices in the group waits on, so its own
@@ -837,15 +830,13 @@ impl Marmot {
         group_id_hex: String,
     ) -> Result<GroupMutationResultFfi, MarmotKitError> {
         let group_id = group_id_from_hex(&group_id_hex)?;
-        let group_id_hex = hex::encode(group_id.as_slice());
         // The engine checks the admin last, so a non-admin learns what the
         // group waits on, as `account_devices_activation` says.
         let summary = self
             .runtime
             .enable_account_devices(&account_ref, &group_id)
             .await?;
-        group_mutation_result_for(self, &account_ref, &group_id, &group_id_hex, summary.into())
-            .await
+        group_mutation_result_for(self, &account_ref, &group_id, summary.into()).await
     }
 
     /// Durably accept an irreversible disband request. Completion is observed
@@ -855,11 +846,9 @@ impl Marmot {
         account_ref: String,
         group_id_hex: String,
     ) -> Result<DisbandRequestFfi, MarmotKitError> {
-        let group_id = group_id_from_hex(&group_id_hex)?;
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let state =
-            group_management_state_for(self, &account_ref, &group_id, &group_id_hex).await?;
-        ensure_group_admin(&state, &group_id_hex)?;
+        let (group_id, canonical, state) =
+            group_preflight(self, &account_ref, &group_id_hex).await?;
+        ensure_group_admin(&state, &canonical)?;
         let request = self.runtime.disband_group(&account_ref, &group_id).await?;
         Ok(request.into())
     }
@@ -903,11 +892,9 @@ impl Marmot {
         member_refs: Vec<String>,
         initial_admin_refs: Vec<String>,
     ) -> Result<InviteMembersResultFfi, MarmotKitError> {
-        let group_id = group_id_from_hex(&group_id_hex)?;
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let state =
-            group_management_state_for(self, &account_ref, &group_id, &group_id_hex).await?;
-        ensure_group_admin(&state, &group_id_hex)?;
+        let (group_id, canonical, state) =
+            group_preflight(self, &account_ref, &group_id_hex).await?;
+        ensure_group_admin(&state, &canonical)?;
         let summary = self
             .runtime
             .invite_members_with_initial_admins(
@@ -938,11 +925,9 @@ impl Marmot {
         member_refs: Vec<String>,
         initial_admin_refs: Vec<String>,
     ) -> Result<InviteMembersWithPlanResultFfi, MarmotKitError> {
-        let group_id = group_id_from_hex(&group_id_hex)?;
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let state =
-            group_management_state_for(self, &account_ref, &group_id, &group_id_hex).await?;
-        ensure_group_admin(&state, &group_id_hex)?;
+        let (group_id, canonical, state) =
+            group_preflight(self, &account_ref, &group_id_hex).await?;
+        ensure_group_admin(&state, &canonical)?;
         let outcome = self
             .runtime
             .invite_members_with_plan(
@@ -964,13 +949,11 @@ impl Marmot {
         group_id_hex: Option<String>,
     ) -> Result<Vec<AppInvitePlanFfi>, MarmotKitError> {
         let group_id = group_id_hex.as_deref().map(group_id_from_hex).transpose()?;
-        Ok(self
-            .runtime
-            .invite_plans(&account_ref, group_id.as_ref())
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(
+            self.runtime
+                .invite_plans(&account_ref, group_id.as_ref())
+                .await,
+        )
     }
 
     /// Read one durable batched invite plan by `plan_id`.
@@ -994,13 +977,11 @@ impl Marmot {
         group_id_hex: Option<String>,
     ) -> Result<Vec<AppExpiredInvitationFfi>, MarmotKitError> {
         let group_id = group_id_hex.as_deref().map(group_id_from_hex).transpose()?;
-        Ok(self
-            .runtime
-            .expired_invitations(&account_ref, group_id.as_ref())
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(
+            self.runtime
+                .expired_invitations(&account_ref, group_id.as_ref())
+                .await,
+        )
     }
 
     /// Dismiss one durable expired-invitation observation locally by `custody_id`.
@@ -1021,11 +1002,9 @@ impl Marmot {
         group_id_hex: String,
         member_refs: Vec<String>,
     ) -> Result<SendSummaryFfi, MarmotKitError> {
-        let group_id = group_id_from_hex(&group_id_hex)?;
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let state =
-            group_management_state_for(self, &account_ref, &group_id, &group_id_hex).await?;
-        ensure_can_remove_members(&state, &group_id_hex, &member_refs)?;
+        let (group_id, canonical, state) =
+            group_preflight(self, &account_ref, &group_id_hex).await?;
+        ensure_can_remove_members(&state, &canonical, &member_refs)?;
         let summary = self
             .runtime
             .remove_members(&account_ref, &group_id, &member_refs)
@@ -1038,11 +1017,9 @@ impl Marmot {
         account_ref: String,
         group_id_hex: String,
     ) -> Result<SendSummaryFfi, MarmotKitError> {
-        let group_id = group_id_from_hex(&group_id_hex)?;
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let state =
-            group_management_state_for(self, &account_ref, &group_id, &group_id_hex).await?;
-        ensure_can_request_leave(&state, &group_id_hex)?;
+        let (group_id, canonical, state) =
+            group_preflight(self, &account_ref, &group_id_hex).await?;
+        ensure_can_request_leave(&state, &canonical)?;
         let summary = self.runtime.leave_group(&account_ref, &group_id).await?;
         Ok(summary.into())
     }
@@ -1265,13 +1242,11 @@ impl Marmot {
         group_id_hex: String,
     ) -> Result<Vec<crate::conversions::GroupChangeNotDeliveredFfi>, MarmotKitError> {
         let group_id = group_id_from_hex(&group_id_hex)?;
-        Ok(self
-            .runtime
-            .group_changes_not_delivered(&account_ref, &group_id)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(
+            self.runtime
+                .group_changes_not_delivered(&account_ref, &group_id)
+                .await,
+        )
     }
 
     /// The group's own commit that has not confirmed yet, or `None`
@@ -1320,13 +1295,7 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<crate::conversions::PendingWelcomeDeliveryFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .pending_welcome_deliveries(&account_ref)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(self.runtime.pending_welcome_deliveries(&account_ref).await)
     }
 
     /// Whether each of this account's invites reached the invited account's
@@ -1343,13 +1312,11 @@ impl Marmot {
         group_id_hex: Option<String>,
     ) -> Result<Vec<crate::conversions::InviteDeliveryFfi>, MarmotKitError> {
         let group_id = group_id_hex.as_deref().map(group_id_from_hex).transpose()?;
-        Ok(self
-            .runtime
-            .invite_deliveries(&account_ref, group_id.as_ref())
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(
+            self.runtime
+                .invite_deliveries(&account_ref, group_id.as_ref())
+                .await,
+        )
     }
 
     /// Re-read on GroupStateUpdated; display uncertainty separately from whether
@@ -1405,13 +1372,11 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<PendingExternalTreeInviteFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .pending_external_tree_invites(&account_ref)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(
+            self.runtime
+                .pending_external_tree_invites(&account_ref)
+                .await,
+        )
     }
 
     /// Consent to fetch the external ratchet tree for `delivery_id_hex` from
@@ -1586,11 +1551,9 @@ impl Marmot {
         group_id_hex: String,
         member_ref: String,
     ) -> Result<SendSummaryFfi, MarmotKitError> {
-        let group_id = group_id_from_hex(&group_id_hex)?;
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let state =
-            group_management_state_for(self, &account_ref, &group_id, &group_id_hex).await?;
-        ensure_can_promote_admin(&state, &group_id_hex, &member_ref)?;
+        let (group_id, canonical, state) =
+            group_preflight(self, &account_ref, &group_id_hex).await?;
+        ensure_can_promote_admin(&state, &canonical, &member_ref)?;
         let summary = self
             .runtime
             .promote_admin(&account_ref, &group_id, &member_ref)
@@ -1605,11 +1568,9 @@ impl Marmot {
         group_id_hex: String,
         member_ref: String,
     ) -> Result<SendSummaryFfi, MarmotKitError> {
-        let group_id = group_id_from_hex(&group_id_hex)?;
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let state =
-            group_management_state_for(self, &account_ref, &group_id, &group_id_hex).await?;
-        ensure_can_demote_admin(&state, &group_id_hex, &member_ref)?;
+        let (group_id, canonical, state) =
+            group_preflight(self, &account_ref, &group_id_hex).await?;
+        ensure_can_demote_admin(&state, &canonical, &member_ref)?;
         let summary = self
             .runtime
             .demote_admin(&account_ref, &group_id, &member_ref)
@@ -1623,11 +1584,9 @@ impl Marmot {
         account_ref: String,
         group_id_hex: String,
     ) -> Result<SendSummaryFfi, MarmotKitError> {
-        let group_id = group_id_from_hex(&group_id_hex)?;
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let state =
-            group_management_state_for(self, &account_ref, &group_id, &group_id_hex).await?;
-        ensure_can_self_demote_admin(&state, &group_id_hex)?;
+        let (group_id, canonical, state) =
+            group_preflight(self, &account_ref, &group_id_hex).await?;
+        ensure_can_self_demote_admin(&state, &canonical)?;
         let summary = self
             .runtime
             .self_demote_admin(&account_ref, &group_id)
@@ -1661,11 +1620,9 @@ impl Marmot {
         member_refs: Vec<String>,
         initial_admin_refs: Vec<String>,
     ) -> Result<GroupInviteResultFfi, MarmotKitError> {
-        let group_id = group_id_from_hex(&group_id_hex)?;
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let state =
-            group_management_state_for(self, &account_ref, &group_id, &group_id_hex).await?;
-        ensure_group_admin(&state, &group_id_hex)?;
+        let (group_id, canonical, state) =
+            group_preflight(self, &account_ref, &group_id_hex).await?;
+        ensure_group_admin(&state, &canonical)?;
         let summary = self
             .runtime
             .invite_members_with_initial_admins(
@@ -1696,17 +1653,14 @@ impl Marmot {
         group_id_hex: String,
         member_refs: Vec<String>,
     ) -> Result<GroupMutationResultFfi, MarmotKitError> {
-        let group_id = group_id_from_hex(&group_id_hex)?;
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let state =
-            group_management_state_for(self, &account_ref, &group_id, &group_id_hex).await?;
-        ensure_can_remove_members(&state, &group_id_hex, &member_refs)?;
+        let (group_id, canonical, state) =
+            group_preflight(self, &account_ref, &group_id_hex).await?;
+        ensure_can_remove_members(&state, &canonical, &member_refs)?;
         let summary = self
             .runtime
             .remove_members(&account_ref, &group_id, &member_refs)
             .await?;
-        group_mutation_result_for(self, &account_ref, &group_id, &group_id_hex, summary.into())
-            .await
+        group_mutation_result_for(self, &account_ref, &group_id, summary.into()).await
     }
 
     pub async fn promote_admin_detailed(
@@ -1715,17 +1669,14 @@ impl Marmot {
         group_id_hex: String,
         member_ref: String,
     ) -> Result<GroupMutationResultFfi, MarmotKitError> {
-        let group_id = group_id_from_hex(&group_id_hex)?;
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let state =
-            group_management_state_for(self, &account_ref, &group_id, &group_id_hex).await?;
-        ensure_can_promote_admin(&state, &group_id_hex, &member_ref)?;
+        let (group_id, canonical, state) =
+            group_preflight(self, &account_ref, &group_id_hex).await?;
+        ensure_can_promote_admin(&state, &canonical, &member_ref)?;
         let summary = self
             .runtime
             .promote_admin(&account_ref, &group_id, &member_ref)
             .await?;
-        group_mutation_result_for(self, &account_ref, &group_id, &group_id_hex, summary.into())
-            .await
+        group_mutation_result_for(self, &account_ref, &group_id, summary.into()).await
     }
 
     pub async fn demote_admin_detailed(
@@ -1734,17 +1685,14 @@ impl Marmot {
         group_id_hex: String,
         member_ref: String,
     ) -> Result<GroupMutationResultFfi, MarmotKitError> {
-        let group_id = group_id_from_hex(&group_id_hex)?;
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let state =
-            group_management_state_for(self, &account_ref, &group_id, &group_id_hex).await?;
-        ensure_can_demote_admin(&state, &group_id_hex, &member_ref)?;
+        let (group_id, canonical, state) =
+            group_preflight(self, &account_ref, &group_id_hex).await?;
+        ensure_can_demote_admin(&state, &canonical, &member_ref)?;
         let summary = self
             .runtime
             .demote_admin(&account_ref, &group_id, &member_ref)
             .await?;
-        group_mutation_result_for(self, &account_ref, &group_id, &group_id_hex, summary.into())
-            .await
+        group_mutation_result_for(self, &account_ref, &group_id, summary.into()).await
     }
 
     pub async fn self_demote_admin_detailed(
@@ -1752,17 +1700,14 @@ impl Marmot {
         account_ref: String,
         group_id_hex: String,
     ) -> Result<GroupMutationResultFfi, MarmotKitError> {
-        let group_id = group_id_from_hex(&group_id_hex)?;
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let state =
-            group_management_state_for(self, &account_ref, &group_id, &group_id_hex).await?;
-        ensure_can_self_demote_admin(&state, &group_id_hex)?;
+        let (group_id, canonical, state) =
+            group_preflight(self, &account_ref, &group_id_hex).await?;
+        ensure_can_self_demote_admin(&state, &canonical)?;
         let summary = self
             .runtime
             .self_demote_admin(&account_ref, &group_id)
             .await?;
-        group_mutation_result_for(self, &account_ref, &group_id, &group_id_hex, summary.into())
-            .await
+        group_mutation_result_for(self, &account_ref, &group_id, summary.into()).await
     }
 
     /// Current MLS state (epoch, member count, required components) for the
@@ -1926,6 +1871,7 @@ fn rejoin_token_bytes(value: &str) -> Result<Vec<u8>, MarmotKitError> {
 
 #[cfg(test)]
 mod tests {
+    use crate::commands::test_support as support;
     use cgka_traits::TransportEndpoint;
     use marmot_app::{AccountSetupRequest, MarmotApp};
     use nostr_sdk::local_relay::MockRelay;
@@ -1947,10 +1893,7 @@ mod tests {
             url.clone(),
             marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
         );
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
+        let kit = support::kit(app);
         let endpoint = TransportEndpoint(url);
         let account = kit
             .runtime
@@ -1982,22 +1925,9 @@ mod tests {
             url.clone(),
             marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
         );
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
-        let endpoint = TransportEndpoint(url);
-        let account = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..AccountSetupRequest::default()
-            })
+        let kit = support::kit(app);
+        let account = support::create_identity(&kit, url)
             .await
-            .unwrap()
             .account
             .account_id_hex;
         // Reuse this genuine identity publication for the summary's opaque
@@ -2130,18 +2060,8 @@ mod tests {
             ),
             (None, 0, None)
         );
-        let peer_endpoint = TransportEndpoint(relay.url().await.to_string());
-        let peer = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![peer_endpoint.clone()],
-                bootstrap_relays: vec![peer_endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..AccountSetupRequest::default()
-            })
+        let peer = support::create_identity(&kit, relay.url().await.to_string())
             .await
-            .unwrap()
             .account
             .account_id_hex;
         let direct = kit
@@ -2180,22 +2100,12 @@ mod tests {
             300
         );
         for name in ["generic", ""] {
-            let generic = kit
-                .create_group(account.clone(), name.into(), vec![peer.clone()], None)
-                .await
-                .unwrap()
-                .group_id_hex
-                .expect("selected members create a group");
+            let generic = support::create_group(&kit, &account, name, vec![peer.clone()]).await;
             let details = kit.group_details(account.clone(), generic).await.unwrap();
             assert_eq!(details.group.admins, vec![account.clone()]);
         }
 
-        let group = kit
-            .create_group(account.clone(), "components".into(), vec![], None)
-            .await
-            .unwrap()
-            .group_id_hex
-            .expect("selected members create a group");
+        let group = support::create_group(&kit, &account, "components", vec![]).await;
         assert!(
             kit.group_app_component(account.clone(), group.clone(), 0xf301)
                 .await
@@ -2230,51 +2140,20 @@ mod tests {
 
     #[test]
     fn group_conversation_snapshot_round_trips_shape_and_errors() {
-        let test_thread = std::thread::Builder::new()
-            .name("ffi-group-conversation-snapshot".to_owned())
-            .stack_size(4 * 1024 * 1024)
-            .spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(group_conversation_snapshot_round_trip_body());
-            })
-            .unwrap();
-        test_thread.join().unwrap();
+        support::on_large_stack(
+            "ffi-group-conversation-snapshot",
+            group_conversation_snapshot_round_trip_body,
+        );
     }
 
     async fn group_conversation_snapshot_round_trip_body() {
-        let relay = MockRelay::run().await.expect("start mock relay");
-        let relay_url = relay.url().await.to_string();
-        let root = tempfile::tempdir().expect("tempdir");
-        let app = MarmotApp::with_relays(root.path(), vec![relay_url.clone()]);
-        let runtime = app.runtime();
-        let kit = Marmot { app, runtime };
-        let endpoint = TransportEndpoint(relay_url);
-        let account = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..AccountSetupRequest::default()
-            })
+        let (_relay, _root, kit, relay_url) = support::mock_kit().await;
+        let account_ref = support::create_identity(&kit, relay_url)
             .await
-            .expect("create identity");
-        let account_ref = account.account.account_id_hex;
-        let group_id_hex = kit
-            .create_group(
-                account_ref.clone(),
-                "Snapshot test".to_owned(),
-                Vec::new(),
-                None,
-            )
-            .await
-            .expect("create group")
-            .group_id_hex
-            .expect("selected members create a group");
+            .account
+            .account_id_hex;
+        let group_id_hex =
+            support::create_group(&kit, &account_ref, "Snapshot test", Vec::new()).await;
 
         let details = kit
             .group_details(account_ref.clone(), group_id_hex.clone())

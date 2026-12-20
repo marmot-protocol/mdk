@@ -23,16 +23,11 @@ impl Marmot {
         message_id_hex: String,
     ) -> Result<Vec<crate::conversions::TimelineUserReactionFfi>, MarmotKitError> {
         let group = crate::conversions::group_id_from_hex(&group_id_hex)?;
-        Ok(self
-            .runtime
-            .message_reactions(
-                &account_ref,
-                &hex::encode(group.as_slice()),
-                &message_id_hex,
-            )?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(self.runtime.message_reactions(
+            &account_ref,
+            &hex::encode(group.as_slice()),
+            &message_id_hex,
+        ))
     }
 
     /// Accepted edit versions, oldest first within a latest-first page (1..=100).
