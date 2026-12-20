@@ -26,7 +26,7 @@ mod pq_simulator {
     use cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID;
     use cgka_traits::app_event::MarmotAppEvent;
     use cgka_traits::engine::{GroupEvent, SendIntent, SendResult};
-    use cgka_traits::types::{EpochId, GroupId};
+    use cgka_traits::types::{EpochId, GroupId, MemberId};
 
     #[tokio::test]
     async fn reinit_readiness_and_authorization_guards_over_bus() {
@@ -133,13 +133,91 @@ mod pq_simulator {
         ));
     }
 
-    fn new_pq_client(seed: &[u8], bus: &TransportBus) -> HarnessClient {
+    fn reinit_client(seed: &[u8]) -> ClientBuilder {
         ClientBuilder::new(pad32(seed))
-            .storage_mode(HarnessStorageMode::TempFileBackedSqlite)
             .protocol_profile(ProtocolProfile::Current)
             .reinit_supported(true)
             .supported_ciphersuites(vec![DEFAULT_CIPHERSUITE, PQ_SUITE])
+    }
+
+    fn new_pq_client(seed: &[u8], bus: &TransportBus) -> HarnessClient {
+        reinit_client(seed)
+            .storage_mode(HarnessStorageMode::TempFileBackedSqlite)
             .attach(bus)
+    }
+
+    async fn create_old_group(
+        name: &str,
+        alice: &mut HarnessClient,
+        bob: &mut HarnessClient,
+        carol: &mut HarnessClient,
+        admins: Vec<MemberId>,
+    ) -> GroupId {
+        let bob_kp = bob.fresh_key_package().await;
+        let carol_kp = carol.fresh_key_package().await;
+        let (old_gid, pending) = alice
+            .create_group_with_admins_maybe_pending(name, vec![bob_kp, carol_kp], vec![], admins)
+            .await;
+        assert!(pending.is_none());
+        old_gid
+    }
+
+    async fn join_old_group(
+        bus: &TransportBus,
+        bob: &mut HarnessClient,
+        carol: &mut HarnessClient,
+        old_gid: &GroupId,
+    ) {
+        bus.deliver_all();
+        assert!(bob.tick().await.iter().all(Result::is_ok));
+        assert!(carol.tick().await.iter().all(Result::is_ok));
+        bob.select_default_group(old_gid.clone());
+        carol.select_default_group(old_gid.clone());
+    }
+
+    fn publish_phase1(alice: &mut HarnessClient, old_gid: &GroupId, bus: &TransportBus) {
+        let SendResult::GroupEvolution { msg, pending, .. } = alice
+            .engine_mut()
+            .prepare_reinit_commit(old_gid, PQ_SUITE, None)
+            .expect("Alice prepares Phase-1 ReInit Commit")
+        else {
+            panic!("expected GroupEvolution from prepare_reinit_commit");
+        };
+        alice
+            .engine_mut()
+            .confirm_published(pending)
+            .expect("confirm Phase-1 publish");
+        alice.broadcast_transport(msg);
+        bus.deliver_all();
+    }
+
+    async fn settle_phase1(peer: &mut HarnessClient, old_gid: &GroupId) {
+        let outcomes = peer.tick().await;
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        peer.engine_mut()
+            .advance_convergence_inputs_until_settled(old_gid, u64::MAX)
+            .expect("settle Phase-1 convergence");
+    }
+
+    async fn send_and_receive(
+        bus: &TransportBus,
+        sender: &mut HarnessClient,
+        payload: &str,
+        recipients: &mut [&mut HarnessClient],
+    ) {
+        sender.send_app(payload).await;
+        bus.deliver_all();
+        for peer in recipients.iter_mut() {
+            assert!(peer.tick().await.iter().all(Result::is_ok));
+        }
+        for peer in recipients {
+            assert!(
+                peer.received_app_payloads()
+                    .iter()
+                    .any(|p| p == payload.as_bytes()),
+                "missing {payload}"
+            );
+        }
     }
 
     async fn exchange_offers_over_bus(
@@ -198,22 +276,9 @@ mod pq_simulator {
         let mut bob = new_pq_client(b"sim-pq-bob", &bus);
         let mut carol = new_pq_client(b"sim-pq-carol", &bus);
 
-        let bob_kp = bob.fresh_key_package().await;
-        let carol_kp = carol.fresh_key_package().await;
-        let (old_gid, pending) = alice
-            .create_group_with_admins_maybe_pending(
-                "Sim PQ Upgrade",
-                vec![bob_kp, carol_kp],
-                vec![],
-                vec![],
-            )
-            .await;
-        assert!(pending.is_none());
-        bus.deliver_all();
-        assert!(bob.tick().await.iter().all(Result::is_ok));
-        assert!(carol.tick().await.iter().all(Result::is_ok));
-        bob.select_default_group(old_gid.clone());
-        carol.select_default_group(old_gid.clone());
+        let old_gid =
+            create_old_group("Sim PQ Upgrade", &mut alice, &mut bob, &mut carol, vec![]).await;
+        join_old_group(&bus, &mut bob, &mut carol, &old_gid).await;
 
         let old_route = alice
             .engine()
@@ -224,30 +289,10 @@ mod pq_simulator {
 
         exchange_offers_over_bus(&mut alice, &old_gid, &mut [&mut bob, &mut carol], &bus).await;
 
-        let SendResult::GroupEvolution {
-            msg: phase1_msg,
-            pending: phase1_pending,
-            ..
-        } = alice
-            .engine_mut()
-            .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
-            .expect("prepare Phase-1 ReInit commit")
-        else {
-            panic!("expected GroupEvolution from prepare_reinit_commit");
-        };
-        alice
-            .engine_mut()
-            .confirm_published(phase1_pending)
-            .expect("confirm Phase-1 publish");
-        alice.broadcast_transport(phase1_msg);
-        bus.deliver_all();
+        publish_phase1(&mut alice, &old_gid, &bus);
 
         for peer in [&mut alice, &mut bob, &mut carol] {
-            let outcomes = peer.tick().await;
-            assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
-            peer.engine_mut()
-                .advance_convergence_inputs_until_settled(&old_gid, u64::MAX)
-                .expect("settle Phase-1 convergence");
+            settle_phase1(peer, &old_gid).await;
             assert!(
                 peer.engine()
                     .reinit_tombstone(&old_gid)
@@ -323,18 +368,11 @@ mod pq_simulator {
             origin_snap.old_group_id_hex,
             hex::encode(old_gid.as_slice())
         );
-        let old_alice = alice
-            .engine()
-            .conformance_canonical_state_snapshot(&old_gid)
-            .expect("G_old ReInit tombstone snapshot");
-        let old_bob = bob
-            .engine()
-            .conformance_canonical_state_snapshot(&old_gid)
-            .expect("G_old ReInit tombstone snapshot");
-        let old_carol = carol
-            .engine()
-            .conformance_canonical_state_snapshot(&old_gid)
-            .expect("G_old ReInit tombstone snapshot");
+        let [old_alice, old_bob, old_carol] = [&alice, &bob, &carol].map(|peer| {
+            peer.engine()
+                .conformance_canonical_state_snapshot(&old_gid)
+                .expect("G_old ReInit tombstone snapshot")
+        });
         assert_eq!(old_alice, old_bob);
         assert_eq!(old_bob, old_carol);
         match &old_alice {
@@ -373,21 +411,7 @@ mod pq_simulator {
         }
 
         // App messaging over `TransportBus` on `G_new` + full SQLite restart durability.
-        alice.send_app("pq-over-bus").await;
-        bus.deliver_all();
-        assert!(bob.tick().await.iter().all(Result::is_ok));
-        assert!(carol.tick().await.iter().all(Result::is_ok));
-        assert!(
-            bob.received_app_payloads()
-                .iter()
-                .any(|p| p == b"pq-over-bus")
-        );
-        assert!(
-            carol
-                .received_app_payloads()
-                .iter()
-                .any(|p| p == b"pq-over-bus")
-        );
+        send_and_receive(&bus, &mut alice, "pq-over-bus", &mut [&mut bob, &mut carol]).await;
 
         alice.restart();
         bob.restart();
@@ -396,15 +420,7 @@ mod pq_simulator {
             assert!(peer.engine().reinit_tombstone(&old_gid).unwrap().is_some());
             assert_eq!(peer.engine().epoch(&new_gid).unwrap(), EpochId(2));
         }
-        bob.send_app("pq-post-restart").await;
-        bus.deliver_all();
-        assert!(alice.tick().await.iter().all(Result::is_ok));
-        assert!(
-            alice
-                .received_app_payloads()
-                .iter()
-                .any(|p| p == b"pq-post-restart")
-        );
+        send_and_receive(&bus, &mut bob, "pq-post-restart", &mut [&mut alice]).await;
     }
 
     #[tokio::test]
@@ -420,23 +436,10 @@ mod pq_simulator {
         let mut bob = new_pq_client(b"sim-race-bob", &bus);
         let mut carol = new_pq_client(b"sim-race-carol", &bus);
 
-        let bob_kp = bob.fresh_key_package().await;
-        let carol_kp = carol.fresh_key_package().await;
-        let bob_id = bob.member_id();
-        let (old_gid, pending) = alice
-            .create_group_with_admins_maybe_pending(
-                "Sim CoAdmin Race",
-                vec![bob_kp, carol_kp],
-                vec![],
-                vec![bob_id],
-            )
-            .await;
-        assert!(pending.is_none());
-        bus.deliver_all();
-        assert!(bob.tick().await.iter().all(Result::is_ok));
-        assert!(carol.tick().await.iter().all(Result::is_ok));
-        bob.select_default_group(old_gid.clone());
-        carol.select_default_group(old_gid.clone());
+        let admins = vec![bob.member_id()];
+        let old_gid =
+            create_old_group("Sim CoAdmin Race", &mut alice, &mut bob, &mut carol, admins).await;
+        join_old_group(&bus, &mut bob, &mut carol, &old_gid).await;
 
         exchange_offers_over_bus(&mut alice, &old_gid, &mut [&mut bob, &mut carol], &bus).await;
         exchange_offers_over_bus(&mut bob, &old_gid, &mut [&mut alice, &mut carol], &bus).await;
@@ -470,10 +473,7 @@ mod pq_simulator {
         bus.deliver_all();
 
         for peer in [&mut alice, &mut bob, &mut carol] {
-            assert!(peer.tick().await.iter().all(Result::is_ok));
-            peer.engine_mut()
-                .advance_convergence_inputs_until_settled(&old_gid, u64::MAX)
-                .unwrap();
+            settle_phase1(peer, &old_gid).await;
         }
 
         let tomb_a = alice.engine().reinit_tombstone(&old_gid).unwrap().unwrap();
@@ -521,7 +521,6 @@ mod pq_simulator {
 
     #[tokio::test]
     async fn pq_reinit_deferred_nip59_welcome_survives_restart_and_joins_on_settlement() {
-        use cgka_traits::engine::CgkaEngine as _;
         use cgka_traits::ingest::IngestOutcome;
         use cgka_traits::storage::WelcomeStorage as _;
         use cgka_traits::transport::TransportEnvelope;
@@ -531,43 +530,23 @@ mod pq_simulator {
         let mut bob = new_pq_client(b"nip59-defer-bob", &bus);
         let mut carol = new_pq_client(b"nip59-defer-carol", &bus);
 
-        let bob_kp = bob.fresh_key_package().await;
-        let carol_kp = carol.fresh_key_package().await;
-        let (old_gid, pending) = alice
-            .create_group_with_admins_maybe_pending(
-                "NIP-59 Deferred ReInit",
-                vec![bob_kp, carol_kp],
-                vec![],
-                vec![],
-            )
-            .await;
-        assert!(pending.is_none());
+        let old_gid = create_old_group(
+            "NIP-59 Deferred ReInit",
+            &mut alice,
+            &mut bob,
+            &mut carol,
+            vec![],
+        )
+        .await;
         alice.select_default_group(old_gid.clone());
-        bus.deliver_all();
-        assert!(bob.tick().await.iter().all(Result::is_ok));
-        assert!(carol.tick().await.iter().all(Result::is_ok));
-        bob.select_default_group(old_gid.clone());
-        carol.select_default_group(old_gid.clone());
+        join_old_group(&bus, &mut bob, &mut carol, &old_gid).await;
 
         exchange_offers_over_bus(&mut alice, &old_gid, &mut [&mut bob, &mut carol], &bus).await;
         // Drain peer-to-peer offer broadcasts before sending the held-back Phase-1 Commit.
         assert!(bob.tick().await.iter().all(Result::is_ok));
         assert!(carol.tick().await.iter().all(Result::is_ok));
 
-        let SendResult::GroupEvolution {
-            msg: p1_msg,
-            pending: p1_pending,
-            ..
-        } = alice
-            .engine_mut()
-            .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
-            .expect("Alice prepares Phase-1 ReInit Commit")
-        else {
-            panic!("expected GroupEvolution");
-        };
-        alice.engine_mut().confirm_published(p1_pending).unwrap();
-        alice.broadcast_transport(p1_msg);
-        bus.deliver_all();
+        publish_phase1(&mut alice, &old_gid, &bus);
 
         // Hold back the Phase-1 ReInit Commit from both Bob and Carol so their
         // Phase-2 Welcomes arrive BEFORE G_old settles.
@@ -614,52 +593,34 @@ mod pq_simulator {
         // TransportBus::ordered broadcasts both Welcomes, so each peer ignores the
         // other peer's GiftWrap as WrongRecipient and defers its own
         // unsealed `PeeledContent::Welcome.bytes` cleanly without losing MLS bytes.
-        let bob_outcomes = bob.tick().await;
-        assert_eq!(bob_outcomes.len(), 2, "{bob_outcomes:?}");
-        assert_eq!(
-            bob_outcomes
-                .iter()
-                .filter(|o| matches!(o, Ok(IngestOutcome::Buffered { group_id, .. }) if group_id == &old_gid))
-                .count(),
-            1,
-            "{bob_outcomes:?}"
-        );
-        assert_eq!(
-            bob_outcomes
-                .iter()
-                .filter(|o| matches!(
-                    o,
-                    Ok(IngestOutcome::Ignored {
-                        category: cgka_traits::ingest::InputRejectionCategory::WrongRecipient,
-                    })
-                ))
-                .count(),
-            1,
-            "{bob_outcomes:?}"
-        );
-        let carol_outcomes = carol.tick().await;
-        assert_eq!(carol_outcomes.len(), 2, "{carol_outcomes:?}");
-        assert_eq!(
-            carol_outcomes
-                .iter()
-                .filter(|o| matches!(o, Ok(IngestOutcome::Buffered { group_id, .. }) if group_id == &old_gid))
-                .count(),
-            1,
-            "{carol_outcomes:?}"
-        );
-        assert_eq!(
-            carol_outcomes
-                .iter()
-                .filter(|o| matches!(
-                    o,
-                    Ok(IngestOutcome::Ignored {
-                        category: cgka_traits::ingest::InputRejectionCategory::WrongRecipient,
-                    })
-                ))
-                .count(),
-            1,
-            "{carol_outcomes:?}"
-        );
+        for (name, peer) in [("bob", &mut bob), ("carol", &mut carol)] {
+            let outcomes = peer.tick().await;
+            assert_eq!(outcomes.len(), 2, "{name}: {outcomes:?}");
+            assert_eq!(
+                outcomes
+                    .iter()
+                    .filter(|o| matches!(
+                        o,
+                        Ok(IngestOutcome::Buffered { group_id, .. }) if group_id == &old_gid
+                    ))
+                    .count(),
+                1,
+                "{name}: {outcomes:?}"
+            );
+            assert_eq!(
+                outcomes
+                    .iter()
+                    .filter(|o| matches!(
+                        o,
+                        Ok(IngestOutcome::Ignored {
+                            category: cgka_traits::ingest::InputRejectionCategory::WrongRecipient,
+                        })
+                    ))
+                    .count(),
+                1,
+                "{name}: {outcomes:?}"
+            );
+        }
 
         let bob_welcomes = bob.storage().list_welcomes().unwrap();
         assert_eq!(bob_welcomes.len(), 1);
@@ -684,21 +645,21 @@ mod pq_simulator {
         for m in bob_held_p1 {
             bus.inject(bob.bus_id, m);
         }
-        assert!(bob.tick().await.iter().all(Result::is_ok));
-        bob.engine_mut()
-            .advance_convergence_inputs_until_settled(&old_gid, u64::MAX)
-            .unwrap();
-        assert!(bob.storage().list_welcomes().unwrap().is_empty());
-        assert!(
-            bob.engine()
-                .reinit_tombstone(&old_gid)
-                .unwrap()
-                .unwrap()
-                .resumption_psk_erased
-        );
-        bob.select_default_group(new_gid.clone());
-        assert_eq!(bob.epoch(), EpochId(1));
-        assert_eq!(bob.engine().group_ciphersuite(&new_gid).unwrap(), PQ_SUITE);
+        settle_phase1(&mut bob, &old_gid).await;
+        let assert_deferred_join = |peer: &mut HarnessClient| {
+            assert!(peer.storage().list_welcomes().unwrap().is_empty());
+            assert!(
+                peer.engine()
+                    .reinit_tombstone(&old_gid)
+                    .unwrap()
+                    .unwrap()
+                    .resumption_psk_erased
+            );
+            peer.select_default_group(new_gid.clone());
+            assert_eq!(peer.epoch(), EpochId(1));
+            assert_eq!(peer.engine().group_ciphersuite(&new_gid).unwrap(), PQ_SUITE);
+        };
+        assert_deferred_join(&mut bob);
 
         // Path B (Carol): settle G_old under a transient storage ABORT fault blocking
         // G_new insertion so the deferred NIP-59 Welcome stays queued on disk, drop
@@ -738,45 +699,25 @@ mod pq_simulator {
             .execute_batch_for_test("DROP TRIGGER test_block_nip59_defer_join;")
             .unwrap();
         carol.restart();
-        assert!(carol.storage().list_welcomes().unwrap().is_empty());
-        assert!(
-            carol
-                .engine()
-                .reinit_tombstone(&old_gid)
-                .unwrap()
-                .unwrap()
-                .resumption_psk_erased
-        );
-        carol.select_default_group(new_gid.clone());
-        assert_eq!(carol.epoch(), EpochId(1));
-        assert_eq!(
-            carol.engine().group_ciphersuite(&new_gid).unwrap(),
-            PQ_SUITE
-        );
+        assert_deferred_join(&mut carol);
 
         // End-to-end PQ message exchange on G_new after both deferred join paths.
         alice.select_default_group(new_gid.clone());
         alice.send_app("hello-from-reinit-nip59-defer").await;
         bus.deliver_all();
-        assert!(matches!(
-            bob.tick().await.as_slice(),
-            [Ok(IngestOutcome::Processed)]
-        ));
-        assert!(matches!(
-            carol.tick().await.as_slice(),
-            [Ok(IngestOutcome::Processed)]
-        ));
-        assert!(
-            bob.received_app_payloads()
-                .iter()
-                .any(|p| p == b"hello-from-reinit-nip59-defer")
-        );
-        assert!(
-            carol
-                .received_app_payloads()
-                .iter()
-                .any(|p| p == b"hello-from-reinit-nip59-defer")
-        );
+        for peer in [&mut bob, &mut carol] {
+            assert!(matches!(
+                peer.tick().await.as_slice(),
+                [Ok(IngestOutcome::Processed)]
+            ));
+        }
+        for peer in [&mut bob, &mut carol] {
+            assert!(
+                peer.received_app_payloads()
+                    .iter()
+                    .any(|p| p == b"hello-from-reinit-nip59-defer")
+            );
+        }
     }
 
     #[tokio::test]
@@ -787,42 +728,26 @@ mod pq_simulator {
 
         for inline_ratchet_tree in [true, false] {
             let bus = TransportBus::ordered();
-            let mut alice = ClientBuilder::new(pad32(b"sim-442-alice"))
-                .protocol_profile(ProtocolProfile::Current)
-                .reinit_supported(true)
+            let mut alice = reinit_client(b"sim-442-alice")
                 .welcome_wrap_key_supported(true)
-                .supported_ciphersuites(vec![DEFAULT_CIPHERSUITE, PQ_SUITE])
                 .attach(&bus);
-            let mut bob = ClientBuilder::new(pad32(b"sim-442-bob"))
-                .protocol_profile(ProtocolProfile::Current)
-                .reinit_supported(true)
+            let mut bob = reinit_client(b"sim-442-bob")
                 .welcome_wrap_key_supported(true)
-                .supported_ciphersuites(vec![DEFAULT_CIPHERSUITE, PQ_SUITE])
                 .attach(&bus);
             // Carol omits 0x8014 to exercise per-recipient legacy kind 444 fallback alongside kind 442.
-            let mut carol = ClientBuilder::new(pad32(b"sim-442-carol"))
-                .protocol_profile(ProtocolProfile::Current)
-                .reinit_supported(true)
+            let mut carol = reinit_client(b"sim-442-carol")
                 .welcome_wrap_key_supported(false)
-                .supported_ciphersuites(vec![DEFAULT_CIPHERSUITE, PQ_SUITE])
                 .attach(&bus);
 
-            let bob_kp = bob.fresh_key_package().await;
-            let carol_kp = carol.fresh_key_package().await;
-            let (old_gid, pending) = alice
-                .create_group_with_admins_maybe_pending(
-                    "Sim 442 Mixed ReInit",
-                    vec![bob_kp, carol_kp],
-                    vec![],
-                    vec![],
-                )
-                .await;
-            assert!(pending.is_none());
-            bus.deliver_all();
-            assert!(bob.tick().await.iter().all(Result::is_ok));
-            assert!(carol.tick().await.iter().all(Result::is_ok));
-            bob.select_default_group(old_gid.clone());
-            carol.select_default_group(old_gid.clone());
+            let old_gid = create_old_group(
+                "Sim 442 Mixed ReInit",
+                &mut alice,
+                &mut bob,
+                &mut carol,
+                vec![],
+            )
+            .await;
+            join_old_group(&bus, &mut bob, &mut carol, &old_gid).await;
 
             exchange_offers_over_bus(&mut alice, &old_gid, &mut [&mut bob, &mut carol], &bus).await;
             assert_eq!(bob.storage().list_welcome_wrap_keys().unwrap().len(), 2);
@@ -835,30 +760,10 @@ mod pq_simulator {
             );
             assert_eq!(carol.storage().list_welcome_wrap_keys().unwrap().len(), 0);
 
-            let SendResult::GroupEvolution {
-                msg: phase1_msg,
-                pending: phase1_pending,
-                ..
-            } = alice
-                .engine_mut()
-                .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
-                .expect("prepare Phase-1 ReInit commit")
-            else {
-                panic!("expected GroupEvolution from prepare_reinit_commit");
-            };
-            alice
-                .engine_mut()
-                .confirm_published(phase1_pending)
-                .expect("confirm Phase-1 publish");
-            alice.broadcast_transport(phase1_msg);
-            bus.deliver_all();
+            publish_phase1(&mut alice, &old_gid, &bus);
 
             for peer in [&mut alice, &mut bob, &mut carol] {
-                let outcomes = peer.tick().await;
-                assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
-                peer.engine_mut()
-                    .advance_convergence_inputs_until_settled(&old_gid, u64::MAX)
-                    .expect("settle Phase-1 convergence");
+                settle_phase1(peer, &old_gid).await;
             }
 
             let phase2 = alice
@@ -931,21 +836,7 @@ mod pq_simulator {
             bus.deliver_all();
             assert!(alice.tick().await.iter().all(Result::is_ok));
             assert!(carol.tick().await.iter().all(Result::is_ok));
-            alice.send_app("sim-442-ok").await;
-            bus.deliver_all();
-            assert!(bob.tick().await.iter().all(Result::is_ok));
-            assert!(carol.tick().await.iter().all(Result::is_ok));
-            assert!(
-                bob.received_app_payloads()
-                    .iter()
-                    .any(|p| p == b"sim-442-ok")
-            );
-            assert!(
-                carol
-                    .received_app_payloads()
-                    .iter()
-                    .any(|p| p == b"sim-442-ok")
-            );
+            send_and_receive(&bus, &mut alice, "sim-442-ok", &mut [&mut bob, &mut carol]).await;
 
             alice.restart();
             bob.restart();

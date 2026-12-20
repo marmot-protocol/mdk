@@ -19,8 +19,8 @@ fn compact_inputs_match_checkpoint_hashes() {
 // creation acknowledges Welcomes without the Legacy pending-create filter.
 // The fixture preserves full payload multiplicity, exact state, decryptability,
 // and no-pending-work assertions. It contains synthetic scenario data only.
-async fn check_history(order: ScenarioRelayOrderV2, overflow: bool) {
-    let bytes = offline_catchup::bytes(if overflow { 1024 } else { 368 });
+async fn check_history(order: ScenarioRelayOrderV2, message_count: usize) {
+    let bytes = offline_catchup::bytes(message_count);
     let mut input = resolve_scenario_input_bytes(&bytes).expect("pinned regression input");
     for step in &mut input.scenario.steps {
         if let ScenarioStep::ConfigureRelay {
@@ -104,20 +104,20 @@ async fn check_history(order: ScenarioRelayOrderV2, overflow: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn current_reverse_history_delivers_every_retained_message() {
-    check_history(ScenarioRelayOrderV2::Reverse, false).await;
+    check_history(ScenarioRelayOrderV2::Reverse, 368).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn current_natural_history_control_delivers_every_retained_message() {
-    check_history(ScenarioRelayOrderV2::Natural, false).await;
+    check_history(ScenarioRelayOrderV2::Natural, 368).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn current_reverse_overflow_history_delivers_every_retained_message() {
-    check_history(ScenarioRelayOrderV2::Reverse, true).await;
+    check_history(ScenarioRelayOrderV2::Reverse, 1024).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn current_natural_overflow_history_control_delivers_every_retained_message() {
-    check_history(ScenarioRelayOrderV2::Natural, true).await;
+    check_history(ScenarioRelayOrderV2::Natural, 1024).await;
 }
