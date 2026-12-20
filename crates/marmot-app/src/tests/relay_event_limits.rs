@@ -1131,3 +1131,227 @@ async fn a_sticker_list_refused_for_size_stays_owed_and_sync_reports_it() {
         }
     }
 }
+
+async fn start_nip11_relay_server(
+    body: &'static str,
+) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_clone = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/nostr+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (format!("ws://127.0.0.1:{port}"), hits)
+}
+
+fn remember_member_inboxes_at(app: &MarmotApp, account_id_hex: &str, relays: &[&str], at: u64) {
+    let mut relay_lists = AccountRelayListStatus::empty();
+    relay_lists.inbox.created_at = at;
+    relay_lists.inbox.relays = relays.iter().map(|relay| (*relay).to_owned()).collect();
+    relay_lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(account_id_hex, &relay_lists)
+        .unwrap();
+}
+
+/// A direct invite whose Welcome exceeds every eligible inbox relay's NIP-11
+/// `max_content_length` is refused before the Add Commit is published, even
+/// when the invitee also lists a huge `auth_required` relay and every relay's
+/// `max_message_length` fits the serialized event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_invite_refuses_over_content_limit_even_with_auth_required_relay() {
+    let (content_capped_relay, content_hits) = start_nip11_relay_server(
+        r#"{"supported_nips":[11],"limitation":{"max_message_length":2097152,"max_content_length":200}}"#,
+    )
+    .await;
+    let (auth_big_relay, auth_hits) = start_nip11_relay_server(
+        r#"{"supported_nips":[11,42],"limitation":{"max_message_length":2097152,"auth_required":true}}"#,
+    )
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let bob = home.create_account("bob").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = app_with_event_limits(&dir, relay.clone(), &[("wss://relay.example", 2_097_152)]);
+    app.client("bob")
+        .await
+        .unwrap()
+        .publish_key_package()
+        .await
+        .unwrap();
+    remember_member_inboxes_at(
+        &app,
+        &bob.account_id_hex,
+        &[content_capped_relay.as_str(), auth_big_relay.as_str()],
+        unix_now_seconds() + 60,
+    );
+
+    let mut alice = app.client("alice").await.unwrap();
+    let group = alice
+        .create_group("content-limit-direct", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+    let epoch = alice.runtime.epoch_state(&group).unwrap().epoch();
+    let attempted = relay.attempted_events().len();
+
+    let result = alice
+        .invite_members(&group, &[bob.account_id_hex.as_str()])
+        .await;
+    assert!(
+        content_hits.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "content_capped_relay NIP-11 was not fetched"
+    );
+    assert!(
+        auth_hits.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "auth_big_relay NIP-11 was not fetched"
+    );
+    let error = result.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AppError::EventTooLarge {
+                artifact: OversizedArtifact::Welcome,
+                ..
+            }
+        ),
+        "expected Welcome EventTooLarge, got {error:?}"
+    );
+    assert_eq!(alice.runtime.epoch_state(&group).unwrap().epoch(), epoch);
+    assert_eq!(
+        relay.attempted_events().len(),
+        attempted,
+        "neither the Add Commit nor the Welcome may reach a relay"
+    );
+}
+
+/// A queued invite drained after a settlement window closes applies the same
+/// Welcome content-limit and `auth_required` eligibility admission rule before
+/// publishing the Add Commit.
+#[cfg(feature = "test-policy-overrides")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_invite_refuses_over_content_limit_even_with_auth_required_relay() {
+    const OPEN_WINDOW_QUIESCENCE_MS: u64 = 60_000;
+    let (content_capped_relay, content_hits) = start_nip11_relay_server(
+        r#"{"supported_nips":[11],"limitation":{"max_message_length":2097152,"max_content_length":200}}"#,
+    )
+    .await;
+    let (auth_big_relay, auth_hits) = start_nip11_relay_server(
+        r#"{"supported_nips":[11,42],"limitation":{"max_message_length":2097152,"auth_required":true}}"#,
+    )
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = app_with_config_and_event_limits(
+        &dir,
+        relay.clone(),
+        &[("wss://relay.example", 2_097_152)],
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(OPEN_WINDOW_QUIESCENCE_MS)
+            .with_dev_scheduled_convergence_delay_ms(0),
+    );
+    let carol = super::push_token_reshare::Device::create(&home, &app, "carol").await;
+    let (mut alice, _bob, group) = chat_with_an_open_settlement_window(&home, &app, &relay).await;
+    remember_member_inboxes_at(
+        &app,
+        &carol.account_id_hex,
+        &[content_capped_relay.as_str(), auth_big_relay.as_str()],
+        unix_now_seconds() + 60,
+    );
+    let members = alice.client.runtime.group_record(&group).unwrap().members;
+
+    alice
+        .client
+        .invite_members(&group, &[carol.account_id_hex.as_str()])
+        .await
+        .unwrap()
+        .operation
+        .expect("queued invite accepted");
+    assert!(
+        alice
+            .client
+            .runtime
+            .has_queued_outbound_intents(&group)
+            .unwrap()
+    );
+    drop(alice);
+    let sent_before = relay.attempted_events().len();
+
+    // Reopen Alice with zero settlement quiescence so the queued invite drains
+    // deterministically without a real-time sleep.
+    let settled_app = app_with_config_and_event_limits(
+        &dir,
+        relay.clone(),
+        &[("wss://relay.example", 2_097_152)],
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0),
+    );
+    let mut alice = settled_app.client("alice").await.unwrap();
+    let mut events = Vec::new();
+    for _ in 0..8 {
+        let effects = alice.runtime.advance_convergence(&group).await.unwrap();
+        events.extend(effects.events);
+        if !alice.runtime.has_queued_outbound_intents(&group).unwrap() {
+            break;
+        }
+    }
+    assert!(
+        !alice.runtime.has_queued_outbound_intents(&group).unwrap(),
+        "queued invite should drain once the settlement window closes"
+    );
+
+    assert!(
+        content_hits.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "content_capped_relay NIP-11 was not fetched"
+    );
+    assert!(
+        auth_hits.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "auth_big_relay NIP-11 was not fetched"
+    );
+    let refusals = queued_refusals(&events);
+    assert!(
+        matches!(
+            refusals.as_slice(),
+            [GroupEvent::QueuedIntentRefused {
+                intent_kind,
+                reason,
+                artifact: Some(OversizedArtifact::Welcome),
+                ..
+            }] if intent_kind == "invite" && reason == "event_too_large"
+        ),
+        "{refusals:?}"
+    );
+    assert_eq!(
+        alice.runtime.group_record(&group).unwrap().members,
+        members,
+        "carol must not be added when Welcome exceeds content limit on all eligible relays"
+    );
+    assert_eq!(
+        relay.attempted_events().len(),
+        sent_before,
+        "neither the queued Add Commit nor its Welcome may reach a relay"
+    );
+}

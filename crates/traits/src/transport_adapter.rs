@@ -2036,6 +2036,68 @@ impl EventSizeClass {
         }
         class
     }
+
+    /// Like [`Self::from_rejected_targets`], for an unauthenticated Welcome:
+    /// relays known to reject unauthenticated Welcomes (`welcome_ineligible`)
+    /// cannot mask that every eligible relay refused the Welcome as too large,
+    /// provided no targeted relay (eligible or ineligible) has an ambiguous
+    /// [`TransportEndpointFailureKind::PossiblyExposed`] outcome. When every
+    /// target is ineligible, falls back to all targets so an access-control
+    /// rejection is not misreported as `EventTooLarge`.
+    pub fn from_rejected_welcome_targets(
+        targets: &[TransportEndpoint],
+        failures: &[TransportEndpointFailure],
+        limits: &dyn EventSizeLimits,
+    ) -> Option<Self> {
+        if targets.is_empty() || failures.len() != targets.len() {
+            return None;
+        }
+        let all_ineligible = targets
+            .iter()
+            .all(|endpoint| limits.welcome_ineligible(endpoint));
+        let none_ineligible = targets
+            .iter()
+            .all(|endpoint| !limits.welcome_ineligible(endpoint));
+        if all_ineligible || none_ineligible {
+            return Self::from_rejected_targets(targets, failures);
+        }
+        let mut class = None;
+        for (index, target) in targets.iter().enumerate() {
+            if targets[..index].contains(target) {
+                return None;
+            }
+            let mut matching = failures
+                .iter()
+                .filter(|failure| &failure.endpoint == target);
+            let failure = matching.next()?;
+            if matching.next().is_some() {
+                return None;
+            }
+            if limits.welcome_ineligible(target) {
+                if failure.kind == TransportEndpointFailureKind::PossiblyExposed {
+                    return None;
+                }
+                continue;
+            }
+            if failure.is_endpoint_prohibited() {
+                continue;
+            }
+            if !matches!(
+                failure.kind,
+                TransportEndpointFailureKind::TerminalRejected
+                    | TransportEndpointFailureKind::NotExposed
+            ) || failure.rejection_category != Some(TransportEndpointRejectionCategory::TooLarge)
+            {
+                return None;
+            }
+            let next = failure.size_class?;
+            if class.is_some_and(|previous| previous != next) {
+                return None;
+            }
+            class = Some(next);
+        }
+        class
+    }
 }
 
 impl fmt::Display for EventSizeClass {
@@ -2420,6 +2482,13 @@ pub trait TransportAdapter: Send + Sync {
         None
     }
 
+    /// The byte length of `event.content` in `message` as this transport sends
+    /// it: what NIP-11 `limitation.max_content_length` is measured in. Sends
+    /// nothing. An adapter that does not measure event content returns `None`.
+    fn event_content_len(&self, _message: &TransportMessage) -> Option<usize> {
+        None
+    }
+
     /// Look up, and cache for [`Self::event_size_limits`], the size limits of
     /// `endpoints` (mdk#3499). A session awaits this before a command whose
     /// size checks read those limits, so no check waits on the network. A
@@ -2510,10 +2579,17 @@ pub enum TransportReadBack {
 /// ([`TransportAdapter::event_size_limits`]). Reads never fetch, so a size
 /// check made while a command runs waits on nothing (mdk#3499).
 pub trait EventSizeLimits: Send + Sync {
-    /// The endpoint's cached limit in event bytes, as
+    /// The endpoint's cached limit in serialized event JSON bytes, as
     /// [`TransportAdapter::event_len`] measures them; `None` when unknown.
     /// Never fetches.
     fn max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize>;
+
+    /// The endpoint's cached NIP-11 `limitation.max_content_length` limit in
+    /// bytes of `event.content`; `None` when unknown or unadvertised. Never
+    /// fetches.
+    fn max_content_bytes(&self, _endpoint: &TransportEndpoint) -> Option<usize> {
+        None
+    }
 
     /// The endpoints of `target` a publish sends to, named as
     /// [`Self::max_event_bytes`] reads them. An endpoint left out is one the
@@ -2521,6 +2597,13 @@ pub trait EventSizeLimits: Send + Sync {
     /// every endpoint of `target`.
     fn publish_endpoints(&self, target: &TransportPublishTarget) -> Vec<TransportEndpoint> {
         target.endpoints().to_vec()
+    }
+
+    /// Whether `endpoint` is known to reject unauthenticated Welcome publishes
+    /// (for example, NIP-11 `limitation.auth_required: true`, since Welcomes
+    /// never send NIP-42 AUTH). Read from cache only; never fetches.
+    fn welcome_ineligible(&self, _endpoint: &TransportEndpoint) -> bool {
+        false
     }
 }
 
@@ -2541,6 +2624,40 @@ impl dyn EventSizeLimits + '_ {
                 .is_none_or(|limit| event_len <= limit)
         });
         (!endpoints.is_empty() && !fits_one).then(|| EventSizeClass::of_bytes(event_len))
+    }
+
+    /// Like [`Self::size_class_over`], for an unauthenticated Welcome: relays
+    /// known to reject unauthenticated Welcomes (`welcome_ineligible`) cannot
+    /// mask that every eligible relay rejects `(event_len, content_len)` as too
+    /// large. When every endpoint is ineligible, falls back to all reachable
+    /// endpoints so an access-control gate is not misreported as `EventTooLarge`.
+    pub fn welcome_size_class_over(
+        &self,
+        event_len: usize,
+        content_len: usize,
+        target: &TransportPublishTarget,
+    ) -> Option<EventSizeClass> {
+        let endpoints = self.publish_endpoints(target);
+        if endpoints.is_empty() {
+            return None;
+        }
+        let eligible: Vec<_> = endpoints
+            .iter()
+            .filter(|endpoint| !self.welcome_ineligible(endpoint))
+            .collect();
+        let checked = if eligible.is_empty() {
+            endpoints.iter().collect::<Vec<_>>()
+        } else {
+            eligible
+        };
+        let fits_one = checked.iter().any(|endpoint| {
+            self.max_event_bytes(endpoint)
+                .is_none_or(|limit| event_len <= limit)
+                && self
+                    .max_content_bytes(endpoint)
+                    .is_none_or(|limit| content_len <= limit)
+        });
+        (!fits_one).then(|| EventSizeClass::of_bytes(event_len))
     }
 }
 
@@ -4657,5 +4774,139 @@ mod tests {
         assert_eq!(fanout.target_last_attempt_at_ms(1), Some(10_000));
         assert_eq!(fanout.first_attempt_at_ms(), Some(10_000));
         fanout.validate_successor_of(&before).unwrap();
+    }
+
+    #[test]
+    fn welcome_size_class_over_enforces_content_limits_and_excludes_auth_required() {
+        struct MapLimits {
+            limits: std::collections::HashMap<String, Option<usize>>,
+            content_limits: std::collections::HashMap<String, Option<usize>>,
+            ineligible: std::collections::HashSet<String>,
+        }
+        impl EventSizeLimits for MapLimits {
+            fn max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+                self.limits.get(endpoint.as_str()).copied().flatten()
+            }
+            fn max_content_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+                self.content_limits
+                    .get(endpoint.as_str())
+                    .copied()
+                    .flatten()
+            }
+            fn welcome_ineligible(&self, endpoint: &TransportEndpoint) -> bool {
+                self.ineligible.contains(endpoint.as_str())
+            }
+        }
+        let target = |urls: &[&str]| TransportPublishTarget::Inbox {
+            recipient: MemberId::new(vec![1; 32]),
+            endpoints: urls
+                .iter()
+                .map(|url| TransportEndpoint((*url).to_owned()))
+                .collect(),
+        };
+        let limits = MapLimits {
+            limits: [
+                ("wss://small.example".to_owned(), Some(65_536)),
+                ("wss://content-capped.example".to_owned(), Some(131_072)),
+                ("wss://auth-big.example".to_owned(), Some(2_097_152)),
+            ]
+            .into_iter()
+            .collect(),
+            content_limits: [("wss://content-capped.example".to_owned(), Some(65_536))]
+                .into_iter()
+                .collect(),
+            ineligible: ["wss://auth-big.example".to_owned()].into_iter().collect(),
+        };
+        let dyn_limits: &dyn EventSizeLimits = &limits;
+
+        // Separate content limit (64 KiB) + 128 KiB event limit.
+        assert_eq!(
+            dyn_limits.welcome_size_class_over(
+                65_900,
+                65_400,
+                &target(&["wss://content-capped.example"])
+            ),
+            None
+        );
+        assert_eq!(
+            dyn_limits.welcome_size_class_over(
+                66_100,
+                65_600,
+                &target(&["wss://content-capped.example"])
+            ),
+            Some(EventSizeClass::From64To128Kib)
+        );
+        // A 2 MiB auth-required relay does not mask a small or content-capped eligible relay.
+        assert_eq!(
+            dyn_limits.welcome_size_class_over(
+                100_000,
+                99_500,
+                &target(&["wss://small.example", "wss://auth-big.example"])
+            ),
+            Some(EventSizeClass::From64To128Kib)
+        );
+        assert_eq!(
+            dyn_limits.welcome_size_class_over(
+                66_100,
+                65_600,
+                &target(&["wss://content-capped.example", "wss://auth-big.example"])
+            ),
+            Some(EventSizeClass::From64To128Kib)
+        );
+        // Only ineligible relays -> does not misreport a fitting Welcome as EventTooLarge.
+        assert_eq!(
+            dyn_limits.welcome_size_class_over(10_000, 9_600, &target(&["wss://auth-big.example"])),
+            None
+        );
+
+        // Publish-time classification: an explicit AuthRequired failure on the
+        // auth-required relay does not mask TooLarge on the eligible relay, but
+        // an ambiguous PossiblyExposed outcome on the auth-required relay does
+        // prevent a definitive EventTooLarge classification.
+        let eligible_ep = TransportEndpoint("wss://content-capped.example".to_owned());
+        let auth_ep = TransportEndpoint("wss://auth-big.example".to_owned());
+        let too_large = TransportEndpointFailure {
+            endpoint: eligible_ep.clone(),
+            reason: TransportEndpointFailure::OVER_KNOWN_LIMIT_REASON.to_owned(),
+            kind: TransportEndpointFailureKind::NotExposed,
+            rejection_category: Some(TransportEndpointRejectionCategory::TooLarge),
+            size_class: Some(EventSizeClass::From64To128Kib),
+            required_pow_difficulty: None,
+            pre_send: true,
+        };
+        let auth_rejected = TransportEndpointFailure {
+            endpoint: auth_ep.clone(),
+            reason: "auth-required: must authenticate".to_owned(),
+            kind: TransportEndpointFailureKind::TerminalRejected,
+            rejection_category: Some(TransportEndpointRejectionCategory::AuthRequired),
+            size_class: None,
+            required_pow_difficulty: None,
+            pre_send: false,
+        };
+        let auth_possibly_exposed = TransportEndpointFailure {
+            endpoint: auth_ep.clone(),
+            reason: "relay publish timed out".to_owned(),
+            kind: TransportEndpointFailureKind::PossiblyExposed,
+            rejection_category: None,
+            size_class: None,
+            required_pow_difficulty: None,
+            pre_send: false,
+        };
+        assert_eq!(
+            EventSizeClass::from_rejected_welcome_targets(
+                &[eligible_ep.clone(), auth_ep.clone()],
+                &[too_large.clone(), auth_rejected],
+                dyn_limits,
+            ),
+            Some(EventSizeClass::From64To128Kib)
+        );
+        assert_eq!(
+            EventSizeClass::from_rejected_welcome_targets(
+                &[eligible_ep, auth_ep],
+                &[too_large, auth_possibly_exposed],
+                dyn_limits,
+            ),
+            None
+        );
     }
 }

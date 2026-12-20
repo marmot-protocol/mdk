@@ -105,6 +105,11 @@ struct Nip11Document {
     /// `limitation.max_message_length`: the largest WebSocket message the
     /// relay accepts, in bytes.
     max_message_length: Option<usize>,
+    /// `limitation.max_content_length`: the largest `event.content` string
+    /// the relay accepts, in bytes/characters.
+    max_content_length: Option<usize>,
+    /// `limitation.auth_required`: whether the relay requires NIP-42 AUTH.
+    auth_required: bool,
     /// `limitation.min_pow_difficulty`: minimum NIP-13 leading zero bits the
     /// relay advertises.
     min_pow_difficulty: Option<u8>,
@@ -119,6 +124,15 @@ impl Nip11Document {
             .and_then(serde_json::Value::as_u64)
             .filter(|length| *length > 0)
             .map(|length| usize::try_from(length).unwrap_or(usize::MAX));
+        let max_content_length = limitation
+            .and_then(|limitation| limitation.get("max_content_length"))
+            .and_then(serde_json::Value::as_u64)
+            .filter(|length| *length > 0)
+            .map(|length| usize::try_from(length).unwrap_or(usize::MAX));
+        let auth_required = limitation
+            .and_then(|limitation| limitation.get("auth_required"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
         let min_pow_difficulty = limitation
             .and_then(|limitation| limitation.get("min_pow_difficulty"))
             .and_then(serde_json::Value::as_u64)
@@ -127,6 +141,8 @@ impl Nip11Document {
         Ok(Self {
             caps: RelayCaps::from_nip11(&document),
             max_message_length,
+            max_content_length,
+            auth_required,
             min_pow_difficulty,
         })
     }
@@ -248,6 +264,7 @@ impl RelayCapsCache {
             ..Self::default()
         }
     }
+
     /// The relay's caps, from cache or a fresh fetch under `policy`.
     /// `None` (unknown) when the document is missing, malformed, unreachable or refused.
     pub(crate) async fn caps_with_policy(
@@ -263,6 +280,7 @@ impl RelayCapsCache {
     /// The largest WebSocket message the relay advertises under `policy`, from
     /// the same cached document as [`Self::caps_with_policy`]. `None` when it
     /// advertises none or the document is unknown.
+    #[cfg(test)]
     pub(crate) async fn max_message_length_with_policy(
         &self,
         endpoint: &str,
@@ -273,14 +291,25 @@ impl RelayCapsCache {
             .and_then(|document| document.max_message_length)
     }
 
-    /// [`Self::max_message_length_with_policy`] from a document already
-    /// cached and still fresh, read without I/O (mdk#3499). `None` also while
-    /// the relay's document is being fetched.
-    pub(crate) fn cached_max_message_length_with_policy(
+    /// `(max_message_length, max_content_length)` advertised in `endpoint`'s
+    /// NIP-11 document under `policy`, fetching if needed.
+    pub(crate) async fn advertised_event_limits_with_policy(
         &self,
         endpoint: &str,
         policy: &RelaySafetyPolicy,
-    ) -> Option<usize> {
+    ) -> (Option<usize>, Option<usize>) {
+        self.document(endpoint, policy)
+            .await
+            .map_or((None, None), |document| {
+                (document.max_message_length, document.max_content_length)
+            })
+    }
+
+    fn cached_document_with_policy(
+        &self,
+        endpoint: &str,
+        policy: &RelaySafetyPolicy,
+    ) -> Option<Nip11Document> {
         let url = document_url(endpoint, policy).ok()?;
         let slot = self
             .slots
@@ -292,7 +321,31 @@ impl RelayCapsCache {
         let entry = cached
             .as_ref()
             .filter(|entry| Instant::now() < entry.fresh_until)?;
-        entry.document?.max_message_length
+        entry.document
+    }
+
+    /// Cached `(max_message_length, max_content_length)` from a fresh NIP-11
+    /// document, read without I/O (mdk#3499).
+    pub(crate) fn cached_advertised_event_limits_with_policy(
+        &self,
+        endpoint: &str,
+        policy: &RelaySafetyPolicy,
+    ) -> (Option<usize>, Option<usize>) {
+        self.cached_document_with_policy(endpoint, policy)
+            .map_or((None, None), |document| {
+                (document.max_message_length, document.max_content_length)
+            })
+    }
+
+    /// Whether a fresh cached NIP-11 document for `endpoint` advertises
+    /// `limitation.auth_required: true`. Read without I/O.
+    pub(crate) fn cached_auth_required_with_policy(
+        &self,
+        endpoint: &str,
+        policy: &RelaySafetyPolicy,
+    ) -> bool {
+        self.cached_document_with_policy(endpoint, policy)
+            .is_some_and(|document| document.auth_required)
     }
 
     /// Cached minimum NIP-13 proof-of-work difficulty for `endpoint`, taking

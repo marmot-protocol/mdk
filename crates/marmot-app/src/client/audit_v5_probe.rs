@@ -265,6 +265,10 @@ impl InboxSealer for ProbeSealer {
         self.inner
             .sealed_welcome_len_with_pow(welcome, pow_difficulty)
     }
+
+    fn sealed_welcome_content_len(&self, welcome: &OutboundWelcome) -> usize {
+        self.inner.sealed_welcome_content_len(welcome)
+    }
 }
 
 pub(crate) struct WelcomeProbe {

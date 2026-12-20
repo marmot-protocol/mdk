@@ -561,6 +561,7 @@ where
             &pass.endpoints,
         )?;
         self.settle_met_welcome(&fanout.exact_message, accepted_total, fanout.required_acks);
+        self.update_welcome_route_refresh_state(&fanout, report.accepted.len());
         self.record_v5_welcome_publish_finished(
             &pass.v5_welcome,
             Some(&report),

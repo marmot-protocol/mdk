@@ -375,6 +375,8 @@ fn a_full_cache_drops_the_idle_entry_due_soonest() {
                 document: Some(Nip11Document {
                     caps: RelayCaps::default(),
                     max_message_length: None,
+                    max_content_length: None,
+                    auth_required: false,
                     min_pow_difficulty: None,
                 }),
                 fresh_until: now + Duration::from_secs(fresh_for),
@@ -706,4 +708,35 @@ async fn nip11_min_pow_difficulty_is_cached_and_learned_pow_takes_maximum() {
         cache.cached_min_pow_difficulty_with_policy(&relay, &policy),
         Some(20)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nip11_max_content_length_and_auth_required_are_parsed_and_cached() {
+    let server = DocumentServer::start(Reply::Document {
+        status: 200,
+        body: r#"{"supported_nips":[11,42],"limitation":{"max_message_length":524288,"max_content_length":65536,"auth_required":true}}"#
+            .to_owned(),
+    })
+    .await;
+    let relay = server.relay("/");
+    let cache = cache_with(no_dns());
+    let policy = transport_nostr::RelaySafetyPolicy::with_allow_loopback(true);
+
+    assert_eq!(
+        cache.cached_advertised_event_limits_with_policy(&relay, &policy),
+        (None, None)
+    );
+    assert!(!cache.cached_auth_required_with_policy(&relay, &policy));
+
+    assert_eq!(
+        cache
+            .advertised_event_limits_with_policy(&relay, &policy)
+            .await,
+        (Some(524_288), Some(65_536))
+    );
+    assert_eq!(
+        cache.cached_advertised_event_limits_with_policy(&relay, &policy),
+        (Some(524_288), Some(65_536))
+    );
+    assert!(cache.cached_auth_required_with_policy(&relay, &policy));
 }

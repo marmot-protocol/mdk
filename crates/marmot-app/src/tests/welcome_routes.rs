@@ -315,3 +315,96 @@ async fn a_failed_inbox_lookup_is_recorded_and_keeps_the_pacing() {
     );
     assert_eq!(run_owed_lookups(&alice).await, [false], "looked up again");
 }
+
+/// When a Welcome publish fails on every cached inbox relay (0 accepted),
+/// MDK paces a directory kind-10050 refresh lookup without waiting for the
+/// 24-hour retry record to expire, and merges newly discovered inbox relays
+/// into the owed fanout on the next retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_target_welcome_failure_refreshes_inbox_routes_and_delivers_on_retry() {
+    let bob_dir = tempfile::tempdir().unwrap();
+    let bob = AccountHome::open(bob_dir.path())
+        .create_account("bob")
+        .unwrap();
+    let bob_id = bob.account_id_hex.clone();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let bob_app = MarmotApp::with_relay(bob_dir.path(), "wss://relay.example")
+        .with_test_relay_client(relay.clone());
+    let key_package = fresh_key_package_for_account(&bob_app, &bob, false).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let now = unix_now_seconds();
+    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    fetcher.events.lock().unwrap().extend([
+        member_resolution_key_package_event(&bob, key_package),
+        NostrTransportEvent::new_unsigned_at(
+            bob_id.clone(),
+            KIND_NIP65_RELAY_LIST,
+            vec![vec!["r".into(), "wss://shared.example".into()]],
+            String::new(),
+            now - 100,
+        ),
+        bob_inbox_list(&bob_id, BOB_INBOX, now - 100),
+    ]);
+    let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+        .with_test_relay_client(relay.clone());
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        None,
+        relay.clone(),
+        fetcher.clone(),
+        false,
+    );
+    relay.make_endpoints_unavailable(&[BOB_INBOX]);
+    let mut alice = app.client("alice").await.unwrap();
+    let clock = Arc::new(TestClock(AtomicU64::new(now)));
+    *alice.runtime = alice.runtime.with_maintenance_sources(
+        clock.clone(),
+        Arc::new(marmot_session::SystemMonotonicClock::default()),
+        Arc::new(marmot_session::OsEntropy),
+    );
+    let _group = alice
+        .create_group("refresh-on-all-fail", &[&bob_id])
+        .await
+        .unwrap()
+        .operation
+        .expect("bob is eligible");
+    assert_eq!(
+        alice.pending_welcome_deliveries().unwrap().len(),
+        1,
+        "all cached inbox relays rejected the Welcome"
+    );
+
+    // Bob updates his kind 10050 inbox list to a working relay.
+    fetcher
+        .events
+        .lock()
+        .unwrap()
+        .push(bob_inbox_list(&bob_id, BOB_NEW_INBOX, now + 10));
+
+    // The all-target failure scheduled an inbox-route refresh lookup without
+    // waiting for the 24-hour fanout record to expire.
+    assert_eq!(run_owed_lookups(&alice).await, [true]);
+    alice.refresh_routing().unwrap();
+
+    // Advance past the normal retry backoff (still well inside 24h) and retry.
+    clock.0.store(now + 120, Ordering::SeqCst);
+    alice.run_due_maintenance().await.unwrap();
+    assert!(
+        alice.pending_welcome_deliveries().unwrap().is_empty(),
+        "the Welcome delivered to Bob's newly discovered inbox relay"
+    );
+    assert!(
+        relay
+            .attempted_publish_routes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(kind, endpoints)| *kind == 1059
+                && endpoints
+                    .iter()
+                    .any(|endpoint| endpoint.0.starts_with(BOB_NEW_INBOX)))
+    );
+}

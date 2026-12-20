@@ -6075,7 +6075,12 @@ where
             .iter()
             .filter_map(|welcome| {
                 let target = self.routing.publish_target(welcome).ok()?;
-                Some((welcome.id.clone(), size_class(welcome, &target)?))
+                let event_len = self.adapter.event_len(welcome)?;
+                let content_len = self.adapter.event_content_len(welcome).unwrap_or(event_len);
+                Some((
+                    welcome.id.clone(),
+                    limits.welcome_size_class_over(event_len, content_len, &target)?,
+                ))
             })
             .collect();
         let (_, size_class) = oversized_welcomes.first()?.clone();
@@ -7808,8 +7813,9 @@ where
                 // commit, did not fail; the pass that completed it reported it.
                 if !frozen_fanout_report(&fanout).met_required_acks() {
                     let reason = "insufficient publish acknowledgements".to_owned();
+                    let limits = self.adapter.event_size_limits();
                     output.failures.push(PublishFailure {
-                        oversized: OversizedEvent::of_fanout(&fanout),
+                        oversized: OversizedEvent::of_fanout(&fanout, limits.as_ref()),
                         no_usable_relay: has_no_usable_relay(&fanout),
                         message_id: fanout
                             .published_message_id()
@@ -9083,6 +9089,7 @@ where
             // this retry included, so it stops being owed now rather than at
             // the next open.
             self.settle_met_welcome(&fanout.exact_message, accepted_total, required_acks);
+            self.update_welcome_route_refresh_state(&fanout, pass_report.accepted.len());
             // After the mark, so retention is what this pass left stored.
             self.record_v5_welcome_publish_finished(
                 &v5_welcome,
@@ -9965,8 +9972,9 @@ where
                 None
             } else if !status.met_required_acks {
                 let reason = "insufficient publish acknowledgements".to_owned();
+                let limits = self.adapter.event_size_limits();
                 output.failures.push(PublishFailure {
-                    oversized: OversizedEvent::of_fanout(&fanout),
+                    oversized: OversizedEvent::of_fanout(&fanout, limits.as_ref()),
                     no_usable_relay: has_no_usable_relay(&fanout),
                     message_id: report.message_id.clone(),
                     reason: reason.clone(),
@@ -9986,8 +9994,10 @@ where
                 && !self.welcome_past_deadline_now(fanout.message_id())
                 && let Some(recipient) = welcome_recipient(&fanout.request().message)
             {
+                let limits = self.adapter.event_size_limits();
                 output.welcome_failures.push(WelcomeDeliveryFailure {
-                    size_class: OversizedEvent::of_fanout(&fanout).map(|cause| cause.size_class),
+                    size_class: OversizedEvent::of_fanout(&fanout, limits.as_ref())
+                        .map(|cause| cause.size_class),
                     message_id: fanout.message_id().clone(),
                     recipient,
                     group_id: fanout.group_id().cloned(),
@@ -10248,13 +10258,20 @@ where
                 output.absorb_session_effects(effects, queue);
             }
             MlsSettlement::RollBack(pending) => {
-                let oversized = OversizedEvent::of_fanout(fanout);
+                let limits = self.adapter.event_size_limits();
+                let oversized = OversizedEvent::of_fanout(fanout, limits.as_ref());
                 // The commit's staged Welcomes, which a host's invite does not
                 // carry on the fanout.
                 let unretired = oversized
                     .map(|_| self.unretired_welcomes(self.staged_welcomes_of_fanout(fanout)));
-                let effects =
-                    roll_back_failed_fanout(&mut self.session, pending, fanout, pass).await;
+                let effects = roll_back_failed_fanout(
+                    &mut self.session,
+                    pending,
+                    fanout,
+                    pass,
+                    limits.as_ref(),
+                )
+                .await;
                 // Recorded even when the rollback fails after it committed.
                 if let (Some(oversized), Some(unretired)) = (oversized, unretired) {
                     let retired = self.retired_welcomes(unretired);
@@ -10754,7 +10771,9 @@ where
         // reconstruct a definitive earlier refusal. A crash before finish
         // bookkeeping or expired records can hide an earlier exposure: this
         // diagnosis explains the observed attempt, not delivery.
-        let oversized = OversizedEvent::of_first_legacy_welcome_attempt(&fanout, &result);
+        let limits = self.adapter.event_size_limits();
+        let oversized =
+            OversizedEvent::of_first_legacy_welcome_attempt(&fanout, &result, limits.as_ref());
         let report = match result {
             Ok(report) => report,
             Err(error) => {
@@ -10817,6 +10836,7 @@ where
                 // An earlier acceptance may already meet the policy, stored
                 // before a stop interrupted its mark.
                 self.settle_met_welcome(&fanout.exact_message, accepted_before, required_acks);
+                self.update_welcome_route_refresh_state(&fanout, 0);
                 self.record_v5_welcome_publish_finished(
                     &v5_welcome,
                     endpoint_report.as_ref(),
@@ -10936,6 +10956,7 @@ where
             owned_endpoints,
         );
         let accepted_by_any_endpoint = accepted_total > 0;
+        self.update_welcome_route_refresh_state(&fanout, report.accepted.len());
         self.record_audit_event(
             audit_group_id.as_ref(),
             Some(publish_context.clone()),
@@ -11003,6 +11024,18 @@ where
             terminal_failure: !published && !accepted_by_any_endpoint && !fanout.possible_exposure,
             ..PublishStatus::default()
         })
+    }
+
+    pub(super) fn update_welcome_route_refresh_state(
+        &self,
+        fanout: &DurableTransportFanout,
+        accepted_total: usize,
+    ) {
+        if accepted_total > 0 {
+            self.note_welcome_delivered_to_route(&fanout.exact_message);
+        } else if welcome_all_targets_failed(fanout) {
+            self.note_welcome_all_targets_failed(&fanout.exact_message);
+        }
     }
 
     fn fanout_retention_deadline(&self) -> Timestamp {
@@ -11933,8 +11966,9 @@ impl<R: TransportRoutingPolicy> WelcomeSizeCheck for WelcomeSizes<'_, R> {
                 .get(&welcome.recipient)
                 .copied()
                 .unwrap_or(0);
-            self.limits.size_class_over(
+            self.limits.welcome_size_class_over(
                 self.sealer.sealed_welcome_len_with_pow(welcome, pow),
+                self.sealer.sealed_welcome_content_len(welcome),
                 &target,
             )
         })
@@ -12021,6 +12055,22 @@ fn welcome_recipient(message: &TransportMessage) -> Option<MemberId> {
         TransportEnvelope::Welcome { recipient } => Some(recipient.clone()),
         TransportEnvelope::GroupMessage { .. } => None,
     }
+}
+
+/// Whether `fanout` is a Welcome whose every cached target has failed (`0`
+/// accepted and none left unattempted).
+fn welcome_all_targets_failed(fanout: &DurableTransportFanout) -> bool {
+    matches!(
+        fanout.exact_message.envelope,
+        TransportEnvelope::Welcome { .. }
+    ) && !fanout.targets.is_empty()
+        && fanout.targets.iter().all(|target| {
+            matches!(
+                target.state,
+                TransportFanoutAttemptState::AttemptedFailed
+                    | TransportFanoutAttemptState::PolicyProhibited
+            )
+        })
 }
 
 /// How long `message` had existed at `now`, from its outer `created_at`, for
@@ -12342,9 +12392,10 @@ fn roll_back_failed_fanout<'a>(
     pending: PendingStateRef,
     fanout: &'a mut OutboundFanout,
     pass: RollbackPass,
+    limits: &'a dyn cgka_traits::EventSizeLimits,
 ) -> Pin<Box<impl Future<Output = SessionResult<SessionEffects>> + 'a>> {
     Box::pin(async move {
-        match OversizedEvent::of_fanout(fanout) {
+        match OversizedEvent::of_fanout(fanout, limits) {
             Some(oversized) => {
                 session
                     .publish_refused_as_too_large(
@@ -12409,6 +12460,7 @@ impl OversizedEvent {
     fn of_first_legacy_welcome_attempt(
         fanout: &DurableTransportFanout,
         result: &Result<TransportPublishReport, TransportAdapterError>,
+        limits: &dyn cgka_traits::EventSizeLimits,
     ) -> Option<Self> {
         if !matches!(
             fanout.exact_message.envelope,
@@ -12425,9 +12477,10 @@ impl OversizedEvent {
             Ok(_) => return None,
             Err(error) => error.publish_endpoint_failures(),
         };
-        let size_class = cgka_traits::EventSizeClass::from_rejected_targets(
+        let size_class = cgka_traits::EventSizeClass::from_rejected_welcome_targets(
             fanout.target.endpoints(),
             failures,
+            limits,
         )?;
         Some(Self {
             artifact: OversizedArtifact::Welcome,
@@ -12435,7 +12488,10 @@ impl OversizedEvent {
         })
     }
 
-    fn of_fanout(fanout: &OutboundFanout) -> Option<Self> {
+    fn of_fanout(
+        fanout: &OutboundFanout,
+        limits: &dyn cgka_traits::EventSizeLimits,
+    ) -> Option<Self> {
         if fanout.possible_exposure()
             || fanout.outcome().accepted_targets != 0
             || fanout.outcome().outstanding_targets != 0
@@ -12445,14 +12501,23 @@ impl OversizedEvent {
         let failures = (0..fanout.request().target.endpoints().len())
             .map(|index| fanout.target_failure(index).cloned())
             .collect::<Option<Vec<_>>>()?;
-        let size_class = cgka_traits::EventSizeClass::from_rejected_targets(
-            fanout.request().target.endpoints(),
-            &failures,
-        )?;
-        let artifact = if matches!(
+        let is_welcome = matches!(
             fanout.request().message.envelope,
             TransportEnvelope::Welcome { .. }
-        ) {
+        );
+        let size_class = if is_welcome {
+            cgka_traits::EventSizeClass::from_rejected_welcome_targets(
+                fanout.request().target.endpoints(),
+                &failures,
+                limits,
+            )?
+        } else {
+            cgka_traits::EventSizeClass::from_rejected_targets(
+                fanout.request().target.endpoints(),
+                &failures,
+            )?
+        };
+        let artifact = if is_welcome {
             OversizedArtifact::Welcome
         } else if fanout.application_message().is_some() {
             OversizedArtifact::ApplicationMessage
@@ -12849,8 +12914,14 @@ mod tests {
                 },
             )
             .unwrap();
+        struct NoLimits;
+        impl cgka_traits::EventSizeLimits for NoLimits {
+            fn max_event_bytes(&self, _endpoint: &TransportEndpoint) -> Option<usize> {
+                None
+            }
+        }
         assert!(fanout.possible_exposure());
-        assert_eq!(OversizedEvent::of_fanout(&fanout), None);
+        assert_eq!(OversizedEvent::of_fanout(&fanout, &NoLimits), None);
     }
 
     /// A publish outcome records each failed relay's adapter reason, and audit
@@ -12968,8 +13039,22 @@ mod tests {
                 }],
             ),
         ));
+        struct TestLimits {
+            auth_required: std::collections::HashSet<String>,
+        }
+        impl cgka_traits::EventSizeLimits for TestLimits {
+            fn max_event_bytes(&self, _endpoint: &TransportEndpoint) -> Option<usize> {
+                None
+            }
+            fn welcome_ineligible(&self, endpoint: &TransportEndpoint) -> bool {
+                self.auth_required.contains(endpoint.as_str())
+            }
+        }
+        let no_limits = TestLimits {
+            auth_required: std::collections::HashSet::new(),
+        };
         assert_eq!(
-            OversizedEvent::of_first_legacy_welcome_attempt(&fanout, &result),
+            OversizedEvent::of_first_legacy_welcome_attempt(&fanout, &result, &no_limits),
             Some(OversizedEvent {
                 artifact: OversizedArtifact::Welcome,
                 size_class: cgka_traits::EventSizeClass::Under64Kib
@@ -12979,7 +13064,7 @@ mod tests {
         fanout.targets[0].state = TransportFanoutAttemptState::AttemptedFailed;
         fanout.targets[0].failure_code = Some("transport_rejected".into());
         assert_eq!(
-            OversizedEvent::of_first_legacy_welcome_attempt(&fanout, &result),
+            OversizedEvent::of_first_legacy_welcome_attempt(&fanout, &result, &no_limits),
             None,
             "coarse prior evidence cannot be reconstructed as definite"
         );
@@ -12988,7 +13073,7 @@ mod tests {
         fanout.targets[0].failure_code = None;
         fanout.possible_exposure = true;
         assert_eq!(
-            OversizedEvent::of_first_legacy_welcome_attempt(&fanout, &result),
+            OversizedEvent::of_first_legacy_welcome_attempt(&fanout, &result, &no_limits),
             None
         );
         fanout.possible_exposure = false;
@@ -12997,11 +13082,59 @@ mod tests {
             unreachable!()
         };
         endpoints.push(other.clone());
-        fanout.targets.push(new_fanout_target(other));
+        fanout.targets.push(new_fanout_target(other.clone()));
         assert_eq!(
-            OversizedEvent::of_first_legacy_welcome_attempt(&fanout, &result),
+            OversizedEvent::of_first_legacy_welcome_attempt(&fanout, &result, &no_limits),
             None,
             "a partial endpoint list cannot prove the original snapshot refused"
+        );
+        // An auth-required relay rejecting with AuthRequired must not mask a
+        // size refusal on the only eligible relay.
+        let auth_limits = TestLimits {
+            auth_required: [other.0.clone()].into_iter().collect(),
+        };
+        let combined = Err(TransportAdapterError::PublishEndpoints(
+            cgka_traits::TransportPublishFailure::with_endpoint_failures(
+                "publish rejected",
+                vec![
+                    TransportEndpointFailure {
+                        pre_send: true,
+                        endpoint: fanout.targets[0].endpoint.clone(),
+                        reason: TransportEndpointFailure::OVER_KNOWN_LIMIT_REASON.into(),
+                        kind: TransportEndpointFailureKind::TerminalRejected,
+                        rejection_category: Some(TransportEndpointRejectionCategory::TooLarge),
+                        size_class: Some(cgka_traits::EventSizeClass::Under64Kib),
+                        required_pow_difficulty: None,
+                    },
+                    TransportEndpointFailure {
+                        pre_send: false,
+                        endpoint: other.clone(),
+                        reason: "relay rejected event (auth-required)".into(),
+                        kind: TransportEndpointFailureKind::TerminalRejected,
+                        rejection_category: Some(TransportEndpointRejectionCategory::AuthRequired),
+                        size_class: None,
+                        required_pow_difficulty: None,
+                    },
+                ],
+            ),
+        ));
+        assert_eq!(
+            OversizedEvent::of_first_legacy_welcome_attempt(&fanout, &combined, &auth_limits),
+            Some(OversizedEvent {
+                artifact: OversizedArtifact::Welcome,
+                size_class: cgka_traits::EventSizeClass::Under64Kib
+            })
+        );
+        // When every endpoint is auth-required, fall back to all endpoints so
+        // an access-control rejection is not misclassified as EventTooLarge.
+        let all_auth_limits = TestLimits {
+            auth_required: [fanout.targets[0].endpoint.0.clone(), other.0]
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(
+            OversizedEvent::of_first_legacy_welcome_attempt(&fanout, &combined, &all_auth_limits),
+            None
         );
     }
 

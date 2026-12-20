@@ -776,16 +776,16 @@ impl InboxSealer for NostrInboxSealer {
             base.saturating_add(crate::nip59::pow_nonce_tag_max_overhead(pow_difficulty))
         }
     }
+
+    fn sealed_welcome_content_len(&self, welcome: &OutboundWelcome) -> usize {
+        sealed_welcome_content_len(welcome)
+    }
 }
 
-/// Exact JSON byte length of the kind-1059 event [`InboxSealer::seal_welcome`]
-/// produces for `welcome`, computed without the signer. `0` when `welcome` has
-/// no metadata, since such a Welcome cannot be sealed.
-///
-/// Exact while the rumor, seal and wrap `created_at` values each have ten
-/// decimal digits (2001-09-09 to 2286-11-20). That covers the NIP-59 seal and
-/// wrap timestamps (now minus up to two days) and any plausible clock.
-pub fn sealed_welcome_event_len(welcome: &OutboundWelcome) -> usize {
+/// Exact `event.content` byte length of the kind-1059 event
+/// [`InboxSealer::seal_welcome`] produces for `welcome`, computed without the
+/// signer. `0` when `welcome` has no metadata or cannot be sealed.
+pub fn sealed_welcome_content_len(welcome: &OutboundWelcome) -> usize {
     let Some(metadata) = &welcome.metadata else {
         return 0;
     };
@@ -796,13 +796,11 @@ pub fn sealed_welcome_event_len(welcome: &OutboundWelcome) -> usize {
         if crate::pq_welcome::validate_wrap_target(pq_wrap).is_err() {
             return 0;
         }
-        return pq_welcome_event_len(
+        return pq_welcome_content_len(
             welcome.payload.ciphertext.len(),
             metadata.ratchet_tree_reference.as_ref(),
         );
     }
-    // Any valid x-only key and a ten-digit time serialize to the same width
-    // as the real ones. Building the real rumor gets JSON escaping right.
     let author = PublicKey::from_slice(&WIDTH_PROBE_KEY).expect("the generator is a valid key");
     let Ok(mut rumor) = welcome_rumor(&welcome.payload, metadata, 1_000_000_000, author) else {
         return 0;
@@ -810,15 +808,30 @@ pub fn sealed_welcome_event_len(welcome: &OutboundWelcome) -> usize {
     rumor.ensure_id();
     let rumor_len = rumor.as_json().len();
     let seal_len = SEAL_JSON_OVERHEAD + nip44_payload_len(rumor_len);
-    WRAP_JSON_OVERHEAD + nip44_payload_len(seal_len)
+    nip44_payload_len(seal_len)
 }
 
-/// Exact JSON byte length of the kind-1059 event that carries an MLS Welcome
-/// of `mls_welcome_len` bytes in a kind 442 `MarmotPqWelcomeV1` rumor, with
-/// `ratchet_tree` when the Welcome names its tree by reference: what
-/// [`sealed_welcome_event_len`] returns for a Welcome bound to a `0x8014`
-/// wrap key. `0` when the length is out of range.
-pub fn pq_welcome_event_len(
+/// Exact JSON byte length of the kind-1059 event [`InboxSealer::seal_welcome`]
+/// produces for `welcome`, computed without the signer. `0` when `welcome` has
+/// no metadata, since such a Welcome cannot be sealed.
+///
+/// Exact while the rumor, seal and wrap `created_at` values each have ten
+/// decimal digits (2001-09-09 to 2286-11-20). That covers the NIP-59 seal and
+/// wrap timestamps (now minus up to two days) and any plausible clock.
+pub fn sealed_welcome_event_len(welcome: &OutboundWelcome) -> usize {
+    let content_len = sealed_welcome_content_len(welcome);
+    if content_len == 0 {
+        0
+    } else {
+        WRAP_JSON_OVERHEAD + content_len
+    }
+}
+
+/// Exact `event.content` byte length of the kind-1059 event that carries an MLS
+/// Welcome of `mls_welcome_len` bytes in a kind 442 `MarmotPqWelcomeV1` rumor,
+/// with `ratchet_tree` when the Welcome names its tree by reference. `0` when
+/// the length is out of range.
+fn pq_welcome_content_len(
     mls_welcome_len: usize,
     ratchet_tree: Option<&RatchetTreeReference>,
 ) -> usize {
@@ -836,7 +849,24 @@ pub fn pq_welcome_event_len(
     rumor.ensure_id();
     let rumor_len = rumor.as_json().len();
     let seal_len = SEAL_JSON_OVERHEAD + nip44_payload_len(rumor_len);
-    WRAP_JSON_OVERHEAD + nip44_payload_len(seal_len)
+    nip44_payload_len(seal_len)
+}
+
+/// Exact JSON byte length of the kind-1059 event that carries an MLS Welcome
+/// of `mls_welcome_len` bytes in a kind 442 `MarmotPqWelcomeV1` rumor, with
+/// `ratchet_tree` when the Welcome names its tree by reference: what
+/// [`sealed_welcome_event_len`] returns for a Welcome bound to a `0x8014`
+/// wrap key. `0` when the length is out of range.
+pub fn pq_welcome_event_len(
+    mls_welcome_len: usize,
+    ratchet_tree: Option<&RatchetTreeReference>,
+) -> usize {
+    let content_len = pq_welcome_content_len(mls_welcome_len, ratchet_tree);
+    if content_len == 0 {
+        0
+    } else {
+        WRAP_JSON_OVERHEAD + content_len
+    }
 }
 
 /// Base64 length of a NIP-44 v2 payload for an `n`-byte plaintext: version,

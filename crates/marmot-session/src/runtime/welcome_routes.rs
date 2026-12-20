@@ -45,6 +45,10 @@ struct RouteRetry {
     lookup_due: bool,
     /// The host's last lookup of the recipient's inbox list failed.
     lookup_failed: bool,
+    /// True when the recipient already has a cached inbox route whose relays
+    /// all failed (0 accepted): pace a directory refresh without holding the
+    /// fanout's own retry schedule or overwriting relay failure outcomes.
+    refresh_only: bool,
 }
 
 impl WelcomeRouteRetries {
@@ -57,8 +61,33 @@ impl WelcomeRouteRetries {
             retry_at: now,
             lookup_due: false,
             lookup_failed: false,
+            refresh_only: false,
         });
+        if retry.refresh_only {
+            retry.refresh_only = false;
+            retry.failures = 0;
+            retry.retry_at = now;
+        }
         if retry.retry_at > now {
+            return;
+        }
+        retry.failures = retry.failures.saturating_add(1);
+        retry.retry_at = Timestamp(now.0.saturating_add(route_retry_delay_secs(retry.failures)));
+        retry.lookup_due = true;
+    }
+
+    /// A Welcome publish to `recipient` failed on every cached inbox relay
+    /// (`0` accepted): pace a directory refresh so newly advertised inbox
+    /// relays are discovered without holding the fanout's own retries.
+    fn all_targets_failed(&mut self, recipient: &MemberId, now: Timestamp) {
+        let retry = self.0.entry(recipient.clone()).or_insert(RouteRetry {
+            failures: 0,
+            retry_at: now,
+            lookup_due: false,
+            lookup_failed: false,
+            refresh_only: true,
+        });
+        if !retry.refresh_only || retry.retry_at > now {
             return;
         }
         retry.failures = retry.failures.saturating_add(1);
@@ -91,37 +120,58 @@ impl WelcomeRouteRetries {
         taken
     }
 
-    /// A publish to `recipient` found a route.
+    /// A publish to `recipient` succeeded on at least one relay, or a missing
+    /// route was resolved: forget its retry pacing.
     fn routed(&mut self, recipient: &MemberId) {
         self.0.remove(recipient);
     }
 
+    /// A publish to `recipient` found a route: clear a route-less hold while
+    /// preserving any `refresh_only` pacing window until a relay accepts.
+    fn routed_for_attempt(&mut self, recipient: &MemberId) {
+        if self
+            .0
+            .get(recipient)
+            .is_some_and(|retry| !retry.refresh_only)
+        {
+            self.0.remove(recipient);
+        }
+    }
+
     /// A lookup of `recipient`'s list ended without a route; it `failed`, or
-    /// answered. Whether the recipient is still paced.
+    /// answered. Returns whether a route-less entry should record the lookup
+    /// outcome on its owed Welcomes (`false` for `refresh_only` entries).
     fn looked_up(&mut self, recipient: &MemberId, failed: bool) -> bool {
-        self.0
-            .get_mut(recipient)
-            .map(|retry| retry.lookup_failed = failed)
-            .is_some()
+        let Some(retry) = self.0.get_mut(recipient) else {
+            return false;
+        };
+        if retry.refresh_only {
+            return false;
+        }
+        retry.lookup_failed = failed;
+        true
     }
 
     /// Whether the last lookup of `recipient`'s list failed.
     fn lookup_failed(&self, recipient: &MemberId) -> bool {
         self.0
             .get(recipient)
-            .is_some_and(|retry| retry.lookup_failed)
+            .is_some_and(|retry| !retry.refresh_only && retry.lookup_failed)
     }
 
     /// Whether maintenance leaves `recipient`'s owed Welcomes alone at `now`.
     fn holds(&self, recipient: &MemberId, now: Timestamp) -> bool {
         self.0
             .get(recipient)
-            .is_some_and(|retry| retry.retry_at > now)
+            .is_some_and(|retry| !retry.refresh_only && retry.retry_at > now)
     }
 
     /// The stored next route-retry timestamp for `recipient`, if paced.
     fn retry_at(&self, recipient: &MemberId) -> Option<Timestamp> {
-        self.0.get(recipient).map(|retry| retry.retry_at)
+        self.0
+            .get(recipient)
+            .filter(|retry| !retry.refresh_only)
+            .map(|retry| retry.retry_at)
     }
 
     /// Forget every recipient no owed Welcome is addressed to.
@@ -186,8 +236,8 @@ where
     R: TransportRoutingPolicy,
     K: KeyPackagePublisher,
 {
-    /// Note what routing `message` found, for a Welcome: a route ends its
-    /// recipient's pacing, and a failure paces it.
+    /// Note what routing `message` found, for a Welcome: a route ends a
+    /// route-less hold, and a failure paces it.
     pub(super) fn note_welcome_route(
         &self,
         message: &TransportMessage,
@@ -198,9 +248,29 @@ where
         };
         let mut retries = self.lock_welcome_route_retries();
         match routed {
-            Ok(()) => retries.routed(&recipient),
+            Ok(()) => retries.routed_for_attempt(&recipient),
             Err(_) => retries.failed(&recipient, self.wall_clock.now()),
         }
+    }
+
+    /// Note that a Welcome failed on every cached inbox relay (`0` accepted):
+    /// pace a directory inbox-relay refresh without holding the fanout's own
+    /// retries.
+    pub(super) fn note_welcome_all_targets_failed(&self, message: &TransportMessage) {
+        let Some(recipient) = welcome_recipient(message) else {
+            return;
+        };
+        self.lock_welcome_route_retries()
+            .all_targets_failed(&recipient, self.wall_clock.now());
+    }
+
+    /// Note that a Welcome was accepted by at least one inbox relay, clearing
+    /// any pending route-refresh pacing for its recipient.
+    pub(super) fn note_welcome_delivered_to_route(&self, message: &TransportMessage) {
+        let Some(recipient) = welcome_recipient(message) else {
+            return;
+        };
+        self.lock_welcome_route_retries().routed(&recipient);
     }
 
     /// Whether maintenance leaves `message`, an owed Welcome, alone this pass
@@ -228,13 +298,20 @@ where
     }
 
     /// The lookups of recipients' inbox lists a host should start and stop,
-    /// given the ones it is `running`. It starts the lookups owed by a paced
-    /// Welcome publish that found no route, each once, for a recipient an
-    /// owed Welcome is still addressed to and with no lookup running, up to
-    /// `limit` running in all; one left out stays owed. It stops each running
-    /// lookup whose recipient no owed Welcome is addressed to any more. A
-    /// Welcome that is withdrawn, expired, delivered or still staged with its
-    /// commit is not owed, so nobody is looked up for it.
+    /// given the ones it is `running`. It starts lookups owed by either:
+    /// - a paced Welcome publish that found no route (which holds retries
+    ///   until a route is resolved and clears pacing on resolution), or
+    /// - a Welcome publish whose cached relays all failed with zero accepts
+    ///   (a refresh-only lookup that discovers updated routes without holding
+    ///   retries, preserves its backoff across non-empty refreshes, and clears
+    ///   once a Welcome is accepted or no owed Welcome remains).
+    ///
+    /// Each owed recipient is started once while an owed Welcome is still
+    /// addressed to it and no lookup is running, up to `limit` running in all;
+    /// one left out stays owed. It stops each running lookup whose recipient no
+    /// owed Welcome is addressed to any more. A Welcome that is withdrawn,
+    /// expired, delivered or still staged with its commit is not owed, so
+    /// nobody is looked up for it.
     pub fn plan_welcome_route_lookups(
         &self,
         limit: usize,
@@ -273,7 +350,10 @@ where
     pub fn finish_welcome_route_lookup(&self, recipient: &MemberId, outcome: WelcomeRouteLookup) {
         let failed = match outcome {
             WelcomeRouteLookup::Routed => {
-                self.lock_welcome_route_retries().routed(recipient);
+                // Keep any `refresh_only` backoff window so unchanged relays do
+                // not re-trigger lookups immediately on the next failure.
+                self.lock_welcome_route_retries()
+                    .routed_for_attempt(recipient);
                 return;
             }
             WelcomeRouteLookup::NoRoute => false,
@@ -387,5 +467,37 @@ mod tests {
             route_not_started_reason(&TransportRoutingError::MissingGroupRoute, false),
             audit_v5::NotStartedReason::RouteResolutionFailed
         );
+    }
+
+    #[test]
+    fn all_targets_failed_paces_refresh_lookup_without_holding_fanout_or_overwriting_outcome() {
+        let recipient = MemberId::new(vec![2; 32]);
+        let mut retries = WelcomeRouteRetries::default();
+        let owed = HashSet::from([recipient.clone()]);
+
+        retries.all_targets_failed(&recipient, Timestamp(1_000));
+        // Refresh-only pacing must not hold fanout retries or report a route hold timer.
+        assert!(!retries.holds(&recipient, Timestamp(1_000)));
+        assert_eq!(retries.retry_at(&recipient), None);
+        assert!(retries.lookup_owed());
+        assert_eq!(retries.take_lookups(4, &[], &owed), vec![recipient.clone()]);
+        assert!(!retries.lookup_owed());
+
+        // A failed or empty refresh lookup must not overwrite relay failure outcomes.
+        assert!(!retries.looked_up(&recipient, true));
+        assert!(!retries.lookup_failed(&recipient));
+
+        // Another failure inside the 10-minute backoff window does not spam lookups.
+        retries.routed_for_attempt(&recipient);
+        retries.all_targets_failed(&recipient, Timestamp(1_599));
+        assert!(!retries.lookup_owed());
+
+        // Once the 10-minute window passes, the next all-target failure schedules a fresh lookup.
+        retries.all_targets_failed(&recipient, Timestamp(1_600));
+        assert!(retries.lookup_owed());
+
+        // Actual delivery clears the pacing completely.
+        retries.routed(&recipient);
+        assert!(!retries.lookup_owed());
     }
 }

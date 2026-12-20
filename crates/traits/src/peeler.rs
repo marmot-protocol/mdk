@@ -319,4 +319,11 @@ pub trait InboxSealer: Send + Sync {
     fn sealed_welcome_len_with_pow(&self, welcome: &OutboundWelcome, _pow_difficulty: u8) -> usize {
         self.sealed_welcome_len(welcome)
     }
+
+    /// Exact byte length of `event.content` in the event `seal_welcome` would
+    /// produce. Defaults conservatively to [`Self::sealed_welcome_len`] (the
+    /// full serialized event length) when a sealer does not override it.
+    fn sealed_welcome_content_len(&self, welcome: &OutboundWelcome) -> usize {
+        self.sealed_welcome_len(welcome)
+    }
 }
