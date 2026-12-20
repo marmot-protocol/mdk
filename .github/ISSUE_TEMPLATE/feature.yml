@@ -1,0 +1,69 @@
+name: Feature request
+description: Propose a new MDK capability, API, or architectural improvement
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Issues in this repository are public.** Before requesting a new feature or public API, please review the [Living Product Constitution](https://github.com/marmot-protocol/mdk/blob/master/docs/product-constitution.md) and [App Core Boundary](https://github.com/marmot-protocol/mdk/blob/master/docs/marmot-architecture/overview/app-core-boundary.md). If you are reporting a suspected security vulnerability, use [GitHub private vulnerability reporting](https://github.com/marmot-protocol/mdk/security/advisories/new) instead.
+  - type: markdown
+    attributes:
+      value: |
+        <details>
+        <summary>Agent filing guidance</summary>
+
+        Before filing an agent-researched proposal, read [AGENTS.md](https://github.com/marmot-protocol/mdk/blob/master/AGENTS.md) and [docs/product-constitution.md](https://github.com/marmot-protocol/mdk/blob/master/docs/product-constitution.md). Put a concise analysis in **Context and alternatives** below; this guidance is not included in the submitted issue body.
+
+        - [ ] Confirm the proposal aligns with `docs/product-constitution.md` (mission, priorities, and explicit non-goals) and does not weaken MLS FS/PCS, privacy-safe observability, dial safety, hostile-content containment, or local artifact safety.
+        - [ ] Search open and closed issues, tracking issues, and PRs for prior art or existing scope.
+        - [ ] Place the capability on the right side of the boundary: wire/interop changes belong in `marmot-protocol/marmot`; shared product rules/state belong in MDK; UI/navigation/platform rendering belong in host apps.
+        - [ ] State concrete acceptance criteria, public API/FFI/schema impact, and smaller alternatives considered.
+
+        Ordinary reporters can submit their request without completing this investigation.
+
+        </details>
+  - type: textarea
+    id: need
+    attributes:
+      label: Problem or user need
+      description: What problem are you trying to solve, and which apps or callers need it?
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Desired outcome
+      description: Describe the observable behavior and acceptance criteria without over-prescribing internals.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area / crate
+      options:
+        - cgka-engine / MLS / convergence
+        - marmot-app / marmot-session / marmot-account
+        - storage-sqlite / media-store / migrations
+        - transport-nostr / relay plane / nostr-directory
+        - marmot-uniffi (Swift / Kotlin bindings)
+        - marmot-c (C ABI bindings)
+        - wn CLI / daemon
+        - Observability / forensics / diagnostics
+        - CI / build / tooling
+        - Unsure
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context and alternatives
+      description: Link related issues, Marmot spec MIPs, or alternatives considered.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched open and closed issues for the same request.
+          required: true
+        - label: I checked docs/product-constitution.md for alignment with current priorities and non-goals.
+          required: true
