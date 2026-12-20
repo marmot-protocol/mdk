@@ -1,3 +1,5 @@
+include!("../../support/fanout_fixture.rs");
+
 #[tokio::test]
 async fn retained_welcome_retry_cutoff() {
     let dir = relaxed_storage_dir().unwrap();
@@ -10,33 +12,8 @@ async fn retained_welcome_retry_cutoff() {
         &key,
         b"welcome-retry-carol",
     );
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "retained Welcome".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group = created.group_id;
-    let PublishWork::GroupCreated { pending, .. } = &created.effects.publish[0] else {
-        panic!("expected group creation");
-    };
-    alice.confirm_published(*pending).await.unwrap();
-    let effects = alice
-        .send(SendIntent::Invite {
-            group_id: group.clone(),
-            key_packages: vec![
-                bob.fresh_key_package().await.unwrap(),
-                carol.fresh_key_package().await.unwrap(),
-            ],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
+    let group = confirmed_fanout_group(&mut alice, "retained Welcome", vec![]).await;
+    let effects = invite_fanout_pair(&mut alice, &group, &mut bob, &mut carol).await;
     let PublishWork::GroupEvolution { welcomes, .. } = &effects.publish[0] else {
         panic!("expected invite");
     };
@@ -59,17 +36,7 @@ async fn retained_welcome_retry_cutoff() {
         TransportEndpointFailureKind::RetryableUnavailable,
     );
     let wall = Arc::new(TestWallClock::new(100));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        policy.clone(),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), policy.clone(), wall.clone());
     // A failed completion persist retains the confirmed parent. The other
     // recipient's real rejection still persists its own attempt/backoff.
     runtime.arm_finish_stage_failure(unfinished.clone());
@@ -96,16 +63,11 @@ async fn retained_welcome_retry_cutoff() {
     drop(runtime);
 
     let adapter = RecordingAdapter::default();
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = fanout_runtime(
         session(&path, &key, b"welcome-retry-alice"),
         adapter.clone(),
         policy,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
     );
     // Complete only the recipient whose bookkeeping failed. The retained
     // sibling must now schedule from its rejection, not the accepted commit.
@@ -209,33 +171,8 @@ async fn mixed_welcome_retry_cutoff() {
         let mut alice = session(&path, &key, b"mixed-retry-alice");
         let mut bob = session(dir.path().join("bob.sqlite"), &key, b"mixed-retry-bob");
         let mut carol = session(dir.path().join("carol.sqlite"), &key, b"mixed-retry-carol");
-        let created = alice
-            .create_group(CreateGroupRequest {
-                name: "mixed Welcome retry".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .await
-            .unwrap();
-        let group = created.group_id;
-        let PublishWork::GroupCreated { pending, .. } = &created.effects.publish[0] else {
-            panic!("expected group creation");
-        };
-        alice.confirm_published(*pending).await.unwrap();
-        let effects = alice
-            .send(SendIntent::Invite {
-                group_id: group.clone(),
-                key_packages: vec![
-                    bob.fresh_key_package().await.unwrap(),
-                    carol.fresh_key_package().await.unwrap(),
-                ],
-                initial_admins: vec![],
-            })
-            .await
-            .unwrap();
+        let group = confirmed_fanout_group(&mut alice, "mixed Welcome retry", vec![]).await;
+        let effects = invite_fanout_pair(&mut alice, &group, &mut bob, &mut carol).await;
         let PublishWork::GroupEvolution { msg, welcomes, .. } = &effects.publish[0] else {
             panic!("expected invite");
         };
@@ -260,17 +197,7 @@ async fn mixed_welcome_retry_cutoff() {
             TransportEndpointFailureKind::PossiblyExposed,
         );
         let wall = Arc::new(TestWallClock::new(100));
-        let mut runtime = AccountDeviceRuntime::new(
-            alice,
-            adapter.clone(),
-            policy.clone(),
-            RecordingKeyPackages::default(),
-        )
-        .with_maintenance_sources(
-            wall.clone(),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
-        );
+        let mut runtime = fanout_runtime(alice, adapter.clone(), policy.clone(), wall.clone());
         let first = runtime.publish_session_effects(effects).await.unwrap();
         assert_eq!(first.unresolved_publishes.len(), 1);
         assert_eq!(adapter.publishes().len(), 2);
@@ -314,16 +241,11 @@ async fn mixed_welcome_retry_cutoff() {
         drop(runtime);
 
         let adapter = RecordingAdapter::default();
-        let mut runtime = AccountDeviceRuntime::new(
+        let mut runtime = fanout_runtime(
             session(&path, &key, b"mixed-retry-alice"),
             adapter.clone(),
             policy,
-            RecordingKeyPackages::default(),
-        )
-        .with_maintenance_sources(
             wall.clone(),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
         );
         let delivered = runtime.redeliver_welcome(&unfinished.id).await.unwrap();
         assert!(delivered.welcome_failures.is_empty());
@@ -469,24 +391,12 @@ async fn assert_frozen_fanout_case(
         b"alice-fanout-matrix",
     );
     let mut bob = session(dir.path().join("bob.sqlite"), &key, b"bob-fanout-matrix");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "fanout matrix".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group_id = created.group_id.clone();
-    let create_pending = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { pending, .. } => *pending,
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
-    alice.confirm_published(create_pending).await.unwrap();
+    let group_id = confirmed_fanout_group(
+        &mut alice,
+        "fanout matrix",
+        vec![bob.fresh_key_package().await.unwrap()],
+    )
+    .await;
 
     let endpoints = vec![
         TransportEndpoint("wss://fanout-one.example".into()),
@@ -655,23 +565,7 @@ async fn terminal_application_fanout_replays_failure_after_restart_before_delete
         let key = raw_test_key("marmot terminal app fanout key");
         let database = dir.path().join("alice.sqlite");
         let mut alice = session(&database, &key, b"alice-terminal-app-fanout");
-        let created = alice
-            .create_group(CreateGroupRequest {
-                name: "terminal app fanout".into(),
-                description: String::new(),
-                members: Vec::new(),
-                required_features: Vec::new(),
-                app_components: Vec::new(),
-                initial_admins: Vec::new(),
-            })
-            .await
-            .unwrap();
-        let group_id = created.group_id;
-        let pending = match &created.effects.publish[0] {
-            PublishWork::GroupCreated { pending, .. } => *pending,
-            other => panic!("expected GroupCreated publish work, got {other:?}"),
-        };
-        alice.confirm_published(pending).await.unwrap();
+        let group_id = confirmed_fanout_group(&mut alice, "terminal app fanout", vec![]).await;
 
         let endpoint = TransportEndpoint("wss://terminal-app-fanout.example".into());
         let message_id = MessageId::new(vec![0xA1; 32]);
@@ -729,11 +623,7 @@ async fn terminal_application_fanout_replays_failure_after_restart_before_delete
         let alice = session(&database, &key, b"alice-terminal-app-fanout");
         assert_eq!(alice.outbound_fanouts().unwrap(), vec![fanout]);
 
-        let policy = StaticTransportRouting::new(Vec::new()).with_group_route(
-            group_id.clone(),
-            group_id.as_slice().to_vec(),
-            vec![endpoint],
-        );
+        let policy = fanout_route(&group_id, vec![endpoint]);
         let mut runtime = AccountDeviceRuntime::new(
             alice,
             RecordingAdapter::default(),
@@ -782,23 +672,7 @@ async fn terminally_failed_queued_app_message_is_retired_instead_of_rearmed() {
         b"alice-terminal-queued-app",
     );
     let sender_hex = hex::encode(alice.self_id().as_slice());
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "terminal queued app".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let group_id = created.group_id;
-    let pending = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { pending, .. } => *pending,
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
-    alice.confirm_published(pending).await.unwrap();
+    let group_id = confirmed_fanout_group(&mut alice, "terminal queued app", vec![]).await;
 
     let endpoint = TransportEndpoint("wss://terminal-queued-app.example".into());
     let adapter = RecordingAdapter::default();
@@ -806,11 +680,7 @@ async fn terminally_failed_queued_app_message_is_retired_instead_of_rearmed() {
         vec![endpoint.clone()],
         TransportEndpointFailureKind::TerminalRejected,
     );
-    let policy = StaticTransportRouting::new(Vec::new()).with_group_route(
-        group_id.clone(),
-        group_id.as_slice().to_vec(),
-        vec![endpoint],
-    );
+    let policy = fanout_route(&group_id, vec![endpoint]);
     let mut runtime = AccountDeviceRuntime::new(
         alice,
         adapter.clone(),
@@ -854,23 +724,7 @@ async fn queued_app_message_with_missing_route_remains_retryable() {
         b"alice-queued-app-missing-route",
     );
     let sender_hex = hex::encode(alice.self_id().as_slice());
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "queued app missing route".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let group_id = created.group_id;
-    let pending = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { pending, .. } => *pending,
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
-    alice.confirm_published(pending).await.unwrap();
+    let group_id = confirmed_fanout_group(&mut alice, "queued app missing route", vec![]).await;
 
     let mut runtime = AccountDeviceRuntime::new(
         alice,
@@ -907,67 +761,15 @@ async fn deferred_fanout_blocks_newer_sends_but_not_convergence_settlement() {
         b"alice-ordered-fanout",
     );
     let mut bob = session(dir.path().join("bob.sqlite"), &key, b"bob-ordered-fanout");
-    let bob_key_package = bob.fresh_key_package().await.unwrap();
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "ordered fanout".into(),
-            description: String::new(),
-            members: vec![bob_key_package],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let group_id = created.group_id;
-    let (pending, welcome) = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { pending, welcomes } => (
-            *pending,
-            seal_and_bind(&mut alice, welcomes).await.remove(0),
-        ),
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
-    alice.confirm_published(pending).await.unwrap();
-    bob.ingest(welcome).await.unwrap();
+    let group_id = joined_fanout_group(&mut alice, &mut bob, "ordered fanout").await;
 
-    let bob_update = bob
-        .send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .await
-        .unwrap();
-    let (commit, update_pending) = match &bob_update.publish[0] {
-        PublishWork::GroupEvolution { msg, pending, .. } => (msg.clone(), *pending),
-        other => panic!("expected GroupEvolution publish work, got {other:?}"),
-    };
-    bob.confirm_published(update_pending).await.unwrap();
-    let buffered = alice.ingest(commit).await.unwrap();
-    assert!(matches!(
-        buffered.outcome,
-        cgka_traits::ingest::IngestOutcome::Buffered { .. }
-    ));
+    buffer_peer_update(&mut alice, &mut bob, &group_id).await;
     assert!(alice.has_pending_convergence_inputs(&group_id).unwrap());
 
-    let sender_hex = hex::encode(alice.self_id().as_slice());
-    alice
-        .queue_app_message_with_audit_context(
-            group_id.clone(),
-            app_payload_for(&sender_hex, b"newer queued message"),
-            None,
-            Default::default(),
-        )
-        .await
-        .unwrap();
+    queue_fanout_message(&mut alice, &group_id, b"newer queued message").await;
 
     let unrelated = alice
-        .create_group(CreateGroupRequest {
-            name: "unrelated fanout".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(fanout_request("unrelated fanout", vec![]))
         .await
         .unwrap();
     let [PublishWork::GroupCreated { pending, .. }] = unrelated.effects.publish.as_slice() else {
@@ -1003,23 +805,7 @@ async fn deferred_fanout_blocks_newer_sends_but_not_convergence_settlement() {
         100_000,
     )
     .unwrap();
-    older.mark_attempt_started_at(0, 100_000).unwrap();
-    older.mark_target_accepted(0).unwrap();
-    older.mark_attempt_started_at(1, 100_000).unwrap();
-    older
-        .record_target_failure(
-            1,
-            TransportEndpointFailure {
-                pre_send: false,
-                size_class: None,
-                required_pow_difficulty: None,
-                endpoint: blocked,
-                reason: "acknowledgement unknown".into(),
-                kind: TransportEndpointFailureKind::PossiblyExposed,
-                rejection_category: None,
-            },
-        )
-        .unwrap();
+    accept_first_target_expose_second(&mut older, blocked, "acknowledgement unknown");
     let newer = OutboundFanout::stage(
         make_request(&group_id, 2, vec![endpoint.clone()]),
         None,
@@ -1044,22 +830,8 @@ async fn deferred_fanout_blocks_newer_sends_but_not_convergence_settlement() {
 
     let adapter = RecordingAdapter::default();
     let wall = Arc::new(TestWallClock::new(100));
-    let policy = StaticTransportRouting::new(Vec::new()).with_group_route(
-        group_id.clone(),
-        group_id.as_slice().to_vec(),
-        vec![endpoint],
-    );
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        policy,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall,
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let policy = fanout_route(&group_id, vec![endpoint]);
+    let mut runtime = fanout_runtime(alice, adapter.clone(), policy, wall);
 
     tokio::time::sleep(Duration::from_millis(convergence_delay.saturating_add(1))).await;
 
@@ -1134,54 +906,11 @@ async fn assert_met_quorum_secondary_retry(newer_below_quorum: bool) {
     };
     let mut alice = open_alice();
     let mut bob = session(dir.path().join("bob.sqlite"), &key, b"bob-met-quorum-order");
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "met quorum ordered fanout".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let group_id = created.group_id;
-    let (pending, welcome) = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { pending, welcomes } => (
-            *pending,
-            seal_and_bind(&mut alice, welcomes).await.remove(0),
-        ),
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
-    alice.confirm_published(pending).await.unwrap();
-    bob.ingest(welcome).await.unwrap();
+    let group_id = joined_fanout_group(&mut alice, &mut bob, "met quorum ordered fanout").await;
 
-    let update = bob
-        .send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .await
-        .unwrap();
-    let (commit, update_pending) = match &update.publish[0] {
-        PublishWork::GroupEvolution { msg, pending, .. } => (msg.clone(), *pending),
-        other => panic!("expected GroupEvolution publish work, got {other:?}"),
-    };
-    bob.confirm_published(update_pending).await.unwrap();
-    assert!(matches!(
-        alice.ingest(commit).await.unwrap().outcome,
-        cgka_traits::ingest::IngestOutcome::Buffered { .. }
-    ));
+    buffer_peer_update(&mut alice, &mut bob, &group_id).await;
 
-    let sender_hex = hex::encode(alice.self_id().as_slice());
-    alice
-        .queue_app_message_with_audit_context(
-            group_id.clone(),
-            app_payload_for(&sender_hex, b"queued behind met quorum"),
-            None,
-            Default::default(),
-        )
-        .await
-        .unwrap();
+    queue_fanout_message(&mut alice, &group_id, b"queued behind met quorum").await;
     let healthy = TransportEndpoint("wss://met-quorum-healthy.example".into());
     let secondary = TransportEndpoint("wss://met-quorum-secondary.example".into());
     let older_id = MessageId::new(vec![0xA1; 32]);
@@ -1210,23 +939,7 @@ async fn assert_met_quorum_secondary_retry(newer_below_quorum: bool) {
         100_000,
     )
     .unwrap();
-    older.mark_attempt_started_at(0, 100_000).unwrap();
-    older.mark_target_accepted(0).unwrap();
-    older.mark_attempt_started_at(1, 100_000).unwrap();
-    older
-        .record_target_failure(
-            1,
-            TransportEndpointFailure {
-                pre_send: false,
-                size_class: None,
-                required_pow_difficulty: None,
-                endpoint: secondary.clone(),
-                reason: "acknowledgement unknown".into(),
-                kind: TransportEndpointFailureKind::PossiblyExposed,
-                rejection_category: None,
-            },
-        )
-        .unwrap();
+    accept_first_target_expose_second(&mut older, secondary.clone(), "acknowledgement unknown");
     assert_eq!(older.outcome().accepted_targets, 1);
     assert_eq!(older.outcome().outstanding_targets, 1);
     alice.put_outbound_fanout(&older).unwrap();
@@ -1237,23 +950,11 @@ async fn assert_met_quorum_secondary_retry(newer_below_quorum: bool) {
         request.message.payload = vec![0xA2];
         request.required_acks = 2;
         let mut newer = OutboundFanout::stage(request, None, None, 100_001).unwrap();
-        newer.mark_attempt_started_at(0, 100_000).unwrap();
-        newer.mark_target_accepted(0).unwrap();
-        newer.mark_attempt_started_at(1, 100_000).unwrap();
-        newer
-            .record_target_failure(
-                1,
-                TransportEndpointFailure {
-                    pre_send: false,
-                    size_class: None,
-                    required_pow_difficulty: None,
-                    endpoint: secondary.clone(),
-                    reason: "second required acknowledgement unknown".into(),
-                    kind: TransportEndpointFailureKind::PossiblyExposed,
-                    rejection_category: None,
-                },
-            )
-            .unwrap();
+        accept_first_target_expose_second(
+            &mut newer,
+            secondary.clone(),
+            "second required acknowledgement unknown",
+        );
         alice.put_outbound_fanout(&newer).unwrap();
     }
     let convergence_delay = alice
@@ -1267,22 +968,8 @@ async fn assert_met_quorum_secondary_retry(newer_below_quorum: bool) {
         TransportEndpointFailureKind::PossiblyExposed,
     );
     let wall = Arc::new(TestWallClock::new(100));
-    let policy = StaticTransportRouting::new(Vec::new()).with_group_route(
-        group_id.clone(),
-        group_id.as_slice().to_vec(),
-        vec![healthy.clone(), secondary.clone()],
-    );
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        policy.clone(),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let policy = fanout_route(&group_id, vec![healthy.clone(), secondary.clone()]);
+    let mut runtime = fanout_runtime(alice, adapter.clone(), policy.clone(), wall.clone());
 
     tokio::time::sleep(Duration::from_millis(convergence_delay.saturating_add(1))).await;
     let held = runtime.advance_convergence(&group_id).await.unwrap();
@@ -1344,17 +1031,7 @@ async fn assert_met_quorum_secondary_retry(newer_below_quorum: bool) {
     );
 
     drop(runtime);
-    let mut runtime = AccountDeviceRuntime::new(
-        open_alice(),
-        adapter.clone(),
-        policy,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(open_alice(), adapter.clone(), policy, wall.clone());
     assert_eq!(
         runtime.has_queued_outbound_intents(&group_id).unwrap(),
         newer_below_quorum
@@ -1477,27 +1154,7 @@ async fn ambiguous_commit_retries_exact_event_after_restart_and_peer_can_advance
         &key,
         b"bob-unknown-retry",
     );
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "unknown retry".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group_id = created.group_id.clone();
-    let (create_pending, welcome) = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { pending, welcomes } => (
-            *pending,
-            seal_and_bind(&mut alice, welcomes).await.remove(0),
-        ),
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
-    alice.confirm_published(create_pending).await.unwrap();
-    bob.ingest(welcome).await.unwrap();
+    let group_id = joined_fanout_group(&mut alice, &mut bob, "unknown retry").await;
 
     let endpoint = TransportEndpoint("wss://unknown-retry.example".into());
     let adapter = RecordingAdapter::default();
@@ -1517,17 +1174,7 @@ async fn ambiguous_commit_retries_exact_event_after_restart_and_peer_can_advance
         vec![endpoint],
     );
     let wall = Arc::new(TestWallClock::new(100_000));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        policy.clone(),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), policy.clone(), wall.clone());
 
     let unresolved = runtime
         .send(SendIntent::UpdateGroupData {
@@ -1564,17 +1211,7 @@ async fn ambiguous_commit_retries_exact_event_after_restart_and_peer_can_advance
         &raw_test_key(key_text),
         b"alice-unknown-retry",
     );
-    let mut restarted = AccountDeviceRuntime::new(
-        reopened,
-        adapter.clone(),
-        policy,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut restarted = fanout_runtime(reopened, adapter.clone(), policy, wall.clone());
 
     let deferred = restarted.resume_outbound_fanouts().await.unwrap();
     assert!(deferred.reports.is_empty());
@@ -1611,27 +1248,7 @@ async fn ambiguous_application_publish_is_retained_without_definite_failure() {
     );
     let alice_id = alice.self_id();
     let alice_hex = hex::encode(alice_id.as_slice());
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "unknown app message".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group_id = created.group_id.clone();
-    let (create_pending, welcome) = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { pending, welcomes } => (
-            *pending,
-            seal_and_bind(&mut alice, welcomes).await.remove(0),
-        ),
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
-    alice.confirm_published(create_pending).await.unwrap();
-    bob.ingest(welcome).await.unwrap();
+    let group_id = joined_fanout_group(&mut alice, &mut bob, "unknown app message").await;
     let endpoint = TransportEndpoint("wss://unknown-app.example".into());
     let adapter = RecordingAdapter::default();
     let transport_event_id = MessageId::new(vec![0xA7; 32]);
@@ -1711,14 +1328,10 @@ async fn legacy_create_seal_refusal_reopens_as_a_solo_group() {
 
     let created = runtime
         .prepare_create_group_with_audit_context(
-            CreateGroupRequest {
-                name: "refused create".into(),
-                description: String::new(),
-                members: vec![bob.fresh_key_package().await.unwrap()],
-                required_features: Vec::new(),
-                app_components: Vec::new(),
-                initial_admins: Vec::new(),
-            },
+            fanout_request(
+                "refused create",
+                vec![bob.fresh_key_package().await.unwrap()],
+            ),
             Default::default(),
         )
         .await
@@ -1808,27 +1421,13 @@ async fn ambiguous_legacy_create_welcome_confirms_after_restart_with_exact_retry
     let policy = StaticTransportRouting::new(vec![endpoint.clone()])
         .with_inbox_route(bob_id, vec![endpoint]);
     let wall = Arc::new(TestWallClock::new(200_000));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        policy.clone(),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), policy.clone(), wall.clone());
 
     let (group_id, unresolved) = runtime
-        .create_group(CreateGroupRequest {
-            name: "unknown create".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(fanout_request(
+            "unknown create",
+            vec![bob.fresh_key_package().await.unwrap()],
+        ))
         .await
         .unwrap();
     assert!(unresolved.pending.is_empty());
@@ -1843,17 +1442,7 @@ async fn ambiguous_legacy_create_welcome_confirms_after_restart_with_exact_retry
         &raw_test_key(key_text),
         b"alice-create-unknown",
     );
-    let mut restarted = AccountDeviceRuntime::new(
-        reopened,
-        adapter.clone(),
-        policy,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut restarted = fanout_runtime(reopened, adapter.clone(), policy, wall.clone());
     wall.set(200_030);
 
     let recovered = restarted.resume_outbound_fanouts().await.unwrap();
@@ -1892,23 +1481,12 @@ async fn ambiguous_invite_commit_recovery_publishes_its_frozen_welcome() {
         b"carol-invite-unknown",
     );
     let carol_id = carol.self_id();
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "unknown invite".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let create_pending = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { pending, .. } => *pending,
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
-    alice.confirm_published(create_pending).await.unwrap();
-    let group_id = created.group_id;
+    let group_id = confirmed_fanout_group(
+        &mut alice,
+        "unknown invite",
+        vec![bob.fresh_key_package().await.unwrap()],
+    )
+    .await;
 
     let group_endpoint = TransportEndpoint("wss://invite-commit.example".into());
     let inbox_endpoint = TransportEndpoint("wss://invite-welcome.example".into());
@@ -1925,17 +1503,7 @@ async fn ambiguous_invite_commit_recovery_publishes_its_frozen_welcome() {
         )
         .with_inbox_route(carol_id, vec![inbox_endpoint.clone()]);
     let wall = Arc::new(TestWallClock::new(300_000));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        policy.clone(),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), policy.clone(), wall.clone());
 
     let unresolved = runtime
         .send(SendIntent::Invite {
@@ -1957,17 +1525,7 @@ async fn ambiguous_invite_commit_recovery_publishes_its_frozen_welcome() {
         &raw_test_key(key_text),
         b"alice-invite-unknown",
     );
-    let mut restarted = AccountDeviceRuntime::new(
-        reopened,
-        adapter.clone(),
-        policy,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut restarted = fanout_runtime(reopened, adapter.clone(), policy, wall.clone());
     wall.set(300_030);
 
     let recovered = restarted.resume_outbound_fanouts().await.unwrap();
@@ -2000,14 +1558,7 @@ async fn ambiguous_disband_recovery_preserves_terminal_pending_kind() {
     let key = raw_test_key(key_text);
     let mut alice = current_session(&alice_path, &key, b"alice-disband-unknown");
     let created = alice
-        .create_group(CreateGroupRequest {
-            name: "unknown disband".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(fanout_request("unknown disband", vec![]))
         .await
         .unwrap();
     let group_id = created.group_id;
@@ -2024,23 +1575,9 @@ async fn ambiguous_disband_recovery_preserves_terminal_pending_kind() {
         vec![endpoint.clone()],
         TransportEndpointFailureKind::PossiblyExposed,
     );
-    let policy = StaticTransportRouting::new(Vec::new()).with_group_route(
-        group_id.clone(),
-        group_id.as_slice().to_vec(),
-        vec![endpoint.clone()],
-    );
+    let policy = fanout_route(&group_id, vec![endpoint.clone()]);
     let wall = Arc::new(TestWallClock::new(400_000));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        policy.clone(),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), policy.clone(), wall.clone());
 
     let unresolved = runtime.advance_convergence(&group_id).await.unwrap();
     assert_eq!(unresolved.unresolved_publishes.len(), 1);
@@ -2055,17 +1592,7 @@ async fn ambiguous_disband_recovery_preserves_terminal_pending_kind() {
         &raw_test_key(key_text),
         b"alice-disband-unknown",
     );
-    let mut restarted = AccountDeviceRuntime::new(
-        reopened,
-        adapter.clone(),
-        policy,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut restarted = fanout_runtime(reopened, adapter.clone(), policy, wall.clone());
     wall.set(400_030);
 
     let recovered = restarted.resume_outbound_fanouts().await.unwrap();
@@ -2127,24 +1654,12 @@ async fn assert_frozen_fanout_restart_edge(
         &key,
         b"bob-fanout-restart-edge",
     );
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "fanout restart edge".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group_id = created.group_id.clone();
-    let create_pending = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { pending, .. } => *pending,
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
-    alice.confirm_published(create_pending).await.unwrap();
+    let group_id = confirmed_fanout_group(
+        &mut alice,
+        "fanout restart edge",
+        vec![bob.fresh_key_package().await.unwrap()],
+    )
+    .await;
 
     let staged = alice
         .send(SendIntent::UpdateGroupData {
@@ -2283,24 +1798,12 @@ async fn frozen_fanout_survives_crash_and_ignores_changed_routing_on_resume() {
         &key,
         b"bob-frozen-fanout",
     );
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "frozen fanout".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group_id = created.group_id.clone();
-    let create_pending = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { pending, .. } => *pending,
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
-    alice.confirm_published(create_pending).await.unwrap();
+    let group_id = confirmed_fanout_group(
+        &mut alice,
+        "frozen fanout",
+        vec![bob.fresh_key_package().await.unwrap()],
+    )
+    .await;
 
     let original_endpoints = vec![
         TransportEndpoint("wss://original-one.example".into()),
@@ -2321,6 +1824,7 @@ async fn frozen_fanout_survives_crash_and_ignores_changed_routing_on_resume() {
         policy,
         RecordingKeyPackages::default(),
     );
+    let replacement_group = group_id.clone();
     let crashed = tokio::spawn(async move {
         runtime
             .send(SendIntent::UpdateGroupData {
@@ -2376,11 +1880,7 @@ async fn frozen_fanout_survives_crash_and_ignores_changed_routing_on_resume() {
     let replacement_policy = StaticTransportRouting::new(vec![TransportEndpoint(
         "wss://replacement-inbox.example".into(),
     )])
-    .with_group_route(
-        created.group_id.clone(),
-        vec![0xEE; 32],
-        replacement_endpoints,
-    );
+    .with_group_route(replacement_group, vec![0xEE; 32], replacement_endpoints);
     let mut resumed = AccountDeviceRuntime::new(
         reopened,
         resumed_adapter.clone(),
@@ -2538,23 +2038,7 @@ async fn invite_quorum_survives_restart() {
         let alice_path = dir.path().join("alice.sqlite");
         let mut alice = session(&alice_path, &key, b"invite-quorum-alice");
         let mut bob = session(dir.path().join("bob.sqlite"), &key, b"invite-quorum-bob");
-        let created = alice
-            .create_group(CreateGroupRequest {
-                name: "invite quorum".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .await
-            .unwrap();
-        let group_id = created.group_id;
-        let pending = match &created.effects.publish[0] {
-            PublishWork::GroupCreated { pending, .. } => *pending,
-            other => panic!("expected group creation, got {other:?}"),
-        };
-        alice.confirm_published(pending).await.unwrap();
+        let group_id = confirmed_fanout_group(&mut alice, "invite quorum", vec![]).await;
         let slow = TransportEndpoint("wss://slow.example".into());
         let routing = StaticTransportRouting::new(vec![])
             .required_acks(required_acks)
@@ -2571,20 +2055,9 @@ async fn invite_quorum_survives_restart() {
                 vec![slow.clone(), TransportEndpoint("wss://fast.example".into())],
             );
         let adapter = RecordingAdapter::default();
-        let gate = Arc::new(tokio::sync::Semaphore::new(0));
-        *adapter.inner.endpoint_gate.lock().unwrap() = Some((slow.clone(), gate.clone()));
+        let gate = adapter.gate_endpoint(slow.clone());
         let wall = Arc::new(TestWallClock::new(100_000));
-        let mut runtime = AccountDeviceRuntime::new(
-            alice,
-            adapter.clone(),
-            routing.clone(),
-            RecordingKeyPackages::default(),
-        )
-        .with_maintenance_sources(
-            wall.clone(),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
-        );
+        let mut runtime = fanout_runtime(alice, adapter.clone(), routing.clone(), wall.clone());
         let first = {
             let send = runtime.send(SendIntent::Invite {
                 group_id: group_id.clone(),
@@ -2670,16 +2143,11 @@ async fn invite_quorum_survives_restart() {
 
         let resumed_adapter = RecordingAdapter::default();
         *resumed_adapter.inner.endpoint_gate.lock().unwrap() = Some((slow.clone(), gate.clone()));
-        let mut resumed = AccountDeviceRuntime::new(
+        let mut resumed = fanout_runtime(
             session(&alice_path, &key, b"invite-quorum-alice"),
             resumed_adapter.clone(),
             routing,
-            RecordingKeyPackages::default(),
-        )
-        .with_maintenance_sources(
             wall.clone(),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
         );
         let deferred = resumed.resume_outbound_fanouts().await.unwrap();
         assert!(deferred.reports.is_empty());
@@ -2727,23 +2195,7 @@ async fn secondary_retry_yield_preserves_exact_fanout_and_required_quorum() {
         let path = dir.path().join("alice.sqlite");
         let mut alice = session(&path, &key, b"secondary-yield-alice");
         let mut bob = session(dir.path().join("bob.sqlite"), &key, b"secondary-yield-bob");
-        let created = alice
-            .create_group(CreateGroupRequest {
-                name: "secondary yield".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .await
-            .unwrap();
-        let group = created.group_id;
-        let pending = match created.effects.publish[0] {
-            PublishWork::GroupCreated { pending, .. } => pending,
-            _ => panic!("group creation required"),
-        };
-        alice.confirm_published(pending).await.unwrap();
+        let group = confirmed_fanout_group(&mut alice, "secondary yield", vec![]).await;
         let slow = TransportEndpoint("wss://yield-slow.example".into());
         let fast = TransportEndpoint("wss://yield-fast.example".into());
         let routing = StaticTransportRouting::new(vec![])
@@ -2761,20 +2213,9 @@ async fn secondary_retry_yield_preserves_exact_fanout_and_required_quorum() {
                 vec![slow.clone(), fast],
             );
         let adapter = RecordingAdapter::default();
-        let gate = Arc::new(tokio::sync::Semaphore::new(0));
-        *adapter.inner.endpoint_gate.lock().unwrap() = Some((slow.clone(), gate.clone()));
+        let gate = adapter.gate_endpoint(slow.clone());
         let wall = Arc::new(TestWallClock::new(100_000));
-        let mut runtime = AccountDeviceRuntime::new(
-            alice,
-            adapter.clone(),
-            routing.clone(),
-            RecordingKeyPackages::default(),
-        )
-        .with_maintenance_sources(
-            wall.clone(),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
-        );
+        let mut runtime = fanout_runtime(alice, adapter.clone(), routing.clone(), wall.clone());
         {
             let send = runtime.send(SendIntent::Invite {
                 group_id: group.clone(),
@@ -2871,16 +2312,11 @@ async fn secondary_retry_yield_preserves_exact_fanout_and_required_quorum() {
                 .unwrap();
             assert!(delay >= 30_000);
             drop(runtime);
-            runtime = AccountDeviceRuntime::new(
+            runtime = fanout_runtime(
                 session(&path, &key, b"secondary-yield-alice"),
                 adapter.clone(),
                 routing,
-                RecordingKeyPackages::default(),
-            )
-            .with_maintenance_sources(
                 wall.clone(),
-                Arc::new(TestMonotonicClock::default()),
-                Arc::new(TestRandom::new(0)),
             );
             assert_eq!(
                 runtime.outbound_fanout_retry_delay_ms(&group).unwrap(),
@@ -2993,7 +2429,7 @@ async fn recovery_one_admin_device() {
         .with_inbox_route(bob_id.clone(), vec![inbox]);
     let sibling_adapter = sibling.adapter.clone();
     drop(sibling);
-    let mut sibling = AccountDeviceRuntime::new(
+    let mut sibling = fanout_runtime(
         nostr_device_session(
             peers._dir.path().join("admin-sibling.sqlite"),
             &key,
@@ -3001,20 +2437,10 @@ async fn recovery_one_admin_device() {
         ),
         sibling_adapter.clone(),
         routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
         peers.wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
     );
     let prior = peers.adapter.publishes().len();
-    peers.recipient.prepare_group_recovery().unwrap();
-    peers
-        .recipient
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    run_recovery_turn(&mut peers.recipient).await;
     let request = peers
         .bob_adapter
         .publishes()
@@ -3027,11 +2453,7 @@ async fn recovery_one_admin_device() {
             .ingest_delivery(&recovery_inbox_delivery(alice_id.clone(), request.clone()))
             .await
             .unwrap();
-        coordinator.prepare_group_recovery().unwrap();
-        coordinator
-            .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-            .await
-            .unwrap();
+        run_recovery_turn(coordinator).await;
     }
     for adapter in [&peers.adapter, &sibling_adapter] {
         let challenge = adapter.publishes().last().unwrap().message.clone();
@@ -3041,12 +2463,7 @@ async fn recovery_one_admin_device() {
             .await
             .unwrap();
     }
-    peers.recipient.prepare_group_recovery().unwrap();
-    peers
-        .recipient
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    run_recovery_turn(&mut peers.recipient).await;
     let grant = peers
         .bob_adapter
         .publishes()
@@ -3059,11 +2476,7 @@ async fn recovery_one_admin_device() {
             .ingest_delivery(&recovery_inbox_delivery(alice_id.clone(), grant.clone()))
             .await
             .unwrap();
-        coordinator.prepare_group_recovery().unwrap();
-        coordinator
-            .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-            .await
-            .unwrap();
+        run_recovery_turn(coordinator).await;
     }
     let sent = peers.adapter.publishes();
     let commits = sent[prior..]
@@ -3088,18 +2501,7 @@ async fn recovery_one_admin_device() {
         .unwrap()
         .message
         .clone();
-    peers
-        .recipient
-        .ingest_delivery(&recovery_inbox_delivery(bob_id, welcome))
-        .await
-        .unwrap();
-    assert!(
-        !peers
-            .recipient
-            .group_record(&peers.group)
-            .unwrap()
-            .unrecoverable
-    );
+    ingest_recovery_welcome(&mut peers, bob_id, welcome).await;
     assert_recovery_chat(
         &mut peers.coordinator,
         &peers.adapter,
@@ -3134,22 +2536,12 @@ async fn recovery_in_pq_group() {
         .recipient
         .set_key_package_announcement_group(Some(GroupId::new(vec![0xd9; 16])));
     let sent = peers.bob_adapter.publishes().len();
-    peers.recipient.prepare_group_recovery().unwrap();
-    peers
-        .recipient
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    run_recovery_turn(&mut peers.recipient).await;
     assert_eq!(peers.bob_adapter.publishes().len(), sent, "no grant yet");
     peers.recipient.set_key_package_announcement_group(None);
     // Past the turn's jittered retry backoff, inside the Challenge's lifetime.
     peers.wall.set(peers.wall.now().0 + 150);
-    peers.recipient.prepare_group_recovery().unwrap();
-    peers
-        .recipient
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    run_recovery_turn(&mut peers.recipient).await;
     let grant = peers.bob_adapter.publishes().last().unwrap().message.clone();
     let alice_id = peers.coordinator.self_id();
     peers
@@ -3157,12 +2549,7 @@ async fn recovery_in_pq_group() {
         .ingest_delivery(&recovery_inbox_delivery(alice_id, grant))
         .await
         .unwrap();
-    peers.coordinator.prepare_group_recovery().unwrap();
-    peers
-        .coordinator
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    run_recovery_turn(&mut peers.coordinator).await;
     let welcome = peers
         .adapter
         .publishes()
@@ -3170,29 +2557,8 @@ async fn recovery_in_pq_group() {
         .find(|request| is_recovery_welcome(&request.message))
         .expect("the coordinator re-adds the recovering device")
         .message;
-    peers
-        .recipient
-        .ingest_delivery(&recovery_inbox_delivery(bob_id, welcome))
-        .await
-        .unwrap();
-    assert!(
-        !peers
-            .recipient
-            .group_record(&peers.group)
-            .unwrap()
-            .unrecoverable
-    );
-    assert_eq!(
-        peers.recipient.session().epoch(&peers.group).unwrap(),
-        peers.coordinator.session().epoch(&peers.group).unwrap()
-    );
-    assert_recovery_chat(
-        &mut peers.coordinator,
-        &peers.adapter,
-        &mut peers.recipient,
-        &peers.group,
-    )
-    .await;
+    ingest_recovery_welcome(&mut peers, bob_id, welcome).await;
+    assert_recovered_epoch_and_chat(&mut peers).await;
 }
 
 #[tokio::test]
@@ -3205,11 +2571,7 @@ async fn recovery_lost_welcome() {
     let mut peers = recovery_peers(0).await;
     let old_leaf = peers.recipient.own_leaf_index(&peers.group).unwrap();
     exchange_recovery(&mut peers).await;
-    peers
-        .coordinator
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    advance_recovery_turn(&mut peers.coordinator).await;
     let bob_id = peers.recipient.self_id();
     let current = peers
         .coordinator
@@ -3232,11 +2594,7 @@ async fn recovery_lost_welcome() {
         .message;
     peers.wall.set(peers.wall.now().0 + 1_200);
     exchange_recovery(&mut peers).await;
-    peers
-        .coordinator
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    advance_recovery_turn(&mut peers.coordinator).await;
     let replacement = peers
         .adapter
         .publishes()
@@ -3245,29 +2603,8 @@ async fn recovery_lost_welcome() {
         .unwrap()
         .message;
     assert_ne!(replacement.id, lost.id);
-    peers
-        .recipient
-        .ingest_delivery(&recovery_inbox_delivery(bob_id, replacement))
-        .await
-        .unwrap();
-    assert!(
-        !peers
-            .recipient
-            .group_record(&peers.group)
-            .unwrap()
-            .unrecoverable
-    );
-    assert_eq!(
-        peers.recipient.session().epoch(&peers.group).unwrap(),
-        peers.coordinator.session().epoch(&peers.group).unwrap()
-    );
-    assert_recovery_chat(
-        &mut peers.coordinator,
-        &peers.adapter,
-        &mut peers.recipient,
-        &peers.group,
-    )
-    .await;
+    ingest_recovery_welcome(&mut peers, bob_id, replacement).await;
+    assert_recovered_epoch_and_chat(&mut peers).await;
 }
 
 #[derive(Clone, Copy)]
@@ -3280,11 +2617,7 @@ enum RecoveryCancelPoint {
 async fn recovery_heal_race() {
     let mut peers = recovery_peers(0).await;
     exchange_recovery(&mut peers).await;
-    peers
-        .coordinator
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    advance_recovery_turn(&mut peers.coordinator).await;
     let first = peers
         .adapter
         .publishes()
@@ -3295,24 +2628,9 @@ async fn recovery_heal_race() {
     peers.wall.set(peers.wall.now().0 + 1_200);
     exchange_recovery(&mut peers).await;
     let bob = peers.recipient.self_id();
-    peers
-        .recipient
-        .ingest_delivery(&recovery_inbox_delivery(bob.clone(), first))
-        .await
-        .unwrap();
-    assert!(
-        !peers
-            .recipient
-            .group_record(&peers.group)
-            .unwrap()
-            .unrecoverable
-    );
+    ingest_recovery_welcome(&mut peers, bob.clone(), first).await;
     // Its second grant was already delivered before the first Welcome healed it.
-    peers
-        .coordinator
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    advance_recovery_turn(&mut peers.coordinator).await;
     let attempts = peers.adapter.publishes();
     let commit = attempts
         .iter()
@@ -3355,17 +2673,7 @@ async fn recovery_heal_race() {
         .await
         .unwrap();
     assert!(!peers.recipient.group_record(&peers.group).unwrap().removed);
-    assert_eq!(
-        peers.recipient.session().epoch(&peers.group).unwrap(),
-        peers.coordinator.session().epoch(&peers.group).unwrap()
-    );
-    assert_recovery_chat(
-        &mut peers.coordinator,
-        &peers.adapter,
-        &mut peers.recipient,
-        &peers.group,
-    )
-    .await;
+    assert_recovered_epoch_and_chat(&mut peers).await;
 }
 
 // Fixture-owned keys identify the actual MLS Welcome, not every inbox control.
@@ -3541,28 +2849,8 @@ async fn recovery_peers_in(extra_updates: u32, ciphersuite: u16) -> RecoveryPeer
         .with_inbox_route(bob_id.clone(), vec![inbox.clone()]);
     let adapter = RecordingAdapter::default();
     let bob_adapter = RecordingAdapter::default();
-    let coordinator = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        routing.clone(),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
-    let recipient = AccountDeviceRuntime::new(
-        bob,
-        bob_adapter.clone(),
-        routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let coordinator = fanout_runtime(alice, adapter.clone(), routing.clone(), wall.clone());
+    let recipient = fanout_runtime(bob, bob_adapter.clone(), routing, wall.clone());
     RecoveryPeers {
         _dir: dir,
         coordinator,
@@ -3596,11 +2884,7 @@ async fn exchange_recovery(peers: &mut RecoveryPeers) {
         ) && !challenged.left_object_unpersisted,
         "a selected coordinator's source must not be ordered against the losing native branch"
     );
-    recipient.prepare_group_recovery().unwrap();
-    recipient
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    run_recovery_turn(recipient).await;
     let grant = bob_adapter.publishes().last().unwrap().message.clone();
     coordinator
         .ingest_delivery(&recovery_inbox_delivery(alice_id.clone(), grant))
@@ -3801,47 +3085,15 @@ async fn quorum_met_secondary_relay_finishes_in_detached_tail_without_cancellati
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("detached quorum secondary key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"detach-alice");
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "detached secondary".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group = created.group_id;
-    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
-        panic!("expected group creation");
-    };
-    alice.confirm_published(pending).await.unwrap();
+    let group = confirmed_fanout_group(&mut alice, "detached secondary", vec![]).await;
 
     let slow = TransportEndpoint("wss://detach-slow.example".into());
     let fast = TransportEndpoint("wss://detach-fast.example".into());
-    let routing = StaticTransportRouting::new(vec![])
-        .required_acks(1)
-        .with_group_route(
-            group.clone(),
-            group.as_slice().to_vec(),
-            vec![slow.clone(), fast.clone()],
-        );
+    let routing = fanout_route(&group, vec![slow.clone(), fast.clone()]).required_acks(1);
     let adapter = RecordingAdapter::default();
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    *adapter.inner.endpoint_gate.lock().unwrap() = Some((slow.clone(), gate.clone()));
+    let gate = adapter.gate_endpoint(slow.clone());
     let wall = Arc::new(TestWallClock::new(200_000));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), routing, wall.clone());
     runtime.set_detached_outbound_fanout_tails(true);
 
     // Send a commit (UpdateGroupData): fast relay ACKs immediately while slow
@@ -3923,36 +3175,13 @@ async fn a_detached_send_takes_its_turn_before_the_host_adopts_its_tail() {
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("detached tail lock key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"detach-lock-alice");
-    let mut groups = Vec::new();
-    for name in ["shared relays", "slow relay only"] {
-        let created = alice
-            .create_group(CreateGroupRequest {
-                name: name.into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .await
-            .unwrap();
-        let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
-            panic!("expected group creation");
-        };
-        alice.confirm_published(pending).await.unwrap();
-        groups.push(created.group_id);
-    }
-    let (shared, slow_only) = (groups[0].clone(), groups[1].clone());
+    let shared = confirmed_fanout_group(&mut alice, "shared relays", vec![]).await;
+    let slow_only = confirmed_fanout_group(&mut alice, "slow relay only", vec![]).await;
 
     let slow = TransportEndpoint("wss://detach-lock-slow.example".into());
     let fast = TransportEndpoint("wss://detach-lock-fast.example".into());
-    let routing = StaticTransportRouting::new(vec![])
+    let routing = fanout_route(&shared, vec![slow.clone(), fast.clone()])
         .required_acks(1)
-        .with_group_route(
-            shared.clone(),
-            shared.as_slice().to_vec(),
-            vec![slow.clone(), fast.clone()],
-        )
         .with_group_route(
             slow_only.clone(),
             slow_only.as_slice().to_vec(),
@@ -3961,16 +3190,11 @@ async fn a_detached_send_takes_its_turn_before_the_host_adopts_its_tail() {
     let adapter = RecordingAdapter::default();
     let lock = Arc::new(tokio::sync::Mutex::new(()));
     *adapter.inner.endpoint_lock.lock().unwrap() = Some((slow.clone(), lock.clone()));
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = fanout_runtime(
         alice,
         adapter.clone(),
         routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
         Arc::new(TestWallClock::new(200_000)),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
     );
     runtime.set_detached_outbound_fanout_tails(true);
     let sender = hex::encode(runtime.self_id().as_slice());
@@ -4034,62 +3258,18 @@ async fn abandoned_detached_fanout_tail_leaves_attempting_target_retryable() {
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("abandoned detached tail key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"abandon-alice");
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "abandoned tail".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group = created.group_id;
-    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
-        panic!("expected group creation");
-    };
-    alice.confirm_published(pending).await.unwrap();
+    let group = confirmed_fanout_group(&mut alice, "abandoned tail", vec![]).await;
 
     let slow = TransportEndpoint("wss://abandon-slow.example".into());
     let fast = TransportEndpoint("wss://abandon-fast.example".into());
-    let routing = StaticTransportRouting::new(vec![])
-        .required_acks(1)
-        .with_group_route(
-            group.clone(),
-            group.as_slice().to_vec(),
-            vec![slow.clone(), fast.clone()],
-        );
+    let routing = fanout_route(&group, vec![slow.clone(), fast.clone()]).required_acks(1);
     let adapter = RecordingAdapter::default();
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    *adapter.inner.endpoint_gate.lock().unwrap() = Some((slow.clone(), gate.clone()));
+    let gate = adapter.gate_endpoint(slow.clone());
     let wall = Arc::new(TestWallClock::new(200_000));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), routing, wall.clone());
     runtime.set_detached_outbound_fanout_tails(true);
 
-    runtime
-        .send(SendIntent::UpdateGroupData {
-            group_id: group.clone(),
-            name: Some("renamed".into()),
-            description: None,
-        })
-        .await
-        .unwrap();
-    let tail = runtime
-        .take_prepared_outbound_fanout_tails()
-        .into_iter()
-        .next()
-        .expect("slow relay detached");
+    let tail = send_rename_with_detached_tail(&mut runtime, &group).await;
     let msg_id = tail.message_id().clone();
     let indexes = tail.target_indexes().to_vec();
     drop(tail);
@@ -4128,66 +3308,22 @@ async fn detached_fanout_tail_records_real_secondary_failure_for_backoff() {
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("failed detached tail key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"fail-tail-alice");
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "failed tail".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group = created.group_id;
-    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
-        panic!("expected group creation");
-    };
-    alice.confirm_published(pending).await.unwrap();
+    let group = confirmed_fanout_group(&mut alice, "failed tail", vec![]).await;
 
     let slow = TransportEndpoint("wss://fail-slow.example".into());
     let fast = TransportEndpoint("wss://fail-fast.example".into());
-    let routing = StaticTransportRouting::new(vec![])
-        .required_acks(1)
-        .with_group_route(
-            group.clone(),
-            group.as_slice().to_vec(),
-            vec![slow.clone(), fast.clone()],
-        );
+    let routing = fanout_route(&group, vec![slow.clone(), fast.clone()]).required_acks(1);
     let adapter = RecordingAdapter::default();
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    *adapter.inner.endpoint_gate.lock().unwrap() = Some((slow.clone(), gate.clone()));
+    let gate = adapter.gate_endpoint(slow.clone());
     adapter.fail_endpoints_as(
         vec![slow.clone()],
         TransportEndpointFailureKind::RetryableUnavailable,
     );
     let wall = Arc::new(TestWallClock::new(200_000));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), routing, wall.clone());
     runtime.set_detached_outbound_fanout_tails(true);
 
-    runtime
-        .send(SendIntent::UpdateGroupData {
-            group_id: group.clone(),
-            name: Some("renamed".into()),
-            description: None,
-        })
-        .await
-        .unwrap();
-    let tail = runtime
-        .take_prepared_outbound_fanout_tails()
-        .into_iter()
-        .next()
-        .expect("slow relay detached");
+    let tail = send_rename_with_detached_tail(&mut runtime, &group).await;
     gate.add_permits(1);
     let completed = tail.run().await;
     let effects = runtime.finish_outbound_fanout_tail(completed).unwrap();
@@ -4211,49 +3347,18 @@ async fn confirmed_secondary_retry_yields_into_detached_tail() {
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("yield detached tail key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"yield-tail-alice");
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "yield detached".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group = created.group_id;
-    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
-        panic!("expected group creation");
-    };
-    alice.confirm_published(pending).await.unwrap();
+    let group = confirmed_fanout_group(&mut alice, "yield detached", vec![]).await;
 
     let slow = TransportEndpoint("wss://yield-detached-slow.example".into());
     let fast = TransportEndpoint("wss://yield-detached-fast.example".into());
-    let routing = StaticTransportRouting::new(vec![])
-        .required_acks(1)
-        .with_group_route(
-            group.clone(),
-            group.as_slice().to_vec(),
-            vec![slow.clone(), fast.clone()],
-        );
+    let routing = fanout_route(&group, vec![slow.clone(), fast.clone()]).required_acks(1);
     let adapter = RecordingAdapter::default();
     adapter.fail_endpoints_as(
         vec![slow.clone()],
         TransportEndpointFailureKind::RetryableUnavailable,
     );
     let wall = Arc::new(TestWallClock::new(200_000));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), routing, wall.clone());
     runtime.set_detached_outbound_fanout_tails(true);
 
     // Pass 1: fast ACKs (MLS confirmed), slow fails retryably and enters backoff.
@@ -4278,8 +3383,7 @@ async fn confirmed_secondary_retry_yields_into_detached_tail() {
         .expect("slow relay backed off");
     wall.set(200_000 + delay_ms.div_ceil(1_000) + 1);
     adapter.fail_endpoints_as(vec![], TransportEndpointFailureKind::RetryableUnavailable);
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    *adapter.inner.endpoint_gate.lock().unwrap() = Some((slow.clone(), gate.clone()));
+    let gate = adapter.gate_endpoint(slow.clone());
 
     let (request_yield, requested) = tokio::sync::oneshot::channel();
     {
@@ -4344,66 +3448,22 @@ async fn detached_fanout_tail_terminal_rejection_ends_target_and_retires_fanout(
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("terminal rejected detached tail key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"term-rej-alice");
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "terminal rejected tail".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group = created.group_id;
-    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
-        panic!("expected group creation");
-    };
-    alice.confirm_published(pending).await.unwrap();
+    let group = confirmed_fanout_group(&mut alice, "terminal rejected tail", vec![]).await;
 
     let slow = TransportEndpoint("wss://policy-refuse-slow.example".into());
     let fast = TransportEndpoint("wss://policy-refuse-fast.example".into());
-    let routing = StaticTransportRouting::new(vec![])
-        .required_acks(1)
-        .with_group_route(
-            group.clone(),
-            group.as_slice().to_vec(),
-            vec![slow.clone(), fast.clone()],
-        );
+    let routing = fanout_route(&group, vec![slow.clone(), fast.clone()]).required_acks(1);
     let adapter = RecordingAdapter::default();
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    *adapter.inner.endpoint_gate.lock().unwrap() = Some((slow.clone(), gate.clone()));
+    let gate = adapter.gate_endpoint(slow.clone());
     adapter.fail_endpoints_as(
         vec![slow.clone()],
         TransportEndpointFailureKind::TerminalRejected,
     );
     let wall = Arc::new(TestWallClock::new(200_000));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), routing, wall.clone());
     runtime.set_detached_outbound_fanout_tails(true);
 
-    runtime
-        .send(SendIntent::UpdateGroupData {
-            group_id: group.clone(),
-            name: Some("renamed".into()),
-            description: None,
-        })
-        .await
-        .unwrap();
-    let tail = runtime
-        .take_prepared_outbound_fanout_tails()
-        .into_iter()
-        .next()
-        .expect("slow relay detached");
+    let tail = send_rename_with_detached_tail(&mut runtime, &group).await;
     gate.add_permits(1);
     let completed = tokio::time::timeout(Duration::from_secs(5), tail.run())
         .await
@@ -4442,32 +3502,11 @@ async fn retryable_unavailable_backs_off_exponentially_to_one_hour() {
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("exponential unavailable backoff key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"exp-unavail-alice");
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "exp backoff".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group = created.group_id;
-    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
-        panic!("expected group creation");
-    };
-    alice.confirm_published(pending).await.unwrap();
+    let group = confirmed_fanout_group(&mut alice, "exp backoff", vec![]).await;
 
     let dead = TransportEndpoint("wss://dead-unavail.example".into());
     let fast = TransportEndpoint("wss://fast-unavail.example".into());
-    let routing = StaticTransportRouting::new(vec![])
-        .required_acks(1)
-        .with_group_route(
-            group.clone(),
-            group.as_slice().to_vec(),
-            vec![fast.clone(), dead.clone()],
-        );
+    let routing = fanout_route(&group, vec![fast.clone(), dead.clone()]).required_acks(1);
     let adapter = RecordingAdapter::default();
     adapter.fail_endpoints_as(
         vec![dead.clone()],
@@ -4475,17 +3514,7 @@ async fn retryable_unavailable_backs_off_exponentially_to_one_hour() {
     );
     let mut now_secs = 200_000_u64;
     let wall = Arc::new(TestWallClock::new(now_secs));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), routing, wall.clone());
 
     runtime
         .send(SendIntent::UpdateGroupData {
@@ -4568,33 +3597,13 @@ async fn secondary_relays_expire_after_24h_on_confirmed_commit_and_accepted_app_
     let key = raw_test_key("secondary ttl key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"sec-ttl-alice");
     let sender = hex::encode(alice.self_id().as_slice());
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "secondary ttl".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group = created.group_id;
-    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
-        panic!("expected group creation");
-    };
-    alice.confirm_published(pending).await.unwrap();
+    let group = confirmed_fanout_group(&mut alice, "secondary ttl", vec![]).await;
 
     let fast = TransportEndpoint("wss://ttl-fast.example".into());
     let dead = TransportEndpoint("wss://ttl-dead.example".into());
     let refused = TransportEndpoint("wss://ttl-refused.example".into());
-    let routing = StaticTransportRouting::new(vec![])
-        .required_acks(1)
-        .with_group_route(
-            group.clone(),
-            group.as_slice().to_vec(),
-            vec![fast.clone(), dead.clone(), refused.clone()],
-        );
+    let routing =
+        fanout_route(&group, vec![fast.clone(), dead.clone(), refused.clone()]).required_acks(1);
     let adapter = RecordingAdapter::default();
     adapter.fail_endpoints_as(
         vec![dead.clone()],
@@ -4603,17 +3612,7 @@ async fn secondary_relays_expire_after_24h_on_confirmed_commit_and_accepted_app_
     adapter.refuse_commits_as_too_large(vec![refused.clone()]);
     let start_secs = 500_000_u64;
     let wall = Arc::new(TestWallClock::new(start_secs));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        routing.clone(),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), routing.clone(), wall.clone());
 
     // Case A: Confirmed commit with 1 accepted, 1 dead (retryable), 1 refused (terminal).
     runtime
@@ -4858,29 +3857,10 @@ async fn offline_slow_pending_fanout_failure_schedules_full_cooldown_without_spi
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("offline slow spin key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"offline-spin-alice");
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "offline spin".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group = created.group_id;
-    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
-        panic!("expected group creation");
-    };
-    alice.confirm_published(pending).await.unwrap();
+    let group = confirmed_fanout_group(&mut alice, "offline spin", vec![]).await;
 
     let relay = TransportEndpoint("wss://offline-slow.example".into());
-    let routing = StaticTransportRouting::new(vec![]).with_group_route(
-        group.clone(),
-        group.as_slice().to_vec(),
-        vec![relay.clone()],
-    );
+    let routing = fanout_route(&group, vec![relay.clone()]);
     let recording = RecordingAdapter::default();
     recording.fail_endpoints_as(
         vec![relay],
@@ -4894,17 +3874,7 @@ async fn offline_slow_pending_fanout_failure_schedules_full_cooldown_without_spi
         wall: wall.clone(),
         advance_per_publish_ms: advance_per_publish_ms.clone(),
     };
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter,
-        routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter, routing, wall.clone());
 
     runtime
         .send(SendIntent::UpdateGroupData {
@@ -4970,32 +3940,11 @@ async fn subsecond_frozen_fanout_retry_fires_once_at_due_ms_without_spin() {
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("subsecond precision key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"subsec-alice");
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "subsecond".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group = created.group_id;
-    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
-        panic!("expected group creation");
-    };
-    alice.confirm_published(pending).await.unwrap();
+    let group = confirmed_fanout_group(&mut alice, "subsecond", vec![]).await;
 
     let fast = TransportEndpoint("wss://subsec-fast.example".into());
     let slow = TransportEndpoint("wss://subsec-slow.example".into());
-    let routing = StaticTransportRouting::new(vec![])
-        .required_acks(1)
-        .with_group_route(
-            group.clone(),
-            group.as_slice().to_vec(),
-            vec![fast, slow.clone()],
-        );
+    let routing = fanout_route(&group, vec![fast, slow.clone()]).required_acks(1);
     let adapter = RecordingAdapter::default();
     adapter.fail_endpoints_as(
         vec![slow],
@@ -5003,17 +3952,7 @@ async fn subsecond_frozen_fanout_retry_fires_once_at_due_ms_without_spin() {
     );
     let start_ms = 500_000_350_u64;
     let wall = Arc::new(TestWallClockMs::new(start_ms));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), routing, wall.clone());
 
     runtime
         .send(SendIntent::UpdateGroupData {
@@ -5094,47 +4033,15 @@ async fn detached_fanout_tail_excludes_reserved_targets_from_has_pending_outboun
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("detached tail pending check key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"tail-pend-alice");
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "tail pending".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group = created.group_id;
-    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
-        panic!("expected group creation");
-    };
-    alice.confirm_published(pending).await.unwrap();
+    let group = confirmed_fanout_group(&mut alice, "tail pending", vec![]).await;
 
     let slow = TransportEndpoint("wss://tail-pend-slow.example".into());
     let fast = TransportEndpoint("wss://tail-pend-fast.example".into());
-    let routing = StaticTransportRouting::new(vec![])
-        .required_acks(1)
-        .with_group_route(
-            group.clone(),
-            group.as_slice().to_vec(),
-            vec![slow.clone(), fast],
-        );
+    let routing = fanout_route(&group, vec![slow.clone(), fast]).required_acks(1);
     let adapter = RecordingAdapter::default();
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    *adapter.inner.endpoint_gate.lock().unwrap() = Some((slow, gate.clone()));
+    let gate = adapter.gate_endpoint(slow);
     let wall = Arc::new(TestWallClock::new(200_000));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter,
-        routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall,
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter, routing, wall);
     runtime.set_detached_outbound_fanout_tails(true);
 
     runtime
@@ -5174,29 +4081,10 @@ async fn maintenance_effects_preserve_outbound_fanout_outcomes() {
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("maintenance fanout outcomes key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"maint-fanout-alice");
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "maint fanout".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group = created.group_id;
-    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
-        panic!("expected group creation");
-    };
-    alice.confirm_published(pending).await.unwrap();
+    let group = confirmed_fanout_group(&mut alice, "maint fanout", vec![]).await;
 
     let relay = TransportEndpoint("wss://maint-fanout.example".into());
-    let routing = StaticTransportRouting::new(vec![]).with_group_route(
-        group.clone(),
-        group.as_slice().to_vec(),
-        vec![relay.clone()],
-    );
+    let routing = fanout_route(&group, vec![relay.clone()]);
     let adapter = RecordingAdapter::default();
     adapter.fail_endpoints_as(
         vec![relay],

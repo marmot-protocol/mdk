@@ -687,14 +687,7 @@ async fn a_sibling_added_later_leaves_the_member_device_as_it_was() {
         mut laptop,
         ..
     } = alice_with_two_devices("multi-device later sibling").await;
-    let (group_id, welcomes) = create_group(&mut bob, &[&phone.key_package], "phone first").await;
-    let [to_phone] = &rumors_for(&welcomes, b"alice", &[&phone.key_package]).await[..] else {
-        unreachable!()
-    };
-    assert_eq!(
-        phone.ingest(to_phone).await.outcome,
-        cgka_traits::IngestOutcome::Processed
-    );
+    let group_id = join_phone_by_rumor(&mut bob, &mut phone, "phone first").await;
     let phone_epoch = phone.runtime.session().epoch(&group_id).unwrap();
     let phone_before = phone.lifecycle();
 
@@ -773,45 +766,14 @@ async fn a_siblings_rumor_never_becomes_a_rejoin_offer() {
         mut laptop,
         ..
     } = alice_with_two_devices("multi-device rejoin").await;
-    let (group_id, welcomes) = create_group(&mut bob, &[&phone.key_package], "rejoin").await;
-    let [to_phone] = &rumors_for(&welcomes, b"alice", &[&phone.key_package]).await[..] else {
-        unreachable!()
-    };
-    assert_eq!(
-        phone.ingest(to_phone).await.outcome,
-        cgka_traits::IngestOutcome::Processed
-    );
+    let group_id = join_phone_by_rumor(&mut bob, &mut phone, "rejoin").await;
 
     // Bob removes Alice while the phone is offline, then adds the phone's next
     // KeyPackage and the laptop in one Commit. The phone still holds the
     // group, and the one Welcome opens with its new KeyPackage too.
-    evolve(
-        &mut bob,
-        SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![phone.runtime.session().self_id()],
-        },
-    )
-    .await;
-    phone.publish().await;
+    remove_and_refresh_phone(&mut bob, &group_id, &mut phone).await;
     let phone_before = phone.lifecycle();
-    let welcomes = evolve(
-        &mut bob,
-        SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![phone.key_package.clone(), laptop.key_package.clone()],
-            initial_admins: Vec::new(),
-        },
-    )
-    .await;
-    let [to_phone, to_laptop] = &rumors_for(
-        &welcomes,
-        b"alice",
-        &[&phone.key_package, &laptop.key_package],
-    )
-    .await[..] else {
-        unreachable!()
-    };
+    let [to_phone, to_laptop] = &invite_both_devices(&mut bob, &group_id, &phone, &laptop).await;
 
     let results = phone.ingest_all(&[to_laptop]).await;
     assert_eq!(outcomes(&results), vec![not_addressed()]);
@@ -924,40 +886,9 @@ async fn rejoin_before_the_upgrade(
     phone.publish().await;
     let laptop = Device::open(dir.path().join("alice-laptop.sqlite"), key, b"alice").await;
     let mut bob = nostr_device_session(dir.path().join("bob.sqlite"), key, b"bob");
-    let (group_id, welcomes) = create_group(&mut bob, &[&phone.key_package], "upgrade").await;
-    let [to_phone] = &rumors_for(&welcomes, b"alice", &[&phone.key_package]).await[..] else {
-        unreachable!()
-    };
-    assert_eq!(
-        phone.ingest(to_phone).await.outcome,
-        cgka_traits::IngestOutcome::Processed
-    );
-    evolve(
-        &mut bob,
-        SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![phone.runtime.session().self_id()],
-        },
-    )
-    .await;
-    phone.publish().await;
-    let welcomes = evolve(
-        &mut bob,
-        SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![phone.key_package.clone(), laptop.key_package.clone()],
-            initial_admins: Vec::new(),
-        },
-    )
-    .await;
-    let [to_phone, to_laptop] = &rumors_for(
-        &welcomes,
-        b"alice",
-        &[&phone.key_package, &laptop.key_package],
-    )
-    .await[..] else {
-        unreachable!()
-    };
+    let group_id = join_phone_by_rumor(&mut bob, &mut phone, "upgrade").await;
+    remove_and_refresh_phone(&mut bob, &group_id, &mut phone).await;
+    let [to_phone, to_laptop] = &invite_both_devices(&mut bob, &group_id, &phone, &laptop).await;
     // Simulate a pre-PR1 inviter that shipped one shared two-entry Welcome to
     // both devices so the upgrade-rejoin migration path stays covered.
     let (_, phone_bytes) = rumor(to_phone, b"alice").await;

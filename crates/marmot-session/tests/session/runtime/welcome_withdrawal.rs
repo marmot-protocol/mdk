@@ -159,44 +159,16 @@ async fn invite_carol_through(
     let mut bob = nostr_welcome_session(dir.join("bob.sqlite"), &key, b"bob-withdrawal");
     let mut carol = nostr_welcome_session(dir.join("carol.sqlite"), &key, b"carol-withdrawal");
     let carol_id = carol.self_id();
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "welcome withdrawal".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let create_pending = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { pending, .. } => *pending,
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
-    alice.confirm_published(create_pending).await.unwrap();
-    let group_id = created.group_id;
-
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_group_route(
-                group_id.clone(),
-                group_id.as_slice().to_vec(),
-                vec![TransportEndpoint("wss://group.example".into())],
-            )
-            .with_inbox_route(carol_id, carol_inboxes);
-    let wall = Arc::new(TestWallClock::new(300_000));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        policy,
-        RecordingKeyPackages::default(),
+    let group_id = confirmed_fanout_group(
+        &mut alice,
+        "welcome withdrawal",
+        vec![bob.fresh_key_package().await.unwrap()],
     )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    .await;
+
+    let policy = welcome_group_route(&group_id).with_inbox_route(carol_id, carol_inboxes);
+    let wall = Arc::new(TestWallClock::new(300_000));
+    let mut runtime = fanout_runtime(alice, adapter.clone(), policy, wall.clone());
     runtime
         .audit_recorder()
         .swap(v5_audit_recorder(&owed_invite_audit_path(dir)));
@@ -219,7 +191,7 @@ async fn invite_carol_through(
         effects.pending.as_slice(),
         [PendingResolution::Confirmed { .. }]
     ));
-    let welcome = welcome_publishes(&adapter)
+    let welcome = staged_welcome_publishes(&adapter)
         .pop()
         .expect("the first pass tried carol's Welcome");
     (
@@ -232,15 +204,6 @@ async fn invite_carol_through(
         },
         effects,
     )
-}
-
-fn welcome_publishes(adapter: &RecordingAdapter) -> Vec<TransportMessage> {
-    adapter
-        .publishes()
-        .into_iter()
-        .filter(|request| matches!(request.message.envelope, TransportEnvelope::Welcome { .. }))
-        .map(|request| request.message)
-        .collect()
 }
 
 /// mdk#2628 3.5a: a withdrawn Welcome leaves the owed list, and none of the
@@ -281,7 +244,7 @@ async fn withdrawn_welcome_is_not_published_again() {
     let index = runtime.welcome_delivery_index().unwrap();
     assert!(index.outstanding.is_empty());
     assert!(index.tracked_ids.contains(&welcome.id));
-    let tried = welcome_publishes(&adapter).len();
+    let tried = staged_welcome_publishes(&adapter).len();
 
     let deferred = runtime
         .publish_welcome_messages_with_audit_context(
@@ -312,7 +275,7 @@ async fn withdrawn_welcome_is_not_published_again() {
             if reason == "stored message is not an outbound sent record"
     ));
 
-    assert_eq!(welcome_publishes(&adapter).len(), tried);
+    assert_eq!(staged_welcome_publishes(&adapter).len(), tried);
     assert_eq!(
         runtime.withdraw_welcome(&welcome.id).unwrap(),
         WelcomeWithdrawal::AlreadyWithdrawn,
@@ -341,12 +304,12 @@ async fn maintenance_drops_the_retry_record_of_a_withdrawn_welcome() {
         .session()
         .withdraw_sent_welcome(&welcome.id)
         .unwrap();
-    let tried = welcome_publishes(&adapter).len();
+    let tried = staged_welcome_publishes(&adapter).len();
 
     wall.set(300_100);
     runtime.run_due_maintenance().await.unwrap();
 
-    assert_eq!(welcome_publishes(&adapter).len(), tried);
+    assert_eq!(staged_welcome_publishes(&adapter).len(), tried);
     assert!(
         runtime
             .session()
@@ -376,23 +339,12 @@ async fn withdrawn_staged_welcome_stays_unpublished_after_its_commit_confirms() 
         b"carol-staged-withdrawal",
     );
     let carol_id = carol.self_id();
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "staged withdrawal".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let create_pending = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { pending, .. } => *pending,
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
-    alice.confirm_published(create_pending).await.unwrap();
-    let group_id = created.group_id;
+    let group_id = confirmed_fanout_group(
+        &mut alice,
+        "staged withdrawal",
+        vec![bob.fresh_key_package().await.unwrap()],
+    )
+    .await;
 
     let group_endpoint = TransportEndpoint("wss://staged-commit.example".into());
     let inbox_endpoint = TransportEndpoint("wss://staged-welcome.example".into());
@@ -409,17 +361,7 @@ async fn withdrawn_staged_welcome_stays_unpublished_after_its_commit_confirms() 
         )
         .with_inbox_route(carol_id, vec![inbox_endpoint.clone()]);
     let wall = Arc::new(TestWallClock::new(300_000));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        policy.clone(),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), policy.clone(), wall.clone());
 
     let tracked_before = runtime.welcome_delivery_index().unwrap().tracked_ids;
     let unresolved = runtime
@@ -455,17 +397,7 @@ async fn withdrawn_staged_welcome_stays_unpublished_after_its_commit_confirms() 
         &raw_test_key(key_text),
         b"alice-staged-withdrawal",
     );
-    let mut restarted = AccountDeviceRuntime::new(
-        reopened,
-        adapter.clone(),
-        policy,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut restarted = fanout_runtime(reopened, adapter.clone(), policy, wall.clone());
     wall.set(300_030);
 
     let recovered = restarted.resume_outbound_fanouts().await.unwrap();
@@ -476,7 +408,7 @@ async fn withdrawn_staged_welcome_stays_unpublished_after_its_commit_confirms() 
     assert!(recovered.welcome_failures.is_empty());
     assert_eq!(restarted.session().epoch(&group_id).unwrap().0, 2);
     assert!(
-        welcome_publishes(&adapter).is_empty(),
+        staged_welcome_publishes(&adapter).is_empty(),
         "the withdrawn Welcome is not released when its commit confirms"
     );
     assert!(
@@ -546,7 +478,7 @@ async fn detached_startup_retry_skips_a_welcome_withdrawn_before_it_runs() {
         TransportEndpoint("wss://group.example".into()),
         TransportEndpoint("wss://carol-inbox.example".into()),
     ]);
-    let tried = welcome_publishes(&adapter).len();
+    let tried = staged_welcome_publishes(&adapter).len();
     // Past the backoff of the fixture's failed attempt.
     wall.set(300_030);
     let task = runtime
@@ -565,7 +497,7 @@ async fn detached_startup_retry_skips_a_welcome_withdrawn_before_it_runs() {
 
     assert!(finished.welcome_failures.is_empty());
     assert!(finished.failures.is_empty());
-    assert_eq!(welcome_publishes(&adapter).len(), tried);
+    assert_eq!(staged_welcome_publishes(&adapter).len(), tried);
     // The task held the retry record; the next maintenance pass drops it.
     wall.set(300_100);
     runtime.run_due_maintenance().await.unwrap();
@@ -576,7 +508,7 @@ async fn detached_startup_retry_skips_a_welcome_withdrawn_before_it_runs() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(welcome_publishes(&adapter).len(), tried);
+    assert_eq!(staged_welcome_publishes(&adapter).len(), tried);
     // The audit shows the first pass, no start for the attempt the
     // withdrawal stopped before any relay was called, and the withdrawal.
     let rows = welcome_rows(dir.path(), &welcome, &group_id);
@@ -618,29 +550,17 @@ async fn detached_startup_retry_skips_a_queued_welcome_withdrawn_while_it_runs()
     }
     let adapter = RecordingAdapter::default();
     let wall = Arc::new(TestWallClock::new(300_000));
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = fanout_runtime(
         current_session(dir.path().join("alice.sqlite"), &key, b"alice-queued"),
         adapter.clone(),
         policy,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
     );
     // Created but never published, as after a crash: all nine Welcomes are
     // owed for the startup retry.
     runtime
         .session_mut()
-        .create_group(CreateGroupRequest {
-            name: "queued withdrawal".into(),
-            description: String::new(),
-            members,
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(fanout_request("queued withdrawal", members))
         .await
         .unwrap();
     let welcomes = runtime
@@ -675,7 +595,7 @@ async fn detached_startup_retry_skips_a_queued_welcome_withdrawn_while_it_runs()
         .await
         .unwrap();
 
-    let published = welcome_publishes(&adapter);
+    let published = staged_welcome_publishes(&adapter);
     assert_eq!(published.len(), 8);
     assert!(published.iter().all(|welcome| welcome.id != queued));
     assert!(finished.welcome_failures.is_empty());
@@ -683,7 +603,7 @@ async fn detached_startup_retry_skips_a_queued_welcome_withdrawn_while_it_runs()
     assert!(outstanding.is_empty(), "eight delivered, one withdrawn");
     wall.set(300_100);
     runtime.run_due_maintenance().await.unwrap();
-    assert_eq!(welcome_publishes(&adapter).len(), 8);
+    assert_eq!(staged_welcome_publishes(&adapter).len(), 8);
     assert!(
         runtime
             .session()
@@ -703,14 +623,10 @@ async fn legacy_create_welcome_cannot_be_withdrawn() {
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"alice-legacy");
     let mut bob = session(dir.path().join("bob.sqlite"), &key, b"bob-legacy");
     let created = alice
-        .create_group(CreateGroupRequest {
-            name: "legacy withdrawal".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(fanout_request(
+            "legacy withdrawal",
+            vec![bob.fresh_key_package().await.unwrap()],
+        ))
         .await
         .unwrap();
     let welcome_id = match &created.effects.publish[0] {
@@ -762,17 +678,7 @@ async fn withdraw_before_hydration(past_deadline: bool) {
     adapter.accept_next(0);
     let wall = Arc::new(TestWallClock::new(300_000));
     let open = |session: AccountDeviceSession| {
-        AccountDeviceRuntime::new(
-            session,
-            adapter.clone(),
-            policy.clone(),
-            RecordingKeyPackages::default(),
-        )
-        .with_maintenance_sources(
-            wall.clone(),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
-        )
+        fanout_runtime(session, adapter.clone(), policy.clone(), wall.clone())
     };
     let mut runtime = open(current_nostr_welcome_session(
         &database,
@@ -780,25 +686,17 @@ async fn withdraw_before_hydration(past_deadline: bool) {
         b"alice-unhydrated",
     ));
     let (group_id, created) = runtime
-        .create_group(CreateGroupRequest {
-            name: "unhydrated withdrawal".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(fanout_request(
+            "unhydrated withdrawal",
+            vec![bob.fresh_key_package().await.unwrap()],
+        ))
         .await
         .unwrap();
     assert_eq!(created.welcome_failures.len(), 1);
-    let welcome = welcome_publishes(&adapter)
+    let welcome = staged_welcome_publishes(&adapter)
         .pop()
         .expect("creation tried Bob's Welcome");
-    let deadline = runtime
-        .session()
-        .sent_welcome_deliver_until(&welcome.id)
-        .unwrap()
-        .unwrap();
+    let deadline = welcome_deadline(&runtime, &welcome);
     drop(runtime);
     if past_deadline {
         wall.set(deadline.0 + 60);
@@ -855,7 +753,7 @@ async fn withdraw_before_hydration(past_deadline: bool) {
     runtime.resume_outbound_fanouts().await.unwrap();
     wall.set(300_100);
     runtime.run_due_maintenance().await.unwrap();
-    assert_eq!(welcome_publishes(&adapter).len(), 1);
+    assert_eq!(staged_welcome_publishes(&adapter).len(), 1);
     assert_eq!(runtime.session().unhydrated_group_ids(), vec![group_id]);
     drop(runtime);
 
@@ -870,7 +768,7 @@ async fn withdraw_before_hydration(past_deadline: bool) {
         .swap(v5_audit_recorder(&reopened_audit));
     assert!(runtime.outstanding_welcome_deliveries().unwrap().is_empty());
     runtime.run_due_maintenance().await.unwrap();
-    assert_eq!(welcome_publishes(&adapter).len(), 1);
+    assert_eq!(staged_welcome_publishes(&adapter).len(), 1);
     // The withdrawal is audited once, where it happened, though no watch
     // held the Welcome then.
     let withdrawals = [&withdrawn_audit, &reopened_audit]
@@ -903,52 +801,15 @@ async fn a_link_welcome_is_never_published_from_its_deadline_on() {
     let mut bob = current_session(dir.path().join("bob.sqlite"), &key, b"bob-deadline");
     let bob_id = bob.self_id();
     let chosen = GroupId::new(vec![0x42; 16]);
-    let created = alice
-        .create_group_with_chosen_id_and_audit_context(
-            CreateGroupRequest {
-                name: String::new(),
-                description: String::new(),
-                members: vec![bob.fresh_key_package().await.unwrap()],
-                required_features: Vec::new(),
-                app_components: Vec::new(),
-                initial_admins: Vec::new(),
-            },
-            chosen.clone(),
-            None,
-            Timestamp(300_100),
-            Default::default(),
-        )
-        .await
-        .unwrap();
-    let welcome = match &created.effects.publish[0] {
-        PublishWork::FoundingGroupCreated { welcomes } => welcomes[0].clone(),
-        other => panic!("expected FoundingGroupCreated publish work, got {other:?}"),
-    };
+    let welcome = create_link_welcome(&mut alice, &mut bob, chosen.clone()).await;
 
     let adapter = RecordingAdapter::default();
     adapter.accept_only_endpoints(vec![TransportEndpoint("wss://bob-inbox.example".into())]);
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_group_route(
-                chosen.clone(),
-                chosen.as_slice().to_vec(),
-                vec![TransportEndpoint("wss://group.example".into())],
-            )
-            .with_inbox_route(
-                bob_id,
-                vec![TransportEndpoint("wss://bob-inbox.example".into())],
-            );
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        policy,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
+    let policy = welcome_group_route(&chosen).with_inbox_route(
+        bob_id,
+        vec![TransportEndpoint("wss://bob-inbox.example".into())],
     );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), policy, wall.clone());
 
     // Prepared before the deadline, the detached retry reserves the Welcome
     // but does not start its attempt once the deadline passes.
@@ -983,7 +844,7 @@ async fn a_link_welcome_is_never_published_from_its_deadline_on() {
     let redelivered = runtime.redeliver_welcome(&welcome.id).await.unwrap();
     assert!(redelivered.welcome_failures.is_empty());
 
-    assert!(welcome_publishes(&adapter).is_empty());
+    assert!(staged_welcome_publishes(&adapter).is_empty());
     assert!(
         runtime
             .session()
@@ -1012,60 +873,22 @@ async fn an_expired_link_welcome_is_audited_once_across_restarts() {
         current_nostr_welcome_session(dir.path().join("bob.sqlite"), &key, b"bob-expired-link");
     let bob_id = bob.self_id();
     let chosen = GroupId::new(vec![0x43; 16]);
-    let created = alice
-        .create_group_with_chosen_id_and_audit_context(
-            CreateGroupRequest {
-                name: String::new(),
-                description: String::new(),
-                members: vec![bob.fresh_key_package().await.unwrap()],
-                required_features: Vec::new(),
-                app_components: Vec::new(),
-                initial_admins: Vec::new(),
-            },
-            chosen.clone(),
-            None,
-            Timestamp(300_100),
-            Default::default(),
-        )
-        .await
-        .unwrap();
-    let welcome = match &created.effects.publish[0] {
-        PublishWork::FoundingGroupCreated { welcomes } => welcomes[0].clone(),
-        other => panic!("expected FoundingGroupCreated publish work, got {other:?}"),
-    };
+    let welcome = create_link_welcome(&mut alice, &mut bob, chosen.clone()).await;
     drop(alice);
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_group_route(
-                chosen.clone(),
-                chosen.as_slice().to_vec(),
-                vec![TransportEndpoint("wss://group.example".into())],
-            )
-            .with_inbox_route(
-                bob_id,
-                vec![TransportEndpoint("wss://bob-inbox.example".into())],
-            );
-    let withdrawn = |path: &std::path::Path| {
-        v5_audit_rows(path)
-            .into_iter()
-            .filter(|row| row["event"]["type"] == "welcome_withdrawn")
-            .collect::<Vec<_>>()
-    };
+    let policy = welcome_group_route(&chosen).with_inbox_route(
+        bob_id,
+        vec![TransportEndpoint("wss://bob-inbox.example".into())],
+    );
 
     // Owed and watched, unreachable until its deadline passes.
     let adapter = RecordingAdapter::default();
     adapter.accept_only_endpoints(Vec::new());
     let start = |at: u64, audit: &std::path::Path| {
-        let runtime = AccountDeviceRuntime::new(
+        let runtime = fanout_runtime(
             current_nostr_welcome_session(&alice_path, &key, b"alice-expired-link"),
             adapter.clone(),
             policy.clone(),
-            RecordingKeyPackages::default(),
-        )
-        .with_maintenance_sources(
             Arc::new(TestWallClock::new(at)),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
         );
         runtime.audit_recorder().swap(v5_audit_recorder(audit));
         runtime
@@ -1073,7 +896,7 @@ async fn an_expired_link_welcome_is_audited_once_across_restarts() {
     let first_audit = dir.path().join("first-audit-v5.jsonl");
     let mut first = start(300_000, &first_audit);
     first.run_due_maintenance().await.unwrap();
-    assert!(withdrawn(&first_audit).is_empty(), "still owed");
+    assert!(expired_rows(&first_audit).is_empty(), "still owed");
     let wall = Arc::new(TestWallClock::new(300_200));
     first = first.with_maintenance_sources(
         wall,
@@ -1081,11 +904,15 @@ async fn an_expired_link_welcome_is_audited_once_across_restarts() {
         Arc::new(TestRandom::new(0)),
     );
     first.run_due_maintenance().await.unwrap();
-    let rows = withdrawn(&first_audit);
+    let rows = expired_rows(&first_audit);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["event"]["reason"], "expired");
     first.withdraw_welcome(&welcome.id).unwrap();
-    assert_eq!(withdrawn(&first_audit).len(), 1, "expired, then withdrawn");
+    assert_eq!(
+        expired_rows(&first_audit).len(),
+        1,
+        "expired, then withdrawn"
+    );
     assert_eq!(
         rows[0]["event"]["outer_event_ref"],
         marmot_forensics::v5::NostrEventRef::from_validated_event_id(
@@ -1098,20 +925,23 @@ async fn an_expired_link_welcome_is_audited_once_across_restarts() {
     let second_audit = dir.path().join("second-audit-v5.jsonl");
     let mut second = start(300_300, &second_audit);
     second.run_due_maintenance().await.unwrap();
-    assert!(withdrawn(&second_audit).is_empty(), "already settled at start");
+    assert!(
+        expired_rows(&second_audit).is_empty(),
+        "already settled at start"
+    );
     drop(second);
 
     // Its expiry is durable: a clock set back before the deadline sends it
     // no more and records nothing.
-    let tried = welcome_publishes(&adapter).len();
+    let tried = staged_welcome_publishes(&adapter).len();
     let set_back_audit = dir.path().join("set-back-audit-v5.jsonl");
     let mut set_back = start(300_000, &set_back_audit);
     set_back.run_due_maintenance().await.unwrap();
-    assert_eq!(welcome_publishes(&adapter).len(), tried);
+    assert_eq!(staged_welcome_publishes(&adapter).len(), tried);
     let redelivered = set_back.redeliver_welcome(&welcome.id).await.unwrap();
     assert!(redelivered.welcome_failures.is_empty());
-    assert_eq!(welcome_publishes(&adapter).len(), tried);
-    assert!(withdrawn(&set_back_audit).is_empty());
+    assert_eq!(staged_welcome_publishes(&adapter).len(), tried);
+    assert!(expired_rows(&set_back_audit).is_empty());
 }
 
 /// A device link's Welcome, owed to bob until its deadline at 300_100, and
@@ -1137,47 +967,15 @@ async fn link_welcome(dir: &std::path::Path, bob_accepts: bool) -> LinkWelcome {
     let bob_id = bob.self_id();
     let bob_inbox = TransportEndpoint("wss://bob-inbox.example".into());
     let chosen = GroupId::new(vec![0x44; 16]);
-    let created = alice
-        .create_group_with_chosen_id_and_audit_context(
-            CreateGroupRequest {
-                name: String::new(),
-                description: String::new(),
-                members: vec![bob.fresh_key_package().await.unwrap()],
-                required_features: Vec::new(),
-                app_components: Vec::new(),
-                initial_admins: Vec::new(),
-            },
-            chosen.clone(),
-            None,
-            Timestamp(300_100),
-            Default::default(),
-        )
-        .await
-        .unwrap();
-    let welcome = match &created.effects.publish[0] {
-        PublishWork::FoundingGroupCreated { welcomes } => welcomes[0].clone(),
-        other => panic!("expected FoundingGroupCreated publish work, got {other:?}"),
-    };
+    let welcome = create_link_welcome(&mut alice, &mut bob, chosen.clone()).await;
     let adapter = RecordingAdapter::default();
     adapter.accept_only_endpoints(if bob_accepts {
         vec![bob_inbox.clone()]
     } else {
         Vec::new()
     });
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_group_route(
-                chosen.clone(),
-                chosen.as_slice().to_vec(),
-                vec![TransportEndpoint("wss://group.example".into())],
-            )
-            .with_inbox_route(bob_id, vec![bob_inbox]);
-    let runtime = AccountDeviceRuntime::new(alice, adapter, policy, RecordingKeyPackages::default())
-        .with_maintenance_sources(
-            wall.clone(),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
-        );
+    let policy = welcome_group_route(&chosen).with_inbox_route(bob_id, vec![bob_inbox]);
+    let runtime = fanout_runtime(alice, adapter, policy, wall.clone());
     let audit_path = dir.join("link-pass-audit-v5.jsonl");
     runtime
         .audit_recorder()
@@ -1280,15 +1078,7 @@ async fn a_saved_acceptance_outlives_the_link_deadline() {
     } = link_welcome(dir.path(), false).await;
     // The first pass fails, leaving a retry record.
     runtime.run_due_maintenance().await.unwrap();
-    let mut fanout = runtime
-        .session()
-        .transport_fanout(&welcome.id)
-        .unwrap()
-        .expect("the failed pass keeps a retry record");
-    for target in &mut fanout.targets {
-        target.state = cgka_traits::TransportFanoutAttemptState::Accepted;
-    }
-    runtime.session().put_transport_fanout(&fanout).unwrap();
+    save_welcome_acceptance(&runtime, &welcome);
 
     wall.set(300_200);
     runtime.run_due_maintenance().await.unwrap();
@@ -1323,15 +1113,7 @@ async fn a_link_welcome_withdrawn_after_its_deadline_is_audited_as_expired() {
         // Watched; its first pass fails.
         runtime.run_due_maintenance().await.unwrap();
         if accepted {
-            let mut fanout = runtime
-                .session()
-                .transport_fanout(&welcome.id)
-                .unwrap()
-                .unwrap();
-            for target in &mut fanout.targets {
-                target.state = cgka_traits::TransportFanoutAttemptState::Accepted;
-            }
-            runtime.session().put_transport_fanout(&fanout).unwrap();
+            save_welcome_acceptance(&runtime, &welcome);
         }
 
         wall.set(300_200);

@@ -34,27 +34,15 @@ fn reopened_owed_invite_unaudited(
         unreachable!("the fixture's Welcome")
     };
     let key = raw_test_key("marmot welcome withdrawal key");
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_group_route(
-                group_id.clone(),
-                group_id.as_slice().to_vec(),
-                vec![TransportEndpoint("wss://group.example".into())],
-            )
-            .with_inbox_route(
-                recipient,
-                vec![TransportEndpoint("wss://carol-inbox.example".into())],
-            );
-    AccountDeviceRuntime::new(
+    let policy = welcome_group_route(group_id).with_inbox_route(
+        recipient,
+        vec![TransportEndpoint("wss://carol-inbox.example".into())],
+    );
+    fanout_runtime(
         nostr_welcome_session(dir.join("alice.sqlite"), &key, b"alice-withdrawal"),
         adapter,
         policy,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
         Arc::new(TestWallClock::new(at)),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
     )
 }
 
@@ -69,7 +57,11 @@ async fn owed_invite_tried_now(dir: &std::path::Path) -> OwedInviteWelcome {
     );
     owed.wall.set(unix_now());
     owed.runtime.run_due_maintenance().await.unwrap();
-    assert_eq!(welcome_publishes(&owed.adapter).len(), 2, "retried now");
+    assert_eq!(
+        staged_welcome_publishes(&owed.adapter).len(),
+        2,
+        "retried now"
+    );
     owed
 }
 
@@ -126,7 +118,7 @@ async fn an_invite_welcome_no_relay_acknowledges_ends_at_its_deadline() {
     // Retried, unanswered, until the deadline.
     wall.set(staged_before);
     runtime.run_due_maintenance().await.unwrap();
-    let tried = welcome_publishes(&adapter).len();
+    let tried = staged_welcome_publishes(&adapter).len();
     assert_eq!(tried, 2, "retried once its backoff passed");
     runtime.take_welcome_delivery_changes();
 
@@ -134,15 +126,11 @@ async fn an_invite_welcome_no_relay_acknowledges_ends_at_its_deadline() {
     runtime.run_due_maintenance().await.unwrap();
     runtime.run_due_maintenance().await.unwrap();
     assert_eq!(
-        welcome_publishes(&adapter).len(),
+        staged_welcome_publishes(&adapter).len(),
         tried,
         "nothing sends the Welcome past its deadline"
     );
-    let deadline = runtime
-        .session()
-        .sent_welcome_deliver_until(&welcome.id)
-        .unwrap()
-        .expect("an invite's Welcome has a delivery deadline");
+    let deadline = welcome_deadline(&runtime, &welcome);
     assert!(
         (staged_after..=staged_before).contains(&(deadline.0 - SEVEN_DAYS)),
         "the window from its staging"
@@ -152,7 +140,7 @@ async fn an_invite_welcome_no_relay_acknowledges_ends_at_its_deadline() {
     assert!(index.outstanding.is_empty());
     assert!(index.tracked_ids.contains(&welcome.id));
     assert_eq!(
-        delivery_of(&runtime, &welcome).state,
+        delivery_of_id(&runtime, &welcome.id).state,
         WelcomeDeliveryState::Undeliverable {
             cause: WelcomeDeliveryProblem::RelaysUnreachable
         }
@@ -175,7 +163,7 @@ async fn an_invite_welcome_no_relay_acknowledges_ends_at_its_deadline() {
     assert_eq!(rows[0]["event"]["reason"], "expired");
     let redelivered = runtime.redeliver_welcome(&welcome.id).await.unwrap();
     assert!(redelivered.welcome_failures.is_empty());
-    assert_eq!(welcome_publishes(&adapter).len(), tried);
+    assert_eq!(staged_welcome_publishes(&adapter).len(), tried);
     drop(runtime);
 
     let adapter = RecordingAdapter::default();
@@ -189,9 +177,9 @@ async fn an_invite_welcome_no_relay_acknowledges_ends_at_its_deadline() {
         &restart_audit,
     );
     ask_every_publisher(&mut restarted, &welcome).await;
-    assert!(welcome_publishes(&adapter).is_empty());
+    assert!(staged_welcome_publishes(&adapter).is_empty());
     assert_eq!(
-        delivery_of(&restarted, &welcome).state,
+        delivery_of_id(&restarted, &welcome.id).state,
         WelcomeDeliveryState::Undeliverable {
             cause: WelcomeDeliveryProblem::RelaysUnreachable
         }
@@ -203,7 +191,7 @@ async fn an_invite_welcome_no_relay_acknowledges_ends_at_its_deadline() {
     let mut unaudited =
         reopened_owed_invite_unaudited(dir.path(), &group_id, &welcome, adapter.clone(), deadline.0 + 120);
     ask_every_publisher(&mut unaudited, &welcome).await;
-    assert!(welcome_publishes(&adapter).is_empty());
+    assert!(staged_welcome_publishes(&adapter).is_empty());
     assert!(unaudited.take_welcome_delivery_changes().is_empty());
     drop(unaudited);
 
@@ -219,10 +207,10 @@ async fn an_invite_welcome_no_relay_acknowledges_ends_at_its_deadline() {
         &back_audit,
     );
     ask_every_publisher(&mut set_back, &welcome).await;
-    assert!(welcome_publishes(&adapter).is_empty());
+    assert!(staged_welcome_publishes(&adapter).is_empty());
     assert!(set_back.outstanding_welcome_deliveries().unwrap().is_empty());
     assert_eq!(
-        delivery_of(&set_back, &welcome).state,
+        delivery_of_id(&set_back, &welcome.id).state,
         WelcomeDeliveryState::Undeliverable {
             cause: WelcomeDeliveryProblem::RelaysUnreachable
         }
@@ -247,12 +235,8 @@ async fn a_deadline_that_passes_while_stopped_is_recorded_once_on_the_next_start
         welcome,
         ..
     } = owed_invite_tried_now(dir.path()).await;
-    let deadline = runtime
-        .session()
-        .sent_welcome_deliver_until(&welcome.id)
-        .unwrap()
-        .unwrap();
-    let ended = delivery_of(&runtime, &welcome).record.last_problem;
+    let deadline = welcome_deadline(&runtime, &welcome);
+    let ended = delivery_of_id(&runtime, &welcome.id).record.last_problem;
     drop(runtime);
     let TransportEnvelope::Welcome { recipient } = welcome.envelope.clone() else {
         unreachable!("the fixture's Welcome")
@@ -295,8 +279,8 @@ async fn a_deadline_that_passes_while_stopped_is_recorded_once_on_the_next_start
     let undeliverable = WelcomeDeliveryState::Undeliverable {
         cause: ended.expect("the fixture's attempt failed"),
     };
-    assert_eq!(delivery_of(&next, &welcome).state, undeliverable);
-    assert!(welcome_publishes(&adapter).is_empty());
+    assert_eq!(delivery_of_id(&next, &welcome.id).state, undeliverable);
+    assert!(staged_welcome_publishes(&adapter).is_empty());
     drop(next);
 
     for (at, name) in [(deadline.0 + 120, "later"), (deadline.0 - 3_600, "set back")] {
@@ -304,8 +288,12 @@ async fn a_deadline_that_passes_while_stopped_is_recorded_once_on_the_next_start
         let mut again =
             reopened_owed_invite(dir.path(), &group_id, &welcome, adapter.clone(), at, &audit);
         ask_every_publisher(&mut again, &welcome).await;
-        assert!(welcome_publishes(&adapter).is_empty(), "{name}");
-        assert_eq!(delivery_of(&again, &welcome).state, undeliverable, "{name}");
+        assert!(staged_welcome_publishes(&adapter).is_empty(), "{name}");
+        assert_eq!(
+            delivery_of_id(&again, &welcome.id).state,
+            undeliverable,
+            "{name}"
+        );
         assert!(expired_rows(&audit).is_empty(), "{name}");
         assert!(again.take_welcome_delivery_changes().is_empty(), "{name}");
     }
@@ -324,11 +312,7 @@ async fn a_stop_between_the_expiry_mark_and_its_record_is_recorded_once_on_the_n
         welcome,
         ..
     } = owed_invite_tried_now(dir.path()).await;
-    let deadline = runtime
-        .session()
-        .sent_welcome_deliver_until(&welcome.id)
-        .unwrap()
-        .unwrap();
+    let deadline = welcome_deadline(&runtime, &welcome);
     // All a stop right after the mark leaves.
     assert_eq!(
         runtime
@@ -354,7 +338,7 @@ async fn a_stop_between_the_expiry_mark_and_its_record_is_recorded_once_on_the_n
         &audit,
     );
     ask_every_publisher(&mut next, &welcome).await;
-    assert!(welcome_publishes(&adapter).is_empty());
+    assert!(staged_welcome_publishes(&adapter).is_empty());
     let rows = expired_rows(&audit);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["event"]["reason"], "expired");
@@ -363,7 +347,7 @@ async fn a_stop_between_the_expiry_mark_and_its_record_is_recorded_once_on_the_n
         vec![(group_id.clone(), recipient)]
     );
     assert!(matches!(
-        delivery_of(&next, &welcome).state,
+        delivery_of_id(&next, &welcome.id).state,
         WelcomeDeliveryState::Undeliverable { .. }
     ));
     drop(next);
@@ -394,20 +378,8 @@ async fn an_acceptance_saved_before_the_deadline_delivers_the_welcome_after_it()
         welcome,
         ..
     } = owed_invite_tried_now(dir.path()).await;
-    let deadline = runtime
-        .session()
-        .sent_welcome_deliver_until(&welcome.id)
-        .unwrap()
-        .unwrap();
-    let mut fanout = runtime
-        .session()
-        .transport_fanout(&welcome.id)
-        .unwrap()
-        .expect("the failed attempt keeps a retry record");
-    for target in &mut fanout.targets {
-        target.state = cgka_traits::TransportFanoutAttemptState::Accepted;
-    }
-    runtime.session().put_transport_fanout(&fanout).unwrap();
+    let deadline = welcome_deadline(&runtime, &welcome);
+    save_welcome_acceptance(&runtime, &welcome);
     drop(runtime);
 
     let adapter = RecordingAdapter::default();
@@ -425,7 +397,7 @@ async fn an_acceptance_saved_before_the_deadline_delivers_the_welcome_after_it()
     let redelivered = next.redeliver_welcome(&welcome.id).await.unwrap();
     assert!(redelivered.welcome_failures.is_empty());
     assert_eq!(
-        delivery_of(&next, &welcome).state,
+        delivery_of_id(&next, &welcome.id).state,
         WelcomeDeliveryState::RelayAccepted
     );
     assert!(
@@ -438,11 +410,11 @@ async fn an_acceptance_saved_before_the_deadline_delivers_the_welcome_after_it()
     next.run_due_maintenance().await.unwrap();
 
     assert_eq!(
-        delivery_of(&next, &welcome).state,
+        delivery_of_id(&next, &welcome.id).state,
         WelcomeDeliveryState::RelayAccepted
     );
     assert!(expired_rows(&audit).is_empty());
-    assert!(welcome_publishes(&adapter).is_empty());
+    assert!(staged_welcome_publishes(&adapter).is_empty());
 }
 
 /// A relay that acknowledges the Welcome a second before its deadline
@@ -457,11 +429,7 @@ async fn an_acknowledgement_just_before_the_deadline_delivers_the_welcome() {
         welcome,
         ..
     } = owed_invite_welcome(dir.path()).await;
-    let deadline = runtime
-        .session()
-        .sent_welcome_deliver_until(&welcome.id)
-        .unwrap()
-        .expect("an invite's Welcome has a delivery deadline");
+    let deadline = welcome_deadline(&runtime, &welcome);
     adapter.accept_only_endpoints(vec![TransportEndpoint("wss://carol-inbox.example".into())]);
 
     wall.set(deadline.0 - 1);
@@ -470,7 +438,7 @@ async fn an_acknowledgement_just_before_the_deadline_delivers_the_welcome() {
     runtime.run_due_maintenance().await.unwrap();
 
     assert_eq!(
-        delivery_of(&runtime, &welcome).state,
+        delivery_of_id(&runtime, &welcome.id).state,
         WelcomeDeliveryState::RelayAccepted
     );
     assert!(expired_rows(&owed_invite_audit_path(dir.path())).is_empty());
@@ -540,7 +508,7 @@ async fn a_welcome_owed_before_the_upgrade_ends_on_the_first_run_past_the_window
     );
     ask_every_publisher(&mut upgraded, &welcome).await;
 
-    assert!(welcome_publishes(&adapter).is_empty());
+    assert!(staged_welcome_publishes(&adapter).is_empty());
     assert!(upgraded.outstanding_welcome_deliveries().unwrap().is_empty());
     assert!(
         upgraded
@@ -564,7 +532,7 @@ async fn a_welcome_owed_before_the_upgrade_ends_on_the_first_run_past_the_window
         &audit,
     );
     ask_every_publisher(&mut set_back, &welcome).await;
-    assert!(welcome_publishes(&adapter).is_empty());
+    assert!(staged_welcome_publishes(&adapter).is_empty());
     assert!(set_back.outstanding_welcome_deliveries().unwrap().is_empty());
     assert!(expired_rows(&audit).is_empty());
 }
@@ -605,7 +573,7 @@ async fn the_startup_pass_respects_a_relays_backoff() {
         .finish_welcome_publish_task(task.run().await)
         .await
         .unwrap();
-    assert!(welcome_publishes(&adapter).is_empty());
+    assert!(staged_welcome_publishes(&adapter).is_empty());
     assert!(
         finished.welcome_failures.is_empty(),
         "no relay was asked, so nothing failed again"
@@ -678,7 +646,7 @@ async fn the_startup_pass_respects_a_relays_backoff() {
         .finish_welcome_publish_task(task.run().await)
         .await
         .unwrap();
-    assert_eq!(welcome_publishes(&adapter), vec![welcome]);
+    assert_eq!(staged_welcome_publishes(&adapter), vec![welcome]);
 }
 
 /// A host's redelivery that finds the deadline passed marks the Welcome
@@ -695,12 +663,8 @@ async fn a_redelivery_past_the_deadline_marks_the_welcome_expired() {
         welcome,
         ..
     } = owed_invite_tried_now(dir.path()).await;
-    let deadline = runtime
-        .session()
-        .sent_welcome_deliver_until(&welcome.id)
-        .unwrap()
-        .unwrap();
-    let tried = welcome_publishes(&adapter).len();
+    let deadline = welcome_deadline(&runtime, &welcome);
+    let tried = staged_welcome_publishes(&adapter).len();
 
     wall.set(deadline.0 + 1);
     let redelivered = runtime.redeliver_welcome(&welcome.id).await.unwrap();
@@ -712,9 +676,9 @@ async fn a_redelivery_past_the_deadline_marks_the_welcome_expired() {
     let redelivered = runtime.redeliver_welcome(&welcome.id).await.unwrap();
     assert!(redelivered.welcome_failures.is_empty());
     runtime.run_due_maintenance().await.unwrap();
-    assert_eq!(welcome_publishes(&adapter).len(), tried);
+    assert_eq!(staged_welcome_publishes(&adapter).len(), tried);
     assert!(matches!(
-        delivery_of(&runtime, &welcome).state,
+        delivery_of_id(&runtime, &welcome.id).state,
         WelcomeDeliveryState::Undeliverable { .. }
     ));
     assert_eq!(expired_rows(&audit).len(), 1);
@@ -749,14 +713,7 @@ async fn an_unreadable_row_in_one_group_stops_no_other_groups_welcome() {
         ..
     } = owed_invite_welcome(dir.path()).await;
     let (other, _) = runtime
-        .create_group(CreateGroupRequest {
-            name: "other".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(fanout_request("other", vec![]))
         .await
         .unwrap();
     assert_ne!(other, group_id);
@@ -782,7 +739,7 @@ async fn an_unreadable_row_in_one_group_stops_no_other_groups_welcome() {
         .await
         .unwrap();
     restarted.run_due_maintenance().await.unwrap();
-    assert_eq!(welcome_publishes(&adapter), vec![welcome]);
+    assert_eq!(staged_welcome_publishes(&adapter), vec![welcome]);
 }
 
 /// A group whose rows could not be read when the startup pass searched it is
@@ -797,11 +754,7 @@ async fn an_unrecorded_expiry_in_a_group_that_reads_again_is_recorded_then() {
         welcome,
         ..
     } = owed_invite_tried_now(dir.path()).await;
-    let deadline = runtime
-        .session()
-        .sent_welcome_deliver_until(&welcome.id)
-        .unwrap()
-        .unwrap();
+    let deadline = welcome_deadline(&runtime, &welcome);
     assert_eq!(
         runtime
             .session()
@@ -861,11 +814,7 @@ async fn a_watched_welcome_held_by_fanout_or_route_retry_does_not_keep_maintenan
         state.next_periodic_rotation_at = None;
         runtime.session().put_group_maintenance(&state).unwrap();
     }
-    let deadline = runtime
-        .session()
-        .sent_welcome_deliver_until(&welcome.id)
-        .unwrap()
-        .unwrap();
+    let deadline = welcome_deadline(&runtime, &welcome);
 
     // Case 1: Held by durable TransportFanout backoff after relay refusal.
     let now = wall.now().0;
@@ -887,24 +836,13 @@ async fn a_watched_welcome_held_by_fanout_or_route_retry_does_not_keep_maintenan
     // Case 2: Reopen with NO inbox route for recipient so welcome_route_retries paces it.
     drop(runtime);
     let key = raw_test_key("marmot welcome withdrawal key");
-    let no_route_policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_group_route(
-                group_id.clone(),
-                group_id.as_slice().to_vec(),
-                vec![TransportEndpoint("wss://group.example".into())],
-            );
+    let no_route_policy = welcome_group_route(&group_id);
     let wall2 = Arc::new(TestWallClock::new(now + 100));
-    let mut no_route = AccountDeviceRuntime::new(
+    let mut no_route = fanout_runtime(
         nostr_welcome_session(dir.path().join("alice.sqlite"), &key, b"alice-withdrawal"),
         RecordingAdapter::default(),
         no_route_policy,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
         wall2.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
     );
     // Drop the old transport fanout so the watched Welcome falls through to route pacing.
     no_route

@@ -4,19 +4,6 @@ use cgka_traits::maintenance::{
     WelcomeCancelReason, WelcomeDeliveryProblem, WelcomeDeliveryState, WelcomeRelayCounts,
 };
 
-/// `welcome`'s delivery as the owed-invite fixture's runtime reads it now.
-fn delivery_of(
-    runtime: &WithdrawalRuntime,
-    welcome: &TransportMessage,
-) -> marmot_session::WelcomeDeliveryOutcome {
-    runtime
-        .welcome_delivery_outcomes(None, None)
-        .unwrap()
-        .into_iter()
-        .flatten()
-        .find(|outcome| outcome.record.welcome_id == welcome.id)
-        .expect("the Welcome's delivery is listed")
-}
 
 /// An invite's Welcome is listed from its first attempt: whom it is for, the
 /// commit that added them, and how its relays answered, by count. A retry a
@@ -36,7 +23,7 @@ async fn a_welcome_delivery_follows_its_attempts_until_a_relay_stores_it() {
         unreachable!("the fixture's Welcome")
     };
 
-    let delivery = delivery_of(&runtime, &welcome);
+    let delivery = delivery_of_id(&runtime, &welcome.id);
     assert_eq!(delivery.record.group_id, group_id);
     assert_eq!(delivery.record.recipient, recipient);
     assert!(delivery.record.origin_commit_id.is_some(), "an invite's commit");
@@ -68,7 +55,7 @@ async fn a_welcome_delivery_follows_its_attempts_until_a_relay_stores_it() {
     wall.set(300_100);
     runtime.run_due_maintenance().await.unwrap();
 
-    let delivery = delivery_of(&runtime, &welcome);
+    let delivery = delivery_of_id(&runtime, &welcome.id);
     assert_eq!(delivery.state, WelcomeDeliveryState::RelayAccepted);
     assert_eq!(delivery.record.attempts, 2);
     assert_eq!(delivery.record.accepted_at, Some(Timestamp(300_100)));
@@ -111,7 +98,7 @@ async fn a_relay_that_refuses_a_welcome_is_counted_as_refused() {
             runtime, welcome, ..
         } = owed_invite_welcome_through(dir.path(), adapter).await;
 
-        let delivery = delivery_of(&runtime, &welcome);
+        let delivery = delivery_of_id(&runtime, &welcome.id);
         assert_eq!(
             delivery.state,
             WelcomeDeliveryState::Sending {
@@ -145,7 +132,7 @@ async fn a_welcome_delivery_state_is_read_from_the_engines_row() {
         .mark_sent_welcome_delivered(&welcome.id)
         .unwrap();
     assert_eq!(
-        delivery_of(&runtime, &welcome).state,
+        delivery_of_id(&runtime, &welcome.id).state,
         WelcomeDeliveryState::RelayAccepted
     );
 
@@ -155,7 +142,7 @@ async fn a_welcome_delivery_state_is_read_from_the_engines_row() {
     } = owed_invite_welcome(dir.path()).await;
     runtime.withdraw_welcome(&welcome.id).unwrap();
     assert_eq!(
-        delivery_of(&runtime, &welcome).state,
+        delivery_of_id(&runtime, &welcome.id).state,
         WelcomeDeliveryState::Cancelled {
             reason: WelcomeCancelReason::Withdrawn
         }
@@ -202,7 +189,7 @@ async fn a_saved_acceptance_reads_as_sending_until_maintenance_marks_it_delivere
     for target in &mut fanout.targets {
         target.state = cgka_traits::maintenance::TransportFanoutAttemptState::Accepted;
     }
-    let mut record = delivery_of(&runtime, &welcome).record;
+    let mut record = delivery_of_id(&runtime, &welcome.id).record;
     record.relays = WelcomeRelayCounts {
         total: 1,
         accepted: 1,
@@ -210,7 +197,7 @@ async fn a_saved_acceptance_reads_as_sending_until_maintenance_marks_it_delivere
     };
     runtime.session().put_transport_fanout(&fanout).unwrap();
     runtime.session().put_welcome_delivery_record(&record).unwrap();
-    let delivery = delivery_of(&runtime, &welcome);
+    let delivery = delivery_of_id(&runtime, &welcome.id);
     assert!(
         matches!(delivery.state, WelcomeDeliveryState::Sending { .. }),
         "{delivery:?}"
@@ -222,7 +209,7 @@ async fn a_saved_acceptance_reads_as_sending_until_maintenance_marks_it_delivere
     runtime.run_due_maintenance().await.unwrap();
 
     assert_eq!(
-        delivery_of(&runtime, &welcome).state,
+        delivery_of_id(&runtime, &welcome.id).state,
         WelcomeDeliveryState::RelayAccepted
     );
     assert_eq!(
@@ -304,21 +291,13 @@ async fn a_welcome_past_its_deadline_is_undeliverable_only_once_nothing_can_clos
     runtime.run_due_maintenance().await.unwrap();
     wall.set(300_200);
     assert!(matches!(
-        delivery_of(&runtime, &welcome).state,
+        delivery_of_id(&runtime, &welcome.id).state,
         WelcomeDeliveryState::Undeliverable { .. }
     ));
 
-    let mut fanout = runtime
-        .session()
-        .transport_fanout(&welcome.id)
-        .unwrap()
-        .expect("the failed pass keeps a retry record");
-    for target in &mut fanout.targets {
-        target.state = cgka_traits::TransportFanoutAttemptState::Accepted;
-    }
-    runtime.session().put_transport_fanout(&fanout).unwrap();
+    save_welcome_acceptance(&runtime, &welcome);
     assert!(matches!(
-        delivery_of(&runtime, &welcome).state,
+        delivery_of_id(&runtime, &welcome.id).state,
         WelcomeDeliveryState::Sending { .. }
     ));
 }
@@ -357,14 +336,7 @@ async fn slow_relay_still_answering(invite: TwoInboxInvite) -> SlowRelay {
         wall,
         audit,
     } = invite;
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    *adapter.inner.endpoint_gate.lock().unwrap() =
-        Some((TransportEndpoint(SLOW_INBOX.into()), gate.clone()));
-    let task = the_wave(&mut runtime);
-    let welcome = task.message_ids()[0].clone();
-    let mut completed = tokio::time::timeout(Duration::from_secs(5), task.run())
-        .await
-        .expect("the wave returns at the fast relay's acceptance");
+    let (gate, welcome, mut completed) = run_until_fast_inbox_accepts(&mut runtime, &adapter).await;
     let remaining = completed.take_remaining().unwrap();
     runtime.finish_welcome_publish_task(completed).await.unwrap();
     SlowRelay {
@@ -840,12 +812,7 @@ async fn invite_carol_with_pow_fixture(
     dir: &std::path::Path,
     adapter: PowScriptAdapter,
     carol_inboxes: Vec<TransportEndpoint>,
-) -> (
-    AccountDeviceRuntime<PowScriptAdapter, StaticTransportRouting, RecordingKeyPackages>,
-    Arc<PowRecordingSealer>,
-    GroupId,
-    MemberId,
-) {
+) -> (PowRuntime, Arc<PowRecordingSealer>, GroupId, MemberId) {
     let key = raw_test_key("pow welcome delivery key");
     let sealer = Arc::new(PowRecordingSealer::new());
     let mut alice_session = AccountDeviceSession::open(
@@ -870,46 +837,12 @@ async fn invite_carol_with_pow_fixture(
     let bob_kp = bob.fresh_key_package().await.unwrap();
     let carol_kp = carol.fresh_key_package().await.unwrap();
 
-    let created = alice_session
-        .create_group(CreateGroupRequest {
-            name: "pow group".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let create_pending = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { pending, .. } => *pending,
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
-    alice_session.confirm_published(create_pending).await.unwrap();
-    let group_id = created.group_id;
+    let group_id = confirmed_fanout_group(&mut alice_session, "pow group", vec![bob_kp]).await;
 
-    let routing = StaticTransportRouting::new(vec![TransportEndpoint(
-        "wss://alice-inbox.example".into(),
-    )])
-    .with_group_route(
-        group_id.clone(),
-        group_id.as_slice().to_vec(),
-        vec![TransportEndpoint("wss://group.example".into())],
-    )
-    .with_inbox_route(carol_id.clone(), carol_inboxes);
+    let routing = welcome_group_route(&group_id).with_inbox_route(carol_id.clone(), carol_inboxes);
 
     let wall = Arc::new(TestWallClock::new(300_000));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice_session,
-        adapter,
-        routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall,
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice_session, adapter, routing, wall);
     runtime
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
@@ -929,12 +862,7 @@ async fn welcome_pow_precheck_seals_with_cached_difficulty_on_first_pass() {
     let inbox = TransportEndpoint("wss://messaging.coracle.social/".into());
     let adapter = PowScriptAdapter::default();
     adapter.inner.cached_pow.lock().unwrap().insert(inbox.clone(), 16);
-    adapter
-        .inner
-        .enforced_pow
-        .lock()
-        .unwrap()
-        .insert(inbox.clone(), (16, true));
+    adapter.require_pow(inbox.clone(), 16);
 
     let (runtime, sealer, group_id, carol_id) =
         invite_carol_with_pow_fixture(dir.path(), adapter.clone(), vec![inbox.clone()]).await;
@@ -962,12 +890,7 @@ async fn welcome_pow_reactive_retry_uses_explicit_difficulty_and_caches_it() {
     let dir = relaxed_storage_dir().unwrap();
     let inbox = TransportEndpoint("wss://canoe.coracle.social/".into());
     let adapter = PowScriptAdapter::default();
-    adapter
-        .inner
-        .enforced_pow
-        .lock()
-        .unwrap()
-        .insert(inbox.clone(), (18, true));
+    adapter.require_pow(inbox.clone(), 18);
 
     let (runtime, sealer, group_id, carol_id) =
         invite_carol_with_pow_fixture(dir.path(), adapter.clone(), vec![inbox.clone()]).await;
@@ -997,12 +920,7 @@ async fn welcome_pow_reactive_retry_climbs_ladder_when_relay_omits_difficulty() 
     let dir = relaxed_storage_dir().unwrap();
     let inbox = TransportEndpoint("wss://silent-pow.example/".into());
     let adapter = PowScriptAdapter::default();
-    adapter
-        .inner
-        .enforced_pow
-        .lock()
-        .unwrap()
-        .insert(inbox.clone(), (20, false));
+    adapter.require_unadvertised_pow(inbox.clone(), 20);
 
     let (runtime, sealer, group_id, carol_id) =
         invite_carol_with_pow_fixture(dir.path(), adapter.clone(), vec![inbox.clone()]).await;
@@ -1024,18 +942,8 @@ async fn welcome_pow_above_cap_reports_proof_of_work_required_without_mining() {
     let inbox_a = TransportEndpoint("wss://pow30-a.example/".into());
     let inbox_b = TransportEndpoint("wss://pow30-b.example/".into());
     let adapter = PowScriptAdapter::default();
-    adapter
-        .inner
-        .enforced_pow
-        .lock()
-        .unwrap()
-        .insert(inbox_a.clone(), (30, true));
-    adapter
-        .inner
-        .enforced_pow
-        .lock()
-        .unwrap()
-        .insert(inbox_b.clone(), (30, true));
+    adapter.require_pow(inbox_a.clone(), 30);
+    adapter.require_pow(inbox_b.clone(), 30);
 
     let (runtime, sealer, group_id, carol_id) = invite_carol_with_pow_fixture(
         dir.path(),
@@ -1075,12 +983,7 @@ async fn welcome_pow_mixed_with_other_failures_preserves_problem_classification(
     let pow_inbox = TransportEndpoint("wss://pow30.example/".into());
     let blocked_inbox = TransportEndpoint("wss://blocked.example/".into());
     let adapter = PowScriptAdapter::default();
-    adapter
-        .inner
-        .enforced_pow
-        .lock()
-        .unwrap()
-        .insert(pow_inbox.clone(), (30, true));
+    adapter.require_pow(pow_inbox.clone(), 30);
     adapter.inner.other_refusal.lock().unwrap().insert(
         blocked_inbox.clone(),
         TransportEndpointRejectionCategory::Blocked,
@@ -1105,18 +1008,8 @@ async fn welcome_pow_mixed_with_other_failures_preserves_problem_classification(
     let dir2 = relaxed_storage_dir().unwrap();
     let unreachable_inbox = TransportEndpoint("wss://down.example/".into());
     let adapter2 = PowScriptAdapter::default();
-    adapter2
-        .inner
-        .enforced_pow
-        .lock()
-        .unwrap()
-        .insert(pow_inbox.clone(), (30, true));
-    adapter2
-        .inner
-        .unreachable
-        .lock()
-        .unwrap()
-        .insert(unreachable_inbox.clone());
+    adapter2.require_pow(pow_inbox.clone(), 30);
+    adapter2.mark_unreachable(unreachable_inbox.clone());
 
     let (runtime2, _, group_id2, carol_id2) =
         invite_carol_with_pow_fixture(dir2.path(), adapter2, vec![pow_inbox, unreachable_inbox])
@@ -1140,12 +1033,7 @@ async fn welcome_pow_silent_relay_above_cap_remembers_cap_exceeded() {
     let dir = relaxed_storage_dir().unwrap();
     let inbox = TransportEndpoint("wss://silent-pow30.example/".into());
     let adapter = PowScriptAdapter::default();
-    adapter
-        .inner
-        .enforced_pow
-        .lock()
-        .unwrap()
-        .insert(inbox.clone(), (30, false));
+    adapter.require_unadvertised_pow(inbox.clone(), 30);
 
     let (runtime, sealer, group_id, carol_id) =
         invite_carol_with_pow_fixture(dir.path(), adapter.clone(), vec![inbox.clone()]).await;
@@ -1220,24 +1108,9 @@ async fn welcome_pow_real_nostr_sealer_survives_restart_and_persists_mined_wrap(
         Arc::new(alice_keys.clone()),
         wall.clone(),
     ));
-    let adapter1 = PowScriptAdapter {
-        inner: Arc::new(PowScriptAdapterInner {
-            real_sealer_for_pow_check: Some(sealer1.clone()),
-            ..Default::default()
-        }),
-    };
-    adapter1
-        .inner
-        .unreachable
-        .lock()
-        .unwrap()
-        .insert(inbox_a.clone());
-    adapter1
-        .inner
-        .unreachable
-        .lock()
-        .unwrap()
-        .insert(inbox_b.clone());
+    let adapter1 = PowScriptAdapter::with_real_sealer(sealer1.clone());
+    adapter1.mark_unreachable(inbox_a.clone());
+    adapter1.mark_unreachable(inbox_b.clone());
 
     let routing = StaticTransportRouting::new(vec![TransportEndpoint(
         "wss://alice-inbox.example/".into(),
@@ -1261,37 +1134,14 @@ async fn welcome_pow_real_nostr_sealer_survives_restart_and_persists_mined_wrap(
         .supported_app_components(components.clone()),
     )
     .unwrap();
-    let mut runtime1 = AccountDeviceRuntime::new(
+    let mut runtime1 = fanout_runtime(
         alice_session1,
         adapter1.clone(),
         routing.clone(),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
     );
-    let created = runtime1
-        .prepare_create_group_with_optional_app_components_and_audit_context(
-            CreateGroupRequest {
-                name: "real pow restart".into(),
-                description: String::new(),
-                members: vec![carol_kp],
-                required_features: vec![],
-                app_components: vec![nostr_routing()],
-                initial_admins: vec![],
-            },
-            vec![],
-            marmot_forensics::AuditEventContext::default(),
-        )
-        .await
-        .unwrap();
-    let group_id = created.group_id.clone();
-    let founding_welcomes = match &created.effects.publish[0] {
-        PublishWork::FoundingGroupCreated { welcomes } => welcomes.clone(),
-        other => panic!("expected FoundingGroupCreated, got {other:?}"),
-    };
+    let (group_id, founding_welcomes) =
+        prepare_pow_welcomes(&mut runtime1, "real pow restart", carol_kp).await;
     assert_eq!(founding_welcomes.len(), 1);
     let welcome_id = founding_welcomes[0].id.clone();
     assert_eq!(sealer1.message_pow_difficulty(&founding_welcomes[0]), 0);
@@ -1314,24 +1164,9 @@ async fn welcome_pow_real_nostr_sealer_survives_restart_and_persists_mined_wrap(
         Arc::new(alice_keys.clone()),
         wall.clone(),
     ));
-    let adapter2 = PowScriptAdapter {
-        inner: Arc::new(PowScriptAdapterInner {
-            real_sealer_for_pow_check: Some(sealer2.clone()),
-            ..Default::default()
-        }),
-    };
-    adapter2
-        .inner
-        .enforced_pow
-        .lock()
-        .unwrap()
-        .insert(inbox_a.clone(), (16, false));
-    adapter2
-        .inner
-        .unreachable
-        .lock()
-        .unwrap()
-        .insert(inbox_b.clone());
+    let adapter2 = PowScriptAdapter::with_real_sealer(sealer2.clone());
+    adapter2.require_unadvertised_pow(inbox_a.clone(), 16);
+    adapter2.mark_unreachable(inbox_b.clone());
 
     let alice_session2 = AccountDeviceSession::open(
         SessionConfig::new(
@@ -1349,16 +1184,11 @@ async fn welcome_pow_real_nostr_sealer_survives_restart_and_persists_mined_wrap(
         .supported_app_components(components.clone()),
     )
     .unwrap();
-    let mut runtime2 = AccountDeviceRuntime::new(
+    let mut runtime2 = fanout_runtime(
         alice_session2,
         adapter2.clone(),
         routing.clone(),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
     );
     runtime2.run_due_maintenance().await.unwrap();
 
@@ -1396,18 +1226,8 @@ async fn welcome_pow_real_nostr_sealer_survives_restart_and_persists_mined_wrap(
         Arc::new(alice_keys.clone()),
         wall.clone(),
     ));
-    let adapter3 = PowScriptAdapter {
-        inner: Arc::new(PowScriptAdapterInner {
-            real_sealer_for_pow_check: Some(sealer3.clone()),
-            ..Default::default()
-        }),
-    };
-    adapter3
-        .inner
-        .enforced_pow
-        .lock()
-        .unwrap()
-        .insert(inbox_b.clone(), (16, false));
+    let adapter3 = PowScriptAdapter::with_real_sealer(sealer3.clone());
+    adapter3.require_unadvertised_pow(inbox_b.clone(), 16);
     let alice_session3 = AccountDeviceSession::open(
         SessionConfig::new(
             alice_db,
@@ -1424,17 +1244,7 @@ async fn welcome_pow_real_nostr_sealer_survives_restart_and_persists_mined_wrap(
         .supported_app_components(components),
     )
     .unwrap();
-    let mut runtime3 = AccountDeviceRuntime::new(
-        alice_session3,
-        adapter3.clone(),
-        routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall,
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime3 = fanout_runtime(alice_session3, adapter3.clone(), routing, wall);
     runtime3.run_due_maintenance().await.unwrap();
 
     let attempts3 = adapter3.inner.welcome_attempts.lock().unwrap().clone();
@@ -1522,12 +1332,7 @@ async fn welcome_pow_retry_stops_when_withdrawn_or_expired_during_mining() {
             release_rewrap: release.clone(),
         });
         let adapter = PowScriptAdapter::default();
-        adapter
-            .inner
-            .enforced_pow
-            .lock()
-            .unwrap()
-            .insert(inbox.clone(), (16, true));
+        adapter.require_pow(inbox.clone(), 16);
 
         let mut components = default_group_components();
         components.insert(cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID);
@@ -1576,47 +1381,10 @@ async fn welcome_pow_retry_stops_when_withdrawn_or_expired_during_mining() {
             "wss://alice-inbox.example/".into(),
         )])
         .with_inbox_route(carol_id.clone(), vec![inbox.clone()]);
-        let mut runtime = AccountDeviceRuntime::new(
-            alice_session,
-            adapter.clone(),
-            routing,
-            RecordingKeyPackages::default(),
-        )
-        .with_maintenance_sources(
-            wall.clone(),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
-        );
+        let mut runtime = fanout_runtime(alice_session, adapter.clone(), routing, wall.clone());
         runtime.set_detached_welcome_waves(true);
 
-        let created = runtime
-            .prepare_create_group_with_optional_app_components_and_audit_context(
-                CreateGroupRequest {
-                    name: "pow admission".into(),
-                    description: String::new(),
-                    members: vec![carol_kp],
-                    required_features: vec![],
-                    app_components: vec![nostr_routing()],
-                    initial_admins: vec![],
-                },
-                vec![],
-                marmot_forensics::AuditEventContext::default(),
-            )
-            .await
-            .unwrap();
-        let founding_welcomes = match &created.effects.publish[0] {
-            PublishWork::FoundingGroupCreated { welcomes } => welcomes.clone(),
-            other => panic!("expected FoundingGroupCreated, got {other:?}"),
-        };
-        let welcome_id = founding_welcomes[0].id.clone();
-        runtime
-            .publish_welcome_messages_with_audit_context(
-                founding_welcomes,
-                Some(created.group_id.clone()),
-                marmot_forensics::AuditEventContext::default(),
-            )
-            .await
-            .unwrap();
+        let welcome_id = publish_pow_welcome(&mut runtime, "pow admission", carol_kp).await;
         let tasks = runtime.take_prepared_welcome_tasks();
         assert_eq!(tasks.len(), 1);
         let task = tasks.into_iter().next().unwrap();
@@ -1723,29 +1491,12 @@ async fn welcome_pow_founding_preflight_accounts_for_pow_tag_overhead() {
         .supported_app_components(components),
     )
     .unwrap();
-    let mut runtime = AccountDeviceRuntime::new(
-        alice_session,
-        adapter.clone(),
-        routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall,
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice_session, adapter.clone(), routing, wall);
 
     // Measure the exact 0-bit sealed Welcome length for this founding create.
     let measured = runtime
         .measure_founding_inline_welcomes(
-            CreateGroupRequest {
-                name: "pow boundary".into(),
-                description: String::new(),
-                members: vec![carol_kp_measure],
-                required_features: vec![],
-                app_components: vec![nostr_routing()],
-                initial_admins: vec![],
-            },
+            pow_founding_request("pow boundary", carol_kp_measure),
             None,
             vec![],
             vec![],
@@ -1772,14 +1523,7 @@ async fn welcome_pow_founding_preflight_accounts_for_pow_tag_overhead() {
 
     let err = runtime
         .prepare_create_group_with_optional_app_components_and_audit_context(
-            CreateGroupRequest {
-                name: "pow boundary".into(),
-                description: String::new(),
-                members: vec![carol_kp_pow],
-                required_features: vec![],
-                app_components: vec![nostr_routing()],
-                initial_admins: vec![],
-            },
+            pow_founding_request("pow boundary", carol_kp_pow),
             vec![],
             marmot_forensics::AuditEventContext::default(),
         )
@@ -1858,24 +1602,9 @@ async fn welcome_pow_v5_audit_records_actual_published_outer_event_ref() {
         Arc::new(alice_keys.clone()),
         wall.clone(),
     ));
-    let adapter1 = PowScriptAdapter {
-        inner: Arc::new(PowScriptAdapterInner {
-            real_sealer_for_pow_check: Some(sealer1.clone()),
-            ..Default::default()
-        }),
-    };
-    adapter1
-        .inner
-        .enforced_pow
-        .lock()
-        .unwrap()
-        .insert(inbox_a.clone(), (16, true));
-    adapter1
-        .inner
-        .unreachable
-        .lock()
-        .unwrap()
-        .insert(inbox_b.clone());
+    let adapter1 = PowScriptAdapter::with_real_sealer(sealer1.clone());
+    adapter1.require_pow(inbox_a.clone(), 16);
+    adapter1.mark_unreachable(inbox_b.clone());
 
     let alice_session1 = AccountDeviceSession::open(
         SessionConfig::new(
@@ -1893,49 +1622,17 @@ async fn welcome_pow_v5_audit_records_actual_published_outer_event_ref() {
         .supported_app_components(components.clone()),
     )
     .unwrap();
-    let mut runtime1 = AccountDeviceRuntime::new(
+    let mut runtime1 = fanout_runtime(
         alice_session1,
         adapter1.clone(),
         routing.clone(),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
     );
     runtime1
         .audit_recorder()
         .swap(v5_audit_recorder(&audit1_path));
 
-    let created = runtime1
-        .prepare_create_group_with_optional_app_components_and_audit_context(
-            CreateGroupRequest {
-                name: "pow v5 audit".into(),
-                description: String::new(),
-                members: vec![carol_kp],
-                required_features: vec![],
-                app_components: vec![nostr_routing()],
-                initial_admins: vec![],
-            },
-            vec![],
-            marmot_forensics::AuditEventContext::default(),
-        )
-        .await
-        .unwrap();
-    let founding_welcomes = match &created.effects.publish[0] {
-        PublishWork::FoundingGroupCreated { welcomes } => welcomes.clone(),
-        other => panic!("expected FoundingGroupCreated, got {other:?}"),
-    };
-    let canonical_id = founding_welcomes[0].id.clone();
-    runtime1
-        .publish_welcome_messages_with_audit_context(
-            founding_welcomes,
-            Some(created.group_id.clone()),
-            marmot_forensics::AuditEventContext::default(),
-        )
-        .await
-        .unwrap();
+    let canonical_id = publish_pow_welcome(&mut runtime1, "pow v5 audit", carol_kp).await;
     drop(runtime1);
 
     let accepted_a = adapter1.inner.accepted_welcomes.lock().unwrap().clone();
@@ -2030,18 +1727,8 @@ async fn welcome_pow_v5_audit_records_actual_published_outer_event_ref() {
         Arc::new(alice_keys.clone()),
         wall.clone(),
     ));
-    let adapter2 = PowScriptAdapter {
-        inner: Arc::new(PowScriptAdapterInner {
-            real_sealer_for_pow_check: Some(sealer2.clone()),
-            ..Default::default()
-        }),
-    };
-    adapter2
-        .inner
-        .enforced_pow
-        .lock()
-        .unwrap()
-        .insert(inbox_b.clone(), (16, false));
+    let adapter2 = PowScriptAdapter::with_real_sealer(sealer2.clone());
+    adapter2.require_unadvertised_pow(inbox_b.clone(), 16);
     let alice_session2 = AccountDeviceSession::open(
         SessionConfig::new(
             alice_db,
@@ -2058,17 +1745,7 @@ async fn welcome_pow_v5_audit_records_actual_published_outer_event_ref() {
         .supported_app_components(components),
     )
     .unwrap();
-    let mut runtime2 = AccountDeviceRuntime::new(
-        alice_session2,
-        adapter2,
-        routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall,
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime2 = fanout_runtime(alice_session2, adapter2, routing, wall);
     runtime2
         .audit_recorder()
         .swap(v5_audit_recorder(&audit2_path));
@@ -2155,30 +1832,15 @@ async fn welcome_pow_remaining_pass_persists_mined_wrap() {
         wall.clone(),
     ));
     let slow_gate = Arc::new(tokio::sync::Semaphore::new(0));
-    let adapter = PowScriptAdapter {
-        inner: Arc::new(PowScriptAdapterInner {
-            real_sealer_for_pow_check: Some(sealer.clone()),
-            ..Default::default()
-        }),
-    };
+    let adapter = PowScriptAdapter::with_real_sealer(sealer.clone());
     adapter
         .inner
         .endpoint_gates
         .lock()
         .unwrap()
         .insert(inbox_slow_pow.clone(), slow_gate.clone());
-    adapter
-        .inner
-        .enforced_pow
-        .lock()
-        .unwrap()
-        .insert(inbox_slow_pow.clone(), (16, true));
-    adapter
-        .inner
-        .unreachable
-        .lock()
-        .unwrap()
-        .insert(inbox_offline.clone());
+    adapter.require_pow(inbox_slow_pow.clone(), 16);
+    adapter.mark_unreachable(inbox_offline.clone());
 
     let routing = StaticTransportRouting::new(vec![TransportEndpoint(
         "wss://alice-inbox.example/".into(),
@@ -2208,48 +1870,13 @@ async fn welcome_pow_remaining_pass_persists_mined_wrap() {
         .supported_app_components(components),
     )
     .unwrap();
-    let mut runtime = AccountDeviceRuntime::new(
-        alice_session,
-        adapter.clone(),
-        routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall,
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
-    runtime.audit_recorder().swap(v5_audit_recorder(&audit_path));
+    let mut runtime = fanout_runtime(alice_session, adapter.clone(), routing, wall);
+    runtime
+        .audit_recorder()
+        .swap(v5_audit_recorder(&audit_path));
     runtime.set_detached_welcome_waves(true);
 
-    let created = runtime
-        .prepare_create_group_with_optional_app_components_and_audit_context(
-            CreateGroupRequest {
-                name: "pow remaining".into(),
-                description: String::new(),
-                members: vec![carol_kp],
-                required_features: vec![],
-                app_components: vec![nostr_routing()],
-                initial_admins: vec![],
-            },
-            vec![],
-            marmot_forensics::AuditEventContext::default(),
-        )
-        .await
-        .unwrap();
-    let founding_welcomes = match &created.effects.publish[0] {
-        PublishWork::FoundingGroupCreated { welcomes } => welcomes.clone(),
-        other => panic!("expected FoundingGroupCreated, got {other:?}"),
-    };
-    let canonical_id = founding_welcomes[0].id.clone();
-    runtime
-        .publish_welcome_messages_with_audit_context(
-            founding_welcomes,
-            Some(created.group_id.clone()),
-            marmot_forensics::AuditEventContext::default(),
-        )
-        .await
-        .unwrap();
+    let canonical_id = publish_pow_welcome(&mut runtime, "pow remaining", carol_kp).await;
     let task = runtime
         .take_prepared_welcome_tasks()
         .into_iter()
