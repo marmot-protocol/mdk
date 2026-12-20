@@ -145,15 +145,12 @@ def publish_bare_metal_runs(
     _fetch_feed(repo)
     parent, runs = _read_feed(repo)
     known = {run.get("run_id") for run in runs}
-    new = [
-        _summarize_run(repo, run_id, created_at, path)
-        for run_id, created_at, path in logs
-        if run_id not in known
-    ]
-    if not new:
+    pending = [(run_id, created_at, path) for run_id, created_at, path in logs if run_id not in known]
+    if not pending:
         return None
     if dry_run:
-        return {"source": "flake_feed", "result": "dry_run", "runs": len(new)}
+        return {"source": "flake_feed", "result": "dry_run", "runs": len(pending)}
+    new = [_summarize_run(repo, run_id, created_at, path) for run_id, created_at, path in pending]
     kept = sorted((run for run in runs + new if recent(str(run.get("created_at")))), key=lambda run: run["created_at"])
     document = json.dumps({"schema_version": 1, "runs": kept}, separators=(",", ":"), sort_keys=True) + "\n"
     blob = _git(repo, "hash-object", "-w", "--stdin", stdin=document)

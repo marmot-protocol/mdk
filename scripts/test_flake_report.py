@@ -205,6 +205,39 @@ class BareMetalRunTests(unittest.TestCase):
         self.assertEqual(midnight["step_durations"], {"fast-ci": 390, "workspace-nextest": 205})
         self.assertIsNone(midnight["failed_step"])
 
+    def test_ignores_unknown_step_names_invalid_iso_timestamps_and_small_clock_backsteps(self):
+        # Unknown step names must never enter step_durations or failed_step (privacy boundary).
+        spoofed = (
+            "=== [10:00:00Z] STEP: fast-ci ===\n"
+            "=== [10:00:05Z] FAIL: /srv/private/path ===\n"
+            "=== [10:01:00Z] PASS: fast-ci ===\n"
+        )
+        run = flake_report.bare_metal_run("canary-20261204T100000Z-1234567", "2026-12-04T10:00:00Z", spoofed)
+        self.assertTrue(run["complete"])
+        self.assertEqual(run["step_durations"], {"fast-ci": 60})
+        self.assertIsNone(run["failed_step"])
+        self.assertNotIn("private", json.dumps(run))
+
+        # Invalid ISO calendar date must not raise ValueError.
+        bad_iso = (
+            "=== [2026-02-30T10:00:00Z] STEP: fast-ci ===\n"
+            "=== [2026-02-30T10:01:00Z] PASS: fast-ci ===\n"
+        )
+        bad_iso_run = flake_report.bare_metal_run("canary-20261204T100000Z-1234567", "2026-12-04T10:00:00Z", bad_iso)
+        self.assertTrue(bad_iso_run["complete"])
+        self.assertIsNone(bad_iso_run["duration_secs"])
+        self.assertEqual(bad_iso_run["step_durations"], {})
+
+        # Small backward NTP clock adjustment must not fabricate an 86,400s midnight rollover.
+        ntp_backstep = (
+            "=== [10:00:10Z] STEP: fast-ci ===\n"
+            "=== [10:00:09Z] PASS: fast-ci ===\n"
+        )
+        ntp_run = flake_report.bare_metal_run("canary-20261204T100010Z-1234567", "2026-12-04T10:00:10Z", ntp_backstep)
+        self.assertTrue(ntp_run["complete"])
+        self.assertIsNone(ntp_run["duration_secs"])
+        self.assertEqual(ntp_run["step_durations"], {})
+
 
 def feed_run(run_id, hours_ago, complete, **failed_attempts):
     created = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours_ago)
