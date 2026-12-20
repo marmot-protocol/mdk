@@ -228,14 +228,11 @@ struct ServerLookupEntry {
 /// Process-local cooldown and in-flight dedup registry for push-server
 /// `kind 10050` inbox relay lookups, shared across accounts and reconnects.
 #[derive(Debug)]
-#[cfg_attr(not(test), derive(Default))]
 pub(crate) struct PushServerRelayLookupRegistry {
     entries: HashMap<String, ServerLookupEntry>,
-    #[cfg(test)]
     completions: tokio::sync::watch::Sender<u64>,
 }
 
-#[cfg(test)]
 impl Default for PushServerRelayLookupRegistry {
     fn default() -> Self {
         Self {
@@ -246,7 +243,6 @@ impl Default for PushServerRelayLookupRegistry {
 }
 
 impl PushServerRelayLookupRegistry {
-    #[cfg(test)]
     pub(crate) fn subscribe_completions(&self) -> tokio::sync::watch::Receiver<u64> {
         self.completions.subscribe()
     }
@@ -298,8 +294,8 @@ impl PushServerRelayLookupRegistry {
     ) {
         if cancelled {
             self.entries.remove(server_pubkey_hex);
-            #[cfg(test)]
-            self.completions.send_modify(|count| *count += 1);
+            self.completions
+                .send_modify(|count| *count = count.wrapping_add(1));
             return;
         }
         let cooldown = if succeeded {
@@ -315,8 +311,8 @@ impl PushServerRelayLookupRegistry {
                 last_touched: now,
             },
         );
-        #[cfg(test)]
-        self.completions.send_modify(|count| *count += 1);
+        self.completions
+            .send_modify(|count| *count = count.wrapping_add(1));
     }
 }
 
@@ -417,6 +413,19 @@ impl PushServerRelayLookup {
     }
 }
 
+/// Initial scheduling mode for one [`PreparedTriggerRetry`].
+pub(crate) enum TriggerRetryMode {
+    /// Attempt 1 ran and failed transiently; wait for the retry backoff
+    /// schedule while skipping endpoints that returned permanent rejections.
+    AfterTransientFailure {
+        permanently_failed_endpoints: Vec<TransportEndpoint>,
+    },
+    /// Attempt 1 had no reachable endpoints while push-server `kind 10050`
+    /// discovery is in flight; wait for discovery to finish (bounded by the
+    /// freshness deadline) before running Attempt 1 and any subsequent retries.
+    AwaitingServerDiscovery,
+}
+
 /// One pre-signed `kind 1059` (`kind 446`) gift-wrap chunk awaiting bounded
 /// background retry after a transient Attempt-1 failure (or while an initial
 /// server `kind 10050` lookup is in flight for a hintless token).
@@ -426,9 +435,10 @@ pub(crate) struct PreparedTriggerRetry {
     relay_plane: MarmotRelayPlane,
     account_id_hex: String,
     server_pubkey_hex: String,
-    record_relay_hints: Vec<String>,
+    record_relay_hints: Arc<[String]>,
     event: NostrTransportEvent,
     permanently_failed_endpoints: HashSet<TransportEndpoint>,
+    await_discovery_first: bool,
     deadline: TokioInstant,
 }
 
@@ -437,7 +447,188 @@ impl PreparedTriggerRetry {
         now >= self.deadline
     }
 
+    /// Wait until any in-flight `kind 10050` lookup for this push server
+    /// completes (or is evicted/cancelled), bounded by `self.deadline` and
+    /// `cancel`, without consuming publish retry attempts.
+    async fn wait_for_in_flight_discovery(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Option<TriggerRetryOutcome> {
+        let (mut in_flight, mut completions) = {
+            let registry = self
+                .app
+                .inner
+                .push_server_relay_lookups
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                registry.is_in_flight(&self.server_pubkey_hex),
+                registry.subscribe_completions(),
+            )
+        };
+        while in_flight {
+            if cancel.is_cancelled() || self.app.account_publishing_stopped(&self.account_id_hex) {
+                return Some(TriggerRetryOutcome::Cancelled);
+            }
+            let remaining = self.deadline.saturating_duration_since(TokioInstant::now());
+            if remaining.is_zero() {
+                return Some(TriggerRetryOutcome::Expired);
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Some(TriggerRetryOutcome::Cancelled),
+                () = tokio::time::sleep(remaining) => return Some(TriggerRetryOutcome::Expired),
+                changed = completions.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+            }
+            in_flight = self
+                .app
+                .inner
+                .push_server_relay_lookups
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_in_flight(&self.server_pubkey_hex);
+        }
+        None
+    }
+
+    fn resolve_retry_endpoints(&self) -> Result<Vec<TransportEndpoint>, AppError> {
+        let resolved = resolve_notification_trigger_endpoints(
+            &self.app,
+            &self.relay_plane,
+            &self.server_pubkey_hex,
+            &self.record_relay_hints,
+        )?;
+        Ok(resolved
+            .endpoints
+            .into_iter()
+            .filter(|endpoint| !self.permanently_failed_endpoints.contains(endpoint))
+            .collect())
+    }
+
+    /// Run a single publish attempt. Returns `Some(outcome)` when retry work
+    /// should stop, or `None` when a transient failure occurred and another
+    /// backoff retry should be attempted.
+    async fn attempt_once(&mut self, cancel: &CancellationToken) -> Option<TriggerRetryOutcome> {
+        if cancel.is_cancelled() || self.app.account_publishing_stopped(&self.account_id_hex) {
+            return Some(TriggerRetryOutcome::Cancelled);
+        }
+        let mut endpoints = match self.resolve_retry_endpoints() {
+            Ok(endpoints) => endpoints,
+            Err(err) => {
+                push_warning(
+                    "retry_notification_trigger",
+                    &err,
+                    "notification trigger retry stopped: relay resolution failed",
+                );
+                return Some(TriggerRetryOutcome::PermanentFailure);
+            }
+        };
+        if endpoints.is_empty() {
+            // If a background `kind 10050` discovery lookup is still in flight
+            // (for example, all hinted relays failed permanently while
+            // discovery is still running), wait for it before giving up.
+            if let Some(outcome) = self.wait_for_in_flight_discovery(cancel).await {
+                return Some(outcome);
+            }
+            endpoints = match self.resolve_retry_endpoints() {
+                Ok(endpoints) => endpoints,
+                Err(err) => {
+                    push_warning(
+                        "retry_notification_trigger",
+                        &err,
+                        "notification trigger retry stopped: relay resolution failed",
+                    );
+                    return Some(TriggerRetryOutcome::PermanentFailure);
+                }
+            };
+            if endpoints.is_empty() {
+                tracing::warn!(
+                    target: "marmot_app::push",
+                    method = "retry_notification_trigger",
+                    "notification trigger retry stopped: no reachable relay endpoints"
+                );
+                return Some(TriggerRetryOutcome::PermanentFailure);
+            }
+        }
+        let remaining = self.deadline.saturating_duration_since(TokioInstant::now());
+        if remaining.is_zero() {
+            return Some(TriggerRetryOutcome::Expired);
+        }
+        let observation = self.app.inner.product_analytics.begin(
+            crate::ProductFamily::Notification,
+            "trigger",
+            crate::ProductUnit::Attempt,
+        );
+        let publish_fut =
+            super::publish_anonymous_gift_wrap_on_adapter(&self.adapter, &endpoints, &self.event);
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                drop(observation);
+                return Some(TriggerRetryOutcome::Cancelled);
+            }
+            timed = tokio::time::timeout(remaining, publish_fut) => match timed {
+                Ok(result) => result,
+                Err(_) => {
+                    if let Some(observation) = observation {
+                        observation.finish("failure");
+                    }
+                    return Some(TriggerRetryOutcome::Expired);
+                }
+            }
+        };
+        if let Some(observation) = observation {
+            observation.finish(if result.is_ok() {
+                "confirmed"
+            } else {
+                "failure"
+            });
+        }
+        match result {
+            Ok(_) => Some(TriggerRetryOutcome::Succeeded),
+            Err(err) => {
+                if self.app.account_publishing_stopped(&self.account_id_hex) {
+                    return Some(TriggerRetryOutcome::Cancelled);
+                }
+                match classify_trigger_publish_error(&err) {
+                    TriggerPublishFailureClass::Permanent => {
+                        push_warning(
+                            "retry_notification_trigger",
+                            &err,
+                            "notification trigger retry stopped on permanent failure",
+                        );
+                        Some(TriggerRetryOutcome::PermanentFailure)
+                    }
+                    TriggerPublishFailureClass::Transient {
+                        permanent_endpoints,
+                    } => {
+                        self.permanently_failed_endpoints
+                            .extend(permanent_endpoints);
+                        push_warning(
+                            "retry_notification_trigger",
+                            &err,
+                            "notification trigger retry failed",
+                        );
+                        None
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) async fn run(mut self, cancel: CancellationToken) -> TriggerRetryOutcome {
+        if self.await_discovery_first {
+            if let Some(outcome) = self.wait_for_in_flight_discovery(&cancel).await {
+                return outcome;
+            }
+            if let Some(outcome) = self.attempt_once(&cancel).await {
+                return outcome;
+            }
+        }
         for delay in TRIGGER_RETRY_BACKOFFS {
             let now = TokioInstant::now();
             if now >= self.deadline
@@ -452,104 +643,31 @@ impl PreparedTriggerRetry {
                 () = cancel.cancelled() => return TriggerRetryOutcome::Cancelled,
                 () = tokio::time::sleep(delay) => {}
             }
-            if cancel.is_cancelled() || self.app.account_publishing_stopped(&self.account_id_hex) {
-                return TriggerRetryOutcome::Cancelled;
-            }
-            let Ok(resolved) = resolve_notification_trigger_endpoints(
-                &self.app,
-                &self.relay_plane,
-                &self.server_pubkey_hex,
-                &self.record_relay_hints,
-            ) else {
-                return TriggerRetryOutcome::PermanentFailure;
-            };
-            let endpoints = resolved
-                .endpoints
-                .into_iter()
-                .filter(|endpoint| !self.permanently_failed_endpoints.contains(endpoint))
-                .collect::<Vec<_>>();
-            if endpoints.is_empty() {
-                let lookup_in_flight = self
-                    .app
-                    .inner
-                    .push_server_relay_lookups
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .is_in_flight(&self.server_pubkey_hex);
-                if lookup_in_flight {
-                    continue;
-                }
-                return TriggerRetryOutcome::PermanentFailure;
-            }
-            let remaining = self.deadline.saturating_duration_since(TokioInstant::now());
-            if remaining.is_zero() {
-                return TriggerRetryOutcome::Expired;
-            }
-            let observation = self.app.inner.product_analytics.begin(
-                crate::ProductFamily::Notification,
-                "trigger",
-                crate::ProductUnit::Attempt,
-            );
-            let publish_fut = super::publish_anonymous_gift_wrap_on_adapter(
-                &self.adapter,
-                &endpoints,
-                &self.event,
-            );
-            let result = tokio::select! {
-                biased;
-                () = cancel.cancelled() => {
-                    drop(observation);
-                    return TriggerRetryOutcome::Cancelled;
-                }
-                timed = tokio::time::timeout(remaining, publish_fut) => match timed {
-                    Ok(result) => result,
-                    Err(_) => {
-                        if let Some(observation) = observation {
-                            observation.finish("failure");
-                        }
-                        return TriggerRetryOutcome::Expired;
-                    }
-                }
-            };
-            if let Some(observation) = observation {
-                observation.finish(if result.is_ok() {
-                    "confirmed"
-                } else {
-                    "failure"
-                });
-            }
-            match result {
-                Ok(_) => return TriggerRetryOutcome::Succeeded,
-                Err(err) => {
-                    if self.app.account_publishing_stopped(&self.account_id_hex) {
-                        return TriggerRetryOutcome::Cancelled;
-                    }
-                    match classify_trigger_publish_error(&err) {
-                        TriggerPublishFailureClass::Permanent => {
-                            push_warning(
-                                "retry_notification_trigger",
-                                &err,
-                                "notification trigger retry stopped on permanent failure",
-                            );
-                            return TriggerRetryOutcome::PermanentFailure;
-                        }
-                        TriggerPublishFailureClass::Transient {
-                            permanent_endpoints,
-                        } => {
-                            self.permanently_failed_endpoints
-                                .extend(permanent_endpoints);
-                            push_warning(
-                                "retry_notification_trigger",
-                                &err,
-                                "notification trigger retry failed",
-                            );
-                        }
-                    }
-                }
+            if let Some(outcome) = self.attempt_once(&cancel).await {
+                return outcome;
             }
         }
         TriggerRetryOutcome::Exhausted
     }
+}
+
+fn push_bounded_retry(queue: &mut VecDeque<PreparedTriggerRetry>, retry: PreparedTriggerRetry) {
+    let now = TokioInstant::now();
+    queue.retain(|item| !item.is_expired(now));
+    if retry.is_expired(now) {
+        return;
+    }
+    while queue.len() >= MAX_PENDING_TRIGGER_RETRIES {
+        queue.pop_front();
+    }
+    queue.push_back(retry);
+}
+
+fn push_bounded_lookup(queue: &mut VecDeque<PushServerRelayLookup>, lookup: PushServerRelayLookup) {
+    while queue.len() >= MAX_PENDING_SERVER_LOOKUPS {
+        queue.pop_front();
+    }
+    queue.push_back(lookup);
 }
 
 /// Per-`AppClient` buffer of detached trigger retries and server `kind 10050`
@@ -563,19 +681,11 @@ pub(crate) struct PushTriggerState {
 
 impl PushTriggerState {
     pub(crate) fn queue_retry(&mut self, retry: PreparedTriggerRetry) {
-        let now = TokioInstant::now();
-        self.pending_retries.retain(|item| !item.is_expired(now));
-        while self.pending_retries.len() >= MAX_PENDING_TRIGGER_RETRIES {
-            self.pending_retries.pop_front();
-        }
-        self.pending_retries.push_back(retry);
+        push_bounded_retry(&mut self.pending_retries, retry);
     }
 
     pub(crate) fn queue_lookup(&mut self, lookup: PushServerRelayLookup) {
-        while self.pending_lookups.len() >= MAX_PENDING_SERVER_LOOKUPS {
-            self.pending_lookups.pop_front();
-        }
-        self.pending_lookups.push_back(lookup);
+        push_bounded_lookup(&mut self.pending_lookups, lookup);
     }
 
     pub(crate) fn take_pending_retries(&mut self) -> Vec<PreparedTriggerRetry> {
@@ -587,14 +697,23 @@ impl PushTriggerState {
     }
 }
 
-/// Follow-up work collected by Attempt 1 of a best-effort trigger publish.
+/// Bounded follow-up collector populated during Attempt 1 of a best-effort
+/// trigger publish so large groups never accumulate unbounded retry vectors.
 #[derive(Default)]
 pub(crate) struct TriggerFollowUp {
-    pub(crate) retries: Vec<PreparedTriggerRetry>,
-    pub(crate) lookups: Vec<PushServerRelayLookup>,
+    pub(crate) retries: VecDeque<PreparedTriggerRetry>,
+    pub(crate) lookups: VecDeque<PushServerRelayLookup>,
 }
 
 impl TriggerFollowUp {
+    pub(crate) fn push_retry(&mut self, retry: PreparedTriggerRetry) {
+        push_bounded_retry(&mut self.retries, retry);
+    }
+
+    pub(crate) fn push_lookup(&mut self, lookup: PushServerRelayLookup) {
+        push_bounded_lookup(&mut self.lookups, lookup);
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.retries.is_empty() && self.lookups.is_empty()
     }
@@ -616,7 +735,7 @@ impl super::AppClient {
         self.push_triggers.take_pending_lookups()
     }
 
-    pub(super) fn try_claim_push_server_relay_lookup(
+    pub(crate) fn try_claim_push_server_relay_lookup(
         &self,
         account_id_hex: &str,
         server_pubkey_hex: &str,
@@ -655,11 +774,17 @@ impl super::AppClient {
         &self,
         account_id_hex: &str,
         server_pubkey_hex: &str,
-        record_relay_hints: Vec<String>,
+        record_relay_hints: Arc<[String]>,
         event: NostrTransportEvent,
-        permanently_failed_endpoints: Vec<TransportEndpoint>,
+        mode: TriggerRetryMode,
         started_at: TokioInstant,
     ) -> PreparedTriggerRetry {
+        let (permanently_failed_endpoints, await_discovery_first) = match mode {
+            TriggerRetryMode::AfterTransientFailure {
+                permanently_failed_endpoints,
+            } => (permanently_failed_endpoints.into_iter().collect(), false),
+            TriggerRetryMode::AwaitingServerDiscovery => (HashSet::new(), true),
+        };
         PreparedTriggerRetry {
             app: self.app.clone(),
             adapter: self.adapter.clone(),
@@ -668,7 +793,8 @@ impl super::AppClient {
             server_pubkey_hex: server_pubkey_hex.to_owned(),
             record_relay_hints,
             event,
-            permanently_failed_endpoints: permanently_failed_endpoints.into_iter().collect(),
+            permanently_failed_endpoints,
+            await_discovery_first,
             deadline: started_at + TRIGGER_RETRY_FRESHNESS_TTL,
         }
     }

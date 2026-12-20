@@ -23,7 +23,7 @@ pub(crate) use announce::{TestPushNowGuard, TestPushOverride, TestPushOverrideGu
 pub(crate) use repair::PushRepairs;
 pub(crate) use triggers::{
     PushServerRelayLookupRegistry, PushTriggerState, TriggerFollowUp, TriggerPublishFailureClass,
-    classify_trigger_publish_error, resolve_notification_trigger_endpoints,
+    TriggerRetryMode, classify_trigger_publish_error, resolve_notification_trigger_endpoints,
 };
 
 /// Per-group push negotiation posture derived from `GroupContext` (`0x8011`),
@@ -2372,11 +2372,9 @@ impl AppClient {
         let started_at = tokio::time::Instant::now();
         let mut first_error = None;
         for (server_pubkey_hex, records) in group(tokens, &account.account_id_hex) {
-            let record_relay_hints = records
-                .iter()
-                .filter_map(&relay_hint)
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
+            let record_relay_hints: Arc<[String]> =
+                notifications::dedup_non_empty_relays_iter(records.iter().filter_map(&relay_hint))
+                    .into();
             let resolved = resolve_notification_trigger_endpoints(
                 &self.app,
                 &self.relay_plane,
@@ -2390,7 +2388,7 @@ impl AppClient {
                     &server_pubkey_hex,
                     resolved.safe_hints,
                 ) {
-                    follow_up.lookups.push(lookup);
+                    follow_up.push_lookup(lookup);
                     lookup_active = true;
                 } else {
                     lookup_active = self
@@ -2470,7 +2468,7 @@ impl AppClient {
         &self,
         account_id_hex: &str,
         server_pubkey_hex: &str,
-        record_relay_hints: &[String],
+        record_relay_hints: &Arc<[String]>,
         encrypted: &[Vec<u8>],
         version: PushGossipVersion,
         started_at: tokio::time::Instant,
@@ -2499,12 +2497,12 @@ impl AppClient {
                 }
             };
             match event {
-                Ok(event) => follow_up.retries.push(self.prepare_trigger_retry(
+                Ok(event) => follow_up.push_retry(self.prepare_trigger_retry(
                     account_id_hex,
                     server_pubkey_hex,
-                    record_relay_hints.to_vec(),
+                    Arc::clone(record_relay_hints),
                     event,
-                    Vec::new(),
+                    TriggerRetryMode::AwaitingServerDiscovery,
                     started_at,
                 )),
                 Err(err) => {
@@ -2523,7 +2521,7 @@ impl AppClient {
         &self,
         account_id_hex: &str,
         server_pubkey_hex: &str,
-        record_relay_hints: &[String],
+        record_relay_hints: &Arc<[String]>,
         endpoints: &[TransportEndpoint],
         mut chunks: impl Iterator<Item = Vec<Vec<u8>>>,
         version: PushGossipVersion,
@@ -2587,12 +2585,14 @@ impl AppClient {
                         permanent_endpoints,
                     } = classify_trigger_publish_error(&err)
                 {
-                    follow_up.retries.push(self.prepare_trigger_retry(
+                    follow_up.push_retry(self.prepare_trigger_retry(
                         account_id_hex,
                         server_pubkey_hex,
-                        record_relay_hints.to_vec(),
+                        Arc::clone(record_relay_hints),
                         event,
-                        permanent_endpoints,
+                        TriggerRetryMode::AfterTransientFailure {
+                            permanently_failed_endpoints: permanent_endpoints,
+                        },
                         started_at,
                     ));
                 }

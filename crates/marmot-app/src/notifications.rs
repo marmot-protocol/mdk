@@ -2909,35 +2909,57 @@ pub(crate) fn select_notification_trigger_relays(
     server_inbox_relays: &[String],
 ) -> Vec<String> {
     let hints = dedup_non_empty_relays(record_relay_hints);
-    let hint_set: BTreeSet<&str> = hints.iter().map(String::as_str).collect();
-    let extra_inboxes = dedup_non_empty_relays(server_inbox_relays)
-        .into_iter()
-        .filter(|relay| !hint_set.contains(relay.as_str()))
-        .collect::<Vec<_>>();
-
-    if hints.len() + extra_inboxes.len() <= MAX_NOTIFICATION_TRIGGER_RELAYS {
-        let mut merged = hints;
-        merged.extend(extra_inboxes);
-        return merged;
+    let inboxes = dedup_non_empty_relays(server_inbox_relays);
+    if inboxes.is_empty() {
+        return hints
+            .into_iter()
+            .take(MAX_NOTIFICATION_TRIGGER_RELAYS)
+            .collect();
     }
 
-    let reserved_inboxes = extra_inboxes.len().min(MAX_NOTIFICATION_TRIGGER_RELAYS / 2);
-    let hint_budget = MAX_NOTIFICATION_TRIGGER_RELAYS.saturating_sub(reserved_inboxes);
-    let mut merged = hints.into_iter().take(hint_budget).collect::<Vec<_>>();
-    let remaining = MAX_NOTIFICATION_TRIGGER_RELAYS.saturating_sub(merged.len());
-    merged.extend(extra_inboxes.into_iter().take(remaining));
+    // Reserve slots against the full server inbox list, deduplicating against
+    // the hints prefix actually retained so an inbox relay that also appeared
+    // beyond the hint cutoff cannot be dropped when peer hints overflow.
+    let guaranteed_inboxes = &inboxes[..inboxes.len().min(MAX_NOTIFICATION_TRIGGER_RELAYS / 2)];
+    let mut keep_hints = hints.len().min(MAX_NOTIFICATION_TRIGGER_RELAYS);
+    while keep_hints > 0 {
+        let missing_guaranteed = guaranteed_inboxes
+            .iter()
+            .filter(|relay| !hints[..keep_hints].contains(relay))
+            .count();
+        if keep_hints + missing_guaranteed <= MAX_NOTIFICATION_TRIGGER_RELAYS {
+            break;
+        }
+        keep_hints -= 1;
+    }
+
+    let mut merged = hints.into_iter().take(keep_hints).collect::<Vec<_>>();
+    for relay in inboxes {
+        if merged.len() >= MAX_NOTIFICATION_TRIGGER_RELAYS {
+            break;
+        }
+        if !merged.contains(&relay) {
+            merged.push(relay);
+        }
+    }
     merged
 }
 
-fn dedup_non_empty_relays(relays: &[String]) -> Vec<String> {
+pub(crate) fn dedup_non_empty_relays_iter<'a>(
+    relays: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
     let mut seen = BTreeSet::new();
     relays
-        .iter()
-        .map(|relay| relay.trim())
+        .into_iter()
+        .map(str::trim)
         .filter(|relay| !relay.is_empty())
-        .filter(|relay| seen.insert(relay.to_owned()))
+        .filter(|relay| seen.insert((*relay).to_owned()))
         .map(str::to_owned)
         .collect()
+}
+
+fn dedup_non_empty_relays(relays: &[String]) -> Vec<String> {
+    dedup_non_empty_relays_iter(relays.iter().map(String::as_str))
 }
 
 pub(crate) fn unix_now_ms() -> i64 {

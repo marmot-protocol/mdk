@@ -1032,7 +1032,7 @@ async fn push_trigger_retry_never_retries_permanent_or_unlinked_failures() {
     let retry = client.prepare_trigger_retry(
         &alice_id,
         &server.public_key().to_hex(),
-        vec![flaky_url],
+        Arc::from([flaky_url]),
         transport_nostr_peeler::NostrTransportEvent {
             id: "11".repeat(32),
             pubkey: "22".repeat(32),
@@ -1042,7 +1042,9 @@ async fn push_trigger_retry_never_retries_permanent_or_unlinked_failures() {
             content: String::new(),
             sig: Some("33".repeat(64)),
         },
-        Vec::new(),
+        super::TriggerRetryMode::AfterTransientFailure {
+            permanently_failed_endpoints: Vec::new(),
+        },
         tokio::time::Instant::now(),
     );
     app.stop_unlinked_account_publishing(&alice_id);
@@ -1205,9 +1207,11 @@ async fn push_trigger_retry_respects_production_backoff_and_freshness_ttl() {
     let retry = client.prepare_trigger_retry(
         &alice.account_id_hex,
         &server_hex,
-        vec!["wss://hint.example".to_owned()],
+        Arc::from(["wss://hint.example".to_owned()]),
         event.clone(),
-        Vec::new(),
+        super::TriggerRetryMode::AfterTransientFailure {
+            permanently_failed_endpoints: Vec::new(),
+        },
         start,
     );
     let outcome = retry.run(tokio_util::sync::CancellationToken::new()).await;
@@ -1227,9 +1231,11 @@ async fn push_trigger_retry_respects_production_backoff_and_freshness_ttl() {
     let retry_expiring = client.prepare_trigger_retry(
         &alice.account_id_hex,
         &server_hex,
-        vec!["wss://hint.example".to_owned()],
+        Arc::from(["wss://hint.example".to_owned()]),
         event.clone(),
-        Vec::new(),
+        super::TriggerRetryMode::AfterTransientFailure {
+            permanently_failed_endpoints: Vec::new(),
+        },
         stale_start,
     );
     let outcome = retry_expiring
@@ -1325,17 +1331,49 @@ async fn push_trigger_retry_respects_production_backoff_and_freshness_ttl() {
     let retry2 = client2.prepare_trigger_retry(
         &alice2.account_id_hex,
         &server2_hex,
-        vec![
+        Arc::from([
             "wss://blocked-hint.example".to_owned(),
             "wss://hint.example".to_owned(),
-        ],
-        event,
-        Vec::new(),
+        ]),
+        event.clone(),
+        super::TriggerRetryMode::AfterTransientFailure {
+            permanently_failed_endpoints: Vec::new(),
+        },
         tokio::time::Instant::now(),
     );
     let outcome2 = retry2.run(tokio_util::sync::CancellationToken::new()).await;
     assert_eq!(outcome2, super::triggers::TriggerRetryOutcome::Succeeded);
     assert_eq!(relay2.calls.lock().unwrap().len(), 2);
+
+    // 4. Explicit cancellation witness: cancelling mid-backoff returns
+    // `Cancelled` immediately and emits zero further relay calls even after
+    // advancing virtual time well past the 60s freshness TTL.
+    relay.calls.lock().unwrap().clear();
+    let cancel_token = tokio_util::sync::CancellationToken::new();
+    let cancelled_retry = client.prepare_trigger_retry(
+        &alice.account_id_hex,
+        &server_hex,
+        Arc::from(["wss://hint.example".to_owned()]),
+        event,
+        super::TriggerRetryMode::AfterTransientFailure {
+            permanently_failed_endpoints: Vec::new(),
+        },
+        tokio::time::Instant::now(),
+    );
+    let handle = tokio::spawn(cancelled_retry.run(cancel_token.clone()));
+    tokio::time::advance(Duration::from_millis(500)).await;
+    tokio::task::yield_now().await;
+    cancel_token.cancel();
+    let cancelled_outcome = handle.await.unwrap();
+    assert_eq!(
+        cancelled_outcome,
+        super::triggers::TriggerRetryOutcome::Cancelled
+    );
+    tokio::time::advance(Duration::from_secs(120)).await;
+    assert!(
+        relay.calls.lock().unwrap().is_empty(),
+        "cancelled retry must never publish after cancellation"
+    );
 }
 
 /// Helper: create a live 2-member group (Bob founds and invites Alice, so Bob's
@@ -1505,19 +1543,23 @@ async fn push_trigger_retry_does_not_block_worker_send_and_cancels_on_shutdown()
     // 3. Shutdown cancels the sleeping retries promptly rather than waiting
     // out the 11-second production backoff schedule.
     let shutdown_started = std::time::Instant::now();
-    tokio::time::timeout(Duration::from_secs(5), runtime.shutdown_and_close())
+    tokio::time::timeout(Duration::from_secs(3), runtime.shutdown_and_close())
         .await
         .expect("runtime shutdown must cancel sleeping push-trigger retries promptly")
         .unwrap();
     assert!(
-        shutdown_started.elapsed() < Duration::from_secs(5),
+        shutdown_started.elapsed() < Duration::from_secs(3),
         "shutdown took too long: {:?}",
         shutdown_started.elapsed()
     );
+    // `sdk_client` sends 2 frames per publish attempt on `rate-limited:`.
+    // Two sends running Attempt 1 + 3 retries each would send 16 frames across
+    // 11+ seconds; shutdown must stop them well before the 3s/7s retries fire
+    // (at most initial attempts + at most one 1s retry per send = 8 frames).
     let total_attempts = attempts.load(std::sync::atomic::Ordering::SeqCst);
     assert!(
-        (2..16).contains(&total_attempts),
-        "expected initial attempts to run and retries to cancel before full exhaustion, got {total_attempts}"
+        (2..=8).contains(&total_attempts),
+        "expected initial attempts to run and retries to cancel before 3s/7s backoffs, got {total_attempts}"
     );
 
     flaky_server.abort();
