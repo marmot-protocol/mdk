@@ -10,8 +10,10 @@ Nested `AGENTS.md` files add rules for their subtree. Read the nearest one befor
 
 ## MDK and host-app ownership
 
-MDK owns shared product logic and authoritative state; White Noise Android is a
-minimal display and Android platform layer. Follow [the host-app boundary](docs/marmot-architecture/overview/app-core-boundary.md#host-app-boundary)
+MDK owns shared product logic and authoritative state; White Noise hosts are
+minimal display and platform layers. Follow the [Living Product Constitution](docs/product-constitution.md)
+for priorities, non-goals, and autonomy tiers, and
+[the host-app boundary](docs/marmot-architecture/overview/app-core-boundary.md#host-app-boundary)
 before adding behavior or bindings.
 
 ## Where to go
@@ -44,6 +46,7 @@ before adding behavior or bindings.
 | Multi-client harness / vectors | `crates/cgka-conformance-simulator/AGENTS.md` (`src/`, `tests/`, `vectors/` have their own) |
 | Container/VM convergence campaigns | `crates/convergence-campaign-runner/AGENTS.md` |
 | Bounded parser fuzzing harnesses & corpora | `fuzz/AGENTS.md` |
+| Product priorities, non-goals, autonomy tiers, and ecosystem repos | `docs/product-constitution.md` |
 | Architecture docs | `docs/AGENTS.md` and `docs/marmot-architecture/AGENTS.md` |
 | Formal model | `formal/tamarin/AGENTS.md` |
 | Formal verification method, proof coverage, and model-to-code correspondence | `.agents/skills/formal-verification/SKILL.md` |

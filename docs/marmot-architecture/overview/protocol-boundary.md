@@ -106,5 +106,6 @@ same group and exchanging messages correctly. That's the explicit goal.
 
 ## See also
 
+- Product constitution (priorities, taste, non-goals): [`../../product-constitution.md`](../../product-constitution.md)
 - Full principles doc: [`../../required-features.md`](../../required-features.md)
 - MDK/host-app ownership boundary: [`app-core-boundary.md`](./app-core-boundary.md)

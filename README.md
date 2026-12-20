@@ -102,7 +102,8 @@ and reasoned about on its own:
   adapter.
 - Nostr plays three roles — identity, app message format, and (pluggable) transport. See
   [Nostr's role](docs/marmot-architecture/overview/nostr-role.md).
-- For the full picture, start with the [target architecture](docs/marmot-architecture/overview/target-architecture.md),
+- For the full picture, start with the [product constitution](docs/product-constitution.md),
+  [target architecture](docs/marmot-architecture/overview/target-architecture.md),
   [app-core boundary](docs/marmot-architecture/overview/app-core-boundary.md), and
   [protocol boundary](docs/marmot-architecture/overview/protocol-boundary.md), all linked from the
   [architecture index](docs/marmot-architecture/index.md).

@@ -92,8 +92,9 @@ Written to be readable in 5 minutes each, shareable as a package.
   - **What it covers:** The no-torn-writes convention for multi-step operations: validate-before-mutate, full
     compensation on error paths, intent-before-side-effects, and confirmation that reflects reality (mdk#711).
 
-**Read order for a new engineer:** protocol-boundary → target-architecture → capability-negotiation → nostr-role →
-app-core-boundary → marmot-app-runtime → observability → custom-extensions.
+**Read order for a new engineer:** [product-constitution](../product-constitution.md) → protocol-boundary →
+target-architecture → capability-negotiation → nostr-role → app-core-boundary → marmot-app-runtime → observability →
+custom-extensions.
 
 ---
 
@@ -188,7 +189,11 @@ These are longer working documents. Go here when you need depth, not orientation
   - **What it covers:** Source-pinned inventory of chat-list, timeline, group, identity, and subscription projections;
     durable versus read-time state, update/recovery paths, and inputs to complete chat-screen contracts.
 
-### Principles (lives at `docs/` top level)
+### Principles & constitution (lives at `docs/` top level)
+
+- **Doc:** [`../product-constitution.md`](../product-constitution.md)
+  - **What it covers:** Living product constitution: mission, product taste, ordered strategic priorities, explicit
+    non-goals, autonomy tiers, and the ecosystem repository map.
 
 - **Doc:** [`../required-features.md`](../required-features.md)
   - **What it covers:** Full principles statement for what Marmot the protocol defines and what it doesn't. The

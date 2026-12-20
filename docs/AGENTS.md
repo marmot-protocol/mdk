@@ -10,11 +10,15 @@ Use `marmot-architecture/index.md` as the entry point. The `overview/` pages are
 The Marmot protocol specification lives in `github.com/marmot-protocol/marmot`. Use it for implementation-neutral
 Marmot protocol text. Keep repository and engine-specific notes in `marmot-architecture/` or crate docs.
 
+`product-constitution.md` is the living product constitution (priorities, non-goals, autonomy tiers, and ecosystem
+repos). Edits to it are Tier 1 and require human review.
+
 `required-features.md` is the protocol boundary principles document. Treat it as a high-level constraint, not an
 implementation checklist.
 
 ## Layout
 
+- `product-constitution.md` - living product priorities, non-goals, autonomy tiers, and ecosystem repo map.
 - `marmot-architecture/` - architecture, contracts, and diagnostics; see `marmot-architecture/AGENTS.md`.
 - `integration/` - versioned client integration guides (`<version>.md`), `README.md` index, and `TEMPLATE.md`.
 - `release/` - concise per-version release notes plus `wn-homebrew.md` (Homebrew tap checklist).

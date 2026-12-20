@@ -5,16 +5,17 @@ order and the roles agents most often need.
 
 ## Read order
 
-1. `index.md` and `overview/app-core-boundary.md` (MDK/host ownership)
-2. `overview/target-architecture.md`
-3. `overview/protocol-boundary.md`
-4. `cgka-engine-spec.md`
-5. `cgka-engine-canonicalization-contract.md`
-6. `convergence-reliability-plan.md`
-7. `distributed-convergence.md`
-8. `relay-delivery-telemetry.md`
-9. `relay-observability.md`
-10. `github.com/marmot-protocol/marmot` when the task touches the Marmot protocol specification.
+1. `../product-constitution.md` (priorities, non-goals, autonomy tiers, ecosystem repos)
+2. `index.md` and `overview/app-core-boundary.md` (MDK/host ownership)
+3. `overview/target-architecture.md`
+4. `overview/protocol-boundary.md`
+5. `cgka-engine-spec.md`
+6. `cgka-engine-canonicalization-contract.md`
+7. `convergence-reliability-plan.md`
+8. `distributed-convergence.md`
+9. `relay-delivery-telemetry.md`
+10. `relay-observability.md`
+11. `github.com/marmot-protocol/marmot` when the task touches the Marmot protocol specification.
 
 ## Document roles
 
