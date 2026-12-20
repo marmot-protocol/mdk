@@ -214,47 +214,21 @@ fn pairing_secrets_are_verified() {
         &RelaySafetyPolicy::default(),
     );
     assert!(matches!(wrong_key, Err(Nip46Error::Mismatch)));
+    let client = key.public_key();
+    let signer = remote.public_key();
     for raw in [
-        format!(
-            "nostrconnect://{}?relay=wss%3A%2F%2Frelay.example",
-            key.public_key()
-        ),
-        format!(
-            "bunker://{}?relay=wss%3A%2F%2Frelay.example&secret=a&secret=b",
-            remote.public_key()
-        ),
-        format!(
-            "bunker://{}?relay=wss%3A%2F%2Frelay.example#fragment",
-            remote.public_key()
-        ),
-        format!(
-            "bunker://{}?relay=ws%3A%2F%2Frelay.example",
-            remote.public_key()
-        ),
-        format!(
-            "bunker://{}?relay=wss%3A%2F%2F127.0.0.1",
-            remote.public_key()
-        ),
-        format!(
-            "bunker://{}?relay=wss%3A%2F%2Frelay.example&secret=%GG",
-            remote.public_key()
-        ),
-        format!(
-            "nostr://{}?relay=wss%3A%2F%2Frelay.example",
-            remote.public_key()
-        ),
+        format!("nostrconnect://{client}?relay=wss%3A%2F%2Frelay.example"),
+        format!("bunker://{signer}?relay=wss%3A%2F%2Frelay.example&secret=a&secret=b"),
+        format!("bunker://{signer}?relay=wss%3A%2F%2Frelay.example#fragment"),
+        format!("bunker://{signer}?relay=ws%3A%2F%2Frelay.example"),
+        format!("bunker://{signer}?relay=wss%3A%2F%2F127.0.0.1"),
+        format!("bunker://{signer}?relay=wss%3A%2F%2Frelay.example&secret=%GG"),
+        format!("nostr://{signer}?relay=wss%3A%2F%2Frelay.example"),
         "bunker://not-hex?relay=wss%3A%2F%2Frelay.example".into(),
+        format!("bunker://{signer}?relay=wss%3A%2F%2Frelay.nostr.band"),
+        format!("bunker://{signer}?relay=wss%3A%2F%2F169.254.169.254"),
         format!(
-            "bunker://{}?relay=wss%3A%2F%2Frelay.nostr.band",
-            remote.public_key()
-        ),
-        format!(
-            "bunker://{}?relay=wss%3A%2F%2F169.254.169.254",
-            remote.public_key()
-        ),
-        format!(
-            "nostrconnect://{}?relay=wss%3A%2F%2Frelay.example&secret=pairing&perms=sign_event%3A1%2Cnip04_decrypt",
-            key.public_key()
+            "nostrconnect://{client}?relay=wss%3A%2F%2Frelay.example&secret=pairing&perms=sign_event%3A1%2Cnip04_decrypt"
         ),
     ] {
         assert!(matches!(
@@ -366,8 +340,14 @@ async fn live_session_isolation() {
     )
     .await
     .unwrap();
-    let (entered, mut entries) =
-        mpsc::channel::<(String, String, tokio::sync::oneshot::Sender<()>)>(16);
+    type Entry = (String, String, tokio::sync::oneshot::Sender<()>);
+    async fn next_entry(entries: &mut mpsc::Receiver<Entry>) -> Entry {
+        tokio::time::timeout(Duration::from_secs(5), entries.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    let (entered, mut entries) = mpsc::channel::<Entry>(16);
     let peer_task = {
         let peer = peer.clone();
         let remote = remote.clone();
@@ -633,10 +613,7 @@ async fn live_session_isolation() {
         tokio::task::spawn_blocking(move || session.sign(unsigned))
     };
     let held = sign(a.clone(), unsigned(&user_a, "held"));
-    let (kind, request, release) = tokio::time::timeout(Duration::from_secs(5), entries.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let (kind, request, release) = next_entry(&mut entries).await;
     assert_eq!(kind, "held");
     let isolated = sign(b.clone(), unsigned(&user_b, "independent"))
         .await
@@ -658,10 +635,7 @@ async fn live_session_isolation() {
     let abandoned_event = unsigned(&user_a, "held");
     let abandoned =
         tokio::spawn(async move { abandoned_session.sign_event(abandoned_event).await });
-    let (_, abandoned_id, release) = tokio::time::timeout(Duration::from_secs(5), entries.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, abandoned_id, release) = next_entry(&mut entries).await;
     abandoned.abort();
     assert!(abandoned.await.unwrap_err().is_cancelled());
     assert_eq!(
@@ -671,10 +645,7 @@ async fn live_session_isolation() {
     release.send(()).unwrap();
     a.ping_async().await.unwrap();
     let approval = sign(a.clone(), unsigned(&user_a, "approval"));
-    let (_, auth_request, release) = tokio::time::timeout(Duration::from_secs(5), entries.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, auth_request, release) = next_entry(&mut entries).await;
     // Synchronize on the real actor publishing the challenge, not a timing sleep.
     tokio::time::timeout(Duration::from_secs(3), async {
         while a.status().auth_url.is_none() {
@@ -698,10 +669,7 @@ async fn live_session_isolation() {
     );
     assert_eq!(a.status().last_error, Some(Nip46Error::Mismatch));
     let pending = sign(a.clone(), unsigned(&user_a, "disconnect"));
-    let (_, _, release) = tokio::time::timeout(Duration::from_secs(5), entries.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, _, release) = next_entry(&mut entries).await;
     let generation = a.status().generation;
     a.disconnect();
     assert_eq!(pending.await.unwrap(), Err(Nip46Error::Disconnected));

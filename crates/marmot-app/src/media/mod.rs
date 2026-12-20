@@ -144,7 +144,7 @@ impl MediaDownloadBenchmarkTransport {
             source_epoch: 0,
             source_epoch_identity: None,
         };
-        fetch_encrypted_media_blob_classified_with_policy(
+        fetch_encrypted_media_blob(
             &reference,
             &[],
             &[],
@@ -355,11 +355,6 @@ pub(crate) async fn download_profile_image_with_test_loopback(
     blossom::fetch_profile_image_with_loopback(&url, max_bytes).await
 }
 
-#[cfg(test)]
-pub(crate) fn normalize_profile_image_max_bytes_for_test(max_bytes: u64) -> Result<u64, AppError> {
-    normalize_profile_image_max_bytes(max_bytes)
-}
-
 /// Stable category of an encrypted-media attachment rejection.
 ///
 /// Hosts branch on this instead of parsing error strings. The categories are
@@ -564,7 +559,6 @@ impl MediaAttachmentReference {
             .map_err(MediaAttachmentRejection::malformed_from)?;
         validate_sha256_hex(&self.plaintext_sha256, "media plaintext_sha256")
             .map_err(MediaAttachmentRejection::malformed_from)?;
-        let expected_ciphertext_sha256 = self.ciphertext_sha256.to_ascii_lowercase();
         let nonce = hex::decode(&self.nonce_hex)
             .map_err(|_| MediaAttachmentRejection::malformed("media nonce must be hex"))?;
         if nonce.len() != 12 {
@@ -593,30 +587,15 @@ impl MediaAttachmentReference {
                             "Blossom locator URL must include the encrypted blob hash",
                         )
                     })?;
-                if locator_hash != expected_ciphertext_sha256 {
+                if !locator_hash.eq_ignore_ascii_case(&self.ciphertext_sha256) {
                     return Err(MediaAttachmentRejection::malformed(
                         "Blossom locator hash does not match media reference",
                     ));
                 }
             }
         }
-        match version {
-            EncryptedMediaVersion::V1 if self.file_name.trim().is_empty() => {
-                return Err(MediaAttachmentRejection::malformed(
-                    "media file name cannot be empty",
-                ));
-            }
-            EncryptedMediaVersion::V2
-                if self.file_name.is_empty()
-                    || self.file_name.len() > 255
-                    || self.file_name.contains('\0') =>
-            {
-                return Err(MediaAttachmentRejection::malformed(
-                    "media file name must be 1..255 UTF-8 bytes and contain no NUL",
-                ));
-            }
-            _ => {}
-        }
+        validate_file_name(&self.file_name, version)
+            .map_err(MediaAttachmentRejection::malformed_from)?;
         match version {
             EncryptedMediaVersion::V1 => {
                 canonical_media_type_v1(&self.media_type)
@@ -868,6 +847,45 @@ pub(crate) fn sanitize_attachment_plaintext_in_place(
     }
 }
 
+impl outgoing::OutgoingDescriptor {
+    fn into_reference(
+        self,
+        policy: MediaOperationPolicy<'_>,
+        source_epoch: u64,
+        nonce: [u8; 12],
+        plaintext_hash: [u8; 32],
+        ciphertext_sha256: String,
+        url: String,
+    ) -> Result<MediaAttachmentReference, AppError> {
+        let reference = MediaAttachmentReference {
+            locators: vec![MediaLocator {
+                kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
+                value: url,
+            }],
+            ciphertext_sha256,
+            plaintext_sha256: hex::encode(plaintext_hash),
+            nonce_hex: hex::encode(nonce),
+            file_name: self.file_name,
+            media_type: self.media_type,
+            version: policy.version.as_str().to_owned(),
+            source_epoch,
+            source_epoch_identity: None,
+            dim: self.dim,
+            thumbhash: self.thumbhash,
+        };
+        // The reference we just built carries a single `blossom-v1` locator. Validate
+        // it against the group's ACTUAL `allowed_locator_kinds` so an upload to a
+        // group whose policy does not allow `blossom-v1` fails here rather than
+        // emitting a reference its own receivers would reject.
+        reference.validate_outbound(
+            policy.version,
+            policy.allowed_locator_kinds,
+            policy.allow_loopback_http,
+        )?;
+        Ok(reference)
+    }
+}
+
 async fn upload_encrypted_media_attachment(
     mut request: MediaUploadAttachmentRequest,
     source_epoch: u64,
@@ -884,27 +902,29 @@ async fn upload_encrypted_media_attachment(
     validate_media_plaintext_len(request.plaintext.len() as u64)?;
     sanitize_attachment_plaintext_in_place(&mut request.plaintext)?;
     validate_media_plaintext_len(request.plaintext.len() as u64)?;
-    let file_name = match policy.version {
-        EncryptedMediaVersion::V1 => request.file_name.trim().to_owned(),
-        EncryptedMediaVersion::V2 => request.file_name,
-    };
-    validate_outbound_file_name(&file_name, policy.version)?;
-    let media_type = match policy.version {
-        EncryptedMediaVersion::V1 => canonical_media_type_v1(&request.media_type)?,
-        EncryptedMediaVersion::V2 => canonical_media_type_v2(&request.media_type)?,
-    };
+    let descriptor = outgoing::OutgoingDescriptor::new(
+        request.file_name,
+        &request.media_type,
+        request.dim,
+        request.thumbhash,
+        policy.version,
+    )?;
     let plaintext_hash: [u8; 32] = Sha256::digest(&request.plaintext).into();
-    let plaintext_sha256 = hex::encode(plaintext_hash);
     let mut nonce = [0_u8; 12];
     OsRng.fill_bytes(&mut nonce);
     let file_key = derive_media_file_key(
         media_secret,
         policy.version,
         &plaintext_hash,
-        &media_type,
-        &file_name,
+        &descriptor.media_type,
+        &descriptor.file_name,
     )?;
-    let aad = media_aad(policy.version, &plaintext_hash, &media_type, &file_name);
+    let aad = media_aad(
+        policy.version,
+        &plaintext_hash,
+        &descriptor.media_type,
+        &descriptor.file_name,
+    );
     let cipher = ChaCha20Poly1305::new_from_slice(&file_key)
         .map_err(|_| AppError::InvalidEncryptedMedia("invalid media key length".into()))?;
     let mut encrypted = request.plaintext;
@@ -920,30 +940,13 @@ async fn upload_encrypted_media_attachment(
         transport,
     )
     .await?;
-    let reference = MediaAttachmentReference {
-        locators: vec![MediaLocator {
-            kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
-            value: url,
-        }],
-        ciphertext_sha256,
-        plaintext_sha256,
-        nonce_hex: hex::encode(nonce),
-        file_name,
-        media_type,
-        version: policy.version.as_str().to_owned(),
+    let reference = descriptor.into_reference(
+        policy,
         source_epoch,
-        source_epoch_identity: None,
-        dim: request.dim,
-        thumbhash: request.thumbhash,
-    };
-    // The reference we just built carries a single `blossom-v1` locator. Validate
-    // it against the group's ACTUAL `allowed_locator_kinds` so an upload to a
-    // group whose policy does not allow `blossom-v1` fails here rather than
-    // emitting a reference its own receivers would reject.
-    reference.validate_outbound(
-        policy.version,
-        policy.allowed_locator_kinds,
-        policy.allow_loopback_http,
+        nonce,
+        plaintext_hash,
+        ciphertext_sha256,
+        url,
     )?;
     Ok(MediaUploadAttachmentResult {
         encrypted_size_bytes,
@@ -1200,7 +1203,7 @@ pub(crate) async fn download_encrypted_media_classified_with_policy(
         .map_err(|e| AttachmentDownloadFailure::Stop(e.into()))?;
     let version = EncryptedMediaVersion::parse(&reference.version)
         .map_err(AttachmentDownloadFailure::Stop)?;
-    let encrypted = fetch_encrypted_media_blob_classified_with_policy(
+    let encrypted = fetch_encrypted_media_blob(
         &reference,
         trusted_endpoints,
         fallback_endpoints,
@@ -1228,60 +1231,40 @@ pub(crate) async fn download_encrypted_media_classified_with_policy(
         resume.phase(3).await?;
     }
     let decrypt_started = Instant::now();
-    let cipher = ChaCha20Poly1305::new_from_slice(file_key.as_slice()).map_err(|_| {
-        record_media_download_phase(
-            telemetry,
-            AppPerformanceOperation::MediaDownloadDecrypt,
-            decrypt_started,
-            false,
-        );
-        AttachmentDownloadFailure::Stop(AppError::MediaDownloadFailed(
-            "invalid media key length".into(),
-        ))
-    })?;
     let mut plaintext = encrypted;
-    if cipher
-        .decrypt_in_place(Nonce::from_slice(&nonce), &aad, &mut plaintext)
-        .is_err()
-    {
-        record_media_download_phase(
-            telemetry,
-            AppPerformanceOperation::MediaDownloadDecrypt,
-            decrypt_started,
-            false,
-        );
-        return Err(AttachmentDownloadFailure::Stop(
-            AppError::MediaDownloadFailed("media decryption failed".into()),
-        ));
-    }
+    let decrypted = ChaCha20Poly1305::new_from_slice(file_key.as_slice())
+        .map_err(|_| "invalid media key length")
+        .and_then(|cipher| {
+            cipher
+                .decrypt_in_place(Nonce::from_slice(&nonce), &aad, &mut plaintext)
+                .map_err(|_| "media decryption failed")
+        });
     record_media_download_phase(
         telemetry,
         AppPerformanceOperation::MediaDownloadDecrypt,
         decrypt_started,
-        true,
+        decrypted.is_ok(),
     );
+    decrypted.map_err(|detail| {
+        AttachmentDownloadFailure::Stop(AppError::MediaDownloadFailed(detail.into()))
+    })?;
     if let Some(resume) = &transport.resume {
         resume.phase(4).await?;
     }
     let plaintext_verify_started = Instant::now();
     let actual_plaintext_hash: [u8; 32] = Sha256::digest(&plaintext).into();
-    if actual_plaintext_hash != plaintext_hash {
-        record_media_download_phase(
-            telemetry,
-            AppPerformanceOperation::MediaDownloadPlaintextVerify,
-            plaintext_verify_started,
-            false,
-        );
-        return Err(AttachmentDownloadFailure::Stop(
-            AppError::MediaDownloadFailed("media plaintext hash does not match reference".into()),
-        ));
-    }
+    let verified = actual_plaintext_hash == plaintext_hash;
     record_media_download_phase(
         telemetry,
         AppPerformanceOperation::MediaDownloadPlaintextVerify,
         plaintext_verify_started,
-        true,
+        verified,
     );
+    if !verified {
+        return Err(AttachmentDownloadFailure::Stop(
+            AppError::MediaDownloadFailed("media plaintext hash does not match reference".into()),
+        ));
+    }
     // Wipe verified plaintext if the receipt await fails or its task is cancelled.
     // On success, ownership moves into the publication result below.
     let mut plaintext = zeroize::Zeroizing::new(plaintext);
@@ -1302,40 +1285,6 @@ fn encrypted_media_hash_matches(encrypted: &[u8], expected_hash: &str) -> bool {
     hex::encode(Sha256::digest(encrypted)).eq_ignore_ascii_case(expected_hash)
 }
 
-#[cfg(test)]
-async fn fetch_encrypted_media_blob(
-    reference: &MediaAttachmentReference,
-    fallback_endpoints: &[crate::AppBlobEndpoint],
-    allowed_locator_kinds: &[String],
-    allow_loopback_blob_endpoints: bool,
-) -> Result<Vec<u8>, AppError> {
-    let transport = BlossomHttpTransport::new(allow_loopback_blob_endpoints);
-    fetch_encrypted_media_blob_with_transport(
-        reference,
-        fallback_endpoints,
-        allowed_locator_kinds,
-        &transport,
-    )
-    .await
-}
-
-#[cfg(test)]
-async fn fetch_encrypted_media_blob_with_transport(
-    reference: &MediaAttachmentReference,
-    fallback_endpoints: &[crate::AppBlobEndpoint],
-    allowed_locator_kinds: &[String],
-    transport: &BlossomHttpTransport,
-) -> Result<Vec<u8>, AppError> {
-    fetch_encrypted_media_blob_with_observer(
-        reference,
-        fallback_endpoints,
-        allowed_locator_kinds,
-        transport,
-        None,
-    )
-    .await
-}
-
 /// Try ordered locators under one deadline and record aggregate phase totals.
 #[cfg(test)]
 async fn fetch_encrypted_media_blob_with_observer(
@@ -1345,26 +1294,7 @@ async fn fetch_encrypted_media_blob_with_observer(
     transport: &BlossomHttpTransport,
     telemetry: Option<&PerformanceRecorder>,
 ) -> Result<Vec<u8>, AppError> {
-    fetch_encrypted_media_blob_classified(
-        reference,
-        fallback_endpoints,
-        allowed_locator_kinds,
-        transport,
-        telemetry,
-    )
-    .await
-    .map_err(AttachmentDownloadFailure::into_error)
-}
-
-#[cfg(test)]
-async fn fetch_encrypted_media_blob_classified(
-    reference: &MediaAttachmentReference,
-    fallback_endpoints: &[crate::AppBlobEndpoint],
-    allowed_locator_kinds: &[String],
-    transport: &BlossomHttpTransport,
-    telemetry: Option<&PerformanceRecorder>,
-) -> Result<Vec<u8>, AttachmentDownloadFailure> {
-    fetch_encrypted_media_blob_classified_with_policy(
+    fetch_encrypted_media_blob(
         reference,
         &[],
         fallback_endpoints,
@@ -1374,9 +1304,10 @@ async fn fetch_encrypted_media_blob_classified(
         telemetry,
     )
     .await
+    .map_err(AttachmentDownloadFailure::into_error)
 }
 
-async fn fetch_encrypted_media_blob_classified_with_policy(
+async fn fetch_encrypted_media_blob(
     reference: &MediaAttachmentReference,
     trusted_endpoints: &[crate::AppBlobEndpoint],
     fallback_endpoints: &[crate::AppBlobEndpoint],
@@ -1395,12 +1326,6 @@ async fn fetch_encrypted_media_blob_classified_with_policy(
             AppError::MediaUnfetchable("media reference has no supported locators".into()).into(),
         );
     }
-    let mut candidates = encrypted_media_fetch_candidates_with_policy(
-        reference,
-        trusted_endpoints,
-        fallback_endpoints,
-        allow_untrusted_locators,
-    );
     // Host safety is client destination policy, judged before any dial: a
     // loopback-HTTP candidate is valid component state but unusable in a
     // production build, and a private/link-local/special-use literal host is
@@ -1408,11 +1333,21 @@ async fn fetch_encrypted_media_blob_classified_with_policy(
     // candidate may come from a remote-admin policy endpoint or a
     // sender-chosen locator, so the gate applies to both. What survives is
     // fetchable under policy; anything that then fails is a download failure.
-    candidates.retain(|candidate| {
-        url::Url::parse(candidate).is_ok_and(|url| {
-            validate_blossom_fetch_url(&url, transport.allow_loopback_http).is_ok()
-        })
-    });
+    let safe_candidates = |allow_untrusted| {
+        let mut candidates = encrypted_media_fetch_candidates_with_policy(
+            reference,
+            trusted_endpoints,
+            fallback_endpoints,
+            allow_untrusted,
+        );
+        candidates.retain(|candidate| {
+            url::Url::parse(candidate).is_ok_and(|url| {
+                validate_blossom_fetch_url(&url, transport.allow_loopback_http).is_ok()
+            })
+        });
+        candidates
+    };
+    let candidates = safe_candidates(allow_untrusted_locators);
     if candidates.is_empty() {
         return Err(
             AppError::MediaUnfetchable("media reference has no supported locators".into()).into(),
@@ -1422,46 +1357,23 @@ async fn fetch_encrypted_media_blob_classified_with_policy(
     let mut retryable_failure = false;
     let mut size_failure = None;
     let mut terminal_failure = false;
-    let expected_hash = reference.ciphertext_sha256.to_ascii_lowercase();
+    let expected_hash = &reference.ciphertext_sha256;
     let candidate_count = candidates.len();
     let download_deadline = tokio::time::Instant::now() + transport.transfer_timeout();
     for (index, candidate) in candidates.into_iter().enumerate() {
         let candidate_started = Instant::now();
-        match blossom_content_hash_from_url(&candidate) {
-            Some(hash) if hash == expected_hash => {}
-            Some(_) => {
-                // A URL that commits to a different blob cannot serve this
-                // reference: the locator is unusable, so this candidate is
-                // unfetchable rather than a failed download.
-                record_candidate_failure(
-                    &mut last_error,
-                    AppError::MediaUnfetchable(
-                        "Blossom locator hash does not match media reference".into(),
-                    ),
-                );
-                record_locator_failover_if_needed(
-                    telemetry,
-                    candidate_started,
-                    index,
-                    candidate_count,
-                );
-                continue;
-            }
-            None => {
-                record_candidate_failure(
-                    &mut last_error,
-                    AppError::MediaUnfetchable(
-                        "Blossom locator URL did not include encrypted blob hash".into(),
-                    ),
-                );
-                record_locator_failover_if_needed(
-                    telemetry,
-                    candidate_started,
-                    index,
-                    candidate_count,
-                );
-                continue;
-            }
+        // A URL that commits to a different blob cannot serve this
+        // reference: the locator is unusable, so this candidate is
+        // unfetchable rather than a failed download.
+        let mismatch = match blossom_content_hash_from_url(&candidate) {
+            Some(hash) if hash.eq_ignore_ascii_case(expected_hash) => None,
+            Some(_) => Some("Blossom locator hash does not match media reference"),
+            None => Some("Blossom locator URL did not include encrypted blob hash"),
+        };
+        if let Some(reason) = mismatch {
+            record_candidate_failure(&mut last_error, AppError::MediaUnfetchable(reason.into()));
+            record_locator_failover_if_needed(telemetry, candidate_started, index, candidate_count);
+            continue;
         }
         if download_deadline
             .saturating_duration_since(tokio::time::Instant::now())
@@ -1497,7 +1409,7 @@ async fn fetch_encrypted_media_blob_classified_with_policy(
                     resume.phase(2).await?;
                 }
                 let verify_started = Instant::now();
-                let matches = encrypted_media_hash_matches(&bytes, &expected_hash);
+                let matches = encrypted_media_hash_matches(&bytes, expected_hash);
                 record_media_download_phase(
                     telemetry,
                     AppPerformanceOperation::MediaDownloadCiphertextVerify,
@@ -1547,21 +1459,8 @@ async fn fetch_encrypted_media_blob_classified_with_policy(
     let error =
         last_error.unwrap_or_else(|| AppError::MediaDownloadFailed("download failed".into()));
     if terminal_failure && !retryable_failure {
-        if !allow_untrusted_locators {
-            let mut all_candidates = encrypted_media_fetch_candidates_with_policy(
-                reference,
-                trusted_endpoints,
-                fallback_endpoints,
-                true,
-            );
-            all_candidates.retain(|candidate| {
-                url::Url::parse(candidate).is_ok_and(|url| {
-                    validate_blossom_fetch_url(&url, transport.allow_loopback_http).is_ok()
-                })
-            });
-            if all_candidates.len() > candidate_count {
-                return Err(AttachmentDownloadFailure::UntrustedHost(error));
-            }
+        if !allow_untrusted_locators && safe_candidates(true).len() > candidate_count {
+            return Err(AttachmentDownloadFailure::UntrustedHost(error));
         }
         Err(AttachmentDownloadFailure::Stop(error))
     } else if let Some(limit) = size_failure.filter(|_| !terminal_failure && !retryable_failure) {
@@ -1658,14 +1557,6 @@ fn record_locator_failover_if_needed(
     }
 }
 
-#[cfg(test)]
-fn encrypted_media_fetch_candidates(
-    reference: &MediaAttachmentReference,
-    fallback_endpoints: &[crate::AppBlobEndpoint],
-) -> Vec<String> {
-    encrypted_media_fetch_candidates_with_policy(reference, &[], fallback_endpoints, true)
-}
-
 /// Ordered candidate blob URLs under the unified automatic fetch host policy
 /// (mdk#4225, Decision 1A):
 /// - Deployment-trusted media endpoints (`trusted_endpoints`) are always tried first by hash.
@@ -1680,18 +1571,18 @@ pub(crate) fn encrypted_media_fetch_candidates_with_policy(
     fallback_endpoints: &[crate::AppBlobEndpoint],
     allow_untrusted_locators: bool,
 ) -> Vec<String> {
+    let fallback = if allow_untrusted_locators {
+        fallback_endpoints
+    } else {
+        &[]
+    };
     let mut candidates = trusted_endpoints
         .iter()
+        .chain(fallback)
         .filter(|endpoint| endpoint.locator_kind == BLOSSOM_LOCATOR_KIND_V1)
         .map(|endpoint| blossom_blob_url(&endpoint.base_url, &reference.ciphertext_sha256))
         .collect::<Vec<_>>();
     if allow_untrusted_locators {
-        candidates.extend(
-            fallback_endpoints
-                .iter()
-                .filter(|endpoint| endpoint.locator_kind == BLOSSOM_LOCATOR_KIND_V1)
-                .map(|endpoint| blossom_blob_url(&endpoint.base_url, &reference.ciphertext_sha256)),
-        );
         candidates.extend(
             reference
                 .locators
@@ -1770,64 +1661,49 @@ pub fn parse_media_attachment(
     // plaintext_sha256 feed file_key derivation and the AEAD AAD, so a first-wins
     // vs last-wins decoder would derive different keys for the same tag. Reject a
     // duplicate rather than overwriting (spec/features/encrypted-media.md).
-    let set_once = |slot: &mut Option<String>,
-                    value: &str,
-                    label: &str|
-     -> Result<(), MediaAttachmentRejection> {
+    for field in tag.iter().skip(1) {
+        let mut parts = field.splitn(2, ' ');
+        let key = parts.next().unwrap();
+        let mut value = || {
+            parts.next().ok_or_else(|| {
+                MediaAttachmentRejection::structure(format!(
+                    "media field {key} is missing its value"
+                ))
+            })
+        };
+        let slot = match key {
+            "blurhash" => {
+                return Err(MediaAttachmentRejection::malformed(
+                    "encrypted media uses thumbhash, not blurhash",
+                ));
+            }
+            "locator" => {
+                let (kind, value) = value()?.split_once(' ').ok_or_else(|| {
+                    MediaAttachmentRejection::structure("media locator must include kind and value")
+                })?;
+                locators.push(MediaLocator {
+                    kind: kind.to_owned(),
+                    value: value.to_owned(),
+                });
+                continue;
+            }
+            "ciphertext_sha256" => &mut ciphertext_sha256,
+            "plaintext_sha256" => &mut plaintext_sha256,
+            "nonce" => &mut nonce_hex,
+            "m" => &mut media_type,
+            "filename" => &mut file_name,
+            "dim" => &mut dim,
+            "thumbhash" => &mut thumbhash,
+            // The version was judged in the pre-pass above.
+            _ => continue,
+        };
+        let value = value()?;
         if slot.is_some() {
             return Err(MediaAttachmentRejection::duplicate(format!(
-                "media tag must contain exactly one {label}"
+                "media tag must contain exactly one {key}"
             )));
         }
         *slot = Some(value.to_owned());
-        Ok(())
-    };
-    for field in tag.iter().skip(1) {
-        if field == "blurhash" || field.starts_with("blurhash ") {
-            return Err(MediaAttachmentRejection::malformed(
-                "encrypted media uses thumbhash, not blurhash",
-            ));
-        }
-        if let Some(rest) = field.strip_prefix("locator ") {
-            let (kind, value) = rest.split_once(' ').ok_or_else(|| {
-                MediaAttachmentRejection::structure("media locator must include kind and value")
-            })?;
-            locators.push(MediaLocator {
-                kind: kind.to_owned(),
-                value: value.to_owned(),
-            });
-            continue;
-        }
-        let Some((key, value)) = field.split_once(' ') else {
-            if matches!(
-                field.as_str(),
-                "locator"
-                    | "ciphertext_sha256"
-                    | "plaintext_sha256"
-                    | "nonce"
-                    | "m"
-                    | "filename"
-                    | "dim"
-                    | "thumbhash"
-            ) {
-                return Err(MediaAttachmentRejection::structure(format!(
-                    "media field {field} is missing its value"
-                )));
-            }
-            continue;
-        };
-        match key {
-            // Judged in the version pre-pass above.
-            "v" => {}
-            "ciphertext_sha256" => set_once(&mut ciphertext_sha256, value, "ciphertext_sha256")?,
-            "plaintext_sha256" => set_once(&mut plaintext_sha256, value, "plaintext_sha256")?,
-            "nonce" => set_once(&mut nonce_hex, value, "nonce")?,
-            "m" => set_once(&mut media_type, value, "m")?,
-            "filename" => set_once(&mut file_name, value, "filename")?,
-            "dim" => set_once(&mut dim, value, "dim")?,
-            "thumbhash" => set_once(&mut thumbhash, value, "thumbhash")?,
-            _ => {}
-        }
     }
     let required = |name: &'static str, value: Option<String>| {
         value
@@ -2003,26 +1879,19 @@ fn locator_kind_allowed(kind: &str, allowed_locator_kinds: &[String]) -> bool {
     }
 }
 
-fn validate_outbound_file_name(
-    file_name: &str,
-    version: EncryptedMediaVersion,
-) -> Result<(), AppError> {
-    let valid = match version {
-        EncryptedMediaVersion::V1 => !file_name.trim().is_empty(),
-        EncryptedMediaVersion::V2 => {
-            !file_name.is_empty() && file_name.len() <= 255 && !file_name.contains('\0')
+fn validate_file_name(file_name: &str, version: EncryptedMediaVersion) -> Result<(), AppError> {
+    let detail = match version {
+        EncryptedMediaVersion::V1 if file_name.trim().is_empty() => {
+            "media file name cannot be empty"
         }
+        EncryptedMediaVersion::V2
+            if file_name.is_empty() || file_name.len() > 255 || file_name.contains('\0') =>
+        {
+            "media file name must be 1..255 UTF-8 bytes and contain no NUL"
+        }
+        _ => return Ok(()),
     };
-    if valid {
-        Ok(())
-    } else {
-        Err(AppError::InvalidEncryptedMedia(match version {
-            EncryptedMediaVersion::V1 => "media file name cannot be empty".into(),
-            EncryptedMediaVersion::V2 => {
-                "media file name must be 1..255 UTF-8 bytes and contain no NUL".into()
-            }
-        }))
-    }
+    Err(AppError::InvalidEncryptedMedia(detail.into()))
 }
 
 #[cfg(test)]

@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use marmot_account::AccountHome;
+use marmot_account::{AccountHome, AccountSummary};
+use nostr_directory::DirectoryCache;
 use tokio::time::timeout;
 
 use crate::{AccountRelayListStatus, MarmotApp};
@@ -18,12 +19,64 @@ use nostr_directory::{
     UserSearchSubscription, UserSearchUpdate,
 };
 
-/// Wall-clock seconds for fixture timestamps.
+fn searcher(relay: impl Into<String>) -> (tempfile::TempDir, AccountSummary, MarmotApp) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let account = home.create_account("alice").unwrap();
+    let app = MarmotApp::with_relay(dir.path(), relay);
+    (dir, account, app)
+}
+
+fn with_seed(seed: &str) -> (tempfile::TempDir, AccountSummary, MarmotApp) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let account = home.create_account("alice").unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.invalid",
+        crate::MarmotAppConfig::white_noise()
+            .with_directory_search_fallback_seeds(vec![seed.to_owned()])
+            .with_open_ranking_provider(None, Vec::new()),
+    );
+    (dir, account, app)
+}
+
+fn remember_follow(cache: &DirectoryCache, account: &AccountSummary, followed: &str) {
+    cache
+        .put(&UserDirectoryRecord {
+            follows: vec![followed.to_owned()],
+            ..record_named(&account.account_id_hex, "alice")
+        })
+        .unwrap();
+}
+
+fn graph_follow(cache: &DirectoryCache, author: &str, follows: &[String]) {
+    cache
+        .remember_search_graph_follows_for_test(author, &npub_for_account_id_lossy(author), follows)
+        .unwrap();
+}
+
+fn cache_match(cache: &DirectoryCache, id: &str, now: i64) {
+    cache
+        .put_search_graph_record_for_test(
+            &DirectorySearchGraphRecord {
+                account_id_hex: id.to_owned(),
+                npub: npub_for_account_id_lossy(id),
+                profile: Some(UserProfileMetadata {
+                    name: Some("needle".to_owned()),
+                    ..UserProfileMetadata::default()
+                }),
+                follows: None,
+                metadata_updated_at: Some(now as u64),
+                metadata_expires_at: Some((now + SEARCH_GRAPH_PROFILE_TTL_SECONDS) as u64),
+            },
+            now,
+        )
+        .unwrap();
+}
+
 fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+    crate::unix_now_seconds() as i64
 }
 
 /// A cached directory record for `account_id_hex` whose profile name is
@@ -62,6 +115,76 @@ async fn drain(mut subscription: UserSearchSubscription) -> Vec<UserSearchUpdate
         updates.push(update);
     }
     updates
+}
+
+fn search(
+    app: &MarmotApp,
+    account: &AccountSummary,
+    query: &str,
+    radii: (u8, u8),
+) -> impl Future<Output = Vec<UserSearchUpdate>> {
+    crate::client::boxed(|| async move {
+        let subscription = app
+            .directory()
+            .search_users(params(&account.account_id_hex, query, radii))
+            .await
+            .unwrap();
+        drain(subscription).await
+    })
+}
+
+fn publish_on_write_relay(
+    author_relay: String,
+    searcher_relay: &str,
+    name: &str,
+) -> impl Future<
+    Output = (
+        tempfile::TempDir,
+        MarmotApp,
+        crate::MarmotAppRuntime,
+        AccountSummary,
+    ),
+> {
+    crate::client::boxed(|| async move {
+        let author_endpoint = cgka_traits::TransportEndpoint(author_relay.clone());
+        let searcher_endpoint = cgka_traits::TransportEndpoint(searcher_relay.to_owned());
+        let stranger_dir = tempfile::tempdir().unwrap();
+        let stranger_app = MarmotApp::with_relay(stranger_dir.path(), author_relay);
+        let stranger_runtime = stranger_app.runtime();
+        let stranger = stranger_runtime
+            .create_identity(crate::AccountSetupRequest {
+                default_relays: vec![author_endpoint.clone()],
+                bootstrap_relays: vec![author_endpoint.clone(), searcher_endpoint.clone()],
+                publish_missing_relay_lists: true,
+                ..crate::AccountSetupRequest::default()
+            })
+            .await
+            .expect("create the stranger's identity")
+            .account;
+        wait_for_network_ready(&stranger_runtime, &stranger.account_id_hex).await;
+        stranger_app
+            .publish_account_relay_lists(
+                &stranger.account_id_hex,
+                crate::AccountRelayListBootstrap::new(
+                    vec![author_endpoint.clone()],
+                    vec![author_endpoint.clone(), searcher_endpoint],
+                ),
+            )
+            .await
+            .expect("make the stranger's write relay discoverable");
+        stranger_app
+            .publish_user_profile(
+                &stranger.account_id_hex,
+                UserProfileMetadata {
+                    name: Some(name.to_owned()),
+                    ..UserProfileMetadata::default()
+                },
+                crate::AccountRelayListBootstrap::new(vec![author_endpoint], Vec::new()),
+            )
+            .await
+            .expect("publish the stranger's profile");
+        (stranger_dir, stranger_app, stranger_runtime, stranger)
+    })
 }
 
 async fn wait_for_network_ready(runtime: &crate::MarmotAppRuntime, account_ref: &str) {
@@ -206,21 +329,13 @@ async fn rejects_an_inverted_radius_window() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_query_completes_without_matching_everybody() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let (_dir, account, app) = searcher("wss://relay.example");
     let cache = app.directory_cache_for_account(&account).unwrap();
     cache
         .put(&record_named(&account.account_id_hex, "alice"))
         .unwrap();
 
-    let subscription = app
-        .directory()
-        .search_users(params(&account.account_id_hex, "   ", (0, 0)))
-        .await
-        .unwrap();
-    let updates = drain(subscription).await;
+    let updates = search(&app, &account, "   ", (0, 0)).await;
 
     // A blank query is a `contains` match against every record, so it must
     // short-circuit to completion rather than stream the whole directory.
@@ -262,10 +377,7 @@ fn open_ranking_without_profile_relays_is_disabled_when_set_through_the_field() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn streams_a_cached_radius_zero_match_through_the_full_update_sequence() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let (_dir, account, app) = searcher("wss://relay.example");
     assert!(
         app.deployment().open_ranking.is_none(),
         "dev/test convenience constructors must never call a live provider"
@@ -277,12 +389,7 @@ async fn streams_a_cached_radius_zero_match_through_the_full_update_sequence() {
 
     // Radius 0..0 resolves the searcher from cache and expands no frontier,
     // so the whole search completes without contacting a relay.
-    let subscription = app
-        .directory()
-        .search_users(params(&account.account_id_hex, "needle", (0, 0)))
-        .await
-        .unwrap();
-    let updates = drain(subscription).await;
+    let updates = search(&app, &account, "needle", (0, 0)).await;
 
     assert_eq!(
         updates
@@ -318,46 +425,18 @@ async fn streams_a_cached_radius_zero_match_through_the_full_update_sequence() {
 /// result here can only have come from the cache.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_search_matches_a_stranger_cached_in_the_un_promoted_tier() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
     let stranger = format!("{:064x}", 77);
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.invalid");
+    let (_dir, account, app) = searcher("wss://relay.invalid");
     let cache = app.directory_cache_for_account(&account).unwrap();
     let now = unix_now();
 
     // The searcher's own follow list is promoted (it is the local account's
     // own contact list, not a stranger's), so radius 1 expands offline.
     // What is deliberately *not* promoted is the stranger's profile.
-    cache
-        .put(&UserDirectoryRecord {
-            follows: vec![stranger.clone()],
-            ..record_named(&account.account_id_hex, "alice")
-        })
-        .unwrap();
-    cache
-        .put_search_graph_record_for_test(
-            &DirectorySearchGraphRecord {
-                account_id_hex: stranger.clone(),
-                npub: npub_for_account_id_lossy(&stranger),
-                profile: Some(UserProfileMetadata {
-                    name: Some("needle".to_owned()),
-                    ..UserProfileMetadata::default()
-                }),
-                follows: None,
-                metadata_updated_at: Some(now as u64),
-                metadata_expires_at: Some((now + SEARCH_GRAPH_PROFILE_TTL_SECONDS) as u64),
-            },
-            now,
-        )
-        .unwrap();
+    remember_follow(&cache, &account, &stranger);
+    cache_match(&cache, &stranger, now);
 
-    let subscription = app
-        .directory()
-        .search_users(params(&account.account_id_hex, "needle", (1, 1)))
-        .await
-        .unwrap();
-    let updates = drain(subscription).await;
+    let updates = search(&app, &account, "needle", (1, 1)).await;
 
     let matched = updates
         .iter()
@@ -414,24 +493,11 @@ async fn a_profile_resolved_from_a_relay_is_cached_without_promoting_the_strange
         .await
         .expect("publish the stranger's hostile profile");
 
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(dir.path(), relay_url);
+    let (_dir, account, app) = searcher(relay_url);
     let cache = app.directory_cache_for_account(&account).unwrap();
-    cache
-        .put(&UserDirectoryRecord {
-            follows: vec![stranger.account_id_hex.clone()],
-            ..record_named(&account.account_id_hex, "alice")
-        })
-        .unwrap();
+    remember_follow(&cache, &account, &stranger.account_id_hex);
 
-    let subscription = app
-        .directory()
-        .search_users(params(&account.account_id_hex, "needle", (1, 1)))
-        .await
-        .unwrap();
-    let updates = drain(subscription).await;
+    let updates = search(&app, &account, "needle", (1, 1)).await;
     let matched = updates
         .iter()
         .flat_map(|update| &update.new_results)
@@ -470,53 +536,19 @@ async fn a_profile_resolved_from_a_relay_is_cached_without_promoting_the_strange
 /// only reason a second radius is affordable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn radius_two_expands_through_cached_follow_edges_without_a_relay() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
     let friend = format!("{:064x}", 61);
     let stranger = format!("{:064x}", 62);
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.invalid");
+    let (_dir, account, app) = searcher("wss://relay.invalid");
     let cache = app.directory_cache_for_account(&account).unwrap();
     let now = unix_now();
 
     // alice -> friend (promoted, her own contact list)
-    cache
-        .put(&UserDirectoryRecord {
-            follows: vec![friend.clone()],
-            ..record_named(&account.account_id_hex, "alice")
-        })
-        .unwrap();
+    remember_follow(&cache, &account, &friend);
     // friend -> stranger, cached un-promoted by an earlier traversal.
-    cache
-        .remember_search_graph_follows_for_test(
-            &friend,
-            &npub_for_account_id_lossy(&friend),
-            std::slice::from_ref(&stranger),
-        )
-        .unwrap();
-    cache
-        .put_search_graph_record_for_test(
-            &DirectorySearchGraphRecord {
-                account_id_hex: stranger.clone(),
-                npub: npub_for_account_id_lossy(&stranger),
-                profile: Some(UserProfileMetadata {
-                    name: Some("needle".to_owned()),
-                    ..UserProfileMetadata::default()
-                }),
-                follows: None,
-                metadata_updated_at: Some(now as u64),
-                metadata_expires_at: Some((now + SEARCH_GRAPH_PROFILE_TTL_SECONDS) as u64),
-            },
-            now,
-        )
-        .unwrap();
+    graph_follow(&cache, &friend, std::slice::from_ref(&stranger));
+    cache_match(&cache, &stranger, now);
 
-    let subscription = app
-        .directory()
-        .search_users(params(&account.account_id_hex, "needle", (2, 2)))
-        .await
-        .unwrap();
-    let updates = drain(subscription).await;
+    let updates = search(&app, &account, "needle", (2, 2)).await;
 
     let matched = updates
         .iter()
@@ -533,28 +565,15 @@ async fn radius_two_expands_through_cached_follow_edges_without_a_relay() {
 /// edges do not expire.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unanswered_contact_list_is_not_cached_as_following_nobody() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
     let friend = format!("{:064x}", 71);
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.invalid");
+    let (_dir, account, app) = searcher("wss://relay.invalid");
     let cache = app.directory_cache_for_account(&account).unwrap();
 
-    cache
-        .put(&UserDirectoryRecord {
-            follows: vec![friend.clone()],
-            ..record_named(&account.account_id_hex, "alice")
-        })
-        .unwrap();
+    remember_follow(&cache, &account, &friend);
 
     // Radius 2 makes the traversal ask for the friend's contact list. The
     // relay is unreachable, so nothing comes back for them.
-    let subscription = app
-        .directory()
-        .search_users(params(&account.account_id_hex, "needle", (2, 2)))
-        .await
-        .unwrap();
-    drain(subscription).await;
+    search(&app, &account, "needle", (2, 2)).await;
 
     assert_eq!(
         cache.search_graph_follows_for_test(&friend).unwrap(),
@@ -569,30 +588,12 @@ async fn an_unanswered_contact_list_is_not_cached_as_following_nobody() {
 /// them within reach.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_seeded_account_is_searchable_at_radius_one_without_being_followed() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
     let co_member = format!("{:064x}", 81);
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.invalid");
+    let (_dir, account, app) = searcher("wss://relay.invalid");
     let cache = app.directory_cache_for_account(&account).unwrap();
     let now = unix_now();
 
-    cache
-        .put_search_graph_record_for_test(
-            &DirectorySearchGraphRecord {
-                account_id_hex: co_member.clone(),
-                npub: npub_for_account_id_lossy(&co_member),
-                profile: Some(UserProfileMetadata {
-                    name: Some("needle".to_owned()),
-                    ..UserProfileMetadata::default()
-                }),
-                follows: None,
-                metadata_updated_at: Some(now as u64),
-                metadata_expires_at: Some((now + SEARCH_GRAPH_PROFILE_TTL_SECONDS) as u64),
-            },
-            now,
-        )
-        .unwrap();
+    cache_match(&cache, &co_member, now);
 
     let subscription = app
         .directory()
@@ -616,10 +617,7 @@ async fn a_seeded_account_is_searchable_at_radius_one_without_being_followed() {
 /// layer out, and must not make the traversal revisit them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seeding_the_searcher_does_not_duplicate_them_at_radius_one() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.invalid");
+    let (_dir, account, app) = searcher("wss://relay.invalid");
     let cache = app.directory_cache_for_account(&account).unwrap();
     cache
         .put(&record_named(&account.account_id_hex, "needle"))
@@ -659,62 +657,13 @@ async fn a_profile_only_on_its_authors_write_relay_is_still_found() {
     // The stranger writes to their own relay only, but publishes that fact
     // where it can be found -- which is exactly what NIP-65 asks for: the
     // relay list is the discoverable map, the content behind it is not.
-    let author_endpoint = cgka_traits::TransportEndpoint(author_relay_url.clone());
-    let searcher_endpoint = cgka_traits::TransportEndpoint(searcher_relay_url.clone());
-    let stranger_dir = tempfile::tempdir().unwrap();
-    let stranger_app = MarmotApp::with_relay(stranger_dir.path(), author_relay_url.clone());
-    let stranger_runtime = stranger_app.runtime();
-    let stranger = stranger_runtime
-        .create_identity(crate::AccountSetupRequest {
-            default_relays: vec![author_endpoint.clone()],
-            bootstrap_relays: vec![author_endpoint.clone(), searcher_endpoint.clone()],
-            publish_missing_relay_lists: true,
-            ..crate::AccountSetupRequest::default()
-        })
-        .await
-        .expect("create the stranger's identity")
-        .account;
-    wait_for_network_ready(&stranger_runtime, &stranger.account_id_hex).await;
-    stranger_app
-        .publish_account_relay_lists(
-            &stranger.account_id_hex,
-            crate::AccountRelayListBootstrap::new(
-                vec![author_endpoint.clone()],
-                vec![author_endpoint.clone(), searcher_endpoint],
-            ),
-        )
-        .await
-        .expect("make the stranger's write relay discoverable");
-    stranger_app
-        .publish_user_profile(
-            &stranger.account_id_hex,
-            UserProfileMetadata {
-                name: Some("needle".to_owned()),
-                ..UserProfileMetadata::default()
-            },
-            crate::AccountRelayListBootstrap::new(vec![author_endpoint], Vec::new()),
-        )
-        .await
-        .expect("publish the stranger's profile");
-
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(dir.path(), searcher_relay_url.clone());
+    let (_root, _author, _runtime, stranger) =
+        publish_on_write_relay(author_relay_url, &searcher_relay_url, "needle").await;
+    let (_dir, account, app) = searcher(searcher_relay_url);
     let cache = app.directory_cache_for_account(&account).unwrap();
-    cache
-        .put(&UserDirectoryRecord {
-            follows: vec![stranger.account_id_hex.clone()],
-            ..record_named(&account.account_id_hex, "alice")
-        })
-        .unwrap();
+    remember_follow(&cache, &account, &stranger.account_id_hex);
 
-    let subscription = app
-        .directory()
-        .search_users(params(&account.account_id_hex, "needle", (1, 1)))
-        .await
-        .unwrap();
-    let updates = drain(subscription).await;
+    let updates = search(&app, &account, "needle", (1, 1)).await;
 
     assert!(
         updates
@@ -732,52 +681,17 @@ async fn a_profile_only_on_its_authors_write_relay_is_still_found() {
 /// reported off-graph rather than dressed up as follows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_graph_falls_back_to_the_configured_seed_and_says_so() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
     let seed = format!("{:064x}", 91);
     let stranger = format!("{:064x}", 92);
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.invalid",
-        crate::MarmotAppConfig::white_noise()
-            .with_directory_search_fallback_seeds(vec![seed.clone()])
-            .with_open_ranking_provider(None, Vec::new()),
-    );
+    let (_dir, account, app) = with_seed(&seed);
     let cache = app.directory_cache_for_account(&account).unwrap();
     let now = unix_now();
 
     // Alice follows nobody. The seed follows someone worth finding.
-    cache
-        .remember_search_graph_follows_for_test(
-            &seed,
-            &npub_for_account_id_lossy(&seed),
-            std::slice::from_ref(&stranger),
-        )
-        .unwrap();
-    cache
-        .put_search_graph_record_for_test(
-            &DirectorySearchGraphRecord {
-                account_id_hex: stranger.clone(),
-                npub: npub_for_account_id_lossy(&stranger),
-                profile: Some(UserProfileMetadata {
-                    name: Some("needle".to_owned()),
-                    ..UserProfileMetadata::default()
-                }),
-                follows: None,
-                metadata_updated_at: Some(now as u64),
-                metadata_expires_at: Some((now + SEARCH_GRAPH_PROFILE_TTL_SECONDS) as u64),
-            },
-            now,
-        )
-        .unwrap();
+    graph_follow(&cache, &seed, std::slice::from_ref(&stranger));
+    cache_match(&cache, &stranger, now);
 
-    let subscription = app
-        .directory()
-        .search_users(params(&account.account_id_hex, "needle", (0, 2)))
-        .await
-        .unwrap();
-    let updates = drain(subscription).await;
+    let updates = search(&app, &account, "needle", (0, 2)).await;
 
     let matched = updates
         .iter()
@@ -794,58 +708,18 @@ async fn an_empty_graph_falls_back_to_the_configured_seed_and_says_so() {
 /// only when the searcher's own graph is empty.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_searcher_with_follows_never_reaches_the_fallback_seed() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
     let friend = format!("{:064x}", 93);
     let seed = format!("{:064x}", 94);
     let seeded_stranger = format!("{:064x}", 95);
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.invalid",
-        crate::MarmotAppConfig::white_noise()
-            .with_directory_search_fallback_seeds(vec![seed.clone()])
-            .with_open_ranking_provider(None, Vec::new()),
-    );
+    let (_dir, account, app) = with_seed(&seed);
     let cache = app.directory_cache_for_account(&account).unwrap();
     let now = unix_now();
 
-    cache
-        .put(&UserDirectoryRecord {
-            follows: vec![friend.clone()],
-            ..record_named(&account.account_id_hex, "alice")
-        })
-        .unwrap();
-    cache
-        .remember_search_graph_follows_for_test(
-            &seed,
-            &npub_for_account_id_lossy(&seed),
-            std::slice::from_ref(&seeded_stranger),
-        )
-        .unwrap();
-    cache
-        .put_search_graph_record_for_test(
-            &DirectorySearchGraphRecord {
-                account_id_hex: seeded_stranger.clone(),
-                npub: npub_for_account_id_lossy(&seeded_stranger),
-                profile: Some(UserProfileMetadata {
-                    name: Some("needle".to_owned()),
-                    ..UserProfileMetadata::default()
-                }),
-                follows: None,
-                metadata_updated_at: Some(now as u64),
-                metadata_expires_at: Some((now + SEARCH_GRAPH_PROFILE_TTL_SECONDS) as u64),
-            },
-            now,
-        )
-        .unwrap();
+    remember_follow(&cache, &account, &friend);
+    graph_follow(&cache, &seed, std::slice::from_ref(&seeded_stranger));
+    cache_match(&cache, &seeded_stranger, now);
 
-    let subscription = app
-        .directory()
-        .search_users(params(&account.account_id_hex, "needle", (0, 2)))
-        .await
-        .unwrap();
-    let updates = drain(subscription).await;
+    let updates = search(&app, &account, "needle", (0, 2)).await;
 
     let cached = updates
         .iter()
@@ -882,20 +756,12 @@ async fn a_searcher_with_follows_never_reaches_the_fallback_seed() {
 /// exactly the accounts the user interacts with most.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_promoted_row_without_a_profile_does_not_mask_the_cached_one() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
     let stranger = format!("{:064x}", 101);
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.invalid");
+    let (_dir, account, app) = searcher("wss://relay.invalid");
     let cache = app.directory_cache_for_account(&account).unwrap();
     let now = unix_now();
 
-    cache
-        .put(&UserDirectoryRecord {
-            follows: vec![stranger.clone()],
-            ..record_named(&account.account_id_hex, "alice")
-        })
-        .unwrap();
+    remember_follow(&cache, &account, &stranger);
     // Promoted, but profile-less: the shape `remember_directory_user_with_reason`
     // leaves behind for a message sender.
     cache
@@ -905,29 +771,9 @@ async fn a_promoted_row_without_a_profile_does_not_mask_the_cached_one() {
         })
         .unwrap();
     // The profile an earlier search resolved, cached un-promoted.
-    cache
-        .put_search_graph_record_for_test(
-            &DirectorySearchGraphRecord {
-                account_id_hex: stranger.clone(),
-                npub: npub_for_account_id_lossy(&stranger),
-                profile: Some(UserProfileMetadata {
-                    name: Some("needle".to_owned()),
-                    ..UserProfileMetadata::default()
-                }),
-                follows: None,
-                metadata_updated_at: Some(now as u64),
-                metadata_expires_at: Some((now + SEARCH_GRAPH_PROFILE_TTL_SECONDS) as u64),
-            },
-            now,
-        )
-        .unwrap();
+    cache_match(&cache, &stranger, now);
 
-    let subscription = app
-        .directory()
-        .search_users(params(&account.account_id_hex, "needle", (1, 1)))
-        .await
-        .unwrap();
-    let updates = drain(subscription).await;
+    let updates = search(&app, &account, "needle", (1, 1)).await;
 
     assert!(
         updates
@@ -950,68 +796,15 @@ async fn an_npub_match_resolved_by_the_outbox_tier_is_reported_once() {
     let author_relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
     let author_relay_url = author_relay.url().await.to_string();
 
-    let author_endpoint = cgka_traits::TransportEndpoint(author_relay_url.clone());
-    let searcher_endpoint = cgka_traits::TransportEndpoint(relay_url.clone());
-    let stranger_dir = tempfile::tempdir().unwrap();
-    let stranger_app = MarmotApp::with_relay(stranger_dir.path(), author_relay_url.clone());
-    let stranger_runtime = stranger_app.runtime();
-    let stranger = stranger_runtime
-        .create_identity(crate::AccountSetupRequest {
-            default_relays: vec![author_endpoint.clone()],
-            bootstrap_relays: vec![author_endpoint.clone(), searcher_endpoint.clone()],
-            publish_missing_relay_lists: true,
-            ..crate::AccountSetupRequest::default()
-        })
-        .await
-        .expect("create the stranger's identity")
-        .account;
-    wait_for_network_ready(&stranger_runtime, &stranger.account_id_hex).await;
-    stranger_app
-        .publish_account_relay_lists(
-            &stranger.account_id_hex,
-            crate::AccountRelayListBootstrap::new(
-                vec![author_endpoint.clone()],
-                vec![author_endpoint.clone(), searcher_endpoint],
-            ),
-        )
-        .await
-        .expect("make the stranger's write relay discoverable");
-    stranger_app
-        .publish_user_profile(
-            &stranger.account_id_hex,
-            UserProfileMetadata {
-                name: Some("bob".to_owned()),
-                ..UserProfileMetadata::default()
-            },
-            crate::AccountRelayListBootstrap::new(vec![author_endpoint], Vec::new()),
-        )
-        .await
-        .expect("publish the stranger's profile");
-
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(dir.path(), relay_url);
+    let (_root, _author, _runtime, stranger) =
+        publish_on_write_relay(author_relay_url, &relay_url, "bob").await;
+    let (_dir, account, app) = searcher(relay_url);
     let cache = app.directory_cache_for_account(&account).unwrap();
-    cache
-        .put(&UserDirectoryRecord {
-            follows: vec![stranger.account_id_hex.clone()],
-            ..record_named(&account.account_id_hex, "alice")
-        })
-        .unwrap();
+    remember_follow(&cache, &account, &stranger.account_id_hex);
 
     // Query the stranger's own pubkey hex: it matches before any profile is
     // known, and still matches after the outbox tier resolves one.
-    let subscription = app
-        .directory()
-        .search_users(params(
-            &account.account_id_hex,
-            &stranger.account_id_hex,
-            (1, 1),
-        ))
-        .await
-        .unwrap();
-    let updates = drain(subscription).await;
+    let updates = search(&app, &account, &stranger.account_id_hex, (1, 1)).await;
 
     let hits: Vec<&UserDirectorySearchResult> = updates
         .iter()
@@ -1031,10 +824,7 @@ async fn an_npub_match_resolved_by_the_outbox_tier_is_reported_once() {
 /// caller cannot see.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_malformed_seed_is_rejected_rather_than_failing_the_traversal() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.invalid");
+    let (_dir, account, app) = searcher("wss://relay.invalid");
 
     let error = app
         .directory()
@@ -1053,10 +843,7 @@ async fn a_malformed_seed_is_rejected_rather_than_failing_the_traversal() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cached_searcher_outside_the_radius_window_reports_no_matches() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let (_dir, account, app) = searcher("wss://relay.example");
     let cache = app.directory_cache_for_account(&account).unwrap();
     // The searcher matches the query, but sits at radius 0 with an empty
     // follow list, so a radius 1..1 search must report nothing about them.
@@ -1064,13 +851,7 @@ async fn a_cached_searcher_outside_the_radius_window_reports_no_matches() {
         .put(&record_named(&account.account_id_hex, "needle"))
         .unwrap();
 
-    let subscription = app
-        .directory()
-        .search_users(params(&account.account_id_hex, "needle", (1, 1)))
-        .await
-        .unwrap();
-    let updates = drain(subscription).await;
-
+    let updates = search(&app, &account, "needle", (1, 1)).await;
     assert!(
         updates.iter().all(|update| update.new_results.is_empty()),
         "radius 0 is traversed to reach radius 1, never reported as a match"

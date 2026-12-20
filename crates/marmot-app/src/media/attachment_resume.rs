@@ -681,7 +681,7 @@ impl AttachmentResume {
     }
 }
 
-pub(super) fn strong_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
+pub(super) fn strong_etag(headers: &reqwest::header::HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(reqwest::header::ETAG).iter();
     let tag = values.next()?.to_str().ok()?;
     if values.next().is_some()
@@ -695,12 +695,12 @@ pub(super) fn strong_etag(headers: &reqwest::header::HeaderMap) -> Option<String
     {
         return None;
     }
-    Some(tag.to_owned())
+    Some(tag)
 }
 
 /// Accept only a single exact suffix of the saved representation. Unknown totals,
 /// multipart, shortened/overlapping ranges and duplicate range headers fail closed.
-pub(super) fn valid_range(response: &reqwest::Response, part: &AttachmentPartial) -> bool {
+pub(super) fn valid_range(response: &reqwest::Response, received: u64, total: u64) -> bool {
     let mut ranges = response
         .headers()
         .get_all(reqwest::header::CONTENT_RANGE)
@@ -711,16 +711,10 @@ pub(super) fn valid_range(response: &reqwest::Response, part: &AttachmentPartial
     if ranges.next().is_some() {
         return false;
     }
-    let expected = format!(
-        "bytes {}-{}/{}",
-        part.received,
-        part.identity.total - 1,
-        part.identity.total
-    );
-    raw == expected
+    raw == format!("bytes {received}-{}/{total}", total - 1)
         && response
             .content_length()
-            .is_none_or(|n| n == part.identity.total - part.received)
+            .is_none_or(|n| n == total - received)
 }
 
 pub(super) async fn read_body(
@@ -749,7 +743,7 @@ pub(super) async fn read_body(
             .map(|(etag, total)| AttachmentPartialIdentity {
                 ciphertext_digest: context.ciphertext_digest,
                 locator_digest: Sha256::digest(url.as_str().as_bytes()).into(),
-                etag,
+                etag: etag.to_owned(),
                 total,
             });
         (Vec::new(), identity)

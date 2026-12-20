@@ -347,7 +347,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Arc;
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
     use tokio::sync::{Mutex, Notify};
 
@@ -360,25 +360,8 @@ mod tests {
     const SQUARE: &[u8] = include_bytes!("../../tests/fixtures/images/2x2.png");
 
     async fn read_upload(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
-        let mut request = Vec::new();
-        let mut buffer = [0_u8; 4096];
-        let header_end = loop {
-            let read = stream.read(&mut buffer).await.unwrap();
-            request.extend_from_slice(&buffer[..read]);
-            if let Some(offset) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                break offset + 4;
-            }
-        };
-        let headers = String::from_utf8_lossy(&request[..header_end]);
-        let content_length = headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse::<usize>().ok())
-                    .flatten()
-            })
-            .unwrap();
+        let mut reader = tokio::io::BufReader::new(stream);
+        let headers = crate::media::tests::read_headers(&mut reader).await;
         let hash = headers
             .lines()
             .find_map(|line| {
@@ -387,14 +370,8 @@ mod tests {
                     .then(|| value.trim().to_owned())
             })
             .unwrap();
-        while request.len() < header_end + content_length {
-            let read = stream.read(&mut buffer).await.unwrap();
-            request.extend_from_slice(&buffer[..read]);
-        }
-        (
-            hash,
-            request[header_end..header_end + content_length].to_vec(),
-        )
+        let body = crate::media::tests::read_upload_body(&mut reader, &headers).await;
+        (hash, body)
     }
 
     async fn write_response(stream: &mut tokio::net::TcpStream, status: u16, body: &str) {

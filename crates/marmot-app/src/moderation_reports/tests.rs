@@ -48,14 +48,26 @@ impl RecordingPublisher {
         *self.mode.lock().unwrap() = mode;
     }
 
+    async fn wait_until_hung(&self) {
+        while self.hung.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn publish_count(&self) -> usize {
+        self.publishes.lock().unwrap().len()
+    }
+
     fn publishes(&self) -> Vec<(Vec<TransportEndpoint>, NostrTransportEvent)> {
         self.publishes.lock().unwrap().clone()
     }
 
     fn events(&self) -> Vec<NostrTransportEvent> {
-        self.publishes()
-            .into_iter()
-            .map(|(_, event)| event)
+        self.publishes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, event)| event.clone())
             .collect()
     }
 }
@@ -191,6 +203,24 @@ impl Fixture {
             .await
     }
 
+    async fn report_new(&self, reason: ReportReason) -> Result<ModerationReportOutcome, AppError> {
+        self.submit(&new_pubkey(), reason, "", ModerationReportOrigin::Report)
+            .await
+    }
+
+    async fn retry(&self) -> Result<ModerationReportRetrySummary, AppError> {
+        self.app
+            .retry_pending_moderation_reports("alice", None)
+            .await
+    }
+
+    fn created_count(&self) -> u64 {
+        self.storage()
+            .app_storage()
+            .moderation_reports_created_since(0)
+            .unwrap()
+    }
+
     async fn submit_at(
         &self,
         reported: &str,
@@ -211,6 +241,21 @@ impl Fixture {
             .pending_moderation_reports(100)
             .unwrap()
     }
+}
+
+fn new_pubkey() -> String {
+    Keys::generate().public_key().to_hex()
+}
+
+#[track_caller]
+fn assert_signed_out(error: AppError) {
+    assert!(
+        matches!(
+            error,
+            AppError::AccountHome(AccountHomeError::SecretNotFound(_))
+        ),
+        "{error:?}"
+    );
 }
 
 struct Unwrapped {
@@ -338,15 +383,7 @@ async fn report_is_a_nip59_wrap_of_a_nip56_rumor_for_the_moderation_key() {
 async fn every_report_is_wrapped_by_a_fresh_one_time_key() {
     let fixture = Fixture::configured(Mode::Accept);
     for _ in 0..3 {
-        fixture
-            .submit(
-                &Keys::generate().public_key().to_hex(),
-                ReportReason::Spam,
-                "",
-                ModerationReportOrigin::Report,
-            )
-            .await
-            .unwrap();
+        fixture.report_new(ReportReason::Spam).await.unwrap();
     }
     let wrap_keys = fixture
         .publisher
@@ -469,15 +506,7 @@ async fn report_rumor_created_at_is_fuzzed_within_nip59_window() {
     let fixture = Fixture::configured(Mode::Accept);
     let before = now_secs();
     for _ in 0..8 {
-        fixture
-            .submit(
-                &Keys::generate().public_key().to_hex(),
-                ReportReason::Spam,
-                "",
-                ModerationReportOrigin::Report,
-            )
-            .await
-            .unwrap();
+        fixture.report_new(ReportReason::Spam).await.unwrap();
     }
     let after = now_secs();
     let lower_bound = before.saturating_sub(TWO_DAYS);
@@ -542,7 +571,7 @@ async fn long_explanation_is_bounded_on_the_wire() {
     let fixture = Fixture::configured(Mode::Accept);
     fixture
         .submit(
-            &Keys::generate().public_key().to_hex(),
+            &new_pubkey(),
             ReportReason::Profanity,
             &"x".repeat(5_000),
             ModerationReportOrigin::Report,
@@ -686,40 +715,17 @@ async fn construction_time_config_is_adopted_or_rejected_whole() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unconfigured_reporting_is_a_typed_error_and_publishes_nothing() {
     let fixture = Fixture::unconfigured(Mode::Accept);
-    let error = fixture
-        .submit(
-            &Keys::generate().public_key().to_hex(),
-            ReportReason::Spam,
-            "",
-            ModerationReportOrigin::Report,
-        )
-        .await
-        .unwrap_err();
+    let error = fixture.report_new(ReportReason::Spam).await.unwrap_err();
     assert!(matches!(error, AppError::ModerationReportingNotConfigured));
-    assert!(fixture.publisher.publishes().is_empty());
+    assert_eq!(fixture.publisher.publish_count(), 0);
     assert!(fixture.pending().is_empty());
-    assert_eq!(
-        fixture
-            .storage()
-            .app_storage()
-            .moderation_reports_created_since(0)
-            .unwrap(),
-        0
-    );
+    assert_eq!(fixture.created_count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reports_go_only_to_the_configured_relays() {
     let fixture = Fixture::configured(Mode::Accept);
-    fixture
-        .submit(
-            &Keys::generate().public_key().to_hex(),
-            ReportReason::Illegal,
-            "",
-            ModerationReportOrigin::Report,
-        )
-        .await
-        .unwrap();
+    fixture.report_new(ReportReason::Illegal).await.unwrap();
     let publishes = fixture.publisher.publishes();
     assert_eq!(publishes.len(), 1);
     let mut endpoints = publishes[0]
@@ -756,11 +762,7 @@ async fn refused_report_is_queued_and_published_on_retry() {
     assert!(!stored.contains(&fixture.reporter.public_key().to_hex()));
 
     // Still refused: stays queued.
-    let summary = fixture
-        .app
-        .retry_pending_moderation_reports("alice", None)
-        .await
-        .unwrap();
+    let summary = fixture.retry().await.unwrap();
     assert_eq!(
         summary,
         ModerationReportRetrySummary {
@@ -771,11 +773,7 @@ async fn refused_report_is_queued_and_published_on_retry() {
     );
 
     fixture.publisher.set_mode(Mode::Accept);
-    let summary = fixture
-        .app
-        .retry_pending_moderation_reports("alice", None)
-        .await
-        .unwrap();
+    let summary = fixture.retry().await.unwrap();
     assert_eq!(summary.published, 1);
     assert!(fixture.pending().is_empty());
 
@@ -786,30 +784,18 @@ async fn refused_report_is_queued_and_published_on_retry() {
         .into_iter()
         .map(|event| event.id)
         .collect::<std::collections::HashSet<_>>();
-    assert_eq!(fixture.publisher.publishes().len(), 3);
+    assert_eq!(fixture.publisher.publish_count(), 3);
     assert_eq!(ids.len(), 1);
 
     // Nothing left to retry.
-    let summary = fixture
-        .app
-        .retry_pending_moderation_reports("alice", None)
-        .await
-        .unwrap();
+    let summary = fixture.retry().await.unwrap();
     assert_eq!(summary, ModerationReportRetrySummary::default());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unacknowledged_publish_reports_completion_unknown_and_stays_queued() {
     let fixture = Fixture::configured(Mode::Unacknowledged);
-    let outcome = fixture
-        .submit(
-            &Keys::generate().public_key().to_hex(),
-            ReportReason::Nudity,
-            "",
-            ModerationReportOrigin::Report,
-        )
-        .await
-        .unwrap();
+    let outcome = fixture.report_new(ReportReason::Nudity).await.unwrap();
     assert_eq!(outcome.status, ModerationReportStatus::CompletionUnknown);
     assert_eq!(fixture.pending().len(), 1);
 }
@@ -827,19 +813,11 @@ async fn repeat_inside_the_window_returns_the_existing_outcome() {
         .unwrap();
     assert!(repeated);
     assert_eq!(second, first);
-    assert_eq!(
-        fixture.publisher.publishes().len(),
-        1,
-        "no second gift wrap"
-    );
+    assert_eq!(fixture.publisher.publish_count(), 1, "no second gift wrap");
 
     // The repeat reflects the current state once the queued report publishes.
     fixture.publisher.set_mode(Mode::Accept);
-    fixture
-        .app
-        .retry_pending_moderation_reports("alice", None)
-        .await
-        .unwrap();
+    fixture.retry().await.unwrap();
     let (third, repeated) = fixture
         .submit_at(&reported, now + 9 * 60 * 1000)
         .await
@@ -861,7 +839,7 @@ async fn repeat_inside_the_window_returns_the_existing_outcome() {
         .await
         .unwrap();
     assert_ne!(other_reason.report_id, first.report_id);
-    let publishes_before_block_origin = fixture.publisher.publishes().len();
+    let publishes_before_block_origin = fixture.publisher.publish_count();
     let other_origin = fixture
         .submit(
             &reported,
@@ -874,7 +852,7 @@ async fn repeat_inside_the_window_returns_the_existing_outcome() {
     assert_eq!(other_origin.report_id, first.report_id);
     assert_eq!(other_origin.status, ModerationReportStatus::Published);
     assert_eq!(
-        fixture.publisher.publishes().len(),
+        fixture.publisher.publish_count(),
         publishes_before_block_origin,
         "BlockAndReport after Report for the same reason must not publish a second wrap"
     );
@@ -893,27 +871,18 @@ async fn local_rate_limit_caps_reports_per_account() {
     let fixture = Fixture::configured(Mode::Accept);
     let now = unix_now_ms();
     for _ in 0..MODERATION_REPORT_RATE_LIMIT {
-        fixture
-            .submit_at(&Keys::generate().public_key().to_hex(), now)
-            .await
-            .unwrap();
+        fixture.submit_at(&new_pubkey(), now).await.unwrap();
     }
-    let error = fixture
-        .submit_at(&Keys::generate().public_key().to_hex(), now)
-        .await
-        .unwrap_err();
+    let error = fixture.submit_at(&new_pubkey(), now).await.unwrap_err();
     assert!(matches!(error, AppError::ModerationReportRateLimited));
     assert_eq!(
-        fixture.publisher.publishes().len() as u64,
+        fixture.publisher.publish_count() as u64,
         MODERATION_REPORT_RATE_LIMIT
     );
     // An idempotent repeat is not a new report and is not limited.
     // The window slides.
     let (_, repeated) = fixture
-        .submit_at(
-            &Keys::generate().public_key().to_hex(),
-            now + 61 * 60 * 1000,
-        )
+        .submit_at(&new_pubkey(), now + 61 * 60 * 1000)
         .await
         .unwrap();
     assert!(!repeated);
@@ -962,7 +931,7 @@ async fn reporting_yourself_or_an_invalid_key_is_rejected() {
             "{reported}: {error:?}"
         );
     }
-    assert!(fixture.publisher.publishes().is_empty());
+    assert_eq!(fixture.publisher.publish_count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -973,23 +942,9 @@ async fn signed_out_account_cannot_report() {
         .account_home()
         .set_account_signed_out("alice", true)
         .unwrap();
-    let error = fixture
-        .submit(
-            &Keys::generate().public_key().to_hex(),
-            ReportReason::Spam,
-            "",
-            ModerationReportOrigin::Report,
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            AppError::AccountHome(AccountHomeError::SecretNotFound(_))
-        ),
-        "{error:?}"
-    );
-    assert!(fixture.publisher.publishes().is_empty());
+    let error = fixture.report_new(ReportReason::Spam).await.unwrap_err();
+    assert_signed_out(error);
+    assert_eq!(fixture.publisher.publish_count(), 0);
 }
 
 /// A device its device group unlinked publishes no report for the account,
@@ -1000,16 +955,8 @@ async fn signed_out_account_cannot_report() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unlinked_account_publishes_no_report() {
     let fixture = Fixture::configured(Mode::Refuse);
-    fixture
-        .submit(
-            &Keys::generate().public_key().to_hex(),
-            ReportReason::Spam,
-            "",
-            ModerationReportOrigin::Report,
-        )
-        .await
-        .unwrap();
-    let attempts = fixture.publisher.publishes().len();
+    fixture.report_new(ReportReason::Spam).await.unwrap();
+    let attempts = fixture.publisher.publish_count();
     let account_id_hex = fixture
         .app
         .account_home()
@@ -1021,25 +968,13 @@ async fn an_unlinked_account_publishes_no_report() {
         .stop_unlinked_account_publishing(&account_id_hex);
     fixture.publisher.set_mode(Mode::Accept);
 
-    let outcome = fixture
-        .submit(
-            &Keys::generate().public_key().to_hex(),
-            ReportReason::Spam,
-            "",
-            ModerationReportOrigin::Report,
-        )
-        .await
-        .unwrap();
+    let outcome = fixture.report_new(ReportReason::Spam).await.unwrap();
     assert_eq!(outcome.status, ModerationReportStatus::AcceptedPending);
-    let summary = fixture
-        .app
-        .retry_pending_moderation_reports("alice", None)
-        .await
-        .unwrap();
+    let summary = fixture.retry().await.unwrap();
     assert_eq!(summary.published, 0);
     assert_eq!(fixture.pending().len(), 2);
     assert_eq!(
-        fixture.publisher.publishes().len(),
+        fixture.publisher.publish_count(),
         attempts,
         "nothing reaches a relay"
     );
@@ -1048,89 +983,40 @@ async fn an_unlinked_account_publishes_no_report() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn purge_cancels_an_in_flight_publish_and_removes_queued_reports() {
     let fixture = Arc::new(Fixture::configured(Mode::Refuse));
-    fixture
-        .submit(
-            &Keys::generate().public_key().to_hex(),
-            ReportReason::Spam,
-            "",
-            ModerationReportOrigin::Report,
-        )
-        .await
-        .unwrap();
+    fixture.report_new(ReportReason::Spam).await.unwrap();
     assert_eq!(fixture.pending().len(), 1);
 
     fixture.publisher.set_mode(Mode::Hang);
     let submitting = {
         let fixture = fixture.clone();
-        tokio::spawn(async move {
-            fixture
-                .submit(
-                    &Keys::generate().public_key().to_hex(),
-                    ReportReason::Illegal,
-                    "",
-                    ModerationReportOrigin::Report,
-                )
-                .await
-        })
+        tokio::spawn(async move { fixture.report_new(ReportReason::Illegal).await })
     };
     fixture.publisher.started.notified().await;
-    while fixture.publisher.hung.load(Ordering::SeqCst) == 0 {
-        tokio::task::yield_now().await;
-    }
+    fixture.publisher.wait_until_hung().await;
     let removed = fixture.app.purge_moderation_reports("alice").await.unwrap();
     assert_eq!(removed, 2);
     let error = submitting.await.unwrap().unwrap_err();
-    assert!(matches!(
-        error,
-        AppError::AccountHome(AccountHomeError::SecretNotFound(_))
-    ));
+    assert_signed_out(error);
     assert!(fixture.pending().is_empty());
-    assert_eq!(
-        fixture
-            .storage()
-            .app_storage()
-            .moderation_reports_created_since(0)
-            .unwrap(),
-        0
-    );
+    assert_eq!(fixture.created_count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stalled_retry_pass_blocks_neither_new_reports_nor_purge() {
     let fixture = Arc::new(Fixture::configured(Mode::Refuse));
-    fixture
-        .submit(
-            &Keys::generate().public_key().to_hex(),
-            ReportReason::Spam,
-            "",
-            ModerationReportOrigin::Report,
-        )
-        .await
-        .unwrap();
+    fixture.report_new(ReportReason::Spam).await.unwrap();
     fixture.publisher.set_mode(Mode::Accept);
     fixture.publisher.hang_next.store(true, Ordering::SeqCst);
     let retry = {
         let fixture = fixture.clone();
-        tokio::spawn(async move {
-            fixture
-                .app
-                .retry_pending_moderation_reports("alice", None)
-                .await
-        })
+        tokio::spawn(async move { fixture.retry().await })
     };
-    while fixture.publisher.hung.load(Ordering::SeqCst) == 0 {
-        tokio::task::yield_now().await;
-    }
+    fixture.publisher.wait_until_hung().await;
 
     // A new report publishes while the retry pass is stuck on a relay.
     let outcome = tokio::time::timeout(
         Duration::from_secs(5),
-        fixture.submit(
-            &Keys::generate().public_key().to_hex(),
-            ReportReason::Illegal,
-            "",
-            ModerationReportOrigin::Report,
-        ),
+        fixture.report_new(ReportReason::Illegal),
     )
     .await
     .expect("submission is not blocked by a stalled retry")
@@ -1138,11 +1024,7 @@ async fn a_stalled_retry_pass_blocks_neither_new_reports_nor_purge() {
     assert_eq!(outcome.status, ModerationReportStatus::Published);
 
     // An overlapping retry pass is skipped instead of double-publishing.
-    let overlapping = fixture
-        .app
-        .retry_pending_moderation_reports("alice", None)
-        .await
-        .unwrap();
+    let overlapping = fixture.retry().await.unwrap();
     assert_eq!(overlapping, ModerationReportRetrySummary::default());
 
     // Purge does not wait for the stalled publish, and stops the pass.
@@ -1165,30 +1047,9 @@ async fn a_teardown_fence_closes_admission_until_the_sign_out_commits() {
     assert_eq!(purged.unwrap(), 0);
 
     // The account is still signed in, but a report arriving mid-teardown is refused.
-    let error = fixture
-        .submit(
-            &Keys::generate().public_key().to_hex(),
-            ReportReason::Spam,
-            "",
-            ModerationReportOrigin::Report,
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            AppError::AccountHome(AccountHomeError::SecretNotFound(_))
-        ),
-        "{error:?}"
-    );
-    assert_eq!(
-        fixture
-            .storage()
-            .app_storage()
-            .moderation_reports_created_since(0)
-            .unwrap(),
-        0
-    );
+    let error = fixture.report_new(ReportReason::Spam).await.unwrap_err();
+    assert_signed_out(error);
+    assert_eq!(fixture.created_count(), 0);
 
     // A retry pass during teardown publishes nothing, even a row staged meanwhile.
     fixture
@@ -1204,13 +1065,9 @@ async fn a_teardown_fence_closes_admission_until_the_sign_out_commits() {
             attempts: 0,
         })
         .unwrap();
-    let summary = fixture
-        .app
-        .retry_pending_moderation_reports("alice", None)
-        .await
-        .unwrap();
+    let summary = fixture.retry().await.unwrap();
     assert_eq!(summary, ModerationReportRetrySummary::default());
-    assert!(fixture.publisher.publishes().is_empty());
+    assert_eq!(fixture.publisher.publish_count(), 0);
 
     // Once the sign-out commits, dropping the fence does not reopen admission.
     fixture
@@ -1219,23 +1076,9 @@ async fn a_teardown_fence_closes_admission_until_the_sign_out_commits() {
         .set_account_signed_out("alice", true)
         .unwrap();
     drop(fence);
-    let error = fixture
-        .submit(
-            &Keys::generate().public_key().to_hex(),
-            ReportReason::Spam,
-            "",
-            ModerationReportOrigin::Report,
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            AppError::AccountHome(AccountHomeError::SecretNotFound(_))
-        ),
-        "{error:?}"
-    );
-    assert!(fixture.publisher.publishes().is_empty());
+    let error = fixture.report_new(ReportReason::Spam).await.unwrap_err();
+    assert_signed_out(error);
+    assert_eq!(fixture.publisher.publish_count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1243,15 +1086,7 @@ async fn a_failed_teardown_reopens_admission_when_its_fence_drops() {
     let fixture = Fixture::configured(Mode::Accept);
     let (fence, _) = fixture.app.fence_moderation_reports("alice").await;
     drop(fence);
-    let outcome = fixture
-        .submit(
-            &Keys::generate().public_key().to_hex(),
-            ReportReason::Spam,
-            "",
-            ModerationReportOrigin::Report,
-        )
-        .await
-        .unwrap();
+    let outcome = fixture.report_new(ReportReason::Spam).await.unwrap();
     assert_eq!(outcome.status, ModerationReportStatus::Published);
 }
 
@@ -1264,11 +1099,7 @@ async fn an_unacknowledged_report_stays_unknown_after_an_offline_retry() {
     assert_eq!(first.status, ModerationReportStatus::CompletionUnknown);
 
     fixture.publisher.set_mode(Mode::Refuse);
-    let summary = fixture
-        .app
-        .retry_pending_moderation_reports("alice", None)
-        .await
-        .unwrap();
+    let summary = fixture.retry().await.unwrap();
     assert_eq!(summary.pending, 1);
 
     // The original wrap may already have reached the operator.
@@ -1284,20 +1115,14 @@ async fn reports_that_keep_failing_do_not_starve_newer_ones() {
     // A full batch of older reports, outside the current rate window...
     for _ in 0..RETRY_BATCH_LIMIT {
         fixture
-            .submit_at(
-                &Keys::generate().public_key().to_hex(),
-                now - 2 * 60 * 60 * 1000,
-            )
+            .submit_at(&new_pubkey(), now - 2 * 60 * 60 * 1000)
             .await
             .unwrap();
     }
     // ...and newer ones queued after them.
     for _ in 0..3 {
         fixture
-            .submit_at(
-                &Keys::generate().public_key().to_hex(),
-                now - 30 * 60 * 1000,
-            )
+            .submit_at(&new_pubkey(), now - 30 * 60 * 1000)
             .await
             .unwrap();
     }
@@ -1312,16 +1137,8 @@ async fn reports_that_keep_failing_do_not_starve_newer_ones() {
     }
     fixture.publisher.set_mode(Mode::Accept);
 
-    let first = fixture
-        .app
-        .retry_pending_moderation_reports("alice", None)
-        .await
-        .unwrap();
-    let second = fixture
-        .app
-        .retry_pending_moderation_reports("alice", None)
-        .await
-        .unwrap();
+    let first = fixture.retry().await.unwrap();
+    let second = fixture.retry().await.unwrap();
     assert_eq!(
         first.published + second.published,
         3,
@@ -1370,29 +1187,14 @@ async fn a_retry_pass_skips_a_report_that_is_still_publishing() {
     fixture.publisher.hang_next.store(true, Ordering::SeqCst);
     let submitting = {
         let fixture = fixture.clone();
-        tokio::spawn(async move {
-            fixture
-                .submit(
-                    &Keys::generate().public_key().to_hex(),
-                    ReportReason::Spam,
-                    "",
-                    ModerationReportOrigin::Report,
-                )
-                .await
-        })
+        tokio::spawn(async move { fixture.report_new(ReportReason::Spam).await })
     };
-    while fixture.publisher.hung.load(Ordering::SeqCst) == 0 {
-        tokio::task::yield_now().await;
-    }
-    let summary = fixture
-        .app
-        .retry_pending_moderation_reports("alice", None)
-        .await
-        .unwrap();
+    fixture.publisher.wait_until_hung().await;
+    let summary = fixture.retry().await.unwrap();
     assert_eq!(summary.published, 0);
     assert_eq!(summary.pending, 1);
     assert_eq!(
-        fixture.publisher.publishes().len(),
+        fixture.publisher.publish_count(),
         1,
         "no second publish of a live attempt"
     );
@@ -1430,47 +1232,20 @@ async fn runtime_stop_leaves_the_report_queued_for_retry() {
 
     // An offline retry cannot downgrade the interrupted attempt to pending.
     fixture.publisher.set_mode(Mode::Refuse);
-    fixture
-        .app
-        .retry_pending_moderation_reports("alice", None)
-        .await
-        .unwrap();
-    let (repeat, repeated) = fixture
-        .app
-        .submit_moderation_report_at(
-            "alice",
-            &reported,
-            ReportReason::Spam,
-            "",
-            None,
-            unix_now_ms(),
-        )
-        .await
-        .unwrap();
+    fixture.retry().await.unwrap();
+    let (repeat, repeated) = fixture.submit_at(&reported, unix_now_ms()).await.unwrap();
     assert!(repeated);
     assert_eq!(repeat.status, ModerationReportStatus::CompletionUnknown);
 
     fixture.publisher.set_mode(Mode::Accept);
-    let summary = fixture
-        .app
-        .retry_pending_moderation_reports("alice", None)
-        .await
-        .unwrap();
+    let summary = fixture.retry().await.unwrap();
     assert_eq!(summary.published, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_reports_are_dropped_not_redirected_when_the_recipient_changes() {
     let fixture = Fixture::configured(Mode::Refuse);
-    fixture
-        .submit(
-            &Keys::generate().public_key().to_hex(),
-            ReportReason::Spam,
-            "",
-            ModerationReportOrigin::Report,
-        )
-        .await
-        .unwrap();
+    fixture.report_new(ReportReason::Spam).await.unwrap();
     fixture
         .app
         .set_moderation_report_config(Some(ModerationReportConfig {
@@ -1479,11 +1254,7 @@ async fn queued_reports_are_dropped_not_redirected_when_the_recipient_changes() 
         }))
         .unwrap();
     fixture.publisher.set_mode(Mode::Accept);
-    let summary = fixture
-        .app
-        .retry_pending_moderation_reports("alice", None)
-        .await
-        .unwrap();
+    let summary = fixture.retry().await.unwrap();
     assert_eq!(
         summary,
         ModerationReportRetrySummary {
@@ -1492,29 +1263,17 @@ async fn queued_reports_are_dropped_not_redirected_when_the_recipient_changes() 
             abandoned: 1
         }
     );
-    assert_eq!(fixture.publisher.publishes().len(), 1);
+    assert_eq!(fixture.publisher.publish_count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retry_without_configuration_keeps_reports_queued() {
     let fixture = Fixture::configured(Mode::Refuse);
-    fixture
-        .submit(
-            &Keys::generate().public_key().to_hex(),
-            ReportReason::Spam,
-            "",
-            ModerationReportOrigin::Report,
-        )
-        .await
-        .unwrap();
+    fixture.report_new(ReportReason::Spam).await.unwrap();
     fixture.app.set_moderation_report_config(None).unwrap();
-    let summary = fixture
-        .app
-        .retry_pending_moderation_reports("alice", None)
-        .await
-        .unwrap();
+    let summary = fixture.retry().await.unwrap();
     assert_eq!(summary.pending, 1);
-    assert_eq!(fixture.publisher.publishes().len(), 1);
+    assert_eq!(fixture.publisher.publish_count(), 1);
 }
 
 mod runtime {
@@ -1576,12 +1335,38 @@ mod runtime {
     }
 
     impl RuntimeFixture {
+        async fn report_spam(&self) -> Result<ModerationReportOutcome, AppError> {
+            self.runtime
+                .submit_moderation_report(
+                    &self.account_id,
+                    &new_pubkey(),
+                    ReportReason::Spam,
+                    "",
+                    ModerationReportOrigin::Report,
+                )
+                .await
+        }
+
+        async fn rejected_reset(&self) -> AppError {
+            let secret = self
+                .app
+                .account_home()
+                .load_signing_keys(&self.label)
+                .unwrap()
+                .secret_key()
+                .to_secret_hex();
+            self.runtime
+                .reset_incomplete_account_setup(&secret, true)
+                .await
+                .unwrap_err()
+        }
+
         async fn queue_one(&self) -> ModerationReportOutcome {
             let outcome = self
                 .runtime
                 .submit_moderation_report(
                     &self.account_id,
-                    &Keys::generate().public_key().to_hex(),
+                    &new_pubkey(),
                     ReportReason::Spam,
                     "explanation",
                     ModerationReportOrigin::BlockAndReport,
@@ -1617,7 +1402,7 @@ mod runtime {
         })
         .await
         .expect("catch-up published the queued report");
-        assert_eq!(fixture.publisher.publishes().len(), 2);
+        assert_eq!(fixture.publisher.publish_count(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1695,34 +1480,30 @@ mod runtime {
                 .import_account("alice", &reporter_keys.secret_key().to_secret_hex())
                 .unwrap();
             let storage = seed_app.account_storage("alice").unwrap();
-            storage
-                .app_storage()
-                .stage_moderation_report(&ModerationReportOutboxEntry {
-                    report_id: legacy_block_id.clone(),
-                    dedupe_key: "b".repeat(64),
-                    recipient_pubkey_hex: moderation_hex.clone(),
-                    outcome: ModerationReportOutboxOutcome::AcceptedPending,
-                    event_json: Some(legacy_block_json),
-                    created_at_ms: now_ms,
-                    attempts: 0,
-                })
-                .unwrap();
-            storage
-                .app_storage()
-                .stage_moderation_report(&ModerationReportOutboxEntry {
-                    report_id: legacy_resubmit_id.clone(),
-                    dedupe_key: dedupe_key(
-                        &moderation.public_key(),
-                        &reported_resubmit,
-                        ReportReason::Spam,
-                    ),
-                    recipient_pubkey_hex: moderation_hex.clone(),
-                    outcome: ModerationReportOutboxOutcome::AcceptedPending,
-                    event_json: Some(legacy_resubmit_json),
-                    created_at_ms: now_ms,
-                    attempts: 0,
-                })
-                .unwrap();
+            let stage = |report_id, dedupe_key, event_json| {
+                storage
+                    .app_storage()
+                    .stage_moderation_report(&ModerationReportOutboxEntry {
+                        report_id,
+                        dedupe_key,
+                        recipient_pubkey_hex: moderation_hex.clone(),
+                        outcome: ModerationReportOutboxOutcome::AcceptedPending,
+                        event_json: Some(event_json),
+                        created_at_ms: now_ms,
+                        attempts: 0,
+                    })
+                    .unwrap();
+            };
+            stage(legacy_block_id.clone(), "b".repeat(64), legacy_block_json);
+            stage(
+                legacy_resubmit_id.clone(),
+                dedupe_key(
+                    &moderation.public_key(),
+                    &reported_resubmit,
+                    ReportReason::Spam,
+                ),
+                legacy_resubmit_json,
+            );
             drop(storage);
             seed_app.close_storage().unwrap();
         }
@@ -1846,21 +1627,8 @@ mod runtime {
             0
         );
         // A signed-out account neither reports nor retries.
-        let error = fixture
-            .runtime
-            .submit_moderation_report(
-                &fixture.account_id,
-                &Keys::generate().public_key().to_hex(),
-                ReportReason::Spam,
-                "",
-                ModerationReportOrigin::Report,
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            error,
-            AppError::AccountHome(AccountHomeError::SecretNotFound(_))
-        ));
+        let error = fixture.report_spam().await.unwrap_err();
+        assert_signed_out(error);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1868,22 +1636,9 @@ mod runtime {
         let fixture = Arc::new(runtime_fixture(Mode::Hang).await);
         let submitting = {
             let fixture = fixture.clone();
-            tokio::spawn(async move {
-                fixture
-                    .runtime
-                    .submit_moderation_report(
-                        &fixture.account_id,
-                        &Keys::generate().public_key().to_hex(),
-                        ReportReason::Spam,
-                        "",
-                        ModerationReportOrigin::Report,
-                    )
-                    .await
-            })
+            tokio::spawn(async move { fixture.report_spam().await })
         };
-        while fixture.publisher.hung.load(Ordering::SeqCst) == 0 {
-            tokio::task::yield_now().await;
-        }
+        fixture.publisher.wait_until_hung().await;
         fixture
             .runtime
             .accounts()
@@ -1895,14 +1650,8 @@ mod runtime {
             .expect("removal stops the in-flight report")
             .unwrap()
             .unwrap_err();
-        assert!(
-            matches!(
-                error,
-                AppError::AccountHome(AccountHomeError::SecretNotFound(_))
-            ),
-            "{error:?}"
-        );
-        assert_eq!(fixture.publisher.publishes().len(), 1);
+        assert_signed_out(error);
+        assert_eq!(fixture.publisher.publish_count(), 1);
         assert!(
             fixture
                 .app
@@ -1985,7 +1734,7 @@ mod runtime {
         fixture.publisher.set_mode(Mode::Accept);
         let _ = fixture.runtime.catch_up_accounts().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(fixture.publisher.publishes().len(), 1);
+        assert_eq!(fixture.publisher.publish_count(), 1);
     }
 
     /// `deactivate_account` must acquire the generated-setup fence BEFORE the
@@ -2024,18 +1773,7 @@ mod runtime {
         let fixture = runtime_fixture(Mode::Refuse).await;
         fixture.queue_one().await;
         assert_eq!(fixture.pending_count(), 1);
-        let secret = fixture
-            .app
-            .account_home()
-            .load_signing_keys(&fixture.label)
-            .unwrap()
-            .secret_key()
-            .to_secret_hex();
-        let error = fixture
-            .runtime
-            .reset_incomplete_account_setup(&secret, true)
-            .await
-            .unwrap_err();
+        let error = fixture.rejected_reset().await;
         assert!(
             matches!(
                 error,
@@ -2081,18 +1819,7 @@ mod runtime {
             &cgka_traits::KeyPackageLifecycleState::slot_only("stored-slot".into()),
         )
         .unwrap();
-        let secret = fixture
-            .app
-            .account_home()
-            .load_signing_keys(&fixture.label)
-            .unwrap()
-            .secret_key()
-            .to_secret_hex();
-        let error = fixture
-            .runtime
-            .reset_incomplete_account_setup(&secret, true)
-            .await
-            .unwrap_err();
+        let error = fixture.rejected_reset().await;
         assert!(
             matches!(error, AppError::AccountSetupKeyPackageRecoveryAvailable),
             "expected storage-stage AccountSetupKeyPackageRecoveryAvailable, got {error:?}"

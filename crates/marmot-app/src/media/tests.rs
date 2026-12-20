@@ -380,6 +380,40 @@ pub(super) fn spawn_http_response(response: Vec<u8>) -> String {
     spawn_http_responses(vec![response])
 }
 
+pub(super) async fn read_headers(reader: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> String {
+    use tokio::io::AsyncBufReadExt;
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        assert!(
+            reader.read_line(&mut headers).await.unwrap() > 0,
+            "client closed before headers"
+        );
+    }
+    headers
+}
+
+pub(super) async fn read_upload_body(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    headers: &str,
+) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let size = headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .expect("fixed-length upload body")
+        .1
+        .trim()
+        .parse::<usize>()
+        .unwrap();
+    let mut body = vec![0; size];
+    reader
+        .read_exact(&mut body)
+        .await
+        .expect("truncated upload body");
+    body
+}
+
 async fn spawn_keep_alive_http_server(
     body: &'static [u8],
     requests_expected: usize,
@@ -475,26 +509,14 @@ pub(crate) fn spawn_observed_http_response_on(
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<()>,
 ) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (seen, request_seen) = tokio::sync::oneshot::channel();
     let (release, released) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        let mut buffer = [0_u8; 1024];
-        loop {
-            let read = stream.read(&mut buffer).await.unwrap();
-            assert_ne!(
-                read, 0,
-                "client closed before sending complete HTTP headers"
-            );
-            request.extend_from_slice(&buffer[..read]);
-            if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
-            }
-        }
+        read_headers(&mut tokio::io::BufReader::new(&mut stream)).await;
         seen.send(()).unwrap();
         if released.await.is_ok() {
             stream.write_all(&response).await.unwrap();
@@ -519,10 +541,17 @@ pub(crate) async fn drive_with_manual_time<F: std::future::Future>(future: F) ->
     }
 }
 
-/// Stream a complete response in bounded intervals and count every accepted request.
-async fn spawn_progressing_http_server(
+#[derive(Clone, Copy)]
+enum BodyTiming {
+    /// Stream a complete response in bounded intervals and count every accepted request.
+    Progress(Duration),
+    /// Send a first byte promptly, then pause a live body without stalling headers.
+    Gap(Duration),
+}
+
+async fn spawn_timed_http_server(
     body: Arc<Vec<u8>>,
-    transfer_time: Duration,
+    timing: BodyTiming,
 ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -535,6 +564,9 @@ async fn spawn_progressing_http_server(
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
             };
+            if matches!(timing, BodyTiming::Gap(_)) {
+                stream.set_nodelay(true).unwrap();
+            }
             accepted.fetch_add(1, Ordering::SeqCst);
             let body = body.clone();
             tokio::spawn(async move {
@@ -559,6 +591,16 @@ async fn spawn_progressing_http_server(
                 if stream.write_all(headers.as_bytes()).await.is_err() {
                     return;
                 }
+                let transfer_time = match timing {
+                    BodyTiming::Gap(gap) => {
+                        if stream.write_all(&body[..1]).await.is_ok() {
+                            tokio::time::sleep(gap).await;
+                            let _ = stream.write_all(&body[1..]).await;
+                        }
+                        return;
+                    }
+                    BodyTiming::Progress(duration) => duration,
+                };
                 const CHUNKS: usize = 15;
                 let delay = transfer_time / CHUNKS as u32;
                 for chunk in body.chunks(body.len().div_ceil(CHUNKS)) {
@@ -573,52 +615,32 @@ async fn spawn_progressing_http_server(
     (url, requests, server)
 }
 
-/// Send a first byte promptly, then pause a live body without stalling headers.
-async fn spawn_http_server_with_body_gap(
+async fn spawn_progressing_http_server(
     body: Arc<Vec<u8>>,
-    gap: Duration,
-) -> (String, tokio::task::JoinHandle<()>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    transfer_time: Duration,
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    spawn_timed_http_server(body, BodyTiming::Progress(transfer_time)).await
+}
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                return;
-            };
-            stream.set_nodelay(true).unwrap();
-            let body = body.clone();
-            tokio::spawn(async move {
-                let mut request = Vec::new();
-                let mut buffer = [0_u8; 1024];
-                loop {
-                    let Ok(read) = stream.read(&mut buffer).await else {
-                        return;
-                    };
-                    if read == 0 {
-                        return;
-                    }
-                    request.extend_from_slice(&buffer[..read]);
-                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let headers = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                if stream.write_all(headers.as_bytes()).await.is_err()
-                    || stream.write_all(&body[..1]).await.is_err()
-                {
-                    return;
-                }
-                tokio::time::sleep(gap).await;
-                let _ = stream.write_all(&body[1..]).await;
-            });
+fn upload_length(reader: &mut impl BufRead, mut headers: Option<&mut String>) -> u64 {
+    let mut length = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).expect("read upload header"), 0);
+        if line == "\r\n" {
+            return length.expect("upload content length header");
         }
-    });
-    (url, server)
+        if let Some(value) = line
+            .strip_prefix("content-length:")
+            .or_else(|| line.strip_prefix("Content-Length:"))
+        {
+            length = Some(value.trim().parse().expect("content length"));
+        }
+        if let Some(headers) = &mut headers {
+            headers.push_str(&line);
+        }
+    }
 }
 
 fn spawn_roundtrip_blob_server() -> (String, mpsc::Receiver<(u64, String)>) {
@@ -628,32 +650,11 @@ fn spawn_roundtrip_blob_server() -> (String, mpsc::Receiver<(u64, String)>) {
     thread::spawn(move || {
         let (stream, _) = listener.accept().expect("accept upload");
         let mut stream = BufReader::new(stream);
-        let mut content_length = None;
-        loop {
-            let mut line = String::new();
-            stream.read_line(&mut line).expect("read upload header");
-            if line == "\r\n" {
-                break;
-            }
-            if let Some(value) = line
-                .strip_prefix("content-length:")
-                .or_else(|| line.strip_prefix("Content-Length:"))
-            {
-                content_length = Some(value.trim().parse::<u64>().expect("content length"));
-            }
-        }
-        let content_length = content_length.expect("upload content length header");
-        let mut remaining = content_length;
-        let mut body = Vec::with_capacity(content_length as usize);
-        let mut buffer = [0_u8; 64 * 1024];
-        while remaining > 0 {
-            let take = remaining.min(buffer.len() as u64) as usize;
-            stream
-                .read_exact(&mut buffer[..take])
-                .expect("read complete upload body");
-            body.extend_from_slice(&buffer[..take]);
-            remaining -= take as u64;
-        }
+        let content_length = upload_length(&mut stream, None);
+        let mut body = vec![0; content_length as usize];
+        stream
+            .read_exact(&mut body)
+            .expect("read complete upload body");
         let digest = hex::encode(Sha256::digest(&body));
         stream
             .get_mut()
@@ -722,34 +723,12 @@ fn spawn_hashing_upload_response(
     thread::spawn(move || {
         let (stream, _) = listener.accept().expect("accept upload");
         let mut stream = BufReader::new(stream);
-        let mut content_length = None;
         let mut headers = String::new();
-        loop {
-            let mut line = String::new();
-            stream.read_line(&mut line).expect("read upload header");
-            if line == "\r\n" {
-                break;
-            }
-            if let Some(value) = line
-                .strip_prefix("content-length:")
-                .or_else(|| line.strip_prefix("Content-Length:"))
-            {
-                content_length = Some(value.trim().parse::<u64>().expect("content length"));
-            }
-            headers.push_str(&line);
-        }
-        let content_length = content_length.expect("upload content length header");
-        let mut remaining = content_length;
+        let content_length = upload_length(&mut stream, Some(&mut headers));
         let mut hash = Sha256::new();
-        let mut buffer = [0_u8; 64 * 1024];
-        while remaining > 0 {
-            let take = remaining.min(buffer.len() as u64) as usize;
-            stream
-                .read_exact(&mut buffer[..take])
-                .expect("read complete upload body");
-            hash.update(&buffer[..take]);
-            remaining -= take as u64;
-        }
+        let received = std::io::copy(&mut stream.by_ref().take(content_length), &mut hash)
+            .expect("read complete upload body");
+        assert_eq!(received, content_length);
         stream
             .get_mut()
             .write_all(&response)
@@ -775,21 +754,7 @@ fn spawn_slow_upload_response(ingest: SlowUploadIngest) -> (String, mpsc::Receiv
     thread::spawn(move || {
         let (stream, _) = listener.accept().expect("accept slow upload");
         let mut stream = BufReader::new(stream);
-        let mut content_length = None;
-        loop {
-            let mut line = String::new();
-            stream.read_line(&mut line).expect("read upload header");
-            if line == "\r\n" {
-                break;
-            }
-            if let Some(value) = line
-                .strip_prefix("content-length:")
-                .or_else(|| line.strip_prefix("Content-Length:"))
-            {
-                content_length = Some(value.trim().parse::<u64>().expect("content length"));
-            }
-        }
-        let content_length = content_length.expect("upload content length header");
+        let content_length = upload_length(&mut stream, None);
         let mut received = 0_u64;
         let mut buffer = [0_u8; 64 * 1024];
         while received < content_length {
@@ -847,8 +812,7 @@ fn http_json_response(body: &str) -> Vec<u8> {
 }
 
 fn http_status_response(status: u16, reason: &str) -> Vec<u8> {
-    format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        .into_bytes()
+    http_error_response(status, reason, &[], "")
 }
 
 fn http_error_response(status: u16, reason: &str, headers: &[(&str, &str)], body: &str) -> Vec<u8> {
@@ -870,18 +834,46 @@ fn blossom_endpoint(base_url: String) -> crate::AppBlobEndpoint {
     }
 }
 
-fn operation_policy<'a>(
-    version: EncryptedMediaVersion,
-    endpoints: &'a [crate::AppBlobEndpoint],
-    allowed_locator_kinds: &'a [String],
-    allow_loopback_http: bool,
-) -> MediaOperationPolicy<'a> {
-    MediaOperationPolicy {
-        version,
-        default_endpoints: endpoints,
-        allowed_locator_kinds,
-        allow_loopback_http,
-    }
+async fn upload_v1(
+    transport: &BlossomHttpTransport,
+    endpoints: &[crate::AppBlobEndpoint],
+    server: Option<String>,
+    allowed: &[String],
+) -> Result<MediaUploadResult, AppError> {
+    upload_encrypted_media(
+        media_upload_request(server),
+        42,
+        &media_secret(),
+        MediaOperationPolicy {
+            version: EncryptedMediaVersion::V1,
+            default_endpoints: endpoints,
+            allowed_locator_kinds: allowed,
+            allow_loopback_http: true,
+        },
+        transport,
+    )
+    .await
+}
+
+async fn upload_v2(
+    request: MediaUploadRequest,
+    epoch: u64,
+    endpoints: &[crate::AppBlobEndpoint],
+    allowed: &[String],
+) -> Result<MediaUploadResult, AppError> {
+    upload_encrypted_media(
+        request,
+        epoch,
+        &media_secret(),
+        MediaOperationPolicy {
+            version: EncryptedMediaVersion::V2,
+            default_endpoints: endpoints,
+            allowed_locator_kinds: allowed,
+            allow_loopback_http: true,
+        },
+        &BlossomHttpTransport::new(true),
+    )
+    .await
 }
 
 fn media_upload_request(blossom_server: Option<String>) -> MediaUploadRequest {
@@ -909,7 +901,7 @@ fn media_secret() -> [u8; 32] {
 }
 
 fn http_not_found_response() -> Vec<u8> {
-    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+    http_status_response(404, "Not Found")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -921,17 +913,10 @@ async fn upload_encrypted_media_falls_back_to_second_blossom_endpoint() {
         blossom_endpoint(succeeding.clone()),
     ];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
-    let secret = media_secret();
 
-    let result = upload_encrypted_media(
-        media_upload_request(None),
-        42,
-        &secret,
-        operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
-        &BlossomHttpTransport::new(true),
-    )
-    .await
-    .expect("second Blossom endpoint should absorb first endpoint failure");
+    let result = upload_v1(&BlossomHttpTransport::new(true), &endpoints, None, &allowed)
+        .await
+        .expect("second Blossom endpoint should absorb first endpoint failure");
 
     let locator = &result.attachments[0].reference.locators[0];
     assert_eq!(locator.kind, BLOSSOM_LOCATOR_KIND_V1);
@@ -1079,17 +1064,10 @@ async fn blossom_fallback_reuses_the_identical_encrypted_body() {
         spawn_hashing_upload_response("localhost", http_json_response("{}"));
     let endpoints = [blossom_endpoint(failing), blossom_endpoint(succeeding)];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
-    let secret = media_secret();
 
-    upload_encrypted_media(
-        media_upload_request(None),
-        42,
-        &secret,
-        operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
-        &BlossomHttpTransport::new(true),
-    )
-    .await
-    .expect("second Blossom endpoint should accept the retry body");
+    upload_v1(&BlossomHttpTransport::new(true), &endpoints, None, &allowed)
+        .await
+        .expect("second Blossom endpoint should accept the retry body");
 
     assert_eq!(
         first_body.recv().unwrap(),
@@ -1098,11 +1076,8 @@ async fn blossom_fallback_reuses_the_identical_encrypted_body() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn blossom_upload_allows_response_gap_longer_than_read_timeout() {
-    let (server, received) = spawn_slow_upload_response(SlowUploadIngest::PauseAfterFirstChunk(
-        Duration::from_secs(16),
-    ));
+async fn assert_slow_ingest(ingest: SlowUploadIngest, expectation: &str) {
+    let (server, received) = spawn_slow_upload_response(ingest);
     let encrypted = bytes::Bytes::from(vec![0x5a; 40_405_416]);
     let encrypted_hash = hex::encode(Sha256::digest(&encrypted));
 
@@ -1114,30 +1089,29 @@ async fn blossom_upload_allows_response_gap_longer_than_read_timeout() {
         &BlossomHttpTransport::new(true),
     )
     .await
-    .expect("a bounded upload may wait more than the response read timeout while sending");
+    .expect(expectation);
 
     assert_eq!(received.recv().unwrap(), encrypted.len() as u64);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn blossom_upload_allows_continuous_slow_body_ingest() {
-    let (server, received) = spawn_slow_upload_response(SlowUploadIngest::Continuous {
-        delay_per_chunk: Duration::from_millis(30),
-    });
-    let encrypted = bytes::Bytes::from(vec![0x5a; 40_405_416]);
-    let encrypted_hash = hex::encode(Sha256::digest(&encrypted));
-
-    upload_blossom_blob(
-        &server,
-        encrypted.clone(),
-        &encrypted_hash,
-        &signing_keys(),
-        &BlossomHttpTransport::new(true),
+async fn blossom_upload_allows_response_gap_longer_than_read_timeout() {
+    assert_slow_ingest(
+        SlowUploadIngest::PauseAfterFirstChunk(Duration::from_secs(16)),
+        "a bounded upload may wait more than the response read timeout while sending",
     )
-    .await
-    .expect("continuous request-body progress may exceed the response read timeout");
+    .await;
+}
 
-    assert_eq!(received.recv().unwrap(), encrypted.len() as u64);
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blossom_upload_allows_continuous_slow_body_ingest() {
+    assert_slow_ingest(
+        SlowUploadIngest::Continuous {
+            delay_per_chunk: Duration::from_millis(30),
+        },
+        "continuous request-body progress may exceed the response read timeout",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1161,15 +1135,9 @@ async fn encrypted_media_round_trip_crosses_the_previous_64_mib_limit() {
         blossom_server: None,
     };
 
-    let result = upload_encrypted_media(
-        request,
-        42,
-        &secret,
-        operation_policy(EncryptedMediaVersion::V2, &endpoints, &allowed, true),
-        &BlossomHttpTransport::new(true),
-    )
-    .await
-    .expect("payload above the previous limit should upload");
+    let result = upload_v2(request, 42, &endpoints, &allowed)
+        .await
+        .expect("payload above the previous limit should upload");
 
     let attachment = &result.attachments[0];
     let downloaded = download_encrypted_media(
@@ -1196,18 +1164,11 @@ async fn encrypted_media_download_records_network_integrity_and_crypto_phases() 
     let endpoints = [blossom_endpoint(server)];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
     let secret = media_secret();
-    let upload = upload_encrypted_media(
-        media_upload_request(None),
-        42,
-        &secret,
-        operation_policy(EncryptedMediaVersion::V2, &endpoints, &allowed, true),
-        &BlossomHttpTransport::new(true),
-    )
-    .await
-    .expect("fixture upload should succeed");
+    let upload = upload_v2(media_upload_request(None), 42, &endpoints, &allowed)
+        .await
+        .expect("fixture upload should succeed");
     let telemetry = marmot_observability::PerformanceRecorder::default();
-    let transport =
-        BlossomHttpTransport::for_test(true, Duration::from_secs(60), Duration::from_secs(1));
+    let transport = download_transport();
 
     download_encrypted_media_with_transport(
         upload.attachments[0].reference.clone(),
@@ -1246,15 +1207,9 @@ async fn an_imported_file_key_opens_the_download_without_the_epoch_secret() {
     let endpoints = [blossom_endpoint(server)];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
     let secret = media_secret();
-    let upload = upload_encrypted_media(
-        media_upload_request(None),
-        42,
-        &secret,
-        operation_policy(EncryptedMediaVersion::V2, &endpoints, &allowed, true),
-        &BlossomHttpTransport::new(true),
-    )
-    .await
-    .expect("fixture upload should succeed");
+    let upload = upload_v2(media_upload_request(None), 42, &endpoints, &allowed)
+        .await
+        .expect("fixture upload should succeed");
     let reference = upload.attachments[0].reference.clone();
     let file_key = media_file_key_for_reference(&secret, &reference).unwrap();
     let transport = BlossomHttpTransport::new(true);
@@ -1292,29 +1247,14 @@ async fn encrypted_media_v2_upload_emits_v2_and_fresh_nonces() {
     let server = spawn_http_responses(vec![http_json_response("{}"), http_json_response("{}")]);
     let endpoints = [blossom_endpoint(server)];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
-    let secret = media_secret();
     let mut request = media_upload_request(None);
     request.attachments[0].file_name = " Diagram.PNG ".to_owned();
     request.attachments[0].media_type = " IMAGE/JPG ; charset=utf-8".to_owned();
 
-    let first = upload_encrypted_media(
-        request.clone(),
-        42,
-        &secret,
-        operation_policy(EncryptedMediaVersion::V2, &endpoints, &allowed, true),
-        &BlossomHttpTransport::new(true),
-    )
-    .await
-    .unwrap();
-    let second = upload_encrypted_media(
-        request,
-        42,
-        &secret,
-        operation_policy(EncryptedMediaVersion::V2, &endpoints, &allowed, true),
-        &BlossomHttpTransport::new(true),
-    )
-    .await
-    .unwrap();
+    let first = upload_v2(request.clone(), 42, &endpoints, &allowed)
+        .await
+        .unwrap();
+    let second = upload_v2(request, 42, &endpoints, &allowed).await.unwrap();
     let first = &first.attachments[0].reference;
     let second = &second.attachments[0].reference;
     assert_eq!(first.version, ENCRYPTED_MEDIA_FORMAT_V2);
@@ -1355,13 +1295,11 @@ struct CountingNostrSigner {
     calls: Arc<AtomicUsize>,
 }
 
+pub(super) type SignerReply<'a, T> =
+    transport_nostr_peeler::SignerFuture<'a, Result<T, transport_nostr_peeler::MarmotSignerError>>;
+
 impl transport_nostr_peeler::MarmotNostrSigner for CountingNostrSigner {
-    fn get_public_key(
-        &self,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<nostr::prelude::PublicKey, transport_nostr_peeler::MarmotSignerError>,
-    > {
+    fn get_public_key(&self) -> SignerReply<'_, nostr::prelude::PublicKey> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Err("signer must not be invoked for unsafe URLs".into()) })
     }
@@ -1369,10 +1307,7 @@ impl transport_nostr_peeler::MarmotNostrSigner for CountingNostrSigner {
     fn sign_event(
         &self,
         _unsigned: nostr::prelude::UnsignedEvent,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<nostr::prelude::Event, transport_nostr_peeler::MarmotSignerError>,
-    > {
+    ) -> SignerReply<'_, nostr::prelude::Event> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Err("signer must not be invoked for unsafe URLs".into()) })
     }
@@ -1381,10 +1316,7 @@ impl transport_nostr_peeler::MarmotNostrSigner for CountingNostrSigner {
         &'a self,
         _public_key: &'a nostr::prelude::PublicKey,
         _content: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
+    ) -> SignerReply<'a, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Err("unused".into()) })
     }
@@ -1393,10 +1325,7 @@ impl transport_nostr_peeler::MarmotNostrSigner for CountingNostrSigner {
         &'a self,
         _public_key: &'a nostr::prelude::PublicKey,
         _payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
+    ) -> SignerReply<'a, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Err("unused".into()) })
     }
@@ -1405,10 +1334,7 @@ impl transport_nostr_peeler::MarmotNostrSigner for CountingNostrSigner {
         &'a self,
         _public_key: &'a nostr::prelude::PublicKey,
         _content: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
+    ) -> SignerReply<'a, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Err("unused".into()) })
     }
@@ -1417,10 +1343,7 @@ impl transport_nostr_peeler::MarmotNostrSigner for CountingNostrSigner {
         &'a self,
         _public_key: &'a nostr::prelude::PublicKey,
         _payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
+    ) -> SignerReply<'a, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Err("unused".into()) })
     }
@@ -1435,27 +1358,29 @@ async fn blossom_upload_and_delete_reject_unsafe_urls_without_invoking_signer() 
     let body = bytes::Bytes::from_static(b"encrypted bytes");
     let hash = hex::encode(Sha256::digest(&body));
 
-    let literal_transport = BlossomHttpTransport::new(false);
-    for server in [
-        "http://127.0.0.1:8080",
-        "https://10.0.0.1",
-        "https://user:pass@blossom.example",
-    ] {
-        let upload_err =
-            upload_blossom_blob(server, body.clone(), &hash, &signer, &literal_transport)
-                .await
-                .unwrap_err();
+    let assert_unsafe = async |server: &str, transport: &BlossomHttpTransport| {
+        let upload_err = upload_blossom_blob(server, body.clone(), &hash, &signer, transport)
+            .await
+            .unwrap_err();
         assert!(
             matches!(upload_err, AppError::UnsafeMediaFetch(_)),
             "upload to {server} must fail with UnsafeMediaFetch, got {upload_err:?}"
         );
-        let delete_err = delete_blossom_blob(server, &hash, &signer, &literal_transport)
+        let delete_err = delete_blossom_blob(server, &hash, &signer, transport)
             .await
             .unwrap_err();
         assert!(
             matches!(delete_err, AppError::UnsafeMediaFetch(_)),
             "delete on {server} must fail with UnsafeMediaFetch, got {delete_err:?}"
         );
+    };
+    let literal_transport = BlossomHttpTransport::new(false);
+    for server in [
+        "http://127.0.0.1:8080",
+        "https://10.0.0.1",
+        "https://user:pass@blossom.example",
+    ] {
+        assert_unsafe(server, &literal_transport).await;
     }
 
     let private_resolver: DnsResolver = Arc::new(|_host, port| {
@@ -1467,26 +1392,7 @@ async fn blossom_upload_and_delete_reject_unsafe_urls_without_invoking_signer() 
         Duration::from_secs(5),
         private_resolver,
     );
-    let upload_err = upload_blossom_blob(
-        "https://private.example",
-        body,
-        &hash,
-        &signer,
-        &dns_transport,
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        matches!(upload_err, AppError::UnsafeMediaFetch(_)),
-        "DNS-resolved private IP upload must fail with UnsafeMediaFetch, got {upload_err:?}"
-    );
-    let delete_err = delete_blossom_blob("https://private.example", &hash, &signer, &dns_transport)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(delete_err, AppError::UnsafeMediaFetch(_)),
-        "DNS-resolved private IP delete must fail with UnsafeMediaFetch, got {delete_err:?}"
-    );
+    assert_unsafe("https://private.example", &dns_transport).await;
 
     assert_eq!(
         calls.load(Ordering::SeqCst),
@@ -1632,7 +1538,7 @@ pub(crate) fn test_jpeg_with_exif_secret(orientation: u8, secret: &[u8]) -> Vec<
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn profile_image_upload_strips_exif_metadata_and_rejects_malformed_containers() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     // Truncated PNG must be rejected before any network call.
     let err = upload_profile_image(
@@ -1652,34 +1558,10 @@ async fn profile_image_upload_strips_exif_metadata_and_rejects_malformed_contain
     let server = format!("http://{}", listener.local_addr().unwrap());
     let capture = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut buf = Vec::new();
-        let mut tmp = [0_u8; 4096];
-        let header_end = loop {
-            let n = stream.read(&mut tmp).await.unwrap();
-            buf.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-        };
-        let headers = String::from_utf8_lossy(&buf[..header_end]);
-        let content_len = headers
-            .lines()
-            .find_map(|line| {
-                let (k, v) = line.split_once(':')?;
-                k.eq_ignore_ascii_case("content-length")
-                    .then(|| v.trim().parse::<usize>().ok())
-                    .flatten()
-            })
-            .unwrap();
-        while buf.len() < header_end + content_len {
-            let n = stream.read(&mut tmp).await.unwrap();
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        let body = buf[header_end..header_end + content_len].to_vec();
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-            .await
-            .unwrap();
+        let mut reader = tokio::io::BufReader::new(&mut stream);
+        let headers = read_headers(&mut reader).await;
+        let body = read_upload_body(&mut reader, &headers).await;
+        stream.write_all(&http_json_response("{}")).await.unwrap();
         body
     });
 
@@ -1713,7 +1595,7 @@ async fn profile_image_upload_strips_exif_metadata_and_rejects_malformed_contain
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upload_encrypted_media_strips_exif_from_images_and_rejects_malformed_images() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
     let secret = media_secret();
@@ -1732,94 +1614,52 @@ async fn upload_encrypted_media_strips_exif_from_images_and_rejects_malformed_im
         blossom_server: Some("http://127.0.0.1:9".into()),
         message_tags: Vec::new(),
     };
-    assert!(
-        upload_encrypted_media(
-            bad_request,
-            7,
-            &secret,
-            operation_policy(EncryptedMediaVersion::V2, &[], &allowed, true),
-            &BlossomHttpTransport::new(true),
-        )
-        .await
-        .is_err()
-    );
+    assert!(upload_v2(bad_request, 7, &[], &allowed).await.is_err());
 
     // Upload one EXIF-bearing JPEG (even declared as application/octet-stream)
     // and one plain non-raster payload, then download and verify both.
-    let blobs = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
-        String,
-        Vec<u8>,
-    >::new()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_url = format!("http://{}", listener.local_addr().unwrap());
-    let server_blobs = blobs.clone();
     let server_base = server_url.clone();
     let server = tokio::spawn(async move {
+        let mut blobs = std::collections::HashMap::new();
         for _ in 0..4 {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
-            let mut buf = Vec::new();
-            let mut tmp = [0_u8; 4096];
-            let header_end = loop {
-                let n = stream.read(&mut tmp).await.unwrap();
-                if n == 0 {
-                    break buf.len();
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
-                }
-            };
-            let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-            let first_line = headers.lines().next().unwrap_or_default().to_owned();
+            let mut reader = tokio::io::BufReader::new(&mut stream);
+            let headers = read_headers(&mut reader).await;
+            let first_line = headers.lines().next().unwrap_or_default();
             if first_line.starts_with("PUT ") {
-                let content_len = headers
-                    .lines()
-                    .find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        k.eq_ignore_ascii_case("content-length")
-                            .then(|| v.trim().parse::<usize>().ok())
-                            .flatten()
-                    })
-                    .unwrap_or(0);
-                while buf.len() < header_end + content_len {
-                    let n = stream.read(&mut tmp).await.unwrap();
-                    buf.extend_from_slice(&tmp[..n]);
-                }
-                let body = buf[header_end..header_end + content_len].to_vec();
+                let body = read_upload_body(&mut reader, &headers).await;
                 let hash = hex::encode(Sha256::digest(&body));
-                server_blobs.lock().unwrap().insert(hash.clone(), body);
+                blobs.insert(hash.clone(), body);
                 let desc = serde_json::json!({
                     "url": format!("{server_base}/{hash}.bin"),
                     "sha256": hash,
                 })
                 .to_string();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{desc}",
-                    desc.len()
-                );
-                stream.write_all(resp.as_bytes()).await.unwrap();
+                stream.write_all(&http_json_response(&desc)).await.unwrap();
             } else if first_line.starts_with("GET ") {
                 let path = first_line.split_whitespace().nth(1).unwrap_or_default();
                 let hash = path
                     .trim_start_matches('/')
                     .strip_suffix(".bin")
                     .unwrap_or_default();
-                let body = server_blobs.lock().unwrap().get(hash).cloned().unwrap();
+                let body = blobs.get(hash).unwrap();
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 stream.write_all(resp.as_bytes()).await.unwrap();
-                stream.write_all(&body).await.unwrap();
+                stream.write_all(body).await.unwrap();
             }
         }
     });
 
     let jpeg = test_jpeg_with_exif_secret(1, b"GPS:48.8566,2.3522;ChatCam\0");
     let raw_doc = b"%PDF-1.7\nhello world".to_vec();
-    let upload = upload_encrypted_media(
+    let upload = upload_v2(
         MediaUploadRequest {
             attachments: vec![
                 MediaUploadAttachmentRequest {
@@ -1843,9 +1683,8 @@ async fn upload_encrypted_media_strips_exif_from_images_and_rejects_malformed_im
             message_tags: Vec::new(),
         },
         7,
-        &secret,
-        operation_policy(EncryptedMediaVersion::V2, &[], &allowed, true),
-        &BlossomHttpTransport::new(true),
+        &[],
+        &allowed,
     )
     .await
     .unwrap();
@@ -1902,17 +1741,10 @@ async fn upload_encrypted_media_reports_all_blossom_endpoint_failures() {
         blossom_endpoint(first.clone()),
         blossom_endpoint(second.clone()),
     ];
-    let secret = media_secret();
 
-    let err = upload_encrypted_media(
-        media_upload_request(None),
-        42,
-        &secret,
-        operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
-        &BlossomHttpTransport::new(true),
-    )
-    .await
-    .expect_err("all failing endpoints should aggregate their failures");
+    let err = upload_v1(&BlossomHttpTransport::new(true), &endpoints, None, &[])
+        .await
+        .expect_err("all failing endpoints should aggregate their failures");
 
     let AppError::BlobStore(message) = err else {
         panic!("expected aggregated BlobStore error");
@@ -1929,29 +1761,36 @@ async fn upload_encrypted_media_reports_all_blossom_endpoint_failures() {
     );
 }
 
+async fn upload_rejection(
+    status: u16,
+    reason: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> String {
+    let server = spawn_http_response(http_error_response(status, reason, headers, body));
+    upload_v1(
+        &BlossomHttpTransport::new(true),
+        &[blossom_endpoint(server)],
+        None,
+        &[],
+    )
+    .await
+    .expect_err("the server rejection should fail the upload")
+    .to_string()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upload_encrypted_media_preserves_privacy_safe_blossom_rejection_reason() {
-    let rejecting = spawn_http_response(http_error_response(
+    let message = upload_rejection(
         415,
         "Unsupported Media Type",
         &[],
         "upload rejected: unsupported media type application/octet-stream",
-    ));
-    let endpoints = [blossom_endpoint(rejecting)];
-    let secret = media_secret();
-
-    let error = upload_encrypted_media(
-        media_upload_request(None),
-        42,
-        &secret,
-        operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
-        &BlossomHttpTransport::new(true),
     )
-    .await
-    .expect_err("the server rejection should fail the upload");
+    .await;
 
     assert_eq!(
-        error.to_string(),
+        message,
         "blob store request failed: upload failed for all Blossom servers: server 1: upload returned HTTP 415: upload rejected: unsupported media type application/octet-stream"
     );
 }
@@ -1959,7 +1798,7 @@ async fn upload_encrypted_media_preserves_privacy_safe_blossom_rejection_reason(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upload_encrypted_media_drops_sensitive_blossom_rejection_reason() {
     let secret_value = "11".repeat(32);
-    let rejecting = spawn_http_response(http_error_response(
+    let message = upload_rejection(
         403,
         "Forbidden",
         &[(
@@ -1967,20 +1806,8 @@ async fn upload_encrypted_media_drops_sensitive_blossom_rejection_reason() {
             &format!("blob https://media.example/{secret_value} is forbidden"),
         )],
         "",
-    ));
-    let endpoints = [blossom_endpoint(rejecting)];
-    let secret = media_secret();
-
-    let error = upload_encrypted_media(
-        media_upload_request(None),
-        42,
-        &secret,
-        operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
-        &BlossomHttpTransport::new(true),
     )
-    .await
-    .expect_err("the server rejection should fail the upload");
-    let message = error.to_string();
+    .await;
 
     assert!(message.contains("upload returned HTTP 403"));
     assert!(!message.contains("media.example"));
@@ -1990,7 +1817,7 @@ async fn upload_encrypted_media_drops_sensitive_blossom_rejection_reason() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upload_encrypted_media_drops_punctuated_hash_rejection_reason() {
     let secret_value = "11".repeat(32);
-    let rejecting = spawn_http_response(http_error_response(
+    let message = upload_rejection(
         409,
         "Conflict",
         &[(
@@ -1998,20 +1825,8 @@ async fn upload_encrypted_media_drops_punctuated_hash_rejection_reason() {
             &format!("duplicate-blob-{secret_value}-already-exists"),
         )],
         "",
-    ));
-    let endpoints = [blossom_endpoint(rejecting)];
-    let secret = media_secret();
-
-    let error = upload_encrypted_media(
-        media_upload_request(None),
-        42,
-        &secret,
-        operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
-        &BlossomHttpTransport::new(true),
     )
-    .await
-    .expect_err("the server rejection should fail the upload");
-    let message = error.to_string();
+    .await;
 
     assert!(message.contains("upload returned HTTP 409"));
     assert!(!message.contains(&secret_value));
@@ -2019,7 +1834,7 @@ async fn upload_encrypted_media_drops_punctuated_hash_rejection_reason() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upload_encrypted_media_drops_uuid_rejection_reason() {
-    let rejecting = spawn_http_response(http_error_response(
+    let message = upload_rejection(
         403,
         "Forbidden",
         &[(
@@ -2027,20 +1842,8 @@ async fn upload_encrypted_media_drops_uuid_rejection_reason() {
             "upload id 123e4567-e89b-12d3-a456-426614174000 already used",
         )],
         "",
-    ));
-    let endpoints = [blossom_endpoint(rejecting)];
-    let secret = media_secret();
-
-    let error = upload_encrypted_media(
-        media_upload_request(None),
-        42,
-        &secret,
-        operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
-        &BlossomHttpTransport::new(true),
     )
-    .await
-    .expect_err("the server rejection should fail the upload");
-    let message = error.to_string();
+    .await;
 
     assert!(message.contains("upload returned HTTP 403"));
     assert!(!message.contains("123e4567"));
@@ -2048,25 +1851,13 @@ async fn upload_encrypted_media_drops_uuid_rejection_reason() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upload_encrypted_media_drops_non_http_url_scheme_rejection_reason() {
-    let rejecting = spawn_http_response(http_error_response(
+    let message = upload_rejection(
         403,
         "Forbidden",
         &[("X-Reason", "denied, use relay wss://relay.example instead")],
         "",
-    ));
-    let endpoints = [blossom_endpoint(rejecting)];
-    let secret = media_secret();
-
-    let error = upload_encrypted_media(
-        media_upload_request(None),
-        42,
-        &secret,
-        operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
-        &BlossomHttpTransport::new(true),
     )
-    .await
-    .expect_err("the server rejection should fail the upload");
-    let message = error.to_string();
+    .await;
 
     assert!(message.contains("upload returned HTTP 403"));
     assert!(!message.contains("relay.example"));
@@ -2097,14 +1888,12 @@ async fn explicit_blossom_server_override_skips_default_endpoint_failover() {
     let override_server = spawn_http_response(http_status_response(500, "Internal Server Error"));
     let default_server = spawn_http_response(http_json_response("{}"));
     let endpoints = [blossom_endpoint(default_server.clone())];
-    let secret = media_secret();
 
-    let err = upload_encrypted_media(
-        media_upload_request(Some(override_server.clone())),
-        42,
-        &secret,
-        operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
+    let err = upload_v1(
         &BlossomHttpTransport::new(true),
+        &endpoints,
+        Some(override_server.clone()),
+        &[],
     )
     .await
     .expect_err("explicit override must remain a single-server bypass");
@@ -2176,13 +1965,20 @@ fn structurally_malformed_reference_is_rejected_on_ingest() {
     assert!(!media_imeta_tags_are_valid(&[tag], false));
 }
 
+#[track_caller]
+fn assert_invalid_locator(locator: String, reason: &str) {
+    let tag = tag_with_locator(locator);
+    let err = media_attachment_from_imeta_tag(&tag, None, false).unwrap_err();
+    assert!(err.to_string().contains(reason), "{err}");
+    assert!(!media_imeta_tags_are_valid(&[tag], false));
+}
+
 #[test]
 fn imeta_parser_rejects_non_https_media_locator() {
-    let tag = tag_with_locator(format!("http://media.example/{}.bin", valid_hash()));
-    let err = media_attachment_from_imeta_tag(&tag, None, false).unwrap_err();
-
-    assert!(err.to_string().contains("scheme must be https"));
-    assert!(!media_imeta_tags_are_valid(&[tag], false));
+    assert_invalid_locator(
+        format!("http://media.example/{}.bin", valid_hash()),
+        "scheme must be https",
+    );
 }
 
 #[test]
@@ -2219,12 +2015,8 @@ fn media_fetch_candidates_deduplicate_non_adjacent_fallback_urls() {
         kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
         value: format!("https://other.example/{}.bin", reference.ciphertext_sha256),
     });
-    let fallback = [crate::AppBlobEndpoint {
-        locator_kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
-        base_url: "https://media.example".to_owned(),
-    }];
-
-    let candidates = encrypted_media_fetch_candidates(&reference, &fallback);
+    let fallback = [blossom_endpoint("https://media.example".into())];
+    let candidates = encrypted_media_fetch_candidates_with_policy(&reference, &[], &fallback, true);
 
     assert_eq!(candidates.len(), 2);
     assert_eq!(candidates[0], duplicate_url);
@@ -2238,26 +2030,18 @@ fn encrypted_media_fetch_candidates_with_policy_enforces_trusted_servers_only_an
         kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
         value: sender_url.clone(),
     }];
-    let trusted = [crate::AppBlobEndpoint {
-        locator_kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
-        base_url: "https://trusted.example".to_owned(),
-    }];
-    let group_fallback = [crate::AppBlobEndpoint {
-        locator_kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
-        base_url: "https://group.example".to_owned(),
-    }];
+    let trusted = [blossom_endpoint("https://trusted.example".into())];
+    let group_fallback = [blossom_endpoint("https://group.example".into())];
 
     // Automatic under TrustedServersOnly (allow_untrusted_locators = false):
     // ONLY deployment-trusted endpoints by hash; zero group or sender locators.
     let auto_candidates =
         encrypted_media_fetch_candidates_with_policy(&reference, &trusted, &group_fallback, false);
-    assert_eq!(
-        auto_candidates,
-        vec![format!(
-            "https://trusted.example/{}.bin",
-            reference.ciphertext_sha256
-        )]
+    let trusted_url = format!(
+        "https://trusted.example/{}.bin",
+        reference.ciphertext_sha256
     );
+    assert_eq!(auto_candidates, std::slice::from_ref(&trusted_url));
 
     // Explicit tap or AllowSenderLocators (allow_untrusted_locators = true):
     // trusted first, then group fallback, then sender imeta locator last.
@@ -2266,10 +2050,7 @@ fn encrypted_media_fetch_candidates_with_policy_enforces_trusted_servers_only_an
     assert_eq!(
         explicit_candidates,
         vec![
-            format!(
-                "https://trusted.example/{}.bin",
-                reference.ciphertext_sha256
-            ),
+            trusted_url,
             format!("https://group.example/{}.bin", reference.ciphertext_sha256),
             sender_url,
         ]
@@ -2582,24 +2363,41 @@ fn loopback_locator_validation_follows_runtime_flag_not_build_profile() {
     assert!(media_imeta_tags_are_valid(tags, true));
 }
 
+async fn assert_no_supported_locators(
+    reference: &MediaAttachmentReference,
+    endpoints: &[crate::AppBlobEndpoint],
+    allowed: &[String],
+    loopback: bool,
+    expectation: &str,
+) {
+    let transport = BlossomHttpTransport::new(loopback);
+    let err =
+        fetch_encrypted_media_blob_with_observer(reference, endpoints, allowed, &transport, None)
+            .await
+            .expect_err(expectation);
+    match err {
+        AppError::MediaUnfetchable(message) => assert!(
+            message.contains("no supported locators"),
+            "expected unfetchable error, got: {message}"
+        ),
+        other => panic!("expected MediaUnfetchable, got {other:?}"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_config_does_not_fetch_loopback_endpoint() {
     // With the dev/test gate off, a loopback-HTTP locator is dropped from the
     // candidate set, so no GET is issued and the fetch fails as "no supported
     // locators" rather than attempting to reach the local host.
     let reference = loopback_reference();
-    let err = fetch_encrypted_media_blob(&reference, &[], &[], false)
-        .await
-        .expect_err("loopback-only reference must be unfetchable in production");
-    match err {
-        AppError::MediaUnfetchable(message) => {
-            assert!(
-                message.contains("no supported locators"),
-                "expected unfetchable error, got: {message}"
-            );
-        }
-        other => panic!("expected MediaUnfetchable, got {other:?}"),
-    }
+    assert_no_supported_locators(
+        &reference,
+        &[],
+        &[],
+        false,
+        "loopback-only reference must be unfetchable in production",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2617,20 +2415,15 @@ async fn loopback_fallback_endpoint_is_skipped_in_production() {
         kind: "ipfs-v1".to_owned(),
         value: "ipfs://bafyexample".to_owned(),
     });
-    let fallback = [crate::AppBlobEndpoint {
-        locator_kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
-        base_url: "http://127.0.0.1:8080".to_owned(),
-    }];
-    let err = fetch_encrypted_media_blob(&reference, &fallback, &[], false)
-        .await
-        .expect_err("loopback fallback must be unfetchable in production");
-    match err {
-        AppError::MediaUnfetchable(message) => assert!(
-            message.contains("no supported locators"),
-            "expected unfetchable error, got: {message}"
-        ),
-        other => panic!("expected MediaUnfetchable, got {other:?}"),
-    }
+    let fallback = [blossom_endpoint("http://127.0.0.1:8080".to_owned())];
+    assert_no_supported_locators(
+        &reference,
+        &fallback,
+        &[],
+        false,
+        "loopback fallback must be unfetchable in production",
+    )
+    .await;
     // The loopback fallback would survive the candidate filter only when the
     // dev/test gate is on; assert the classifier agrees so the gate stays the
     // single decision point.
@@ -2648,26 +2441,20 @@ async fn out_of_policy_blossom_locator_is_unfetchable_not_a_hard_error() {
     // supported locators") rather than a hard error that looks like content
     // corruption. The reference itself stays structurally valid and the
     // message was already delivered at ingest.
-    let mut reference = loopback_reference();
     // Use a routable https locator so loopback gating is not what skips it;
     // the only reason it is unfetchable is the out-of-policy locator kind.
-    reference.locators = vec![MediaLocator {
-        kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
-        value: format!("https://media.example/{}.bin", "11".repeat(32)),
-    }];
+    let reference = blossom_reference();
     // A non-empty policy that allows only a non-blossom kind: blossom is out
     // of policy, so there is no fetchable locator for this client.
     let allowed = vec!["ipfs-v1".to_owned()];
-    let err = fetch_encrypted_media_blob(&reference, &[], &allowed, true)
-        .await
-        .expect_err("an out-of-policy blossom locator must be unfetchable");
-    match err {
-        AppError::MediaUnfetchable(message) => assert!(
-            message.contains("no supported locators"),
-            "expected unfetchable error, got: {message}"
-        ),
-        other => panic!("expected MediaUnfetchable, got {other:?}"),
-    }
+    assert_no_supported_locators(
+        &reference,
+        &[],
+        &allowed,
+        true,
+        "an out-of-policy blossom locator must be unfetchable",
+    )
+    .await;
     // The reference is still structurally valid: out-of-policy is a
     // fetchability concern, not a structural one.
     reference
@@ -2677,11 +2464,10 @@ async fn out_of_policy_blossom_locator_is_unfetchable_not_a_hard_error() {
 
 #[test]
 fn imeta_parser_rejects_private_ip_media_locator() {
-    let tag = tag_with_locator(format!("https://10.0.0.5/{}.bin", valid_hash()));
-    let err = media_attachment_from_imeta_tag(&tag, None, false).unwrap_err();
-
-    assert!(err.to_string().contains("public unicast"));
-    assert!(!media_imeta_tags_are_valid(&[tag], false));
+    assert_invalid_locator(
+        format!("https://10.0.0.5/{}.bin", valid_hash()),
+        "public unicast",
+    );
 }
 
 #[test]
@@ -2695,11 +2481,7 @@ fn imeta_parser_rejects_ipv6_transition_prefix_media_locators() {
             valid_hash()
         ),
     ] {
-        let tag = tag_with_locator(locator);
-        let err = media_attachment_from_imeta_tag(&tag, None, false).unwrap_err();
-
-        assert!(err.to_string().contains("public unicast"));
-        assert!(!media_imeta_tags_are_valid(&[tag], false));
+        assert_invalid_locator(locator, "public unicast");
     }
 }
 
@@ -2707,11 +2489,10 @@ fn imeta_parser_rejects_ipv6_transition_prefix_media_locators() {
 fn imeta_parser_rejects_ipv6_documentation_3fff_media_locator() {
     // 3fff::/20 (RFC 9637) is documentation space that sits inside global-unicast
     // 2000::/3, so it must be rejected explicitly (canonical unsafe-host set).
-    let tag = tag_with_locator(format!("https://[3fff::1]/{}.bin", valid_hash()));
-    let err = media_attachment_from_imeta_tag(&tag, None, false).unwrap_err();
-
-    assert!(err.to_string().contains("public unicast"));
-    assert!(!media_imeta_tags_are_valid(&[tag], false));
+    assert_invalid_locator(
+        format!("https://[3fff::1]/{}.bin", valid_hash()),
+        "public unicast",
+    );
 }
 
 #[test]
@@ -2724,23 +2505,18 @@ fn imeta_parser_accepts_public_ipv6_media_locator() {
 
 #[test]
 fn imeta_parser_rejects_locator_without_content_hash() {
-    let tag = tag_with_locator("https://media.example/download.bin".to_owned());
-    let err = media_attachment_from_imeta_tag(&tag, None, false).unwrap_err();
-
-    assert!(
-        err.to_string()
-            .contains("must include the encrypted blob hash")
+    assert_invalid_locator(
+        "https://media.example/download.bin".to_owned(),
+        "must include the encrypted blob hash",
     );
-    assert!(!media_imeta_tags_are_valid(&[tag], false));
 }
 
 #[test]
 fn imeta_parser_rejects_locator_hash_mismatch() {
-    let tag = tag_with_locator(format!("https://media.example/{}.bin", "33".repeat(32)));
-    let err = media_attachment_from_imeta_tag(&tag, None, false).unwrap_err();
-
-    assert!(err.to_string().contains("hash does not match"));
-    assert!(!media_imeta_tags_are_valid(&[tag], false));
+    assert_invalid_locator(
+        format!("https://media.example/{}.bin", "33".repeat(32)),
+        "hash does not match",
+    );
 }
 
 #[test]
@@ -2789,6 +2565,24 @@ fn blossom_redirect_validation_rejects_cross_scheme_private_ip_and_cross_domain(
             "expected {expected:?}, got {err}"
         );
     }
+}
+
+fn download_transport() -> BlossomHttpTransport {
+    BlossomHttpTransport::for_test(true, Duration::from_secs(60), Duration::from_secs(1))
+}
+
+async fn fetch_blob(
+    reference: &MediaAttachmentReference,
+    transport: &BlossomHttpTransport,
+) -> Result<Vec<u8>, AppError> {
+    fetch_encrypted_media_blob_with_observer(
+        reference,
+        &[],
+        &[BLOSSOM_LOCATOR_KIND_V1.to_owned()],
+        transport,
+        None,
+    )
+    .await
 }
 
 fn blob_reference_for_servers(body: &[u8], servers: &[String]) -> MediaAttachmentReference {
@@ -2844,22 +2638,17 @@ async fn uploads_reuse_renewed_pool() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_same_origin_downloads_reuse_one_vetted_pool() {
     let (server_url, accepted, server) = spawn_keep_alive_http_server(b"hello", 3).await;
-    let transport =
-        BlossomHttpTransport::for_test(true, Duration::from_secs(60), Duration::from_secs(1));
+    let transport = download_transport();
     let url = format!("{server_url}/{}.bin", valid_hash());
 
-    assert_eq!(
-        fetch_blossom_blob_with_transport(&url, &transport)
-            .await
-            .unwrap(),
-        b"hello"
-    );
-    assert_eq!(
-        fetch_blossom_blob_with_transport(&url, &transport)
-            .await
-            .unwrap(),
-        b"hello"
-    );
+    for _ in 0..2 {
+        assert_eq!(
+            fetch_blossom_blob_with_transport(&url, &transport)
+                .await
+                .unwrap(),
+            b"hello"
+        );
+    }
 
     assert_eq!(
         transport.pools_built(),
@@ -2870,8 +2659,7 @@ async fn repeated_same_origin_downloads_reuse_one_vetted_pool() {
     // The server counts a connection before it answers on it, so each count
     // below is settled once the fetch returns.
     let accepted_before_other = accepted.load(Ordering::SeqCst);
-    let other =
-        BlossomHttpTransport::for_test(true, Duration::from_secs(60), Duration::from_secs(1));
+    let other = download_transport();
     assert_eq!(
         fetch_blossom_blob_with_transport(&url, &other)
             .await
@@ -2956,15 +2744,12 @@ async fn stalled_first_locator_reaches_healthy_fallback_within_startup_bound() {
     let reference = blob_reference_for_servers(body, &[stalled_url, healthy_url]);
     let transport =
         BlossomHttpTransport::for_test(true, Duration::from_secs(60), Duration::from_millis(500));
-    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
 
-    let downloaded = tokio::time::timeout(
-        Duration::from_secs(2),
-        fetch_encrypted_media_blob_with_transport(&reference, &[], &allowed, &transport),
-    )
-    .await
-    .expect("healthy fallback must be reached promptly")
-    .expect("healthy fallback must succeed");
+    let downloaded =
+        tokio::time::timeout(Duration::from_secs(2), fetch_blob(&reference, &transport))
+            .await
+            .expect("healthy fallback must be reached promptly")
+            .expect("healthy fallback must succeed");
     stalled_server.abort();
 
     assert_eq!(downloaded, body);
@@ -2989,9 +2774,8 @@ async fn locator_failover_shares_one_end_to_end_transfer_deadline() {
         Duration::from_millis(80),
         TRANSFER_DEADLINE,
     );
-    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
     let started = tokio::time::Instant::now();
-    let download = fetch_encrypted_media_blob_with_transport(&reference, &[], &allowed, &transport);
+    let download = fetch_blob(&reference, &transport);
     let driver = async move {
         first_seen.await.unwrap();
         // The first startup allowance is 80 ms. One extra virtual millisecond
@@ -3043,13 +2827,11 @@ async fn slow_progressing_locator_is_not_cut_off_by_equal_fallback_share() {
         Duration::from_millis(80),
         GLOBAL_DEADLINE,
     );
-    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
     let started = Instant::now();
 
-    let downloaded =
-        fetch_encrypted_media_blob_with_transport(&reference, &[], &allowed, &transport)
-            .await
-            .expect("continuous valid progress must outlive the former equal share");
+    let downloaded = fetch_blob(&reference, &transport)
+        .await
+        .expect("continuous valid progress must outlive the former equal share");
     let elapsed = started.elapsed();
     primary.abort();
     fallback_a.abort();
@@ -3081,15 +2863,12 @@ async fn media_download_client_does_not_short_circuit_the_body_idle_policy() {
 
     // A 40 MiB encrypted blob matches the reported received-APK size band.
     let body = Arc::new(vec![0x5a; 40 * 1024 * 1024]);
-    let (url, server) =
-        spawn_http_server_with_body_gap(body.clone(), Duration::from_millis(800)).await;
+    let (url, _, server) =
+        spawn_timed_http_server(body.clone(), BodyTiming::Gap(Duration::from_millis(800))).await;
     let reference = blob_reference_for_servers(&body, &[url]);
-    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
 
-    let short =
-        BlossomHttpTransport::for_test(true, Duration::from_secs(60), Duration::from_secs(1))
-            .with_read_timeout_for_test(Duration::from_millis(250));
-    let short_error = fetch_encrypted_media_blob_with_transport(&reference, &[], &allowed, &short)
+    let short = download_transport().with_read_timeout_for_test(Duration::from_millis(250));
+    let short_error = fetch_blob(&reference, &short)
         .await
         .expect_err("the shorter client timeout must interrupt the delayed body");
     // The first yielded chunk may be coalesced with headers: either timeout
@@ -3099,10 +2878,8 @@ async fn media_download_client_does_not_short_circuit_the_body_idle_policy() {
         "expected a body-read failure, got {short_error:?}"
     );
 
-    let viable =
-        BlossomHttpTransport::for_test(true, Duration::from_secs(60), Duration::from_secs(1))
-            .with_read_timeout_for_test(Duration::from_secs(2));
-    let downloaded = fetch_encrypted_media_blob_with_transport(&reference, &[], &allowed, &viable)
+    let viable = download_transport().with_read_timeout_for_test(Duration::from_secs(2));
+    let downloaded = fetch_blob(&reference, &viable)
         .await
         .expect("a progressing body must survive a gap below the native idle bound");
     server.abort();
@@ -3205,14 +2982,7 @@ async fn trickle_yields_to_fallback() {
         Duration::from_secs(1),
         Duration::from_millis(600),
     );
-    let downloaded = fetch_encrypted_media_blob_with_transport(
-        &reference,
-        &[],
-        &[BLOSSOM_LOCATOR_KIND_V1.to_owned()],
-        &transport,
-    )
-    .await
-    .unwrap();
+    let downloaded = fetch_blob(&reference, &transport).await.unwrap();
     server.abort();
     assert_eq!(downloaded, body);
 }
@@ -3223,14 +2993,11 @@ async fn corrupt_first_locator_does_not_prevent_integrity_valid_fallback() {
     let corrupt_url = spawn_http_response(http_ok_response(b"corrupt"));
     let healthy_url = spawn_http_response(http_ok_response(body));
     let reference = blob_reference_for_servers(body, &[corrupt_url, healthy_url]);
-    let transport =
-        BlossomHttpTransport::for_test(true, Duration::from_secs(60), Duration::from_secs(1));
-    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let transport = download_transport();
 
-    let downloaded =
-        fetch_encrypted_media_blob_with_transport(&reference, &[], &allowed, &transport)
-            .await
-            .expect("corrupt first candidate must fall through to the healthy locator");
+    let downloaded = fetch_blob(&reference, &transport)
+        .await
+        .expect("corrupt first candidate must fall through to the healthy locator");
 
     assert_eq!(downloaded, body);
 }
@@ -3304,14 +3071,18 @@ async fn fetch_blossom_blob_follows_redirect_target_with_different_path_hash() {
     assert_eq!(bytes, b"hello");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fetch_blossom_blob_rejects_oversized_content_length() {
+fn oversized_blob_url() -> String {
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         MAX_ENCRYPTED_MEDIA_BLOB_BYTES + 1
     );
     let server = spawn_http_response(response.into_bytes());
-    let url = format!("{server}/{}.bin", valid_hash());
+    format!("{server}/{}.bin", valid_hash())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fetch_blossom_blob_rejects_oversized_content_length() {
+    let url = oversized_blob_url();
     let err = fetch_blossom_blob(&url, true).await.unwrap_err();
 
     assert!(err.to_string().contains("download exceeds"));
@@ -3321,12 +3092,7 @@ async fn fetch_blossom_blob_rejects_oversized_content_length() {
 /// contribute an artificial zero-duration sample to the transfer histogram.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversized_content_length_does_not_record_body_transfer_timing() {
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        MAX_ENCRYPTED_MEDIA_BLOB_BYTES + 1
-    );
-    let server = spawn_http_response(response.into_bytes());
-    let url = format!("{server}/{}.bin", valid_hash());
+    let url = oversized_blob_url();
     let transport = BlossomHttpTransport::new(true);
     let telemetry = marmot_observability::PerformanceRecorder::default();
 
@@ -3448,31 +3214,19 @@ fn assert_shared_media_fixture_file(file: &str) {
                 reference.locators, expected_locators,
                 "{file}/{name} locators"
             );
-            assert_eq!(
-                reference.ciphertext_sha256,
-                expected["ciphertext_sha256"].as_str().unwrap(),
-                "{file}/{name} ciphertext_sha256"
-            );
-            assert_eq!(
-                reference.plaintext_sha256,
-                expected["plaintext_sha256"].as_str().unwrap(),
-                "{file}/{name} plaintext_sha256"
-            );
-            assert_eq!(
-                reference.nonce_hex,
-                expected["nonce_hex"].as_str().unwrap(),
-                "{file}/{name} nonce_hex"
-            );
-            assert_eq!(
-                reference.media_type,
-                expected["media_type"].as_str().unwrap(),
-                "{file}/{name} media_type"
-            );
-            assert_eq!(
-                reference.file_name,
-                expected["file_name"].as_str().unwrap(),
-                "{file}/{name} file_name"
-            );
+            for (field, actual) in [
+                ("ciphertext_sha256", &reference.ciphertext_sha256),
+                ("plaintext_sha256", &reference.plaintext_sha256),
+                ("nonce_hex", &reference.nonce_hex),
+                ("media_type", &reference.media_type),
+                ("file_name", &reference.file_name),
+            ] {
+                assert_eq!(
+                    actual,
+                    expected[field].as_str().unwrap(),
+                    "{file}/{name} {field}"
+                );
+            }
             assert_eq!(
                 reference.source_epoch, source_epoch,
                 "{file}/{name} source_epoch"
@@ -3825,11 +3579,9 @@ async fn ciphertext_mismatch_on_every_locator_is_a_download_failure_not_a_refere
     let body = b"integrity-valid ciphertext";
     let corrupt_url = spawn_http_response(http_ok_response(b"corrupt"));
     let reference = blob_reference_for_servers(body, &[corrupt_url]);
-    let transport =
-        BlossomHttpTransport::for_test(true, Duration::from_secs(60), Duration::from_secs(1));
-    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let transport = download_transport();
 
-    let err = fetch_encrypted_media_blob_with_transport(&reference, &[], &allowed, &transport)
+    let err = fetch_blob(&reference, &transport)
         .await
         .expect_err("a blob that does not verify must fail the download");
 
@@ -3844,11 +3596,9 @@ async fn transport_rejection_is_a_download_failure() {
     let body = b"never served";
     let missing_url = spawn_http_response(http_not_found_response());
     let reference = blob_reference_for_servers(body, &[missing_url]);
-    let transport =
-        BlossomHttpTransport::for_test(true, Duration::from_secs(60), Duration::from_secs(1));
-    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let transport = download_transport();
 
-    let err = fetch_encrypted_media_blob_with_transport(&reference, &[], &allowed, &transport)
+    let err = fetch_blob(&reference, &transport)
         .await
         .expect_err("a 404 must fail the download");
 
@@ -3863,18 +3613,10 @@ async fn decryption_failure_is_a_download_failure_not_a_reference_error() {
     let (server, _received) = spawn_roundtrip_blob_server();
     let endpoints = [blossom_endpoint(server)];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
-    let secret = media_secret();
-    let upload = upload_encrypted_media(
-        media_upload_request(None),
-        42,
-        &secret,
-        operation_policy(EncryptedMediaVersion::V2, &endpoints, &allowed, true),
-        &BlossomHttpTransport::new(true),
-    )
-    .await
-    .expect("fixture upload should succeed");
-    let transport =
-        BlossomHttpTransport::for_test(true, Duration::from_secs(60), Duration::from_secs(1));
+    let upload = upload_v2(media_upload_request(None), 42, &endpoints, &allowed)
+        .await
+        .expect("fixture upload should succeed");
+    let transport = download_transport();
     let wrong_secret = [0x77_u8; 32];
 
     let err = download_encrypted_media_with_transport(
@@ -3900,36 +3642,37 @@ async fn an_attempted_download_failure_outranks_an_unusable_locator_in_either_or
     // commits to a different blob and is never dialed. The attachment's class
     // must be the retryable download failure whichever locator comes first,
     // because `MediaUnfetchable` promises hosts that nothing was dialed.
-    let body = b"never served";
-    let hash = hex::encode(Sha256::digest(body));
-    let transport =
-        BlossomHttpTransport::for_test(true, Duration::from_secs(60), Duration::from_secs(1));
-    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
-    for unusable_first in [false, true] {
+    assert_attempted_download_failure(
+        download_transport(),
+        Some("77".repeat(32)),
+        "a 503 with no other usable locator must fail the download",
+    )
+    .await;
+}
+
+async fn assert_attempted_download_failure(
+    transport: BlossomHttpTransport,
+    other_hash: Option<String>,
+    expectation: &str,
+) {
+    for other_first in [false, true] {
         let unavailable = spawn_http_response(http_status_response(503, "Service Unavailable"));
-        let dialed = MediaLocator {
-            kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
-            value: format!("{unavailable}/{hash}.bin"),
-        };
-        let unusable = MediaLocator {
-            kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
-            value: format!("https://media.example/{}.bin", "77".repeat(32)),
-        };
-        let mut reference = blossom_reference();
-        reference.ciphertext_sha256 = hash.clone();
-        reference.locators = if unusable_first {
-            vec![unusable, dialed]
-        } else {
-            vec![dialed, unusable]
-        };
-
-        let err = fetch_encrypted_media_blob_with_transport(&reference, &[], &allowed, &transport)
+        let mut reference = blob_reference_for_servers(
+            b"never served",
+            &[unavailable, "https://media.example".into()],
+        );
+        if let Some(hash) = &other_hash {
+            reference.locators[1].value = format!("https://media.example/{hash}.bin");
+        }
+        if other_first {
+            reference.locators.reverse();
+        }
+        let err = fetch_blob(&reference, &transport)
             .await
-            .expect_err("a 503 with no other usable locator must fail the download");
-
+            .expect_err(expectation);
         assert!(
             matches!(err, AppError::MediaDownloadFailed(_)),
-            "unusable_first={unusable_first}: expected MediaDownloadFailed, got {err:?}"
+            "other_first={other_first}: expected MediaDownloadFailed, got {err:?}"
         );
     }
 }
@@ -3952,9 +3695,8 @@ async fn dns_destination_policy_rejection_is_unfetchable_not_a_download_failure(
         private_address_resolver(),
     );
     let reference = blossom_reference();
-    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
 
-    let err = fetch_encrypted_media_blob_with_transport(&reference, &[], &allowed, &transport)
+    let err = fetch_blob(&reference, &transport)
         .await
         .expect_err("a hostname resolving to a private address must not be fetched");
 
@@ -3976,9 +3718,8 @@ async fn dns_lookup_failure_is_a_download_failure() {
         resolver,
     );
     let reference = blossom_reference();
-    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
 
-    let err = fetch_encrypted_media_blob_with_transport(&reference, &[], &allowed, &transport)
+    let err = fetch_blob(&reference, &transport)
         .await
         .expect_err("an unresolvable host cannot serve the blob");
 
@@ -3993,42 +3734,14 @@ async fn policy_refused_and_attempted_candidates_classify_as_a_download_failure(
     // One locator is refused by destination policy (DNS -> private address),
     // the other is a permitted loopback server answering 503. Because a server
     // was contacted, the outcome is a download failure in either order.
-    let body = b"never served";
-    let hash = hex::encode(Sha256::digest(body));
     let transport = BlossomHttpTransport::for_test_with_resolver(
         true,
         Duration::from_secs(60),
         Duration::from_secs(1),
         private_address_resolver(),
     );
-    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
-    for refused_first in [false, true] {
-        let unavailable = spawn_http_response(http_status_response(503, "Service Unavailable"));
-        let dialed = MediaLocator {
-            kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
-            value: format!("{unavailable}/{hash}.bin"),
-        };
-        let refused = MediaLocator {
-            kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
-            value: format!("https://media.example/{hash}.bin"),
-        };
-        let mut reference = blossom_reference();
-        reference.ciphertext_sha256 = hash.clone();
-        reference.locators = if refused_first {
-            vec![refused, dialed]
-        } else {
-            vec![dialed, refused]
-        };
-
-        let err = fetch_encrypted_media_blob_with_transport(&reference, &[], &allowed, &transport)
-            .await
-            .expect_err("neither candidate can serve the blob");
-
-        assert!(
-            matches!(err, AppError::MediaDownloadFailed(_)),
-            "refused_first={refused_first}: expected MediaDownloadFailed, got {err:?}"
-        );
-    }
+    assert_attempted_download_failure(transport, None, "neither candidate can serve the blob")
+        .await;
 }
 
 /// Drive the bounded-redirect loop with a client factory that refuses the
@@ -4150,24 +3863,35 @@ pub(crate) fn attachment_worker_fixture_with_secret(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn automatic_attachment_classifies_integrity_and_streaming_size_failures_without_changing_explicit_limit()
  {
-    let allowed = [BLOSSOM_LOCATOR_KIND_V1.into()];
-    for (body, cap, expected_stop) in [
-        (b"bad ciphertext".to_vec(), 1024, true),
-        (vec![0; 64], 32, true),
-    ] {
-        let (mut reference, _) = attachment_worker_fixture(b"plaintext");
-        let server = spawn_http_response(http_ok_response(&body));
+    let download = async |mut reference: MediaAttachmentReference,
+                          response,
+                          secret,
+                          transport: BlossomHttpTransport| {
+        let server = spawn_http_response(response);
         reference.locators = vec![MediaLocator {
             kind: BLOSSOM_LOCATOR_KIND_V1.into(),
             value: format!("{server}/{}", reference.ciphertext_sha256),
         }];
-        let result = download_encrypted_media_classified(
+        download_encrypted_media_classified(
             reference,
-            MediaKey::EpochSecret(&[7; 32]),
+            MediaKey::EpochSecret(&[secret; 32]),
             &[],
-            &allowed,
-            &BlossomHttpTransport::new(true).with_download_limit(cap),
+            &[BLOSSOM_LOCATOR_KIND_V1.into()],
+            &transport,
             None,
+        )
+        .await
+    };
+    for (body, cap, expected_stop) in [
+        (b"bad ciphertext".to_vec(), 1024, true),
+        (vec![0; 64], 32, true),
+    ] {
+        let (reference, _) = attachment_worker_fixture(b"plaintext");
+        let result = download(
+            reference,
+            http_ok_response(&body),
+            7,
+            BlossomHttpTransport::new(true).with_download_limit(cap),
         )
         .await;
         assert_eq!(
@@ -4176,39 +3900,26 @@ async fn automatic_attachment_classifies_integrity_and_streaming_size_failures_w
         );
     }
     // Chunked bodies enforce the same ceiling without Content-Length.
-    let (mut reference, _) = attachment_worker_fixture(b"plaintext");
-    let server = spawn_http_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n".to_vec());
-    reference.locators = vec![MediaLocator {
-        kind: BLOSSOM_LOCATOR_KIND_V1.into(),
-        value: format!("{server}/{}", reference.ciphertext_sha256),
-    }];
+    let (reference, _) = attachment_worker_fixture(b"plaintext");
+    let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n".to_vec();
     assert!(matches!(
-        download_encrypted_media_classified(
+        download(
             reference,
-            MediaKey::EpochSecret(&[7; 32]),
-            &[],
-            &allowed,
-            &BlossomHttpTransport::new(true).with_download_limit(8),
-            None
+            response,
+            7,
+            BlossomHttpTransport::new(true).with_download_limit(8)
         )
         .await,
         Err(AttachmentDownloadFailure::Stop(_))
     ));
 
     for wrong_secret in [false, true] {
-        let (mut reference, body) = attachment_worker_fixture(b"authenticated plaintext");
-        let server = spawn_http_response(http_ok_response(&body));
-        reference.locators = vec![MediaLocator {
-            kind: BLOSSOM_LOCATOR_KIND_V1.into(),
-            value: format!("{server}/{}", reference.ciphertext_sha256),
-        }];
-        let result = download_encrypted_media_classified(
+        let (reference, body) = attachment_worker_fixture(b"authenticated plaintext");
+        let result = download(
             reference,
-            MediaKey::EpochSecret(&[if wrong_secret { 8 } else { 7 }; 32]),
-            &[],
-            &allowed,
-            &BlossomHttpTransport::new(true),
-            None,
+            http_ok_response(&body),
+            if wrong_secret { 8 } else { 7 },
+            BlossomHttpTransport::new(true),
         )
         .await;
         if wrong_secret {
@@ -4456,15 +4167,13 @@ async fn blossom_upload_dns_lookup_times_out_at_startup_bound() {
     let transport =
         BlossomHttpTransport::for_test_with_resolver(true, Duration::from_secs(60), bound, never);
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
-    let secret = media_secret();
 
     let started = tokio::time::Instant::now();
-    let error = upload_encrypted_media(
-        media_upload_request(Some("http://localhost:9".to_owned())),
-        42,
-        &secret,
-        operation_policy(EncryptedMediaVersion::V1, &[], &allowed, true),
+    let error = upload_v1(
         &transport,
+        &[],
+        Some("http://localhost:9".to_owned()),
+        &allowed,
     )
     .await
     .expect_err("a stalled DNS lookup must fail at the startup bound");
@@ -4493,16 +4202,14 @@ async fn blossom_concurrent_same_origin_uploads_all_fail_within_one_startup_boun
     let transport =
         BlossomHttpTransport::for_test_with_resolver(true, Duration::from_secs(60), bound, never);
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
-    let secret = media_secret();
 
     let started = tokio::time::Instant::now();
     let results = futures::future::join_all((0..4).map(|_| {
-        upload_encrypted_media(
-            media_upload_request(Some("http://localhost:9".to_owned())),
-            42,
-            &secret,
-            operation_policy(EncryptedMediaVersion::V1, &[], &allowed, true),
+        upload_v1(
             &transport,
+            &[],
+            Some("http://localhost:9".to_owned()),
+            &allowed,
         )
     }))
     .await;
@@ -4526,9 +4233,7 @@ async fn blossom_concurrent_same_origin_uploads_all_fail_within_one_startup_boun
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn blossom_upload_fails_over_past_stalled_dns_host() {
-    let (succeeding, _body) = spawn_hashing_upload_response("127.0.0.1", http_json_response("{}"));
+fn stalled_primary(bound: Duration) -> (BlossomHttpTransport, Arc<AtomicUsize>) {
     let stalled_lookups = Arc::new(AtomicUsize::new(0));
     let resolver_lookups = Arc::clone(&stalled_lookups);
     let resolver: super::blossom::DnsResolver = Arc::new(move |domain, _port| {
@@ -4539,39 +4244,43 @@ async fn blossom_upload_fails_over_past_stalled_dns_host() {
     let transport = BlossomHttpTransport::for_test_with_resolver(
         true,
         Duration::from_secs(60),
-        Duration::from_millis(50),
+        bound,
         resolver,
     );
+    (transport, stalled_lookups)
+}
+
+fn assert_fallback(uploaded: &MediaUploadResult, succeeding: &str) {
+    assert_eq!(uploaded.attachments.len(), 1);
+    assert!(
+        uploaded.attachments[0].reference.locators[0]
+            .value
+            .starts_with(succeeding),
+        "{}",
+        uploaded.attachments[0].reference.locators[0].value
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blossom_upload_fails_over_past_stalled_dns_host() {
+    let (succeeding, _body) = spawn_hashing_upload_response("127.0.0.1", http_json_response("{}"));
+    let (transport, stalled_lookups) = stalled_primary(Duration::from_millis(50));
     let endpoints = [
         blossom_endpoint("http://localhost:9".to_owned()),
         blossom_endpoint(succeeding.clone()),
     ];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
-    let secret = media_secret();
 
-    let result = upload_encrypted_media(
-        media_upload_request(None),
-        42,
-        &secret,
-        operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
-        &transport,
-    )
-    .await
-    .expect("upload should fail over past the stalled DNS host");
+    let result = upload_v1(&transport, &endpoints, None, &allowed)
+        .await
+        .expect("upload should fail over past the stalled DNS host");
 
     assert_eq!(
         stalled_lookups.load(Ordering::SeqCst),
         1,
         "upload must attempt DNS resolution for the stalled primary before failing over"
     );
-    assert_eq!(result.attachments.len(), 1);
-    assert!(
-        result.attachments[0].reference.locators[0]
-            .value
-            .starts_with(&succeeding),
-        "{}",
-        result.attachments[0].reference.locators[0].value
-    );
+    assert_fallback(&result, &succeeding);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4611,56 +4320,24 @@ async fn blossom_concurrent_same_origin_uploads_both_fall_back_within_one_startu
             });
         }
     });
-    let stalled_lookups = Arc::new(AtomicUsize::new(0));
-    let resolver_lookups = Arc::clone(&stalled_lookups);
-    let resolver: super::blossom::DnsResolver = Arc::new(move |domain, _port| {
-        assert_eq!(domain, "localhost", "only the stalled host should use DNS");
-        resolver_lookups.fetch_add(1, Ordering::SeqCst);
-        Box::pin(std::future::pending())
-    });
     let bound = Duration::from_secs(1);
-    let transport = BlossomHttpTransport::for_test_with_resolver(
-        true,
-        Duration::from_secs(60),
-        bound,
-        resolver,
-    );
+    let (transport, stalled_lookups) = stalled_primary(bound);
     let endpoints = [
         blossom_endpoint("http://localhost:9".to_owned()),
         blossom_endpoint(succeeding.clone()),
     ];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
-    let secret = media_secret();
 
     let started = tokio::time::Instant::now();
     let (first, second) = tokio::join!(
-        upload_encrypted_media(
-            media_upload_request(None),
-            42,
-            &secret,
-            operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
-            &transport,
-        ),
-        upload_encrypted_media(
-            media_upload_request(None),
-            42,
-            &secret,
-            operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
-            &transport,
-        ),
+        upload_v1(&transport, &endpoints, None, &allowed),
+        upload_v1(&transport, &endpoints, None, &allowed),
     );
     let elapsed = started.elapsed();
 
     for result in [first, second] {
         let uploaded = result.expect("concurrent upload should fail over to fallback server");
-        assert_eq!(uploaded.attachments.len(), 1);
-        assert!(
-            uploaded.attachments[0].reference.locators[0]
-                .value
-                .starts_with(&succeeding),
-            "{}",
-            uploaded.attachments[0].reference.locators[0].value
-        );
+        assert_fallback(&uploaded, &succeeding);
     }
     // On a real clock two joined tasks can straddle a millisecond timer tick
     // and start a second lookup just before the second deadline expires; the
@@ -4836,16 +4513,9 @@ async fn profile_dns_pool_exhaustion_does_not_block_blossom_lookups() {
     // requires DNS resolution must still succeed immediately on its own pool.
     let endpoints = [blossom_endpoint(succeeding)];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
-    let secret = media_secret();
     let uploaded = tokio::time::timeout(
         Duration::from_secs(5),
-        upload_encrypted_media(
-            media_upload_request(None),
-            42,
-            &secret,
-            operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
-            &transport,
-        ),
+        upload_v1(&transport, &endpoints, None, &allowed),
     )
     .await
     .expect("Blossom DNS resolution must not wait behind an exhausted profile DNS pool")
