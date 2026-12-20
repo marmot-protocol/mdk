@@ -41,6 +41,26 @@ fn trigger_relays_merge_record_hints_before_10050_inbox_relays() {
             "wss://inbox.example".to_owned(),
         ]
     );
+
+    // Distinct non-root paths on the same host remain distinct, while bare-root
+    // trailing-slash variants deduplicate as the same relay identity.
+    assert_eq!(
+        select_notification_trigger_relays(
+            &["wss://relay.example/inbox".to_owned()],
+            &["wss://relay.example/inbox/".to_owned()],
+        ),
+        vec![
+            "wss://relay.example/inbox".to_owned(),
+            "wss://relay.example/inbox/".to_owned(),
+        ]
+    );
+    assert_eq!(
+        select_notification_trigger_relays(
+            &["wss://relay.example/".to_owned()],
+            &["wss://relay.example".to_owned()],
+        ),
+        vec!["wss://relay.example/".to_owned()]
+    );
 }
 
 #[test]

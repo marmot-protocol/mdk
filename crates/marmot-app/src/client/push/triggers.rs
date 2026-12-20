@@ -35,7 +35,7 @@ use transport_nostr_peeler::NostrTransportEvent;
 use crate::notifications::{self, MAX_NOTIFICATION_TRIGGER_RELAYS};
 use crate::{AppError, CursorPersistence, MarmotApp};
 
-use super::{PUSH_PUBLISH_CONCURRENCY, push_warning};
+use super::{PUSH_PUBLISH_CONCURRENCY, push_warning, same_trigger_endpoint};
 
 /// Production retry backoff delays after Attempt 1 fails transiently.
 /// Three retries (four total attempts) span ~11 seconds of backoff so brief
@@ -117,22 +117,26 @@ pub(crate) fn classify_trigger_publish_error(error: &AppError) -> TriggerPublish
                     permanent_endpoints: Vec::new(),
                 };
             }
-            let mut transient_endpoints = HashSet::new();
+            let mut transient_endpoints = Vec::new();
             let mut candidate_permanent = Vec::new();
             for endpoint_failure in &failure.endpoint_failures {
                 if is_permanent_trigger_endpoint_failure(endpoint_failure) {
                     candidate_permanent.push(&endpoint_failure.endpoint);
                 } else {
-                    transient_endpoints.insert(&endpoint_failure.endpoint);
+                    transient_endpoints.push(&endpoint_failure.endpoint);
                 }
             }
             if transient_endpoints.is_empty() {
                 return TriggerPublishFailureClass::Permanent;
             }
-            let mut permanent_endpoints = Vec::new();
+            let mut permanent_endpoints: Vec<TransportEndpoint> = Vec::new();
             for endpoint in candidate_permanent {
-                if !transient_endpoints.contains(endpoint)
-                    && !permanent_endpoints.contains(endpoint)
+                if !transient_endpoints
+                    .iter()
+                    .any(|transient| same_trigger_endpoint(transient, endpoint))
+                    && !permanent_endpoints
+                        .iter()
+                        .any(|existing| same_trigger_endpoint(existing, endpoint))
                 {
                     permanent_endpoints.push(endpoint.clone());
                 }
@@ -216,8 +220,8 @@ pub(crate) fn resolve_notification_trigger_endpoints(
     let endpoints = relay_plane
         .sanitize_relay_endpoints(merged, "notification trigger publish")
         .map_err(|err| AppError::Transport(TransportAdapterError::Publish(err)))?;
-    let inbox_set: HashSet<TransportEndpoint> = if safe_inboxes.is_empty() {
-        HashSet::new()
+    let server_inboxes = if safe_inboxes.is_empty() {
+        Vec::new()
     } else {
         let capped_inboxes = notifications::select_notification_trigger_relays(&[], &safe_inboxes)
             .into_iter()
@@ -226,12 +230,14 @@ pub(crate) fn resolve_notification_trigger_endpoints(
         relay_plane
             .sanitize_relay_endpoints(capped_inboxes, "notification trigger server inbox relays")
             .unwrap_or_default()
-            .into_iter()
-            .collect()
     };
     let server_inbox_endpoints = endpoints
         .iter()
-        .filter(|endpoint| inbox_set.contains(*endpoint))
+        .filter(|endpoint| {
+            server_inboxes
+                .iter()
+                .any(|inbox| same_trigger_endpoint(endpoint, inbox))
+        })
         .cloned()
         .collect::<Vec<_>>();
     Ok(ResolvedTriggerEndpoints {
@@ -472,7 +478,7 @@ pub(crate) struct PreparedTriggerRetry {
     server_pubkey_hex: String,
     record_relay_hints: Arc<[String]>,
     event: NostrTransportEvent,
-    permanently_failed_endpoints: HashSet<TransportEndpoint>,
+    permanently_failed_endpoints: Vec<TransportEndpoint>,
     schedule: PreparedTriggerSchedule,
     deadline: TokioInstant,
 }
@@ -548,15 +554,20 @@ impl PreparedTriggerRetry {
             &self.server_pubkey_hex,
             &self.record_relay_hints,
         )?;
+        let is_permanently_failed = |endpoint: &TransportEndpoint| {
+            self.permanently_failed_endpoints
+                .iter()
+                .any(|failed| same_trigger_endpoint(endpoint, failed))
+        };
         let endpoints = resolved
             .endpoints
             .into_iter()
-            .filter(|endpoint| !self.permanently_failed_endpoints.contains(endpoint))
+            .filter(|endpoint| !is_permanently_failed(endpoint))
             .collect();
         let server_inbox_endpoints = resolved
             .server_inbox_endpoints
             .into_iter()
-            .filter(|endpoint| !self.permanently_failed_endpoints.contains(endpoint))
+            .filter(|endpoint| !is_permanently_failed(endpoint))
             .collect();
         Ok((endpoints, server_inbox_endpoints))
     }
@@ -662,8 +673,15 @@ impl PreparedTriggerRetry {
                     TriggerPublishFailureClass::Transient {
                         permanent_endpoints,
                     } => {
-                        self.permanently_failed_endpoints
-                            .extend(permanent_endpoints);
+                        for endpoint in permanent_endpoints {
+                            if !self
+                                .permanently_failed_endpoints
+                                .iter()
+                                .any(|existing| same_trigger_endpoint(existing, &endpoint))
+                            {
+                                self.permanently_failed_endpoints.push(endpoint);
+                            }
+                        }
                         push_warning(
                             "retry_notification_trigger",
                             &err,
@@ -914,16 +932,23 @@ impl super::AppClient {
         let (permanently_failed_endpoints, schedule) = match mode {
             TriggerRetryMode::AfterTransientFailure {
                 permanently_failed_endpoints,
-            } => (
-                permanently_failed_endpoints.into_iter().collect(),
-                PreparedTriggerSchedule::AfterTransientFailure,
-            ),
-            TriggerRetryMode::AwaitingServerDiscovery => (
-                HashSet::new(),
-                PreparedTriggerSchedule::AwaitingServerDiscovery,
-            ),
+            } => {
+                let mut deduped: Vec<TransportEndpoint> = Vec::new();
+                for endpoint in permanently_failed_endpoints {
+                    if !deduped
+                        .iter()
+                        .any(|existing| same_trigger_endpoint(existing, &endpoint))
+                    {
+                        deduped.push(endpoint);
+                    }
+                }
+                (deduped, PreparedTriggerSchedule::AfterTransientFailure)
+            }
+            TriggerRetryMode::AwaitingServerDiscovery => {
+                (Vec::new(), PreparedTriggerSchedule::AwaitingServerDiscovery)
+            }
             TriggerRetryMode::ConfirmServerInbox { remaining_inboxes } => (
-                HashSet::new(),
+                Vec::new(),
                 PreparedTriggerSchedule::ConfirmServerInbox(remaining_inboxes),
             ),
         };

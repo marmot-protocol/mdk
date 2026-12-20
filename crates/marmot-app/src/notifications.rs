@@ -2908,13 +2908,10 @@ pub(crate) fn select_notification_trigger_relays(
     record_relay_hints: &[String],
     server_inbox_relays: &[String],
 ) -> Vec<String> {
-    let hints = dedup_non_empty_relays(record_relay_hints);
-    let inboxes = dedup_non_empty_relays(server_inbox_relays);
+    let hints = dedup_capped_trigger_relays(record_relay_hints, MAX_NOTIFICATION_TRIGGER_RELAYS);
+    let inboxes = dedup_capped_trigger_relays(server_inbox_relays, MAX_NOTIFICATION_TRIGGER_RELAYS);
     if inboxes.is_empty() {
-        return hints
-            .into_iter()
-            .take(MAX_NOTIFICATION_TRIGGER_RELAYS)
-            .collect();
+        return hints;
     }
 
     // Reserve slots against the full server inbox list, deduplicating against
@@ -2925,7 +2922,11 @@ pub(crate) fn select_notification_trigger_relays(
     while keep_hints > 0 {
         let missing_guaranteed = guaranteed_inboxes
             .iter()
-            .filter(|relay| !hints[..keep_hints].contains(relay))
+            .filter(|relay| {
+                !hints[..keep_hints]
+                    .iter()
+                    .any(|hint| transport_nostr::same_relay(hint, relay))
+            })
             .count();
         if keep_hints + missing_guaranteed <= MAX_NOTIFICATION_TRIGGER_RELAYS {
             break;
@@ -2938,7 +2939,10 @@ pub(crate) fn select_notification_trigger_relays(
         if merged.len() >= MAX_NOTIFICATION_TRIGGER_RELAYS {
             break;
         }
-        if !merged.contains(&relay) {
+        if !merged
+            .iter()
+            .any(|existing| transport_nostr::same_relay(existing, &relay))
+        {
             merged.push(relay);
         }
     }
@@ -2958,8 +2962,25 @@ pub(crate) fn dedup_non_empty_relays_iter<'a>(
         .collect()
 }
 
-fn dedup_non_empty_relays(relays: &[String]) -> Vec<String> {
-    dedup_non_empty_relays_iter(relays.iter().map(String::as_str))
+fn dedup_capped_trigger_relays(relays: &[String], limit: usize) -> Vec<String> {
+    let mut deduped: Vec<String> = Vec::with_capacity(relays.len().min(limit));
+    for relay in relays
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|relay| !relay.is_empty())
+    {
+        if !deduped
+            .iter()
+            .any(|existing| transport_nostr::same_relay(existing, relay))
+        {
+            deduped.push(relay.to_owned());
+            if deduped.len() >= limit {
+                break;
+            }
+        }
+    }
+    deduped
 }
 
 pub(crate) fn unix_now_ms() -> i64 {

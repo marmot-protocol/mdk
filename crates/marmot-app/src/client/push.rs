@@ -275,8 +275,8 @@ fn push_warning(method: &'static str, error: &AppError, message: &'static str) {
 pub(super) const SERVER_INBOX_CONFIRM_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(5);
 
-fn same_trigger_endpoint(a: &TransportEndpoint, b: &TransportEndpoint) -> bool {
-    a.as_str().trim_end_matches('/') == b.as_str().trim_end_matches('/')
+pub(super) fn same_trigger_endpoint(a: &TransportEndpoint, b: &TransportEndpoint) -> bool {
+    transport_nostr::same_relay(a.as_str(), b.as_str())
 }
 
 /// Return the server-listed `kind 10050` inbox endpoints that still need one

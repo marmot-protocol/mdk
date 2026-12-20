@@ -1898,19 +1898,89 @@ async fn push_trigger_confirms_server_10050_when_stale_hint_acks_first() {
         "server-inbox follow-up must send the exact same signed gift wrap"
     );
 
-    // Case 2: hint IS already in the server's kind-10050 inbox relays ->
-    // 1-ACK already satisfied a server-listed relay, so zero follow-up is sent.
-    let routes_before = relay.attempted_routes().len();
-    client
-        .publish_notification_trigger_tokens(make_token("wss://server-inbox.example"))
-        .await
-        .unwrap();
-    let new_routes = relay.attempted_routes()[routes_before..].to_vec();
-    assert_eq!(
-        new_routes.len(),
-        1,
-        "when a server-listed relay already acknowledges, no extra follow-up should run: {new_routes:?}"
-    );
+    // Case 2: hint IS already in the server's kind-10050 inbox relays (including
+    // bare-root trailing-slash equivalence) -> 1-ACK already satisfied a
+    // server-listed relay, so zero follow-up is sent.
+    for equivalent_hint in ["wss://server-inbox.example", "wss://server-inbox.example/"] {
+        let routes_before = relay.attempted_routes().len();
+        client
+            .publish_notification_trigger_tokens(make_token(equivalent_hint))
+            .await
+            .unwrap();
+        let new_routes = relay.attempted_routes()[routes_before..].to_vec();
+        assert_eq!(
+            new_routes.len(),
+            1,
+            "when a server-listed relay already acknowledges ({equivalent_hint}), no extra follow-up should run: {new_routes:?}"
+        );
+        assert_eq!(
+            new_routes[0].1.len(),
+            1,
+            "bare-root equivalent hint ({equivalent_hint}) must not duplicate the server inbox relay: {:?}",
+            new_routes[0].1
+        );
+    }
+
+    // Case 3: two distinct non-root paths on the same host
+    // (`wss://relay.example/inbox` vs `wss://relay.example/inbox/`). A fast
+    // ACK from the hinted path must NOT be treated as an inbox ACK by stripping
+    // trailing slashes: the server-listed path must still get its bounded
+    // follow-up confirmation send with the exact same signed gift wrap.
+    for (hint_url, inbox_url) in [
+        ("wss://relay.example/inbox", "wss://relay.example/inbox/"),
+        ("wss://relay.example/inbox/", "wss://relay.example/inbox"),
+    ] {
+        let path_server_hex = Keys::generate().public_key().to_hex();
+        let mut path_lists = AccountRelayListStatus::empty();
+        path_lists.inbox.created_at = 1_700_000_000;
+        path_lists.inbox.relays = vec![inbox_url.to_owned()];
+        app.directory()
+            .remember_directory_relay_lists(&path_server_hex, &path_lists)
+            .unwrap();
+
+        let routes_before = relay.attempted_routes().len();
+        let events_before = relay.attempted_events().len();
+        client
+            .publish_notification_trigger_tokens(vec![GroupPushTokenRecord {
+                group_id_hex: "aa".repeat(16),
+                member_id_hex: "bb".repeat(32),
+                leaf_index: 1,
+                platform: PushPlatform::Apns,
+                token_fingerprint: "token-two-paths-one-host".to_owned(),
+                server_pubkey_hex: path_server_hex,
+                relay_hint: Some(hint_url.to_owned()),
+                encrypted_token: vec![0x42; notifications::PUSH_ENCRYPTED_TOKEN_LEN],
+                owner_ts: 1,
+                owner_sig: String::new(),
+                updated_at_ms: 1,
+            }])
+            .await
+            .unwrap();
+        let new_routes = relay.attempted_routes()[routes_before..].to_vec();
+        let new_events = relay.attempted_events()[events_before..].to_vec();
+        assert_eq!(
+            new_routes.len(),
+            2,
+            "fast ACK on {hint_url} must still confirm distinct path {inbox_url}: {new_routes:?}"
+        );
+        assert_eq!(
+            new_routes[0].1,
+            vec![
+                TransportEndpoint(hint_url.to_owned()),
+                TransportEndpoint(inbox_url.to_owned()),
+            ],
+            "initial attempt must target both distinct paths on the same host"
+        );
+        assert_eq!(
+            new_routes[1].1,
+            vec![TransportEndpoint(inbox_url.to_owned())],
+            "follow-up must target only the server-listed path {inbox_url}"
+        );
+        assert_eq!(
+            new_events[0].id, new_events[1].id,
+            "server-inbox follow-up must send the exact same signed gift wrap"
+        );
+    }
 
     // Part B: real WebSocket fast hint ACK followed by a slower healthy inbox
     // relay (the slow inbox waits until the fast hint has already ACKed).
