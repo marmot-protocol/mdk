@@ -8,7 +8,7 @@ use nostr_directory::{
     KEY_PACKAGE_FRESHNESS, KeyPackageSelection, MAX_KEY_PACKAGES_PER_ACCOUNT,
     ResolvedMemberKeyPackages,
 };
-use openmls::prelude::{Ciphersuite, Extensions, LeafNode};
+use openmls::prelude::Ciphersuite;
 use std::collections::BTreeMap;
 
 fn candidate(
@@ -169,19 +169,6 @@ fn signed_deletion(
         )
         .unwrap();
     NostrTransportEvent::from_nostr_event(&event).unwrap()
-}
-
-/// `event` signed by `account`, as relays serve real publications.
-fn signed(
-    app: &MarmotApp,
-    account: &AccountSummary,
-    event: NostrTransportEvent,
-) -> NostrTransportEvent {
-    let keys = app
-        .account_home()
-        .load_signing_keys(&account.label)
-        .unwrap();
-    sign_directory_fixture(&keys, event)
 }
 
 fn delete_publication(
@@ -1829,7 +1816,7 @@ async fn a_moved_outbox_cannot_revive_a_package_prewarm_saw_replaced() {
             .iter_mut()
             .filter(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
         {
-            *event = signed(&app, &bob, event.clone());
+            *event = signed_by_account(&app, &bob, event.clone());
         }
     }
     prewarm(&app, &bob).await;
@@ -1917,7 +1904,7 @@ async fn a_replacement_only_the_journal_knows_decides_no_incompatibility() {
                 .iter_mut()
                 .filter(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
             {
-                *event = signed(&app, &bob, event.clone());
+                *event = signed_by_account(&app, &bob, event.clone());
             }
         }
     }
@@ -2031,7 +2018,7 @@ async fn a_replacement_only_the_journal_knows_decides_no_incompatibility() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_journaled_package_past_the_freshness_window_still_blocks_a_verdict() {
     let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
-    let aged = signed(
+    let aged = signed_by_account(
         &app,
         &bob,
         candidate(
@@ -2121,7 +2108,7 @@ async fn a_package_the_lookup_read_and_dropped_is_not_an_unread_one() {
     let (_dir, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
     let bob = &accounts[0];
     let now = unix_now_seconds();
-    let package = signed(
+    let package = signed_by_account(
         &app,
         bob,
         candidate(
@@ -2242,6 +2229,27 @@ async fn a_deletion_only_the_proof_read_finds_accounts_for_another_slot() {
     app.close_storage().unwrap();
 }
 
+fn fill_barrier_table(
+    storage: &SqliteSharedStorage,
+    other_accounts: std::ops::RangeInclusive<u64>,
+    now: u64,
+) {
+    for other in other_accounts {
+        let id = format!("{other:064x}");
+        storage
+            .put_public_key_package_barrier(&storage_sqlite::PublicKeyPackageBarrierRecord {
+                account_id_hex: id.clone(),
+                key_package_id: "slot".into(),
+                event_id_hex: id.clone(),
+                deleted_event_id: Some(id),
+                event_created_at: now,
+                observed_at: now,
+                kind: storage_sqlite::PublicKeyPackageBarrierKind::Deletion,
+            })
+            .unwrap();
+    }
+}
+
 /// The journal's size limits evict a recipient's package to a barrier and
 /// then to the account's eviction marker, which still names it. Whether the
 /// reads return no KeyPackage or an older copy of that slot, which the marker
@@ -2279,20 +2287,7 @@ async fn a_package_evicted_to_the_journals_marker_still_blocks_a_verdict() {
             )
             .unwrap();
     }
-    for other in 1_001..=2_000u64 {
-        let id = format!("{other:064x}");
-        storage
-            .put_public_key_package_barrier(&storage_sqlite::PublicKeyPackageBarrierRecord {
-                account_id_hex: id.clone(),
-                key_package_id: "slot".into(),
-                event_id_hex: id.clone(),
-                deleted_event_id: Some(id),
-                event_created_at: now,
-                observed_at: now,
-                kind: storage_sqlite::PublicKeyPackageBarrierKind::Deletion,
-            })
-            .unwrap();
-    }
+    fill_barrier_table(&storage, 1_001..=2_000, now);
     let snapshot = storage
         .key_package_evidence_snapshot(&bob.account_id_hex)
         .unwrap();
@@ -2369,20 +2364,7 @@ async fn an_evicted_address_deletion_still_settles_its_slot() {
         })
         .unwrap();
     // Other accounts' newer barriers fill the barrier table.
-    for other in 1..=1_000u64 {
-        let id = format!("{other:064x}");
-        storage
-            .put_public_key_package_barrier(&storage_sqlite::PublicKeyPackageBarrierRecord {
-                account_id_hex: id.clone(),
-                key_package_id: "slot".into(),
-                event_id_hex: id.clone(),
-                deleted_event_id: Some(id),
-                event_created_at: now,
-                observed_at: now,
-                kind: storage_sqlite::PublicKeyPackageBarrierKind::Deletion,
-            })
-            .unwrap();
-    }
+    fill_barrier_table(&storage, 1..=1_000, now);
     let snapshot = storage
         .key_package_evidence_snapshot(&bob.account_id_hex)
         .unwrap();
@@ -2999,7 +2981,7 @@ async fn what_only_an_unfinished_batch_returned_decides_nothing() {
     }
     let signed_legacy = async |slot: &str| {
         let package = fresh_key_package_for_account(&app, bob, true).await;
-        signed(
+        signed_by_account(
             &app,
             bob,
             candidate(bob, package, slot, None, unix_now_seconds()),
@@ -3741,7 +3723,7 @@ async fn availability_fenced_first_slot_uses_alternative() {
     let owner = availability_owner(&app, &accounts[0]);
     let first = first_event(&fetcher.events.lock().unwrap(), KIND_MARMOT_KEY_PACKAGE).clone();
     let account = &accounts[0];
-    let second = signed(
+    let second = signed_by_account(
         &app,
         account,
         candidate(
@@ -4033,68 +4015,6 @@ fn shared_relay_lists(account: &AccountSummary, at: u64) -> [NostrTransportEvent
     })
 }
 
-pub(super) fn signed_leaf_extensions(
-    keys: &Keys,
-    account_bytes: &[u8],
-    signature_key: &[u8],
-    suite: Ciphersuite,
-    created_at: u64,
-    mut advertised: std::collections::BTreeSet<u16>,
-) -> Extensions<LeafNode> {
-    use cgka_engine::account_identity_proof::{
-        AccountIdentityProofRequest, AccountIdentityProofSigner, account_identity_proof_component,
-    };
-    use cgka_traits::app_components::{
-        ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID, SAFE_AAD_COMPONENT_ID,
-        encode_components_list,
-    };
-
-    use nostr::prelude::FinalizeEvent;
-    use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension, Extension};
-
-    use std::collections::BTreeSet;
-    struct AccountHomeProofSigner<'a>(&'a Keys);
-    impl AccountIdentityProofSigner for AccountHomeProofSigner<'_> {
-        fn sign_account_identity_proof(
-            &self,
-            request: &AccountIdentityProofRequest,
-        ) -> Result<[u8; 64], String> {
-            Ok(request
-                .proof_event()?
-                .finalize(self.0)
-                .map_err(|e| e.to_string())?
-                .sig
-                .to_bytes())
-        }
-    }
-
-    let proof = account_identity_proof_component(
-        account_bytes,
-        signature_key,
-        suite,
-        suite.signature_algorithm(),
-        created_at,
-        &AccountHomeProofSigner(keys),
-    )
-    .unwrap();
-    advertised.insert(APP_COMPONENTS_COMPONENT_ID);
-    advertised.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
-    let mut dict = AppDataDictionary::new();
-    dict.insert(
-        APP_COMPONENTS_COMPONENT_ID,
-        encode_components_list(&advertised),
-    );
-    dict.insert(
-        SAFE_AAD_COMPONENT_ID,
-        encode_components_list(&BTreeSet::new()),
-    );
-    dict.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, proof);
-    Extensions::from_vec(vec![Extension::AppDataDictionary(
-        AppDataDictionaryExtension::new(dict),
-    )])
-    .unwrap()
-}
-
 fn suite_key_package_event(
     app: &MarmotApp,
     account: &AccountSummary,
@@ -4104,67 +4024,27 @@ fn suite_key_package_event(
     created_at: u64,
     last_resort: bool,
 ) -> NostrTransportEvent {
-    use cgka_traits::app_components::default_group_components;
-    use cgka_traits::group::ProtocolProfile;
-    use openmls::prelude::{
-        BasicCredential, Capabilities, CredentialType, CredentialWithKey, ExtensionType,
-        KeyPackage as MlsKeyPackage, Lifetime, MlsMessageOut, OpenMlsProvider as _, ProposalType,
-    };
-    use openmls_basic_credential::SignatureKeyPair;
-    use openmls_rust_crypto::OpenMlsRustCrypto;
-    use tls_codec::Serialize as _;
     let keys = app
         .account_home()
         .load_signing_keys(&account.label)
         .unwrap();
     let account_bytes = hex::decode(&account.account_id_hex).unwrap();
-    let crypto = OpenMlsRustCrypto::default();
-    let kp_signer =
-        SignatureKeyPair::generate(crypto.crypto(), suite.signature_algorithm()).unwrap();
-    let leaf_extensions = signed_leaf_extensions(
+    let kp = package_for_suite(
         &keys,
         &account_bytes,
-        kp_signer.public(),
         suite,
+        advertised_ciphersuites,
         created_at,
-        default_group_components(),
+        last_resort,
+        &[],
     );
-    let caps = Capabilities::new(
-        None,
-        Some(advertised_ciphersuites),
-        Some(&[ExtensionType::AppDataDictionary, ExtensionType::LastResort]),
-        Some(&[ProposalType::AppDataUpdate, ProposalType::from(10)]),
-        Some(&[CredentialType::Basic]),
-    );
-    let mut builder = MlsKeyPackage::builder()
-        .key_package_lifetime(Lifetime::new(30 * 24 * 60 * 60))
-        .leaf_node_capabilities(caps)
-        .leaf_node_extensions(leaf_extensions);
-    if last_resort {
-        builder = builder.mark_as_last_resort();
-    }
-    let bundle = builder
-        .build(
-            suite,
-            &crypto,
-            &kp_signer.signer(crypto.crypto()),
-            CredentialWithKey {
-                credential: BasicCredential::new(account_bytes).into(),
-                signature_key: kp_signer.public().into(),
-            },
-        )
-        .unwrap();
-    let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
-        .tls_serialize_detached()
-        .unwrap();
-    let kp = KeyPackage::new(kp_bytes).with_protocol_profile(ProtocolProfile::Current);
-    let publication = super::key_package_inventory::slot_publication(
-        &account.account_id_hex,
+    let publication = package_publication(
+        account_bytes,
         kp,
         slot_hex.to_owned(),
         "wss://shared.example",
     );
-    signed(app, account, publication.to_event_at(created_at).unwrap())
+    signed_by_account(app, account, publication.to_event_at(created_at).unwrap())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

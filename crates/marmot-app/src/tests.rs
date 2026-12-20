@@ -20,7 +20,7 @@ mod draft_files;
 mod draft_lifecycle;
 mod follow_list_edits;
 mod group_lookup;
-pub(crate) mod invite_plans;
+mod invite_plans;
 pub(crate) mod invite_recovery;
 mod key_package_client_tag;
 pub(crate) mod key_package_inventory;
@@ -110,6 +110,69 @@ use crate::key_package_records::{
 use crate::messages::{AppMessageIntent, build_inner_event};
 use nostr_directory::npub_for_account_id_lossy;
 use nostr_directory::{FetchedFollowList, profile_content_json, public_directory_user_record};
+
+fn publication_delivery(
+    account: &AccountSummary,
+    event: &NostrTransportEvent,
+) -> Option<cgka_traits::TransportDelivery> {
+    let plane = match event.kind {
+        1059 if event.tags.iter().any(|tag| {
+            tag.first().is_some_and(|v| v == "p") && tag.get(1) == Some(&account.account_id_hex)
+        }) =>
+        {
+            cgka_traits::TransportDeliveryPlane::AccountInbox
+        }
+        transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE => {
+            cgka_traits::TransportDeliveryPlane::Group
+        }
+        _ => return None,
+    };
+    Some(cgka_traits::TransportDelivery {
+        account_id: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
+        group_id_hint: None,
+        message: event.to_transport_message().unwrap(),
+        received_at: cgka_traits::Timestamp(crate::unix_now_seconds()),
+        source: cgka_traits::TransportDeliverySource {
+            transport: cgka_traits::transport::TransportSource("nostr".into()),
+            plane,
+            endpoint: None,
+            subscription_id: None,
+            wire: None,
+        },
+    })
+}
+
+/// Ingest the relay's publications since `cursor` into `client`, as the
+/// group and inbox planes would deliver them, and move `cursor` past them.
+pub(crate) async fn deliver_publications(
+    client: &mut AppClient,
+    relay: &ScriptedPushRelayClient,
+    cursor: &mut usize,
+) {
+    let events = relay.published_events.lock().unwrap().clone();
+    let account = client
+        .app
+        .account_home()
+        .account(&client.state.label)
+        .unwrap();
+    for event in &events[*cursor..] {
+        if let Some(delivery) = publication_delivery(&account, event) {
+            client.ingest_received_delivery(delivery).await.unwrap();
+        }
+    }
+    *cursor = events.len();
+}
+
+fn deliver_to<'a>(
+    client: &'a mut AppClient,
+    relay: &'a ScriptedPushRelayClient,
+) -> impl Future<Output = ()> + 'a {
+    crate::client::boxed(move || async move {
+        let mut cursor = 0;
+        crate::client::boxed(|| deliver_publications(client, relay, &mut cursor)).await;
+        let _ = crate::client::boxed(|| client.sync()).await;
+    })
+}
 
 fn scripted_client(
     dir: &tempfile::TempDir,
@@ -5837,19 +5900,7 @@ async fn failed_leave_push_compensation_body() {
 
     // A real native persistence failure after successful token removal must
     // retain the compensation contract independently of admin refusal policy.
-    let path = app.account_storage_path("alice");
-    let keys = app.account_home().load_signing_keys("alice").unwrap();
-    let key = app
-        .sqlcipher_key("alice", &keys, &path, SqlcipherDatabaseKind::Session)
-        .unwrap();
-    storage_sqlite::expect_uncounted_writes_for_test(&path);
-    let db = rusqlite::Connection::open(path).unwrap();
-    storage_sqlite::open_hardened_sqlcipher(
-        &db,
-        &key,
-        storage_sqlite::SqlCipherHardening::cipher_only(),
-    )
-    .unwrap();
+    let db = fault_connection(&app);
     db.execute_batch("CREATE TRIGGER reject_native_leave BEFORE INSERT ON openmls_values WHEN NEW.label = CAST('ProposalQueueRefs' AS BLOB) BEGIN SELECT RAISE(FAIL, 'native leave proposal checkpoint held'); END;").unwrap();
     relay.block_next_publishes(0);
     relay.release_publish();
@@ -8697,10 +8748,33 @@ fn fresh_account_persists_its_slot_before_session_open() {
     assert!(app.key_package_cutover_replacement_pending(&account.label));
 }
 
-/// Leave `label`'s account database as an upgraded device's is after this
-/// build first opens it: migrated, with no record that it was created empty.
-pub(crate) fn account_database_from_an_older_build(app: &MarmotApp, label: &str) {
-    app.account_storage(label).unwrap();
+pub(crate) fn files_under(path: &std::path::Path) -> usize {
+    std::fs::read_dir(path)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| {
+                    if entry.file_type().unwrap().is_dir() {
+                        files_under(&entry.path())
+                    } else {
+                        1
+                    }
+                })
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// Files under the account's media store directory.
+pub(crate) fn media_files_on_disk(app: &MarmotApp) -> usize {
+    files_under(&app.account_dir("alice").join(media_store::MEDIA_DIRECTORY))
+}
+
+pub(crate) fn fault_connection(app: &MarmotApp) -> rusqlite::Connection {
+    account_connection(app, "alice")
+}
+
+fn account_connection(app: &MarmotApp, label: &str) -> rusqlite::Connection {
     let path = app.account_storage_path(label);
     let keys = app.account_home().load_signing_keys(label).unwrap();
     let key = app
@@ -8714,6 +8788,14 @@ pub(crate) fn account_database_from_an_older_build(app: &MarmotApp, label: &str)
         storage_sqlite::SqlCipherHardening::cipher_only(),
     )
     .unwrap();
+    connection
+}
+
+/// Leave `label`'s account database as an upgraded device's is after this
+/// build first opens it: migrated, with no record that it was created empty.
+pub(crate) fn account_database_from_an_older_build(app: &MarmotApp, label: &str) {
+    app.account_storage(label).unwrap();
+    let connection = account_connection(app, label);
     connection
         .execute("DELETE FROM cgka_database_origin", [])
         .unwrap();
@@ -9244,16 +9326,267 @@ fn member_resolution_key_package_event(
         .unwrap()
 }
 
+/// `event` signed by `account`, as relays serve real publications.
+pub(crate) fn signed_by_account(
+    app: &MarmotApp,
+    account: &AccountSummary,
+    event: NostrTransportEvent,
+) -> NostrTransportEvent {
+    let keys = app
+        .account_home()
+        .load_signing_keys(&account.label)
+        .unwrap();
+    sign_directory_fixture(&keys, event)
+}
+
+pub(crate) struct PackageProofSigner<'a>(pub(crate) &'a Keys);
+
+impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for PackageProofSigner<'_> {
+    fn sign_account_identity_proof(
+        &self,
+        request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
+    ) -> Result<[u8; 64], String> {
+        Ok(request
+            .proof_event()?
+            .finalize(self.0)
+            .map_err(|e| e.to_string())?
+            .sig
+            .to_bytes())
+    }
+}
+
+pub(crate) fn proof_extensions(
+    advertised: &std::collections::BTreeSet<u16>,
+    proof: Vec<u8>,
+) -> openmls::extensions::Extensions<openmls::prelude::LeafNode> {
+    use cgka_traits::app_components::{
+        ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID, SAFE_AAD_COMPONENT_ID,
+        encode_components_list,
+    };
+    use openmls::extensions::Extensions;
+    use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension, Extension};
+    use std::collections::BTreeSet;
+
+    let mut dict = AppDataDictionary::new();
+    dict.insert(
+        APP_COMPONENTS_COMPONENT_ID,
+        encode_components_list(advertised),
+    );
+    dict.insert(
+        SAFE_AAD_COMPONENT_ID,
+        encode_components_list(&BTreeSet::new()),
+    );
+    dict.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, proof);
+    Extensions::from_vec(vec![Extension::AppDataDictionary(
+        AppDataDictionaryExtension::new(dict),
+    )])
+    .unwrap()
+}
+
+struct PackageVariant<'a> {
+    suite: openmls::prelude::Ciphersuite,
+    advertised_suites: &'a [openmls::prelude::Ciphersuite],
+    supported_components: &'a [u16],
+    extra_extensions: &'a [openmls::prelude::ExtensionType],
+    with_0x800d: bool,
+    lifetime_days: u64,
+}
+
+impl PackageVariant<'_> {
+    fn build(
+        self,
+        keys: &Keys,
+        account_id_hex: &str,
+        provider: &impl openmls::prelude::OpenMlsProvider,
+        sig_keys: &openmls_basic_credential::SignatureKeyPair,
+    ) -> KeyPackage {
+        use cgka_engine::account_identity_proof::account_identity_proof_component;
+        use cgka_traits::app_components::{
+            ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+            APP_COMPONENTS_COMPONENT_ID,
+        };
+        use openmls::prelude::tls_codec::Serialize as _;
+        use openmls::prelude::{
+            Capabilities, CredentialType, CredentialWithKey, ExtensionType,
+            KeyPackage as MlsKeyPackage, Lifetime, MlsMessageOut, ProposalType,
+        };
+        use std::collections::BTreeSet;
+
+        let suite = self.suite;
+        let account_bytes = hex::decode(account_id_hex).unwrap();
+        let proof = account_identity_proof_component(
+            &account_bytes,
+            sig_keys.public(),
+            suite,
+            suite.signature_algorithm(),
+            unix_now_seconds(),
+            &PackageProofSigner(keys),
+        )
+        .unwrap();
+        let mut advertised: BTreeSet<u16> = self.supported_components.iter().copied().collect();
+        advertised.remove(&cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
+        // A hand-built leaf carries no `0x8011` proof, so it must not advertise it.
+        advertised.remove(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+        advertised.insert(APP_COMPONENTS_COMPONENT_ID);
+        advertised.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+        if self.with_0x800d {
+            advertised.insert(ACCOUNT_DEVICES_COMPONENT_ID);
+        } else {
+            advertised.remove(&ACCOUNT_DEVICES_COMPONENT_ID);
+        }
+        let leaf_extensions = proof_extensions(&advertised, proof);
+
+        let mut supported_ext = vec![
+            ExtensionType::AppDataDictionary,
+            ExtensionType::Unknown(0xF2D1),
+        ];
+        supported_ext.extend_from_slice(self.extra_extensions);
+        supported_ext.sort();
+        supported_ext.dedup();
+        let capabilities = Capabilities::new(
+            None,
+            Some(self.advertised_suites),
+            Some(&supported_ext),
+            Some(&[ProposalType::AppDataUpdate, ProposalType::from(10)]),
+            Some(&[CredentialType::Basic]),
+        );
+        let credential = openmls::prelude::BasicCredential::new(account_bytes);
+        let bundle = MlsKeyPackage::builder()
+            .key_package_lifetime(Lifetime::new(self.lifetime_days * 24 * 60 * 60))
+            .leaf_node_capabilities(capabilities)
+            .leaf_node_extensions(leaf_extensions)
+            .mark_as_last_resort()
+            .build(
+                suite,
+                provider,
+                &sig_keys.signer(provider.crypto()),
+                CredentialWithKey {
+                    credential: credential.into(),
+                    signature_key: sig_keys.public().into(),
+                },
+            )
+            .unwrap();
+        let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
+            .tls_serialize_detached()
+            .unwrap();
+        KeyPackage::new(kp_bytes)
+            .with_protocol_profile(cgka_traits::group::ProtocolProfile::Current)
+    }
+}
+
+fn package_for_suite(
+    keys: &Keys,
+    account_bytes: &[u8],
+    suite: openmls::prelude::Ciphersuite,
+    advertised_ciphersuites: &[openmls::prelude::Ciphersuite],
+    created_at: u64,
+    last_resort: bool,
+    extra_components: &[u16],
+) -> KeyPackage {
+    use cgka_engine::account_identity_proof::account_identity_proof_component;
+    use cgka_traits::app_components::{
+        ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID, default_group_components,
+    };
+    use cgka_traits::group::ProtocolProfile;
+    use openmls::prelude::{
+        BasicCredential, Capabilities, CredentialType, CredentialWithKey, ExtensionType,
+        KeyPackage as MlsKeyPackage, Lifetime, MlsMessageOut, OpenMlsProvider as _, ProposalType,
+    };
+    use openmls_basic_credential::SignatureKeyPair;
+    use openmls_rust_crypto::OpenMlsRustCrypto;
+    use std::collections::BTreeSet;
+    use tls_codec::Serialize as _;
+
+    let crypto = OpenMlsRustCrypto::default();
+    let kp_signer =
+        SignatureKeyPair::generate(crypto.crypto(), suite.signature_algorithm()).unwrap();
+    let proof = account_identity_proof_component(
+        account_bytes,
+        kp_signer.public(),
+        suite,
+        suite.signature_algorithm(),
+        created_at,
+        &PackageProofSigner(keys),
+    )
+    .unwrap();
+
+    let mut advertised: BTreeSet<u16> = default_group_components().into_iter().collect();
+    advertised.insert(APP_COMPONENTS_COMPONENT_ID);
+    advertised.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+    advertised.extend(extra_components);
+    let leaf_extensions = proof_extensions(&advertised, proof);
+
+    let caps = Capabilities::new(
+        None,
+        Some(advertised_ciphersuites),
+        Some(&[ExtensionType::AppDataDictionary, ExtensionType::LastResort]),
+        Some(&[ProposalType::AppDataUpdate, ProposalType::from(10)]),
+        Some(&[CredentialType::Basic]),
+    );
+    let mut builder = MlsKeyPackage::builder()
+        .key_package_lifetime(Lifetime::new(30 * 24 * 60 * 60))
+        .leaf_node_capabilities(caps)
+        .leaf_node_extensions(leaf_extensions);
+    if last_resort {
+        builder = builder.mark_as_last_resort();
+    }
+    let bundle = builder
+        .build(
+            suite,
+            &crypto,
+            &kp_signer.signer(crypto.crypto()),
+            CredentialWithKey {
+                credential: BasicCredential::new(account_bytes.to_vec()).into(),
+                signature_key: kp_signer.public().into(),
+            },
+        )
+        .unwrap();
+    let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
+        .tls_serialize_detached()
+        .unwrap();
+    KeyPackage::new(kp_bytes).with_protocol_profile(ProtocolProfile::Current)
+}
+
 fn member_resolution_key_package_publication(
     account: &AccountSummary,
     key_package: KeyPackage,
 ) -> transport_nostr_adapter::NostrKeyPackagePublication {
+    package_publication(
+        hex::decode(&account.account_id_hex).unwrap(),
+        key_package,
+        format!("{}-slot", account.label),
+        "wss://shared.example",
+    )
+}
+
+fn package_publication(
+    account_bytes: Vec<u8>,
+    key_package: KeyPackage,
+    key_package_slot_id: String,
+    relay: &str,
+) -> transport_nostr_adapter::NostrKeyPackagePublication {
     let metadata = cgka_engine::key_package::key_package_metadata(&key_package).unwrap();
+    package_publication_with_metadata(
+        account_bytes,
+        key_package,
+        key_package_slot_id,
+        relay,
+        metadata,
+    )
+}
+
+pub(crate) fn package_publication_with_metadata(
+    account_bytes: Vec<u8>,
+    key_package: KeyPackage,
+    key_package_slot_id: String,
+    relay: &str,
+    metadata: cgka_engine::key_package::KeyPackageMetadata,
+) -> transport_nostr_adapter::NostrKeyPackagePublication {
     transport_nostr_adapter::NostrKeyPackagePublication {
         client_name: None,
-        account_id: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
+        account_id: MemberId::new(account_bytes),
         key_package,
-        key_package_slot_id: format!("{}-slot", account.label),
+        key_package_slot_id,
         key_package_ref: metadata.key_package_ref_hex,
         mls_ciphersuite: format!("0x{:04x}", metadata.ciphersuite),
         mls_extensions: metadata
@@ -9272,7 +9605,7 @@ fn member_resolution_key_package_publication(
             .filter(|id| **id >= cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START)
             .map(|id| format!("0x{id:04x}"))
             .collect(),
-        publish_endpoints: vec![TransportEndpoint("wss://shared.example".into())],
+        publish_endpoints: vec![TransportEndpoint(relay.into())],
     }
 }
 

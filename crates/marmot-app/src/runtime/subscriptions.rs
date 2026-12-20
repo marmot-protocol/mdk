@@ -17,8 +17,8 @@ use tokio::sync::{RwLock, broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, spawn_blocking};
 
 use super::event_routing::{
-    chat_list_event_route, chat_list_trigger_from_event, projection_update_from_event,
-    projection_update_matches_query, runtime_group_event_route, runtime_message_update_from_event,
+    chat_list_trigger_from_event, projection_update_from_event, projection_update_matches_query,
+    runtime_group_event_route, runtime_message_update_from_event,
     timeline_query_can_apply_projection_delta,
 };
 use super::{
@@ -2529,7 +2529,8 @@ impl MarmotAppRuntime {
                     }
                     continue;
                 }
-                let Some((event_account_id_hex, group_id)) = chat_list_event_route(&event) else {
+                let Some((event_account_id_hex, group_id)) = runtime_group_event_route(&event)
+                else {
                     continue;
                 };
                 if event_account_id_hex != account_id_hex {

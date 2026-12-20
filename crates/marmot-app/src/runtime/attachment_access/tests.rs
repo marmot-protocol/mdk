@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::runtime::attachment_controls::TransferWaitForTest;
+use crate::tests::media_files_on_disk;
 use crate::{AttachmentMigrationState, MarmotApp};
 use marmot_account::AccountHome;
 use sha2::{Digest, Sha256};
@@ -892,27 +893,6 @@ async fn a_handoff_on_an_evicted_handle_writes_nothing() {
     );
 }
 
-/// Files under the account's media store directory.
-fn media_files_on_disk(app: &MarmotApp) -> usize {
-    fn walk(path: &std::path::Path) -> usize {
-        std::fs::read_dir(path)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .map(|entry| {
-                        if entry.file_type().unwrap().is_dir() {
-                            walk(&entry.path())
-                        } else {
-                            1
-                        }
-                    })
-                    .sum()
-            })
-            .unwrap_or(0)
-    }
-    walk(&app.account_dir("alice").join(media_store::MEDIA_DIRECTORY))
-}
-
 /// A body that cannot be read makes its own target unavailable; the other
 /// targets of the same lookup are still returned, in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1231,24 +1211,6 @@ async fn keep_media_cleans_past_the_window_at_once() {
 
 // Moving legacy bodies into the media store (mdk#2314 step 6).
 
-/// A second connection to alice's database, for damaging rows directly.
-fn raw_connection(app: &MarmotApp) -> rusqlite::Connection {
-    let path = app.account_storage_path("alice");
-    let keys = app.account_home().load_signing_keys("alice").unwrap();
-    let key = app
-        .sqlcipher_key("alice", &keys, &path, crate::SqlcipherDatabaseKind::Session)
-        .unwrap();
-    storage_sqlite::expect_uncounted_writes_for_test(&path);
-    let connection = rusqlite::Connection::open(path).unwrap();
-    storage_sqlite::open_hardened_sqlcipher(
-        &connection,
-        &key,
-        storage_sqlite::SqlCipherHardening::cipher_only(),
-    )
-    .unwrap();
-    connection
-}
-
 fn legacy_slot(n: u8) -> AttachmentLocalTarget {
     AttachmentLocalTarget {
         message_id_hex: format!("{n:02x}").repeat(32),
@@ -1445,7 +1407,7 @@ async fn a_corrupt_legacy_body_is_dropped_and_the_move_continues() {
     seed_at(&store.app_storage(), legacy_slot(0x31), &damaged);
     seed_at(&store.app_storage(), legacy_slot(0x32), &intact);
     {
-        let conn = raw_connection(&app);
+        let conn = crate::tests::fault_connection(&app);
         conn.execute_batch("DROP TRIGGER attachment_file_chunk_update_immutable;")
             .unwrap();
         conn.execute(

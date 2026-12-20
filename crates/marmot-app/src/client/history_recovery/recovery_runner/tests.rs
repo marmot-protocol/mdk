@@ -4463,21 +4463,31 @@ async fn recovery_runner_never_fences_an_idle_connected_account_for_its_own_tail
     );
 }
 
-// A paused clock, as above.
-#[tokio::test(start_paused = true)]
-async fn recovery_runner_holds_a_full_relay_back_until_the_laggard_advances_or_leaves() {
-    let (account, clock, t0, route) = group_account();
+fn slow_relay_pair(
+    account: &Account,
+    clock: &Clock,
+    route: &Route,
+    t0: u64,
+) -> (Arc<TestHost>, Arc<ModelRelay>, RecoveryRunnerPolicy) {
     let floor = t0 - HOUR;
     let events = every([1; 32], floor, t0, 60);
     let a = slow_relay(RELAY, events.clone()).build();
     let b = slow_relay(OTHER_RELAY, events).build();
-    account.goal(&route, floor);
-    let host = account.paired_host(&clock, &route, &a, &b);
-    host.tails.stand(&route, RELAY, t0);
-    host.tails.stand(&route, OTHER_RELAY, t0);
+    account.goal(route, floor);
+    let host = account.paired_host(clock, route, &a, &b);
+    host.tails.stand(route, RELAY, t0);
+    host.tails.stand(route, OTHER_RELAY, t0);
     // Five staged events fill one relay's share of the group.
     let mut policy = five_minute_slices();
     policy.staging.group_events = 5;
+    (host, b, policy)
+}
+
+// A paused clock, as above.
+#[tokio::test(start_paused = true)]
+async fn recovery_runner_holds_a_full_relay_back_until_the_laggard_advances_or_leaves() {
+    let (account, clock, t0, route) = group_account();
+    let (host, b, policy) = slow_relay_pair(&account, &clock, &route, t0);
     let (mut runner, _handle) = runner(&host, policy);
     let routes = [route.clone()];
     let only = |relay: &str, held: bool| {
@@ -4534,16 +4544,7 @@ async fn recovery_runner_holds_a_full_relay_back_until_the_laggard_advances_or_l
 async fn recovery_runner_stops_waiting_on_a_laggard_without_progress_refused_or_cooling_down() {
     for outcome in [Outcome::NoProgress, Outcome::Refused, Outcome::RateLimited] {
         let (account, clock, t0, route) = group_account();
-        let floor = t0 - HOUR;
-        let events = every([1; 32], floor, t0, 60);
-        let a = slow_relay(RELAY, events.clone()).build();
-        let b = slow_relay(OTHER_RELAY, events).build();
-        account.goal(&route, floor);
-        let host = account.paired_host(&clock, &route, &a, &b);
-        host.tails.stand(&route, RELAY, t0);
-        host.tails.stand(&route, OTHER_RELAY, t0);
-        let mut policy = five_minute_slices();
-        policy.staging.group_events = 5;
+        let (host, _b, policy) = slow_relay_pair(&account, &clock, &route, t0);
         let (mut runner, _handle) = runner(&host, policy);
 
         // A goes first, stages past B and waits on it.
@@ -4567,7 +4568,7 @@ async fn recovery_runner_stops_waiting_on_a_laggard_without_progress_refused_or_
             assert!(account.unit(&route, OTHER_RELAY).probe);
             assert_eq!(
                 account.debt(&route, OTHER_RELAY, t0 - 1)[0].since_seconds,
-                floor
+                t0 - HOUR
             );
             assert_eq!(
                 blocked(host.survey(policy).await).get(RELAY),
@@ -5048,19 +5049,29 @@ async fn recovery_runner_suspends_an_unrecoverable_groups_route() {
     assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
 }
 
+fn retained_route(
+    account: &Account,
+    clock: &Clock,
+    route: &Route,
+    t0: u64,
+) -> (Arc<TestHost>, Arc<ModelRelay>, u64) {
+    let floor = t0 - HOUR;
+    let ceiling = t0 - HOUR / 2;
+    let relay = ModelRelay::new(RELAY, caps(500, false))
+        .with_events(every([1; 32], floor, t0, 60))
+        .build();
+    let host = account.retained_host(clock, route, &relay, ceiling);
+    account.goal(route, floor);
+    (host, relay, ceiling)
+}
+
 /// A retained prior route owes history only through its goal's end: the sweep
 /// stops there, and once that is covered the route owes nothing more, though
 /// no live tail stands after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_owes_a_retained_route_nothing_past_its_goal() {
     let (account, clock, t0, route) = group_account();
-    let floor = t0 - HOUR;
-    let ceiling = t0 - HOUR / 2;
-    let relay = ModelRelay::new(RELAY, caps(500, false))
-        .with_events(every([1; 32], floor, t0, 60))
-        .build();
-    let host = account.retained_host(&clock, &route, &relay, ceiling);
-    account.goal(&route, floor);
+    let (host, relay, ceiling) = retained_route(&account, &clock, &route, t0);
     account.rechecked(&route, RELAY, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
 
@@ -5205,13 +5216,7 @@ async fn recovery_runner_repair_waits_for_no_recheck_the_survey_never_schedules(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_repair_judges_a_retained_route_through_its_goal() {
     let (account, clock, t0, route) = group_account();
-    let floor = t0 - HOUR;
-    let ceiling = t0 - HOUR / 2;
-    let relay = ModelRelay::new(RELAY, caps(500, false))
-        .with_events(every([1; 32], floor, t0, 60))
-        .build();
-    let host = account.retained_host(&clock, &route, &relay, ceiling);
-    account.goal(&route, floor);
+    let (host, _relay, ceiling) = retained_route(&account, &clock, &route, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
 
     let end = runner
@@ -5278,6 +5283,19 @@ async fn recovery_runner_caps_idle_sleep_at_fifteen_minutes_across_clock_jump() 
     task.await.unwrap();
 }
 
+fn unreachable_relay(
+    account: &Account,
+    clock: &Clock,
+    route: &Route,
+    t0: u64,
+) -> (Arc<ModelRelay>, Arc<TestHost>) {
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .unreachable()
+        .build();
+    let host = account.live_host(clock, route, &relay, t0 - HOUR, t0);
+    (relay, host)
+}
+
 /// Rapid 5-second SDK reconnect flaps must not wipe a relay's durable
 /// `unreachable_streak` or exponential cooldown before a recovery attempt
 /// actually answers: the first reconnect during a cooldown spell gets one
@@ -5286,10 +5304,7 @@ async fn recovery_runner_caps_idle_sleep_at_fifteen_minutes_across_clock_jump() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_flapping_reconnects_do_not_reset_cooldown_backoff() {
     let (account, clock, t0, route) = group_account();
-    let relay = ModelRelay::new(RELAY, caps(500, true))
-        .unreachable()
-        .build();
-    let host = account.live_host(&clock, &route, &relay, t0 - HOUR, t0);
+    let (relay, host) = unreachable_relay(&account, &clock, &route, t0);
     let (mut runner, handle) = runner(&host, test_policy());
 
     // Attempts 1..=3 fail despite 5s reconnect flaps; streak climbs to 3 and
@@ -5368,10 +5383,7 @@ async fn recovery_runner_flapping_reconnects_do_not_reset_cooldown_backoff() {
 #[tokio::test(start_paused = true)]
 async fn recovery_runner_unanswered_reconnect_probe_is_spent_and_does_not_spin() {
     let (account, clock, t0, route) = group_account();
-    let relay = ModelRelay::new(RELAY, caps(500, true))
-        .unreachable()
-        .build();
-    let host = account.live_host(&clock, &route, &relay, t0 - HOUR, t0);
+    let (relay, host) = unreachable_relay(&account, &clock, &route, t0);
     let (mut runner, handle) = runner(&host, test_policy());
 
     // Enter cooldown via three unreachable attempts.
@@ -6048,10 +6060,7 @@ async fn recovery_runner_per_relay_lanes_isolate_stalled_relay_and_serialize_sam
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_connectivity_restored_refreshes_reconnect_probe_allowance() {
     let (account, clock, t0, route) = group_account();
-    let relay = ModelRelay::new(RELAY, caps(500, true))
-        .unreachable()
-        .build();
-    let host = account.live_host(&clock, &route, &relay, t0 - HOUR, t0);
+    let (relay, host) = unreachable_relay(&account, &clock, &route, t0);
     let (mut runner, handle) = runner(&host, test_policy());
 
     // Three unreachable attempts enter durable cooldown.
@@ -6322,10 +6331,7 @@ async fn recovery_runner_batch_partial_settle_fault_keeps_failing_route_open_and
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_connectivity_restored_preserves_armed_reconnect_probe() {
     let (account, clock, t0, route) = group_account();
-    let relay = ModelRelay::new(RELAY, caps(500, true))
-        .unreachable()
-        .build();
-    let host = account.live_host(&clock, &route, &relay, t0 - HOUR, t0);
+    let (relay, host) = unreachable_relay(&account, &clock, &route, t0);
     let (mut runner, handle) = runner(&host, test_policy());
 
     // Enter durable cooldown.

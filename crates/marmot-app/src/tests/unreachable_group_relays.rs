@@ -145,6 +145,40 @@ fn assert_refused_everywhere(error: &AppError) {
     );
 }
 
+async fn assert_profile_commit_rolls_back_then_advances(
+    client: &mut AppClient,
+    relay: &ScriptedPushRelayClient,
+    group: &GroupId,
+    epoch: cgka_traits::EpochId,
+) {
+    relay.reject_next_publish();
+    let error = client
+        .update_group_profile(group, Some("refused"), None)
+        .await
+        .unwrap_err();
+    assert_refused_everywhere(&error);
+    let state = client.runtime.epoch_state(group).unwrap();
+    assert!(
+        matches!(state, cgka_traits::engine_state::EpochState::Stable { .. }),
+        "the refused commit rolled back: {state:?}"
+    );
+    assert_eq!(state.epoch(), epoch);
+
+    client
+        .update_group_profile(group, Some("accepted"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        client.runtime.epoch_state(group).unwrap().epoch().0,
+        epoch.0 + 1
+    );
+
+    assert!(
+        !client.runtime.has_pending_outbound_fanouts(group).unwrap(),
+        "no relay is owed a retry"
+    );
+}
+
 /// A group relay the host-safety rule refuses is never sent to, and its
 /// outcome is definite, not an unknown (mdk#3276). A commit every relay it
 /// could reach refused rolls back; one another relay accepted confirms; and
@@ -168,32 +202,7 @@ async fn a_group_relay_the_safety_rule_refuses_is_a_definite_non_delivery() {
     let epoch = client.runtime.epoch_state(&group).unwrap().epoch();
     let attempted = relay.attempted_routes().len();
 
-    relay.reject_next_publish();
-    let error = client
-        .update_group_profile(&group, Some("refused"), None)
-        .await
-        .unwrap_err();
-    assert_refused_everywhere(&error);
-    let state = client.runtime.epoch_state(&group).unwrap();
-    assert!(
-        matches!(state, cgka_traits::engine_state::EpochState::Stable { .. }),
-        "the refused commit rolled back: {state:?}"
-    );
-    assert_eq!(state.epoch(), epoch);
-
-    client
-        .update_group_profile(&group, Some("accepted"), None)
-        .await
-        .unwrap();
-    assert_eq!(
-        client.runtime.epoch_state(&group).unwrap().epoch().0,
-        epoch.0 + 1
-    );
-
-    assert!(
-        !client.runtime.has_pending_outbound_fanouts(&group).unwrap(),
-        "no relay is owed a retry"
-    );
+    assert_profile_commit_rolls_back_then_advances(&mut client, &relay, &group, epoch).await;
     let routes = relay.attempted_routes()[attempted..].to_vec();
     assert_eq!(routes.len(), 2, "{routes:?}");
     assert!(
@@ -279,31 +288,7 @@ async fn a_commit_counts_the_answer_of_a_group_relay_spelled_another_way() {
     route_group_through(&mut client, &group, &[RESPELLED_GROUP_RELAY]).await;
     let epoch = client.runtime.epoch_state(&group).unwrap().epoch();
 
-    relay.reject_next_publish();
-    let error = client
-        .update_group_profile(&group, Some("refused"), None)
-        .await
-        .unwrap_err();
-    assert_refused_everywhere(&error);
-    let state = client.runtime.epoch_state(&group).unwrap();
-    assert!(
-        matches!(state, cgka_traits::engine_state::EpochState::Stable { .. }),
-        "the refused commit rolled back: {state:?}"
-    );
-    assert_eq!(state.epoch(), epoch);
-
-    client
-        .update_group_profile(&group, Some("accepted"), None)
-        .await
-        .unwrap();
-    assert_eq!(
-        client.runtime.epoch_state(&group).unwrap().epoch().0,
-        epoch.0 + 1
-    );
-    assert!(
-        !client.runtime.has_pending_outbound_fanouts(&group).unwrap(),
-        "no relay is owed a retry"
-    );
+    assert_profile_commit_rolls_back_then_advances(&mut client, &relay, &group, epoch).await;
 }
 
 /// Regression for mdk#4012: a send in healthy Group A must not synchronously

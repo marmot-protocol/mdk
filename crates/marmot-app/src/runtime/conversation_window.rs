@@ -1,7 +1,7 @@
 //! Local-first bounded windows with optional coherent live-authority capture.
 //! Account-owned fields share a read boundary; directory enrichment is separate.
 use super::account_worker::{AccountWorkerCommand, ReadClass, WorkerLane};
-use super::event_routing::{chat_list_event_route, projection_update_from_event};
+use super::event_routing::{projection_update_from_event, runtime_group_event_route};
 use super::{AccountManager, MarmotAppRuntime, blocking_app_task, wait_for_runtime_shutdown};
 use crate::RuntimePerformanceOperation as RuntimeOp;
 use crate::chat_presentation::signals::PresentationInvalidation;
@@ -1179,7 +1179,7 @@ impl Sources {
                 event = self.avatars.recv() => match event { Ok(label) if label == reader.label => return, Err(_) => return, _ => {} },
                 event = self.events.recv() => match event {
                     Ok(event) if projection_update_from_event(&event).is_some_and(|u|u.account_id_hex == reader.account_id && u.update.group_id_hex == group_hex)
-                        || chat_list_event_route(&event).is_some_and(|(account,group)| account == reader.account_id && group == &reader.group) => return,
+                        || runtime_group_event_route(&event).is_some_and(|(account,group)| account == reader.account_id && group == &reader.group) => return,
                     Err(_) => return, _ => {},
                 },
                 profile = self.profiles.recv() => match profile {

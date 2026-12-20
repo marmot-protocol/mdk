@@ -1,6 +1,6 @@
 //! One actor owns each bounded window. Commands and invalidations never splice
 //! independently read pages; every replacement resolves current stable anchors.
-use super::event_routing::{chat_list_event_route, projection_update_from_event};
+use super::event_routing::{projection_update_from_event, runtime_group_event_route};
 use super::{MarmotAppRuntime, blocking_app_task, wait_for_runtime_shutdown};
 use crate::chat_presentation::signals::PresentationInvalidation;
 use crate::{AppError, MarmotApp, MarmotAppEvent, PresentedChatRow};
@@ -511,7 +511,8 @@ struct Sources {
 impl Sources {
     fn relevant(reader: &Reader, event: &MarmotAppEvent) -> bool {
         projection_update_from_event(event).is_some_and(|u| u.account_id_hex == reader.account_id)
-            || chat_list_event_route(event).is_some_and(|(account, _)| account == reader.account_id)
+            || runtime_group_event_route(event)
+                .is_some_and(|(account, _)| account == reader.account_id)
     }
     fn drain(&mut self) {
         for _ in 0..self.drafts.len().min(INVALIDATION_DRAIN_LIMIT) {

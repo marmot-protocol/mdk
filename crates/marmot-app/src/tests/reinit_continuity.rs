@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::invite_plans::{create_solo_group, deliver_new};
+use super::invite_plans::create_solo_group;
 use super::*;
 use crate::media::{EncryptedMediaVersion, MediaAttachmentReference, MediaLocator};
 use crate::messages::AppMessageIntent;
@@ -84,7 +84,7 @@ async fn send_distinct_second_text(
     id
 }
 
-fn synthetic_reinit_tombstone(
+pub(super) fn synthetic_reinit_tombstone(
     old_group: &Group,
     new_group_id: &GroupId,
     new_ciphersuite: u16,
@@ -2627,7 +2627,7 @@ mod pq_e2e {
             .operation
             .unwrap();
         let g_old_hex = hex_of(&g_old);
-        deliver_new(&mut bob, &relay, &mut cursor_bob).await;
+        deliver_publications(&mut bob, &relay, &mut cursor_bob).await;
         bob.sync().await.unwrap();
         bob.accept_group_invite(&g_old).unwrap();
 
@@ -2665,10 +2665,10 @@ mod pq_e2e {
             .observe_drained_session_events(&invite_sib)
             .await
             .unwrap();
-        deliver_new(&mut sibling, &relay, &mut cursor_sib).await;
+        deliver_publications(&mut sibling, &relay, &mut cursor_sib).await;
         sibling.sync().await.unwrap();
         sibling.accept_group_invite(&g_old).unwrap();
-        deliver_new(&mut bob, &relay, &mut cursor_bob).await;
+        deliver_publications(&mut bob, &relay, &mut cursor_bob).await;
         bob.sync().await.unwrap();
 
         drop(alice);
@@ -2879,7 +2879,7 @@ mod pq_e2e {
         );
 
         let mut sibling2 = sibling_app.client("alice").await.unwrap();
-        deliver_new(&mut sibling2, &relay, &mut cursor_sib).await;
+        deliver_publications(&mut sibling2, &relay, &mut cursor_sib).await;
         sibling2.sync().await.unwrap();
         let sib_group = sibling_app.group("alice", &g_new_hex).unwrap().unwrap();
         assert!(

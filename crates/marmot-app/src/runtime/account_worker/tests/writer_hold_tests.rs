@@ -45,6 +45,34 @@ use super::*;
 
 pub(super) const SETTLE: Duration = Duration::from_secs(10);
 
+pub(super) async fn fail_worker_receive(
+    runtime: &crate::MarmotAppRuntime,
+) -> tokio::sync::broadcast::Receiver<MarmotAppEvent> {
+    let mut events = runtime.subscribe();
+    runtime
+        .shared_services()
+        .relay_plane()
+        .simulate_notification_consumer_exit_for_test();
+    timeout(SETTLE, async {
+        loop {
+            match events.recv().await {
+                Ok(MarmotAppEvent::AccountError(error))
+                    if error.message.starts_with("runtime receive failed") =>
+                {
+                    break;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("runtime events closed before the failed receive")
+                }
+            }
+        }
+    })
+    .await
+    .expect("the consumer exit fails the worker's receive");
+    events
+}
+
 pub(super) fn sample(
     telemetry: &PerformanceRecorder,
     operation: RuntimeOp,

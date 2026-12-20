@@ -901,28 +901,7 @@ async fn a_client_replacement_abandons_a_held_wave_and_its_welcome_is_sent_once(
     let (Alice { relay, runtime, .. }, _) = held_founding_wave(&dir).await;
     let drained = drain(&runtime).await;
     let listed = read_pending(&runtime).await;
-    let mut events = runtime.subscribe();
-    runtime
-        .shared_services()
-        .relay_plane()
-        .simulate_notification_consumer_exit_for_test();
-    timeout(SETTLE, async {
-        loop {
-            match events.recv().await {
-                Ok(MarmotAppEvent::AccountError(error))
-                    if error.message.starts_with("runtime receive failed") =>
-                {
-                    break;
-                }
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    panic!("runtime events closed before the failed receive")
-                }
-            }
-        }
-    })
-    .await
-    .expect("the consumer exit fails the worker's receive");
+    let _events = super::writer_hold_tests::fail_worker_receive(&runtime).await;
     timeout(SETTLE, drained)
         .await
         .expect("the replacement settles the held wave")
@@ -1333,25 +1312,6 @@ async fn invite_deliveries_answer_from_durable_records_and_announce_changes() {
     close(&runtime).await;
 }
 
-/// A raw connection to alice's account database, for putting it in a state
-/// no runtime call makes. The runtime must not be running.
-fn alices_database(app: &MarmotApp) -> rusqlite::Connection {
-    let path = app.account_storage_path("alice");
-    let keys = app.account_home().load_signing_keys("alice").unwrap();
-    let key = app
-        .sqlcipher_key("alice", &keys, &path, crate::SqlcipherDatabaseKind::Session)
-        .unwrap();
-    storage_sqlite::expect_uncounted_writes_for_test(&path);
-    let connection = rusqlite::Connection::open(path).unwrap();
-    storage_sqlite::open_hardened_sqlcipher(
-        &connection,
-        &key,
-        storage_sqlite::SqlCipherHardening::cipher_only(),
-    )
-    .unwrap();
-    connection
-}
-
 /// mdk#1706: an invite whose Welcome existed before the device kept invite
 /// delivery records (an upgrade) is never listed by `invite_deliveries` and
 /// announces nothing, yet is delivered as before and stays a pending
@@ -1385,7 +1345,7 @@ async fn an_invite_from_before_the_upgrade_is_delivered_but_not_listed() {
         .unwrap();
     close(&runtime).await;
     // As a database from before the ledger: the owed Welcome has no record.
-    alices_database(&app)
+    crate::tests::fault_connection(&app)
         .execute_batch("DELETE FROM cgka_welcome_delivery_ledger;")
         .unwrap();
 
@@ -1455,6 +1415,30 @@ async fn an_invite_from_before_the_upgrade_is_delivered_but_not_listed() {
     close(&runtime).await;
 }
 
+async fn failed_welcome(dir: &tempfile::TempDir, name: &str) -> (Alice<0>, GroupId) {
+    let (alice, bob) = alice_and_bob(dir).await;
+    let runtime = &alice.runtime;
+    alice
+        .relay
+        .fail_publishes_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
+    let group = runtime
+        .create_group(
+            "alice",
+            name,
+            std::slice::from_ref(&bob.account_id_hex),
+            None,
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    timeout(SETTLE, drain(runtime).await)
+        .await
+        .unwrap()
+        .unwrap();
+    (alice, group)
+}
+
 /// A Welcome whose deadline passed while the app was closed, with nothing
 /// else owed, is announced as soon as the worker starts: the startup pass
 /// records the expiry and the worker publishes its `InviteDeliveryChanged`
@@ -1464,32 +1448,16 @@ async fn an_invite_from_before_the_upgrade_is_delivered_but_not_listed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_expiry_recorded_at_startup_is_announced_with_no_wave() {
     let dir = tempfile::tempdir().unwrap();
-    let bob = AccountHome::open(dir.path()).create_account("bob").unwrap();
-    let Alice {
-        app,
-        account,
-        relay,
-        runtime,
-        ..
-    } = alice_with_groups(&dir, []).await;
-    crate::tests::remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
-    runtime.publish_key_package("bob").await.unwrap();
-    relay.fail_publishes_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
-    let group = runtime
-        .create_group(
-            "alice",
-            "expired while closed",
-            std::slice::from_ref(&bob.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    timeout(SETTLE, drain(&runtime).await)
-        .await
-        .unwrap()
-        .unwrap();
+    let (
+        Alice {
+            app: _app,
+            account,
+            relay,
+            runtime,
+            ..
+        },
+        group,
+    ) = failed_welcome(&dir, "expired while closed").await;
     close(&runtime).await;
     pass_welcome_deadlines(&dir);
 
@@ -1536,32 +1504,16 @@ async fn an_expiry_recorded_at_startup_is_announced_with_no_wave() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_redeliverys_notice_is_announced_before_the_workers_next_turn() {
     let dir = tempfile::tempdir().unwrap();
-    let bob = AccountHome::open(dir.path()).create_account("bob").unwrap();
-    let Alice {
-        app,
-        account,
-        relay,
-        runtime,
-        ..
-    } = alice_with_groups(&dir, []).await;
-    crate::tests::remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
-    runtime.publish_key_package("bob").await.unwrap();
-    relay.fail_publishes_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
-    let group = runtime
-        .create_group(
-            "alice",
-            "redelivered",
-            std::slice::from_ref(&bob.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    timeout(SETTLE, drain(&runtime).await)
-        .await
-        .unwrap()
-        .unwrap();
+    let (
+        Alice {
+            app: _app,
+            account,
+            relay: _relay,
+            runtime,
+            ..
+        },
+        group,
+    ) = failed_welcome(&dir, "redelivered").await;
     let pending = pending_of(&runtime, &group).await;
     let message_id_hex = pending[0].message_id_hex.clone();
     let mut events = runtime.subscribe();
@@ -1588,15 +1540,15 @@ async fn a_redeliverys_notice_is_announced_before_the_workers_next_turn() {
     close(&runtime).await;
 }
 
-/// End-to-end worker test: when a group has two relays and quorum is met on
-/// the fast relay while the second relay is still in flight, `send_message`
-/// returns immediately and the account worker finishes the secondary relay on
-/// its detached tail without cancelling/retrying it, then retires the fanout.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn app_worker_completes_quorum_secondary_relay_in_background() {
-    use cgka_traits::storage::OutboundFanoutStorage;
-
-    let dir = tempfile::tempdir().unwrap();
+async fn two_relay_group(
+    dir: &tempfile::TempDir,
+    name: &str,
+) -> (
+    Arc<ScriptedPushRelayClient>,
+    MarmotApp,
+    crate::MarmotAppRuntime,
+    GroupId,
+) {
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
@@ -1615,7 +1567,7 @@ async fn app_worker_completes_quorum_secondary_relay_in_background() {
         .await
         .unwrap();
     let group = runtime
-        .create_group("alice", "two-relay", &[], None)
+        .create_group("alice", name, &[], None)
         .await
         .unwrap()
         .operation
@@ -1624,6 +1576,19 @@ async fn app_worker_completes_quorum_secondary_relay_in_background() {
         .await
         .unwrap()
         .unwrap();
+    (relay, app, runtime, group)
+}
+
+/// End-to-end worker test: when a group has two relays and quorum is met on
+/// the fast relay while the second relay is still in flight, `send_message`
+/// returns immediately and the account worker finishes the secondary relay on
+/// its detached tail without cancelling/retrying it, then retires the fanout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_worker_completes_quorum_secondary_relay_in_background() {
+    use cgka_traits::storage::OutboundFanoutStorage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (relay, app, runtime, group) = two_relay_group(&dir, "two-relay").await;
 
     let before_attempts = relay.attempted_event_ids().len();
     // Hold one of the two kind-445 relay publishes while the other ACKs at once.
@@ -1680,33 +1645,7 @@ async fn a_shutdown_begun_from_send_answer_waits_for_detached_fanout_tail() {
     use cgka_traits::storage::OutboundFanoutStorage;
 
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relays(
-        dir.path(),
-        vec![
-            "wss://relay-fast.example".to_owned(),
-            "wss://relay-slow.example".to_owned(),
-        ],
-    )
-    .with_test_relay_client(relay.clone());
-    let runtime = crate::MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    crate::worker_fences::worker_startup_finished(&runtime, "alice")
-        .await
-        .unwrap();
-    let group = runtime
-        .create_group("alice", "shutdown-tail", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("solo group created");
-    timeout(SETTLE, drain(&runtime).await)
-        .await
-        .unwrap()
-        .unwrap();
+    let (relay, app, runtime, group) = two_relay_group(&dir, "shutdown-tail").await;
 
     let workers =
         runtime.stall_shutdown_for_test(crate::runtime::ShutdownTestPhase::AccountWorkers);
