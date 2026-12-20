@@ -1377,13 +1377,16 @@ fn removal_rank(
     )
 }
 
-fn excess_trim_rank(entry: &EndpointSummary) -> (Reverse<bool>, bool, bool, Reverse<usize>, &str) {
+fn excess_trim_rank(
+    entry: &EndpointSummary,
+) -> (Reverse<bool>, bool, Reverse<&str>, Reverse<usize>) {
     (
         Reverse(entry.flagged_excess),
-        entry.is_default,
+        // Per account-relay-health.md §6: Suspected/Unchecked trim before
+        // confirmed Healthy, with reverse lexicographical URL tie-breaking.
         entry.confirmed_healthy,
+        Reverse(entry.canonical_url.as_str()),
         Reverse(entry.first_index),
-        entry.canonical_url.as_str(),
     )
 }
 
@@ -2234,7 +2237,8 @@ impl MarmotApp {
 
         // 3b. Revalidate locally AFTER signing (external signers such as
         //     NIP-46/Amber can wait tens of seconds) so a concurrent relay-list
-        //     edit or health shift during signing aborts before publishing.
+        //     edit or persisted-health shift during signing aborts before
+        //     publishing.
         let post_sign_plan = self.plan_account_relay_repair(label, proposal.scope, checks)?;
         if post_sign_plan.proposal.mode != RelayRepairMode::Applicable
             || post_sign_plan.proposal != proposal
@@ -3557,5 +3561,93 @@ mod tests {
             "expected <= {HARD_RELAY_CAP} unique relays, got {}",
             unique.len()
         );
+    }
+
+    #[test]
+    fn account_planner_excess_trim_prefers_unchecked_default_over_healthy_custom_and_reverse_lex_url()
+     {
+        // 4 confirmed-healthy custom inbox relays + 1 unchecked deployment default:
+        // trimming to 4 must remove the unchecked default, never a healthy custom relay.
+        let mut status = AccountRelayListStatus::empty();
+        status.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-ev-excess-1",
+            vec![
+                tag(&["relay", "wss://default-a.example"]),
+                tag(&["relay", "wss://custom-1.example"]),
+                tag(&["relay", "wss://custom-2.example"]),
+                tag(&["relay", "wss://custom-3.example"]),
+                tag(&["relay", "wss://custom-4.example"]),
+            ],
+            "",
+        );
+        let health = account_plan_health(vec![
+            RelayHealthRow {
+                url: "wss://default-a.example".into(),
+                roles: vec![RelayRole::Inbox],
+                state: RelayHealthState::Unchecked,
+                fault: None,
+                liveness: crate::RelayLivenessStatus::Unknown,
+                checked_at_unix: None,
+                checking: false,
+                last_healthy_unix: None,
+                unhealthy_since_unix: None,
+                consecutive_failures: 0,
+            },
+            healthy_row("wss://custom-1.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://custom-2.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://custom-3.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://custom-4.example", vec![RelayRole::Inbox]),
+        ]);
+        let planned = plan_account_relay_repair(
+            &status,
+            &health,
+            &CheckSnapshot::default(),
+            &defaults(),
+            RelayRepairScope::InboxOnly,
+            2_000,
+        );
+        assert_eq!(planned.proposal.mode, RelayRepairMode::Applicable);
+        assert_eq!(planned.proposal.removing.len(), 1);
+        assert_eq!(planned.proposal.removing[0].url, "wss://default-a.example");
+        assert_eq!(
+            planned.proposal.removing[0].reason,
+            Some(RelayRepairReason::ExcessCount)
+        );
+
+        // When all 5 relays are confirmed healthy, reverse-lexicographical URL
+        // tie-breaking removes `wss://z-first.example` even if declared first.
+        status.inbox = make_list_state(
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            100,
+            "inbox-ev-excess-2",
+            vec![
+                tag(&["relay", "wss://z-first.example"]),
+                tag(&["relay", "wss://a-second.example"]),
+                tag(&["relay", "wss://b-third.example"]),
+                tag(&["relay", "wss://c-fourth.example"]),
+                tag(&["relay", "wss://d-fifth.example"]),
+            ],
+            "",
+        );
+        let all_healthy = account_plan_health(vec![
+            healthy_row("wss://z-first.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://a-second.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://b-third.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://c-fourth.example", vec![RelayRole::Inbox]),
+            healthy_row("wss://d-fifth.example", vec![RelayRole::Inbox]),
+        ]);
+        let tied = plan_account_relay_repair(
+            &status,
+            &all_healthy,
+            &CheckSnapshot::default(),
+            &[],
+            RelayRepairScope::InboxOnly,
+            2_000,
+        );
+        assert_eq!(tied.proposal.mode, RelayRepairMode::Applicable);
+        assert_eq!(tied.proposal.removing.len(), 1);
+        assert_eq!(tied.proposal.removing[0].url, "wss://z-first.example");
     }
 }

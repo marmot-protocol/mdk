@@ -111,7 +111,7 @@ impl MissingRelayListKind {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccountRelayListState {
     pub kind: u64,
     /// Timestamp of the replaceable event that produced this cached state.
@@ -154,6 +154,22 @@ pub struct AccountRelayListState {
     /// risk dropping unknown tags or content.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub raw_event_truncated: bool,
+}
+
+impl std::fmt::Debug for AccountRelayListState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountRelayListState")
+            .field("kind", &self.kind)
+            .field("created_at", &self.created_at)
+            .field("relay_count", &self.relays.len())
+            .field("read_relay_count", &self.read_relays.len())
+            .field("write_relay_count", &self.write_relays.len())
+            .field("has_event_id", &self.event_id.is_some())
+            .field("raw_tag_count", &self.raw_tags.as_ref().map(Vec::len))
+            .field("has_content", &self.content.is_some())
+            .field("raw_event_truncated", &self.raw_event_truncated)
+            .finish()
+    }
 }
 
 impl AccountRelayListState {
@@ -3676,5 +3692,30 @@ mod tests {
         assert!(state.raw_event_truncated);
         assert!(state.raw_tags.is_none());
         assert!(state.content.is_none());
+    }
+
+    #[test]
+    fn account_relay_list_state_debug_redacts_urls_event_id_tags_and_content() {
+        let mut event = NostrTransportEvent::new_unsigned_at(
+            "aa".repeat(32),
+            KIND_MARMOT_INBOX_RELAY_LIST,
+            vec![
+                vec!["relay".into(), "wss://secret-debug-relay.example".into()],
+                vec!["x-secret".into(), "secret-tag-sentinel".into()],
+            ],
+            "secret-content-sentinel".into(),
+            500,
+        );
+        event.id = "secret-event-id-sentinel".into();
+        let state = relay_list_state_from_event(&event).expect("state");
+        let rendered = format!("{state:?}");
+        for sentinel in [
+            "secret-debug-relay.example",
+            "secret-tag-sentinel",
+            "secret-event-id-sentinel",
+            "secret-content-sentinel",
+        ] {
+            assert!(!rendered.contains(sentinel), "{rendered}");
+        }
     }
 }

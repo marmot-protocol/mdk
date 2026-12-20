@@ -1276,6 +1276,8 @@ impl crate::MarmotApp {
     /// Pure in-memory fallback health projection from an already-updated
     /// [`AccountRelayListStatus`] and live [`CheckSnapshot`], used if a local
     /// cache read fails after relay publication has already been confirmed.
+    /// Persisted observations and warning dismissals are omitted in this
+    /// degraded storage-error fallback until the next successful health read.
     pub(crate) fn evaluate_account_relay_health_from_status(
         &self,
         lists: &AccountRelayListStatus,
