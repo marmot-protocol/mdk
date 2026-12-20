@@ -1315,10 +1315,15 @@ async fn push_trigger_retry_respects_production_backoff_and_freshness_ttl() {
                     .any(|ep| ep.as_str().contains("blocked-hint.example")),
                 "retry must exclude previously permanently-failed endpoint: {endpoints:?}"
             );
+            let accepted = endpoints
+                .iter()
+                .find(|ep| ep.as_str().contains("backup-10050.example"))
+                .cloned()
+                .unwrap_or_else(|| endpoints[0].clone());
             Ok(NostrPublishOutcome {
                 message_id: None,
                 accepted: vec![cgka_traits::TransportEndpointReceipt {
-                    endpoint: endpoints[0].clone(),
+                    endpoint: accepted,
                     accepted_at: None,
                     ack_kind: Some(cgka_traits::TransportEndpointAckKind::Affirmative),
                 }],
@@ -1756,4 +1761,414 @@ async fn push_trigger_discovers_uncached_server_10050_and_fans_out_off_worker() 
     reader.shutdown().await;
     runtime.shutdown_and_close().await.unwrap();
     auth_server.abort();
+}
+
+/// Real WebSocket relay that optionally waits for `gate` before accepting
+/// connections, then accepts every EVENT frame and notifies `on_ack` (if set).
+async fn spawn_gated_accept_push_relay(
+    wait_before_accept: Option<tokio::sync::watch::Receiver<bool>>,
+    on_ack: Option<tokio::sync::watch::Sender<bool>>,
+) -> (
+    String,
+    Arc<tokio::sync::Mutex<Vec<(u64, String)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use futures::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let events = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let events_sink = events.clone();
+    let server = tokio::spawn(async move {
+        if let Some(mut gate) = wait_before_accept {
+            let _ = gate.wait_for(|&ready| ready).await;
+        }
+        let mut sockets = tokio::task::JoinSet::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            let events_sink = events_sink.clone();
+            let on_ack = on_ack.clone();
+            sockets.spawn(async move {
+                let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                while let Some(Ok(message)) = socket.next().await {
+                    let Ok(text) = message.into_text() else {
+                        continue;
+                    };
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        continue;
+                    };
+                    if value[0].as_str() == Some("EVENT") {
+                        let id = value[1]["id"].as_str().unwrap_or_default().to_owned();
+                        let kind = value[1]["kind"].as_u64().unwrap_or_default();
+                        events_sink.lock().await.push((kind, id.clone()));
+                        let ok = serde_json::json!(["OK", id, true, ""]);
+                        if socket.send(ok.to_string().into()).await.is_err() {
+                            return;
+                        }
+                        if let Some(tx) = &on_ack {
+                            tx.send_replace(true);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (url, events, server)
+}
+
+/// Regression for #4668 (stale-hint 1-ACK quorum cancellation):
+/// when a non-10050 token `relay_hint` acknowledges before a server-listed
+/// `kind 10050` inbox relay finishes, the caller must keep one bounded send to
+/// the server-listed relay so a fast stale hint cannot cause the push server to
+/// miss the wake; when a server-listed relay already acknowledges, no second
+/// send is issued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_trigger_confirms_server_10050_when_stale_hint_acks_first() {
+    // Part A: deterministic 1-ACK quorum cancellation model via
+    // `ScriptedPushRelayClient::accept_first_endpoint_only()`.
+    let dir = tempfile::tempdir().unwrap();
+    let _alice = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay(dir.path(), "wss://group.example")
+        .with_test_relay_client(relay.clone());
+    let server_hex = Keys::generate().public_key().to_hex();
+    let mut server_lists = AccountRelayListStatus::empty();
+    server_lists.inbox.created_at = 1_700_000_000;
+    server_lists.inbox.relays = vec!["wss://server-inbox.example".to_owned()];
+    app.directory()
+        .remember_directory_relay_lists(&server_hex, &server_lists)
+        .unwrap();
+
+    let client = app.client("alice").await.unwrap();
+    relay.accept_first_endpoint_only();
+
+    let make_token = |hint: &str| {
+        vec![GroupPushTokenRecord {
+            group_id_hex: "aa".repeat(16),
+            member_id_hex: "bb".repeat(32),
+            leaf_index: 1,
+            platform: PushPlatform::Apns,
+            token_fingerprint: "token-stale-hint".to_owned(),
+            server_pubkey_hex: server_hex.clone(),
+            relay_hint: Some(hint.to_owned()),
+            encrypted_token: vec![0x42; notifications::PUSH_ENCRYPTED_TOKEN_LEN],
+            owner_ts: 1,
+            owner_sig: String::new(),
+            updated_at_ms: 1,
+        }]
+    };
+
+    // Case 1: stale hint is NOT in the server's kind-10050 inbox relays.
+    // Attempt 1 acknowledges only the stale hint; follow-up confirms the
+    // server-listed inbox relay with the exact same gift-wrap event id.
+    let routes_before = relay.attempted_routes().len();
+    let events_before = relay.attempted_events().len();
+    client
+        .publish_notification_trigger_tokens(make_token("wss://stale-hint.example"))
+        .await
+        .unwrap();
+    let new_routes = relay.attempted_routes()[routes_before..].to_vec();
+    let new_events = relay.attempted_events()[events_before..].to_vec();
+    assert_eq!(
+        new_routes.len(),
+        2,
+        "stale-hint ACK must trigger one bounded follow-up to server kind-10050 inbox: {new_routes:?}"
+    );
+    assert_eq!(
+        new_routes[0].0,
+        transport_nostr_peeler::KIND_NIP59_GIFT_WRAP
+    );
+    assert_eq!(new_routes[0].1.len(), 2);
+    assert_eq!(
+        new_routes[1].0,
+        transport_nostr_peeler::KIND_NIP59_GIFT_WRAP
+    );
+    assert_eq!(new_routes[1].1.len(), 1);
+    assert!(
+        new_routes[1].1[0].as_str().contains("server-inbox.example"),
+        "follow-up must target only the server-listed inbox relay: {:?}",
+        new_routes[1].1
+    );
+    assert_eq!(
+        new_events[0].id, new_events[1].id,
+        "server-inbox follow-up must send the exact same signed gift wrap"
+    );
+
+    // Case 2: hint IS already in the server's kind-10050 inbox relays ->
+    // 1-ACK already satisfied a server-listed relay, so zero follow-up is sent.
+    let routes_before = relay.attempted_routes().len();
+    client
+        .publish_notification_trigger_tokens(make_token("wss://server-inbox.example"))
+        .await
+        .unwrap();
+    let new_routes = relay.attempted_routes()[routes_before..].to_vec();
+    assert_eq!(
+        new_routes.len(),
+        1,
+        "when a server-listed relay already acknowledges, no extra follow-up should run: {new_routes:?}"
+    );
+
+    // Part B: real WebSocket fast hint ACK followed by a slower healthy inbox
+    // relay (the slow inbox waits until the fast hint has already ACKed).
+    let group_relay = crate::tests::limited_relay::app_relay().await;
+    let group_url = group_relay.url().await.to_string();
+    let (hint_acked_tx, hint_acked_rx) = tokio::sync::watch::channel(false);
+    let (fast_hint_url, fast_hint_events, fast_hint_server) =
+        spawn_gated_accept_push_relay(None, Some(hint_acked_tx)).await;
+    let (slow_inbox_url, slow_inbox_events, slow_inbox_server) =
+        spawn_gated_accept_push_relay(Some(hint_acked_rx), None).await;
+
+    let (_home, ws_app, ws_client, group, _alice_id) =
+        push_group(&group_url, "fast hint slow inbox").await;
+    let ws_server_hex = Keys::generate().public_key().to_hex();
+    let mut ws_lists = AccountRelayListStatus::empty();
+    ws_lists.inbox.created_at = 1_700_000_000;
+    ws_lists.inbox.relays = vec![slow_inbox_url.clone()];
+    ws_app
+        .directory()
+        .remember_directory_relay_lists(&ws_server_hex, &ws_lists)
+        .unwrap();
+
+    ws_client
+        .publish_notification_trigger_tokens(vec![GroupPushTokenRecord {
+            group_id_hex: hex::encode(group.as_slice()),
+            member_id_hex: "cc".repeat(32),
+            leaf_index: 1,
+            platform: PushPlatform::Fcm,
+            token_fingerprint: "token-fast-hint-slow-inbox".to_owned(),
+            server_pubkey_hex: ws_server_hex,
+            relay_hint: Some(fast_hint_url),
+            encrypted_token: vec![0x77; notifications::PUSH_ENCRYPTED_TOKEN_LEN],
+            owner_ts: 1,
+            owner_sig: String::new(),
+            updated_at_ms: 1,
+        }])
+        .await
+        .unwrap();
+
+    let hint_received = fast_hint_events.lock().await.clone();
+    let inbox_received = slow_inbox_events.lock().await.clone();
+    assert_eq!(
+        hint_received.len(),
+        1,
+        "fast hint relay should receive 1 gift wrap"
+    );
+    assert!(
+        !inbox_received.is_empty(),
+        "slower healthy server inbox relay must still receive the gift wrap after fast hint ACK"
+    );
+    assert!(
+        inbox_received
+            .iter()
+            .all(|(kind, id)| *kind == 1059 && id == &hint_received[0].1),
+        "server inbox relay must receive the identical signed gift wrap event id: {inbox_received:?}"
+    );
+
+    ws_client.relay_plane.shutdown().await;
+    fast_hint_server.abort();
+    slow_inbox_server.abort();
+}
+
+/// Regression for #4668 (shutdown cancellation before Welcome grace period):
+/// when runtime shutdown begins while a Welcome wave is held for the 2-second
+/// `WELCOME_WAVE_SHUTDOWN_WAIT` grace period, sleeping `kind 446` push retries
+/// due at 1s must be cancelled immediately on entry to the shutdown arm so no
+/// retry publication fires during the grace period.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_trigger_retry_cancelled_before_welcome_shutdown_grace_period() {
+    let alice_home = tempfile::tempdir().unwrap();
+    let bob_home = tempfile::tempdir().unwrap();
+    let carol_home = tempfile::tempdir().unwrap();
+    let alice = AccountHome::open(alice_home.path())
+        .create_account("alice")
+        .unwrap();
+    let bob = AccountHome::open(bob_home.path())
+        .create_account("bob")
+        .unwrap();
+    let carol = AccountHome::open(carol_home.path())
+        .create_account("carol")
+        .unwrap();
+    let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
+    let group_url = "wss://relay.example";
+    let flaky_push_url = "wss://flaky-push.example";
+    relay.make_endpoints_unavailable(&[flaky_push_url]);
+
+    let make_app = |root: &std::path::Path| {
+        MarmotApp::with_relays_and_config(
+            root,
+            vec![group_url.to_owned()],
+            MarmotAppConfig::white_noise(),
+        )
+        .with_test_relay_client(relay.clone())
+    };
+    let alice_app = make_app(alice_home.path());
+    let bob_app = make_app(bob_home.path());
+    let carol_app = make_app(carol_home.path());
+    for app in [&alice_app, &bob_app, &carol_app] {
+        crate::tests::remember_test_member_inbox(app, &alice.account_id_hex, group_url);
+        crate::tests::remember_test_member_inbox(app, &bob.account_id_hex, group_url);
+        crate::tests::remember_test_member_inbox(app, &carol.account_id_hex, group_url);
+    }
+
+    // Publish Alice's and Carol's PQ KeyPackages, have Bob found a PQ V2Only
+    // group inviting Alice (so founder Bob's leaf carries 0x8013), then deliver
+    // Bob's Welcome from `ScriptedPushRelayClient` to Alice.
+    let mut alice_client = alice_app.client("alice").await.unwrap();
+    alice_client.publish_key_package().await.unwrap();
+    let mut carol_client = carol_app.client("carol").await.unwrap();
+    carol_client.publish_key_package().await.unwrap();
+    drop(carol_client);
+
+    let mut bob_client = bob_app.client("bob").await.unwrap();
+    let events_before_welcome = relay.attempted_events().len();
+    let bob_group = bob_client
+        .create_group("push shutdown grace", &[alice.account_id_hex.as_str()])
+        .await
+        .unwrap()
+        .operation
+        .expect("alice must be eligible");
+    drop(bob_client);
+
+    let alice_member_id = cgka_traits::MemberId::new(hex::decode(&alice.account_id_hex).unwrap());
+    for event in &relay.attempted_events()[events_before_welcome..] {
+        if event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP {
+            alice_client
+                .ingest_received_delivery(cgka_traits::TransportDelivery {
+                    account_id: alice_member_id.clone(),
+                    group_id_hint: None,
+                    message: event.to_transport_message().unwrap(),
+                    received_at: cgka_traits::Timestamp(crate::unix_now_seconds()),
+                    source: cgka_traits::TransportDeliverySource {
+                        transport: cgka_traits::transport::TransportSource("nostr".into()),
+                        plane: cgka_traits::TransportDeliveryPlane::AccountInbox,
+                        endpoint: None,
+                        subscription_id: None,
+                        wire: None,
+                    },
+                })
+                .await
+                .unwrap();
+        }
+    }
+    alice_client.sync().await.unwrap();
+    alice_client.accept_group_invite(&bob_group).unwrap();
+
+    // Seed Bob's v2 push token on Alice's account pointing to the transiently
+    // unavailable `flaky_push_url` so sending queues a 1s trigger retry.
+    let server_hex = Keys::generate().public_key().to_hex();
+    let ctx = alice_client
+        .runtime
+        .group_push_v2_context(&bob_group)
+        .unwrap();
+    let bob_leaf = ctx
+        .leaves
+        .iter()
+        .find(|leaf| hex::encode(leaf.member.as_slice()) == bob.account_id_hex)
+        .expect("bob leaf present");
+    let bob_leaf_instance_id_hex = hex::encode(
+        bob_leaf
+            .leaf_instance_id
+            .as_ref()
+            .expect("founder bob leaf carries 0x8013 instance id")
+            .as_bytes(),
+    );
+    let stored_v2 = notifications::StoredGroupPushTokenV2 {
+        record: notifications::push_v2::GroupPushTokenRecordV2 {
+            group_id_hex: hex::encode(bob_group.as_slice()),
+            member_id_hex: bob.account_id_hex,
+            leaf_index: bob_leaf.leaf_index,
+            leaf_instance_id_hex: bob_leaf_instance_id_hex,
+            platform: PushPlatform::Apns,
+            token_fingerprint: "bob-shutdown-grace-token".to_owned(),
+            server_pubkey_hex: server_hex,
+            relay_hint: Some(flaky_push_url.to_owned()),
+            encrypted_token: vec![
+                0x5A;
+                cgka_traits::push_notifications::PUSH_ENCRYPTED_TOKEN_V2_LEN
+            ],
+            owner_ts: 1_800_000_000_000,
+            owner_sig: vec![0xaa; 64],
+        },
+        leaf_sig_key_hash_hex: hex::encode(bob_leaf.leaf_sig_key_hash),
+        record_digest: "dd".repeat(32),
+    };
+    alice_app
+        .apply_group_push_token_v2("alice", &stored_v2)
+        .unwrap();
+    drop(alice_client);
+
+    let runtime = crate::MarmotAppRuntime::new(alice_app);
+    runtime.reconcile_accounts().await.unwrap();
+    runtime.catch_up_accounts().await.unwrap();
+
+    // Hold a Welcome wave for Carol so shutdown enters the full 2-second
+    // `WELCOME_WAVE_SHUTDOWN_WAIT` grace period.
+    let (welcome_entered, welcome_release) =
+        relay.hold_next_publish_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
+    let _held_group = runtime
+        .create_group(
+            "alice",
+            "held welcome during shutdown",
+            std::slice::from_ref(&carol.account_id_hex),
+            None,
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("carol invite must create group");
+    tokio::time::timeout(Duration::from_secs(5), welcome_entered.notified())
+        .await
+        .expect("Carol's founding Welcome must reach the held relay");
+
+    let flaky_attempts = || {
+        relay
+            .attempted_routes()
+            .into_iter()
+            .filter(|(kind, endpoints)| {
+                *kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP
+                    && endpoints
+                        .iter()
+                        .any(|ep| ep.as_str().contains("flaky-push.example"))
+            })
+            .count()
+    };
+
+    // Send a message in Bob's group: Attempt 1 fails transiently against
+    // `flaky_push_url` and queues a 1-second push retry on `push_trigger_runs`.
+    runtime
+        .send_tagged_text(
+            "alice",
+            &bob_group,
+            "schedule 1s push retry right before shutdown".to_owned(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        flaky_attempts(),
+        1,
+        "initial Attempt 1 must hit flaky_push_url once"
+    );
+
+    // Shutdown waits through the full 2-second Welcome grace period (past the
+    // 1s retry timer), yet cancelling push work on entry to the shutdown arm
+    // must prevent any retry publication from starting during that wait.
+    let shutdown_started = std::time::Instant::now();
+    runtime.shutdown_and_close().await.unwrap();
+    assert!(
+        shutdown_started.elapsed() >= crate::WELCOME_WAVE_SHUTDOWN_WAIT,
+        "shutdown must exercise the Welcome grace period ({:?})",
+        shutdown_started.elapsed()
+    );
+    assert_eq!(
+        flaky_attempts(),
+        1,
+        "push retry due at 1s must be cancelled on shutdown entry before the 2s Welcome grace period"
+    );
+
+    welcome_release.notify_one();
 }

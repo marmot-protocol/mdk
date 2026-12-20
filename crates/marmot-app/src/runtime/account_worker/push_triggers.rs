@@ -372,18 +372,24 @@ mod tests {
     }
 
     /// Regression for #4668: a hintless trigger whose push-server `kind 10050`
-    /// discovery lookup is queued behind `MAX_IN_FLIGHT_SERVER_LOOKUPS` slow
-    /// lookups in `PushTriggerRuns` (past the 11s total retry backoff window)
-    /// must wait for discovery within the 60s freshness deadline without burning
-    /// publish attempts, then immediately publish and retain its full retry
-    /// budget once `kind 10050` arrives.
+    /// Regression for #4668: when push-server `kind 10050` discovery is queued
+    /// behind `MAX_IN_FLIGHT_SERVER_LOOKUPS` slow lookups in `PushTriggerRuns`
+    /// past the 11s retry backoff window:
+    /// 1. A hintless trigger (`AwaitingServerDiscovery`) waits for discovery
+    ///    within the 60s freshness deadline without burning publish attempts,
+    ///    then immediately publishes and retains its full retry budget.
+    /// 2. A hinted trigger whose hint fails transiently at 1s and 4s reserves
+    ///    its final attempt while discovery is still pending, then delivers to
+    ///    the newly discovered `kind 10050` relay once lookup completes at 16s.
     #[tokio::test(start_paused = true)]
     async fn push_trigger_runs_waits_for_queued_discovery_beyond_backoff_window() {
         struct GatedDiscoveryRelay {
             gates: HashMap<String, Arc<tokio::sync::Notify>>,
+            lookups_started: Arc<AtomicUsize>,
             records: HashMap<String, Vec<transport_nostr::DirectoryRelayEventRecord>>,
-            publish_calls: std::sync::Mutex<Vec<(TokioInstant, Vec<TransportEndpoint>)>>,
-            fail_first_publish: std::sync::atomic::AtomicBool,
+            publish_calls: std::sync::Mutex<Vec<(TokioInstant, String, Vec<TransportEndpoint>)>>,
+            hintless_event_id: String,
+            fail_first_hintless_publish: std::sync::atomic::AtomicBool,
         }
 
         #[async_trait]
@@ -418,15 +424,16 @@ mod tests {
             async fn publish_event(
                 &self,
                 endpoints: &[TransportEndpoint],
-                _: &NostrTransportEvent,
+                event: &NostrTransportEvent,
                 _: usize,
             ) -> Result<NostrPublishOutcome, TransportAdapterError> {
-                self.publish_calls
-                    .lock()
-                    .unwrap()
-                    .push((TokioInstant::now(), endpoints.to_vec()));
-                if self.fail_first_publish.swap(false, Ordering::SeqCst) {
-                    return Err(TransportAdapterError::PublishEndpoints(
+                self.publish_calls.lock().unwrap().push((
+                    TokioInstant::now(),
+                    event.id.clone(),
+                    endpoints.to_vec(),
+                ));
+                let transient_err = || {
+                    TransportAdapterError::PublishEndpoints(
                         TransportPublishFailure::with_endpoint_failures(
                             "transient",
                             endpoints
@@ -444,12 +451,42 @@ mod tests {
                                 })
                                 .collect(),
                         ),
-                    ));
+                    )
+                };
+                // Model a transiently failing hint relay (`flaky-hint.example`)
+                // vs a healthy newly discovered `kind 10050` relay.
+                let discovered = endpoints
+                    .iter()
+                    .find(|ep| ep.as_str().contains("queued-server-10050.example"))
+                    .cloned();
+                let Some(accepted_endpoint) = discovered else {
+                    if endpoints
+                        .iter()
+                        .all(|ep| ep.as_str().contains("flaky-hint.example"))
+                    {
+                        return Err(transient_err());
+                    }
+                    return Ok(NostrPublishOutcome {
+                        message_id: None,
+                        accepted: vec![cgka_traits::TransportEndpointReceipt {
+                            endpoint: endpoints[0].clone(),
+                            accepted_at: None,
+                            ack_kind: Some(cgka_traits::TransportEndpointAckKind::Affirmative),
+                        }],
+                        failed: Vec::new(),
+                    });
+                };
+                if event.id == self.hintless_event_id
+                    && self
+                        .fail_first_hintless_publish
+                        .swap(false, Ordering::SeqCst)
+                {
+                    return Err(transient_err());
                 }
                 Ok(NostrPublishOutcome {
                     message_id: None,
                     accepted: vec![cgka_traits::TransportEndpointReceipt {
-                        endpoint: endpoints[0].clone(),
+                        endpoint: accepted_endpoint,
                         accepted_at: None,
                         ack_kind: Some(cgka_traits::TransportEndpointAckKind::Affirmative),
                     }],
@@ -481,6 +518,7 @@ mod tests {
                     .cloned();
                 if let Some(author) = author {
                     if let Some(gate) = self.gates.get(&author) {
+                        self.lookups_started.fetch_add(1, Ordering::SeqCst);
                         gate.notified().await;
                     }
                     if let Some(records) = self.records.get(&author) {
@@ -537,18 +575,25 @@ mod tests {
         let mut records = HashMap::new();
         records.insert(s3_hex.clone(), vec![s3_record]);
 
+        let hintless_event = dummy_gift_wrap(42);
+        let hinted_event = dummy_gift_wrap(43);
+        let lookups_started = Arc::new(AtomicUsize::new(0));
         let relay = Arc::new(GatedDiscoveryRelay {
             gates,
+            lookups_started: lookups_started.clone(),
             records,
             publish_calls: std::sync::Mutex::new(Vec::new()),
-            fail_first_publish: std::sync::atomic::AtomicBool::new(false),
+            hintless_event_id: hintless_event.id.clone(),
+            fail_first_hintless_publish: std::sync::atomic::AtomicBool::new(false),
         });
         let app = crate::MarmotApp::with_relay(dir.path(), "wss://dir.example")
             .with_test_relay_client(relay.clone());
         let mut client = app.client("alice").await.unwrap();
         client.detach_push_triggers();
         relay.publish_calls.lock().unwrap().clear();
-        relay.fail_first_publish.store(true, Ordering::SeqCst);
+        relay
+            .fail_first_hintless_publish
+            .store(true, Ordering::SeqCst);
 
         let start = TokioInstant::now();
         for server_hex in [&s1_hex, &s2_hex, &s3_hex] {
@@ -561,30 +606,81 @@ mod tests {
             &alice.account_id_hex,
             &s3_hex,
             Arc::from([]),
-            dummy_gift_wrap(42),
+            hintless_event.clone(),
             TriggerRetryMode::AwaitingServerDiscovery,
             start,
         );
+        let hinted_retry = client.prepare_trigger_retry(
+            &alice.account_id_hex,
+            &s3_hex,
+            Arc::from(["wss://flaky-hint.example".to_owned()]),
+            hinted_event.clone(),
+            TriggerRetryMode::AfterTransientFailure {
+                permanently_failed_endpoints: Vec::new(),
+            },
+            start,
+        );
         client.push_triggers.queue_retry(hintless_retry);
+        client.push_triggers.queue_retry(hinted_retry);
 
         let mut runs = PushTriggerRuns::default();
         runs.adopt(&mut client);
         assert_eq!(runs.lookups.len(), MAX_IN_FLIGHT_SERVER_LOOKUPS);
         assert_eq!(runs.pending_lookups.len(), 1);
-        assert_eq!(runs.retries.len(), 1);
+        assert_eq!(runs.retries.len(), 2);
 
-        // Advance 12s while s1 and s2 hold both lookup slots and s3 sits
-        // queued in `pending_lookups` (longer than the 11s retry backoff sum).
-        tokio::time::advance(Duration::from_secs(12)).await;
+        // Synchronize spawned task startup before advancing paused time so
+        // every lookup gate and retry backoff timer is armed at t=0.
+        while lookups_started.load(Ordering::SeqCst) < MAX_IN_FLIGHT_SERVER_LOOKUPS {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+
+        let calls_for = |event_id: &str| {
+            relay
+                .publish_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, id, _)| id == event_id)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+
+        // Advance step-by-step across each backoff deadline while s3 sits
+        // queued behind s1 and s2:
+        // - t=1s: hinted retry 1 fires and fails transiently on flaky-hint.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls_for(&hinted_event.id).len(), 1);
+        assert!(calls_for(&hintless_event.id).is_empty());
+
+        // - t=4s (+3s): hinted retry 2 fires and fails transiently on flaky-hint.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls_for(&hinted_event.id).len(), 2);
+        assert!(calls_for(&hintless_event.id).is_empty());
+
+        // - t=11s (+7s) and t=12s (+1s): hinted retry 3 MUST reserve the final
+        //   attempt while discovery is still in flight (never exhausting at 11s),
+        //   and hintless trigger still waits without consuming attempts.
+        tokio::time::advance(Duration::from_secs(7)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
         assert_eq!(
             runs.retries.len(),
-            1,
-            "hintless trigger must still be waiting on queued discovery past 11s"
+            2,
+            "both hintless and hinted triggers must wait on queued discovery past 11s"
+        );
+        assert_eq!(
+            calls_for(&hinted_event.id).len(),
+            2,
+            "hinted trigger must reserve its 3rd attempt while discovery is pending"
         );
         assert!(
-            relay.publish_calls.lock().unwrap().is_empty(),
-            "no publish attempt should be consumed before discovery finishes"
+            calls_for(&hintless_event.id).is_empty(),
+            "hintless trigger must consume zero attempts before discovery finishes"
         );
 
         // Release s1 so `drive_next` promotes queued s3 from `pending_lookups`.
@@ -592,9 +688,12 @@ mod tests {
         runs.drive_next().await;
         assert_eq!(runs.pending_lookups.len(), 0);
         assert_eq!(runs.lookups.len(), MAX_IN_FLIGHT_SERVER_LOOKUPS);
+        while lookups_started.load(Ordering::SeqCst) < 3 {
+            tokio::task::yield_now().await;
+        }
 
         // Advance another 4s (t=16s, s3 has run 4s of its 15s lookup budget),
-        // then let s3's lookup finish and drive until the hintless retry finishes.
+        // then let s3's lookup finish and drive until both retries finish.
         tokio::time::advance(Duration::from_secs(4)).await;
         tokio::task::yield_now().await;
         gate3.notify_one();
@@ -602,29 +701,57 @@ mod tests {
             runs.drive_next().await;
         }
 
-        let calls = relay.publish_calls.lock().unwrap().clone();
+        let hinted_calls = calls_for(&hinted_event.id);
         assert_eq!(
-            calls.len(),
+            hinted_calls.len(),
+            3,
+            "hinted trigger must run retries at 1s, 4s, and reserved final retry at 16s"
+        );
+        assert_eq!(
+            hinted_calls[0].0.duration_since(start),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            hinted_calls[1].0.duration_since(start),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            hinted_calls[2].0.duration_since(start),
+            Duration::from_secs(16),
+            "reserved final retry must fire immediately upon discovery completion at t=16s"
+        );
+        assert!(
+            hinted_calls[2]
+                .2
+                .iter()
+                .any(|ep| ep.as_str().contains("queued-server-10050.example")),
+            "reserved final retry must include newly discovered kind-10050 relay: {:?}",
+            hinted_calls[2].2
+        );
+
+        let hintless_calls = calls_for(&hintless_event.id);
+        assert_eq!(
+            hintless_calls.len(),
             2,
             "hintless trigger must get Attempt 1 immediately after queued discovery plus backoff retry"
         );
         assert_eq!(
-            calls[0].0.duration_since(start),
+            hintless_calls[0].0.duration_since(start),
             Duration::from_secs(16),
             "Attempt 1 must fire immediately upon discovery completion at t=16s"
         );
         assert_eq!(
-            calls[1].0.duration_since(start),
+            hintless_calls[1].0.duration_since(start),
             Duration::from_secs(17),
             "first backoff retry must fire 1s after Attempt 1"
         );
         assert!(
-            calls[0]
-                .1
+            hintless_calls[0]
+                .2
                 .iter()
                 .any(|ep| ep.as_str().contains("queued-server-10050.example")),
             "publish must target the newly discovered kind-10050 relay: {:?}",
-            calls[0].1
+            hintless_calls[0].2
         );
 
         gate2.notify_one();

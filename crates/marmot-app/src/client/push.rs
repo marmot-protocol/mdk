@@ -269,6 +269,15 @@ fn push_warning(method: &'static str, error: &AppError, message: &'static str) {
     );
 }
 
+/// Upper bound on the follow-up send to a push server's `kind 10050` inbox
+/// relays when only a non-10050 token `relay_hint` acknowledged the initial
+/// one-ACK quorum race.
+const SERVER_INBOX_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn same_trigger_endpoint(a: &TransportEndpoint, b: &TransportEndpoint) -> bool {
+    a.as_str().trim_end_matches('/') == b.as_str().trim_end_matches('/')
+}
+
 /// Single chokepoint for publishing an already-signed ephemeral `kind:1059`
 /// gift wrap on an account adapter after checking the unlinked-account stop
 /// (mdk#2628 D67).
@@ -285,6 +294,75 @@ pub(super) async fn publish_anonymous_gift_wrap_on_adapter(
         .publish_signed_event(endpoints, event, 1)
         .await
         .map_err(AppError::Transport)
+}
+
+/// Publish a `kind 446` trigger gift wrap and keep one bounded follow-up send
+/// to the push server's `kind 10050` inbox relays whenever only a non-10050
+/// token `relay_hint` acknowledged before server-listed relays finished.
+pub(super) async fn publish_trigger_gift_wrap_on_adapter(
+    adapter: &transport_nostr::MarmotRelayPlaneAccountAdapter,
+    endpoints: &[TransportEndpoint],
+    server_inbox_endpoints: &[TransportEndpoint],
+    event: &transport_nostr_peeler::NostrTransportEvent,
+) -> Result<transport_nostr_adapter::NostrPublishOutcome, AppError> {
+    let mut outcome = publish_anonymous_gift_wrap_on_adapter(adapter, endpoints, event).await?;
+    if server_inbox_endpoints.is_empty()
+        || outcome.accepted.iter().any(|receipt| {
+            server_inbox_endpoints
+                .iter()
+                .any(|inbox| same_trigger_endpoint(&receipt.endpoint, inbox))
+        })
+    {
+        return Ok(outcome);
+    }
+
+    let remaining_inboxes = server_inbox_endpoints
+        .iter()
+        .filter(|inbox| {
+            !outcome.failed.iter().any(|failure| {
+                triggers::is_permanent_trigger_endpoint_failure(failure)
+                    && same_trigger_endpoint(&failure.endpoint, inbox)
+            })
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if remaining_inboxes.is_empty() {
+        return Ok(outcome);
+    }
+
+    match tokio::time::timeout(
+        SERVER_INBOX_CONFIRM_TIMEOUT,
+        publish_anonymous_gift_wrap_on_adapter(adapter, &remaining_inboxes, event),
+    )
+    .await
+    {
+        Ok(Ok(inbox_outcome)) => {
+            for receipt in inbox_outcome.accepted {
+                if !outcome
+                    .accepted
+                    .iter()
+                    .any(|existing| same_trigger_endpoint(&existing.endpoint, &receipt.endpoint))
+                {
+                    outcome.accepted.push(receipt);
+                }
+            }
+        }
+        Ok(Err(err)) => {
+            push_warning(
+                "confirm_notification_trigger_server_inbox",
+                &err,
+                "notification trigger hint acknowledged but server inbox follow-up failed",
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                target: "marmot_app::notifications",
+                method = "confirm_notification_trigger_server_inbox",
+                "notification trigger hint acknowledged but server inbox follow-up timed out",
+            );
+        }
+    }
+    Ok(outcome)
 }
 
 fn share_result<T>(result: Result<T, AppError>, message: &'static str) -> Option<T> {
@@ -2432,6 +2510,7 @@ impl AppClient {
                         &server_pubkey_hex,
                         &record_relay_hints,
                         &resolved.endpoints,
+                        &resolved.server_inbox_endpoints,
                         notifications::padded_notification_trigger_chunks(&encrypted),
                         version,
                         started_at,
@@ -2445,6 +2524,7 @@ impl AppClient {
                         &server_pubkey_hex,
                         &record_relay_hints,
                         &resolved.endpoints,
+                        &resolved.server_inbox_endpoints,
                         notifications::push_v2::padded_notification_trigger_chunks_v2(&encrypted),
                         version,
                         started_at,
@@ -2523,6 +2603,7 @@ impl AppClient {
         server_pubkey_hex: &str,
         record_relay_hints: &Arc<[String]>,
         endpoints: &[TransportEndpoint],
+        server_inbox_endpoints: &[TransportEndpoint],
         mut chunks: impl Iterator<Item = Vec<Vec<u8>>>,
         version: PushGossipVersion,
         started_at: tokio::time::Instant,
@@ -2563,7 +2644,21 @@ impl AppClient {
                         "trigger",
                         crate::ProductUnit::Attempt,
                     );
-                    let result = self.publish_anonymous_gift_wrap(endpoints, &event).await;
+                    let result = if self.device_unlinked {
+                        Err(AppError::AccountHome(
+                            marmot_account::AccountHomeError::AccountUnlinked(
+                                self.state.label.clone(),
+                            ),
+                        ))
+                    } else {
+                        publish_trigger_gift_wrap_on_adapter(
+                            &self.adapter,
+                            endpoints,
+                            server_inbox_endpoints,
+                            &event,
+                        )
+                        .await
+                    };
                     if let Some(observation) = observation {
                         observation.finish(if result.is_ok() {
                             "confirmed"

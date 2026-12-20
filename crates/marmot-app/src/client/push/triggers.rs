@@ -91,7 +91,7 @@ pub(crate) enum TriggerPublishFailureClass {
     },
 }
 
-fn is_permanent_trigger_endpoint_failure(failure: &TransportEndpointFailure) -> bool {
+pub(super) fn is_permanent_trigger_endpoint_failure(failure: &TransportEndpointFailure) -> bool {
     matches!(
         failure.kind,
         TransportEndpointFailureKind::TerminalRejected | TransportEndpointFailureKind::NotExposed
@@ -148,6 +148,10 @@ pub(crate) fn classify_trigger_publish_error(error: &AppError) -> TriggerPublish
 /// Resolved endpoints for publishing `kind 446` triggers to one push server.
 pub(crate) struct ResolvedTriggerEndpoints {
     pub(crate) endpoints: Vec<TransportEndpoint>,
+    /// Subset of `endpoints` listed in the push server's `kind 10050` inbox
+    /// relays, used to confirm delivery to a server-listed relay when only a
+    /// non-10050 token `relay_hint` acknowledges the initial race.
+    pub(crate) server_inbox_endpoints: Vec<TransportEndpoint>,
     pub(crate) safe_hints: Vec<String>,
 }
 
@@ -212,8 +216,27 @@ pub(crate) fn resolve_notification_trigger_endpoints(
     let endpoints = relay_plane
         .sanitize_relay_endpoints(merged, "notification trigger publish")
         .map_err(|err| AppError::Transport(TransportAdapterError::Publish(err)))?;
+    let inbox_set: HashSet<TransportEndpoint> = if safe_inboxes.is_empty() {
+        HashSet::new()
+    } else {
+        let capped_inboxes = notifications::select_notification_trigger_relays(&[], &safe_inboxes)
+            .into_iter()
+            .map(TransportEndpoint)
+            .collect::<Vec<_>>();
+        relay_plane
+            .sanitize_relay_endpoints(capped_inboxes, "notification trigger server inbox relays")
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    };
+    let server_inbox_endpoints = endpoints
+        .iter()
+        .filter(|endpoint| inbox_set.contains(*endpoint))
+        .cloned()
+        .collect::<Vec<_>>();
     Ok(ResolvedTriggerEndpoints {
         endpoints,
+        server_inbox_endpoints,
         safe_hints,
     })
 }
@@ -495,18 +518,35 @@ impl PreparedTriggerRetry {
         None
     }
 
-    fn resolve_retry_endpoints(&self) -> Result<Vec<TransportEndpoint>, AppError> {
+    fn is_discovery_in_flight(&self) -> bool {
+        self.app
+            .inner
+            .push_server_relay_lookups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_in_flight(&self.server_pubkey_hex)
+    }
+
+    fn resolve_retry_endpoints(
+        &self,
+    ) -> Result<(Vec<TransportEndpoint>, Vec<TransportEndpoint>), AppError> {
         let resolved = resolve_notification_trigger_endpoints(
             &self.app,
             &self.relay_plane,
             &self.server_pubkey_hex,
             &self.record_relay_hints,
         )?;
-        Ok(resolved
+        let endpoints = resolved
             .endpoints
             .into_iter()
             .filter(|endpoint| !self.permanently_failed_endpoints.contains(endpoint))
-            .collect())
+            .collect();
+        let server_inbox_endpoints = resolved
+            .server_inbox_endpoints
+            .into_iter()
+            .filter(|endpoint| !self.permanently_failed_endpoints.contains(endpoint))
+            .collect();
+        Ok((endpoints, server_inbox_endpoints))
     }
 
     /// Run a single publish attempt. Returns `Some(outcome)` when retry work
@@ -516,8 +556,8 @@ impl PreparedTriggerRetry {
         if cancel.is_cancelled() || self.app.account_publishing_stopped(&self.account_id_hex) {
             return Some(TriggerRetryOutcome::Cancelled);
         }
-        let mut endpoints = match self.resolve_retry_endpoints() {
-            Ok(endpoints) => endpoints,
+        let (mut endpoints, mut server_inbox_endpoints) = match self.resolve_retry_endpoints() {
+            Ok(resolved) => resolved,
             Err(err) => {
                 push_warning(
                     "retry_notification_trigger",
@@ -534,8 +574,8 @@ impl PreparedTriggerRetry {
             if let Some(outcome) = self.wait_for_in_flight_discovery(cancel).await {
                 return Some(outcome);
             }
-            endpoints = match self.resolve_retry_endpoints() {
-                Ok(endpoints) => endpoints,
+            (endpoints, server_inbox_endpoints) = match self.resolve_retry_endpoints() {
+                Ok(resolved) => resolved,
                 Err(err) => {
                     push_warning(
                         "retry_notification_trigger",
@@ -563,8 +603,12 @@ impl PreparedTriggerRetry {
             "trigger",
             crate::ProductUnit::Attempt,
         );
-        let publish_fut =
-            super::publish_anonymous_gift_wrap_on_adapter(&self.adapter, &endpoints, &self.event);
+        let publish_fut = super::publish_trigger_gift_wrap_on_adapter(
+            &self.adapter,
+            &endpoints,
+            &server_inbox_endpoints,
+            &self.event,
+        );
         let result = tokio::select! {
             biased;
             () = cancel.cancelled() => {
@@ -629,19 +673,45 @@ impl PreparedTriggerRetry {
                 return outcome;
             }
         }
-        for delay in TRIGGER_RETRY_BACKOFFS {
+        for (index, delay) in TRIGGER_RETRY_BACKOFFS.into_iter().enumerate() {
+            let is_final = index + 1 == TRIGGER_RETRY_BACKOFFS.len();
             let now = TokioInstant::now();
-            if now >= self.deadline
-                || now
-                    .checked_add(delay)
-                    .is_none_or(|wake_at| wake_at >= self.deadline)
+            if now >= self.deadline {
+                return TriggerRetryOutcome::Expired;
+            }
+            if now
+                .checked_add(delay)
+                .is_none_or(|wake_at| wake_at >= self.deadline)
             {
+                // Reserve the final attempt for a newly discovered server
+                // kind-10050 route while discovery is pending and the wake is
+                // still fresh.
+                if is_final && self.is_discovery_in_flight() {
+                    if let Some(outcome) = self.wait_for_in_flight_discovery(&cancel).await {
+                        return outcome;
+                    }
+                    if let Some(outcome) = self.attempt_once(&cancel).await {
+                        return outcome;
+                    }
+                    return TriggerRetryOutcome::Exhausted;
+                }
                 return TriggerRetryOutcome::Expired;
             }
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => return TriggerRetryOutcome::Cancelled,
                 () = tokio::time::sleep(delay) => {}
+            }
+            // If this is the final retry and push-server kind-10050 discovery
+            // is still pending (for example, a fast-failing hint exhausted
+            // retries 1 and 2 before a 12-15s or queued lookup finished), wait
+            // within the freshness deadline so the newly discovered route gets
+            // the final attempt.
+            if is_final
+                && self.is_discovery_in_flight()
+                && let Some(outcome) = self.wait_for_in_flight_discovery(&cancel).await
+            {
+                return outcome;
             }
             if let Some(outcome) = self.attempt_once(&cancel).await {
                 return outcome;

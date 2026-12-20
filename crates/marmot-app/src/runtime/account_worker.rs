@@ -2434,6 +2434,11 @@ async fn run_app_runtime_account_worker(
             biased;
             _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
                 client.open_read_state_unit();
+                // Cancel sleeping push-trigger retries and lookups immediately
+                // so none can fire during the Welcome/fan-out shutdown grace
+                // period; `push_trigger_runs.end().await` joins them after the
+                // loop exits.
+                push_trigger_runs.cancel();
                 // The waves in flight get the shutdown bound to finish
                 // before exit cancels the rest (mdk#3466 L3). Their settles
                 // are recorded before the audit stop row.
@@ -2452,6 +2457,7 @@ async fn run_app_runtime_account_worker(
             }
             stop = &mut shutdown => {
                 client.open_read_state_unit();
+                push_trigger_runs.cancel();
                 if stop.is_ok() {
                     welcome_runs.stop(&mut client).await;
                     fanout_tail_runs.cancel_and_join(Some(&mut client)).await;
@@ -4372,6 +4378,9 @@ async fn run_app_runtime_account_worker(
             tokio::task::yield_now().await;
         }
     }
+    // Cancel any remaining push-trigger work immediately on any exit path
+    // before joining Welcome waves and fanout tails.
+    push_trigger_runs.cancel();
     // No Welcome wave or secondary fanout tail outlives the worker.
     welcome_runs.end().await;
     fanout_tail_runs.cancel_and_join(None).await;
