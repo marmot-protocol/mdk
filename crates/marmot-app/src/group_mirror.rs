@@ -26,15 +26,6 @@ use crate::AppGroupRecord;
 /// group.
 const CHANGE_LOG_LIMIT: usize = 1024;
 
-/// What a mutable access may have changed.
-#[derive(Clone, Debug)]
-enum Changed {
-    /// One group's record, added or removed with it.
-    Group(GroupId),
-    /// Any record, or which records the mirror holds.
-    Every,
-}
-
 /// The groups changed since a [`GroupMirror::revision`].
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MirrorChanges {
@@ -53,8 +44,9 @@ pub(crate) struct GroupMirror {
     index: HashMap<GroupId, usize>,
     /// Moves with every mutable access.
     revision: u64,
-    /// The changes since `log_start`, in order, the last one at `revision`.
-    log: std::collections::VecDeque<Changed>,
+    /// The last single-group changes, ending at `revision`. A change to
+    /// every group ends the history that any reader can reuse.
+    log: std::collections::VecDeque<GroupId>,
 }
 
 fn group_id(record: &AppGroupRecord) -> Option<GroupId> {
@@ -75,14 +67,18 @@ impl GroupMirror {
         self.index = index;
     }
 
-    fn note(&mut self, changed: Changed) {
+    fn note(&mut self, changed: Option<GroupId>) {
         // Checks what the previous mutable borrow left.
         #[cfg(debug_assertions)]
         debug_assert!(self.index_holds(), "a mirrored record's group id changed");
         self.revision = self.revision.wrapping_add(1);
-        self.log.push_back(changed);
-        while self.log.len() > CHANGE_LOG_LIMIT {
-            self.log.pop_front();
+        if let Some(id) = changed {
+            if self.log.len() == CHANGE_LOG_LIMIT {
+                self.log.pop_front();
+            }
+            self.log.push_back(id);
+        } else {
+            self.log.clear();
         }
     }
 
@@ -112,16 +108,7 @@ impl GroupMirror {
         if behind > self.log.len() {
             return MirrorChanges::Every;
         }
-        let mut groups = HashSet::new();
-        for changed in self.log.iter().skip(self.log.len() - behind) {
-            match changed {
-                Changed::Group(group_id) => {
-                    groups.insert(group_id.clone());
-                }
-                Changed::Every => return MirrorChanges::Every,
-            }
-        }
-        MirrorChanges::Groups(groups)
+        MirrorChanges::Groups(self.log.iter().rev().take(behind).cloned().collect())
     }
 
     fn position(&self, group_id: &GroupId) -> Option<usize> {
@@ -155,32 +142,24 @@ impl GroupMirror {
     /// The record of `group_id`, to change: logged as a change of it.
     pub(crate) fn get_mut(&mut self, group_id: &GroupId) -> Option<&mut AppGroupRecord> {
         let position = self.position(group_id)?;
-        self.note(Changed::Group(group_id.clone()));
+        self.note(Some(group_id.clone()));
         Some(&mut self.records[position])
     }
 
     /// [`Self::get_mut`] by hex id.
     pub(crate) fn get_hex_mut(&mut self, group_id_hex: &str) -> Option<&mut AppGroupRecord> {
         let position = self.position_hex(group_id_hex)?;
-        self.note(match group_id(&self.records[position]) {
-            Some(group_id) => Changed::Group(group_id),
-            None => Changed::Every,
-        });
+        self.note(group_id(&self.records[position]));
         Some(&mut self.records[position])
     }
 
     /// Append `record`; the caller has checked its group is not mirrored.
     pub(crate) fn push(&mut self, record: AppGroupRecord) {
-        let changed = match group_id(&record) {
-            Some(group_id) => {
-                // A duplicate keeps the first record indexed, as a scan would.
-                self.index
-                    .entry(group_id.clone())
-                    .or_insert(self.records.len());
-                Changed::Group(group_id)
-            }
-            None => Changed::Every,
-        };
+        let changed = group_id(&record);
+        if let Some(id) = &changed {
+            // A duplicate keeps the first record indexed, as a scan would.
+            self.index.entry(id.clone()).or_insert(self.records.len());
+        }
         self.records.push(record);
         self.note(changed);
     }
@@ -191,7 +170,7 @@ impl GroupMirror {
         self.records.retain(keep);
         if self.records.len() != before {
             self.reindex();
-            self.note(Changed::Every);
+            self.note(None);
         }
     }
 
@@ -203,7 +182,7 @@ impl GroupMirror {
 
     /// Every record, to change: logged as a change of every group.
     pub(crate) fn iter_mut(&mut self) -> std::slice::IterMut<'_, AppGroupRecord> {
-        self.note(Changed::Every);
+        self.note(None);
         self.records.iter_mut()
     }
 
@@ -212,8 +191,8 @@ impl GroupMirror {
     /// moving forward.
     pub(crate) fn restore(&mut self, earlier: GroupMirror) {
         self.records = earlier.records;
-        self.reindex();
-        self.note(Changed::Every);
+        self.index = earlier.index;
+        self.note(None);
     }
 
     pub(crate) fn into_vec(self) -> Vec<AppGroupRecord> {
@@ -225,9 +204,7 @@ impl From<Vec<AppGroupRecord>> for GroupMirror {
     fn from(records: Vec<AppGroupRecord>) -> Self {
         let mut mirror = Self {
             records,
-            index: HashMap::new(),
-            revision: 0,
-            log: std::collections::VecDeque::new(),
+            ..Self::default()
         };
         mirror.reindex();
         mirror
@@ -267,7 +244,7 @@ impl Index<usize> for GroupMirror {
 
 impl IndexMut<usize> for GroupMirror {
     fn index_mut(&mut self, position: usize) -> &mut AppGroupRecord {
-        self.note(Changed::Every);
+        self.note(None);
         &mut self.records[position]
     }
 }

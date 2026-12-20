@@ -49,7 +49,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use cgka_traits::app_components::AppComponentId;
@@ -208,9 +208,8 @@ impl AccountAnswers {
             && same_answer(
                 key_package_maintenance_status,
                 &other.key_package_maintenance_status,
-                PartialEq::eq,
             )
-            && same_answer(
+            && same_answer_by(
                 durably_owned_key_packages,
                 &other.durably_owned_key_packages,
                 |ours, theirs| {
@@ -225,33 +224,33 @@ impl AccountAnswers {
             && same_answer(
                 periodic_maintenance_policy,
                 &other.periodic_maintenance_policy,
-                PartialEq::eq,
             )
             && *maintenance_paused == other.maintenance_paused
             && *backup_restore_status == other.backup_restore_status
             && backup_restore_updates.same_channel(&other.backup_restore_updates)
-            && same_answer(
-                prepared_group_images,
-                &other.prepared_group_images,
-                PartialEq::eq,
-            )
+            && same_answer(prepared_group_images, &other.prepared_group_images)
             && *prepared_group_image_records_unread == other.prepared_group_image_records_unread
             && *device_link_activity == other.device_link_activity
-            && same_answer(started_fresh, &other.started_fresh, PartialEq::eq)
-            && same_answer(
-                chat_history_imports,
-                &other.chat_history_imports,
-                PartialEq::eq,
-            )
-            && same_answer(recovery_status, &other.recovery_status, |ours, theirs| {
-                Arc::ptr_eq(ours, theirs) || ours == theirs
-            })
+            && same_answer(started_fresh, &other.started_fresh)
+            && same_answer(chat_history_imports, &other.chat_history_imports)
+            && same_recovery_status(recovery_status, &other.recovery_status)
     }
+}
+
+fn same_recovery_status(
+    ours: &ReadAnswer<Arc<AccountRecoveryStatus>>,
+    theirs: &ReadAnswer<Arc<AccountRecoveryStatus>>,
+) -> bool {
+    same_answer_by(ours, theirs, |a, b| Arc::ptr_eq(a, b) || a == b)
+}
+
+fn same_answer<T: PartialEq>(ours: &ReadAnswer<T>, theirs: &ReadAnswer<T>) -> bool {
+    same_answer_by(ours, theirs, PartialEq::eq)
 }
 
 /// Whether two answers are the same: two successes `equal`, or two failures
 /// with the same debug form.
-fn same_answer<T>(
+fn same_answer_by<T>(
     ours: &ReadAnswer<T>,
     theirs: &ReadAnswer<T>,
     equal: impl FnOnce(&T, &T) -> bool,
@@ -326,19 +325,15 @@ impl GroupAnswers {
             && *host_may_see == other.host_may_see
             && *awaits_hydration == other.awaits_hydration
             && *serves_reads == other.serves_reads
-            && same_answer(roster_revision, &other.roster_revision, PartialEq::eq)
-            && same_answer(members, &other.members, PartialEq::eq)
-            && same_answer(standing, &other.standing, PartialEq::eq)
-            && same_answer(mls_state, &other.mls_state, PartialEq::eq)
-            && same_answer(commit_delivery, &other.commit_delivery, PartialEq::eq)
-            && same_answer(maintenance_status, &other.maintenance_status, PartialEq::eq)
-            && same_answer(app_components, &other.app_components, PartialEq::eq)
-            && same_answer(recovery_status, &other.recovery_status, PartialEq::eq)
-            && same_answer(
-                reinit_successor_wait,
-                &other.reinit_successor_wait,
-                PartialEq::eq,
-            )
+            && same_answer(roster_revision, &other.roster_revision)
+            && same_answer(members, &other.members)
+            && same_answer(standing, &other.standing)
+            && same_answer(mls_state, &other.mls_state)
+            && same_answer(commit_delivery, &other.commit_delivery)
+            && same_answer(maintenance_status, &other.maintenance_status)
+            && same_answer(app_components, &other.app_components)
+            && same_answer(recovery_status, &other.recovery_status)
+            && same_answer(reinit_successor_wait, &other.reinit_successor_wait)
     }
 }
 
@@ -536,17 +531,22 @@ impl ReadState {
     /// after it (mdk#3273 PR 4; the oracle checks it at every publish).
     pub(crate) fn holds(&self, group_ids: &[GroupId]) -> bool {
         group_ids.iter().all(|group_id| {
-            let resolved = self.resolve_group_id(group_id);
-            let mapped = self.reinit_lineage_heads.get(group_id);
-            self.groups.contains_key(resolved)
-                || self.account.quarantined_groups.iter().any(|group| {
-                    let group_hex = hex::encode(group_id.as_slice());
-                    let resolved_hex = hex::encode(resolved.as_slice());
-                    group.group_id_hex == group_hex
-                        || group.group_id_hex == resolved_hex
-                        || mapped
-                            .is_some_and(|head| group.group_id_hex == hex::encode(head.as_slice()))
-                })
+            if self.contains_group(group_id) {
+                return true;
+            }
+            let quarantined = |id: &GroupId| {
+                let hex = hex::encode(id.as_slice());
+                self.account
+                    .quarantined_groups
+                    .iter()
+                    .any(|group| group.group_id_hex == hex)
+            };
+            !self.account.quarantined_groups.is_empty()
+                && (quarantined(group_id)
+                    || self
+                        .reinit_lineage_heads
+                        .get(group_id)
+                        .is_some_and(quarantined))
         })
     }
 
@@ -1119,15 +1119,10 @@ impl ReadStateReader {
 }
 
 /// What a group entry was read at and how long it holds. The build returns it
-/// with the entry, and reuse checks it alone: every input of a group's
-/// answers is either a write the group's change generation counts or a field
-/// here.
-#[derive(Clone)]
+/// with the entry. The entry itself holds the mirror record used to build it.
 struct EntryValidity {
     /// The group's change generation, read before the entry was built.
     generation: GroupChangeGeneration,
-    /// The mirror record the entry was built from, held in memory.
-    record: AppGroupRecord,
     /// The account-wide maintenance pause the maintenance status projects,
     /// held in memory.
     maintenance_paused: bool,
@@ -1153,14 +1148,14 @@ struct EntryValidity {
 }
 
 impl EntryValidity {
-    /// Whether an entry built at `self` still holds for a group now at
-    /// `generation`, `record` and `maintenance_paused`, at `now` on the
-    /// account's wall clock and `system_now` on the system clock. A clock
-    /// moved back before the reading an answer was computed at can bring an
-    /// expired bound back into force.
+    /// Whether the entry built from `published` still holds for the live
+    /// mirror `record`, `generation` and `maintenance_paused`. Both the
+    /// account clock (`now`) and the system clock (`system_now`) matter:
+    /// moving either back can bring an expired bound back into force.
     fn holds(
         &self,
         generation: &GroupChangeGeneration,
+        published: &AppGroupRecord,
         record: &AppGroupRecord,
         maintenance_paused: bool,
         now: Timestamp,
@@ -1168,7 +1163,7 @@ impl EntryValidity {
     ) -> bool {
         self.reusable
             && generation.state.unchanged_since(&self.generation.state)
-            && *record == self.record
+            && record == published
             && maintenance_paused == self.maintenance_paused
             && self.window.contains(now)
             && self.key_packages.contains(system_now)
@@ -1294,7 +1289,6 @@ impl PublishRecoveryRead {
 /// the stored bundles and the private KeyPackages issued to siblings, both in
 /// the account database, keeps the bundles of the engine's protocol profile,
 /// and checks each bundle's lifetime against the system clock.
-#[derive(Clone)]
 struct KeyPackagesValidity {
     /// The account database's KeyPackage write count before the read: every
     /// write to a stored bundle or an issued private KeyPackage, through any
@@ -1328,19 +1322,6 @@ impl KeyPackagesValidity {
             && self.profile == profile
             && self.window.contains(now)
     }
-}
-
-/// The owned KeyPackage list, by today's read code, with its validity.
-fn owned_key_packages(
-    client: &AppClient,
-    key_package_writes: Option<u64>,
-    profile: ProtocolProfile,
-) -> (ReadAnswer<Vec<KeyPackage>>, KeyPackagesValidity) {
-    key_package_answer(
-        client.durably_owned_key_packages_with_validity(),
-        key_package_writes,
-        profile,
-    )
 }
 
 /// The answer and validity of a KeyPackage list `read` with the database's
@@ -1395,6 +1376,13 @@ fn earliest(ours: Option<Timestamp>, theirs: Option<Timestamp>) -> Option<Timest
     ours.into_iter().chain(theirs).min()
 }
 
+fn intersect(left: WallClockWindow, right: WallClockWindow) -> WallClockWindow {
+    WallClockWindow {
+        from: left.from.max(right.from),
+        until: earliest(left.until, right.until),
+    }
+}
+
 /// What changed since the last publish (mdk#3805). Every seam that may
 /// change an answer marks it: the account worker marks every answer for each
 /// unit that may write, a plain message batch marks only its groups, and the
@@ -1421,7 +1409,7 @@ struct Dirty {
 enum Scope {
     All,
     Groups {
-        groups: HashSet<GroupId>,
+        marked: usize,
         recovery_inputs: Option<RecoveryInputs>,
     },
 }
@@ -1460,22 +1448,15 @@ impl MemoryInputs {
 pub(crate) struct ReadStatePublisher {
     sender: watch::Sender<Arc<ReadState>>,
     uploads_in_flight: UploadsInFlight,
-    /// The owned KeyPackage list the last publish read or reused.
-    key_packages: Option<(ReadAnswer<Vec<KeyPackage>>, KeyPackagesValidity)>,
+    /// Validity of the owned KeyPackage list in the published account answers.
+    key_packages: Option<KeyPackagesValidity>,
     entries: HashMap<GroupId, EntryValidity>,
     /// The account's recovery answer the last publish read or kept.
     recovery: Option<RecoveryAnswer>,
-    /// The earliest commit-delivery bound among `entries`, on the account's
-    /// wall clock.
-    groups_valid_until: Option<Timestamp>,
-    /// The earliest KeyPackage bound among `entries`' recovery statuses, on
-    /// the system clock.
-    groups_key_packages_until: Option<Timestamp>,
-    /// The latest clock reading among `entries`' windows, on the account's
-    /// wall clock and the system clock: a clock set back before it may bring
-    /// an expired bound back into force, so the next publish rebuilds.
-    groups_valid_from: Timestamp,
-    groups_key_packages_from: Timestamp,
+    /// Common validity of all entries: commit delivery on the account's wall
+    /// clock and recovery KeyPackage lifetimes on the system clock.
+    groups_window: WallClockWindow,
+    groups_key_packages: WallClockWindow,
     /// Whether a group entry the last build kept may change with no write
     /// (it is not reusable): every publish then checks the entries again.
     unsettled: bool,
@@ -1525,6 +1506,15 @@ pub(crate) struct ReadStatePublisher {
 }
 
 impl ReadStatePublisher {
+    fn key_packages_until(&self) -> Option<Timestamp> {
+        earliest(
+            self.key_packages
+                .as_ref()
+                .and_then(|validity| validity.window.until),
+            self.groups_key_packages.until,
+        )
+    }
+
     /// How long until an answer in the published version can change with no
     /// write, each bound measured on its own clock: KeyPackage lifetimes (the
     /// owned list's and the recovery statuses') on the system clock,
@@ -1533,20 +1523,14 @@ impl ReadStatePublisher {
     /// does not show as passed yet is waited for rather than spun on.
     fn deadline(&self, wall_now: Timestamp, system_now: Timestamp) -> Option<Duration> {
         let remaining = |until: Timestamp, now: Timestamp| until.0.saturating_sub(now.0);
-        let key_packages = earliest(
-            self.key_packages
-                .as_ref()
-                .and_then(|(_, validity)| validity.window.until),
-            self.groups_key_packages_until,
-        )
-        .map(|until| remaining(until, system_now));
+        let key_packages = self
+            .key_packages_until()
+            .map(|until| remaining(until, system_now));
         let groups = self
-            .groups_valid_until
+            .groups_window
+            .until
             .map(|until| remaining(until, wall_now));
-        let seconds = match (key_packages, groups) {
-            (Some(key_packages), Some(groups)) => key_packages.min(groups),
-            (key_packages, groups) => key_packages.or(groups)?,
-        };
+        let seconds = key_packages.into_iter().chain(groups).min()?;
         Some(Duration::from_secs(seconds.max(1)))
     }
 
@@ -1562,17 +1546,13 @@ impl ReadStatePublisher {
             key_packages: None,
             entries: HashMap::new(),
             recovery: None,
-            groups_valid_until: None,
-            groups_key_packages_until: None,
-            groups_valid_from: Timestamp(0),
-            groups_key_packages_from: Timestamp(0),
+            groups_window: WallClockWindow::ALWAYS,
+            groups_key_packages: WallClockWindow::ALWAYS,
             unsettled: false,
             unsettled_account: false,
             dirty: Dirty {
                 all: true,
-                groups: HashSet::new(),
-                recheck: false,
-                recovery: false,
+                ..Dirty::default()
             },
             // Open until the worker's loop first closes it: every publish
             // before the loop (and every publish of a client no worker
@@ -1651,20 +1631,21 @@ impl ReadStatePublisher {
     /// past a bound ahead, or set back before the reading they were judged
     /// at, which can bring an expired bound back into force.
     fn deadline_passed(&self, wall_now: Timestamp, system_now: Timestamp) -> bool {
-        let groups = WallClockWindow {
-            from: self.groups_valid_from,
-            until: self.groups_valid_until,
-        };
-        let group_key_packages = WallClockWindow {
-            from: self.groups_key_packages_from,
-            until: self.groups_key_packages_until,
-        };
-        !groups.contains(wall_now)
-            || !group_key_packages.contains(system_now)
+        !self.groups_window.contains(wall_now)
+            || !self.groups_key_packages.contains(system_now)
             || self
                 .key_packages
                 .as_ref()
-                .is_some_and(|(_, validity)| !validity.window.contains(system_now))
+                .is_some_and(|validity| !validity.window.contains(system_now))
+    }
+
+    fn changed_recovery_inputs(&self, client: &AppClient) -> Option<RecoveryInputs> {
+        let inputs = client.recovery_inputs();
+        (!self
+            .recovery
+            .as_ref()
+            .is_some_and(|answer| answer.read_holds(&inputs)))
+        .then_some(inputs)
     }
 
     /// What this publish must look at: `None` when nothing is marked, no
@@ -1673,60 +1654,47 @@ impl ReadStatePublisher {
     /// checked against its validity, the account answers kept).
     // Keep dirty-mark conditions in sync with `AppClient::publish_pending_read_state`.
     fn scope(&mut self, client: &AppClient, inputs: &MemoryInputs) -> Option<Scope> {
+        // Opening a unit marks everything. Only a closed unit consumes marks.
+        if self.unit_open {
+            return Some(Scope::All);
+        }
+        let Dirty {
+            all,
+            mut groups,
+            recheck,
+            recovery,
+        } = std::mem::take(&mut self.dirty);
         let current = self.current();
-        let mirror = client.state.groups.changes_since(self.mirror_revision);
-        let mut all = self.dirty.all
+        if all
             || self.unsettled_account
             || current.version == 0
             || self.inputs.as_ref() != Some(inputs)
-            || self.deadline_passed(client.runtime.wall_clock_now(), system_clock_now());
-        // An unsettled answer is checked again at every publish; a scoped
-        // build rereads only what failed.
-        let recheck = self.unsettled || self.dirty.recheck;
-        let recovery = self.dirty.recovery;
-        let mut groups = if self.unit_open {
-            self.dirty.groups.clone()
-        } else {
-            std::mem::take(&mut self.dirty.groups)
-        };
-        match mirror {
-            MirrorChanges::Every => all = true,
+            || self.deadline_passed(client.runtime.wall_clock_now(), system_clock_now())
+        {
+            return Some(Scope::All);
+        }
+        match client.state.groups.changes_since(self.mirror_revision) {
+            MirrorChanges::Every => return Some(Scope::All),
             MirrorChanges::Groups(changed) => groups.extend(changed),
         }
         // A group entering or leaving the mirror changes account answers
         // (the held chats a history import lists), so it rebuilds them all.
-        all |= groups.iter().any(|group_id| {
+        if groups.iter().any(|group_id| {
             client.state.groups.contains(group_id) != current.contains_group(group_id)
-        });
-        if !self.unit_open {
-            self.dirty.all = false;
-            self.dirty.recheck = false;
-            self.dirty.recovery = false;
+        }) {
+            return Some(Scope::All);
         }
-        if all {
-            Some(Scope::All)
-        } else if !groups.is_empty() || recheck {
-            Some(Scope::Groups {
-                groups,
-                recovery_inputs: None,
-            })
-        } else if recovery {
-            let recovery_inputs = client.recovery_inputs();
-            if self
-                .recovery
-                .as_ref()
-                .is_some_and(|answer| answer.read_holds(&recovery_inputs))
-            {
-                None
-            } else {
-                Some(Scope::Groups {
-                    groups,
-                    recovery_inputs: Some(recovery_inputs),
-                })
-            }
-        } else {
+        let recovery_inputs = if self.unsettled || recheck || !groups.is_empty() {
             None
-        }
+        } else if recovery {
+            Some(self.changed_recovery_inputs(client)?)
+        } else {
+            return None;
+        };
+        Some(Scope::Groups {
+            marked: groups.len(),
+            recovery_inputs,
+        })
     }
 
     /// Publish a new version if any marked input changed; whether one did.
@@ -1779,9 +1747,9 @@ impl ReadStatePublisher {
             }
             Some(Scope::All) => self.build(client, false, 0, None),
             Some(Scope::Groups {
-                groups,
+                marked,
                 recovery_inputs,
-            }) => self.build(client, true, groups.len(), recovery_inputs),
+            }) => self.build(client, true, marked, recovery_inputs),
         };
         #[cfg(test)]
         if message_delivery {
@@ -1845,11 +1813,11 @@ impl ReadStatePublisher {
         let profile = client.runtime.new_protocol_profile();
         // A KeyPackage write moves the KeyPackage answers, so a scoped build
         // whose list no longer holds rebuilds the account answers too.
-        if account_clean
-            && !self.key_packages.as_ref().is_some_and(|(_, validity)| {
-                validity.holds(key_package_writes, profile, system_now)
-            })
-        {
+        let key_packages_reused = self
+            .key_packages
+            .as_ref()
+            .is_some_and(|validity| validity.holds(key_package_writes, profile, system_now));
+        if account_clean && !key_packages_reused {
             return self.build(client, false, marked, Some(recovery_inputs));
         }
         #[cfg(test)]
@@ -1858,34 +1826,26 @@ impl ReadStatePublisher {
         } else {
             &self.counts.full_builds
         });
-        let (key_packages, key_package_validity, key_packages_reused) = match self
-            .key_packages
-            .take()
-        {
-            Some((answer, validity)) if validity.holds(key_package_writes, profile, system_now) => {
-                (answer, validity, true)
+        let fresh_key_packages = (!key_packages_reused).then(|| {
+            // Read the oracle's inputs first so it sees writes during the build.
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                self.key_package_inputs = oracle::enabled()
+                    .then(|| oracle::KeyPackageInputs::read(client).ok())
+                    .flatten();
             }
-            _ => {
-                // The oracle's copy of the inputs, read before the
-                // build's own reads: a write landing during the build
-                // shows up as a change.
-                #[cfg(any(test, feature = "test-support"))]
-                {
-                    self.key_package_inputs = oracle::enabled()
-                        .then(|| oracle::KeyPackageInputs::read(client).ok())
-                        .flatten();
-                }
-                let (answer, validity) = owned_key_packages(client, key_package_writes, profile);
-                (answer, validity, false)
-            }
-        };
+            let (answer, validity) = key_package_answer(
+                client.durably_owned_key_packages_with_validity(),
+                key_package_writes,
+                profile,
+            );
+            self.key_packages = Some(validity);
+            answer
+        });
         #[cfg(any(test, feature = "test-support"))]
         {
             self.key_packages_reused = key_packages_reused;
         }
-        let durably_owned_key_packages = key_packages.clone();
-        let key_packages_valid_until = key_package_validity.window.until;
-        self.key_packages = Some((key_packages, key_package_validity));
 
         // The account's recovery read, kept while it holds. Every group's
         // recovery status below is built from it, and the account status
@@ -1900,49 +1860,36 @@ impl ReadStatePublisher {
         // against, so their notices in it hold.
         let recovery_read_kept = matches!(recovery_read, PublishRecoveryRead::Kept(_));
 
-        // Borrowed: only a rebuilt entry copies its record (mdk#3273 PR 3
-        // measured the copy at two fifths of an unchanged publish). A scoped
-        // build checks every entry's validity too, in memory: a write a mark
-        // did not name still rebuilds its group, and only an entry whose
-        // validity fails is read again.
-        let (reinit_lineage_heads, reinit_lineage_unsettled) =
-            if self.reinit_lineage_heads_revision != Some(client.reinit_lineage_revision) {
-                match build_reinit_lineage_heads(client) {
-                    Ok(heads) => {
-                        self.reinit_lineage_heads_revision = Some(client.reinit_lineage_revision);
-                        (heads, false)
-                    }
-                    Err(_) => (HashMap::clone(&current.reinit_lineage_heads), true),
-                }
-            } else {
-                (HashMap::clone(&current.reinit_lineage_heads), false)
-            };
-        let raw_mirror: Vec<(GroupId, &AppGroupRecord)> = client
-            .state
-            .groups
-            .iter()
-            .filter_map(|record| {
-                hex::decode(&record.group_id_hex)
-                    .ok()
-                    .map(|bytes| (GroupId::new(bytes), record))
-            })
-            .collect();
-        let mirror_ids: HashSet<GroupId> = raw_mirror
-            .iter()
-            .map(|(group_id, _)| group_id.clone())
-            .collect();
+        let mut reinit_lineage_heads = Arc::clone(&current.reinit_lineage_heads);
+        let revision = Some(client.reinit_lineage_revision);
+        if self.reinit_lineage_heads_revision != revision
+            && let Ok(heads) = build_reinit_lineage_heads(client)
+        {
+            self.reinit_lineage_heads_revision = revision;
+            if heads != *reinit_lineage_heads {
+                reinit_lineage_heads = Arc::new(heads);
+            }
+        }
         let quarantined_ids: HashSet<GroupId> = client
             .runtime
             .quarantined_groups()
             .into_iter()
             .map(|(group_id, _)| group_id)
             .collect();
-        let mirror: Vec<(GroupId, &AppGroupRecord)> = raw_mirror
-            .into_iter()
+        // Check every entry, even on a scoped build. Only a rebuilt entry
+        // copies its record (two fifths of an unchanged publish, mdk#3273).
+        let mirror: Vec<_> = client
+            .state
+            .groups
+            .iter()
+            .filter_map(|record| {
+                let id = GroupId::new(hex::decode(&record.group_id_hex).ok()?);
+                Some((id, record))
+            })
             .filter(|(group_id, _)| {
                 reinit_lineage_heads.get(group_id).is_none_or(|head| {
                     head == group_id
-                        || (!mirror_ids.contains(head) && !quarantined_ids.contains(head))
+                        || (!client.state.groups.contains(head) && !quarantined_ids.contains(head))
                 })
             })
             .collect();
@@ -1954,26 +1901,29 @@ impl ReadStatePublisher {
         let mut entries = HashMap::with_capacity(mirror.len());
         let mut rebuilt = 0usize;
         let mut changed = 0usize;
-        let mut groups_valid_until = None;
-        let mut groups_key_packages_until = None;
         // Loaded once, for the first entry rebuilt. A failed load leaves each
         // entry to the per-group reads, so its errors are theirs.
         let mut maintenance_rows = None;
         let mut invitation_rows = None;
         for ((group_id, record), generation) in mirror.into_iter().zip(generations) {
-            let earlier = earlier_entries
-                .remove(&group_id)
-                .zip(current.groups.get(&group_id));
+            let published = current.groups.get(&group_id);
+            let earlier = earlier_entries.remove(&group_id).zip(published);
             let (answers, validity) = match earlier {
                 Some((validity, answers))
-                    if validity.holds(&generation, record, maintenance_paused, now, system_now)
-                        && (recovery_read_kept
-                            || validity.notices_hold(
-                                recovery_read
-                                    .read()
-                                    .ok()
-                                    .map(|read| read.group_notices(&group_id)),
-                            )) =>
+                    if validity.holds(
+                        &generation,
+                        &answers.record,
+                        record,
+                        maintenance_paused,
+                        now,
+                        system_now,
+                    ) && (recovery_read_kept
+                        || validity.notices_hold(
+                            recovery_read
+                                .read()
+                                .ok()
+                                .map(|read| read.group_notices(&group_id)),
+                        )) =>
                 {
                     (Arc::clone(answers), validity)
                 }
@@ -2003,7 +1953,7 @@ impl ReadStatePublisher {
                     );
                     // A rebuild whose answers are the published ones keeps
                     // them, and so does not by itself move the version.
-                    match current.groups.get(&group_id) {
+                    match published {
                         Some(published) if answers.same_as(published) => {
                             (Arc::clone(published), validity)
                         }
@@ -2017,16 +1967,13 @@ impl ReadStatePublisher {
             entries.insert(group_id.clone(), validity);
             groups.insert(group_id, answers);
         }
-        let mut groups_valid_from = Timestamp(0);
-        let mut groups_key_packages_from = Timestamp(0);
-        let mut unsettled = false;
+        self.groups_window = WallClockWindow::ALWAYS;
+        self.groups_key_packages = WallClockWindow::ALWAYS;
+        self.unsettled = false;
         for validity in entries.values() {
-            groups_valid_until = earliest(groups_valid_until, validity.window.until);
-            groups_key_packages_until =
-                earliest(groups_key_packages_until, validity.key_packages.until);
-            groups_valid_from = groups_valid_from.max(validity.window.from);
-            groups_key_packages_from = groups_key_packages_from.max(validity.key_packages.from);
-            unsettled |= !validity.reusable;
+            self.groups_window = intersect(self.groups_window, validity.window);
+            self.groups_key_packages = intersect(self.groups_key_packages, validity.key_packages);
+            self.unsettled |= !validity.reusable;
         }
         let dropped = current
             .groups
@@ -2052,57 +1999,44 @@ impl ReadStatePublisher {
         if account_clean {
             self.kept_unread = true;
         }
-        let account = match account_clean {
-            false => account_answers(
+        let updated_account = if !account_clean {
+            let answers = account_answers(
                 client,
                 maintenance_paused,
                 uploads_in_flight.as_ref(),
-                durably_owned_key_packages,
+                fresh_key_packages.unwrap_or_else(|| current.durably_owned_key_packages()),
                 recovery.status().clone(),
-            ),
-            true => AccountAnswers {
+            );
+            (!answers.same_as(&current.account)).then_some(answers)
+        } else if same_recovery_status(recovery.status(), &current.account.recovery_status) {
+            None
+        } else {
+            Some(AccountAnswers {
                 recovery_status: recovery.status().clone(),
                 ..AccountAnswers::clone(&current.account)
-            },
+            })
         };
-        self.recovery = Some(recovery);
-        let account_settled = account.settled();
-        let account_changed = !account.same_as(&current.account);
-        let account = if account_changed {
-            Arc::new(account)
-        } else {
-            Arc::clone(&current.account)
-        };
+        let account_changed = updated_account.is_some();
+        let account = updated_account.map_or_else(|| Arc::clone(&current.account), Arc::new);
         self.entries = entries;
-        self.groups_valid_until = groups_valid_until;
-        self.groups_key_packages_until = groups_key_packages_until;
-        self.groups_valid_from = groups_valid_from;
-        self.groups_key_packages_from = groups_key_packages_from;
         // An entry that may change with no write, or a failed account read,
         // is read again at every publish until it settles, as before marks.
-        self.unsettled = unsettled;
-        self.unsettled_account = !account_settled
+        self.unsettled_account = !account.settled()
             || !self
                 .key_packages
                 .as_ref()
-                .is_some_and(|(answer, validity)| answer.is_ok() && validity.reusable)
-            || !self
-                .recovery
-                .as_ref()
-                .is_some_and(|answer| answer.read().is_ok())
-            || reinit_lineage_unsettled;
-        let valid_until = earliest(
-            earliest(key_packages_valid_until, groups_valid_until),
-            groups_key_packages_until,
-        );
-        let reinit_lineage_changed = reinit_lineage_heads != *current.reinit_lineage_heads;
+                .is_some_and(|validity| validity.reusable)
+            || recovery.read().is_err()
+            || self.reinit_lineage_heads_revision != revision;
+        self.recovery = Some(recovery);
+        let valid_until = earliest(self.key_packages_until(), self.groups_window.until);
         // Version 0 is the channel's empty state, never a publish.
         let first = current.version == 0;
         if !first
             && !account_changed
             && changed == 0
             && !dropped
-            && !reinit_lineage_changed
+            && Arc::ptr_eq(&reinit_lineage_heads, &current.reinit_lineage_heads)
             && valid_until == current.valid_until
         {
             return false;
@@ -2114,7 +2048,7 @@ impl ReadStatePublisher {
             valid_until,
             account,
             groups: Arc::new(groups),
-            reinit_lineage_heads: Arc::new(reinit_lineage_heads),
+            reinit_lineage_heads,
         }));
         let elapsed = started.elapsed();
         if let Some(telemetry) = client.runtime_telemetry.as_ref() {
@@ -2352,7 +2286,7 @@ fn group_entry(
         app_components,
         recovery_status,
         reinit_successor_wait,
-        record: record.clone(),
+        record,
     };
     let reusable = device_group.is_ok()
         && recovery_facts.unrecoverable.settled
@@ -2370,7 +2304,6 @@ fn group_entry(
             .is_none_or(|inputs| inputs.reusable);
     let validity = EntryValidity {
         generation,
-        record,
         maintenance_paused,
         window,
         key_packages: recovery_inputs.map_or(WallClockWindow::ALWAYS, |inputs| inputs.key_packages),
@@ -2388,16 +2321,12 @@ fn group_entry(
 /// replies or emits an event.
 pub(crate) type ReadStateSlot = Mutex<ReadStatePublisher>;
 
-impl AppClient {
-    fn lock_read_state(&self) -> Option<std::sync::MutexGuard<'_, ReadStatePublisher>> {
-        Some(
-            self.read_state
-                .as_ref()?
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
-    }
+fn lock_publisher(slot: &ReadStateSlot) -> MutexGuard<'_, ReadStatePublisher> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
+impl AppClient {
     /// Start publishing A from this client: the account worker calls this
     /// once, before its first unit.
     pub(crate) fn start_read_state(
@@ -2412,10 +2341,14 @@ impl AppClient {
         self.publish_read_state();
     }
 
+    fn read_state_publisher(&self) -> Option<MutexGuard<'_, ReadStatePublisher>> {
+        self.read_state.as_deref().map(lock_publisher)
+    }
+
     /// How long until the published version's `valid_until` passes, when it
     /// has one: the worker publishes then (mdk#3273).
     pub(crate) fn read_state_deadline(&self) -> Option<Duration> {
-        self.lock_read_state()?
+        self.read_state_publisher()?
             .deadline(self.runtime.wall_clock_now(), system_clock_now())
     }
 
@@ -2423,7 +2356,7 @@ impl AppClient {
     /// a host event, and on a catch-up drain turn. A no-op without a
     /// publisher, and when nothing changed since the last publish.
     pub(crate) fn publish_read_state(&self) {
-        let Some(mut publisher) = self.lock_read_state() else {
+        let Some(mut publisher) = self.read_state_publisher() else {
             return;
         };
         let _changed = publisher.publish(self);
@@ -2492,7 +2425,7 @@ impl AppClient {
     /// (mdk#3805). Call it before any write whose effect on A no narrower
     /// mark names.
     pub(crate) fn mark_read_state_dirty(&self) {
-        if let Some(mut publisher) = self.lock_read_state() {
+        if let Some(mut publisher) = self.read_state_publisher() {
             publisher.dirty.all = true;
         }
     }
@@ -2503,7 +2436,7 @@ impl AppClient {
         &self,
         group_ids: impl IntoIterator<Item = &'a GroupId>,
     ) {
-        if let Some(mut publisher) = self.lock_read_state() {
+        if let Some(mut publisher) = self.read_state_publisher() {
             publisher
                 .dirty
                 .groups
@@ -2516,7 +2449,7 @@ impl AppClient {
     /// entries' change generations and the recovery and KeyPackage counts
     /// cover (mdk#3805).
     pub(crate) fn mark_read_state_recheck(&self) {
-        if let Some(mut publisher) = self.lock_read_state() {
+        if let Some(mut publisher) = self.read_state_publisher() {
             publisher.dirty.recheck = true;
         }
     }
@@ -2526,7 +2459,7 @@ impl AppClient {
     /// still holds, and refreshes only recovery status and notice-changed
     /// group entries when it moved (mdk#3941).
     pub(crate) fn mark_read_state_recovery(&self) {
-        if let Some(mut publisher) = self.lock_read_state() {
+        if let Some(mut publisher) = self.read_state_publisher() {
             publisher.dirty.recovery = true;
         }
     }
@@ -2536,7 +2469,7 @@ impl AppClient {
     /// one of them is still published (mdk#3805). The next
     /// [`Self::close_read_state_unit`] lets a publish take them.
     pub(crate) fn open_read_state_unit(&self) {
-        if let Some(mut publisher) = self.lock_read_state() {
+        if let Some(mut publisher) = self.read_state_publisher() {
             publisher.dirty.all = true;
             publisher.unit_open = true;
         }
@@ -2544,7 +2477,7 @@ impl AppClient {
 
     /// Whether a worker unit is open.
     pub(crate) fn read_state_unit_is_open(&self) -> bool {
-        self.lock_read_state()
+        self.read_state_publisher()
             .is_some_and(|publisher| publisher.unit_open)
     }
 
@@ -2553,26 +2486,17 @@ impl AppClient {
     /// is pending and the kept recovery read still holds, clear the mark
     /// without invoking a no-op publish (mdk#3941).
     pub(crate) fn publish_pending_read_state(&self) {
-        let pending = self.lock_read_state().is_some_and(|mut publisher| {
-            let non_recovery_pending = publisher.unit_open
+        let pending = self.read_state_publisher().is_some_and(|mut publisher| {
+            if publisher.unit_open
                 || publisher.dirty.all
                 || publisher.dirty.recheck
                 || !publisher.dirty.groups.is_empty()
-                || self.state.groups.revision() != publisher.mirror_revision;
-            if non_recovery_pending {
+                || self.state.groups.revision() != publisher.mirror_revision
+                || (publisher.dirty.recovery && publisher.changed_recovery_inputs(self).is_some())
+            {
                 return true;
             }
-            if publisher.dirty.recovery {
-                let recovery_inputs = self.recovery_inputs();
-                if !publisher
-                    .recovery
-                    .as_ref()
-                    .is_some_and(|answer| answer.read_holds(&recovery_inputs))
-                {
-                    return true;
-                }
-                publisher.dirty.recovery = false;
-            }
+            publisher.dirty.recovery = false;
             #[cfg(test)]
             if publisher
                 .counts
@@ -2591,7 +2515,7 @@ impl AppClient {
 
     /// Close the open worker unit: the next publish takes its marks.
     pub(crate) fn close_read_state_unit(&self) {
-        if let Some(mut publisher) = self.lock_read_state() {
+        if let Some(mut publisher) = self.read_state_publisher() {
             publisher.unit_open = false;
         }
     }
@@ -2600,7 +2524,7 @@ impl AppClient {
     /// test can count what the publish alone reads; whether it published.
     #[cfg(test)]
     pub(crate) fn publish_read_state_without_oracle(&self) -> bool {
-        self.lock_read_state()
+        self.read_state_publisher()
             .is_some_and(|mut publisher| publisher.publish(self))
     }
 
@@ -2608,7 +2532,7 @@ impl AppClient {
     /// counts whether it read nothing.
     #[cfg(test)]
     pub(crate) fn note_read_state_wake(&self) {
-        if let Some(publisher) = self.lock_read_state() {
+        if let Some(publisher) = self.read_state_publisher() {
             publisher.counts.wake_pending.store(true, Ordering::Release);
         }
     }
@@ -2617,7 +2541,7 @@ impl AppClient {
     /// counts whether it kept the account answers or fell back to a full build.
     #[cfg(test)]
     pub(crate) fn note_read_state_message_delivery(&self) {
-        if let Some(publisher) = self.lock_read_state() {
+        if let Some(publisher) = self.read_state_publisher() {
             publisher
                 .counts
                 .delivery_pending
@@ -2630,7 +2554,7 @@ impl AppClient {
     /// back to a full build.
     #[cfg(test)]
     pub(crate) fn note_read_state_runner_turn(&self) {
-        if let Some(publisher) = self.lock_read_state() {
+        if let Some(publisher) = self.read_state_publisher() {
             publisher
                 .counts
                 .runner_turn_pending
@@ -2641,7 +2565,7 @@ impl AppClient {
     /// Publishes that found nothing marked and read nothing.
     #[cfg(test)]
     pub(crate) fn read_state_skipped_publishes(&self) -> u64 {
-        self.lock_read_state()
+        self.read_state_publisher()
             .map_or(0, |publisher| publisher.counts.skipped())
     }
 
@@ -2659,9 +2583,7 @@ impl AppClient {
     /// reopen only seeded.
     pub(crate) fn resume_read_state(&mut self, slot: Option<Box<ReadStateSlot>>) {
         if let Some(slot) = slot {
-            slot.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .forget_inputs();
+            lock_publisher(&slot).forget_inputs();
             self.read_state = Some(slot);
             self.publish_read_state();
         }
@@ -2671,14 +2593,14 @@ impl AppClient {
     /// client's last publish.
     #[cfg(test)]
     pub(crate) fn read_state_read_key_packages_afresh(&self) -> bool {
-        self.lock_read_state()
+        self.read_state_publisher()
             .is_some_and(|publisher| publisher.key_packages_read_afresh)
     }
 
     /// Whether this client's last publish reused the owned KeyPackage list.
     #[cfg(test)]
     pub(crate) fn read_state_reused_key_packages(&self) -> bool {
-        self.lock_read_state()
+        self.read_state_publisher()
             .is_some_and(|publisher| publisher.key_packages_reused)
     }
 
@@ -2688,7 +2610,7 @@ impl AppClient {
     pub(crate) fn read_state_recovery_status(
         &self,
     ) -> Option<ReadAnswer<Arc<AccountRecoveryStatus>>> {
-        self.lock_read_state()?
+        self.read_state_publisher()?
             .recovery
             .as_ref()
             .map(|answer| answer.status().clone())
@@ -2698,13 +2620,12 @@ impl AppClient {
     /// a long unit that holds the client acknowledges a hydration request
     /// that needs no hydration from its latest version (mdk#3273 PR 4).
     pub(crate) fn subscribe_read_state(&self) -> Option<watch::Receiver<Arc<ReadState>>> {
-        self.lock_read_state()
-            .map(|publisher| publisher.subscribe())
+        Some(self.read_state_publisher()?.subscribe())
     }
 
     /// The version this client published last, if it publishes.
     pub(crate) fn published_read_state(&self) -> Option<Arc<ReadState>> {
-        self.lock_read_state().map(|publisher| publisher.current())
+        Some(self.read_state_publisher()?.current())
     }
 }
 
@@ -2825,7 +2746,7 @@ pub(crate) mod oracle {
         if let Some(answer) = answer {
             let published = &state.account.recovery_status;
             assert!(
-                same_answer(published, answer.status(), |ours, theirs| ours == theirs),
+                same_answer(published, answer.status()),
                 "the published recovery status is not the kept answer's"
             );
             let live = client.account_recovery_status();
@@ -3452,7 +3373,7 @@ mod tests {
         let (sender, _) = read_state_channel();
         let mut publisher = ReadStatePublisher::new(sender, UploadsInFlight::default());
         assert_eq!(publisher.deadline(Timestamp(0), Timestamp(0)), None);
-        publisher.groups_valid_until = Some(Timestamp(1_100));
+        publisher.groups_window.until = Some(Timestamp(1_100));
         assert_eq!(
             publisher.deadline(Timestamp(1_000), Timestamp(50_000)),
             Some(Duration::from_secs(100))
@@ -3464,11 +3385,8 @@ mod tests {
             skipped_undecodable: false,
             clock_moved: false,
         };
-        publisher.key_packages = Some(key_package_answer(
-            Ok(owned),
-            Some(1),
-            ProtocolProfile::Current,
-        ));
+        let (_, validity) = key_package_answer(Ok(owned), Some(1), ProtocolProfile::Current);
+        publisher.key_packages = Some(validity);
         assert_eq!(
             publisher.deadline(Timestamp(1_000), Timestamp(50_000)),
             Some(Duration::from_secs(30))
@@ -3478,13 +3396,13 @@ mod tests {
             Some(Duration::from_secs(1)),
             "a bound the clock reached waits a second, not zero"
         );
-        publisher.groups_valid_until = None;
+        publisher.groups_window.until = None;
         assert_eq!(
             publisher.deadline(Timestamp(0), Timestamp(50_010)),
             Some(Duration::from_secs(20))
         );
         // A recovery status's KeyPackage bound is on the system clock too.
-        publisher.groups_key_packages_until = Some(Timestamp(50_015));
+        publisher.groups_key_packages.until = Some(Timestamp(50_015));
         assert_eq!(
             publisher.deadline(Timestamp(50_014), Timestamp(50_010)),
             Some(Duration::from_secs(5))
@@ -3501,16 +3419,16 @@ mod tests {
         let (sender, _) = read_state_channel();
         let mut publisher = ReadStatePublisher::new(sender, UploadsInFlight::default());
         assert!(!publisher.deadline_passed(Timestamp(0), Timestamp(0)));
-        publisher.groups_valid_from = Timestamp(1_000);
-        publisher.groups_valid_until = Some(Timestamp(1_100));
+        publisher.groups_window.from = Timestamp(1_000);
+        publisher.groups_window.until = Some(Timestamp(1_100));
         assert!(!publisher.deadline_passed(Timestamp(1_050), Timestamp(0)));
         assert!(publisher.deadline_passed(Timestamp(1_100), Timestamp(0)));
         assert!(publisher.deadline_passed(Timestamp(999), Timestamp(0)));
-        publisher.groups_valid_until = None;
+        publisher.groups_window.until = None;
         assert!(!publisher.deadline_passed(Timestamp(5_000), Timestamp(0)));
         assert!(publisher.deadline_passed(Timestamp(999), Timestamp(0)));
 
-        publisher.groups_valid_from = Timestamp(0);
+        publisher.groups_window.from = Timestamp(0);
         let owned = marmot_session::OwnedKeyPackages {
             key_packages: Vec::new(),
             checked_at: Timestamp(50_000),
@@ -3518,15 +3436,12 @@ mod tests {
             skipped_undecodable: false,
             clock_moved: false,
         };
-        publisher.key_packages = Some(key_package_answer(
-            Ok(owned),
-            Some(1),
-            ProtocolProfile::Current,
-        ));
+        let (_, validity) = key_package_answer(Ok(owned), Some(1), ProtocolProfile::Current);
+        publisher.key_packages = Some(validity);
         assert!(!publisher.deadline_passed(Timestamp(0), Timestamp(50_010)));
         assert!(publisher.deadline_passed(Timestamp(0), Timestamp(49_999)));
         assert!(publisher.deadline_passed(Timestamp(0), Timestamp(50_030)));
-        publisher.groups_key_packages_from = Timestamp(50_020);
+        publisher.groups_key_packages.from = Timestamp(50_020);
         assert!(publisher.deadline_passed(Timestamp(0), Timestamp(50_010)));
     }
 
@@ -3583,7 +3498,6 @@ mod tests {
         };
         let validity = EntryValidity {
             generation: generation.clone(),
-            record: record.clone(),
             maintenance_paused: false,
             window: WallClockWindow::ALWAYS,
             key_packages: WallClockWindow {
@@ -3600,6 +3514,7 @@ mod tests {
         let holds_at = |system_now| {
             validity.holds(
                 &generation,
+                &record,
                 &record,
                 false,
                 Timestamp(0),
@@ -3718,7 +3633,7 @@ mod tests {
             from: Timestamp(0),
             until: Some(reading),
         };
-        publisher.key_packages.as_mut().unwrap().1.window.from = Timestamp(reading.0 - 7_200);
+        publisher.key_packages.as_mut().unwrap().window.from = Timestamp(reading.0 - 7_200);
         assert!(publisher.publish(&client));
         assert!(
             publisher.key_packages_reused,
