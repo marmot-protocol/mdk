@@ -11,6 +11,7 @@
 //! comparison's fetches too.
 
 use crate::limit_relay;
+use crate::relay_limit_subscriptions::{flush_client_frames, start_upstream};
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -21,11 +22,10 @@ use cgka_traits::TransportEndpointRejectionCategory;
 use limit_relay::{LimitConfig, LimitRelay, NegFault};
 use nostr_memory::MemoryDatabase;
 use nostr_sdk::authenticator::SignerAuthenticator;
-use nostr_sdk::local_relay::{LocalRelay, RateLimit};
+use nostr_sdk::local_relay::LocalRelay;
 use nostr_sdk::prelude::NostrDatabase;
 use nostr_sdk::prelude::{
-    Client, ClientMessage, Event, EventBuilder, FinalizeEvent, Keys, Kind, RelayUrl,
-    SubscriptionId, Tag, Timestamp,
+    Client, Event, EventBuilder, EventId, FinalizeEvent, Keys, Kind, RelayUrl, Tag, Timestamp,
 };
 use tokio_util::sync::CancellationToken;
 use transport_nostr_adapter::NostrSdkRelayClient;
@@ -35,11 +35,14 @@ use transport_nostr_adapter::compare::{
 use transport_nostr_adapter::sweep::{
     ClosedReason, CoveredSlice, GroupBatchSliceQuery, INTERRUPT_GRACE, RelayCaps, SdkSweepRelay,
     SecondReply, SliceProof, SliceQuery, SliceReply, SweepCursor, SweepCursorStore, SweepEnd,
-    SweepPolicy, SweepRange, SweepRelay, SweepRequest, SweepRoute, SweepSink, SweepSinkError,
-    SweepStoreError, UnreachableKind, run_sweep, slice_count_proof,
+    SweepPolicy, SweepRange, SweepRelay, SweepReport, SweepRequest, SweepRoute, SweepSink,
+    SweepSinkError, SweepStoreError, UnreachableKind, run_sweep, slice_count_proof,
 };
 
 const GROUP: [u8; 32] = [3; 32];
+const GROUP_ROUTE: SweepRoute = SweepRoute::Group {
+    nostr_group_id: GROUP,
+};
 const OTHER_GROUP: [u8; 32] = [4; 32];
 const T0: u64 = 1_700_000_000;
 const DAY: u64 = 24 * 60 * 60;
@@ -62,18 +65,7 @@ impl Fixture {
 
     async fn with_limits(config: LimitConfig) -> Self {
         let sdk = NostrSdkRelayClient::from_builder(Client::builder());
-        let database = Arc::new(MemoryDatabase::bounded(
-            std::num::NonZeroUsize::new(16_384).unwrap(),
-        ));
-        let upstream = LocalRelay::builder()
-            .database(database.clone())
-            .rate_limit(RateLimit {
-                notes_per_minute: 16_384,
-                ..RateLimit::default()
-            })
-            .max_filter_limit(100_000)
-            .build();
-        upstream.run().await.unwrap();
+        let (upstream, database) = start_upstream(16_384).await;
         let limit = LimitRelay::start(upstream.url().await.to_string(), config).await;
         sdk.client().add_relay(limit.url()).await.unwrap();
         sdk.client().connect().await;
@@ -137,6 +129,24 @@ struct Sink {
     covered_through: Option<Arc<Mutex<Option<u64>>>>,
 }
 
+impl Sink {
+    async fn sweep(
+        &mut self,
+        relay: &SdkSweepRelay,
+        range: SweepRange,
+        store: &MemoryStore,
+    ) -> SweepReport {
+        run_sweep(
+            request(range),
+            relay,
+            self,
+            store,
+            &CancellationToken::new(),
+        )
+        .await
+    }
+}
+
 #[async_trait]
 impl SweepSink for Sink {
     async fn admit(
@@ -195,9 +205,7 @@ impl SweepRelay for UncoveredSdkRelay {
 
 fn request(range: SweepRange) -> SweepRequest {
     SweepRequest {
-        route: SweepRoute::Group {
-            nostr_group_id: GROUP,
-        },
+        route: GROUP_ROUTE,
         range,
         deadline: None,
         policy: SweepPolicy {
@@ -210,14 +218,14 @@ fn request(range: SweepRange) -> SweepRequest {
 }
 
 /// 1,500 events over a day, a 700-event second, and another group's noise.
-fn backlog() -> (Vec<Event>, HashSet<nostr_sdk::prelude::EventId>, u64) {
+fn backlog() -> (Vec<Event>, HashSet<EventId>, u64) {
     let keys = Keys::generate();
     let burst = T0 + 12 * 3_600 + 7;
     let mut events = (0..1_500)
         .map(|n| group_event(&keys, GROUP, T0 + (n as u64) * DAY / 1_500, n))
         .collect::<Vec<_>>();
     events.extend((0..700).map(|n| group_event(&keys, GROUP, burst, 2_000 + n)));
-    let wanted = events.iter().map(|event| event.id).collect();
+    let wanted = event_ids(&events);
     events.extend((0..200).map(|n| group_event(&keys, OTHER_GROUP, T0 + (n as u64) * 400, n)));
     (events, wanted, burst)
 }
@@ -229,10 +237,13 @@ fn range() -> SweepRange {
     }
 }
 
-fn assert_once_in_order(sink: &Sink, wanted: &HashSet<nostr_sdk::prelude::EventId>) {
-    let ids = sink.events.iter().map(|event| event.id).collect::<Vec<_>>();
-    assert_eq!(ids.len(), wanted.len(), "every event exactly once");
-    assert_eq!(&ids.iter().copied().collect::<HashSet<_>>(), wanted);
+fn event_ids(events: &[Event]) -> HashSet<EventId> {
+    events.iter().map(|event| event.id).collect()
+}
+
+fn assert_once_in_order(sink: &Sink, wanted: &HashSet<EventId>) {
+    assert_eq!(sink.events.len(), wanted.len(), "every event exactly once");
+    assert_eq!(&event_ids(&sink.events), wanted);
     assert!(
         sink.events
             .windows(2)
@@ -248,14 +259,7 @@ async fn sweep_pages_a_strfry_relay_and_resolves_a_saturated_second() {
     let relay = fixture.relay();
     let store = MemoryStore::default();
     let mut sink = Sink::default();
-    let report = run_sweep(
-        request(range()),
-        &relay,
-        &mut sink,
-        &store,
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = sink.sweep(&relay, range(), &store).await;
     assert_eq!(report.end, SweepEnd::Finished, "{report:?}");
     assert_eq!(report.stats.saturated_seconds, 1);
     assert!(report.stats.halvings > 0);
@@ -365,14 +369,7 @@ async fn an_inconclusive_second_is_retried_not_saturated() {
         let relay = fixture.relay();
         let store = MemoryStore::default();
         let mut sink = Sink::default();
-        let report = run_sweep(
-            request(range()),
-            &relay,
-            &mut sink,
-            &store,
-            &CancellationToken::new(),
-        )
-        .await;
+        let report = sink.sweep(&relay, range(), &store).await;
         let stats = fixture.limit.stats();
         assert_eq!(
             (
@@ -399,14 +396,7 @@ async fn an_inconclusive_second_is_retried_not_saturated() {
         );
         fixture.limit.set_neg_fault(NegFault::None);
         fixture.limit.repeat_id_fetch_events(1);
-        let report = run_sweep(
-            request(range()),
-            &relay,
-            &mut sink,
-            &store,
-            &CancellationToken::new(),
-        )
-        .await;
+        let report = sink.sweep(&relay, range(), &store).await;
         assert_eq!(report.end, SweepEnd::Finished, "{fault}: {report:?}");
         assert_once_in_order(&sink, &wanted);
     }
@@ -422,7 +412,7 @@ async fn a_filtered_full_page_still_owes_all_valid_history() {
     let events = (0..1_200)
         .map(|n| group_event(&keys, GROUP, T0 + n as u64 * DAY / 1_200, n))
         .collect::<Vec<_>>();
-    let wanted = events.iter().map(|event| event.id).collect::<HashSet<_>>();
+    let wanted = event_ids(&events);
     fixture.store(&events).await;
     let mut invalid = group_event(&keys, GROUP, T0 + DAY - 1, 1_200);
     invalid.sig = group_event(&keys, GROUP, T0 + DAY - 2, 1_201).sig;
@@ -436,9 +426,7 @@ async fn a_filtered_full_page_still_owes_all_valid_history() {
     let relay = fixture.relay();
     let reply = relay
         .fetch_slice(SliceQuery {
-            route: SweepRoute::Group {
-                nostr_group_id: GROUP,
-            },
+            route: GROUP_ROUTE,
             since: T0,
             until: T0 + DAY - 1,
             limit: Some(500),
@@ -458,14 +446,7 @@ async fn a_filtered_full_page_still_owes_all_valid_history() {
     }
     let store = MemoryStore::default();
     let mut sink = Sink::default();
-    let report = run_sweep(
-        request(range()),
-        &relay,
-        &mut sink,
-        &store,
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = sink.sweep(&relay, range(), &store).await;
     assert_eq!(report.end, SweepEnd::Finished, "{report:?}");
     assert!(
         report.stats.halvings > 0,
@@ -481,14 +462,7 @@ async fn a_filtered_full_page_still_owes_all_valid_history() {
             "coverage has no missing strip"
         );
     }
-    let again = run_sweep(
-        request(range()),
-        &relay,
-        &mut Sink::default(),
-        &store,
-        &CancellationToken::new(),
-    )
-    .await;
+    let again = Sink::default().sweep(&relay, range(), &store).await;
     assert_eq!(again.end, SweepEnd::Finished);
     assert_eq!(
         again.stats.requests, 0,
@@ -540,14 +514,7 @@ async fn rate_limited_closed_is_waited_out() {
     fixture.limit.rate_limit_next_reqs(3);
     let relay = fixture.relay();
     let mut sink = Sink::default();
-    let report = run_sweep(
-        request(range()),
-        &relay,
-        &mut sink,
-        &MemoryStore::default(),
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = sink.sweep(&relay, range(), &MemoryStore::default()).await;
     assert_eq!(report.end, SweepEnd::Finished, "{report:?}");
     assert_eq!(report.stats.rate_limited_waits, 3);
     assert_once_in_order(&sink, &wanted);
@@ -570,14 +537,7 @@ async fn an_auth_hint_leaves_the_slice_owed() {
     fixture.limit.auth_hint_next_eoses(1);
     let store = MemoryStore::default();
     let mut sink = Sink::default();
-    let report = run_sweep(
-        request(range()),
-        &fixture.relay(),
-        &mut sink,
-        &store,
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = sink.sweep(&fixture.relay(), range(), &store).await;
     assert_eq!(
         report.end,
         SweepEnd::Refused(ClosedReason(Some(
@@ -598,17 +558,10 @@ async fn an_auth_hint_leaves_the_slice_owed() {
     );
 }
 
-/// A relay that answers each REQ whose number `challenged` lists with the
-/// oldest `before_auth` of the events its `since`/`until` match, a new AUTH
-/// challenge and NIP-67 `auth`, holding the rest back until the client
-/// authenticates again. Once authenticated it answers each other REQ with the
-/// newest `cap` of them: a cap it publishes nowhere. A REQ sent while it
-/// awaits AUTH is refused.
-async fn auth_gated_clamping_relay(
-    events: Vec<Event>,
-    challenged: &'static [usize],
-    before_auth: usize,
-    cap: usize,
+async fn auth_relay(
+    mut on_req: impl FnMut(&str, &serde_json::Value, &mut bool) -> Vec<serde_json::Value>
+    + Send
+    + 'static,
 ) -> (RelayUrl, tokio::task::JoinHandle<()>) {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message as Ws;
@@ -618,50 +571,14 @@ async fn auth_gated_clamping_relay(
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-        let (mut reqs, mut authenticated) = (0, false);
+        let mut authenticated = false;
         while let Some(Ok(message)) = socket.next().await {
             let Ws::Text(text) = message else {
                 continue;
             };
             let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
             let replies = match (frame[0].as_str(), frame[1].as_str()) {
-                (Some("REQ"), Some(id)) => {
-                    reqs += 1;
-                    let filter = &frame[2];
-                    let since = filter["since"].as_u64().unwrap_or(0);
-                    let until = filter["until"].as_u64().unwrap_or(u64::MAX);
-                    let mut matched = events
-                        .iter()
-                        .filter(|event| (since..=until).contains(&event.created_at.as_secs()))
-                        .collect::<Vec<_>>();
-                    matched.sort_by_key(|event| std::cmp::Reverse(event.created_at));
-                    if challenged.contains(&reqs) {
-                        authenticated = false;
-                        let mut frames = matched
-                            .iter()
-                            .rev()
-                            .take(before_auth)
-                            .map(|event| serde_json::json!(["EVENT", id, event]))
-                            .collect::<Vec<_>>();
-                        frames.push(serde_json::json!(["AUTH", format!("challenge {reqs}")]));
-                        frames.push(serde_json::json!(["EOSE", id, ["auth"]]));
-                        frames
-                    } else if !authenticated {
-                        vec![serde_json::json!([
-                            "CLOSED",
-                            id,
-                            "auth-required: too early"
-                        ])]
-                    } else {
-                        let mut frames = matched
-                            .into_iter()
-                            .take(cap)
-                            .map(|event| serde_json::json!(["EVENT", id, event]))
-                            .collect::<Vec<_>>();
-                        frames.push(serde_json::json!(["EOSE", id]));
-                        frames
-                    }
-                }
+                (Some("REQ"), Some(id)) => on_req(id, &frame[2], &mut authenticated),
                 (Some("AUTH"), _) => {
                     authenticated = true;
                     vec![serde_json::json!(["OK", frame[1]["id"], true, ""])]
@@ -682,17 +599,73 @@ async fn auth_gated_clamping_relay(
     (url, server)
 }
 
+/// A relay that answers each REQ whose number `challenged` lists with the
+/// oldest `before_auth` of the events its `since`/`until` match, a new AUTH
+/// challenge and NIP-67 `auth`, holding the rest back until the client
+/// authenticates again. Once authenticated it answers each other REQ with the
+/// newest `cap` of them: a cap it publishes nowhere. A REQ sent while it
+/// awaits AUTH is refused.
+async fn auth_gated_clamping_relay(
+    events: Vec<Event>,
+    challenged: &'static [usize],
+    before_auth: usize,
+    cap: usize,
+) -> (RelayUrl, tokio::task::JoinHandle<()>) {
+    let mut reqs = 0;
+    auth_relay(move |id, filter, authenticated| {
+        reqs += 1;
+        let since = filter["since"].as_u64().unwrap_or(0);
+        let until = filter["until"].as_u64().unwrap_or(u64::MAX);
+        let mut matched = events
+            .iter()
+            .filter(|event| (since..=until).contains(&event.created_at.as_secs()))
+            .collect::<Vec<_>>();
+        matched.sort_by_key(|event| std::cmp::Reverse(event.created_at));
+        if challenged.contains(&reqs) {
+            *authenticated = false;
+            let mut frames = matched
+                .iter()
+                .rev()
+                .take(before_auth)
+                .map(|event| serde_json::json!(["EVENT", id, event]))
+                .collect::<Vec<_>>();
+            frames.push(serde_json::json!(["AUTH", format!("challenge {reqs}")]));
+            frames.push(serde_json::json!(["EOSE", id, ["auth"]]));
+            frames
+        } else if !*authenticated {
+            vec![serde_json::json!([
+                "CLOSED",
+                id,
+                "auth-required: too early"
+            ])]
+        } else {
+            let mut frames = matched
+                .into_iter()
+                .take(cap)
+                .map(|event| serde_json::json!(["EVENT", id, event]))
+                .collect::<Vec<_>>();
+            frames.push(serde_json::json!(["EOSE", id]));
+            frames
+        }
+    })
+    .await
+}
+
 /// An SDK client that authenticates, connected to `url`, and its sweep
-/// relay with `caps`.
+/// relay with `max_limit`.
 async fn authenticating_sweep(
     url: RelayUrl,
-    caps: RelayCaps,
+    max_limit: Option<u32>,
 ) -> (NostrSdkRelayClient, SdkSweepRelay) {
     let sdk = NostrSdkRelayClient::from_builder(
         Client::builder().authenticator(SignerAuthenticator::new(Keys::generate())),
     );
     sdk.client().add_relay(&url).await.unwrap();
     sdk.client().connect().await;
+    let caps = RelayCaps {
+        max_limit,
+        negentropy: false,
+    };
     let relay = SdkSweepRelay::new(&sdk, url, caps, Duration::from_secs(5));
     (sdk, relay)
 }
@@ -710,26 +683,18 @@ async fn a_slice_retried_after_authentication_proves_nothing() {
     let newer = group_event(&keys, GROUP, T0 + 20, 1);
     let (url, server) =
         auth_gated_clamping_relay(vec![older.clone(), newer.clone()], &[1], 1, 1).await;
-    let (sdk, relay) = authenticating_sweep(
-        url,
-        RelayCaps {
-            max_limit: None,
-            negentropy: false,
-        },
-    )
-    .await;
+    let (sdk, relay) = authenticating_sweep(url, None).await;
     let mut sink = Sink::default();
-    let report = run_sweep(
-        request(SweepRange {
-            since: T0,
-            until: T0 + 99,
-        }),
-        &relay,
-        &mut sink,
-        &MemoryStore::default(),
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = sink
+        .sweep(
+            &relay,
+            SweepRange {
+                since: T0,
+                until: T0 + 99,
+            },
+            &MemoryStore::default(),
+        )
+        .await;
     assert!(
         report
             .covered
@@ -742,11 +707,7 @@ async fn a_slice_retried_after_authentication_proves_nothing() {
         Some(1),
         "{report:?}"
     );
-    let admitted = sink
-        .events
-        .iter()
-        .map(|event| event.id)
-        .collect::<HashSet<_>>();
+    let admitted = event_ids(&sink.events);
     for event in [&older, &newer] {
         let second = event.created_at.as_secs();
         if report
@@ -779,26 +740,18 @@ async fn a_one_second_slice_retried_after_authentication_is_proven() {
             .map(|n| group_event(&keys, GROUP, T0 + 10, n))
             .collect::<Vec<_>>();
         let (url, server) = auth_gated_clamping_relay(stored.clone(), &[1], before_auth, 500).await;
-        let (sdk, relay) = authenticating_sweep(
-            url,
-            RelayCaps {
-                max_limit: Some(10),
-                negentropy: false,
-            },
-        )
-        .await;
+        let (sdk, relay) = authenticating_sweep(url, Some(10)).await;
         let mut sink = Sink::default();
-        let report = run_sweep(
-            request(SweepRange {
-                since: T0 + 10,
-                until: T0 + 10,
-            }),
-            &relay,
-            &mut sink,
-            &MemoryStore::default(),
-            &CancellationToken::new(),
-        )
-        .await;
+        let report = sink
+            .sweep(
+                &relay,
+                SweepRange {
+                    since: T0 + 10,
+                    until: T0 + 10,
+                },
+                &MemoryStore::default(),
+            )
+            .await;
         assert_eq!(report.end, SweepEnd::Finished, "{case}: {report:?}");
         assert!(
             matches!(
@@ -807,14 +760,7 @@ async fn a_one_second_slice_retried_after_authentication_is_proven() {
             ),
             "{case}: {report:?}"
         );
-        assert_eq!(
-            sink.events
-                .iter()
-                .map(|event| event.id)
-                .collect::<HashSet<_>>(),
-            stored.iter().map(|event| event.id).collect::<HashSet<_>>(),
-            "{case}"
-        );
+        assert_eq!(event_ids(&sink.events), event_ids(&stored), "{case}");
         sdk.shutdown().await;
         server.abort();
     }
@@ -832,27 +778,19 @@ async fn a_fresh_ask_challenged_again_stands_as_a_refusal() {
         .collect::<Vec<_>>();
     // REQ 1 and the fresh ask (REQ 3) are challenged; each retry is cut.
     let (url, server) = auth_gated_clamping_relay(stored, &[1, 3], 6, 500).await;
-    let (sdk, relay) = authenticating_sweep(
-        url,
-        RelayCaps {
-            max_limit: Some(10),
-            negentropy: false,
-        },
-    )
-    .await;
+    let (sdk, relay) = authenticating_sweep(url, Some(10)).await;
     let store = MemoryStore::default();
     let mut sink = Sink::default();
-    let report = run_sweep(
-        request(SweepRange {
-            since: T0 + 10,
-            until: T0 + 10,
-        }),
-        &relay,
-        &mut sink,
-        &store,
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = sink
+        .sweep(
+            &relay,
+            SweepRange {
+                since: T0 + 10,
+                until: T0 + 10,
+            },
+            &store,
+        )
+        .await;
     assert_eq!(
         report.end,
         SweepEnd::Refused(ClosedReason(Some(
@@ -884,9 +822,7 @@ async fn a_fresh_ask_challenged_again_stands_as_a_refusal() {
 /// identical REQ on the wire (mdk#3941).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zero_item_auth_retry_does_not_discard_page_or_issue_third_req() {
-    use futures::{SinkExt, StreamExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio_tungstenite::tungstenite::Message as Ws;
 
     for (case, use_closed_refusal) in [
         ("closed_auth_required", true),
@@ -901,75 +837,39 @@ async fn zero_item_auth_retry_does_not_discard_page_or_issue_third_req() {
         let reqs_server = reqs.clone();
         let events_server = stored.clone();
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            let mut authenticated = false;
-            while let Some(Ok(message)) = socket.next().await {
-                let Ws::Text(text) = message else {
-                    continue;
+        let (url, server) = auth_relay(move |id, _, authenticated| {
+            reqs_server.fetch_add(1, Ordering::SeqCst);
+            if !*authenticated {
+                let terminal = if use_closed_refusal {
+                    serde_json::json!(["CLOSED", id, "auth-required: sign in"])
+                } else {
+                    serde_json::json!(["EOSE", id, ["auth"]])
                 };
-                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                let replies = match (frame[0].as_str(), frame[1].as_str()) {
-                    (Some("REQ"), Some(id)) => {
-                        reqs_server.fetch_add(1, Ordering::SeqCst);
-                        if !authenticated {
-                            let terminal = if use_closed_refusal {
-                                serde_json::json!(["CLOSED", id, "auth-required: sign in"])
-                            } else {
-                                serde_json::json!(["EOSE", id, ["auth"]])
-                            };
-                            vec![serde_json::json!(["AUTH", "challenge-1"]), terminal]
-                        } else {
-                            let mut frames = events_server
-                                .iter()
-                                .rev()
-                                .map(|event| serde_json::json!(["EVENT", id, event]))
-                                .collect::<Vec<_>>();
-                            frames.push(serde_json::json!(["EOSE", id]));
-                            frames
-                        }
-                    }
-                    (Some("AUTH"), _) => {
-                        authenticated = true;
-                        vec![serde_json::json!(["OK", frame[1]["id"], true, ""])]
-                    }
-                    _ => Vec::new(),
-                };
-                for reply in replies {
-                    if socket
-                        .send(Ws::Text(reply.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
+                vec![serde_json::json!(["AUTH", "challenge-1"]), terminal]
+            } else {
+                let mut frames = events_server
+                    .iter()
+                    .rev()
+                    .map(|event| serde_json::json!(["EVENT", id, event]))
+                    .collect::<Vec<_>>();
+                frames.push(serde_json::json!(["EOSE", id]));
+                frames
             }
-        });
+        })
+        .await;
 
-        let (sdk, relay) = authenticating_sweep(
-            url,
-            RelayCaps {
-                max_limit: Some(10),
-                negentropy: false,
-            },
-        )
-        .await;
+        let (sdk, relay) = authenticating_sweep(url, Some(10)).await;
         let mut sink = Sink::default();
-        let report = run_sweep(
-            request(SweepRange {
-                since: T0,
-                until: T0 + 100,
-            }),
-            &relay,
-            &mut sink,
-            &MemoryStore::default(),
-            &CancellationToken::new(),
-        )
-        .await;
+        let report = sink
+            .sweep(
+                &relay,
+                SweepRange {
+                    since: T0,
+                    until: T0 + 100,
+                },
+                &MemoryStore::default(),
+            )
+            .await;
 
         assert_eq!(report.end, SweepEnd::Finished, "{case}: {report:?}");
         assert!(
@@ -979,14 +879,7 @@ async fn zero_item_auth_retry_does_not_discard_page_or_issue_third_req() {
             ),
             "{case}: {report:?}"
         );
-        assert_eq!(
-            sink.events
-                .iter()
-                .map(|event| event.id)
-                .collect::<HashSet<_>>(),
-            stored.iter().map(|event| event.id).collect::<HashSet<_>>(),
-            "{case}"
-        );
+        assert_eq!(event_ids(&sink.events), event_ids(&stored), "{case}");
         assert_eq!(
             reqs.load(Ordering::SeqCst),
             2,
@@ -1019,7 +912,7 @@ async fn saturated_second_over_a_default_page_and_byte_budget() {
         .map(|n| group_event(&keys, GROUP, T0 + 1 + (n as u64) * 200, n))
         .collect::<Vec<_>>();
     events.extend((0..5_200).map(|n| group_event(&keys, GROUP, burst, 1_000 + n)));
-    let wanted = events.iter().map(|event| event.id).collect();
+    let wanted = event_ids(&events);
     fixture.store(&events).await;
     let relay = SdkSweepRelay::new(
         &fixture.sdk,
@@ -1033,14 +926,7 @@ async fn saturated_second_over_a_default_page_and_byte_budget() {
     // About 1,000 of these events: a 5,000-id chunk has to split.
     .with_reply_max_bytes(400 * 1_000);
     let mut sink = Sink::default();
-    let report = run_sweep(
-        request(range()),
-        &relay,
-        &mut sink,
-        &MemoryStore::default(),
-        &CancellationToken::new(),
-    )
-    .await;
+    let report = sink.sweep(&relay, range(), &MemoryStore::default()).await;
     assert_eq!(report.end, SweepEnd::Finished, "{report:?}");
     assert_eq!(report.stats.saturated_seconds, 1);
     assert!(report.covered.iter().any(|slice| slice.since == burst
@@ -1063,9 +949,7 @@ async fn a_cut_reply_still_reports_the_bytes_it_read() {
     let one = events[0].as_json().len();
     let relay = fixture.relay().with_reply_max_bytes(4 * one);
     let query = SliceQuery {
-        route: SweepRoute::Group {
-            nostr_group_id: GROUP,
-        },
+        route: GROUP_ROUTE,
         since: T0,
         until: T0 + DAY - 1,
         limit: Some(500),
@@ -1107,12 +991,12 @@ fn hinted_limits(eose_hints: bool) -> LimitConfig {
 }
 
 /// Exactly the cap, spread over the day.
-fn one_full_page() -> (Vec<Event>, HashSet<nostr_sdk::prelude::EventId>) {
+fn one_full_page() -> (Vec<Event>, HashSet<EventId>) {
     let keys = Keys::generate();
     let events = (0..50)
         .map(|n| group_event(&keys, GROUP, T0 + (n as u64) * 1_000, n))
         .collect::<Vec<_>>();
-    let wanted = events.iter().map(|event| event.id).collect();
+    let wanted = event_ids(&events);
     (events, wanted)
 }
 
@@ -1127,14 +1011,13 @@ async fn a_finish_hint_changes_nothing() {
         let (events, wanted) = one_full_page();
         fixture.store(&events).await;
         let mut sink = Sink::default();
-        let report = run_sweep(
-            request(range()),
-            &fixture.relay_with_caps(HINTED_NIP11),
-            &mut sink,
-            &MemoryStore::default(),
-            &CancellationToken::new(),
-        )
-        .await;
+        let report = sink
+            .sweep(
+                &fixture.relay_with_caps(HINTED_NIP11),
+                range(),
+                &MemoryStore::default(),
+            )
+            .await;
         let case = format!("relay hints {relay_hints}");
         assert_eq!(report.end, SweepEnd::Finished, "{case}: {report:?}");
         assert_once_in_order(&sink, &wanted);
@@ -1171,18 +1054,17 @@ async fn more_hint_splits_a_reply_below_the_published_cap() {
     let events = (0..120)
         .map(|n| group_event(&keys, GROUP, T0 + (n as u64) * 700, n))
         .collect::<Vec<_>>();
-    let wanted = events.iter().map(|event| event.id).collect();
+    let wanted = event_ids(&events);
     fixture.store(&events).await;
     let mut sink = Sink::default();
-    let report = run_sweep(
-        request(range()),
-        // Publishes 500; the relay clamps to 50.
-        &fixture.relay_with_caps(STRFRY_NIP11),
-        &mut sink,
-        &MemoryStore::default(),
-        &CancellationToken::new(),
-    )
-    .await;
+    // Publishes 500; the relay clamps to 50.
+    let report = sink
+        .sweep(
+            &fixture.relay_with_caps(STRFRY_NIP11),
+            range(),
+            &MemoryStore::default(),
+        )
+        .await;
     assert_eq!(report.end, SweepEnd::Finished, "{report:?}");
     assert!(report.stats.halvings > 0);
     assert!(fixture.limit.stats().more_hints > 0);
@@ -1343,9 +1225,7 @@ async fn a_comparison_fetch_cut_mid_reply_reports_every_byte_it_read() {
     let mut sink = CompareBatches::default();
     let report = run_comparison(
         CompareRequest {
-            route: SweepRoute::Group {
-                nostr_group_id: GROUP,
-            },
+            route: GROUP_ROUTE,
             range: range(),
             local: &[],
             deadline: Some(deadline),
@@ -1403,9 +1283,7 @@ async fn a_comparison_splits_byte_cut_chunks_and_withholds_an_oversize_id() {
         let mut sink = CompareBatches::default();
         let report = run_comparison(
             CompareRequest {
-                route: SweepRoute::Group {
-                    nostr_group_id: GROUP,
-                },
+                route: GROUP_ROUTE,
                 range: window,
                 local: &[],
                 deadline: None,
@@ -1460,9 +1338,7 @@ async fn an_interrupted_comparison_ends_neg_and_starts_no_acquisition() {
     let fixture = Fixture::new().await;
     fixture.limit.set_neg_fault(NegFault::SilentOpen);
     let relay = fixture.relay();
-    let route = SweepRoute::Group {
-        nostr_group_id: GROUP,
-    };
+    let route = GROUP_ROUTE;
     let compare =
         transport_nostr_adapter::compare::CompareRelay::compare(&relay, route, range(), &[], 50);
     let interrupt = async {
@@ -1504,31 +1380,7 @@ async fn an_interrupted_comparison_ends_neg_and_starts_no_acquisition() {
     );
     // A FIFO marker is an outbound boundary only: no claim is made that it
     // proves the SDK processed inbound event bytes.
-    let marker = format!(
-        "{}{}",
-        limit_relay::FLUSH_PREFIX,
-        SubscriptionId::generate()
-    );
-    fixture
-        .sdk
-        .client()
-        .relay(fixture.limit.url())
-        .await
-        .unwrap()
-        .unwrap()
-        .send_msg(ClientMessage::Close(std::borrow::Cow::Owned(
-            SubscriptionId::new(&marker),
-        )))
-        .await
-        .unwrap();
-    assert!(
-        fixture
-            .limit
-            .wait_for(Duration::from_secs(5), |stats| stats
-                .flushes
-                .contains(&marker))
-            .await
-    );
+    flush_client_frames(&fixture.sdk, &fixture.limit, Duration::from_secs(5)).await;
     assert_eq!(fixture.limit.stats().total_reqs, 0);
     assert_eq!(relay.take_fetched_bytes(), 0);
     fixture.sdk.shutdown().await;
@@ -1556,13 +1408,9 @@ async fn sdk_sweep_group_batch_slice_fetches_multiple_groups_in_one_req() {
         group_event(&keys, group_c, T0 + 12, 5),
         group_event(&keys, group_c, T0 + 22, 6),
     ];
-    let all: Vec<Event> = events_a
-        .iter()
-        .chain(&events_b)
-        .chain(&events_c)
-        .cloned()
-        .collect();
-    fixture.store(&all).await;
+    fixture.store(&events_a).await;
+    fixture.store(&events_b).await;
+    fixture.store(&events_c).await;
 
     let relay = fixture.relay();
     assert!(relay.supports_group_batch_slice());
