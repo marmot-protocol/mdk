@@ -3,7 +3,7 @@ title: "Target Architecture — Four Components"
 created: 2026-04-19
 tags: [marmot, overview, architecture, components]
 status: overview
-updated: 2026-06-07
+updated: 2026-12-20
 ---
 
 # Target Architecture — Four Components
@@ -120,33 +120,26 @@ auto-commit: the engine stages the commit, returns a publish obligation with a p
 
 ## Current implementation status
 
-The active workspace proves the shape without the old prototype tree:
+The workspace implements the full stack from engine to host bindings:
 
-- `crates/traits` defines the cross-boundary types, including the account-aware `TransportAdapter` boundary: activation,
-  group sync, publish requests/reports, and delivery metadata.
-- `crates/cgka-engine` implements the OpenMLS-backed engine candidate.
-- `crates/marmot-session` wires the engine to encrypted account-device storage, and its runtime owns account/session
-  orchestration: it combines an account-device session, a `TransportAdapter`, transport routing policy, KeyPackage
-  publication, and pending publish confirmation.
-- `crates/marmot-account` owns account identity, files and secrets.
-- `crates/storage-sqlite` provides SQLCipher-backed persistence for Marmot metadata and group-scoped OpenMLS state, plus
-  an in-memory SQLite mode for tests and simulator runs.
-- `crates/transport-nostr-adapter` implements the Nostr adapter core: account-scoped activation, group subscription
-  sync, stale subscription cleanup, relay-event routing, diagnostics, redacted relay-health summaries, and publish
-  reports over an injectable relay-client boundary. Its optional `sdk` feature provides the first `nostr-sdk` backed
-  relay client.
-- `crates/transport-nostr-peeler` maps Nostr kind `445` / `1059` events into engine transport messages, peels Nostr/MLS
-  group envelopes, and handles NIP-59 welcomes when supplied with a local signer/decrypter.
-- `crates/cgka-conformance-simulator` drives multi-client scenarios, generated delivery variants, and property tests
-  over the engine.
-
-The production perimeter is still partly outside this workspace: relay auth, relay safety policy, account
-key-management integration, persistence operations policy, and packaging.
+- `crates/traits` defines the cross-boundary types and storage/transport traits.
+- `crates/cgka-engine` implements the OpenMLS-backed engine (classical `0x0001` and post-quantum `0x0020`, `ReInit`,
+  deterministic branch selection, and publish-before-apply).
+- `crates/marmot-session` wires the engine to encrypted per-account-device SQLCipher storage (`crates/storage-sqlite`)
+  and transport-generic session orchestration.
+- `crates/marmot-account` owns account homes, setup journals, and signing-key secret storage.
+- `crates/transport-nostr-peeler`, `crates/transport-nostr-adapter`, `crates/transport-nostr`, and
+  `crates/nostr-directory` implement Nostr peeling, shared multi-account relay sessions, relay safety and dial-safety
+  enforcement, and bounded directory lookups.
+- `crates/marmot-app` owns the shared multi-account product runtime, projections, recovery, media, and push v2.
+- `crates/marmot-uniffi`, `crates/marmot-c`, and `crates/cli` expose the app runtime to Swift, Kotlin, C, and `wn`.
+- `crates/cgka-conformance-simulator` and `crates/convergence-campaign-runner` verify multi-client convergence across
+  unit, scenario, generated chaos, process, and container campaigns.
 
 The Nostr routing source of truth is the signed `marmot.transport.nostr.routing.v1` app component for group routes and
 the user's kind `10002` NIP-65 relay list for KeyPackage publication. The generic account runtime remains
-transport-agnostic; Nostr-specific relay safety and full KeyPackage event publication should stay with the Nostr
-transport/app-runtime layer.
+transport-agnostic; Nostr-specific relay safety and KeyPackage publication stay in the Nostr transport and app-runtime
+layers.
 
 ---
 

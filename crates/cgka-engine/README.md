@@ -283,8 +283,9 @@ For the Marmot app-component model used by new groups, see
 
 ## Status
 
-Single internal consumer; not semver-stable. Versioned with the workspace. For readiness and open production work, see
-[`current-state.md`](../../docs/marmot-architecture/overview/current-state.md).
+Single internal consumer; not semver-stable. Versioned with the workspace. For host-app ownership and released
+changes, see [`app-core-boundary.md`](../../docs/marmot-architecture/overview/app-core-boundary.md) and
+[`docs/integration/README.md`](../../docs/integration/README.md).
 
 Invitation-decision metadata is captured on successful native creation/join in all builds, including ordinary chats
 with device groups disabled: it serializes/hashes the validated admission context and persists its local association.

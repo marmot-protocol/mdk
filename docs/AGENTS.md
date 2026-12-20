@@ -32,7 +32,6 @@ implementation checklist.
 - Keep spec-like language in `marmot-architecture/cgka-engine-spec.md`,
   `marmot-architecture/cgka-engine-canonicalization-contract.md`, and `marmot-architecture/distributed-convergence.md`.
 - Keep overview docs short. Move long rationale into `further-context/`.
-- When changing code behavior, update `marmot-architecture/overview/current-state.md` if the public status changed.
 - Keep observability guidance current in `marmot-architecture/overview/observability.md` when tracing/logging policy
   changes.
 - When a protocol rule graduates from exploratory architecture text, link to the matching document in
@@ -61,7 +60,7 @@ placeholders, line citations) and:
 
 ```sh
 rg -n \
-  "TODO|TBD|open question|future SQLite|production storage|retry-deferred|AlreadyAtEpoch.*Peel" \
+  "TODO|TBD|open question|future SQLite|production storage|retry-deferred|AlreadyAtEpoch.*Peel|whitenoise-rs" \
   docs \
   --glob '!AGENTS.md'
 ```

@@ -360,8 +360,8 @@ multi-group isolation, and late Welcome backfill. Other directories:
 - [`vectors/generated-inputs/`](vectors/generated-inputs/) — subject-pinned saved generated inputs, outside the manifest
   and `VectorFixture` discovery (see [saved generated inputs](#saved-generated-inputs-and-adapter-overrides)).
 
-Vector-quality planning lives in
-[`docs/marmot-architecture/overview/cgka-engine-quality-and-vectors.md`](../../docs/marmot-architecture/overview/cgka-engine-quality-and-vectors.md).
+Tracked convergence assurance, constant ledgers, and simulator gates live in
+[`docs/marmot-architecture/convergence-reliability-plan.md`](../../docs/marmot-architecture/convergence-reliability-plan.md).
 
 ### Semantic fork-recovery vectors
 

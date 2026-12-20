@@ -29,7 +29,7 @@ CORE_DOCS = (
 
 STALE_TERMS = re.compile(
     r"^\s*(?:[-*]\s+)?(?:TODO|TBD)\b|\b(?:TODO|TBD):|future SQLite|production storage|retry-deferred"
-    r"|AlreadyAtEpoch.*Peel"
+    r"|AlreadyAtEpoch.*Peel|\bwhitenoise-rs\b"
 )
 FENCE = re.compile(r"^\s*(```|~~~)")
 

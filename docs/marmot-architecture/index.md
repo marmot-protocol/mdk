@@ -1,7 +1,7 @@
 ---
 title: "Marmot Architecture — Index"
 created: 2026-04-15
-updated: 2026-12-19
+updated: 2026-12-20
 tags: [marmot, architecture, index]
 ---
 
@@ -23,10 +23,6 @@ This wiki is organized in two tiers:
 
 Written to be readable in 5 minutes each, shareable as a package.
 
-- **Doc:** [**`overview/executive-summary.md`**](./overview/executive-summary.md)
-  - **What it covers:** **The one-pager.** Problem, what we're optimizing for, what we're NOT optimizing for, target
-    state. Share this with a new engineer.
-
 - **Doc:** [`overview/protocol-boundary.md`](./overview/protocol-boundary.md)
   - **What it covers:** Where the line is between protocol and application. The test for putting new features on the
     correct side.
@@ -44,10 +40,6 @@ Written to be readable in 5 minutes each, shareable as a package.
 - **Doc:** [`overview/nostr-role.md`](./overview/nostr-role.md)
   - **What it covers:** Nostr's three distinct roles — identity, app message format, transport — and which are
     pluggable.
-
-- **Doc:** [`overview/nostr-account-transport.md`](./overview/nostr-account-transport.md)
-  - **What it covers:** Working note on Nostr user directory, account bootstrap, relay plane, group routing, and relay
-    safety policy.
 
 - **Doc:** [`overview/nostr-bounded-acquisition-interface.md`](./overview/nostr-bounded-acquisition-interface.md)
   - **What it covers:** Bounded finite-REQ reads (`FiniteRequests::fetch`) and notification-loss evidence (`notification_loss.rs`) at the Nostr transport boundary.
@@ -75,10 +67,6 @@ Written to be readable in 5 minutes each, shareable as a package.
     format, older forms MDK still reads, typed row fields, chat activity and display rules with and without a thread
     view.
 
-- **Doc:** [`overview/cgka-engine-quality-and-vectors.md`](./overview/cgka-engine-quality-and-vectors.md)
-  - **What it covers:** Near-term engine quality target: whitenoise-rs integration, chaos coverage, scenario vectors,
-    and byte-level vectors.
-
 - **Doc:** [`convergence-reliability-plan.md`](./convergence-reliability-plan.md)
   - **What it covers:** Tracked assurance, constant review, simulator architecture, verification gates, workload
     campaigns, and the path from an engine black box to app/process/container simulation.
@@ -104,15 +92,8 @@ Written to be readable in 5 minutes each, shareable as a package.
   - **What it covers:** The no-torn-writes convention for multi-step operations: validate-before-mutate, full
     compensation on error paths, intent-before-side-effects, and confirmation that reflects reality (mdk#711).
 
-- **Doc:** [`overview/current-state.md`](./overview/current-state.md)
-  - **What it covers:** Implementations, merged MIPs, the current CGKA engine workspace, and known gaps.
-
-- **Doc:** [`overview/direction.md`](./overview/direction.md)
-  - **What it covers:** Where we're going after the CGKA engine/convergence work.
-
-**Read order for a new engineer:** executive-summary → protocol-boundary → target-architecture → capability-negotiation
-→ nostr-role → app-core-boundary → marmot-app-runtime → cgka-engine-quality-and-vectors →
-observability → custom-extensions → current-state → direction.
+**Read order for a new engineer:** protocol-boundary → target-architecture → capability-negotiation → nostr-role →
+app-core-boundary → marmot-app-runtime → observability → custom-extensions.
 
 ---
 

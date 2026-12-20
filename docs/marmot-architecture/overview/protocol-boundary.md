@@ -107,4 +107,4 @@ same group and exchanging messages correctly. That's the explicit goal.
 ## See also
 
 - Full principles doc: [`../../required-features.md`](../../required-features.md)
-- Why thick-protocol: Bitcoin / Lightning-style reference-implementation model — [`direction.md`](./direction.md)
+- MDK/host-app ownership boundary: [`app-core-boundary.md`](./app-core-boundary.md)
