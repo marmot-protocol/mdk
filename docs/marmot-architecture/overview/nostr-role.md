@@ -1,7 +1,7 @@
 ---
 title: "Nostr's Role in Marmot — Three Layers"
 created: 2026-04-19
-updated: 2026-05-11
+updated: 2026-12-20
 tags: [marmot, overview, nostr, identity, transport]
 status: overview
 ---
@@ -106,4 +106,5 @@ transport, there are no outer Nostr events — but the inner application message
 
 ## See also
 
-- Account transport working note: [`nostr-account-transport.md`](./nostr-account-transport.md)
+- Nostr consumer inventory and ownership map: [`nostr-consumer-inventory.md`](./nostr-consumer-inventory.md)
+- App runtime and shared relay plane: [`marmot-app-runtime.md`](./marmot-app-runtime.md)

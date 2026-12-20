@@ -44,12 +44,12 @@ class G9DocsCoreTest(unittest.TestCase):
         root = self.tree(
             self.base(
                 **{
-                    "docs/marmot-architecture/x.md": "# X\n\nTBD: retry-deferred peel.\n",
-                    "docs/AGENTS.md": "# Agents\n\nTODO is allowed here.\n",
+                    "docs/marmot-architecture/x.md": "# X\n\nTBD: retry-deferred peel.\nLegacy whitenoise-rs core.\n",
+                    "docs/AGENTS.md": "# Agents\n\nTODO and whitenoise-rs are allowed here.\n",
                 }
             )
         )
-        self.assertEqual(self.rules(root), ["g9-stale-term"])
+        self.assertEqual(self.rules(root), ["g9-stale-term", "g9-stale-term"])
 
     def test_placeholders_flagged_but_mentions_and_commands_allowed(self):
         page = (

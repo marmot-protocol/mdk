@@ -1,7 +1,7 @@
 ---
 title: "Nostr Consumer Inventory and Ownership Map"
 created: 2026-11-27
-updated: 2026-11-27
+updated: 2026-12-20
 tags: [marmot, overview, nostr, transport, ownership]
 status: overview
 ---
@@ -14,7 +14,7 @@ factory/auth context, identity validation, request/loss ownership, completion/AC
 each consumer, and distinguishes shared transport guarantees from intentionally domain-specific contracts.
 
 For the bounded acquisition interface see [nostr-bounded-acquisition-interface.md](./nostr-bounded-acquisition-interface.md);
-for the account-transport subsystem overview see [nostr-account-transport.md](./nostr-account-transport.md); for
+for the app runtime and shared relay plane see [marmot-app-runtime.md](./marmot-app-runtime.md); for
 transport-agnosticism boundaries see [transport-agnosticism.md](./transport-agnosticism.md).
 
 ## Shared Guarantees vs Domain-Specific Contracts

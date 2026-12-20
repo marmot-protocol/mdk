@@ -5,18 +5,17 @@ order and the roles agents most often need.
 
 ## Read order
 
-1. `index.md` and `overview/app-core-boundary.md` (MDK/host ownership)
-2. `overview/executive-summary.md`
+1. `../product-constitution.md` (priorities, non-goals, autonomy tiers, ecosystem repos)
+2. `index.md` and `overview/app-core-boundary.md` (MDK/host ownership)
 3. `overview/target-architecture.md`
-4. `overview/current-state.md`
-5. `overview/cgka-engine-quality-and-vectors.md`
-6. `cgka-engine-spec.md`
-7. `cgka-engine-canonicalization-contract.md`
-8. `convergence-reliability-plan.md`
-9. `distributed-convergence.md`
-10. `relay-delivery-telemetry.md`
-11. `relay-observability.md`
-12. `github.com/marmot-protocol/marmot` when the task touches the Marmot protocol specification.
+4. `overview/protocol-boundary.md`
+5. `cgka-engine-spec.md`
+6. `cgka-engine-canonicalization-contract.md`
+7. `convergence-reliability-plan.md`
+8. `distributed-convergence.md`
+9. `relay-delivery-telemetry.md`
+10. `relay-observability.md`
+11. `github.com/marmot-protocol/marmot` when the task touches the Marmot protocol specification.
 
 ## Document roles
 
@@ -25,12 +24,6 @@ order and the roles agents most often need.
 
 - **Path:** `overview/app-core-boundary.md`
   - **Role:** Canonical MDK/host-app ownership contract linked by agent guides.
-
-- **Path:** `overview/cgka-engine-quality-and-vectors.md`
-  - **Role:** Current near-term engine quality and vector plan.
-
-- **Path:** `overview/nostr-account-transport.md`
-  - **Role:** Current working note for Nostr directory, bootstrap, relay-plane, and routing boundaries.
 
 - **Path:** `overview/nostr-consumer-inventory.md`
   - **Role:** Complete Nostr consumer ownership map, shared vs domain-specific guarantees, retired implementations, and

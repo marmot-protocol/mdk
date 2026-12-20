@@ -1,7 +1,7 @@
 ---
 title: "Transport Agnosticism — Where the Wiring Stops and How to Finish It"
 created: 2026-08-23
-updated: 2026-10-17
+updated: 2026-12-20
 tags: [marmot, overview, transport, nostr, architecture, working-note]
 status: working-note
 ---
@@ -261,8 +261,8 @@ behind a documented "transitional" note.
 ## See also
 
 - [`nostr-role.md`](./nostr-role.md) — three-layer model this note implements.
-- [`nostr-account-transport.md`](./nostr-account-transport.md) — directory/bootstrap/routing
-  boundaries this note consolidates.
+- [`nostr-consumer-inventory.md`](./nostr-consumer-inventory.md) — Nostr consumer ownership map
+  and shared relay-plane guarantees.
 - [`dial-safety.md`](./dial-safety.md) — per-transport chokepoint discipline S3 must respect.
 - [`target-architecture.md`](./target-architecture.md) — the four-component target these seams
   complete.

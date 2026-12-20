@@ -1,7 +1,7 @@
 ---
 title: "Marmot App Runtime Shape"
 created: 2026-05-19
-updated: 2026-11-21
+updated: 2026-12-20
 tags: [marmot, overview, app-runtime, daemon]
 status: implemented-first-slice
 ---
@@ -278,9 +278,9 @@ inbound request cap and request-buffer zeroization.
 - live updates come from runtime events;
 - `sync` can remain as a diagnostic or repair command, while normal chat flows work without it.
 
-## What To Borrow From whitenoise-rs
+## Runtime Shape Principles
 
-The useful pattern in `whitenoise-rs` is the app runtime shape:
+The app runtime follows six structural rules:
 
 - one runtime object holds shared services and an account manager;
 - each account has a session with scoped operations;
@@ -289,8 +289,8 @@ The useful pattern in `whitenoise-rs` is the app runtime shape:
 - stream managers use broadcast channels keyed by account, group, or user;
 - subscription APIs return an initial snapshot plus a live receiver.
 
-MDK should copy the shape and leave the legacy weight behind. The existing MDK crates give us cleaner
-engine/session boundaries and per-account persistence. The runtime work should build on those crates.
+The runtime builds directly on MDK's engine, session, and per-account SQLCipher crates without duplicating protocol
+state in host clients.
 
 ## First Vertical Slice
 
