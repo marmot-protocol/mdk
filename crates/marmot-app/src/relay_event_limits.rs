@@ -1,14 +1,24 @@
-//! The relay event limits the publish path enforces (mdk#2334): the exact
-//! limits the deployment configures, and the WebSocket message limit a relay
-//! advertises in its NIP-11 document, less the `["EVENT",…]` framing. The
-//! smaller known value wins; a relay with neither has no known limit, and an
-//! event is sent to it as before.
+//! The relay event limits the publish path enforces (mdk#2334, mdk#4637):
+//! - **Known limits** (`max_event_bytes` / `cached_max_event_bytes`): exact
+//!   limits the deployment configures and the WebSocket message limit a relay
+//!   advertises in its NIP-11 document less the `["EVENT",…]` framing.
+//! - **Learned rejection bounds** (`learned_max_event_bytes` /
+//!   `cached_learned_max_event_bytes`): serialized event byte upper bounds
+//!   learned from prior runtime `TooLarge` refusals. These only tighten
+//!   admission and never relax unknown-limit safeguards such as
+//!   `COMMIT_SIZE_FLOOR_BYTES`.
+//! - **Content limits** (`max_content_bytes` / `cached_max_content_bytes`):
+//!   NIP-11 `limitation.max_content_length`, compared separately against
+//!   `event.content.chars().count()`.
 //!
 //! Uncached NIP-11 fetches are only triggered at publish time for events over
-//! 64 KiB so ordinary small traffic never blocks on a document fetch. Smaller
-//! `max_content_length` caps are enforced whenever a relay's NIP-11 document
-//! is already cached (such as after the warm-up fetched ahead of invites and
-//! creates, mdk#3499).
+//! 64 KiB so ordinary small traffic never blocks on a document fetch, and
+//! `max_event_bytes` / `learned_max_event_bytes` leave `<= 64 KiB` publishes
+//! governed by configured overrides alone so transient small-event refusals do
+//! not lock out retries. All synchronous `cached_*` callbacks on
+//! `RelayEventLimits` are strictly memory-only and perform zero network or
+//! SQLite I/O; persisted NIP-11 state is hydrated asynchronously by warming or
+//! `> 64 KiB` lookups.
 
 use std::collections::HashMap;
 
@@ -18,18 +28,42 @@ use nostr::prelude::RelayUrl;
 use transport_nostr::RelayEventLimits;
 
 use crate::RelayEventLimit;
-use crate::relay_caps::RelayCapsCache;
+use crate::relay_caps::{EVENT_MESSAGE_FRAMING_BYTES, RelayCapsCache};
 
-/// `["EVENT",` and `]` around the event in a client's publish message.
-const EVENT_MESSAGE_FRAMING_BYTES: usize = 10;
 /// strfry's default `events.maxEventSize`. Uncached publish-time NIP-11
-/// lookups are skipped up to this threshold so small traffic does not block on
-/// HTTP fetches; already-cached `max_content_length` caps still apply.
-const ADVERTISED_LIMIT_CHECK_ABOVE_BYTES: usize = 64 * 1024;
+/// lookups and runtime-learned `TooLarge` send refusals are skipped up to this
+/// threshold so small traffic does not block on HTTP fetches or get locked out
+/// by transient small-event refusals; already-cached `max_content_length` caps
+/// still apply.
+const ADVERTISED_LIMIT_CHECK_ABOVE_BYTES: usize = transport_nostr::LEARNED_EVENT_SIZE_FLOOR_BYTES;
 // A commit over the floor at a relay of unknown limit is refused, so every
 // such commit must have had its relay's advertised limit looked up.
 const _: () =
     assert!(ADVERTISED_LIMIT_CHECK_ABOVE_BYTES <= transport_nostr::COMMIT_SIZE_FLOOR_BYTES);
+
+fn parse_relay_url(endpoint: &str) -> Option<RelayUrl> {
+    RelayUrl::parse(endpoint.trim()).ok()
+}
+
+/// Lookup the minimum configured deployment override for `endpoint`, matching
+/// any valid spelling of the same relay URL.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used by MarmotApp::cached_relay_info / cached_effective_limits for AccountRelayHealth once #4645 lands"
+    )
+)]
+pub(crate) fn configured_limit_for(limits: &[RelayEventLimit], endpoint: &str) -> Option<u64> {
+    let target = parse_relay_url(endpoint)?;
+    limits
+        .iter()
+        .filter_map(|limit| {
+            let parsed = parse_relay_url(&limit.relay)?;
+            (parsed == target).then_some(limit.max_event_bytes)
+        })
+        .min()
+}
 
 pub(crate) struct AppRelayEventLimits {
     configured: HashMap<RelayUrl, usize>,
@@ -45,7 +79,7 @@ impl AppRelayEventLimits {
     ) -> Self {
         let mut configured = HashMap::new();
         for limit in limits {
-            let Ok(relay) = RelayUrl::parse(limit.relay.trim()) else {
+            let Some(relay) = parse_relay_url(&limit.relay) else {
                 continue;
             };
             let bytes = usize::try_from(limit.max_event_bytes).unwrap_or(usize::MAX);
@@ -62,9 +96,7 @@ impl AppRelayEventLimits {
     }
 
     fn configured_limit(&self, endpoint: &TransportEndpoint) -> Option<usize> {
-        RelayUrl::parse(endpoint.as_str().trim())
-            .ok()
-            .and_then(|relay| self.configured.get(&relay).copied())
+        parse_relay_url(endpoint.as_str()).and_then(|relay| self.configured.get(&relay).copied())
     }
 }
 
@@ -135,6 +167,30 @@ impl RelayEventLimits for AppRelayEventLimits {
         );
     }
 
+    fn cached_learned_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+        self.caps
+            .cached_learned_max_event_bytes_with_policy(endpoint.as_str(), &self.relay_safety)
+    }
+
+    fn learned_max_event_bytes(
+        &self,
+        endpoint: &TransportEndpoint,
+        event_bytes: usize,
+    ) -> Option<usize> {
+        if event_bytes <= ADVERTISED_LIMIT_CHECK_ABOVE_BYTES {
+            return None;
+        }
+        self.cached_learned_max_event_bytes(endpoint)
+    }
+
+    fn note_max_event_bytes(&self, endpoint: &TransportEndpoint, max_event_bytes: usize) {
+        self.caps.note_max_event_bytes_with_policy(
+            endpoint.as_str(),
+            &self.relay_safety,
+            u64::try_from(max_event_bytes).unwrap_or(u64::MAX),
+        );
+    }
+
     fn cached_welcome_auth_required(&self, endpoint: &TransportEndpoint) -> bool {
         self.caps
             .cached_auth_required_with_policy(endpoint.as_str(), &self.relay_safety)
@@ -142,13 +198,14 @@ impl RelayEventLimits for AppRelayEventLimits {
 }
 
 /// The smallest of a configured event limit and the serialized event room an
-/// advertised `max_message_length` leaves. NIP-11 `max_content_length` is
-/// tracked separately via `max_content_bytes` and compared against
-/// `event.content.chars().count()` (NIP-11 defines `max_content_length` in
-/// Unicode characters, which equals UTF-8 byte length for ASCII ciphertexts).
+/// advertised `max_message_length` leaves. Runtime-learned `TooLarge` upper
+/// bounds are tracked separately via `cached_learned_max_event_bytes` so they
+/// only tighten admission and never relax unknown-limit safeguards. NIP-11
+/// `max_content_length` is tracked separately via `max_content_bytes` and
+/// compared against `event.content.chars().count()`.
 fn effective_limit(configured: Option<usize>, max_message_length: Option<usize>) -> Option<usize> {
-    let message_limit =
-        max_message_length.map(|length| length.saturating_sub(EVENT_MESSAGE_FRAMING_BYTES));
+    let framing = usize::try_from(EVENT_MESSAGE_FRAMING_BYTES).unwrap_or(usize::MAX);
+    let message_limit = max_message_length.map(|length| length.saturating_sub(framing));
     [configured, message_limit].into_iter().flatten().min()
 }
 

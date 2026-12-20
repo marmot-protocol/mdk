@@ -53,7 +53,10 @@ mod telemetry;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
-pub use known_limits::{COMMIT_SIZE_FLOOR_BYTES, KnownLimitPublishClient, RelayEventLimits};
+pub use known_limits::{
+    COMMIT_SIZE_FLOOR_BYTES, KnownLimitPublishClient, LEARNED_EVENT_SIZE_FLOOR_BYTES,
+    RelayEventLimits,
+};
 use known_limits::{
     CommitSizeVerdict, admit_commit, commit_size_verdict, event_json_bytes, held_everywhere,
     join_refusals, refuse_over_known_limits, refused_everywhere,
@@ -4184,8 +4187,20 @@ impl MarmotRelayPlaneAccountAdapter {
             .publish_event_with_client(publication, request.required_acks)
             .await
         {
-            Ok(outcome) => outcome,
+            Ok(outcome) => {
+                known_limits::observe_too_large_failures(
+                    self.event_limits.as_deref(),
+                    &outcome.failed,
+                    event_bytes,
+                );
+                outcome
+            }
             Err(error) => {
+                known_limits::observe_too_large_failures(
+                    self.event_limits.as_deref(),
+                    error.publish_endpoint_failures(),
+                    event_bytes,
+                );
                 let welcome_limits = matches!(
                     request.target,
                     cgka_traits::TransportPublishTarget::Inbox { .. }
@@ -4272,10 +4287,11 @@ impl MarmotRelayPlaneAccountAdapter {
         if let Some(gate) = &self.publish_gate {
             gate()?;
         }
+        let event_bytes = event_json_bytes(event);
         let (sendable, refused) = refuse_over_known_limits(
             self.event_limits.as_deref(),
             endpoints,
-            event_json_bytes(event),
+            event_bytes,
             event.content.chars().count(),
         )
         .await;
@@ -4287,10 +4303,22 @@ impl MarmotRelayPlaneAccountAdapter {
             .await
         {
             Ok(mut outcome) => {
+                known_limits::observe_too_large_failures(
+                    self.event_limits.as_deref(),
+                    &outcome.failed,
+                    event_bytes,
+                );
                 outcome.failed.extend(refused);
                 Ok(outcome)
             }
-            Err(error) => Err(join_refusals(error, endpoints, refused, None)),
+            Err(error) => {
+                known_limits::observe_too_large_failures(
+                    self.event_limits.as_deref(),
+                    error.publish_endpoint_failures(),
+                    event_bytes,
+                );
+                Err(join_refusals(error, endpoints, refused, None))
+            }
         }
     }
 

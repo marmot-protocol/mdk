@@ -1,0 +1,3 @@
+### Changed
+
+- Persist parsed NIP-11 relay capability documents for root-path public relay URLs (including `payment_required`, `restricted_writes`, `max_event_tags`, `created_at_lower_limit`, bounded `supported_nips`, sanitized `name`/`software`/`version`, and negative `Unavailable`/`Malformed` outcomes) and runtime-learned `TooLarge` / `pow:` bounds in `shared.sqlite3` (`relay_nip11_cache`), lazily hydrated on warming, capability inspection, and `> 64 KiB` lookups; apply learned `TooLarge` upper bounds to tighten `> 64 KiB` publish and preflight admission without weakening unknown-limit safeguards, and add bounded proactive NIP-11 warming (`#4637`).

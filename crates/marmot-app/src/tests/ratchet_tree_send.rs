@@ -2925,6 +2925,184 @@ mod sibling_v4_send {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn learned_too_large_triggers_external_sibling_welcome_and_blocks_doomed_inline_fallback()
+    {
+        let blossom = SendBlossomServer::start();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+        let phone_dir = tempfile::tempdir().unwrap();
+        let laptop_dir = tempfile::tempdir().unwrap();
+
+        let home_p = AccountHome::open(phone_dir.path());
+        let alice_id = home_p.create_account("alice").unwrap().account_id_hex;
+        let secret = home_p
+            .load_signing_keys("alice")
+            .unwrap()
+            .secret_key()
+            .to_secret_hex();
+        AccountHome::open(laptop_dir.path())
+            .import_account("alice", &secret)
+            .unwrap();
+
+        // Advertise/configure a generous 512 KiB relay limit and 512 KiB inline threshold so
+        // only the runtime-learned 90 KiB TooLarge bound forces external delivery.
+        let deployment = MarmotDeployment {
+            new_group_media_endpoints: vec![blossom.base_url.clone()],
+            relay_event_limits: vec![crate::RelayEventLimit {
+                relay: RELAY.to_owned(),
+                max_event_bytes: 512 * 1024,
+            }],
+            ..MarmotDeployment::white_noise()
+        };
+
+        let phone_app = sibling_app(&phone_dir, &relay, deployment.clone(), None)
+            .with_ratchet_tree_inline_threshold_for_test(512 * 1024);
+        let laptop_app = sibling_app(&laptop_dir, &relay, deployment.clone(), Some(&fetcher))
+            .with_ratchet_tree_inline_threshold_for_test(512 * 1024);
+        for app in [&phone_app, &laptop_app] {
+            remember_test_member_inbox(app, &alice_id, RELAY);
+        }
+        let mut phone = crate::client::boxed(|| phone_app.client("alice"))
+            .await
+            .unwrap();
+        published_key_package(&mut phone, &relay).await;
+        let mut laptop = crate::client::boxed(|| laptop_app.client("alice"))
+            .await
+            .unwrap();
+        let laptop_kp = published_key_package(&mut laptop, &relay).await;
+        let link = ConfirmedDeviceLink {
+            key_package_event_id_hex: hex::encode(
+                laptop_kp.source.as_ref().unwrap().event_id.as_slice(),
+            ),
+            key_package_ref_hex: marmot_session::key_package_metadata(&laptop_kp)
+                .unwrap()
+                .key_package_ref_hex,
+            device_group_id: GroupId::new(vec![0x5c; 16]),
+            welcome_sender_key: crate::tests::link_sender_key(&phone, &laptop_kp),
+        };
+
+        laptop
+            .dev_record_confirmed_device_link(link.clone())
+            .unwrap();
+        let _dg = crate::client::boxed(|| phone.dev_create_device_group(link))
+            .await
+            .unwrap();
+        deliver_all(&mut laptop, &relay).await;
+        let _ = crate::client::boxed(|| laptop.sync()).await;
+
+        // Create a large existing chat (~120 KiB inline sibling Welcome: > 90 KiB, < 512 KiB).
+        let existing_large_chat = setup_large_capable_group(&mut laptop, &fetcher, 110).await;
+
+        // Persist a learned 90 KiB TooLarge bound on the device-group relay, then reopen
+        // `laptop_app` cold so its in-memory RelayCapsCache starts empty and must hydrate
+        // the persisted bound from `shared.sqlite3` before sibling Welcome planning.
+        laptop_app
+            .inner
+            .relay_caps
+            .note_max_event_bytes_with_policy(
+                RELAY,
+                &laptop_app.inner.config.relay_safety_policy(),
+                90 * 1024,
+            );
+        drop(laptop);
+        drop(laptop_app);
+
+        let laptop_app = sibling_app(&laptop_dir, &relay, deployment, Some(&fetcher))
+            .with_ratchet_tree_inline_threshold_for_test(512 * 1024);
+        remember_test_member_inbox(&laptop_app, &alice_id, RELAY);
+        let mut laptop = crate::client::boxed(|| laptop_app.client("alice"))
+            .await
+            .unwrap();
+
+        use cgka_traits::TransportAdapter as _;
+        let relay_ep = cgka_traits::TransportEndpoint(RELAY.to_owned());
+        let cold_limits = laptop.adapter.event_size_limits();
+        assert_eq!(cold_limits.max_event_bytes(&relay_ep), Some(512 * 1024));
+        assert_eq!(
+            cold_limits.learned_max_event_bytes(&relay_ep),
+            None,
+            "reopened laptop_app must start with a cold in-memory RelayCapsCache"
+        );
+
+        // First fail Blossom uploads: `add_sibling_to_chat` must warm/hydrate the persisted
+        // 90 KiB bound before planning, select external mode (PUT attempted), and refuse
+        // doomed inline fallback so the private KeyPackage is returned to stock instead of burned.
+        let puts_before_fail = blossom.put_count();
+        blossom.set_fail_uploads(true);
+        exchange_stock(&mut phone, &mut laptop, &relay).await;
+        deliver_all(&mut phone, &relay).await;
+        let _ = crate::client::boxed(|| phone.sync()).await;
+        assert_eq!(
+            cold_limits.learned_max_event_bytes(&relay_ep),
+            Some(90 * 1024),
+            "sibling Welcome planning must hydrate persisted learned bounds from shared.sqlite3"
+        );
+        assert_eq!(
+            cold_limits.planning_event_bytes(&relay_ep, transport_nostr::COMMIT_SIZE_FLOOR_BYTES),
+            90 * 1024
+        );
+        assert_eq!(
+            cold_limits.effective_max_event_bytes(&relay_ep),
+            Some(90 * 1024)
+        );
+        assert!(
+            blossom.put_count() > puts_before_fail,
+            "learned 90 KiB bound on 512 KiB-advertised relay must select external Blossom delivery"
+        );
+        assert_eq!(
+            blossom.blob_count(),
+            0,
+            "failed Blossom upload must not store any blob"
+        );
+        assert!(
+            phone.state_group_record(&existing_large_chat).is_none(),
+            "doomed inline fallback must not publish when Blossom upload fails under learned 90 KiB bound"
+        );
+        let candidate = laptop_app
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .received_private_key_packages()
+            .unwrap()
+            .into_iter()
+            .find(|p| {
+                marmot_session::private_key_package_metadata(&AppClient::received_private_key_package(
+                    p,
+                ))
+                .ok()
+                .is_some_and(|meta| meta.ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID)
+            })
+            .expect(
+                "ciphersuite-compatible private sibling KeyPackage stock must be preserved when external upload fails without inline fallback",
+            );
+        let sibling_slot =
+            cgka_traits::app_components::parse_canonical_slot_id(&candidate.issuer_slot_hex)
+                .unwrap();
+
+        // Re-enable Blossom uploads and retry the sibling Add directly: external
+        // SiblingWelcomeV4 uploads the tree blob and phone joins cleanly.
+        blossom.set_fail_uploads(false);
+        crate::client::boxed(|| {
+            laptop.add_sibling_to_chat(&existing_large_chat, &sibling_slot, candidate)
+        })
+        .await
+        .expect("external sibling Add must succeed once Blossom uploads recover");
+        let _ = crate::client::boxed(|| laptop.send_owed_sibling_welcomes(&[])).await;
+        deliver_all(&mut phone, &relay).await;
+        let _ = crate::client::boxed(|| phone.sync()).await;
+        let _ = crate::client::boxed(|| phone.run_due_maintenance()).await;
+        let _ = phone.drive_ratchet_tree_fetches_for_test().await;
+        assert!(
+            blossom.blob_count() > 0,
+            "recovered external sibling Add must upload ratchet_tree blob to Blossom"
+        );
+        assert!(
+            phone.state_group_record(&existing_large_chat).is_some(),
+            "phone must join existing large chat via external SiblingWelcomeV4 once Blossom succeeds"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pr5_app_external_founding_claims_sibling_stock_before_commit_and_survives_crash() {
         let Siblings {
             blossom,

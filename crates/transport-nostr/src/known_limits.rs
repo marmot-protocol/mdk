@@ -17,8 +17,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cgka_traits::{
     EventSizeClass, EventSizeLimits, MemberId, MessageId, TransportAdapterError, TransportEndpoint,
-    TransportEndpointFailure, TransportEndpointFailureKind, TransportPublishFailure,
-    TransportPublishTarget,
+    TransportEndpointFailure, TransportEndpointFailureKind, TransportEndpointRejectionCategory,
+    TransportPublishFailure, TransportPublishTarget,
 };
 use transport_nostr_adapter::{
     NostrEventPublishRequest, NostrNotificationLoss, NostrNotificationLossError, NostrPublishBatch,
@@ -71,12 +71,47 @@ pub trait RelayEventLimits: Send + Sync {
     /// relay's `pow:` refusal.
     fn note_min_pow_difficulty(&self, _endpoint: &TransportEndpoint, _difficulty: u8) {}
 
+    /// Cached runtime-learned serialized event byte upper bound from a prior
+    /// `TooLarge` refusal, read without I/O; `None` when none is fresh.
+    ///
+    /// Unlike [`Self::max_event_bytes`], a learned bound only proves that a
+    /// larger event was rejected — never that smaller events fit — so callers
+    /// apply it only to tighten admission and never to relax unknown-limit
+    /// safeguards such as [`COMMIT_SIZE_FLOOR_BYTES`].
+    fn cached_learned_max_event_bytes(&self, _endpoint: &TransportEndpoint) -> Option<usize> {
+        None
+    }
+
+    /// Runtime-learned serialized event byte upper bound applicable to an
+    /// event of `event_bytes`, read without I/O. Defaults to
+    /// [`Self::cached_learned_max_event_bytes`]; implementations may skip
+    /// learned bounds for small events so transient refusals do not lock out
+    /// small retryable publishes.
+    fn learned_max_event_bytes(
+        &self,
+        endpoint: &TransportEndpoint,
+        _event_bytes: usize,
+    ) -> Option<usize> {
+        self.cached_learned_max_event_bytes(endpoint)
+    }
+
+    /// Remember a serialized event byte upper bound learned from a relay's
+    /// runtime `TooLarge` refusal (strictly smaller than the rejected event).
+    fn note_max_event_bytes(&self, _endpoint: &TransportEndpoint, _max_event_bytes: usize) {}
+
     /// Whether `endpoint`'s cached NIP-11 document advertises `auth_required`,
     /// which rejects unauthenticated Welcome publishes. Read without I/O.
     fn cached_welcome_auth_required(&self, _endpoint: &TransportEndpoint) -> bool {
         false
     }
 }
+
+/// Floor for runtime-learned `TooLarge` admission bounds (`64 KiB`, strfry's
+/// default `events.maxEventSize`). Both publish admission and cached preflight
+/// admission keep `<= 64 KiB` events governed by configured / advertised limits
+/// so a transient small-event `TooLarge` refusal cannot retire small direct or
+/// queued invites unsent or lock out retries.
+pub const LEARNED_EVENT_SIZE_FLOOR_BYTES: usize = 64 * 1024;
 
 /// An account adapter's cached limits, judged on the endpoints its publish
 /// reaches (mdk#3499).
@@ -88,6 +123,19 @@ pub(crate) struct CachedEventLimits {
 impl EventSizeLimits for CachedEventLimits {
     fn max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
         self.limits.as_deref()?.cached_max_event_bytes(endpoint)
+    }
+
+    fn learned_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+        // Floor learned rejection bounds at `LEARNED_EVENT_SIZE_FLOOR_BYTES`
+        // so cached preflight (including queued-invite checks) matches publish
+        // admission's small-event exemption. Kept separate from
+        // `max_event_bytes` so > 128 KiB learned bounds still reject oversized
+        // Welcomes and Commits preflight without lifting unknown-relay floor
+        // checks that read `max_event_bytes`.
+        self.limits
+            .as_deref()?
+            .cached_learned_max_event_bytes(endpoint)
+            .map(|bound| bound.max(LEARNED_EVENT_SIZE_FLOOR_BYTES))
     }
 
     fn max_content_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
@@ -145,13 +193,15 @@ pub(crate) async fn refuse_over_known_limits(
     let known = futures::future::join_all(endpoints.iter().map(|endpoint| async move {
         let event_limit = limits.max_event_bytes(endpoint, event_bytes).await;
         let content_limit = limits.max_content_bytes(endpoint, content_bytes).await;
-        (event_limit, content_limit)
+        let learned_limit = limits.learned_max_event_bytes(endpoint, event_bytes);
+        (event_limit, content_limit, learned_limit)
     }))
     .await;
     let mut sendable = Vec::with_capacity(endpoints.len());
     let mut refused = Vec::new();
-    for (endpoint, (event_limit, content_limit)) in endpoints.iter().zip(known) {
+    for (endpoint, (event_limit, content_limit, learned_limit)) in endpoints.iter().zip(known) {
         if event_limit.is_some_and(|limit| event_bytes > limit)
+            || learned_limit.is_some_and(|limit| event_bytes > limit)
             || content_limit.is_some_and(|limit| content_bytes > limit)
         {
             refused.push(TransportEndpointFailure::over_known_limit(
@@ -254,7 +304,10 @@ pub(crate) async fn commit_size_verdict(
 ) -> CommitSizeVerdict {
     let event_limit = limits.max_event_bytes(endpoint, event_bytes).await;
     let content_limit = limits.max_content_bytes(endpoint, content_bytes).await;
-    if content_limit.is_some_and(|limit| content_bytes > limit) {
+    let learned_limit = limits.learned_max_event_bytes(endpoint, event_bytes);
+    if content_limit.is_some_and(|limit| content_bytes > limit)
+        || learned_limit.is_some_and(|limit| event_bytes > limit)
+    {
         return CommitSizeVerdict::Refuse;
     }
     match event_limit {
@@ -348,6 +401,41 @@ pub(crate) fn join_refusals(
     }
 }
 
+/// Record runtime-learned serialized event byte upper bounds for every relay
+/// that rejected an actually-sent event as `TooLarge` (`pre_send == false`).
+pub(crate) fn observe_too_large_failures(
+    limits: Option<&dyn RelayEventLimits>,
+    failures: &[TransportEndpointFailure],
+    event_bytes: usize,
+) {
+    let Some(limits) = limits else {
+        return;
+    };
+    let Some(upper_bound) = event_bytes.checked_sub(1).filter(|&bytes| bytes > 0) else {
+        return;
+    };
+    for failure in failures {
+        if !failure.pre_send
+            && failure.rejection_category == Some(TransportEndpointRejectionCategory::TooLarge)
+        {
+            limits.note_max_event_bytes(&failure.endpoint, upper_bound);
+        }
+    }
+}
+
+/// Record runtime-learned `TooLarge` upper bounds from a publish result.
+pub(crate) fn observe_too_large_result(
+    limits: Option<&dyn RelayEventLimits>,
+    result: &Result<NostrPublishOutcome, TransportAdapterError>,
+    event_bytes: usize,
+) {
+    let failures = match result {
+        Ok(outcome) => outcome.failed.as_slice(),
+        Err(error) => error.publish_endpoint_failures(),
+    };
+    observe_too_large_failures(limits, failures, event_bytes);
+}
+
 /// An account publish client that sends no event to a relay over its known
 /// limit (mdk#2334). A refused relay joins the publish's result as a relay
 /// that refused the event, and counts against its required acknowledgements
@@ -362,7 +450,10 @@ pub struct KnownLimitPublishClient {
 /// One request of a batch: refused everywhere, or sent with these refusals.
 enum BatchSlot {
     Refused(TransportAdapterError),
-    Sent(Vec<TransportEndpointFailure>),
+    Sent {
+        refused: Vec<TransportEndpointFailure>,
+        event_bytes: usize,
+    },
 }
 
 impl KnownLimitPublishClient {
@@ -374,14 +465,16 @@ impl KnownLimitPublishClient {
         &self,
         endpoints: &[TransportEndpoint],
         event: &NostrTransportEvent,
-    ) -> (Vec<TransportEndpoint>, Vec<TransportEndpointFailure>) {
-        refuse_over_known_limits(
+    ) -> (usize, Vec<TransportEndpoint>, Vec<TransportEndpointFailure>) {
+        let event_bytes = event_json_bytes(event);
+        let (sendable, refused) = refuse_over_known_limits(
             Some(self.limits.as_ref()),
             endpoints,
-            event_json_bytes(event),
+            event_bytes,
             event.content.chars().count(),
         )
-        .await
+        .await;
+        (event_bytes, sendable, refused)
     }
 
     /// Send one event with `send` to the endpoints it may fit, and join the
@@ -396,14 +489,18 @@ impl KnownLimitPublishClient {
         F: FnOnce(Vec<TransportEndpoint>) -> Fut,
         Fut: Future<Output = Result<NostrPublishOutcome, TransportAdapterError>>,
     {
-        let (sendable, refused) = self.split(endpoints, event).await;
+        let (event_bytes, sendable, refused) = self.split(endpoints, event).await;
         if refused.is_empty() {
-            return send(sendable).await;
+            let result = send(sendable).await;
+            observe_too_large_result(Some(self.limits.as_ref()), &result, event_bytes);
+            return result;
         }
         if sendable.is_empty() {
             return Err(refused_everywhere(endpoints, refused, event));
         }
-        join_outcome(send(sendable).await, endpoints, refused)
+        let result = send(sendable).await;
+        observe_too_large_result(Some(self.limits.as_ref()), &result, event_bytes);
+        join_outcome(result, endpoints, refused)
     }
 
     /// Send a batch with `send`, each request to the endpoints its event may
@@ -426,7 +523,7 @@ impl KnownLimitPublishClient {
         .await;
         let mut slots = Vec::with_capacity(requests.len());
         let mut sent = Vec::with_capacity(requests.len());
-        for (request, (sendable, refused)) in requests.iter().zip(splits) {
+        for (request, (event_bytes, sendable, refused)) in requests.iter().zip(splits) {
             if sendable.is_empty() && !refused.is_empty() {
                 slots.push(BatchSlot::Refused(refused_everywhere(
                     &request.endpoints,
@@ -435,7 +532,10 @@ impl KnownLimitPublishClient {
                 )));
                 continue;
             }
-            slots.push(BatchSlot::Sent(refused));
+            slots.push(BatchSlot::Sent {
+                refused,
+                event_bytes,
+            });
             sent.push(NostrEventPublishRequest {
                 endpoints: sendable,
                 event: request.event.clone(),
@@ -459,12 +559,16 @@ impl KnownLimitPublishClient {
         for (request, slot) in requests.iter().zip(slots) {
             let (outcome, duration) = match slot {
                 BatchSlot::Refused(error) => (Err(error), Duration::ZERO),
-                BatchSlot::Sent(refused) => {
+                BatchSlot::Sent {
+                    refused,
+                    event_bytes,
+                } => {
                     let outcome = outcomes.next().unwrap_or_else(|| {
                         Err(TransportAdapterError::Publish(
                             "publish batch returned no outcome".to_owned(),
                         ))
                     });
+                    observe_too_large_result(Some(self.limits.as_ref()), &outcome, event_bytes);
                     let duration = durations.next().unwrap_or_default();
                     if refused.is_empty() {
                         (outcome, duration)
