@@ -847,6 +847,7 @@ async fn upload_v1(
         MediaOperationPolicy {
             version: EncryptedMediaVersion::V1,
             default_endpoints: endpoints,
+            mirror_trusted_endpoints: &[],
             allowed_locator_kinds: allowed,
             allow_loopback_http: true,
         },
@@ -868,6 +869,7 @@ async fn upload_v2(
         MediaOperationPolicy {
             version: EncryptedMediaVersion::V2,
             default_endpoints: endpoints,
+            mirror_trusted_endpoints: &[],
             allowed_locator_kinds: allowed,
             allow_loopback_http: true,
         },
@@ -2055,6 +2057,1033 @@ fn encrypted_media_fetch_candidates_with_policy_enforces_trusted_servers_only_an
             sender_url,
         ]
     );
+}
+
+#[test]
+fn resolve_default_upload_plan_preserves_group_order_prefers_shared_mirrors_and_validates_v2_bases()
+{
+    let ep = |kind: &str, url: &str| crate::AppBlobEndpoint {
+        locator_kind: kind.to_owned(),
+        base_url: url.to_owned(),
+    };
+    let max_len = cgka_traits::app_components::ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN;
+    let prefix = "https://boundary.example/";
+    // Base URL whose extensionless `/<64-char-hash>` is EXACTLY `max_len` (2,048 bytes),
+    // while `/<64-char-hash>.bin` would be 2,052 bytes: accepted for upload, rejected for
+    // receiver `.bin` auto-fetch usability.
+    let exact_boundary_path = format!("{prefix}{}", "a".repeat(max_len - prefix.len() - 1 - 64));
+    assert_eq!(exact_boundary_path.len() + 1 + 64, max_len);
+    // Base URL whose `/<64-char-hash>.bin` is EXACTLY `max_len` (2,048 bytes): accepted
+    // for both upload and receiver `.bin` auto-fetch.
+    let exact_bin_boundary_path = format!(
+        "{prefix}{}",
+        "c".repeat(max_len - prefix.len() - 1 - 64 - 4)
+    );
+    assert_eq!(exact_bin_boundary_path.len() + 1 + 64 + 4, max_len);
+    // One byte longer makes `/<64-char-hash>` 2,049 bytes: rejected for media upload.
+    let over_boundary_path = format!("{exact_boundary_path}b");
+    assert_eq!(over_boundary_path.len() + 1 + 64, max_len + 1);
+    // Base URL of ~2,000 bytes: `/<64-char-hash>` is 2,065 bytes (> 2,048 media limit,
+    // <= 2,176 ratchet-tree limit): rejected for media, accepted for ratchet-tree uploads.
+    let ratchet_tree_long_base = format!("{prefix}{}", "r".repeat(2000 - prefix.len()));
+    assert_eq!(ratchet_tree_long_base.len(), 2000);
+    assert!(ratchet_tree_long_base.len() + 1 + 64 > max_len);
+    assert!(
+        ratchet_tree_long_base.len() + 1 + 64 <= cgka_traits::RATCHET_TREE_MAX_LOCATOR_VALUE_LEN
+    );
+
+    // 1. Deployment endpoints with query, fragment, credentials, private/HTTPS-loopback IPs,
+    //    or overlong paths are rejected BEFORE `blossom_endpoint` strips query/fragment.
+    let trusted = vec![
+        ep(
+            BLOSSOM_LOCATOR_KIND_V1,
+            "https://media.example/store?tenant=blue",
+        ),
+        ep(BLOSSOM_LOCATOR_KIND_V1, "https://media.example/store#frag"),
+        ep(BLOSSOM_LOCATOR_KIND_V1, "https://user:pass@media.example"),
+        ep(BLOSSOM_LOCATOR_KIND_V1, "https://192.168.1.1"),
+        ep(BLOSSOM_LOCATOR_KIND_V1, "https://127.0.0.1"),
+        ep(BLOSSOM_LOCATOR_KIND_V1, &over_boundary_path),
+        ep(BLOSSOM_LOCATOR_KIND_V1, &exact_boundary_path),
+        ep(BLOSSOM_LOCATOR_KIND_V1, "https://blossom.divine.video"),
+        ep(BLOSSOM_LOCATOR_KIND_V1, "https://blossom.ditto.pub/"),
+        ep(BLOSSOM_LOCATOR_KIND_V1, "http://127.0.0.1:8080"),
+        ep("ipfs-v1", "https://ignored-non-blossom.example"),
+    ];
+    // Partial overlap: deployment lists [exact_boundary (2048 extless / 2052 .bin), divine, ditto],
+    // group signs [Media, media, ditto, exact_boundary].
+    // `exact_boundary_path` is excluded from `mirror_trusted` because receivers cannot `.bin`-fetch it.
+    let group = vec![
+        ep(BLOSSOM_LOCATOR_KIND_V1, "https://group.example/Media"),
+        ep(BLOSSOM_LOCATOR_KIND_V1, "https://group.example/Media/"),
+        ep(BLOSSOM_LOCATOR_KIND_V1, "https://group.example/media"),
+        ep(BLOSSOM_LOCATOR_KIND_V1, "https://BLOSSOM.DITTO.PUB:443"),
+        ep(BLOSSOM_LOCATOR_KIND_V1, &exact_boundary_path),
+        ep(BLOSSOM_LOCATOR_KIND_V1, &over_boundary_path),
+        ep(BLOSSOM_LOCATOR_KIND_V1, "http://127.0.0.1:9090"),
+        ep("ipfs-v1", "https://ipfs.example"),
+    ];
+
+    // Production mode (allow_loopback_http = false):
+    // - `primary`: preserves exact group policy order (`Media`, `media`, `ditto`,
+    //   `exact_boundary_path`), followed by remaining deployment fallback (`divine`).
+    // - `mirror_trusted`: prefers shared deployment server (`ditto`) FIRST, then
+    //   remaining deployment server (`divine`); invalid entries dropped.
+    let prod = resolve_default_upload_plan(&trusted, &group, false);
+    assert_eq!(
+        prod.primary
+            .iter()
+            .map(|e| e.base_url.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "https://group.example/Media",
+            "https://group.example/media",
+            "https://BLOSSOM.DITTO.PUB:443",
+            exact_boundary_path.as_str(),
+            "https://blossom.divine.video",
+        ]
+    );
+    assert_eq!(
+        prod.mirror_trusted
+            .iter()
+            .map(|e| e.base_url.as_str())
+            .collect::<Vec<_>>(),
+        vec!["https://blossom.ditto.pub/", "https://blossom.divine.video"]
+    );
+
+    // Partial overlap `[b1, a2]` with deployment `[a1, a2]`:
+    // primary preserves `[b1, a2, a1]` (so B receivers still auto-fetch from `b1`),
+    // while `mirror_trusted` puts shared `a2` ahead of `a1`.
+    let a_b = vec![
+        ep(BLOSSOM_LOCATOR_KIND_V1, "https://a.example"),
+        ep(BLOSSOM_LOCATOR_KIND_V1, "https://b.example"),
+    ];
+    let partial_overlap = vec![
+        ep(BLOSSOM_LOCATOR_KIND_V1, "https://custom-b1.example"),
+        ep(BLOSSOM_LOCATOR_KIND_V1, "https://b.example/"),
+    ];
+    let overlap_plan = resolve_default_upload_plan(&a_b, &partial_overlap, false);
+    assert_eq!(
+        overlap_plan
+            .primary
+            .iter()
+            .map(|e| e.base_url.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "https://custom-b1.example",
+            "https://b.example/",
+            "https://a.example",
+        ]
+    );
+    assert_eq!(
+        overlap_plan
+            .mirror_trusted
+            .iter()
+            .map(|e| e.base_url.as_str())
+            .collect::<Vec<_>>(),
+        vec!["https://b.example", "https://a.example"]
+    );
+
+    // Narrow intersection case: deployment lists [A, B] and group signs [B] ->
+    // primary tries B first (already trusted -> zero double-upload), with A only as fallback.
+    let only_b = vec![ep(BLOSSOM_LOCATOR_KIND_V1, "https://b.example/")];
+    let shared_b = resolve_default_upload_plan(&a_b, &only_b, false);
+    assert_eq!(
+        shared_b
+            .primary
+            .iter()
+            .map(|e| e.base_url.as_str())
+            .collect::<Vec<_>>(),
+        vec!["https://b.example/", "https://a.example"]
+    );
+
+    // Disjoint deployments: group endpoints come FIRST (preserving admin choice and
+    // cross-deployment auto-fetch), deployment endpoints follow as outage fallback and
+    // as best-effort mirror targets.
+    let disjoint_group = vec![
+        ep(BLOSSOM_LOCATOR_KIND_V1, "https://custom.example"),
+        ep(BLOSSOM_LOCATOR_KIND_V1, "https://backup.example"),
+    ];
+    let disjoint = resolve_default_upload_plan(&a_b, &disjoint_group, false);
+    assert_eq!(
+        disjoint
+            .primary
+            .iter()
+            .map(|e| e.base_url.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "https://custom.example",
+            "https://backup.example",
+            "https://a.example",
+            "https://b.example",
+        ]
+    );
+    assert_eq!(
+        disjoint
+            .mirror_trusted
+            .iter()
+            .map(|e| e.base_url.as_str())
+            .collect::<Vec<_>>(),
+        vec!["https://a.example", "https://b.example"]
+    );
+
+    // Dev/test loopback mode (allow_loopback_http = true): cleartext HTTP loopback is
+    // admitted, while private IPs, HTTPS loopback, queries, and fragments stay rejected.
+    let dev = resolve_default_upload_plan(&trusted, &group, true);
+    assert_eq!(
+        dev.mirror_trusted
+            .iter()
+            .map(|e| e.base_url.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "https://blossom.ditto.pub/",
+            "https://blossom.divine.video",
+            "http://127.0.0.1:8080",
+        ]
+    );
+    assert!(
+        dev.primary
+            .iter()
+            .any(|e| e.base_url == "http://127.0.0.1:9090")
+    );
+    assert!(
+        !dev.primary
+            .iter()
+            .any(|e| e.base_url.contains("?tenant=blue") || e.base_url.contains("#frag"))
+    );
+
+    // Neutral deployment (empty trusted endpoints): group endpoints only, no mirror targets.
+    let neutral = resolve_default_upload_plan(&[], &disjoint_group, false);
+    assert_eq!(
+        neutral
+            .primary
+            .iter()
+            .map(|e| e.base_url.as_str())
+            .collect::<Vec<_>>(),
+        vec!["https://custom.example", "https://backup.example"]
+    );
+    assert!(neutral.mirror_trusted.is_empty());
+
+    // Mirror candidate selection: winning on a trusted server (even with different
+    // host case/port/slash) returns empty; winning on a non-trusted server skips
+    // already-tried failed trusted servers.
+    let mirror_list = vec![
+        "https://a.example".to_owned(),
+        "https://b.example/".to_owned(),
+    ];
+    let tried_none = std::collections::HashSet::new();
+    assert!(
+        mirror_candidates_for_winning_server(
+            "https://B.EXAMPLE:443",
+            &tried_none,
+            &mirror_list,
+            false
+        )
+        .is_empty()
+    );
+    let mut tried_b = std::collections::HashSet::new();
+    tried_b.insert(
+        blossom::canonical_deployment_blossom_upload_url("https://b.example/", false).unwrap(),
+    );
+    assert_eq!(
+        mirror_candidates_for_winning_server(
+            "https://custom.example",
+            &tried_b,
+            &mirror_list,
+            false
+        ),
+        vec!["https://a.example".to_owned()]
+    );
+
+    // Ratchet-tree endpoint eligibility preserves the 2,176-byte tree locator bound
+    // while media upload eligibility keeps the 2,048-byte media bound.
+    assert!(!blossom_upload_endpoint_allowed(
+        &ratchet_tree_long_base,
+        false
+    ));
+    assert!(ratchet_tree_upload_endpoint_allowed(
+        &ratchet_tree_long_base,
+        false
+    ));
+
+    // Receiver `.bin` fetch usability & normalization:
+    // - query/fragment bases are rejected
+    // - a base where `/<hash>` is 2,048 bytes (`.bin` = 2,052) is rejected for `.bin` fetch
+    // - a base where `/<hash>.bin` is exactly 2,048 bytes is accepted and normalized
+    // - a mixed list drops invalid entries and normalizes host case/default port/trailing slash
+    let invalid_deployment_config =
+        crate::MarmotAppConfig::default().with_deployment(crate::MarmotDeployment {
+            new_group_media_endpoints: vec![
+                "https://media.example/store?tenant=blue".to_owned(),
+                "https://media.example/store#frag".to_owned(),
+                exact_boundary_path.clone(),
+            ],
+            ..crate::MarmotDeployment::neutral()
+        });
+    assert!(
+        !crate::runtime::attachment_permission::deployment_has_usable_media_endpoint(
+            &invalid_deployment_config
+        )
+    );
+    let exact_bin_config =
+        crate::MarmotAppConfig::default().with_deployment(crate::MarmotDeployment {
+            new_group_media_endpoints: vec![exact_bin_boundary_path.clone()],
+            ..crate::MarmotDeployment::neutral()
+        });
+    assert!(
+        crate::runtime::attachment_permission::deployment_has_usable_media_endpoint(
+            &exact_bin_config
+        )
+    );
+    let normalized_fetch = usable_deployment_fetch_endpoints(
+        &[
+            "https://bad.example/store?tenant=blue".to_owned(),
+            exact_boundary_path,
+            "https://GOOD.EXAMPLE:443/".to_owned(),
+            "https://good.example".to_owned(),
+            exact_bin_boundary_path.clone(),
+        ],
+        false,
+    );
+    assert_eq!(
+        normalized_fetch
+            .iter()
+            .map(|e| e.base_url.as_str())
+            .collect::<Vec<_>>(),
+        vec!["https://good.example/", exact_bin_boundary_path.as_str()]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_encrypted_media_fails_over_when_descriptor_url_fails_outbound_validation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_descriptor_server(bad_kind: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server_url = url.clone();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&req[..header_end]).to_string();
+                let content_len: usize = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while req.len() < header_end + content_len {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let body = &req[header_end..header_end + content_len];
+                let hash = hex::encode(Sha256::digest(body));
+                let descriptor_url = match bad_kind {
+                    "fragment" => format!("{server_url}/{hash}#frag"),
+                    "overlong" => format!(
+                        "{server_url}/{}/{hash}",
+                        "a".repeat(
+                            cgka_traits::app_components::ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN
+                        )
+                    ),
+                    "dot_segment_overlong" => {
+                        format!("{server_url}/{}/{hash}", "a/../".repeat(500))
+                    }
+                    _ => format!("{server_url}/{hash}"),
+                };
+                let json = serde_json::json!({
+                    "url": descriptor_url,
+                    "sha256": hash,
+                    "size": body.len(),
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                    json.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        url
+    }
+
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    for bad_kind in ["fragment", "overlong", "dot_segment_overlong"] {
+        let bad_server = spawn_descriptor_server(bad_kind).await;
+        let good_server = spawn_descriptor_server("valid").await;
+        let endpoints = [
+            blossom_endpoint(bad_server.clone()),
+            blossom_endpoint(good_server.clone()),
+        ];
+
+        // V1 byte upload fails over past invalid same-host descriptor URL to server 2.
+        let v1 = upload_v1(&BlossomHttpTransport::new(true), &endpoints, None, &allowed)
+            .await
+            .expect("V1 byte upload must fail over on invalid descriptor URL");
+        assert!(
+            v1.attachments[0].reference.locators[0]
+                .value
+                .starts_with(&format!("{good_server}/")),
+            "V1 failover ({bad_kind}) must land on second server, got {}",
+            v1.attachments[0].reference.locators[0].value
+        );
+
+        // V2 byte upload also fails over past invalid same-host descriptor URL to server 2.
+        let v2 = upload_v2(media_upload_request(None), 42, &endpoints, &allowed)
+            .await
+            .expect("V2 byte upload must fail over on invalid descriptor URL");
+        assert!(
+            v2.attachments[0].reference.locators[0]
+                .value
+                .starts_with(&format!("{good_server}/")),
+            "V2 failover ({bad_kind}) must land on second server, got {}",
+            v2.attachments[0].reference.locators[0].value
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_encrypted_media_mirrors_exact_ciphertext_and_key_to_first_trusted_server() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_recording_blossom(
+        status: u16,
+    ) -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<(Vec<u8>, nostr::prelude::PublicKey)>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server_url = url.clone();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break 0;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                if header_end == 0 {
+                    continue;
+                }
+                let headers = String::from_utf8_lossy(&req[..header_end]).to_string();
+                let content_len: usize = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while req.len() < header_end + content_len {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let body = req[header_end..header_end + content_len].to_vec();
+                let hash = hex::encode(Sha256::digest(&body));
+                let author = blossom_upload_author(&headers, &server_url, &hash);
+                let _ = tx.send((body, author));
+                let resp_body = if status == 200 {
+                    serde_json::json!({
+                        "url": format!("{server_url}/{hash}"),
+                        "sha256": hash,
+                        "size": content_len,
+                    })
+                    .to_string()
+                } else {
+                    "unavailable".to_owned()
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        (url, rx)
+    }
+
+    let (group_url, mut group_rx) = spawn_recording_blossom(200).await;
+    let (failing_trusted_url, mut failing_trusted_rx) = spawn_recording_blossom(500).await;
+    let (healthy_trusted_url, mut healthy_trusted_rx) = spawn_recording_blossom(200).await;
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let plan = resolve_default_upload_plan(
+        &[
+            blossom_endpoint(failing_trusted_url.clone()),
+            blossom_endpoint(healthy_trusted_url.clone()),
+        ],
+        &[blossom_endpoint(group_url.clone())],
+        true,
+    );
+
+    let result = upload_encrypted_media(
+        media_upload_request(None),
+        42,
+        &media_secret(),
+        MediaOperationPolicy {
+            version: EncryptedMediaVersion::V2,
+            default_endpoints: &plan.primary,
+            mirror_trusted_endpoints: &plan.mirror_trusted,
+            allowed_locator_kinds: &allowed,
+            allow_loopback_http: true,
+        },
+        &BlossomHttpTransport::new(true),
+    )
+    .await
+    .expect("primary group upload + mirror failover must succeed");
+
+    // Primary locator stays on the group's endpoint.
+    assert!(
+        result.attachments[0].reference.locators[0]
+            .value
+            .starts_with(&format!("{group_url}/"))
+    );
+    // Primary, failed mirror #1, and succeeded mirror #2 all received the EXACT same
+    // ciphertext bytes and EXACT same ephemeral upload pubkey.
+    let primary_put = group_rx
+        .try_recv()
+        .expect("primary group upload must have completed before return");
+    let mirror_fail_put = failing_trusted_rx
+        .try_recv()
+        .expect("first mirror server must have been attempted before return");
+    let mirror_ok_put = healthy_trusted_rx
+        .try_recv()
+        .expect("second mirror server must have received mirrored blob before return");
+    assert_eq!(mirror_fail_put, primary_put);
+    assert_eq!(mirror_ok_put, primary_put);
+    assert_eq!(
+        hex::encode(Sha256::digest(&primary_put.0)),
+        result.attachments[0].reference.ciphertext_sha256
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_mirror_server_is_bounded_and_skipped_for_remaining_attachments_in_batch() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_ok_blossom() -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server_url = url.clone();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break 0;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                if header_end == 0 {
+                    continue;
+                }
+                let headers = String::from_utf8_lossy(&req[..header_end]).to_string();
+                let content_len: usize = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while req.len() < header_end + content_len {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let body = req[header_end..header_end + content_len].to_vec();
+                let hash = hex::encode(Sha256::digest(&body));
+                let _ = tx.send(body);
+                let resp_body = serde_json::json!({
+                    "url": format!("{server_url}/{hash}"),
+                    "sha256": hash,
+                    "size": content_len,
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        (url, rx, task)
+    }
+
+    async fn spawn_stalled_mirror() -> (
+        String,
+        Arc<AtomicUsize>,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = Arc::clone(&hits);
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut seen_tx = Some(seen_tx);
+            let mut held_streams = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_task.fetch_add(1, Ordering::SeqCst);
+                let _ = read_headers(&mut tokio::io::BufReader::new(&mut stream)).await;
+                if let Some(tx) = seen_tx.take() {
+                    let _ = tx.send(());
+                }
+                held_streams.push(stream);
+            }
+        });
+        (url, hits, seen_rx, task)
+    }
+
+    let (group_url, mut group_rx, group_task) = spawn_ok_blossom().await;
+    let (stalled_url, stalled_hits, stalled_seen, stalled_task) = spawn_stalled_mirror().await;
+    let (healthy_url, mut healthy_rx, healthy_task) = spawn_ok_blossom().await;
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let plan = resolve_default_upload_plan(
+        &[
+            blossom_endpoint(stalled_url.clone()),
+            blossom_endpoint(healthy_url.clone()),
+        ],
+        &[blossom_endpoint(group_url.clone())],
+        true,
+    );
+    let request = MediaUploadRequest {
+        message_tags: Vec::new(),
+        attachments: vec![
+            MediaUploadAttachmentRequest {
+                file_name: "one.txt".to_owned(),
+                media_type: "text/plain".to_owned(),
+                plaintext: b"first attachment".to_vec(),
+                dim: None,
+                thumbhash: None,
+            },
+            MediaUploadAttachmentRequest {
+                file_name: "two.txt".to_owned(),
+                media_type: "text/plain".to_owned(),
+                plaintext: b"second attachment".to_vec(),
+                dim: None,
+                thumbhash: None,
+            },
+        ],
+        caption: None,
+        send: false,
+        blossom_server: None,
+    };
+    let secret = media_secret();
+    let transport = BlossomHttpTransport::new(true);
+    let started = tokio::time::Instant::now();
+    let upload = upload_encrypted_media(
+        request,
+        42,
+        &secret,
+        MediaOperationPolicy {
+            version: EncryptedMediaVersion::V2,
+            default_endpoints: &plan.primary,
+            mirror_trusted_endpoints: &plan.mirror_trusted,
+            allowed_locator_kinds: &allowed,
+            allow_loopback_http: true,
+        },
+        &transport,
+    );
+    tokio::pin!(upload);
+
+    // Hold virtual time frozen while attachment #1 completes its primary PUT and
+    // connects to the stalled mirror server.
+    drive_with_manual_time(async {
+        tokio::select! {
+            biased;
+            result = &mut upload => panic!("upload finished before stalled mirror was hit: {result:?}"),
+            seen = stalled_seen => seen.expect("stalled mirror task exited before seeing request"),
+        }
+    })
+    .await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(stalled_hits.load(Ordering::SeqCst), 1);
+
+    // Advance virtual time just past the per-attempt mirror deadline (10 s + 1 s for a small
+    // blob, well below the 30 s batch budget).
+    tokio::time::advance(Duration::from_secs(12)).await;
+
+    // Attachment #1 fails over to healthy mirror #2, and attachment #2 skips the
+    // dead mirror completely so the rest of the batch finishes with zero further
+    // virtual-time stalls.
+    let result = drive_with_manual_time(upload)
+        .await
+        .expect("batch upload must succeed even when mirror #1 stalls");
+    let elapsed = started.elapsed();
+
+    group_task.abort();
+    stalled_task.abort();
+    healthy_task.abort();
+
+    assert_eq!(result.attachments.len(), 2);
+    assert!(
+        elapsed <= blossom::BEST_EFFORT_MIRROR_BATCH_BUDGET,
+        "batch mirror latency must stay within budget, got {elapsed:?}"
+    );
+    assert_eq!(
+        elapsed,
+        Duration::from_secs(12),
+        "attachment #2 must not stall again on dead mirror"
+    );
+    assert_eq!(
+        stalled_hits.load(Ordering::SeqCst),
+        1,
+        "stalled mirror server must be skipped for subsequent attachments in the same batch"
+    );
+    assert!(group_rx.try_recv().is_ok());
+    assert!(group_rx.try_recv().is_ok());
+    assert!(group_rx.try_recv().is_err());
+    assert!(healthy_rx.try_recv().is_ok());
+    assert!(healthy_rx.try_recv().is_ok());
+    assert!(healthy_rx.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_mirrors_hit_fair_share_deadline_and_exhaust_30s_batch_budget() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_ok_blossom() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server_url = url.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 8192];
+                let header_end = loop {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break 0;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                if header_end == 0 {
+                    continue;
+                }
+                let headers = String::from_utf8_lossy(&req[..header_end]).to_string();
+                let content_len: usize = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while req.len() < header_end + content_len {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let body = &req[header_end..header_end + content_len];
+                let hash = hex::encode(Sha256::digest(body));
+                let resp_body = serde_json::json!({
+                    "url": format!("{server_url}/{hash}"),
+                    "sha256": hash,
+                    "size": content_len,
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        (url, task)
+    }
+
+    async fn spawn_stalled_mirror() -> (
+        String,
+        Arc<AtomicUsize>,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = Arc::clone(&hits);
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut seen_tx = Some(seen_tx);
+            let mut held = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_task.fetch_add(1, Ordering::SeqCst);
+                let _ = read_headers(&mut tokio::io::BufReader::new(&mut stream)).await;
+                if let Some(tx) = seen_tx.take() {
+                    let _ = tx.send(());
+                }
+                held.push(stream);
+            }
+        });
+        (url, hits, seen_rx, task)
+    }
+
+    let (group_url, group_task) = spawn_ok_blossom().await;
+    let (stalled_1_url, stalled_1_hits, stalled_1_seen, stalled_1_task) =
+        spawn_stalled_mirror().await;
+    let (stalled_2_url, stalled_2_hits, stalled_2_seen, stalled_2_task) =
+        spawn_stalled_mirror().await;
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let plan = resolve_default_upload_plan(
+        &[
+            blossom_endpoint(stalled_1_url),
+            blossom_endpoint(stalled_2_url),
+        ],
+        &[blossom_endpoint(group_url.clone())],
+        true,
+    );
+    // 2 MiB plaintext (+ 16-byte AEAD tag): `best_effort_mirror_attempt_timeout` is
+    // 10s + 9s = 19s, so the 30s / 2 = 15s fair-share split is binding for mirror #1,
+    // and mirror #2 gets the remaining 15s (exhausting the full 30s batch budget).
+    let payload = vec![0x5a; 2 * 1024 * 1024];
+    let request = MediaUploadRequest {
+        message_tags: Vec::new(),
+        attachments: vec![
+            MediaUploadAttachmentRequest {
+                file_name: "large-a.bin".to_owned(),
+                media_type: "application/octet-stream".to_owned(),
+                plaintext: payload.clone(),
+                dim: None,
+                thumbhash: None,
+            },
+            MediaUploadAttachmentRequest {
+                file_name: "large-b.bin".to_owned(),
+                media_type: "application/octet-stream".to_owned(),
+                plaintext: payload,
+                dim: None,
+                thumbhash: None,
+            },
+        ],
+        caption: None,
+        send: false,
+        blossom_server: None,
+    };
+    let secret = media_secret();
+    let transport = BlossomHttpTransport::new(true);
+    let started = tokio::time::Instant::now();
+    let upload = upload_encrypted_media(
+        request,
+        42,
+        &secret,
+        MediaOperationPolicy {
+            version: EncryptedMediaVersion::V2,
+            default_endpoints: &plan.primary,
+            mirror_trusted_endpoints: &plan.mirror_trusted,
+            allowed_locator_kinds: &allowed,
+            allow_loopback_http: true,
+        },
+        &transport,
+    );
+    tokio::pin!(upload);
+
+    // Mirror #1 is hit at t = 0.
+    drive_with_manual_time(async {
+        tokio::select! {
+            biased;
+            result = &mut upload => panic!("upload finished before mirror #1 was hit: {result:?}"),
+            seen = stalled_1_seen => seen.expect("stalled mirror #1 exited early"),
+        }
+    })
+    .await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+
+    // Advance 15 s (binding fair-share deadline < 19 s per-attempt timeout): mirror #1
+    // must time out and move on to mirror #2.
+    tokio::time::advance(Duration::from_secs(15)).await;
+    drive_with_manual_time(async {
+        tokio::select! {
+            biased;
+            result = &mut upload => panic!("upload finished before mirror #2 was hit: {result:?}"),
+            seen = stalled_2_seen => seen.expect("stalled mirror #2 exited early"),
+        }
+    })
+    .await;
+    assert_eq!(started.elapsed(), Duration::from_secs(15));
+
+    // Advance the remaining 15 s (30 s total batch budget): mirror #2 times out,
+    // budget is exhausted, and attachment #2 completes primary upload immediately
+    // without touching either stalled mirror again.
+    tokio::time::advance(Duration::from_secs(15)).await;
+    let result = drive_with_manual_time(upload)
+        .await
+        .expect("primary upload must succeed after exhausting 30s batch mirror budget");
+    let elapsed = started.elapsed();
+
+    group_task.abort();
+    stalled_1_task.abort();
+    stalled_2_task.abort();
+
+    assert_eq!(result.attachments.len(), 2);
+    assert_eq!(elapsed, blossom::BEST_EFFORT_MIRROR_BATCH_BUDGET);
+    assert_eq!(stalled_1_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(stalled_2_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_ratchet_tree_blob_allows_2176_byte_locator_above_2048_media_limit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    // Construct a base URL of length 2,042 so BOTH:
+    // - `<base>/upload` is 2,049 bytes (> 2,048 media transport limit, <= 2,176 tree limit)
+    // - `<base>/<64-hex>` is 2,107 bytes (> 2,048 media limit, <= 2,176 tree limit)
+    let prefix = format!("{origin}/");
+    let server_root = format!("{prefix}{}", "t".repeat(2042 - prefix.len()));
+    assert_eq!(server_root.len(), 2042);
+    assert!(
+        server_root.len() + "/upload".len()
+            > cgka_traits::app_components::ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN
+    );
+    assert!(ratchet_tree_upload_endpoint_allowed(&server_root, true));
+    assert!(!blossom_upload_endpoint_allowed(&server_root, true));
+
+    let server_root_task = server_root.clone();
+    let server = tokio::spawn(async move {
+        let mut stored_len = 0usize;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break 0;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            if header_end == 0 {
+                continue;
+            }
+            let headers = String::from_utf8_lossy(&req[..header_end]).to_string();
+            let first_line = headers.lines().next().unwrap_or_default();
+            let content_len: usize = headers
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while req.len() < header_end + content_len {
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            if first_line.starts_with("PUT ") {
+                let body = &req[header_end..header_end + content_len];
+                stored_len = body.len();
+                let hash = hex::encode(Sha256::digest(body));
+                let json = serde_json::json!({
+                    "url": format!("{server_root_task}/{hash}"),
+                    "sha256": hash,
+                    "size": body.len(),
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                    json.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if first_line.starts_with("HEAD ") {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {stored_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if first_line.starts_with("DELETE ") {
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let transport = BlossomHttpTransport::new(true);
+    let ciphertext = bytes::Bytes::from_static(b"ratchet tree payload");
+    let sha256: [u8; 32] = Sha256::digest(&ciphertext).into();
+    let locator = super::blossom::upload_ratchet_tree_blob(
+        &server_root,
+        ciphertext.clone(),
+        &sha256,
+        &[9u8; 32],
+        &transport,
+    )
+    .await
+    .expect("ratchet-tree PUT must allow >2,048-byte /upload and <=2,176-byte locators");
+    assert_eq!(
+        locator.value,
+        format!("{server_root}/{}", hex::encode(sha256))
+    );
+    assert!(
+        locator.value.len() > cgka_traits::app_components::ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN
+    );
+    assert!(locator.value.len() <= cgka_traits::RATCHET_TREE_MAX_LOCATOR_VALUE_LEN);
+
+    // HEAD repair and DELETE custody must also honor the 2,176-byte tree transport bound.
+    assert_eq!(
+        super::blossom::head_ratchet_tree_blob(&locator, ciphertext.len() as u64, &transport).await,
+        super::blossom::RatchetTreeHeadStatus::Present
+    );
+    super::blossom::delete_ratchet_tree_blob(&locator, &sha256, &[9u8; 32], &transport)
+        .await
+        .expect("ratchet-tree DELETE must allow locators up to 2,176 bytes");
+    server.abort();
 }
 
 /// Regression for review-local R3 (`codex #1`): under `TrustedServersOnly`,

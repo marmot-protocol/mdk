@@ -27,8 +27,8 @@ use url::Url;
 
 use super::AppClient;
 use crate::media::{
-    BlossomHttpTransport, RatchetTreeHeadStatus, blossom_upload_endpoint_allowed,
-    delete_ratchet_tree_blob, head_ratchet_tree_blob, upload_ratchet_tree_blob,
+    BlossomHttpTransport, RatchetTreeHeadStatus, delete_ratchet_tree_blob, head_ratchet_tree_blob,
+    ratchet_tree_upload_endpoint_allowed, upload_ratchet_tree_blob,
 };
 use crate::{AppError, unix_now_seconds};
 
@@ -189,7 +189,7 @@ fn push_unique_allowed_endpoint(
     // reaches no one (an upper-case host or a default port is spelled
     // differently once parsed), so such an endpoint is not one to choose
     // (mdk#4199).
-    if !blossom_upload_endpoint_allowed(trimmed, allow_loopback)
+    if !ratchet_tree_upload_endpoint_allowed(trimmed, allow_loopback)
         || RatchetTreeLocator::canonical_blossom_v1(trimmed, &[0; 32]).is_err()
     {
         return;
@@ -428,7 +428,7 @@ impl RatchetTreeBlobUploader for AppRatchetTreeBlobUploader {
     }
 
     fn upload_endpoint_allowed(&self, raw_endpoint: &str) -> bool {
-        blossom_upload_endpoint_allowed(raw_endpoint, self.allow_loopback_blob_endpoints)
+        ratchet_tree_upload_endpoint_allowed(raw_endpoint, self.allow_loopback_blob_endpoints)
     }
 
     async fn upload_blob(

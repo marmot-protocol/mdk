@@ -40,8 +40,8 @@ use crate::groups::{
 use crate::ids::{admin_pubkey_from_account_id_hex, admin_pubkey_from_member_id};
 use crate::media::{
     BlossomHttpTransport, EncryptedMediaVersion, MediaOperationPolicy,
-    fetch_group_image_with_transport, is_loopback_http_endpoint, prepare_group_image_upload,
-    upload_encrypted_media, upload_group_image, upload_prepared_group_image,
+    fetch_group_image_with_transport, prepare_group_image_upload, upload_encrypted_media,
+    upload_group_image, upload_prepared_group_image,
 };
 use crate::messages::{
     AppMessageIntent, build_inner_event, build_inner_event_with_media_reply, encode_inner_event,
@@ -322,6 +322,7 @@ pub(crate) struct EncryptedMediaUploadHttp {
     media_secret: SecretBytes,
     version: EncryptedMediaVersion,
     default_endpoints: Vec<AppBlobEndpoint>,
+    mirror_trusted_endpoints: Vec<AppBlobEndpoint>,
     allowed_locator_kinds: Vec<String>,
     allow_loopback_http: bool,
     transport: BlossomHttpTransport,
@@ -438,12 +439,13 @@ impl EncryptedMediaUploadHttp {
         let policy = MediaOperationPolicy {
             version: self.version,
             default_endpoints: &self.default_endpoints,
+            mirror_trusted_endpoints: &self.mirror_trusted_endpoints,
             allowed_locator_kinds: &self.allowed_locator_kinds,
             allow_loopback_http: self.allow_loopback_http,
         };
         let mut result = match self.request {
             crate::media::file_transfer::MediaUploadPayload::Files(sources, control) => {
-                let servers = crate::media::upload_servers(sources.server().clone(), policy)?;
+                let targets = crate::media::upload_targets(sources.server().clone(), policy)?;
                 let (stage, stage_control, version, stage_cancel) = (
                     staging.clone(),
                     control.clone(),
@@ -495,7 +497,7 @@ impl EncryptedMediaUploadHttp {
                 crate::media::outgoing::upload_staged(
                     staging.media(),
                     sources?,
-                    &servers,
+                    &targets,
                     self.source_epoch,
                     self.media_secret.as_ref(),
                     policy,
@@ -670,6 +672,7 @@ pub(crate) struct StagedReupload {
     media_secret: SecretBytes,
     version: EncryptedMediaVersion,
     default_endpoints: Vec<AppBlobEndpoint>,
+    mirror_trusted_endpoints: Vec<AppBlobEndpoint>,
     allowed_locator_kinds: Vec<String>,
     allow_loopback_http: bool,
     server: Option<String>,
@@ -748,10 +751,11 @@ impl StagedReupload {
         let policy = MediaOperationPolicy {
             version: self.version,
             default_endpoints: &self.default_endpoints,
+            mirror_trusted_endpoints: &self.mirror_trusted_endpoints,
             allowed_locator_kinds: &self.allowed_locator_kinds,
             allow_loopback_http: self.allow_loopback_http,
         };
-        let servers = crate::media::upload_servers(self.server.clone(), policy)?;
+        let targets = crate::media::upload_targets(self.server.clone(), policy)?;
         let (storage, version, staged_tokens, read_cancel) = (
             self.storage.clone(),
             self.version,
@@ -797,7 +801,7 @@ impl StagedReupload {
         let mut result = crate::media::outgoing::upload_staged(
             &self.media,
             sources,
-            &servers,
+            &targets,
             self.source_epoch,
             self.media_secret.as_ref(),
             policy,
@@ -7707,8 +7711,7 @@ impl AppClient {
         self.sync_runtime_groups_for_send("prepare_encrypted_media_upload_payload", Some(group_id))
             .await?;
         let server = request.server().clone();
-        let (policy, default_endpoints) =
-            self.media_upload_endpoints(group_id, server.is_some())?;
+        let (policy, upload_plan) = self.media_upload_endpoints(group_id, server.is_some())?;
         let allow_loopback = self.app.allow_loopback_blob_endpoints();
         let (source_epoch, media_secret) = self.encrypted_media_secret(group_id)?;
         // No await or engine mutation separates these reads on the worker.
@@ -7741,7 +7744,8 @@ impl AppClient {
                 source_epoch_identity: hex::encode(source_pin.identity),
                 media_secret: media_secret.clone(),
                 version: policy.version,
-                default_endpoints,
+                default_endpoints: upload_plan.primary,
+                mirror_trusted_endpoints: upload_plan.mirror_trusted,
                 allowed_locator_kinds: policy.allowed_locator_kinds,
                 allow_loopback_http: allow_loopback,
                 transport: self.blossom_http_transport.clone(),
@@ -7767,24 +7771,43 @@ impl AppClient {
         ))
     }
 
-    /// The group's media policy and the default Blossom endpoints an upload
-    /// tries, in policy order; none when the request names its own server.
+    /// The group's media policy and the resolved default Blossom upload plan
+    /// when the request names no explicit server (mdk#4626):
+    /// - Primary endpoints preserve usable group endpoints strictly in group
+    ///   policy order (so cross-deployment receivers that trust the group's
+    ///   first endpoint keep auto-fetch even on partial overlap), followed by
+    ///   remaining usable deployment endpoints only as outage fallback if every
+    ///   group endpoint fails.
+    /// - When the winning primary server is not in the active deployment's
+    ///   receiver-fetchable trusted subset, the upload best-effort mirrors the
+    ///   exact same ciphertext (with the same ephemeral upload key) to a
+    ///   receiver-fetchable deployment server (preferring one also in the
+    ///   group's endpoints, bounded by a shared per-batch mirror budget and
+    ///   skipping failed mirror servers within the batch). Mirroring is skipped
+    ///   when the winning primary server is already in that receiver-fetchable
+    ///   deployment subset.
+    /// - Empty when the request names its own explicit `blossom_server`.
     fn media_upload_endpoints(
         &self,
         group_id: &GroupId,
         has_explicit_server: bool,
-    ) -> Result<(crate::groups::AppEncryptedMediaPolicy, Vec<AppBlobEndpoint>), AppError> {
+    ) -> Result<
+        (
+            crate::groups::AppEncryptedMediaPolicy,
+            crate::media::DefaultUploadPlan,
+        ),
+        AppError,
+    > {
         let policy = self.encrypted_media_policy_for_group(group_id)?;
         // `upload_encrypted_media` always performs Blossom upload semantics and
         // emits a `blossom-v1` locator, so every default upload candidate MUST be
-        // a Blossom endpoint. Iterate all usable candidates in policy order so a
-        // single server outage does not fail the send. Skip loopback-HTTP policy
-        // endpoints unless this build is configured for dev/test: they are valid
-        // component state but a production client MUST NOT upload to the local
-        // host (a remote admin could point the policy at the victim's loopback
-        // services). An explicit per-request `blossom_server` override is an
-        // intentional single-server dev escape hatch: it bypasses endpoint
-        // failover, but the group policy must still allow `blossom-v1` locators.
+        // a Blossom endpoint. Private, link-local, documentation, IPv6-transition,
+        // multicast, and HTTPS-loopback hosts are always skipped (`host_safety.rs`);
+        // cleartext HTTP loopback endpoints are skipped unless dev/test loopback is
+        // explicitly enabled (`allow_loopback_blob_endpoints`). An explicit
+        // per-request `blossom_server` pins the upload to that single server
+        // without failover or deployment mirroring, while the group policy must
+        // still allow `blossom-v1` locators.
         let allow_loopback = self.app.allow_loopback_blob_endpoints();
         let policy_allows_blossom = policy.allowed_locator_kinds.is_empty()
             || policy
@@ -7793,27 +7816,25 @@ impl AppClient {
                 .any(|kind| kind == BLOSSOM_LOCATOR_KIND_V1);
         if !policy_allows_blossom {
             return Err(AppError::InvalidEncryptedMedia(
-                "group policy has no usable Blossom endpoint for upload".into(),
+                "group policy does not allow any Blossom endpoint for upload".into(),
             ));
         }
         if has_explicit_server {
-            return Ok((policy, Vec::new()));
+            return Ok((policy, crate::media::DefaultUploadPlan::default()));
         }
-        let endpoints = policy
-            .default_blob_endpoints
-            .iter()
-            .filter(|endpoint| {
-                endpoint.locator_kind == BLOSSOM_LOCATOR_KIND_V1
-                    && (allow_loopback || !is_loopback_http_endpoint(&endpoint.base_url))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        if endpoints.is_empty() {
+        let trusted_endpoints = self.deployment_trusted_blob_endpoints();
+        let plan = crate::media::resolve_default_upload_plan(
+            &trusted_endpoints,
+            &policy.default_blob_endpoints,
+            allow_loopback,
+        );
+        if plan.primary.is_empty() {
             return Err(AppError::InvalidEncryptedMedia(
-                "group policy has no usable Blossom endpoint for upload".into(),
+                "neither the group policy nor the active deployment has a usable Blossom endpoint for upload"
+                    .into(),
             ));
         }
-        Ok((policy, endpoints))
+        Ok((policy, plan))
     }
 
     /// When the group moved to another epoch or branch while a completed
@@ -7877,7 +7898,7 @@ impl AppClient {
         }
         // Spend no transfer on a group that no longer takes messages.
         self.ensure_group_application_messages_allowed(&group_id)?;
-        let (policy, default_endpoints) =
+        let (policy, upload_plan) =
             self.media_upload_endpoints(&group_id, finish.server.is_some())?;
         let (source_epoch, media_secret) = self.encrypted_media_secret(&group_id)?;
         // As in prepare: no await or engine mutation separates these reads.
@@ -7901,7 +7922,8 @@ impl AppClient {
             source_epoch_identity: hex::encode(source_pin.identity),
             media_secret,
             version: policy.version,
-            default_endpoints,
+            default_endpoints: upload_plan.primary,
+            mirror_trusted_endpoints: upload_plan.mirror_trusted,
             allowed_locator_kinds: policy.allowed_locator_kinds,
             allow_loopback_http: self.app.allow_loopback_blob_endpoints(),
             server: finish.server.clone(),
@@ -8096,6 +8118,13 @@ impl AppClient {
             .collect()
     }
 
+    fn deployment_trusted_fetch_endpoints(&self) -> Vec<AppBlobEndpoint> {
+        crate::media::usable_deployment_fetch_endpoints(
+            &self.app.deployment().new_group_media_endpoints,
+            self.app.allow_loopback_blob_endpoints(),
+        )
+    }
+
     pub(crate) fn prepare_background_attachment_download_for_message(
         &self,
         group_id: &GroupId,
@@ -8144,7 +8173,7 @@ impl AppClient {
         Ok(Some(EncryptedMediaDownloadHttp {
             reference,
             key,
-            trusted_blob_endpoints: self.deployment_trusted_blob_endpoints(),
+            trusted_blob_endpoints: self.deployment_trusted_fetch_endpoints(),
             default_blob_endpoints: policy.default_blob_endpoints,
             allow_untrusted_locators,
             allowed_locator_kinds: policy.allowed_locator_kinds,
@@ -8253,7 +8282,7 @@ impl AppClient {
         Ok(EncryptedMediaDownloadHttp {
             reference,
             key,
-            trusted_blob_endpoints: self.deployment_trusted_blob_endpoints(),
+            trusted_blob_endpoints: self.deployment_trusted_fetch_endpoints(),
             default_blob_endpoints: policy.default_blob_endpoints,
             allow_untrusted_locators: true,
             allowed_locator_kinds: policy.allowed_locator_kinds,

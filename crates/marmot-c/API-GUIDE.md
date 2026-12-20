@@ -2442,7 +2442,7 @@ Aggregate relay-pool health. Free with `marmot_relay_health_free`.
 
 ### `marmot_replace_encrypted_media_blob_endpoints`
 
-Replace the group's encrypted-media default blob endpoints as a full component update. Requires admin. Free with `marmot_send_summary_free`.
+Replace the group's encrypted-media default blob endpoints as a full component update. Requires admin. Sets primary upload targets only (default uploads without an explicit `blossom_server` still best-effort mirror ciphertext to the sender's receiver-fetchable deployment media servers when the primary host is not in that subset; see [Encrypted media endpoints](../marmot-app/README.md#encrypted-media-endpoints)). Free with `marmot_send_summary_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotreplace_encrypted_media_blob_endpoints)
 
@@ -3586,7 +3586,7 @@ Read 1..=1048576 bytes at `offset` from one draft attachment, inline or file-bac
 
 ### `marmot_upload_message_draft_attachments`
 
-`marmot_upload_media_files` for the draft attachments `ids` names (1..=64, in order), read from the draft's own copies. Upload only: pass the returned references, in order, to `marmot_send_message_draft` with the same revision. `blossom_server` (nullable) overrides the group's endpoints. Free with `marmot_media_upload_result_free`. Blocking. # Safety Client, control, strings, `ids` (`ids_len` readable strings) and revision valid until return; out writable.
+`marmot_upload_media_files` for the draft attachments `ids` names (1..=64, in order), read from the draft's own copies. Upload only: pass the returned references, in order, to `marmot_send_message_draft` with the same revision. `blossom_server` (nullable) pins the upload to that single server without failover or deployment mirroring; NULL uses the default group-order primary and bounded best-effort deployment mirroring strategy (see [Encrypted media endpoints](../marmot-app/README.md#encrypted-media-endpoints)). Free with `marmot_media_upload_result_free`. Blocking. # Safety Client, control, strings, `ids` (`ids_len` readable strings) and revision valid until return; out writable.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotupload_message_draft_attachments)
 
@@ -3745,7 +3745,7 @@ Replace the public indexers that onboarding and account setup also search for an
 
 ### `marmot_deployment_set_new_group_media_endpoints`
 
-Replace the Blossom servers signed into a new group's encrypted-media component. Each must accept opaque `application/octet-stream` blobs. Existing groups keep their signed list. With an empty list new groups carry no encrypted-media component and stay text-only.
+Replace the Blossom servers signed into a new group's encrypted-media component. Each must accept opaque `application/octet-stream` blobs. Existing groups keep their signed list; these endpoints are also trusted for automatic `TrustedServersOnly` fetches and pre-acceptance invite ratchet trees, and default uploads (`blossom_server = NULL`) run a bounded best-effort mirror to a receiver-fetchable endpoint here (preferring one also in the group's list) when the winning primary server is not in this receiver-fetchable subset and fall back here only if every group endpoint fails (see [Encrypted media endpoints](../marmot-app/README.md#encrypted-media-endpoints)). With an empty list new groups carry no encrypted-media component and stay text-only.
 
 ### `marmot_deployment_set_group_image_endpoint`
 

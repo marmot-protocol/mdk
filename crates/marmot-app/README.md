@@ -618,8 +618,43 @@ tags. MDK renames one tag of that design: a turn names the chat message that sta
 
 Encrypted media and encrypted group images are uploaded as opaque `application/octet-stream` blobs. A compatible Blossom
 server must accept arbitrary binary data rather than only recognizable image, audio, or video payloads. New groups sign
-the deployment's `MarmotDeployment::new_group_media_endpoints` into their encrypted-media component, and uploads try
-those endpoints in order. Encrypted group images use the deployment's `group_image_endpoint`.
+the deployment's `MarmotDeployment::new_group_media_endpoints` into their encrypted-media component.
+
+**Default upload routing and deployment mirroring.** When an upload names no explicit `blossom_server` override (across
+byte, file-backed, draft-attachment, and epoch re-uploads), MDK tries usable `blossom-v1` group endpoints strictly in
+group policy order as primary targets, falling back to remaining usable `MarmotDeployment::new_group_media_endpoints`
+only if every usable group endpoint fails or none exist. If the winning primary server is already in the sender's
+receiver-fetchable deployment media endpoints (validated `new_group_media_endpoints` entries whose `<base>/<sha256>.bin`
+fetch URL fits within 2,048 bytes), no mirror upload is made. Otherwise, MDK performs a bounded, best-effort mirror of
+the exact same ciphertext and ephemeral upload key to a receiver-fetchable server in the sender's
+`new_group_media_endpoints` (preferring one that also appears in the group's endpoints, skipping mirror servers that
+already failed in the same batch, and staying within a 30-second per-batch mirror budget). Mirror failure is non-fatal.
+Passing an explicit `blossom_server` pins the upload to that single server without failover or deployment mirroring.
+
+**Automatic fetch under `TrustedServersOnly`.** Receivers under `AutoFetchHostPolicy::TrustedServersOnly` dial only
+their own deployment's validated `new_group_media_endpoints` by hash. Automatic fetch therefore requires a server
+trusted by the receiver's deployment to hold the ciphertext (in addition to passing the receiver's category, network,
+sender, and size rules) — for example, when the receiver shares a deployment with the winning primary server or with
+the sender's succeeded mirror. For any receiver whose own deployment does not hold the blob (such as a receiver on a
+third deployment, a same-deployment receiver whose deployment mirror failed or timed out when the primary was on
+another deployment, or a cross-deployment receiver after every group endpoint failed and the upload fell back to the
+sender's deployment server), terminal misses on its trusted deployment servers park the attachment at
+`PolicyBlocked(UntrustedHost)` until explicit user tap (when another usable non-deployment locator exists), while
+transient failures on trusted servers (such as HTTP 503 or timeouts) retain normal retry behavior. A receiver whose
+deployment trusts the winning primary or fallback server can still auto-fetch.
+
+**Mirror exposure and retention.** Replacing group endpoints (`replace_encrypted_media_blob_endpoints` /
+`wn media set-endpoints`) configures the group's primary upload targets, not an exclusive storage boundary: unless a
+sender passes an explicit `blossom_server` or runs with an empty `new_group_media_endpoints` (a neutral deployment),
+every default upload (including draft uploads and epoch re-uploads) whose winning primary server is not in the
+sender's receiver-fetchable `new_group_media_endpoints` also best-effort uploads the ciphertext to a receiver-fetchable
+server in the sender's `new_group_media_endpoints`.
+That deployment mirror server observes the sender's IP address (unless routed over SOCKS5), upload timing, ciphertext
+size, ciphertext SHA-256 hash, and ephemeral upload key, and retains the blob under its own retention policy (MDK does
+not delete media blobs from Blossom servers; MDK issues Blossom `DELETE` only for backups and condemned ratchet-tree
+blobs). There is no group-level or admin opt-out today.
+
+Encrypted group images use the deployment's `group_image_endpoint`.
 `MarmotDeployment::white_noise()` sets White Noise's ordered ciphertext-compatible list and primary endpoint. The
 neutral default sets neither: new groups then carry no encrypted-media component and stay text-only, and setting or
 fetching a group image is refused. Nothing falls back to White Noise's servers.

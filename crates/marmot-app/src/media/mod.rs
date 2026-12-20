@@ -42,8 +42,8 @@ mod host_safety;
 
 pub(crate) use blossom::{
     RatchetTreeHeadStatus, UploadRules, blossom_upload_endpoint_allowed, delete_blossom_blob,
-    delete_ratchet_tree_blob, head_ratchet_tree_blob, upload_blossom_blob,
-    upload_ratchet_tree_blob,
+    delete_ratchet_tree_blob, head_ratchet_tree_blob, ratchet_tree_upload_endpoint_allowed,
+    upload_blossom_blob, upload_ratchet_tree_blob, usable_deployment_fetch_endpoints,
 };
 use blossom::{blossom_content_hash_from_url, upload_blossom_blob_with_content_type};
 use crypto::{
@@ -716,8 +716,15 @@ pub struct MediaUploadRequest {
     pub attachments: Vec<MediaUploadAttachmentRequest>,
     pub caption: Option<String>,
     pub send: bool,
-    /// Optional explicit Blossom endpoint for local testing. When absent, the
-    /// the group's versioned encrypted-media default endpoints are used.
+    /// Optional explicit single-server Blossom override. Bypassing endpoint
+    /// failover and deployment mirroring, it uploads only to that server (the
+    /// group policy must still allow `blossom-v1` locators). When absent, MDK
+    /// preserves usable `blossom-v1` group endpoints strictly in group policy
+    /// order for the primary upload (falling back to usable deployment media
+    /// endpoints only if every usable group endpoint fails) and runs a bounded,
+    /// best-effort mirror of the same ciphertext and ephemeral upload key to a
+    /// receiver-fetchable deployment server (preferring one also in group
+    /// endpoints) whenever the winning primary server is outside that set.
     pub blossom_server: Option<String>,
     /// Extra tags on the sent kind-9, e.g. NIP-30 `emoji`. `imeta` is rejected.
     pub message_tags: Vec<Vec<String>>,
@@ -747,6 +754,7 @@ pub struct MediaDownloadResult {
 pub(crate) struct MediaOperationPolicy<'a> {
     pub(crate) version: EncryptedMediaVersion,
     pub(crate) default_endpoints: &'a [crate::AppBlobEndpoint],
+    pub(crate) mirror_trusted_endpoints: &'a [crate::AppBlobEndpoint],
     pub(crate) allowed_locator_kinds: &'a [String],
     pub(crate) allow_loopback_http: bool,
 }
@@ -765,8 +773,14 @@ pub(crate) async fn upload_encrypted_media(
             "media upload requires at least one attachment".into(),
         ));
     }
+    if !locator_kind_allowed(BLOSSOM_LOCATOR_KIND_V1, policy.allowed_locator_kinds) {
+        return Err(AppError::InvalidEncryptedMedia(
+            "media locator kind is not allowed by the group policy".into(),
+        ));
+    }
     validate_media_upload_batch(&request.attachments)?;
-    let upload_servers = upload_servers(request.blossom_server, policy)?;
+    let targets = upload_targets(request.blossom_server, policy)?;
+    let mut mirror_budget = BatchMirrorBudget::new();
     let mut attachments = Vec::with_capacity(request.attachments.len());
     for attachment in request.attachments {
         attachments.push(
@@ -774,7 +788,8 @@ pub(crate) async fn upload_encrypted_media(
                 attachment,
                 source_epoch,
                 media_secret,
-                &upload_servers,
+                &targets,
+                &mut mirror_budget,
                 policy,
                 transport,
             )
@@ -787,26 +802,252 @@ pub(crate) async fn upload_encrypted_media(
     })
 }
 
-/// The Blossom servers an upload tries in order: the explicit one, or the
-/// group's default endpoints.
-pub(crate) fn upload_servers(
+/// Resolved default Blossom upload plan when `blossom_server` is `None` (mdk#4626):
+/// - `primary` preserves usable `blossom-v1` group endpoints strictly in group
+///   policy order (so cross-deployment receivers that trust the group's first
+///   endpoint keep automatic fetch even when the group also lists a second
+///   server shared with the sender's deployment), followed by remaining usable
+///   deployment `new_group_media_endpoints` (in deployment order) only as
+///   outage failover when every usable group endpoint fails or none exist.
+/// - `mirror_trusted` holds the active deployment's receiver-fetchable
+///   `new_group_media_endpoints` (validated with V2 base-URL rules and `.bin`
+///   fetch length before deriving paths so a successful mirror is always
+///   auto-fetchable by same-deployment receivers), preferring any deployment
+///   server that also appears in the group's usable endpoints (in group order)
+///   ahead of remaining deployment servers (in deployment order). When the
+///   winning `primary` server is not in `mirror_trusted`, MDK best-effort
+///   mirrors the exact same ciphertext (with the same ephemeral upload key) to
+///   a server in `mirror_trusted` within [`BatchMirrorBudget`], skipping
+///   mirroring entirely if the winning primary server is already in
+///   `mirror_trusted`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DefaultUploadPlan {
+    pub(crate) primary: Vec<crate::AppBlobEndpoint>,
+    pub(crate) mirror_trusted: Vec<crate::AppBlobEndpoint>,
+}
+
+pub(crate) fn resolve_default_upload_plan(
+    trusted_endpoints: &[crate::AppBlobEndpoint],
+    group_endpoints: &[crate::AppBlobEndpoint],
+    allow_loopback_http: bool,
+) -> DefaultUploadPlan {
+    let mut trusted_mirror_by_key = std::collections::HashMap::new();
+    let mut trusted_mirror_in_order = Vec::new();
+    let mut trusted_fallback_in_order = Vec::new();
+    let mut seen_fallback = std::collections::HashSet::new();
+    for endpoint in trusted_endpoints {
+        if endpoint.locator_kind != BLOSSOM_LOCATOR_KIND_V1 {
+            continue;
+        }
+        if let Some(key) = blossom::canonical_deployment_blossom_mirror_upload_url(
+            &endpoint.base_url,
+            allow_loopback_http,
+        ) {
+            if !trusted_mirror_by_key.contains_key(&key) {
+                trusted_mirror_by_key.insert(key.clone(), endpoint.clone());
+                trusted_mirror_in_order.push((key.clone(), endpoint.clone()));
+            }
+            if seen_fallback.insert(key.clone()) {
+                trusted_fallback_in_order.push((key, endpoint.clone()));
+            }
+            continue;
+        }
+        if let Some(key) = blossom::canonical_deployment_blossom_upload_url(
+            &endpoint.base_url,
+            allow_loopback_http,
+        ) && seen_fallback.insert(key.clone())
+        {
+            trusted_fallback_in_order.push((key, endpoint.clone()));
+        }
+    }
+
+    let mut seen_primary = std::collections::HashSet::new();
+    let mut primary = Vec::new();
+    let mut mirror_trusted = Vec::new();
+    let mut seen_mirror = std::collections::HashSet::new();
+    for endpoint in group_endpoints {
+        if endpoint.locator_kind != BLOSSOM_LOCATOR_KIND_V1 {
+            continue;
+        }
+        let Some(key) =
+            blossom::canonical_group_blossom_upload_url(&endpoint.base_url, allow_loopback_http)
+        else {
+            continue;
+        };
+        if !seen_primary.insert(key.clone()) {
+            continue;
+        }
+        primary.push(endpoint.clone());
+        // Prefer receiver-fetchable deployment servers that also appear in the
+        // group's own endpoint list as mirror targets ahead of off-group
+        // deployment servers.
+        if let Some(trusted_endpoint) = trusted_mirror_by_key.get(&key)
+            && seen_mirror.insert(key)
+        {
+            mirror_trusted.push(trusted_endpoint.clone());
+        }
+    }
+
+    for (key, endpoint) in trusted_mirror_in_order {
+        if seen_mirror.insert(key) {
+            mirror_trusted.push(endpoint);
+        }
+    }
+    for (key, endpoint) in trusted_fallback_in_order {
+        if seen_primary.insert(key) {
+            primary.push(endpoint);
+        }
+    }
+
+    DefaultUploadPlan {
+        primary,
+        mirror_trusted,
+    }
+}
+
+/// Ordered Blossom primary upload candidates and optional best-effort
+/// deployment mirror candidates for an attachment batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UploadTargets {
+    pub(crate) primary: Vec<String>,
+    pub(crate) mirror_trusted: Vec<String>,
+}
+
+/// The Blossom servers an upload tries: an explicit single-server override
+/// (no failover, no mirroring), or the resolved default primary and
+/// best-effort deployment mirror endpoints.
+pub(crate) fn upload_targets(
     explicit: Option<String>,
     policy: MediaOperationPolicy<'_>,
-) -> Result<Vec<String>, AppError> {
-    let servers = match explicit {
-        Some(server) => vec![server],
-        None => policy
-            .default_endpoints
-            .iter()
-            .map(|endpoint| endpoint.base_url.clone())
-            .collect::<Vec<_>>(),
+) -> Result<UploadTargets, AppError> {
+    let targets = match explicit {
+        Some(server) => UploadTargets {
+            primary: vec![server],
+            mirror_trusted: Vec::new(),
+        },
+        None => UploadTargets {
+            primary: policy
+                .default_endpoints
+                .iter()
+                .map(|endpoint| endpoint.base_url.clone())
+                .collect(),
+            mirror_trusted: policy
+                .mirror_trusted_endpoints
+                .iter()
+                .map(|endpoint| endpoint.base_url.clone())
+                .collect(),
+        },
     };
-    if servers.is_empty() {
+    if targets.primary.is_empty() {
         return Err(AppError::InvalidEncryptedMedia(
-            "group policy has no usable Blossom endpoint for upload".into(),
+            "no usable Blossom endpoint is configured for upload".into(),
         ));
     }
-    Ok(servers)
+    Ok(targets)
+}
+
+/// Shared best-effort mirror budget across all attachments in one upload batch.
+///
+/// Keeps total mirror latency strictly bounded on the send's critical path
+/// (under [`blossom::BEST_EFFORT_MIRROR_BATCH_BUDGET`]) and skips any mirror
+/// server that already failed or timed out for an earlier attachment in the
+/// same batch.
+pub(crate) struct BatchMirrorBudget {
+    remaining: std::time::Duration,
+    failed_keys: std::collections::HashSet<String>,
+}
+
+impl BatchMirrorBudget {
+    pub(crate) fn new() -> Self {
+        Self {
+            remaining: blossom::BEST_EFFORT_MIRROR_BATCH_BUDGET,
+            failed_keys: std::collections::HashSet::new(),
+        }
+    }
+
+    pub(crate) fn candidates(
+        &self,
+        winning_server: &str,
+        tried_keys: &std::collections::HashSet<String>,
+        mirror_trusted: &[String],
+        allow_loopback_http: bool,
+    ) -> Vec<(String, String)> {
+        if self.remaining.is_zero() || mirror_trusted.is_empty() {
+            return Vec::new();
+        }
+        let winning_key =
+            blossom::canonical_group_blossom_upload_url(winning_server, allow_loopback_http);
+        let mut seen = std::collections::HashSet::new();
+        let mut candidates = Vec::new();
+        for server in mirror_trusted {
+            let Some(key) = blossom::canonical_deployment_blossom_mirror_upload_url(
+                server,
+                allow_loopback_http,
+            ) else {
+                continue;
+            };
+            if winning_key.as_deref() == Some(key.as_str()) {
+                return Vec::new();
+            }
+            if !tried_keys.contains(&key)
+                && !self.failed_keys.contains(&key)
+                && seen.insert(key.clone())
+            {
+                candidates.push((server.clone(), key));
+            }
+        }
+        candidates
+    }
+
+    pub(crate) fn attempt_deadline(
+        &self,
+        body_len: u64,
+        remaining_candidates: usize,
+    ) -> Option<std::time::Duration> {
+        if self.remaining.is_zero() || remaining_candidates == 0 {
+            return None;
+        }
+        let fair_share = if remaining_candidates > 1 {
+            self.remaining
+                .checked_div(remaining_candidates as u32)
+                .unwrap_or(self.remaining)
+        } else {
+            self.remaining
+        };
+        let deadline = blossom::best_effort_mirror_attempt_timeout(body_len).min(fair_share);
+        (!deadline.is_zero()).then_some(deadline)
+    }
+
+    pub(crate) fn consume(&mut self, elapsed: std::time::Duration) {
+        self.remaining = self.remaining.saturating_sub(elapsed);
+    }
+
+    pub(crate) fn mark_failed(&mut self, canonical_key: String) {
+        self.failed_keys.insert(canonical_key);
+    }
+}
+
+/// Untried deployment trusted servers to mirror to after `winning_server`
+/// succeeded. Returns empty when `winning_server` is already in
+/// `mirror_trusted` (zero double-upload) or when every trusted server was
+/// already tried during primary failover.
+#[cfg(test)]
+pub(crate) fn mirror_candidates_for_winning_server(
+    winning_server: &str,
+    tried_keys: &std::collections::HashSet<String>,
+    mirror_trusted: &[String],
+    allow_loopback_http: bool,
+) -> Vec<String> {
+    BatchMirrorBudget::new()
+        .candidates(
+            winning_server,
+            tried_keys,
+            mirror_trusted,
+            allow_loopback_http,
+        )
+        .into_iter()
+        .map(|(server, _)| server)
+        .collect()
 }
 
 /// Validate the existing aggregate upload bound independently of optional retention.
@@ -848,13 +1089,13 @@ pub(crate) fn sanitize_attachment_plaintext_in_place(
 }
 
 impl outgoing::OutgoingDescriptor {
-    fn into_reference(
-        self,
+    pub(crate) fn build_reference(
+        &self,
         policy: MediaOperationPolicy<'_>,
         source_epoch: u64,
         nonce: [u8; 12],
         plaintext_hash: [u8; 32],
-        ciphertext_sha256: String,
+        ciphertext_sha256: &str,
         url: String,
     ) -> Result<MediaAttachmentReference, AppError> {
         let reference = MediaAttachmentReference {
@@ -862,21 +1103,21 @@ impl outgoing::OutgoingDescriptor {
                 kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
                 value: url,
             }],
-            ciphertext_sha256,
+            ciphertext_sha256: ciphertext_sha256.to_owned(),
             plaintext_sha256: hex::encode(plaintext_hash),
             nonce_hex: hex::encode(nonce),
-            file_name: self.file_name,
-            media_type: self.media_type,
+            file_name: self.file_name.clone(),
+            media_type: self.media_type.clone(),
             version: policy.version.as_str().to_owned(),
             source_epoch,
             source_epoch_identity: None,
-            dim: self.dim,
-            thumbhash: self.thumbhash,
+            dim: self.dim.clone(),
+            thumbhash: self.thumbhash.clone(),
         };
         // The reference we just built carries a single `blossom-v1` locator. Validate
-        // it against the group's ACTUAL `allowed_locator_kinds` so an upload to a
-        // group whose policy does not allow `blossom-v1` fails here rather than
-        // emitting a reference its own receivers would reject.
+        // it against the group's ACTUAL `allowed_locator_kinds` and outbound rules
+        // inside the failover loop so an invalid descriptor URL from one server fails
+        // over cleanly rather than aborting the whole send.
         reference.validate_outbound(
             policy.version,
             policy.allowed_locator_kinds,
@@ -890,7 +1131,8 @@ async fn upload_encrypted_media_attachment(
     mut request: MediaUploadAttachmentRequest,
     source_epoch: u64,
     media_secret: &[u8],
-    upload_servers: &[String],
+    targets: &UploadTargets,
+    mirror_budget: &mut BatchMirrorBudget,
     policy: MediaOperationPolicy<'_>,
     transport: &BlossomHttpTransport,
 ) -> Result<MediaUploadAttachmentResult, AppError> {
@@ -933,21 +1175,107 @@ async fn upload_encrypted_media_attachment(
         .map_err(|_| AppError::InvalidEncryptedMedia("media encryption failed".into()))?;
     let encrypted_size_bytes = encrypted.len() as u64;
     let ciphertext_sha256 = hex::encode(Sha256::digest(&encrypted));
-    let url = upload_blossom_blob_with_fallback(
-        upload_servers,
-        Bytes::from(encrypted),
-        &ciphertext_sha256,
-        transport,
-    )
-    .await?;
-    let reference = descriptor.into_reference(
-        policy,
-        source_epoch,
-        nonce,
-        plaintext_hash,
-        ciphertext_sha256,
-        url,
-    )?;
+    let encrypted_bytes = Bytes::from(encrypted);
+    // One identity for this ciphertext across primary failover and deployment mirroring.
+    let upload_keys = nostr::prelude::Keys::generate();
+    let mut tried_keys = std::collections::HashSet::new();
+    let mut failures = Vec::new();
+    let mut timed_out = false;
+    let mut winning: Option<(&str, MediaAttachmentReference)> = None;
+    for (idx, server) in targets.primary.iter().enumerate() {
+        if let Some(key) =
+            blossom::canonical_group_blossom_upload_url(server, policy.allow_loopback_http)
+        {
+            tried_keys.insert(key);
+        }
+        let outcome = match upload_blossom_blob(
+            server,
+            encrypted_bytes.clone(),
+            &ciphertext_sha256,
+            &upload_keys,
+            transport,
+        )
+        .await
+        {
+            Ok(url) => descriptor.build_reference(
+                policy,
+                source_epoch,
+                nonce,
+                plaintext_hash,
+                &ciphertext_sha256,
+                url,
+            ),
+            Err(err) => Err(err),
+        };
+        match outcome {
+            Ok(reference) => {
+                winning = Some((server.as_str(), reference));
+                break;
+            }
+            Err(err) => {
+                timed_out |= matches!(err, AppError::MediaUploadTimedOut);
+                failures.push(format!(
+                    "server {}: {}",
+                    idx + 1,
+                    upload_error_summary(&err)
+                ));
+            }
+        }
+    }
+    let (winning_server, reference) = match winning {
+        Some(result) => result,
+        // Any pre-publication timeout keeps the aggregate safely retryable,
+        // even when another fallback also returned a terminal rejection.
+        None if timed_out => return Err(AppError::MediaUploadTimedOut),
+        None => {
+            return Err(AppError::BlobStore(format!(
+                "upload failed for all Blossom servers: {}",
+                failures.join("; ")
+            )));
+        }
+    };
+    let mirror_servers = mirror_budget.candidates(
+        winning_server,
+        &tried_keys,
+        &targets.mirror_trusted,
+        policy.allow_loopback_http,
+    );
+    if !mirror_servers.is_empty() {
+        let mut mirrored = false;
+        let mut attempted = 0usize;
+        for (idx, (server, key)) in mirror_servers.iter().enumerate() {
+            let Some(deadline) =
+                mirror_budget.attempt_deadline(encrypted_size_bytes, mirror_servers.len() - idx)
+            else {
+                break;
+            };
+            attempted += 1;
+            let started = tokio::time::Instant::now();
+            let outcome = blossom::upload_blossom_blob_mirror(
+                server,
+                encrypted_bytes.clone(),
+                &ciphertext_sha256,
+                &upload_keys,
+                transport,
+                deadline,
+            )
+            .await;
+            mirror_budget.consume(started.elapsed());
+            if outcome.is_ok() {
+                mirrored = true;
+                break;
+            }
+            mirror_budget.mark_failed(key.clone());
+        }
+        if !mirrored && attempted > 0 {
+            tracing::warn!(
+                target: "marmot_app::media",
+                method = "mirror_encrypted_media_to_trusted_servers",
+                attempted,
+                "best-effort deployment media mirror failed; continuing with primary upload"
+            );
+        }
+    }
     Ok(MediaUploadAttachmentResult {
         encrypted_size_bytes,
         reference,
@@ -962,48 +1290,6 @@ fn validate_media_plaintext_len(plaintext_bytes: u64) -> Result<(), AppError> {
         )));
     }
     Ok(())
-}
-
-async fn upload_blossom_blob_with_fallback(
-    servers: &[String],
-    encrypted: Bytes,
-    encrypted_hash_hex: &str,
-    transport: &BlossomHttpTransport,
-) -> Result<String, AppError> {
-    // One identity for this ciphertext, independent of the sending account.
-    let upload_keys = nostr::prelude::Keys::generate();
-    let mut failures = Vec::new();
-    let mut timed_out = false;
-    for (idx, server) in servers.iter().enumerate() {
-        match upload_blossom_blob(
-            server,
-            encrypted.clone(),
-            encrypted_hash_hex,
-            &upload_keys,
-            transport,
-        )
-        .await
-        {
-            Ok(url) => return Ok(url),
-            Err(err) => {
-                timed_out |= matches!(err, AppError::MediaUploadTimedOut);
-                failures.push(format!(
-                    "server {}: {}",
-                    idx + 1,
-                    upload_error_summary(&err)
-                ));
-            }
-        }
-    }
-    if timed_out {
-        // Any pre-publication timeout keeps the aggregate safely retryable,
-        // even when another fallback also returned a terminal rejection.
-        return Err(AppError::MediaUploadTimedOut);
-    }
-    Err(AppError::BlobStore(format!(
-        "upload failed for all Blossom servers: {}",
-        failures.join("; ")
-    )))
 }
 
 /// Uploads one history bundle's ciphertext (mdk#2628 4.2c) to the first of

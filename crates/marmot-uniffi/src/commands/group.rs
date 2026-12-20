@@ -1524,7 +1524,10 @@ impl Marmot {
 
     /// Replace the group's encrypted-media default blob endpoints as a full
     /// `marmot.group.encrypted-media.v1` component update. Requires the caller
-    /// to be an admin.
+    /// to be an admin. Sets primary upload targets only: default uploads
+    /// without an explicit `blossom_server` still best-effort mirror ciphertext
+    /// to the sender's receiver-fetchable deployment media endpoints when the
+    /// primary host is not in that subset.
     pub async fn replace_encrypted_media_blob_endpoints(
         &self,
         account_ref: String,

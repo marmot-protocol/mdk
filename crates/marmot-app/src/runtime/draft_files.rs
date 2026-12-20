@@ -333,8 +333,10 @@ impl MarmotAppRuntime {
     /// [`Self::upload_media_files`] uploads host files. Upload only: send the
     /// returned references with the draft. Each reference carries the
     /// attachment's `plaintext_sha256`. `revision` must be current when the
-    /// bodies are read. `blossom_server` overrides the group's endpoints, as
-    /// in a file upload request.
+    /// bodies are read. `blossom_server` pins the upload to that single server
+    /// without failover or deployment mirroring (omitting it uses the same
+    /// group-order primary and bounded best-effort deployment mirroring
+    /// strategy as a file upload request).
     pub async fn upload_message_draft_attachments(
         &self,
         account_ref: &str,

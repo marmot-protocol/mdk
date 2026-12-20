@@ -20,10 +20,16 @@ pub struct MarmotDeployment {
     pub discovery_indexer_relays: Vec<String>,
     /// Blossom servers signed into a new group's encrypted-media component.
     /// Each must accept opaque `application/octet-stream` blobs: encrypted
-    /// media is indistinguishable from random bytes. They are also the only
-    /// hosts an invitation's ratchet tree is fetched from before the user
-    /// accepts it: an invite whose tree is elsewhere is dropped unfetched, so
-    /// its sender cannot learn the recipient's address.
+    /// media is indistinguishable from random bytes. These endpoints are also
+    /// the only hosts contacted for automatic `TrustedServersOnly` attachment
+    /// fetches and for pre-acceptance invite ratchet trees (an invite whose
+    /// tree is elsewhere is held until the user consents, so its sender cannot
+    /// learn the recipient's address). On default encrypted-media uploads
+    /// (`blossom_server: None`), MDK preserves group endpoint order for the
+    /// primary upload, runs a bounded best-effort mirror to a receiver-fetchable
+    /// server here (preferring one also in group endpoints) when the winning
+    /// primary server is not in this receiver-fetchable subset, and falls back
+    /// here only if every usable group endpoint fails.
     pub new_group_media_endpoints: Vec<String>,
     /// Blossom server for encrypted group images. Group state records no
     /// server, so every client sharing a group must use the same one.

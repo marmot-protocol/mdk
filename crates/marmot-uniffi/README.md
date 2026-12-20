@@ -2463,10 +2463,27 @@ per-endpoint network deadlines still apply.
 
 `maxFileMediaCiphertextBytes` includes a 16-byte AEAD tag for each attachment in
 the batch. This is a finite implementation bound, not a claimed server maximum.
-Uploads try policy endpoints in order. A server rejection or invalid descriptor
+Uploads without an explicit endpoint override preserve usable `blossom-v1` group
+endpoints in group policy order as primary targets (falling back to usable
+deployment `newGroupMediaEndpoints` only if every group endpoint fails). When
+the winning primary server is not in the sender's receiver-fetchable
+`newGroupMediaEndpoints` subset (entries whose `.bin` fetch URL fits within
+2,048 bytes), MDK runs a bounded, best-effort mirror of the same ciphertext and
+upload key to a receiver-fetchable deployment server (preferring one also in
+group endpoints; skipped when the primary is already receiver-fetchable in that
+deployment; non-fatal on mirror failure). Under `TrustedServersOnly`, automatic
+fetch requires a server trusted by the receiver's deployment to hold the
+ciphertext (alongside the receiver's category, network, sender, and size rules);
+when trusted servers terminally miss the blob and another usable locator exists,
+the attachment parks at `UntrustedHost` until explicit tap (whereas transient
+trusted-server failures retain normal retry behavior). See
+[Encrypted media endpoints](../marmot-app/README.md#encrypted-media-endpoints)
+for full routing, batch budget, and mirror metadata/retention details. A server
+rejection or invalid descriptor (including an unsafe or overlong locator URL)
 moves the upload to the next endpoint, with the same ciphertext and upload key.
 MDK never falls back to the account key. Cancellation stops the operation. An
-explicit endpoint override intentionally selects only that endpoint. Receiver
+explicit endpoint override intentionally selects only that endpoint without
+failover or mirroring. Receiver
 acquisition streams large bodies into private files, resumes protected ciphertext
 where valid, and authenticates before publishing bounded readable local assets.
 The stored copy becomes the sender's local attachment once the message is
