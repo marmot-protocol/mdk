@@ -150,6 +150,7 @@ mod relay_caps;
 mod relay_event_limits;
 mod relay_health;
 mod relay_list_replication;
+mod relay_repair;
 mod root_closers;
 mod root_runtime_lease;
 mod runtime;

@@ -1,40 +1,107 @@
 //! Lossless, consent-gated relay repair proposals over exact signed tags.
+//!
+//! Tag parsing, canonical endpoint matching, and lossless diff construction
+//! live in `crate::relay_repair`; this module applies onboarding's policy
+//! rules (retaining unsafe/invalid entries per mdk#3727, `removal_only`
+//! advice on passed steps, copying kind-10050 `r` tags when no `relay` tag
+//! exists yet, and checkpoint persistence).
 use super::*;
+use crate::relay_repair::{
+    LosslessTagDiff, ParsedRelayTag, RelayCapability, RelayListKind, RelayTagChange,
+    RelayTagDisposition, RelayTagRole, TagDiffBuilder, canonical_relay_key, parse_relay_tag,
+    parse_relay_tags,
+};
 
-fn relay_tag_name(step: OnboardingStep) -> &'static str {
+fn list_kind(step: OnboardingStep) -> RelayListKind {
     if step == OnboardingStep::Relays {
-        "r"
+        RelayListKind::Nip65
     } else {
-        "relay"
+        RelayListKind::Inbox
+    }
+}
+
+fn onboarding_role(role: RelayTagRole) -> OnboardingRelayTagRole {
+    match role {
+        RelayTagRole::Other => OnboardingRelayTagRole::Other,
+        RelayTagRole::Unmarked => OnboardingRelayTagRole::Unmarked,
+        RelayTagRole::Read => OnboardingRelayTagRole::Read,
+        RelayTagRole::Write => OnboardingRelayTagRole::Write,
+        RelayTagRole::Inbox => OnboardingRelayTagRole::Inbox,
+    }
+}
+
+fn shared_role(role: OnboardingRelayTagRole) -> RelayTagRole {
+    match role {
+        OnboardingRelayTagRole::Other => RelayTagRole::Other,
+        OnboardingRelayTagRole::Unmarked => RelayTagRole::Unmarked,
+        OnboardingRelayTagRole::Read => RelayTagRole::Read,
+        OnboardingRelayTagRole::Write => RelayTagRole::Write,
+        OnboardingRelayTagRole::Inbox => RelayTagRole::Inbox,
+    }
+}
+
+fn onboarding_capability(capability: RelayCapability) -> OnboardingRelayCapability {
+    match capability {
+        RelayCapability::None => OnboardingRelayCapability::None,
+        RelayCapability::Read => OnboardingRelayCapability::Read,
+        RelayCapability::Write => OnboardingRelayCapability::Write,
+        RelayCapability::ReadAndWrite => OnboardingRelayCapability::ReadAndWrite,
+        RelayCapability::Inbox => OnboardingRelayCapability::Inbox,
+    }
+}
+
+fn onboarding_disposition(disposition: RelayTagDisposition) -> OnboardingRelayTagDisposition {
+    match disposition {
+        RelayTagDisposition::Retained => OnboardingRelayTagDisposition::Retained,
+        RelayTagDisposition::Removed => OnboardingRelayTagDisposition::Removed,
+        RelayTagDisposition::Added => OnboardingRelayTagDisposition::Added,
+    }
+}
+
+fn onboarding_tag(tag: ParsedRelayTag) -> OnboardingRelayTag {
+    OnboardingRelayTag {
+        fields: tag.fields,
+        endpoint: tag.endpoint,
+        role: onboarding_role(tag.role),
+    }
+}
+
+fn onboarding_change(
+    change: RelayTagChange<OnboardingRelayRemovalReason>,
+) -> OnboardingRelayTagChange {
+    OnboardingRelayTagChange {
+        disposition: onboarding_disposition(change.disposition),
+        before_index: change.before_index.map(|value| value as u64),
+        after_index: change.after_index.map(|value| value as u64),
+        fields: change.tag.fields,
+        endpoint: change.tag.endpoint,
+        role: onboarding_role(change.tag.role),
+        restores: onboarding_capability(change.restores),
+        removal_reason: change
+            .removal_reason
+            .unwrap_or(OnboardingRelayRemovalReason::None),
+    }
+}
+
+fn repair_from_diff(
+    event: Option<&NostrTransportEvent>,
+    mode: OnboardingRelayRepairMode,
+    diff: LosslessTagDiff<OnboardingRelayRemovalReason>,
+) -> OnboardingRelayRepair {
+    let content = event.map(|value| value.content.clone()).unwrap_or_default();
+    OnboardingRelayRepair {
+        mode,
+        original_event_id: event.map(|value| value.id.clone()),
+        original_content: content.clone(),
+        proposed_content: content,
+        before_tags: diff.before_tags.into_iter().map(onboarding_tag).collect(),
+        after_tags: diff.after_tags.into_iter().map(onboarding_tag).collect(),
+        changes: diff.changes.into_iter().map(onboarding_change).collect(),
     }
 }
 
 pub(super) fn relay_tag(step: OnboardingStep, fields: Vec<String>) -> OnboardingRelayTag {
-    let relevant = fields
-        .first()
-        .is_some_and(|name| name == relay_tag_name(step));
-    let endpoint = relevant.then(|| fields.get(1).cloned()).flatten();
-    let role = if !relevant
-        || endpoint
-            .as_deref()
-            .is_none_or(|value| value.trim().is_empty())
-    {
-        OnboardingRelayTagRole::Other
-    } else if step == OnboardingStep::InboxRelays {
-        OnboardingRelayTagRole::Inbox
-    } else {
-        match fields.get(2).map(String::as_str) {
-            None => OnboardingRelayTagRole::Unmarked,
-            Some(marker) if marker.eq_ignore_ascii_case("read") => OnboardingRelayTagRole::Read,
-            Some(marker) if marker.eq_ignore_ascii_case("write") => OnboardingRelayTagRole::Write,
-            _ => OnboardingRelayTagRole::Other,
-        }
-    };
-    OnboardingRelayTag {
-        fields,
-        endpoint,
-        role,
-    }
+    onboarding_tag(parse_relay_tag(list_kind(step), fields))
 }
 
 pub(super) fn tag_change(
@@ -53,23 +120,6 @@ pub(super) fn tag_change(
         role: tag.role,
         restores,
         removal_reason: OnboardingRelayRemovalReason::None,
-    }
-}
-
-fn removal(
-    tag: &OnboardingRelayTag,
-    before_index: usize,
-    reason: OnboardingRelayRemovalReason,
-) -> OnboardingRelayTagChange {
-    OnboardingRelayTagChange {
-        removal_reason: reason,
-        ..tag_change(
-            tag,
-            OnboardingRelayTagDisposition::Removed,
-            Some(before_index),
-            None,
-            OnboardingRelayCapability::None,
-        )
     }
 }
 
@@ -100,50 +150,23 @@ pub(super) fn unusable_routes(
         .collect()
 }
 
-/// The routes a relay entry declares: (read, write, inbox).
-fn declared_roles(role: OnboardingRelayTagRole) -> (bool, bool, bool) {
-    match role {
-        OnboardingRelayTagRole::Unmarked => (true, true, false),
-        OnboardingRelayTagRole::Read => (true, false, false),
-        OnboardingRelayTagRole::Write => (false, true, false),
-        OnboardingRelayTagRole::Inbox => (false, false, true),
-        OnboardingRelayTagRole::Other => (false, false, false),
-    }
-}
-
 pub(super) fn manual_review(
     event: Option<&NostrTransportEvent>,
     before_tags: Vec<OnboardingRelayTag>,
 ) -> OnboardingRelayRepair {
-    let changes = before_tags
-        .iter()
-        .enumerate()
-        .map(|(index, tag)| {
-            tag_change(
-                tag,
-                OnboardingRelayTagDisposition::Retained,
-                Some(index),
-                Some(index),
-                OnboardingRelayCapability::None,
-            )
+    let parsed = before_tags
+        .into_iter()
+        .map(|tag| ParsedRelayTag {
+            fields: tag.fields,
+            endpoint: tag.endpoint,
+            role: shared_role(tag.role),
         })
         .collect();
-    let content = event.map(|value| value.content.clone()).unwrap_or_default();
-    OnboardingRelayRepair {
-        mode: OnboardingRelayRepairMode::ManualReview,
-        original_event_id: event.map(|value| value.id.clone()),
-        original_content: content.clone(),
-        proposed_content: content,
-        after_tags: before_tags.clone(),
-        before_tags,
-        changes,
-    }
-}
-
-fn push_unique(values: &mut Vec<String>, value: &str) {
-    if !values.iter().any(|existing| existing == value) {
-        values.push(value.to_owned());
-    }
+    repair_from_diff(
+        event,
+        OnboardingRelayRepairMode::ManualReview,
+        LosslessTagDiff::retain_all(parsed),
+    )
 }
 
 impl AccountSetup<'_> {
@@ -159,24 +182,32 @@ impl AccountSetup<'_> {
         unusable: &BTreeMap<String, OnboardingRelayRemovalReason>,
         removal_only: bool,
     ) -> (OnboardingRelayRepair, Vec<String>, Vec<String>) {
+        let kind = list_kind(step);
         let before = event
-            .map(|value| {
-                value
-                    .tags
-                    .iter()
-                    .cloned()
-                    .map(|fields| relay_tag(step, fields))
-                    .collect::<Vec<_>>()
-            })
+            .map(|value| parse_relay_tags(kind, &value.tags))
             .unwrap_or_default();
-        let manual = || (manual_review(event, before.clone()), Vec::new(), Vec::new());
         if event.is_some_and(|value| {
             value.kind != step.kind()
                 || !validate_onboarding_record(value).is_empty()
                 || value.created_at > unix_now_seconds() + FUTURE_CLOCK_SKEW
         }) {
-            return manual();
+            return (
+                repair_from_diff(
+                    event,
+                    OnboardingRelayRepairMode::ManualReview,
+                    LosslessTagDiff::retain_all(before),
+                ),
+                Vec::new(),
+                Vec::new(),
+            );
         }
+
+        // Canonicalize unusable keys so persisted checkpoints written with
+        // trailing-slash URL keys still match `canonical_relay_key`.
+        let canonical_unusable: BTreeMap<String, OnboardingRelayRemovalReason> = unusable
+            .iter()
+            .map(|(endpoint, &reason)| (canonical_relay_key(endpoint), reason))
+            .collect();
 
         let classifications = self.app().inner.relay_plane.classify_relay_endpoints(
             before
@@ -188,16 +219,16 @@ impl AccountSetup<'_> {
             .into_iter()
             .map(|classified| (classified.endpoint, classified.policy))
             .collect();
-        let relevant = |tag: &OnboardingRelayTag| {
-            tag.fields
-                .first()
-                .is_some_and(|name| name == relay_tag_name(step))
-        };
         let unusable_reason = |endpoint: &str| {
             (policies.get(endpoint) == Some(&RelayEndpointPolicy::Allowed))
-                .then(|| unusable.get(&relay_key(endpoint)).copied())
+                .then(|| {
+                    canonical_unusable
+                        .get(&canonical_relay_key(endpoint))
+                        .copied()
+                })
                 .flatten()
         };
+
         // A removal-only preview keeps, in tag order, the first unusable
         // endpoint (with all its tags) that declares a role no allowed entry
         // left in the list declares, and removes the rest.
@@ -205,23 +236,25 @@ impl AccountSetup<'_> {
         if removal_only {
             let mut covered = (false, false, false);
             let mut unusable_roles: HashMap<String, (bool, bool, bool)> = HashMap::new();
-            for tag in before.iter().filter(|tag| relevant(tag)) {
+            for tag in before.iter().filter(|tag| tag.role != RelayTagRole::Other) {
                 let Some(endpoint) = tag.endpoint.as_deref() else {
                     continue;
                 };
-                let (read, write, inbox) = declared_roles(tag.role);
+                let (read, write, inbox) = tag.role.declared_roles();
                 if unusable_reason(endpoint).is_some() {
-                    let roles = unusable_roles.entry(relay_key(endpoint)).or_default();
+                    let roles = unusable_roles
+                        .entry(canonical_relay_key(endpoint))
+                        .or_default();
                     *roles = (roles.0 || read, roles.1 || write, roles.2 || inbox);
                 } else if policies.get(endpoint) == Some(&RelayEndpointPolicy::Allowed) {
                     covered = (covered.0 || read, covered.1 || write, covered.2 || inbox);
                 }
             }
-            for tag in before.iter().filter(|tag| relevant(tag)) {
+            for tag in before.iter().filter(|tag| tag.role != RelayTagRole::Other) {
                 let Some(endpoint) = tag.endpoint.as_deref() else {
                     continue;
                 };
-                let key = relay_key(endpoint);
+                let key = canonical_relay_key(endpoint);
                 let Some(&(read, write, inbox)) = unusable_roles.get(&key) else {
                     continue;
                 };
@@ -231,116 +264,104 @@ impl AccountSetup<'_> {
                 }
             }
         }
-        let mut after = Vec::with_capacity(before.len() + 1);
-        let mut changes = Vec::with_capacity(before.len() + 1);
+
+        // Collect foreign `r` tags before moving `before` into the diff builder
+        // (used below if an inbox event has no allowed `relay` tag yet).
+        let r_urls: Vec<String> = if step == OnboardingStep::InboxRelays {
+            before
+                .iter()
+                .filter(|tag| tag.fields.first().is_some_and(|name| name == "r"))
+                .filter_map(|tag| tag.fields.get(1).cloned())
+                .filter(|url| !url.trim().is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let mut safe_endpoints = HashMap::new();
         let mut has_read = false;
         let mut has_write = false;
         let mut has_inbox = false;
-        let mut removed = 0;
-        for (index, tag) in before.iter().enumerate() {
-            if relevant(tag)
-                && let Some(endpoint) = tag
-                    .endpoint
-                    .as_ref()
-                    .filter(|_| tag.role != OnboardingRelayTagRole::Other)
-            {
+
+        let mut builder =
+            TagDiffBuilder::<OnboardingRelayRemovalReason>::with_removals(kind, before, |tag| {
+                let endpoint = tag.endpoint.as_deref()?;
+                let key = canonical_relay_key(endpoint);
                 if let Some(reason) = unusable_reason(endpoint)
-                    && !kept.contains(&relay_key(endpoint))
+                    && !kept.contains(&key)
                 {
-                    changes.push(removal(tag, index, reason));
-                    removed += 1;
-                    continue;
+                    return Some(reason);
                 }
                 match policies.get(endpoint) {
                     Some(RelayEndpointPolicy::Retired) => {
-                        changes.push(removal(tag, index, OnboardingRelayRemovalReason::Retired));
-                        removed += 1;
-                        continue;
+                        Some(OnboardingRelayRemovalReason::Retired)
                     }
                     // A route the direct dialer cannot use (unsafe, invalid,
                     // or unknown-marker) stays verbatim so lossless repair
                     // never forces a destructive reset (mdk#3727).
                     Some(RelayEndpointPolicy::Unsafe)
                     | Some(RelayEndpointPolicy::Invalid)
-                    | None => {}
+                    | None => None,
                     Some(RelayEndpointPolicy::Allowed) => {
                         safe_endpoints
-                            .entry(relay_key(endpoint))
-                            .or_insert_with(|| endpoint.clone());
-                        match tag.role {
-                            OnboardingRelayTagRole::Unmarked => {
-                                has_read = true;
-                                has_write = true;
-                            }
-                            OnboardingRelayTagRole::Read => has_read = true,
-                            OnboardingRelayTagRole::Write => has_write = true,
-                            OnboardingRelayTagRole::Inbox => has_inbox = true,
-                            OnboardingRelayTagRole::Other => unreachable!(),
-                        }
+                            .entry(key)
+                            .or_insert_with(|| endpoint.to_owned());
+                        let (read, write, inbox) = tag.role.declared_roles();
+                        has_read |= read;
+                        has_write |= write;
+                        has_inbox |= inbox;
+                        None
                     }
                 }
-            }
-            changes.push(tag_change(
-                tag,
-                OnboardingRelayTagDisposition::Retained,
-                Some(index),
-                Some(after.len()),
-                OnboardingRelayCapability::None,
-            ));
-            after.push(tag.clone());
-        }
+            });
+
+        let manual = |builder: TagDiffBuilder<OnboardingRelayRemovalReason>| {
+            (
+                repair_from_diff(
+                    event,
+                    OnboardingRelayRepairMode::ManualReview,
+                    builder.into_retain_all(),
+                ),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
         if step == OnboardingStep::InboxRelays && safe_endpoints.len() > MAX_RELAYS {
-            return manual();
+            return manual(builder);
         }
 
-        let mut added = false;
         // Some clients write NIP-65 `r` tags into kind-10050 inbox lists.
         // When no allowed `relay` tag exists yet, copy the allowed `r`-tag URLs
         // into `relay` tags (still bounded by MAX_RELAYS for inbox activation).
-        if step == OnboardingStep::InboxRelays && !has_inbox {
-            let r_urls: Vec<String> = before
-                .iter()
-                .filter(|tag| tag.fields.first().is_some_and(|name| name == "r"))
-                .filter_map(|tag| tag.fields.get(1).cloned())
-                .filter(|url| !url.trim().is_empty())
-                .collect();
-            if !r_urls.is_empty() {
-                let mut seen = HashSet::new();
-                let mut copied = Vec::new();
-                for classified in self
-                    .app()
-                    .inner
-                    .relay_plane
-                    .classify_relay_endpoints(r_urls)
+        if step == OnboardingStep::InboxRelays && !has_inbox && !r_urls.is_empty() {
+            let mut seen = HashSet::new();
+            let mut copied = Vec::new();
+            for classified in self
+                .app()
+                .inner
+                .relay_plane
+                .classify_relay_endpoints(r_urls)
+            {
+                if is_onion_relay(&classified.endpoint)
+                    || classified.policy != RelayEndpointPolicy::Allowed
                 {
-                    if is_onion_relay(&classified.endpoint)
-                        || classified.policy != RelayEndpointPolicy::Allowed
-                    {
-                        continue;
-                    }
-                    let endpoint = classified.endpoint.trim().to_owned();
-                    let key = relay_key(&endpoint);
-                    if !unusable.contains_key(&key) && seen.insert(key) {
-                        copied.push(endpoint);
-                    }
+                    continue;
                 }
-                if copied.len() > MAX_RELAYS {
-                    return manual();
+                let endpoint = classified.endpoint.trim().to_owned();
+                let key = canonical_relay_key(&endpoint);
+                if !canonical_unusable.contains_key(&key) && seen.insert(key) {
+                    copied.push(endpoint);
                 }
-                for endpoint in copied {
-                    let tag = relay_tag(step, vec!["relay".into(), endpoint]);
-                    changes.push(tag_change(
-                        &tag,
-                        OnboardingRelayTagDisposition::Added,
-                        None,
-                        Some(after.len()),
-                        OnboardingRelayCapability::Inbox,
-                    ));
-                    after.push(tag);
-                    has_inbox = true;
-                    added = true;
-                }
+            }
+            if copied.len() > MAX_RELAYS {
+                return manual(builder);
+            }
+            for endpoint in copied {
+                builder.push_added_tag(
+                    kind.make_tag(endpoint, RelayCapability::Inbox),
+                    RelayCapability::Inbox,
+                );
+                has_inbox = true;
             }
         }
 
@@ -357,89 +378,52 @@ impl AccountSetup<'_> {
                 .filter(|classified| classified.policy == RelayEndpointPolicy::Allowed)
                 .map(|classified| classified.endpoint.trim().to_owned())
                 // Never put back a route this preview treats as unusable.
-                .filter(|endpoint| !unusable.contains_key(&relay_key(endpoint)))
+                .filter(|endpoint| !canonical_unusable.contains_key(&canonical_relay_key(endpoint)))
                 .collect::<Vec<_>>();
             let can_add_new = step == OnboardingStep::Relays || safe_endpoints.len() < MAX_RELAYS;
             let candidate = allowed_defaults
                 .iter()
-                .find_map(|endpoint| safe_endpoints.get(&relay_key(endpoint)))
+                .find_map(|endpoint| safe_endpoints.get(&canonical_relay_key(endpoint)))
                 .or_else(|| can_add_new.then(|| allowed_defaults.first()).flatten());
             let Some(endpoint) = candidate else {
-                return manual();
+                return manual(builder);
             };
-            let (fields, restores) = if missing_inbox {
-                (
-                    vec!["relay".into(), endpoint.clone()],
-                    OnboardingRelayCapability::Inbox,
-                )
+            let restores = if missing_inbox {
+                RelayCapability::Inbox
             } else if missing_read && missing_write {
-                (
-                    vec!["r".into(), endpoint.clone()],
-                    OnboardingRelayCapability::ReadAndWrite,
-                )
+                RelayCapability::ReadAndWrite
             } else if missing_read {
-                (
-                    vec!["r".into(), endpoint.clone(), "read".into()],
-                    OnboardingRelayCapability::Read,
-                )
+                RelayCapability::Read
             } else {
-                (
-                    vec!["r".into(), endpoint.clone(), "write".into()],
-                    OnboardingRelayCapability::Write,
-                )
+                RelayCapability::Write
             };
-            let tag = relay_tag(step, fields);
-            changes.push(tag_change(
-                &tag,
-                OnboardingRelayTagDisposition::Added,
-                None,
-                Some(after.len()),
-                restores,
-            ));
-            after.push(tag);
-            added = true;
-        }
-        if removed == 0 && !added {
-            return manual();
+            builder.push_added_tag(kind.make_tag(endpoint.clone(), restores), restores);
         }
 
-        let mut read_relays = Vec::new();
-        let mut write_relays = Vec::new();
-        for tag in &after {
-            let Some(endpoint) = tag.endpoint.as_deref() else {
-                continue;
-            };
-            if policies.get(endpoint) == Some(&RelayEndpointPolicy::Invalid) {
-                continue;
-            }
-            match tag.role {
-                OnboardingRelayTagRole::Unmarked => {
-                    push_unique(&mut read_relays, endpoint);
-                    push_unique(&mut write_relays, endpoint);
-                }
-                OnboardingRelayTagRole::Read | OnboardingRelayTagRole::Inbox => {
-                    push_unique(&mut read_relays, endpoint);
-                }
-                OnboardingRelayTagRole::Write => push_unique(&mut write_relays, endpoint),
-                OnboardingRelayTagRole::Other => {}
-            }
+        let diff = builder.finish();
+        if diff.removed_count == 0 && diff.added_count == 0 {
+            return (
+                repair_from_diff(
+                    event,
+                    OnboardingRelayRepairMode::ManualReview,
+                    LosslessTagDiff::retain_all(diff.before_tags),
+                ),
+                Vec::new(),
+                Vec::new(),
+            );
         }
-        let content = event.map(|value| value.content.clone()).unwrap_or_default();
+
+        let (read_relays, write_relays) = diff.extract_read_write_relays(|endpoint| {
+            policies.get(endpoint) == Some(&RelayEndpointPolicy::Invalid)
+        });
+        let mode = match (diff.removed_count > 0, diff.added_count > 0) {
+            (true, true) => OnboardingRelayRepairMode::RemovalAndAdditive,
+            (true, false) => OnboardingRelayRepairMode::RemovalOnly,
+            (false, true) => OnboardingRelayRepairMode::Additive,
+            (false, false) => unreachable!(),
+        };
         (
-            OnboardingRelayRepair {
-                mode: match (removed > 0, added) {
-                    (true, true) => OnboardingRelayRepairMode::RemovalAndAdditive,
-                    (true, false) => OnboardingRelayRepairMode::RemovalOnly,
-                    (false, true) => OnboardingRelayRepairMode::Additive,
-                    (false, false) => unreachable!(),
-                },
-                original_event_id: event.map(|value| value.id.clone()),
-                original_content: content.clone(),
-                proposed_content: content,
-                before_tags: before,
-                after_tags: after,
-                changes,
-            },
+            repair_from_diff(event, mode, diff),
             read_relays,
             write_relays,
         )
