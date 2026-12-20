@@ -2374,6 +2374,7 @@ async fn run_app_runtime_account_worker(
             yield_to_convergence,
         );
         let mut run_scheduled = false;
+        let mut run_local_submission = false;
         tokio::select! {
             biased;
             _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
@@ -2858,11 +2859,12 @@ async fn run_app_runtime_account_worker(
                                     .await;
                                     active_catch_up = outcome.active;
                                     if outcome.local_submission_woke {
-                                        commands.owe_submission_turn(&mut pending);
-                                        if !local_submission_due {
-                                            local_submission_due = true;
-                                            local_submission_retry_at = TokioInstant::now();
-                                        }
+                                        wake_owed_submission(
+                                            &mut commands,
+                                            &mut pending,
+                                            &mut local_submission_due,
+                                            &mut local_submission_retry_at,
+                                        );
                                     }
                                     if let Some(stop) = outcome.worker_stopped {
                                         if stop.is_ok() {
@@ -2943,16 +2945,7 @@ async fn run_app_runtime_account_worker(
                 {
                     continue 'worker;
                 }
-                let retry = crate::client::boxed(|| {
-                    publish_next_local_submission(&mut client, &app, &shared, &unit, publish)
-                })
-                .await;
-                commands.took_submission_turn();
-                local_submission_due = retry.is_some();
-                if let Some(delay) = retry {
-                    local_submission_retry_at = TokioInstant::now() + delay;
-                    schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
-                }
+                run_local_submission = true;
             }
             _ = scheduled_convergence.timer.as_mut(), if !scheduled_convergence_held_for_test(&account_id_hex) => {
                 client.open_read_state_unit();
@@ -3107,13 +3100,9 @@ async fn run_app_runtime_account_worker(
                 // Durable work can arrive after a direct send ended the relay
                 // wait. Poll again before deciding whether it is owed a turn.
                 if yield_observation.now_or_never().is_some() {
-                    commands.owe_submission_turn(&mut pending);
-                    // Never erase the ordinary drain's contention/completion
-                    // backoff merely because another optional pass yielded.
-                    if !local_submission_due {
-                        local_submission_due = true;
-                        local_submission_retry_at = TokioInstant::now();
-                    }
+                    wake_owed_submission(
+                        &mut commands, &mut pending, &mut local_submission_due, &mut local_submission_retry_at,
+                    );
                 }
 
                 phase.finish(TelemetryOutcome::Success);
@@ -3179,11 +3168,9 @@ async fn run_app_runtime_account_worker(
                 .await;
                 active_catch_up = outcome.active;
                 if outcome.local_submission_woke {
-                    commands.owe_submission_turn(&mut pending);
-                    if !local_submission_due {
-                        local_submission_due = true;
-                        local_submission_retry_at = TokioInstant::now();
-                    }
+                    wake_owed_submission(
+                        &mut commands, &mut pending, &mut local_submission_due, &mut local_submission_retry_at,
+                    );
                 }
                 if let Some(succeeded) = outcome.startup_finished
                     && !client.device_unlinked()
@@ -3801,15 +3788,7 @@ async fn run_app_runtime_account_worker(
             _ = tokio::time::sleep_until(local_submission_retry_at),
                 if local_submission_due && !local_submission_service_owed => {
                 client.open_read_state_unit();
-                let retry = crate::client::boxed(|| {
-                    publish_next_local_submission(&mut client, &app, &shared, &unit, publish)
-                })
-                .await;
-                local_submission_due = retry.is_some();
-                if let Some(delay) = retry {
-                    local_submission_retry_at = TokioInstant::now() + delay;
-                    schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
-                }
+                run_local_submission = true;
             }
             result = presentation_wakeups.changed() => {
                 if result.is_ok() {
@@ -3953,6 +3932,20 @@ async fn run_app_runtime_account_worker(
                     )
                 })
                 .await;
+            }
+        }
+        if run_local_submission {
+            let retry = crate::client::boxed(|| {
+                publish_next_local_submission(&mut client, &app, &shared, &unit, publish)
+            })
+            .await;
+            if local_submission_service_owed {
+                commands.took_submission_turn();
+            }
+            local_submission_due = retry.is_some();
+            if let Some(delay) = retry {
+                local_submission_retry_at = TokioInstant::now() + delay;
+                schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
             }
         }
         if run_scheduled {
@@ -6067,25 +6060,15 @@ async fn handle_startup_hydration_command(
             mut respond,
         } => {
             respond.dispatched();
-            if let Some(queued) = queued {
-                (*queued).finish(if respond.is_closed() {
-                    TelemetryOutcome::Cancelled
-                } else {
-                    TelemetryOutcome::Success
-                });
-            }
-            if !respond.is_closed() {
-                client.register_conversation_capture(observer);
-                let capture = client
-                    .runtime_telemetry
-                    .as_ref()
-                    .map(|t| t.observe(RuntimeOp::ConversationCapture));
-                let result = capture_conversation(client, &group_id, *query, &store_epoch);
-                if let Some(capture) = capture {
-                    capture.finish(super::conversation_window::telemetry_outcome(&result));
-                }
-                let _ = reply(respond, result, client);
-            }
+            serve_conversation_capture(
+                client,
+                queued,
+                &group_id,
+                *query,
+                &store_epoch,
+                observer,
+                respond,
+            );
         }
         AccountWorkerCommand::GroupMlsState {
             group_id,
@@ -6115,8 +6098,7 @@ async fn handle_startup_hydration_command(
             // commands the pipeline defers and behind a forget accepted
             // before it.
             respond.dispatched();
-            let failure = hydrate_named_groups(client, &group_ids);
-            acknowledge_hydration(client, respond, failure);
+            acknowledge_hydration(client, &group_ids, respond);
         }
         // A forget runs at its position, as it does once startup ends, so no
         // command accepted after it, a read's hydration request included,
@@ -7600,30 +7582,56 @@ fn acknowledge_from_published(
     }
 }
 
-/// Hydrate the named groups in order, as the group reads did before they
-/// answered from A: the first hydration error, if any, is the read's.
-fn hydrate_named_groups(client: &mut AppClient, group_ids: &[GroupId]) -> Option<AppError> {
-    group_ids.iter().find_map(|group_id| {
-        let resolved = match client.resolve_group_id(group_id) {
-            Ok(id) => id,
-            Err(error) => return Some(error),
-        };
-        client
-            .runtime
-            .ensure_group_hydrated(&resolved)
-            .err()
-            .map(AppError::from)
-    })
+fn serve_conversation_capture(
+    client: &mut AppClient,
+    queued: Option<Box<Observation>>,
+    group_id: &GroupId,
+    query: storage_sqlite::ConversationWindowQuery,
+    store_epoch: &[u8],
+    observer: Option<std::sync::Weak<super::SendCapture>>,
+    respond: ReadReply<Result<CapturedConversation, ConversationWindowError>>,
+) {
+    if let Some(queued) = queued {
+        (*queued).finish(if respond.is_closed() {
+            TelemetryOutcome::Cancelled
+        } else {
+            TelemetryOutcome::Success
+        });
+    }
+    if respond.is_closed() {
+        return;
+    }
+    client.register_conversation_capture(observer);
+    let capture = client
+        .runtime_telemetry
+        .as_ref()
+        .map(|t| t.observe(RuntimeOp::ConversationCapture));
+    let result = capture_conversation(client, group_id, query, store_epoch);
+    if let Some(capture) = capture {
+        capture.finish(super::conversation_window::telemetry_outcome(&result));
+    }
+    let _ = reply(respond, result, client);
 }
 
-/// Answer a hydration request at a quiescent point: publish A, then reply
-/// with that version, which shows each named group live, quarantined or
-/// gone (mdk#3273 PR 4).
+fn resolve_and_hydrate_group(
+    client: &mut AppClient,
+    group_id: &GroupId,
+) -> Result<GroupId, AppError> {
+    let resolved = client.resolve_group_id(group_id)?;
+    client.runtime.ensure_group_hydrated(&resolved)?;
+    Ok(resolved)
+}
+
+/// Hydrate in request order, stopping at the first error. Publish A, then
+/// reply with that version and the error, if any (mdk#3273 PR 4).
 fn acknowledge_hydration(
-    client: &AppClient,
+    client: &mut AppClient,
+    group_ids: &[GroupId],
     respond: ReadReply<Result<crate::client::read_state::HydrationAck, AppError>>,
-    failure: Option<AppError>,
 ) {
+    let failure = group_ids
+        .iter()
+        .find_map(|group_id| resolve_and_hydrate_group(client, group_id).err());
     client.publish_read_state();
     let ack = client
         .published_read_state()
@@ -8597,25 +8605,15 @@ fn account_worker_command_future<'a>(
             observer,
             respond,
         } => crate::client::boxed(move || async move {
-            if let Some(queued) = queued {
-                (*queued).finish(if respond.is_closed() {
-                    TelemetryOutcome::Cancelled
-                } else {
-                    TelemetryOutcome::Success
-                });
-            }
-            if !respond.is_closed() {
-                client.register_conversation_capture(observer);
-                let capture = client
-                    .runtime_telemetry
-                    .as_ref()
-                    .map(|t| t.observe(RuntimeOp::ConversationCapture));
-                let result = capture_conversation(client, &group_id, *query, &store_epoch);
-                if let Some(capture) = capture {
-                    capture.finish(super::conversation_window::telemetry_outcome(&result));
-                }
-                let _ = reply(respond, result, client);
-            }
+            serve_conversation_capture(
+                client,
+                queued,
+                &group_id,
+                *query,
+                &store_epoch,
+                observer,
+                respond,
+            );
             true
         }),
         AccountWorkerCommand::GroupMlsState { group_id, respond } => {
@@ -8633,8 +8631,7 @@ fn account_worker_command_future<'a>(
         }
         AccountWorkerCommand::HydrateGroups { group_ids, respond } => {
             crate::client::boxed(move || async move {
-                let failure = hydrate_named_groups(client, &group_ids);
-                acknowledge_hydration(client, respond, failure);
+                acknowledge_hydration(client, &group_ids, respond);
                 true
             })
         }
@@ -8718,11 +8715,8 @@ fn account_worker_command_future<'a>(
             component_id,
             respond,
         } => crate::client::boxed(move || async move {
-            let result = (|| {
-                let resolved = client.resolve_group_id(&group_id)?;
-                client.runtime.ensure_group_hydrated(&resolved)?;
-                client.group_app_component(&resolved, component_id)
-            })();
+            let result = resolve_and_hydrate_group(client, &group_id)
+                .and_then(|resolved| client.group_app_component(&resolved, component_id));
             diagnostics.respond(respond, result, client);
             true
         }),
@@ -10093,9 +10087,22 @@ fn group_recovery_after_hydration(
     client: &mut AppClient,
     group_id: &GroupId,
 ) -> Result<crate::GroupRecoveryStatus, AppError> {
-    let resolved = client.resolve_group_id(group_id)?;
-    client.runtime.ensure_group_hydrated(&resolved)?;
+    let resolved = resolve_and_hydrate_group(client, group_id)?;
     client.group_recovery_status(&resolved)
+}
+
+fn wake_owed_submission(
+    commands: &mut WorkerInbox,
+    pending: &mut VecDeque<QueuedCommand>,
+    due: &mut bool,
+    retry_at: &mut TokioInstant,
+) {
+    commands.owe_submission_turn(pending);
+    // A yielding pass must not shorten the ordinary drain's backoff.
+    if !*due {
+        *due = true;
+        *retry_at = TokioInstant::now();
+    }
 }
 
 fn local_submission_pending(
@@ -10290,8 +10297,7 @@ pub(super) fn group_roster_after_hydration(
     client: &mut AppClient,
     group_id: &GroupId,
 ) -> Result<crate::groups::AppGroupRosterSession, AppError> {
-    let resolved = client.resolve_group_id(group_id)?;
-    client.runtime.ensure_group_hydrated(&resolved)?;
+    let resolved = resolve_and_hydrate_group(client, group_id)?;
     client.group_roster_session(&resolved)
 }
 
@@ -10316,9 +10322,7 @@ fn member_ids_page_after_hydration(
     // that gate so callers never receive a partial page.
     let mut resolved_ids = Vec::with_capacity(group_ids.len());
     for group_id in group_ids {
-        let resolved = client.resolve_group_id(group_id)?;
-        let _live = client.runtime.ensure_group_hydrated(&resolved)?;
-        resolved_ids.push(resolved);
+        resolved_ids.push(resolve_and_hydrate_group(client, group_id)?);
     }
     client.member_ids_page(&resolved_ids)
 }
@@ -12346,8 +12350,7 @@ mod tests {
         // The worker's arms, in that order.
         let _ = respond.send(client.forget_group_local(&group).await);
         assert!(forgotten.await.unwrap().unwrap());
-        let failure = hydrate_named_groups(&mut client, &group_ids);
-        acknowledge_hydration(&client, ack_reply, failure);
+        acknowledge_hydration(&mut client, &group_ids, ack_reply);
         let ack = ack.await.unwrap().unwrap();
         assert!(ack.failure.is_none());
         assert!(!ack.state.groups.contains_key(&group));
