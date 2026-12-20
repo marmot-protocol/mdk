@@ -11,12 +11,11 @@
 )]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use cgka_engine::canonicalization::ConvergenceStatus;
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::key_package::key_package_metadata;
-use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
+use cgka_engine::provider::{EngineCrypto, EngineOpenMlsProvider, new_crypto};
 use cgka_engine::{
     DEFAULT_CIPHERSUITE, Engine, EngineBuilder, PushRecordV2VerificationInput,
     leaf_advertises_push_v2, leaf_instance_id_of_leaf,
@@ -53,52 +52,28 @@ use openmls::group::MlsGroup;
 use openmls::prelude::{
     KeyPackage as MlsKeyPackage, MlsMessageBodyIn, MlsMessageIn, ProtocolVersion,
 };
-use openmls_basic_credential::SignatureKeyPair;
 use sha2::{Digest, Sha256};
 use storage_sqlite::SqliteAccountStorage;
 use tls_codec::{Deserialize as _, Serialize as _};
 
-use crate::support;
+use crate::capabilities::fixtures::{
+    builder, create_legacy_group, found_group, group_request, memory, peel, publish, read_signer,
+};
 use crate::support::raw_inbox::{join_raw, raw_welcome_message, seal_and_bind};
-
-fn pad32(name: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
 
 fn sha256_id(bytes: &[u8]) -> MessageId {
     MessageId::new(Sha256::digest(bytes).to_vec())
 }
 
-#[derive(Clone, Default)]
-struct FixedClock(Arc<AtomicU64>);
-
-impl FixedClock {
-    fn at(ts: u64) -> Self {
-        Self(Arc::new(AtomicU64::new(ts)))
-    }
-}
+struct FixedClock(u64);
 
 impl WallClock for FixedClock {
     fn now(&self) -> Timestamp {
-        Timestamp(self.0.load(Ordering::SeqCst))
+        Timestamp(self.0)
     }
 
     fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst).saturating_mul(1_000)
+        self.0.saturating_mul(1_000)
     }
 }
 
@@ -110,15 +85,7 @@ impl TransportPeeler for MockPeeler {
         msg: &PreparedGroupMessage<'_>,
         _ctx: &GroupContextSnapshot,
     ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
+        Ok(peel(msg.message))
     }
 
     fn wrap_group_message(
@@ -126,20 +93,26 @@ impl TransportPeeler for MockPeeler {
         payload: &EncryptedPayload,
         ctx: &GroupContextSnapshot,
     ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: sha256_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: Vec::new(),
-            source: TransportSource("push-v2-mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: ctx.transport_group_id().unwrap_or_default().to_vec(),
-            },
-        })
+        Ok(push_message(
+            payload.ciphertext.clone(),
+            ctx.transport_group_id().unwrap_or_default().to_vec(),
+            "push-v2-mock",
+        ))
     }
 }
 
-fn push_v2_registry() -> FeatureRegistry {
+fn push_message(payload: Vec<u8>, transport_group_id: Vec<u8>, source: &str) -> TransportMessage {
+    TransportMessage {
+        id: sha256_id(&payload),
+        payload,
+        timestamp: Timestamp(0),
+        causal_deps: vec![],
+        source: TransportSource(source.into()),
+        envelope: TransportEnvelope::GroupMessage { transport_group_id },
+    }
+}
+
+fn pre_push_registry() -> FeatureRegistry {
     let mut r = FeatureRegistry::new();
     r.register(
         Feature("marmot.feature.self_remove"),
@@ -149,6 +122,11 @@ fn push_v2_registry() -> FeatureRegistry {
             description: "MIP-03 SelfRemove",
         },
     );
+    r
+}
+
+fn push_v2_registry() -> FeatureRegistry {
+    let mut r = pre_push_registry();
     r.register(
         PUSH_NOTIFICATIONS_V2_FEATURE,
         CapabilityRequirement {
@@ -161,8 +139,7 @@ fn push_v2_registry() -> FeatureRegistry {
 }
 
 fn components_with_push_v2() -> Vec<AppComponentId> {
-    let mut ids: Vec<AppComponentId> = default_group_components().into_iter().collect();
-    ids.push(NOSTR_ROUTING_COMPONENT_ID);
+    let mut ids = components_without_push_v2();
     ids.push(LEAF_INSTANCE_COMPONENT_ID);
     ids
 }
@@ -173,40 +150,77 @@ fn components_without_push_v2() -> Vec<AppComponentId> {
     ids
 }
 
-fn open_client_on(
-    storage: SqliteAccountStorage,
-    seed: &[u8],
-    registry: FeatureRegistry,
-    supported_components: Vec<AppComponentId>,
-    legacy: bool,
-) -> Engine<SqliteAccountStorage> {
-    let mut builder = EngineBuilder::new(storage)
-        .identity(pad32(seed))
-        .account_identity_proof_signer(support::proof_signer(seed))
-        .feature_registry(registry)
-        .supported_app_components(supported_components)
-        .maintenance_sources(Arc::new(FixedClock::at(1_700_000_000)), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler));
-    if legacy {
-        builder = builder.legacy_compatibility_profile();
-    } else {
-        builder = builder.protocol_profile(ProtocolProfile::Current);
-    }
+fn push_builder(storage: SqliteAccountStorage, seed: &[u8]) -> EngineBuilder<SqliteAccountStorage> {
+    builder(seed, storage, push_v2_registry(), Box::new(MockPeeler))
+        .supported_app_components(components_with_push_v2())
+        .maintenance_sources(Arc::new(FixedClock(1_700_000_000)), Arc::new(OsEntropy))
+}
+
+fn open(builder: EngineBuilder<SqliteAccountStorage>) -> Engine<SqliteAccountStorage> {
     let mut engine = builder.build().unwrap();
     engine.hydrate_all_stored_groups().unwrap();
     engine
 }
 
 fn open_push_v2_client(seed: &[u8]) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
-    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let engine = open_client_on(
-        storage.clone(),
-        seed,
-        push_v2_registry(),
-        components_with_push_v2(),
-        false,
-    );
+    let storage = memory();
+    let engine =
+        open(push_builder(storage.clone(), seed).protocol_profile(ProtocolProfile::Current));
     (engine, storage)
+}
+
+fn legacy_welcome(
+    crypto: &EngineCrypto,
+    creator_seed: &[u8],
+    bob_seed: &[u8],
+    name: &str,
+    configure: impl FnOnce(&mut openmls::extensions::Extensions<openmls::group::GroupContext>),
+) -> Result<GroupId, EngineError> {
+    let storage = memory();
+    let mut creator =
+        open(push_builder(storage.clone(), creator_seed).legacy_compatibility_profile());
+    let mut bob = open(push_builder(memory(), bob_seed).legacy_compatibility_profile());
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let (gid, created) = creator.create_group(group_request(name, vec![])).unwrap();
+    if let SendResult::GroupCreated { pending, .. } = created {
+        creator.confirm_published(pending).unwrap();
+    }
+    let base = load_mls_group(&storage, &gid);
+    let base_leaf = base.own_leaf_node().unwrap();
+    let mut gc_exts = base.extensions().clone();
+    configure(&mut gc_exts);
+    let legacy_cfg = openmls::group::MlsGroupCreateConfig::builder()
+        .ciphersuite(DEFAULT_CIPHERSUITE)
+        .capabilities(base_leaf.capabilities().clone())
+        .with_leaf_node_extensions(base_leaf.extensions().clone())
+        .unwrap()
+        .with_group_context_extensions(gc_exts)
+        .use_ratchet_tree_extension(true)
+        .wire_format_policy(cgka_engine::wire_format::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+        .build();
+    let provider =
+        EngineOpenMlsProvider::<SqliteAccountStorage>::new(crypto, storage.mls_storage());
+    let signer = read_signer(&storage, base_leaf.signature_key().as_slice());
+    let signer_ref = signer.signer(crypto);
+    let mut group = MlsGroup::new(
+        &provider,
+        &signer_ref,
+        &legacy_cfg,
+        openmls::prelude::CredentialWithKey {
+            credential: openmls::prelude::BasicCredential::new(
+                creator.self_id().as_slice().to_vec(),
+            )
+            .into(),
+            signature_key: signer.public().into(),
+        },
+    )
+    .unwrap();
+    let (_, welcome, _) = group
+        .add_members(&provider, &signer_ref, &[decode_mls_kp(bob_kp.bytes())])
+        .unwrap();
+    let bytes = welcome.tls_serialize_detached().unwrap();
+    let message = raw_welcome_message(sha256_id(&bytes), bytes, bob.self_id());
+    join_raw(&mut bob, message)
 }
 
 fn decode_mls_kp(bytes: &[u8]) -> MlsKeyPackage {
@@ -232,11 +246,7 @@ fn commit_and_converge(
     gid: &GroupId,
     intent: SendIntent,
 ) {
-    let (msg, pending) = match sender.send(intent).unwrap() {
-        SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    sender.confirm_published(pending).unwrap();
+    let msg = publish(sender, intent);
     for peer in peers {
         assert!(matches!(
             peer.ingest(msg.clone()).unwrap(),
@@ -303,22 +313,17 @@ fn founding_welcome_preservation_upgrade_and_verification_matrix() {
     let (mut bob, bob_storage) = open_push_v2_client(b"bob-push-v2");
 
     // Pre-0x8013 upgrading client (starts without 0x8013/0xf2e3, reopens later with them).
-    let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut old_reg = FeatureRegistry::new();
-    old_reg.register(
-        Feature("marmot.feature.self_remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03 SelfRemove",
-        },
-    );
-    let mut carol = open_client_on(
-        carol_storage.clone(),
-        b"carol-push-v2",
-        old_reg,
-        components_without_push_v2(),
-        false,
+    let carol_storage = memory();
+    let mut carol = open(
+        builder(
+            b"carol-push-v2",
+            carol_storage.clone(),
+            pre_push_registry(),
+            Box::new(MockPeeler),
+        )
+        .supported_app_components(components_without_push_v2())
+        .maintenance_sources(Arc::new(FixedClock(1_700_000_000)), Arc::new(OsEntropy))
+        .protocol_profile(ProtocolProfile::Current),
     );
 
     let bob_kp = bob.fresh_key_package().unwrap();
@@ -326,30 +331,15 @@ fn founding_welcome_preservation_upgrade_and_verification_matrix() {
 
     // Founding creator gets a fresh non-zero LeafNode[0x8013] per group.
     let (gid_a, created_a) = alice
-        .create_group(CreateGroupRequest {
-            name: "group a".into(),
-            description: String::new(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("group a", vec![bob_kp, carol_kp]))
         .unwrap();
     let welcomes_a = match created_a {
         SendResult::FoundingGroupCreated { welcomes } => welcomes,
         other => panic!("expected FoundingGroupCreated, got {other:?}"),
     };
-    let (gid_b, created_b) = alice
-        .create_group(CreateGroupRequest {
-            name: "group b".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+    let (gid_b, _) = alice
+        .create_group(group_request("group b", vec![]))
         .unwrap();
-    if let SendResult::FoundingGroupCreated { .. } = created_b {}
 
     let alice_inst_a = alice
         .own_leaf_instance_id(&gid_a)
@@ -596,12 +586,9 @@ fn founding_welcome_preservation_upgrade_and_verification_matrix() {
 
     // Upgraded pre-0x8013 member Carol detects missing 0x8013 and installs it on SelfUpdate.
     drop(carol);
-    let mut carol = open_client_on(
-        carol_storage.clone(),
-        b"carol-push-v2",
-        push_v2_registry(),
-        components_with_push_v2(),
-        false,
+    let mut carol = open(
+        push_builder(carol_storage.clone(), b"carol-push-v2")
+            .protocol_profile(ProtocolProfile::Current),
     );
     assert!(
         carol
@@ -683,23 +670,15 @@ fn removal_and_readd_at_same_leaf_index_reusing_last_resort_kp_isolates_records(
         .unwrap()
         .leaf_signature_key;
 
-    let (gid, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "readd isolation".into(),
-            description: String::new(),
-            members: vec![bob_last_resort_kp.clone(), carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcomes = match created {
-        SendResult::FoundingGroupCreated { welcomes } => welcomes,
-        other => panic!("expected FoundingGroupCreated, got {other:?}"),
-    };
-    let sealed = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut bob, sealed[0].clone()).unwrap();
-    join_raw(&mut carol, sealed[1].clone()).unwrap();
+    let (gid, mut sealed) = found_group(
+        &mut alice,
+        group_request(
+            "readd isolation",
+            vec![bob_last_resort_kp.clone(), carol_kp],
+        ),
+    );
+    join_raw(&mut bob, sealed.remove(0)).unwrap();
+    join_raw(&mut carol, sealed.remove(0)).unwrap();
 
     commit_and_converge(
         &mut bob,
@@ -788,8 +767,7 @@ fn removal_and_readd_at_same_leaf_index_reusing_last_resort_kp_isolates_records(
         .converge_stored_openmls_messages_at(&gid, u64::MAX)
         .unwrap();
 
-    let readd_sealed = seal_and_bind(&mut alice, &readd_welcomes);
-    let mut readd_welcome = readd_sealed[0].clone();
+    let mut readd_welcome = seal_and_bind(&mut alice, &readd_welcomes).remove(0);
     // Stamp strictly after Bob's forget_group_local cutoff (FixedClock 1_700_000_000)
     // and authenticate sender for reset replacement.
     readd_welcome.timestamp = Timestamp(1_700_000_001);
@@ -901,12 +879,8 @@ fn group_context_0x8013_prohibition_and_non_fork_tolerance() {
     // 1. Refuse 0xf2e3 in required_features.
     let feat_err = alice
         .create_group(CreateGroupRequest {
-            name: "bad feature".into(),
-            description: String::new(),
-            members: vec![],
             required_features: vec![PUSH_NOTIFICATIONS_V2_FEATURE],
-            app_components: vec![],
-            initial_admins: vec![],
+            ..group_request("bad feature", vec![])
         })
         .unwrap_err();
     assert!(matches!(feat_err, EngineError::Other(_)), "{feat_err:?}");
@@ -914,35 +888,17 @@ fn group_context_0x8013_prohibition_and_non_fork_tolerance() {
     // 2. Refuse local creation with 0x8013 data in GroupContext.
     let data_err = alice
         .create_group(CreateGroupRequest {
-            name: "bad component".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
             app_components: vec![AppComponentData {
                 component_id: LEAF_INSTANCE_COMPONENT_ID,
                 data: vec![0xaa; 32],
             }],
-            initial_admins: vec![],
+            ..group_request("bad component", vec![])
         })
         .unwrap_err();
     assert!(data_err.to_string().contains("0x8013"), "{data_err}");
 
-    let (gid, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "policy group".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcomes = match created {
-        SendResult::FoundingGroupCreated { welcomes } => welcomes,
-        other => panic!("expected FoundingGroupCreated, got {other:?}"),
-    };
-    let sealed = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut bob, sealed[0].clone()).unwrap();
+    let (gid, mut sealed) = found_group(&mut alice, group_request("policy group", vec![bob_kp]));
+    join_raw(&mut bob, sealed.remove(0)).unwrap();
 
     // 3. Refuse UpdateAppComponents requiring 0x8013 or writing 0x8013 in GroupContext.
     let mut bad_required = decode_components_list(
@@ -1000,12 +956,7 @@ fn group_context_0x8013_prohibition_and_non_fork_tolerance() {
         .signature_key()
         .as_slice()
         .to_vec();
-    let signer_kp = SignatureKeyPair::read(
-        alice_storage.mls_storage(),
-        &alice_sig_pk,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .unwrap();
+    let signer_kp = read_signer(&alice_storage, &alice_sig_pk);
     let signer = signer_kp.signer(&crypto);
     let params = openmls::prelude::LeafNodeParameters::builder()
         .with_extensions(bad_leaf_ext)
@@ -1023,16 +974,7 @@ fn group_context_0x8013_prohibition_and_non_fork_tolerance() {
         .transport_group_id()
         .unwrap()
         .to_vec();
-    let msg = TransportMessage {
-        id: sha256_id(&commit_bytes),
-        payload: commit_bytes,
-        timestamp: Timestamp(0),
-        causal_deps: Vec::new(),
-        source: TransportSource("non-fork-test".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: route,
-        },
-    };
+    let msg = push_message(commit_bytes, route, "non-fork-test");
     assert!(matches!(
         bob.ingest(msg).unwrap(),
         IngestOutcome::Buffered { .. }
@@ -1048,12 +990,9 @@ fn group_context_0x8013_prohibition_and_non_fork_tolerance() {
     );
     // Reload alice from alice_storage so the Engine reflects the Epoch 2 state we merged directly.
     drop(alice);
-    let alice = open_client_on(
-        alice_storage.clone(),
-        b"policy-alice",
-        push_v2_registry(),
-        components_with_push_v2(),
-        false,
+    let alice = open(
+        push_builder(alice_storage.clone(), b"policy-alice")
+            .protocol_profile(ProtocolProfile::Current),
     );
     assert_eq!(bob.epoch(&gid).unwrap(), EpochId(2));
     assert_eq!(
@@ -1077,100 +1016,29 @@ fn group_context_0x8013_prohibition_and_non_fork_tolerance() {
     // 5. Legacy GroupContext requiring 0x8013 in Welcome MUST be rejected by joiner
     //    (control without 0x8013 joins cleanly).
     let attempt_legacy_0x8013_welcome = |require_0x8013: bool| {
-        let mut legacy_creator_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-        let mut legacy_creator = open_client_on(
-            legacy_creator_storage.clone(),
-            b"legacy-creator",
-            push_v2_registry(),
-            components_with_push_v2(),
-            true,
-        );
-        let legacy_bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-        let mut legacy_bob = open_client_on(
-            legacy_bob_storage,
-            b"legacy-bob",
-            push_v2_registry(),
-            components_with_push_v2(),
-            true,
-        );
-        let legacy_bob_kp = legacy_bob.fresh_key_package().unwrap();
-
-        let (tmp_gid, tmp_created) = legacy_creator
-            .create_group(CreateGroupRequest {
-                name: "legacy 0x8013 base".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        if let SendResult::GroupCreated { pending, .. } = tmp_created {
-            legacy_creator.confirm_published(pending).unwrap();
-        }
-        let base_mls = load_mls_group(&legacy_creator_storage, &tmp_gid);
-        let base_leaf = base_mls.own_leaf_node().unwrap();
-        let mut gc_exts = base_mls.extensions().clone();
-        let mut gc_dict = gc_exts.app_data_dictionary().unwrap().dictionary().clone();
-        let mut required_set = default_group_components();
-        if require_0x8013 {
-            required_set.insert(LEAF_INSTANCE_COMPONENT_ID);
-            gc_dict.insert(LEAF_INSTANCE_COMPONENT_ID, vec![0xaa; 32]);
-        }
-        gc_dict.insert(
-            APP_COMPONENTS_COMPONENT_ID,
-            encode_components_list(&required_set),
-        );
-        gc_exts
-            .add_or_replace(Extension::AppDataDictionary(
-                AppDataDictionaryExtension::new(gc_dict),
-            ))
-            .unwrap();
-        let _ = &mut legacy_creator_storage;
-        let legacy_cfg = openmls::group::MlsGroupCreateConfig::builder()
-            .ciphersuite(DEFAULT_CIPHERSUITE)
-            .capabilities(base_leaf.capabilities().clone())
-            .with_leaf_node_extensions(base_leaf.extensions().clone())
-            .unwrap()
-            .with_group_context_extensions(gc_exts)
-            .use_ratchet_tree_extension(true)
-            .wire_format_policy(cgka_engine::wire_format::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
-            .build();
-        let legacy_prov = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
+        legacy_welcome(
             &crypto,
-            legacy_creator_storage.mls_storage(),
-        );
-        let leg_signer = SignatureKeyPair::read(
-            legacy_creator_storage.mls_storage(),
-            base_leaf.signature_key().as_slice(),
-            DEFAULT_CIPHERSUITE.signature_algorithm(),
-        )
-        .unwrap();
-        let leg_signer_ref = leg_signer.signer(&crypto);
-        let mut leg_mls = MlsGroup::new(
-            &legacy_prov,
-            &leg_signer_ref,
-            &legacy_cfg,
-            openmls::prelude::CredentialWithKey {
-                credential: openmls::prelude::BasicCredential::new(
-                    legacy_creator.self_id().as_slice().to_vec(),
-                )
-                .into(),
-                signature_key: leg_signer.public().into(),
+            b"legacy-creator",
+            b"legacy-bob",
+            "legacy 0x8013 base",
+            |gc_exts| {
+                let mut gc_dict = gc_exts.app_data_dictionary().unwrap().dictionary().clone();
+                let mut required_set = default_group_components();
+                if require_0x8013 {
+                    required_set.insert(LEAF_INSTANCE_COMPONENT_ID);
+                    gc_dict.insert(LEAF_INSTANCE_COMPONENT_ID, vec![0xaa; 32]);
+                }
+                gc_dict.insert(
+                    APP_COMPONENTS_COMPONENT_ID,
+                    encode_components_list(&required_set),
+                );
+                gc_exts
+                    .add_or_replace(Extension::AppDataDictionary(
+                        AppDataDictionaryExtension::new(gc_dict),
+                    ))
+                    .unwrap();
             },
         )
-        .unwrap();
-        let parsed_leg_kp = decode_mls_kp(legacy_bob_kp.bytes());
-        let (_, welcome_out, _) = leg_mls
-            .add_members(&legacy_prov, &leg_signer_ref, &[parsed_leg_kp])
-            .unwrap();
-        let leg_welcome_bytes = welcome_out.tls_serialize_detached().unwrap();
-        let leg_msg = raw_welcome_message(
-            sha256_id(&leg_welcome_bytes),
-            leg_welcome_bytes,
-            legacy_bob.self_id(),
-        );
-        join_raw(&mut legacy_bob, leg_msg)
     };
     attempt_legacy_0x8013_welcome(false)
         .expect("control Legacy Welcome without 0x8013 must join cleanly");
@@ -1182,12 +1050,7 @@ fn group_context_0x8013_prohibition_and_non_fork_tolerance() {
 
     // 6. Verify inbound GroupContextExtensions proposal requiring 0x8013 is rejected cleanly.
     let mut gce_alice = load_mls_group(&alice_storage, &gid);
-    let gce_signer = SignatureKeyPair::read(
-        alice_storage.mls_storage(),
-        &alice_sig_pk,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .unwrap();
+    let gce_signer = read_signer(&alice_storage, &alice_sig_pk);
     let gce_signer_ref = gce_signer.signer(&crypto);
     let mut gce_exts = gce_alice.extensions().clone();
     let mut gce_dict = gce_exts.app_data_dictionary().unwrap().dictionary().clone();
@@ -1211,16 +1074,7 @@ fn group_context_0x8013_prohibition_and_non_fork_tolerance() {
         .unwrap()
         .to_vec();
     let prop_outcome = bob
-        .ingest(TransportMessage {
-            id: sha256_id(&prop_bytes),
-            payload: prop_bytes,
-            timestamp: Timestamp(0),
-            causal_deps: Vec::new(),
-            source: TransportSource("bad-gce-proposal".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: route,
-            },
-        })
+        .ingest(push_message(prop_bytes, route, "bad-gce-proposal"))
         .unwrap();
     assert!(matches!(
         prop_outcome,
@@ -1243,12 +1097,8 @@ fn group_context_0xf2e3_never_required_across_create_welcome_proposal_and_commit
     // 1. Refuse local creation/requirements requiring 0xf2e3.
     let req_err = alice
         .create_key_package_requirements(&CreateGroupRequest {
-            name: "f2e3 req".into(),
-            description: String::new(),
-            members: vec![],
             required_features: vec![PUSH_NOTIFICATIONS_V2_FEATURE],
-            app_components: vec![],
-            initial_admins: vec![],
+            ..group_request("f2e3 req", vec![])
         })
         .unwrap_err();
     assert!(
@@ -1257,12 +1107,8 @@ fn group_context_0xf2e3_never_required_across_create_welcome_proposal_and_commit
     );
     let create_err = alice
         .create_group(CreateGroupRequest {
-            name: "f2e3 group".into(),
-            description: String::new(),
-            members: vec![],
             required_features: vec![PUSH_NOTIFICATIONS_V2_FEATURE],
-            app_components: vec![],
-            initial_admins: vec![],
+            ..group_request("f2e3 group", vec![])
         })
         .unwrap_err();
     assert!(
@@ -1273,22 +1119,9 @@ fn group_context_0xf2e3_never_required_across_create_welcome_proposal_and_commit
 
     // Build a normal Current-profile group with Alice + Bob, where every member advertises 0xf2e3.
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (gid, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "f2e3 policy group".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcomes = match created {
-        SendResult::FoundingGroupCreated { welcomes } => welcomes,
-        other => panic!("expected FoundingGroupCreated, got {other:?}"),
-    };
-    let sealed = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut bob, sealed[0].clone()).unwrap();
+    let (gid, mut sealed) =
+        found_group(&mut alice, group_request("f2e3 policy group", vec![bob_kp]));
+    join_raw(&mut bob, sealed.remove(0)).unwrap();
     assert!(alice.group_all_leaves_advertise_push_v2(&gid).unwrap());
     assert!(bob.group_all_leaves_advertise_push_v2(&gid).unwrap());
     let route = alice
@@ -1300,18 +1133,14 @@ fn group_context_0xf2e3_never_required_across_create_welcome_proposal_and_commit
 
     // Load Alice's raw MlsGroup handle and build GroupContext extensions requiring 0xf2e3.
     let mut raw_alice = load_mls_group(&alice_storage, &gid);
-    let alice_sig_pk = raw_alice
-        .own_leaf_node()
-        .unwrap()
-        .signature_key()
-        .as_slice()
-        .to_vec();
-    let alice_signer = SignatureKeyPair::read(
-        alice_storage.mls_storage(),
-        &alice_sig_pk,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .unwrap();
+    let alice_signer = read_signer(
+        &alice_storage,
+        raw_alice
+            .own_leaf_node()
+            .unwrap()
+            .signature_key()
+            .as_slice(),
+    );
     let alice_signer_ref = alice_signer.signer(&crypto);
     let alice_prov =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, alice_storage.mls_storage());
@@ -1338,16 +1167,7 @@ fn group_context_0xf2e3_never_required_across_create_welcome_proposal_and_commit
         .unwrap();
     let prop_bytes = bad_prop_msg.tls_serialize_detached().unwrap();
     let prop_outcome = bob
-        .ingest(TransportMessage {
-            id: sha256_id(&prop_bytes),
-            payload: prop_bytes,
-            timestamp: Timestamp(0),
-            causal_deps: Vec::new(),
-            source: TransportSource("f2e3-gce-proposal".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: route.clone(),
-            },
-        })
+        .ingest(push_message(prop_bytes, route.clone(), "f2e3-gce-proposal"))
         .unwrap();
     assert!(
         matches!(
@@ -1381,16 +1201,7 @@ fn group_context_0xf2e3_never_required_across_create_welcome_proposal_and_commit
     let (commit_msg, _welcome_opt, _group_info) = commit_bundle.into_messages();
     let commit_bytes = commit_msg.tls_serialize_detached().unwrap();
     let commit_outcome = bob
-        .ingest(TransportMessage {
-            id: sha256_id(&commit_bytes),
-            payload: commit_bytes,
-            timestamp: Timestamp(0),
-            causal_deps: Vec::new(),
-            source: TransportSource("f2e3-gce-commit".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: route,
-            },
-        })
+        .ingest(push_message(commit_bytes, route, "f2e3-gce-commit"))
         .unwrap();
     if matches!(commit_outcome, IngestOutcome::Buffered { .. }) {
         let conv = bob
@@ -1440,99 +1251,28 @@ fn group_context_0xf2e3_never_required_across_create_welcome_proposal_and_commit
     // proposal requiring 0xf2e3 are rejected even when both peers advertise 0xf2e3
     // (control Legacy Welcome without 0xf2e3 joins cleanly).
     let attempt_legacy_f2e3_welcome = |require_f2e3: bool| {
-        let legacy_alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-        let mut legacy_alice = open_client_on(
-            legacy_alice_storage.clone(),
-            b"f2e3-leg-alice",
-            push_v2_registry(),
-            components_with_push_v2(),
-            true,
-        );
-        let legacy_bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-        let mut legacy_bob = open_client_on(
-            legacy_bob_storage,
-            b"f2e3-leg-bob",
-            push_v2_registry(),
-            components_with_push_v2(),
-            true,
-        );
-        let legacy_bob_kp = legacy_bob.fresh_key_package().unwrap();
-
-        let (tmp_gid, tmp_created) = legacy_alice
-            .create_group(CreateGroupRequest {
-                name: "legacy f2e3 base".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        if let SendResult::GroupCreated { pending, .. } = tmp_created {
-            legacy_alice.confirm_published(pending).unwrap();
-        }
-        let base_mls = load_mls_group(&legacy_alice_storage, &tmp_gid);
-        let base_leaf = base_mls.own_leaf_node().unwrap();
-        let mut gc_exts = base_mls.extensions().clone();
-        if require_f2e3 {
-            let old_rc = gc_exts.required_capabilities().unwrap();
-            let mut req_ext_types = old_rc.extension_types().to_vec();
-            req_ext_types.push(f2e3_ext);
-            gc_exts
-                .add_or_replace(Extension::RequiredCapabilities(
-                    RequiredCapabilitiesExtension::new(
-                        &req_ext_types,
-                        old_rc.proposal_types(),
-                        old_rc.credential_types(),
-                    ),
-                ))
-                .unwrap();
-        }
-
-        let leg_prov = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
+        legacy_welcome(
             &crypto,
-            legacy_alice_storage.mls_storage(),
-        );
-        let leg_signer = SignatureKeyPair::read(
-            legacy_alice_storage.mls_storage(),
-            base_leaf.signature_key().as_slice(),
-            DEFAULT_CIPHERSUITE.signature_algorithm(),
-        )
-        .unwrap();
-        let leg_signer_ref = leg_signer.signer(&crypto);
-        let leg_cfg = openmls::group::MlsGroupCreateConfig::builder()
-            .ciphersuite(DEFAULT_CIPHERSUITE)
-            .capabilities(base_leaf.capabilities().clone())
-            .with_leaf_node_extensions(base_leaf.extensions().clone())
-            .unwrap()
-            .with_group_context_extensions(gc_exts)
-            .use_ratchet_tree_extension(true)
-            .wire_format_policy(cgka_engine::wire_format::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
-            .build();
-        let mut leg_mls = MlsGroup::new(
-            &leg_prov,
-            &leg_signer_ref,
-            &leg_cfg,
-            openmls::prelude::CredentialWithKey {
-                credential: openmls::prelude::BasicCredential::new(
-                    legacy_alice.self_id().as_slice().to_vec(),
-                )
-                .into(),
-                signature_key: leg_signer.public().into(),
+            b"f2e3-leg-alice",
+            b"f2e3-leg-bob",
+            "legacy f2e3 base",
+            |gc_exts| {
+                if require_f2e3 {
+                    let old_rc = gc_exts.required_capabilities().unwrap();
+                    let mut req_ext_types = old_rc.extension_types().to_vec();
+                    req_ext_types.push(f2e3_ext);
+                    gc_exts
+                        .add_or_replace(Extension::RequiredCapabilities(
+                            RequiredCapabilitiesExtension::new(
+                                &req_ext_types,
+                                old_rc.proposal_types(),
+                                old_rc.credential_types(),
+                            ),
+                        ))
+                        .unwrap();
+                }
             },
         )
-        .unwrap();
-        let parsed_leg_kp = decode_mls_kp(legacy_bob_kp.bytes());
-        let (_, leg_welcome_out, _) = leg_mls
-            .add_members(&leg_prov, &leg_signer_ref, &[parsed_leg_kp])
-            .unwrap();
-        let leg_welcome_bytes = leg_welcome_out.tls_serialize_detached().unwrap();
-        let leg_msg = raw_welcome_message(
-            sha256_id(&leg_welcome_bytes),
-            leg_welcome_bytes,
-            legacy_bob.self_id(),
-        );
-        join_raw(&mut legacy_bob, leg_msg)
     };
     attempt_legacy_f2e3_welcome(false)
         .expect("control Legacy Welcome without 0xf2e3 must join cleanly");
@@ -1543,56 +1283,28 @@ fn group_context_0xf2e3_never_required_across_create_welcome_proposal_and_commit
     );
 
     // 5b. Live Legacy group also rejects standalone GroupContextExtensions requiring 0xf2e3.
-    let (mut leg_alice_ok, leg_alice_ok_storage) = {
-        let s = SqliteAccountStorage::in_memory_for_test().unwrap();
-        let e = open_client_on(
-            s.clone(),
-            b"f2e3-leg-ok-a",
-            push_v2_registry(),
-            components_with_push_v2(),
-            true,
-        );
-        (e, s)
-    };
-    let mut leg_bob_ok = open_client_on(
-        SqliteAccountStorage::in_memory_for_test().unwrap(),
-        b"f2e3-leg-ok-b",
-        push_v2_registry(),
-        components_with_push_v2(),
-        true,
+    let leg_alice_ok_storage = memory();
+    let mut leg_alice_ok = open(
+        push_builder(leg_alice_ok_storage.clone(), b"f2e3-leg-ok-a").legacy_compatibility_profile(),
     );
+    let mut leg_bob_ok =
+        open(push_builder(memory(), b"f2e3-leg-ok-b").legacy_compatibility_profile());
     let leg_bob_ok_kp = leg_bob_ok.fresh_key_package().unwrap();
-    let (leg_gid, leg_created) = leg_alice_ok
-        .create_group(CreateGroupRequest {
-            name: "f2e3 leg ok".into(),
-            description: String::new(),
-            members: vec![leg_bob_ok_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (leg_welcomes, leg_pending) = match leg_created {
-        SendResult::GroupCreated { pending, welcomes } => (welcomes, pending),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let leg_sealed = seal_and_bind(&mut leg_alice_ok, &leg_welcomes);
-    leg_alice_ok.confirm_published(leg_pending).unwrap();
-    join_raw(&mut leg_bob_ok, leg_sealed[0].clone()).unwrap();
+    let (leg_gid, mut leg_sealed) = create_legacy_group(
+        &mut leg_alice_ok,
+        group_request("f2e3 leg ok", vec![leg_bob_ok_kp]),
+    );
+    join_raw(&mut leg_bob_ok, leg_sealed.remove(0)).unwrap();
 
     let mut raw_leg_alice = load_mls_group(&leg_alice_ok_storage, &leg_gid);
-    let leg_ok_pk = raw_leg_alice
-        .own_leaf_node()
-        .unwrap()
-        .signature_key()
-        .as_slice()
-        .to_vec();
-    let leg_ok_signer = SignatureKeyPair::read(
-        leg_alice_ok_storage.mls_storage(),
-        &leg_ok_pk,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .unwrap();
+    let leg_ok_signer = read_signer(
+        &leg_alice_ok_storage,
+        raw_leg_alice
+            .own_leaf_node()
+            .unwrap()
+            .signature_key()
+            .as_slice(),
+    );
     let leg_ok_signer_ref = leg_ok_signer.signer(&crypto);
     let leg_ok_prov = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
         &crypto,
@@ -1626,16 +1338,7 @@ fn group_context_0xf2e3_never_required_across_create_welcome_proposal_and_commit
         .unwrap()
         .to_vec();
     let leg_prop_outcome = leg_bob_ok
-        .ingest(TransportMessage {
-            id: sha256_id(&bad_leg_bytes),
-            payload: bad_leg_bytes,
-            timestamp: Timestamp(0),
-            causal_deps: Vec::new(),
-            source: TransportSource("bad-leg-f2e3-gce".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: leg_route,
-            },
-        })
+        .ingest(push_message(bad_leg_bytes, leg_route, "bad-leg-f2e3-gce"))
         .unwrap();
     assert!(
         matches!(
