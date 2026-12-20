@@ -166,42 +166,36 @@ impl CampaignLaneConfigV1 {
     pub fn evaluate(&self, observation: CampaignLaneObservationV1) -> CampaignBudgetEvaluationV1 {
         let mut violations = Vec::new();
         let budget = &self.budgets;
-        check_limit(
-            &mut violations,
-            "wall_clock_seconds",
-            observation.wall_clock_seconds,
-            budget.max_wall_clock_seconds,
-        );
-        check_limit(
-            &mut violations,
-            "cpu_seconds",
-            observation.cpu_seconds,
-            budget.max_cpu_seconds,
-        );
-        check_limit(
-            &mut violations,
-            "peak_rss_bytes",
-            observation.peak_rss_bytes,
-            budget.max_peak_rss_bytes,
-        );
-        check_limit(
-            &mut violations,
-            "disk_bytes",
-            observation.disk_bytes,
-            budget.max_disk_bytes,
-        );
-        check_limit(
-            &mut violations,
-            "artifact_bytes",
-            observation.artifact_bytes,
-            budget.max_artifact_bytes,
-        );
-        check_limit(
-            &mut violations,
-            "flake_retries",
-            observation.flake_retries,
-            u64::from(budget.max_flake_retries),
-        );
+        for (name, value, limit) in [
+            (
+                "wall_clock_seconds",
+                observation.wall_clock_seconds,
+                budget.max_wall_clock_seconds,
+            ),
+            (
+                "cpu_seconds",
+                observation.cpu_seconds,
+                budget.max_cpu_seconds,
+            ),
+            (
+                "peak_rss_bytes",
+                observation.peak_rss_bytes,
+                budget.max_peak_rss_bytes,
+            ),
+            ("disk_bytes", observation.disk_bytes, budget.max_disk_bytes),
+            (
+                "artifact_bytes",
+                observation.artifact_bytes,
+                budget.max_artifact_bytes,
+            ),
+            (
+                "flake_retries",
+                observation.flake_retries,
+                u64::from(budget.max_flake_retries),
+            ),
+        ] {
+            check_limit(&mut violations, name, value, limit);
+        }
         if observation.executed_cases == 0 {
             violations.push("executed_cases:0".into());
         } else if observation.executed_cases < self.contents.minimum_executed_cases {

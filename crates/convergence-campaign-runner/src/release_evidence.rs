@@ -274,7 +274,7 @@ pub fn assemble_release_evidence(
         ));
     }
 
-    let receipt_path = manifest.output_dir.join("distributed-run.json");
+    let receipt_path = crate::receipt_path(&manifest.output_dir);
     let receipt: DistributedRunReceiptV1 = read_json(&receipt_path, "evidence_run_receipt")?;
     let process_report_path = manifest.output_dir.join("process-report.json");
     if !receipt.completed
@@ -325,8 +325,8 @@ pub fn assemble_release_evidence(
     let observation: CampaignLaneObservationV1 =
         read_json(observation_path, "evidence_observation")?;
     let budget: CampaignBudgetEvaluationV1 = read_json(budget_path, "evidence_budget")?;
-    let expected_budget = CampaignLaneConfigV1::builtin(CampaignLaneV1::ReleaseHardening)
-        .evaluate(observation.clone());
+    let expected_budget =
+        CampaignLaneConfigV1::builtin(CampaignLaneV1::ReleaseHardening).evaluate(observation);
     if !expected_budget.passed || budget != expected_budget {
         return Err(RunnerError::validation(
             "evidence_budget",
@@ -335,10 +335,7 @@ pub fn assemble_release_evidence(
     }
     let step_records = read_release_step_records(step_dir)?;
 
-    let bundle_dir = output_path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let bundle_dir = crate::evidence_bundle_base_dir(output_path);
     fs_private::create_dir_all_private(bundle_dir)
         .map_err(|error| RunnerError::environment("evidence_bundle_directory", error))?;
     let artifact_dir = bundle_dir.join("artifacts");
@@ -351,24 +348,15 @@ pub fn assemble_release_evidence(
     fs_private::create_dir_all_private(&artifact_dir)
         .map_err(|error| RunnerError::environment("evidence_artifact_directory", error))?;
 
-    let mut sources = vec![
-        ("reviewed_claim".to_owned(), claim_path.to_path_buf()),
-        ("selected_manifest".to_owned(), manifest_path.to_path_buf()),
-        ("normalized_manifest".to_owned(), normalized_path),
-        ("distributed_run".to_owned(), receipt_path),
-        (
-            "lane_observation".to_owned(),
-            observation_path.to_path_buf(),
-        ),
-        ("budget_evaluation".to_owned(), budget_path.to_path_buf()),
+    let sources = [
+        ("reviewed_claim", claim_path),
+        ("selected_manifest", manifest_path),
+        ("normalized_manifest", &normalized_path),
+        ("distributed_run", &receipt_path),
+        ("lane_observation", observation_path),
+        ("budget_evaluation", budget_path),
     ];
-    sources.extend(step_records.into_iter().map(|(name, path)| {
-        (
-            format!("step_observation_{}", sanitize_artifact_kind(&name)),
-            path,
-        )
-    }));
-    let mut artifacts = Vec::with_capacity(sources.len() + 1);
+    let mut artifacts = Vec::with_capacity(sources.len() + step_records.len() + 1);
     artifacts.push(write_json_artifact_private(
         &artifact_dir,
         bundle_dir,
@@ -379,8 +367,17 @@ pub fn assemble_release_evidence(
         artifacts.push(copy_artifact_private(
             &artifact_dir,
             bundle_dir,
+            kind,
+            source,
+        )?);
+    }
+    for (name, path) in step_records {
+        let kind = format!("step_observation_{}", sanitize_artifact_kind(&name));
+        artifacts.push(copy_artifact_private(
+            &artifact_dir,
+            bundle_dir,
             &kind,
-            &source,
+            &path,
         )?);
     }
 
@@ -425,15 +422,7 @@ fn write_json_artifact_private<T: Serialize>(
 }
 
 fn read_release_step_records(step_dir: &Path) -> Result<Vec<(String, PathBuf)>, RunnerError> {
-    let mut paths = std::fs::read_dir(step_dir)
-        .map_err(|error| RunnerError::environment("evidence_step_directory", error))?
-        .map(|entry| {
-            entry
-                .map(|entry| entry.path())
-                .map_err(|error| RunnerError::environment("evidence_step_directory", error))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    paths.sort();
+    let paths = crate::sorted_step_paths(step_dir, "evidence_step_directory")?;
     let mut records = Vec::new();
     let mut names = BTreeSet::new();
     for path in paths {
@@ -519,19 +508,8 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path, code: &str) -> Result<T,
 }
 
 fn digest_regular_file(path: &Path) -> Result<String, RunnerError> {
-    let mut file = open_regular_no_follow(path, "evidence_artifact_digest")?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| RunnerError::environment("evidence_artifact_digest", error))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hex::encode(hasher.finalize()))
+    let code = "evidence_artifact_digest";
+    crate::artifact_digest(open_regular_no_follow(path, code)?, code)
 }
 
 fn open_regular_no_follow(path: &Path, code: &str) -> Result<std::fs::File, RunnerError> {
@@ -560,11 +538,7 @@ fn open_regular_no_follow(path: &Path, code: &str) -> Result<std::fs::File, Runn
 }
 
 fn validate_source_revision(value: &str) -> Result<(), RunnerError> {
-    if value.len() != 40
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    {
+    if !crate::is_lower_hex(value, 40) {
         return Err(RunnerError::validation(
             "release_source_revision",
             "release source revisions must be exact 40-character lowercase hexadecimal Git object ids",
@@ -584,11 +558,7 @@ fn validate_local_image_id(value: &str) -> Result<(), RunnerError> {
 }
 
 fn validate_lower_hex_digest(name: &str, value: &str) -> Result<(), RunnerError> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    {
+    if !crate::is_lower_hex(value, 64) {
         return Err(RunnerError::validation(
             "evidence_digest",
             format!("{name} digest must be 64 lowercase hexadecimal characters"),
@@ -693,30 +663,24 @@ mod tests {
     fn release_materialization_rejects_non_distinct_or_mutable_inputs() {
         let root = tempfile::tempdir().unwrap();
         let output = root.path().join("release-inputs");
-        assert_eq!(
-            materialize_release_campaign(
-                &output,
-                CURRENT_REVISION,
-                CURRENT_IMAGE,
-                CURRENT_REVISION,
-                BASELINE_IMAGE,
-            )
-            .unwrap_err()
-            .code,
-            "release_build_revisions"
-        );
-        assert_eq!(
-            materialize_release_campaign(
-                &output,
-                CURRENT_REVISION,
+        for (image, baseline, code) in [
+            (CURRENT_IMAGE, CURRENT_REVISION, "release_build_revisions"),
+            (
                 "marmot-conformance:latest",
                 BASELINE_REVISION,
+                "release_image_id",
+            ),
+        ] {
+            let error = materialize_release_campaign(
+                &output,
+                CURRENT_REVISION,
+                image,
+                baseline,
                 BASELINE_IMAGE,
             )
-            .unwrap_err()
-            .code,
-            "release_image_id"
-        );
+            .unwrap_err();
+            assert_eq!(error.code, code);
+        }
     }
 
     #[test]

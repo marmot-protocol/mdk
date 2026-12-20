@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
-use std::io::{BufReader, Read};
+use std::io::BufReader;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::{CampaignBudgetEvaluationV1, CampaignLaneConfigV1, CampaignLaneV1, RunnerError};
 
@@ -96,12 +95,7 @@ impl ConvergenceEvidenceBundleV1 {
             ));
         }
         for artifact in &self.artifacts {
-            if artifact.sha256.len() != 64
-                || !artifact
-                    .sha256
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-            {
+            if !crate::is_lower_hex(&artifact.sha256, 64) {
                 return Err(RunnerError::validation(
                     "evidence_artifact_digest",
                     "artifact digests must be lowercase SHA-256 values",
@@ -142,19 +136,7 @@ impl ConvergenceEvidenceBundleV1 {
             }
             let file = std::fs::File::open(canonical_path)
                 .map_err(|error| RunnerError::environment("evidence_artifact_read", error))?;
-            let mut reader = BufReader::new(file);
-            let mut hasher = Sha256::new();
-            let mut buffer = [0_u8; 64 * 1024];
-            loop {
-                let read = reader
-                    .read(&mut buffer)
-                    .map_err(|error| RunnerError::environment("evidence_artifact_read", error))?;
-                if read == 0 {
-                    break;
-                }
-                hasher.update(&buffer[..read]);
-            }
-            let actual = hex::encode(hasher.finalize());
+            let actual = crate::artifact_digest(BufReader::new(file), "evidence_artifact_read")?;
             if actual != artifact.sha256 {
                 return Err(RunnerError::validation(
                     "evidence_artifact_digest_mismatch",
