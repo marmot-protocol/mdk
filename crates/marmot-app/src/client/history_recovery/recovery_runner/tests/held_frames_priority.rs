@@ -59,17 +59,6 @@ fn fenced_host(
     host
 }
 
-fn reopen_debt(account: &Account, route: &Route, since: u64) {
-    account
-        .app
-        .uncover_recovery_coverage(
-            std::slice::from_ref(route),
-            since,
-            storage_sqlite::CopyFloorReason::Loss,
-        )
-        .unwrap();
-}
-
 /// Multiple required relays + NIP-77 comparison:
 /// Under `WakeScope::AllDebt`, active background groups with actual buffered
 /// live frames (`survey.held_frames`) placed at the end of a 64-group keyspace
@@ -272,9 +261,7 @@ async fn recovery_runner_finishes_two_range_active_held_frames_before_quiet_fenc
 #[tokio::test(start_paused = true)]
 async fn recovery_runner_orders_held_frames_ahead_of_quiet_fenced_and_quiet_fenced_ahead_of_unfenced()
  {
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
+    let (account, clock, t0) = timed_account();
     let since = t0 - 30 * 60;
     let oldest = t0 - 15 * 60;
     let requested = t0 - 10 * 60;
@@ -333,17 +320,16 @@ async fn recovery_runner_orders_held_frames_ahead_of_quiet_fenced_and_quiet_fenc
 
     // Batched live REQ arms fences on open_held, open_quiet_fenced, bg_held,
     // and bg_quiet_fenced; only open_held and bg_held have actual held_frames.
-    host.set_counts(vec![LiveCount {
-        routes: vec![
+    host.set_capture(
+        vec![
             open_held.clone(),
             open_quiet_fenced.clone(),
             bg_held.clone(),
             bg_quiet_fenced.clone(),
         ],
-        relay: RELAY.to_owned(),
         since,
-        oldest_seen: Some(oldest),
-    }]);
+        oldest,
+    );
     host.set_held_frames(BTreeSet::from([open_held.clone(), bg_held.clone()]));
 
     let (mut runner, _handle) = runner(&host, test_policy());
@@ -434,7 +420,7 @@ async fn recovery_runner_demoted_active_held_frames_yields_to_quiet_fenced_group
     let (mut runner, _handle) = runner(&host, policy);
 
     for expected_streak in 1..=2 {
-        reopen_debt(&account, &slow_active, t0 - 40);
+        account.loss(&slow_active, t0 - 40);
         let ran_unit = ran(runner.step().await);
         assert_eq!(ran_unit.key.route, slow_active);
         let sched = account
@@ -448,7 +434,7 @@ async fn recovery_runner_demoted_active_held_frames_yields_to_quiet_fenced_group
     // Reopen debt on `slow_active` while it STILL has `held_frames`: now that
     // `route_demoted == true`, `quiet_fenced` (Class 3) MUST run ahead of
     // demoted `slow_active` (Class 5).
-    reopen_debt(&account, &slow_active, t0 - 40);
+    account.loss(&slow_active, t0 - 40);
     let next = ran(runner.step().await);
     assert_eq!(
         next.key.route, quiet_fenced,
@@ -515,7 +501,7 @@ async fn recovery_runner_continuously_active_held_frames_cannot_starve_quiet_fen
     let first = ran(runner.step().await);
     assert!(first.key.route == noisy_active || first.key.route == stalled_active);
     if first.key.route == noisy_active {
-        reopen_debt(&account, &noisy_active, since);
+        account.loss(&noisy_active, since);
     }
     let second = ran(runner.step().await);
     assert!(second.key.route == noisy_active || second.key.route == stalled_active);
@@ -524,14 +510,14 @@ async fn recovery_runner_continuously_active_held_frames_cannot_starve_quiet_fen
         "within Class 2, round-robin serves both active groups before repeating"
     );
 
-    reopen_debt(&account, &noisy_active, since);
+    account.loss(&noisy_active, since);
     let third = ran(runner.step().await);
     assert_eq!(third.key.route, noisy_active);
 
     // Even with newly uncovered debt while still in `held_frames`,
     // `noisy_active` has hit its per-route hourly quota and `stalled_active`
     // is backed off -> `quiet_fenced` runs immediately.
-    reopen_debt(&account, &noisy_active, since);
+    account.loss(&noisy_active, since);
     let fourth = ran(runner.step().await);
     assert_eq!(
         fourth.key.route, quiet_fenced,
@@ -643,16 +629,15 @@ async fn recovery_runner_separates_mixed_fence_open_windows_and_preserves_audit_
         for route in &routes {
             host.tails.stand(route, RELAY, requested);
         }
-        host.set_counts(vec![LiveCount {
-            routes: if both_fenced {
+        host.set_capture(
+            if both_fenced {
                 routes.to_vec()
             } else {
                 vec![routes[0].clone()]
             },
-            relay: RELAY.to_owned(),
-            since: t0 - HOUR,
-            oldest_seen: Some(t0 - 25 * 60),
-        }]);
+            t0 - HOUR,
+            t0 - 25 * 60,
+        );
 
         let (mut runner, _handle) = runner(&host, test_policy());
         run_until_idle(&mut runner, 10).await;

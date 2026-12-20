@@ -21,6 +21,15 @@ fn grouped(route: &Route, relays: &[&str]) -> RunnerRoute {
     }
 }
 
+fn grouped_host(
+    account: &Account,
+    clock: &Clock,
+    route: &Route,
+    relay: &Arc<ModelRelay>,
+) -> Arc<TestHost> {
+    TestHost::new(account, clock, vec![grouped(route, &[relay.url])], &[relay])
+}
+
 fn changes(host: &TestHost) -> Vec<(Option<Vec<u8>>, RecoveryRunnerChange)> {
     host.take_audited()
         .into_iter()
@@ -65,7 +74,7 @@ async fn recovery_runner_audits_each_sweep_for_its_group() {
     let relay = ModelRelay::new(RELAY, caps(500, false))
         .with_events(every([1; 32], floor, t0, 60))
         .build();
-    let host = TestHost::new(&account, &clock, vec![grouped(&route, &[RELAY])], &[&relay]);
+    let host = grouped_host(&account, &clock, &route, &relay);
     account.goal(&route, floor);
     host.tails.stand(&route, RELAY, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
@@ -131,7 +140,7 @@ async fn recovery_runner_audits_a_fetch_its_relay_never_answered() {
     let relay = ModelRelay::new(RELAY, caps(500, false))
         .unreachable()
         .build();
-    let host = TestHost::new(&account, &clock, vec![grouped(&route, &[RELAY])], &[&relay]);
+    let host = grouped_host(&account, &clock, &route, &relay);
     account.goal(&route, t0 - HOUR);
     host.tails.stand(&route, RELAY, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
@@ -171,7 +180,7 @@ async fn recovery_runner_audits_a_unit_breaking_and_parking() {
     let (account, clock, t0, route) = group_account();
     let floor = t0 - HOUR;
     let relay = stalling_relay([1; 32], floor).build();
-    let host = TestHost::new(&account, &clock, vec![grouped(&route, &[RELAY])], &[&relay]);
+    let host = grouped_host(&account, &clock, &route, &relay);
     account.goal(&route, floor);
     host.tails.stand(&route, RELAY, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
@@ -466,7 +475,7 @@ async fn recovery_runner_never_marks_a_best_effort_fetch_as_a_probe() {
     let (account, clock, t0, route) = group_account();
     let floor = t0 - HOUR;
     let relay = stalling_relay([1; 32], floor).build();
-    let host = TestHost::new(&account, &clock, vec![grouped(&route, &[RELAY])], &[&relay]);
+    let host = grouped_host(&account, &clock, &route, &relay);
     account.goal(&route, floor);
     host.tails.stand(&route, RELAY, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
@@ -521,7 +530,7 @@ async fn recovery_runner_never_marks_a_best_effort_fetch_as_a_probe() {
 async fn recovery_runner_writes_a_closed_race_window_in_its_next_survey() {
     let (account, clock, t0, route) = group_account();
     let relay = ModelRelay::new(RELAY, caps(500, true)).build();
-    let host = TestHost::new(&account, &clock, vec![grouped(&route, &[RELAY])], &[&relay]);
+    let host = grouped_host(&account, &clock, &route, &relay);
     let opened = t0 - HOUR;
     account.goal(&route, t0 - DAY);
     account.live_boundary(&route, RELAY, t0 - DAY, opened - 1);
@@ -594,7 +603,7 @@ async fn recovery_runner_counts_events_staged_under_a_stale_mark() {
     let relay = ModelRelay::new(RELAY, caps(500, true))
         .with_events(events)
         .build();
-    let host = TestHost::new(&account, &clock, vec![grouped(&route, &[RELAY])], &[&relay]);
+    let host = grouped_host(&account, &clock, &route, &relay);
     account.goal(&route, floor);
     host.tails.stand(&route, RELAY, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
@@ -642,7 +651,7 @@ async fn recovery_runner_counts_events_in_answers_it_never_staged() {
     let (account, clock, t0, route) = group_account();
     let floor = t0 - HOUR;
     let relay = stalling_relay([1; 32], floor).build();
-    let host = TestHost::new(&account, &clock, vec![grouped(&route, &[RELAY])], &[&relay]);
+    let host = grouped_host(&account, &clock, &route, &relay);
     account.goal(&route, floor);
     host.tails.stand(&route, RELAY, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
