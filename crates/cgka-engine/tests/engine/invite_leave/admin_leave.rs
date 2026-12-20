@@ -93,12 +93,26 @@ fn an_admins_leave_is_recorded_before_anything_is_published() {
     assert_eq!(staged.len(), 1, "the step-down");
     assert!(alice.drain_auto_proposals().is_empty(), "no SelfRemove yet");
     let step_down = staged.remove(0);
+    assert!(
+        alice
+            .is_local_departure_publication(&gid, &step_down.msg)
+            .unwrap()
+    );
     alice.confirm_published(step_down.pending).unwrap();
     assert!(!is_admin(&alice, &gid));
 
     alice.advance_convergence(&gid).unwrap();
     let proposals = alice.drain_auto_proposals();
     assert_eq!(proposals.len(), 1, "the SelfRemove");
+    assert!(
+        alice
+            .is_local_departure_publication(&gid, &proposals[0])
+            .unwrap()
+    );
+    assert!(
+        !bob.is_local_departure_publication(&gid, &proposals[0])
+            .unwrap()
+    );
     assert_eq!(
         alice_storage
             .leave_request(&gid)
@@ -106,7 +120,6 @@ fn an_admins_leave_is_recorded_before_anything_is_published() {
             .and_then(|request| request.last_proposed_epoch),
         Some(alice.epoch(&gid).unwrap())
     );
-
     bob.ingest(step_down.msg).unwrap();
     converge_buffered_commit(&mut bob, &gid);
     assert_eq!(bob.epoch(&gid).unwrap(), alice.epoch(&gid).unwrap());
@@ -120,6 +133,23 @@ fn an_admins_leave_is_recorded_before_anything_is_published() {
     assert!(
         bob.ingest(proposals[0].clone()).is_ok(),
         "the SelfRemove is valid once the step-down is applied"
+    );
+
+    drop(alice);
+    let mut reopened = build_client_on_storage(b"admin-leave-alice", alice_storage);
+    reopened.hydrate_stable_groups_from_storage().unwrap();
+    assert!(reopened.unhydrated_group_ids().contains(&gid));
+    assert!(
+        !reopened
+            .is_local_departure_publication(&gid, &proposals[0])
+            .unwrap(),
+        "a seeded group cannot classify a departure until hydrated"
+    );
+    reopened.ensure_hydrated(&gid).unwrap();
+    assert!(
+        reopened
+            .is_local_departure_publication(&gid, &proposals[0])
+            .unwrap()
     );
 }
 

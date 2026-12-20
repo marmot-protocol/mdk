@@ -3576,6 +3576,16 @@ impl AccountDeviceSession {
             .map(|(_, intent_id)| intent_id)
     }
 
+    pub(crate) fn is_local_departure_publication(
+        &self,
+        group_id: &GroupId,
+        message: &TransportMessage,
+    ) -> SessionResult<bool> {
+        Ok(self
+            .engine
+            .is_local_departure_publication(group_id, message)?)
+    }
+
     /// The stable kind of the host's change `pending` carries, for its frozen
     /// fanout to name (mdk#2332).
     pub fn host_change_kind(&self, pending: PendingStateRef) -> Option<&'static str> {

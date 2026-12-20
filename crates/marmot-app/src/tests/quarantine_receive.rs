@@ -89,6 +89,9 @@ async fn quarantined_group_does_not_block_account_receives_body(locally_deleted:
         .operation
         .expect("eligible fixture members");
     wait_for_joined(&mut events, &bob.account_id_hex, &healthy).await;
+    for group in [&broken, &healthy] {
+        runtime.accept_group_invite("bob", group).await.unwrap();
+    }
     runtime.shutdown().await;
 
     // bob's copies have ended their post-join collection, as a relay that

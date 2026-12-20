@@ -1946,6 +1946,10 @@ CREATE TABLE app_chat_list_write_epoch (
              singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
              generation INTEGER NOT NULL
          );
+CREATE TABLE declined_invitation_routes (
+            group_id_hex TEXT PRIMARY KEY NOT NULL,
+            welcome TEXT
+        ) WITHOUT ROWID;
 CREATE INDEX idx_cgka_queued_outbound_group
     ON cgka_queued_outbound (group_id, insert_order);
 CREATE UNIQUE INDEX idx_app_events_source_message

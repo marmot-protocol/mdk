@@ -17,3 +17,23 @@ mod startup_hydration;
 mod startup_scaling;
 mod stickers;
 mod sync_failure_public_api;
+
+async fn accept_joined_invite(
+    runtime: &marmot_app::MarmotAppRuntime,
+    account: &str,
+    group: &cgka_traits::GroupId,
+    deadline: std::time::Duration,
+) {
+    tokio::time::timeout(deadline, async {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(10));
+        loop {
+            tick.tick().await;
+            match runtime.accept_group_invite(account, group).await {
+                Err(marmot_app::AppError::AccountWorkerBusy) => {}
+                result => break result.unwrap(),
+            }
+        }
+    })
+    .await
+    .expect("worker accepts the invitation");
+}

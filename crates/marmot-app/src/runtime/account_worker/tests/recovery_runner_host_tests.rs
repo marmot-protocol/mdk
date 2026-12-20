@@ -812,6 +812,7 @@ async fn successive_group_joins_lose_nothing_and_catch_up() {
     let mut events = runtime.subscribe();
     let mut groups = Vec::new();
     for index in 0..GROUPS {
+        let mut events = runtime.subscribe();
         let group = runtime
             .create_group_with_options(
                 &creator.label,
@@ -826,6 +827,27 @@ async fn successive_group_joins_lose_nothing_and_catch_up() {
             .unwrap()
             .operation
             .expect("eligible fixture members");
+        timeout(Duration::from_secs(20), async {
+            loop {
+                if matches!(
+                    events.recv().await.unwrap(),
+                    MarmotAppEvent::GroupJoined { account_id_hex, group_id, .. }
+                        if account_id_hex == joiner.account_id_hex && group_id == group
+                ) {
+                    break;
+                }
+            }
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            loop {
+                tick.tick().await;
+                match runtime.accept_group_invite(&joiner.label, &group).await {
+                    Err(crate::AppError::AccountWorkerBusy) => {}
+                    result => break result.unwrap(),
+                }
+            }
+        })
+        .await
+        .expect("joiner accepts the invitation");
         // An account-wide un-cover fails the assertions below; stop waiting.
         let owed = timeout(Duration::from_secs(20), async {
             loop {

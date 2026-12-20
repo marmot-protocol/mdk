@@ -729,7 +729,7 @@ impl<S: StorageProvider> Engine<S> {
 /// off the admin list it was authored against: its one update is the admin
 /// policy, equal to the baseline's admins without this account. Only such a
 /// step-down belongs to a pending leave's re-drive (mdk#3014).
-fn is_pure_self_step_down(
+pub(crate) fn is_pure_self_step_down(
     self_pubkey: &[u8; 32],
     updates: &[AppComponentData],
     baseline: &OwnCommitBaseline,

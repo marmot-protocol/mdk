@@ -78,6 +78,7 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     ("cgka_group_state_checkpoints", Side::Protocol, TableClass::Truth),
     ("cgka_groups", Side::Protocol, TableClass::Truth),
     ("cgka_invitation_admissions", Side::Protocol, TableClass::Truth),
+    ("declined_invitation_routes", Side::App, TableClass::LocalState),
     ("invitation_decisions", Side::App, TableClass::LocalState),
     ("cgka_ingress_dedup", Side::Protocol, TableClass::Truth),
     ("cgka_key_package_lifecycle", Side::Protocol, TableClass::Truth),

@@ -331,6 +331,17 @@ async fn auto_rejoin_keeps_history() {
     })
     .await
     .expect("live group projection clears its unrecoverable flag");
+    if app
+        .group(&bob.label, &hex::encode(&group))
+        .unwrap()
+        .unwrap()
+        .pending_confirmation
+    {
+        runtime
+            .accept_group_invite(&bob.label, &group)
+            .await
+            .unwrap();
+    }
     for member in [&alice, &bob, &carol] {
         assert_eq!(
             runtime
