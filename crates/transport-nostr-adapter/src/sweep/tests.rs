@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nostr::prelude::{
-    EventBuilder, EventId, FinalizeEvent, Keys, Kind as NostrKind, PublicKey, Signature, Tag,
+    EventBuilder, EventId, FinalizeEvent, Keys, Kind as NostrKind, Signature, Tag,
 };
 
+use super::model_events::EventFactory;
 use super::*;
 
 const GROUP: [u8; 32] = [7; 32];
@@ -20,38 +21,6 @@ const DAY: u64 = 24 * 60 * 60;
 fn route() -> SweepRoute {
     SweepRoute::Group {
         nostr_group_id: GROUP,
-    }
-}
-
-struct EventFactory {
-    pubkey: PublicKey,
-    next: u64,
-}
-
-impl EventFactory {
-    fn new() -> Self {
-        Self {
-            pubkey: Keys::generate().public_key(),
-            next: 0,
-        }
-    }
-
-    fn event(&mut self, group: [u8; 32], created_at: u64) -> Event {
-        self.next += 1;
-        // Ids deliberately not in insertion order, so id order cannot stand
-        // in for the relay's same-second order.
-        let mut id = [0u8; 32];
-        id[..8].copy_from_slice(&self.next.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_be_bytes());
-        id[8..16].copy_from_slice(&self.next.to_be_bytes());
-        Event::new(
-            EventId::from_byte_array(id),
-            self.pubkey,
-            Timestamp::from_secs(created_at),
-            NostrKind::from(GROUP_MESSAGE_KIND),
-            [Tag::parse(["h", &hex::encode(group)]).expect("h tag")],
-            "",
-            Signature::from_byte_array([1; 64]),
-        )
     }
 }
 
@@ -316,10 +285,7 @@ fn month() -> SweepRange {
 
 /// `count` events spread evenly over `range`, plus noise from another group.
 fn spread(factory: &mut EventFactory, range: SweepRange, count: u64) -> Vec<Event> {
-    let span = range.until - range.since + 1;
-    let mut events = (0..count)
-        .map(|n| factory.event(GROUP, range.since + n * span / count))
-        .collect::<Vec<_>>();
+    let mut events = factory.spread(GROUP, range, count);
     events.extend((0..50).map(|n| factory.event(OTHER_GROUP, range.since + n * DAY / 2)));
     events
 }

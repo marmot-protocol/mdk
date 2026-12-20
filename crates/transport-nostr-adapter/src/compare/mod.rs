@@ -34,14 +34,13 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use async_trait::async_trait;
-use cgka_traits::transport_adapter::TransportEndpointRejectionCategory;
 use nostr::prelude::{Event, EventId};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::sweep::{
-    ClosedReason, Interrupt, RelayCaps, SweepPolicy, SweepRange, SweepRoute, SweepSinkError,
-    UnreachableKind, ask_until_cut,
+    ClosedReason, Interrupt, RelayCaps, RequestPacer, SweepPolicy, SweepRange, SweepRoute,
+    SweepSinkError, UnreachableKind,
 };
 
 #[cfg(test)]
@@ -291,27 +290,20 @@ impl From<Interrupt> for CompareEnd {
         match interrupt {
             Interrupt::Cancelled => Self::Cancelled,
             Interrupt::Deadline => Self::DeadlineReached,
+            Interrupt::Refused(reason) => Self::Refused(reason),
+            Interrupt::RateLimited => Self::RateLimited,
         }
     }
-}
-
-/// What to do after a refusal.
-enum Refusal {
-    Retry,
-    Stop(CompareEnd),
 }
 
 struct Comparison<'a, R: ?Sized, K: ?Sized> {
     request: CompareRequest<'a>,
     relay: &'a R,
     sink: &'a mut K,
-    cancel: &'a CancellationToken,
+    pacer: RequestPacer<'a>,
     caps: RelayCaps,
     certified: Vec<CertifiedWindow>,
     stats: CompareStats,
-    last_request: Option<Instant>,
-    rate_limited_in_a_row: u32,
-    blocked_in_a_row: u32,
     events_left: usize,
     bytes_left: u64,
     /// Event bytes read since the last batch reached the sink.
@@ -343,13 +335,10 @@ where
         request,
         relay,
         sink,
-        cancel,
+        pacer: RequestPacer::new(cancel, request.deadline, &request.policy.pacing),
         caps: relay.caps(),
         certified: Vec::new(),
         stats: CompareStats::default(),
-        last_request: None,
-        rate_limited_in_a_row: 0,
-        blocked_in_a_row: 0,
         events_left: request.policy.max_events,
         bytes_left: request.policy.max_bytes,
         pending_bytes: 0,
@@ -368,7 +357,7 @@ where
     let report = CompareReport {
         certified: call.certified,
         end,
-        rate_limited: call.rate_limited_in_a_row > 0,
+        rate_limited: call.pacer.rate_limited(),
         unadmitted_bytes: call.pending_bytes,
         stats: call.stats,
     };
@@ -416,11 +405,8 @@ where
             if since > range.until {
                 return CompareEnd::Finished;
             }
-            if self.cancel.is_cancelled() {
-                return CompareEnd::Cancelled;
-            }
-            if self.past_deadline() {
-                return CompareEnd::DeadlineReached;
+            if let Err(interrupt) = self.pacer.check() {
+                return interrupt.into();
             }
             if self.events_left == 0 || self.bytes_left == 0 {
                 return CompareEnd::BudgetSpent;
@@ -444,13 +430,13 @@ where
             let (mut missing, relay_set) = match reply {
                 CompareReply::Compared { missing, relay_set } => (missing, relay_set),
                 CompareReply::Closed(reason) => match self.refused(reason).await {
-                    Refusal::Retry => continue,
-                    Refusal::Stop(end) => return end,
+                    Ok(()) => continue,
+                    Err(end) => return end,
                 },
                 CompareReply::Unsupported => return CompareEnd::Unsupported,
                 CompareReply::Unreachable(kind) => return CompareEnd::Unreachable(kind),
             };
-            self.answered();
+            self.pacer.answered(&mut self.stats.answers);
             let span = window.until - window.since + 1;
             if relay_set > set_limit {
                 // The set may hide items: it proves nothing.
@@ -701,8 +687,8 @@ where
                 IdsReply::Closed(reason) => {
                     self.read_bytes(0);
                     match self.refused(reason).await {
-                        Refusal::Retry => continue,
-                        Refusal::Stop(end) => return Err((events, end)),
+                        Ok(()) => continue,
+                        Err(end) => return Err((events, end)),
                     }
                 }
                 IdsReply::Unreachable(kind) => {
@@ -714,7 +700,7 @@ where
                     return Err((events, CompareEnd::LocalBusy));
                 }
             };
-            self.answered();
+            self.pacer.answered(&mut self.stats.answers);
             self.read_bytes(event_bytes(&got));
             let asked = chunk.iter().copied().collect::<HashSet<_>>();
             let mut kept = got
@@ -892,77 +878,22 @@ where
         self.bytes_left = self.bytes_left.saturating_sub(bytes);
     }
 
-    async fn refused(&mut self, reason: ClosedReason) -> Refusal {
-        let pacing = self.request.policy.pacing;
-        match reason.0 {
-            Some(TransportEndpointRejectionCategory::RateLimited) => {
-                if self.rate_limited_in_a_row >= pacing.max_rate_limit_waits {
-                    return Refusal::Stop(CompareEnd::RateLimited);
-                }
-                let wait = pacing
-                    .rate_limit_backoff
-                    .saturating_mul(1 << self.rate_limited_in_a_row.min(16))
-                    .min(pacing.max_rate_limit_backoff);
-                self.rate_limited_in_a_row += 1;
-                self.stats.rate_limited_waits += 1;
-                match self.wait_until(Instant::now() + wait).await {
-                    Ok(()) => Refusal::Retry,
-                    Err(interrupt) => Refusal::Stop(interrupt.into()),
-                }
-            }
-            Some(TransportEndpointRejectionCategory::Blocked)
-                if self.blocked_in_a_row < pacing.blocked_retries =>
-            {
-                self.blocked_in_a_row += 1;
-                self.stats.blocked_waits += 1;
-                let wait = pacing.rate_limit_backoff.min(pacing.max_rate_limit_backoff);
-                match self.wait_until(Instant::now() + wait).await {
-                    Ok(()) => Refusal::Retry,
-                    Err(interrupt) => Refusal::Stop(interrupt.into()),
-                }
-            }
-            _ => Refusal::Stop(CompareEnd::Refused(reason)),
-        }
+    async fn refused(&mut self, reason: ClosedReason) -> Result<(), CompareEnd> {
+        self.pacer
+            .refused(
+                reason,
+                &mut self.stats.rate_limited_waits,
+                &mut self.stats.blocked_waits,
+            )
+            .await
+            .map_err(Into::into)
     }
 
-    fn answered(&mut self) {
-        self.stats.answers += 1;
-        self.rate_limited_in_a_row = 0;
-        self.blocked_in_a_row = 0;
-    }
-
-    /// Pace, then run one relay request under the call's cancellation and
-    /// deadline, as a sweep does ([`ask_until_cut`]).
     async fn ask<T>(&mut self, request: impl Future<Output = T>) -> Result<T, Interrupt> {
-        if let Some(last) = self.last_request {
-            self.wait_until(last + self.request.policy.pacing.min_request_interval)
-                .await?;
-        }
-        self.last_request = Some(Instant::now());
-        self.stats.requests += 1;
         let relay = self.relay;
-        ask_until_cut(request, self.cancel, self.request.deadline, || {
-            relay.interrupt()
-        })
-        .await
-    }
-
-    async fn wait_until(&self, at: Instant) -> Result<(), Interrupt> {
-        if self.request.deadline.is_some_and(|deadline| at >= deadline) {
-            // The wait would outlast the call: pause now rather than later.
-            return Err(Interrupt::Deadline);
-        }
-        tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => Err(Interrupt::Cancelled),
-            () = tokio::time::sleep_until(at) => Ok(()),
-        }
-    }
-
-    fn past_deadline(&self) -> bool {
-        self.request
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
+        self.pacer
+            .ask(&mut self.stats.requests, request, || relay.interrupt())
+            .await
     }
 }
 

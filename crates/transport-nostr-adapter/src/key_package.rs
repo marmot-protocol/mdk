@@ -301,30 +301,8 @@ mod tests {
         outcome: Mutex<Option<NostrPublishOutcome>>,
     }
 
-    #[async_trait]
-    impl NostrRelayClient for RecordingRelay {
-        async fn subscribe(
-            &self,
-            _subscription: NostrSubscription,
-        ) -> Result<(), TransportAdapterError> {
-            Ok(())
-        }
-
-        async fn unsubscribe(
-            &self,
-            _subscription: NostrSubscription,
-        ) -> Result<(), TransportAdapterError> {
-            Ok(())
-        }
-
-        async fn unsubscribe_account(
-            &self,
-            _account_id: &MemberId,
-            _replacements: &[NostrSubscription],
-        ) -> Result<(), TransportAdapterError> {
-            Ok(())
-        }
-
+    passive_subscriptions! {
+        RecordingRelay,
         async fn publish_event(
             &self,
             endpoints: &[TransportEndpoint],

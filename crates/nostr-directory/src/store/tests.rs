@@ -1,4 +1,7 @@
 use super::*;
+use crate::published_records::key_package_fixtures::{
+    engine_builder, key_package_record, signed_key_package,
+};
 use crate::{DirectoryAccount, DirectoryConfig, DirectoryState};
 use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::Duration;
@@ -14,6 +17,41 @@ struct Resources {
     shared: SqliteSharedStorage,
     changed: Option<ChangeCallback>,
     opening_shared: Option<ChangeCallback>,
+}
+
+impl Resources {
+    fn new(
+        account_id_hex: String,
+        label: &str,
+        cache: DirectoryCache,
+        shared: SqliteSharedStorage,
+    ) -> Self {
+        Self {
+            account: DirectoryAccount {
+                account_id_hex,
+                label: label.into(),
+                local_signing: true,
+                active_signing: true,
+            },
+            cache,
+            shared,
+            changed: None,
+            opening_shared: None,
+        }
+    }
+}
+
+fn directory_config() -> DirectoryConfig {
+    DirectoryConfig {
+        directory_relays: vec![],
+        default_relays: vec![],
+        discovery_indexers: vec![],
+        max_future_skew: Duration::from_secs(60),
+        open_ranking: None,
+        fallback_seeds: vec![],
+        http_builder: Ok,
+        test_clock: None,
+    }
 }
 
 impl DirectoryResources for Resources {
@@ -140,28 +178,8 @@ async fn concurrent_profile_and_relay_writes_preserve_both_components() {
     let cache = DirectoryCache::open(cache_path.clone(), &key).unwrap();
     let shared = SqliteSharedStorage::in_memory().unwrap();
     let account_id = nostr::prelude::Keys::generate().public_key().to_hex();
-    let resources = Resources {
-        account: DirectoryAccount {
-            account_id_hex: account_id.clone(),
-            label: "fixture".into(),
-            local_signing: true,
-            active_signing: true,
-        },
-        cache: cache.clone(),
-        shared: shared.clone(),
-        changed: None,
-        opening_shared: None,
-    };
-    let config = DirectoryConfig {
-        directory_relays: vec![],
-        default_relays: vec![],
-        discovery_indexers: vec![],
-        max_future_skew: Duration::from_secs(60),
-        open_ranking: None,
-        fallback_seeds: vec![],
-        http_builder: Ok,
-        test_clock: None,
-    };
+    let resources = Resources::new(account_id.clone(), "fixture", cache.clone(), shared.clone());
+    let config = directory_config();
     let plane = MarmotRelayPlane::full_history();
     let state = DirectoryState::default();
     let mut failures = Vec::new();
@@ -281,16 +299,7 @@ async fn change_callback_observes_full_write_and_preserves_a_reentrant_update() 
         changed: Some(changed.clone()),
         opening_shared: None,
     };
-    let config = DirectoryConfig {
-        directory_relays: vec![],
-        default_relays: vec![],
-        discovery_indexers: vec![],
-        max_future_skew: Duration::from_secs(60),
-        open_ranking: None,
-        fallback_seeds: vec![],
-        http_builder: Ok,
-        test_clock: None,
-    };
+    let config = directory_config();
     let plane = MarmotRelayPlane::full_history();
     let state = DirectoryState::default();
     let directory = Directory::new(
@@ -406,31 +415,11 @@ async fn directory_ingress_authenticates_before_writing_either_store() {
     let shared = SqliteSharedStorage::in_memory().unwrap();
     let keys = Keys::generate();
     let author = keys.public_key().to_hex();
-    let resources = Resources {
-        account: DirectoryAccount {
-            account_id_hex: author.clone(),
-            label: "fixture".into(),
-            local_signing: true,
-            active_signing: true,
-        },
-        cache: cache.clone(),
-        shared: shared.clone(),
-        changed: None,
-        opening_shared: None,
-    };
+    let resources = Resources::new(author.clone(), "fixture", cache.clone(), shared.clone());
     let plane = MarmotRelayPlane::full_history();
     let directory = Directory::new(
         resources,
-        DirectoryConfig {
-            directory_relays: vec![],
-            default_relays: vec![],
-            discovery_indexers: vec![],
-            max_future_skew: Duration::from_secs(60),
-            open_ranking: None,
-            fallback_seeds: vec![],
-            http_builder: Ok,
-            test_clock: None,
-        },
+        directory_config(),
         plane.clone(),
         DirectoryState::default(),
     );
@@ -562,31 +551,16 @@ async fn live_kind_3_recency_guards_search_graph_and_survives_reopen() {
     let carol = Keys::generate().public_key().to_hex();
     let dave = Keys::generate().public_key().to_hex();
 
-    let resources = Resources {
-        account: DirectoryAccount {
-            account_id_hex: local_author.clone(),
-            label: "fixture".into(),
-            local_signing: true,
-            active_signing: true,
-        },
-        cache: cache.clone(),
-        shared: shared.clone(),
-        changed: None,
-        opening_shared: None,
-    };
+    let resources = Resources::new(
+        local_author.clone(),
+        "fixture",
+        cache.clone(),
+        shared.clone(),
+    );
     let plane = MarmotRelayPlane::full_history();
     let directory = Directory::new(
         resources.clone(),
-        DirectoryConfig {
-            directory_relays: vec![],
-            default_relays: vec![],
-            discovery_indexers: vec![],
-            max_future_skew: Duration::from_secs(60),
-            open_ranking: None,
-            fallback_seeds: vec![],
-            http_builder: Ok,
-            test_clock: None,
-        },
+        directory_config(),
         plane.clone(),
         DirectoryState::default(),
     );
@@ -790,16 +764,7 @@ async fn live_kind_3_recency_guards_search_graph_and_survives_reopen() {
             cache: failing_cache.clone(),
             ..resources.clone()
         },
-        DirectoryConfig {
-            directory_relays: vec![],
-            default_relays: vec![],
-            discovery_indexers: vec![],
-            max_future_skew: Duration::from_secs(60),
-            open_ranking: None,
-            fallback_seeds: vec![],
-            http_builder: Ok,
-            test_clock: None,
-        },
+        directory_config(),
         plane.clone(),
         DirectoryState::default(),
     );
@@ -850,16 +815,7 @@ async fn live_kind_3_recency_guards_search_graph_and_survives_reopen() {
             cache: reopened.clone(),
             ..resources
         },
-        DirectoryConfig {
-            directory_relays: vec![],
-            default_relays: vec![],
-            discovery_indexers: vec![],
-            max_future_skew: Duration::from_secs(60),
-            open_ranking: None,
-            fallback_seeds: vec![],
-            http_builder: Ok,
-            test_clock: None,
-        },
+        directory_config(),
         plane.clone(),
         DirectoryState::default(),
     );
@@ -930,29 +886,9 @@ async fn key_package_recency_barriers_and_live_kind_5_deletion_invalidation() {
     let unknown_keys = Keys::generate();
     let unknown_author = unknown_keys.public_key().to_hex();
 
-    let resources = Resources {
-        account: DirectoryAccount {
-            account_id_hex: author.clone(),
-            label: "fixture".into(),
-            local_signing: true,
-            active_signing: true,
-        },
-        cache: cache_a.clone(),
-        shared: shared.clone(),
-        changed: None,
-        opening_shared: None,
-    };
+    let resources = Resources::new(author.clone(), "fixture", cache_a.clone(), shared.clone());
     let plane = MarmotRelayPlane::full_history();
-    let config = DirectoryConfig {
-        directory_relays: vec![],
-        default_relays: vec![],
-        discovery_indexers: vec![],
-        max_future_skew: Duration::from_secs(60),
-        open_ranking: None,
-        fallback_seeds: vec![],
-        http_builder: Ok,
-        test_clock: None,
-    };
+    let config = directory_config();
     let directory = Directory::new(
         resources.clone(),
         config.clone(),
@@ -1005,91 +941,18 @@ async fn key_package_recency_barriers_and_live_kind_5_deletion_invalidation() {
     // Live relay ingest of a real signed older-slot kind-30443 event through
     // `ingest_directory_relay_event` must NOT regress a newer cached slot.
     {
-        use cgka_engine::account_identity_proof::{
-            AccountIdentityProofRequest, AccountIdentityProofSigner,
-        };
         use cgka_traits::engine::CgkaEngine as _;
-
-        struct TestProofSigner(Keys);
-        impl AccountIdentityProofSigner for TestProofSigner {
-            fn sign_account_identity_proof(
-                &self,
-                request: &AccountIdentityProofRequest,
-            ) -> Result<[u8; 64], String> {
-                let event = request
-                    .proof_event()
-                    .and_then(|event| event.finalize(&self.0).map_err(|err| err.to_string()))?;
-                request.signature_from_signed_event(event)
-            }
-        }
 
         let live_keys = Keys::generate();
         let live_author = live_keys.public_key().to_hex();
-        let mut engine = cgka_engine::EngineBuilder::new(
-            storage_sqlite::SqliteAccountStorage::in_memory().unwrap(),
-        )
-        .identity(hex::decode(&live_author).unwrap())
-        .account_identity_proof_signer(Arc::new(TestProofSigner(live_keys.clone())))
-        .peeler(Box::new(transport_nostr_peeler::NostrMlsPeeler::default()))
-        .build()
-        .unwrap();
+        let mut engine = engine_builder(&live_keys).build().unwrap();
         let newer_kp = engine.fresh_key_package().unwrap();
         let older_kp = engine.fresh_key_package().unwrap();
-        let make_signed_kp = |key_package: KeyPackage, slot: &str, created_at: u64| {
-            let metadata = cgka_engine::key_package_metadata(&key_package).unwrap();
-            let unsigned = transport_nostr_adapter::NostrKeyPackagePublication {
-                client_name: None,
-                account_id: cgka_traits::MemberId::new(hex::decode(&live_author).unwrap()),
-                key_package,
-                key_package_slot_id: slot.to_owned(),
-                key_package_ref: metadata.key_package_ref_hex,
-                mls_ciphersuite: format!("0x{:04x}", metadata.ciphersuite),
-                mls_extensions: metadata
-                    .mls_extensions
-                    .iter()
-                    .map(|id| format!("0x{id:04x}"))
-                    .collect(),
-                mls_proposals: metadata
-                    .mls_proposals
-                    .iter()
-                    .map(|id| format!("0x{id:04x}"))
-                    .collect(),
-                app_components: metadata
-                    .app_components
-                    .iter()
-                    .filter(|id| {
-                        **id >= cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START
-                    })
-                    .map(|id| format!("0x{id:04x}"))
-                    .collect(),
-                publish_endpoints: vec![cgka_traits::TransportEndpoint(
-                    "wss://relay.example".into(),
-                )],
-            }
-            .to_event_at(created_at)
-            .unwrap();
-            let tags = unsigned
-                .tags
-                .iter()
-                .map(|tag| Tag::parse(tag.iter().map(String::as_str)).unwrap())
-                .collect::<Vec<_>>();
-            let signed =
-                EventBuilder::new(Kind::from(KIND_MARMOT_KEY_PACKAGE as u16), unsigned.content)
-                    .tags(tags)
-                    .custom_created_at(Timestamp::from_secs(created_at))
-                    .finalize(&live_keys)
-                    .unwrap();
-            let event_id = signed.id.to_hex();
-            (
-                event_id,
-                RelayEventRecord {
-                    endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-                    event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
-                },
-            )
-        };
-        let (newer_id, newer_record) = make_signed_kp(newer_kp, "live-slot-2", now - 250);
-        let (_older_id, older_record) = make_signed_kp(older_kp, "live-slot-1", now - 350);
+        let newer = signed_key_package(&live_keys, newer_kp, "live-slot-2", now - 250, false);
+        let older = signed_key_package(&live_keys, older_kp, "live-slot-1", now - 350, false);
+        let newer_id = newer.id.to_hex();
+        let newer_record = key_package_record(&newer);
+        let older_record = key_package_record(&older);
         check_late_package_evidence(&newer_record, directory.directory_freshness());
         directory
             .ingest_directory_relay_event(newer_record)
@@ -1389,14 +1252,8 @@ async fn reply_keeps_late_deletion() {
     let directory = Directory::new(
         resources,
         DirectoryConfig {
-            directory_relays: vec![],
-            default_relays: vec![],
-            discovery_indexers: vec![],
-            max_future_skew: Duration::from_secs(60),
-            open_ranking: None,
-            fallback_seeds: vec![],
-            http_builder: Ok,
             test_clock: Some(clock),
+            ..directory_config()
         },
         plane.clone(),
         DirectoryState::default(),
@@ -1455,28 +1312,8 @@ async fn projection_ignores_eviction() {
     let account = "aa".repeat(32);
     let plane = MarmotRelayPlane::full_history();
     let directory = Directory::new(
-        Resources {
-            account: DirectoryAccount {
-                account_id_hex: account.clone(),
-                label: "fixture".into(),
-                local_signing: true,
-                active_signing: true,
-            },
-            cache: cache.clone(),
-            shared: shared.clone(),
-            changed: None,
-            opening_shared: None,
-        },
-        DirectoryConfig {
-            directory_relays: vec![],
-            default_relays: vec![],
-            discovery_indexers: vec![],
-            max_future_skew: Duration::from_secs(60),
-            open_ranking: None,
-            fallback_seeds: vec![],
-            http_builder: Ok,
-            test_clock: None,
-        },
+        Resources::new(account.clone(), "fixture", cache.clone(), shared.clone()),
+        directory_config(),
         plane.clone(),
         DirectoryState::default(),
     );
@@ -1568,28 +1405,8 @@ async fn updating_existing_directory_user_does_not_queue_sync_rebuild() {
     *state.sync_handle.write().unwrap() = Some(handle.clone());
 
     let directory = Directory::new(
-        Resources {
-            account: DirectoryAccount {
-                account_id_hex: author.clone(),
-                label: "fixture".into(),
-                local_signing: true,
-                active_signing: true,
-            },
-            cache: cache.clone(),
-            shared: shared.clone(),
-            changed: None,
-            opening_shared: None,
-        },
-        DirectoryConfig {
-            directory_relays: vec![],
-            default_relays: vec![],
-            discovery_indexers: vec![],
-            max_future_skew: Duration::from_secs(60),
-            open_ranking: None,
-            fallback_seeds: vec![],
-            http_builder: Ok,
-            test_clock: None,
-        },
+        Resources::new(author.clone(), "fixture", cache.clone(), shared.clone()),
+        directory_config(),
         plane.clone(),
         state,
     );
@@ -1680,28 +1497,8 @@ async fn remember_directory_key_package_round_trips_96_hex_sha384_ref() {
     let account = "aa".repeat(32);
     let plane = MarmotRelayPlane::full_history();
     let directory = Directory::new(
-        Resources {
-            account: DirectoryAccount {
-                account_id_hex: account.clone(),
-                label: "fixture".into(),
-                local_signing: true,
-                active_signing: true,
-            },
-            cache: cache.clone(),
-            shared,
-            changed: None,
-            opening_shared: None,
-        },
-        DirectoryConfig {
-            directory_relays: vec![],
-            default_relays: vec![],
-            discovery_indexers: vec![],
-            max_future_skew: Duration::from_secs(60),
-            open_ranking: None,
-            fallback_seeds: vec![],
-            http_builder: Ok,
-            test_clock: None,
-        },
+        Resources::new(account.clone(), "fixture", cache.clone(), shared),
+        directory_config(),
         plane.clone(),
         DirectoryState::default(),
     );
@@ -1727,26 +1524,10 @@ async fn remember_directory_key_package_round_trips_96_hex_sha384_ref() {
 
 #[tokio::test]
 async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_transactions() {
-    use cgka_engine::account_identity_proof::{
-        AccountIdentityProofRequest, AccountIdentityProofSigner,
-    };
-    use cgka_traits::engine::{CgkaEngine as _, KeyPackage};
+    use cgka_traits::engine::CgkaEngine as _;
     use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use transport_nostr_peeler::NostrTransportEvent;
-
-    struct TestProofSigner(Keys);
-    impl AccountIdentityProofSigner for TestProofSigner {
-        fn sign_account_identity_proof(
-            &self,
-            request: &AccountIdentityProofRequest,
-        ) -> Result<[u8; 64], String> {
-            let event = request
-                .proof_event()
-                .and_then(|event| event.finalize(&self.0).map_err(|err| err.to_string()))?;
-            request.signature_from_signed_event(event)
-        }
-    }
 
     #[derive(Clone)]
     struct CountingResources {
@@ -1904,18 +1685,12 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
     let plane = MarmotRelayPlane::full_history();
     let directory = Directory::new(
         CountingResources {
-            inner: Resources {
-                account: DirectoryAccount {
-                    account_id_hex: local_author.clone(),
-                    label: "fixture".into(),
-                    local_signing: true,
-                    active_signing: true,
-                },
-                cache: cache.clone(),
-                shared: shared.clone(),
-                changed: None,
-                opening_shared: None,
-            },
+            inner: Resources::new(
+                local_author.clone(),
+                "fixture",
+                cache.clone(),
+                shared.clone(),
+            ),
             local_accounts_calls: local_accounts_calls.clone(),
             current_caches_calls: current_caches_calls.clone(),
             shared_storage_calls: shared_storage_calls.clone(),
@@ -1923,72 +1698,12 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
             advance_clock_on_fail: Some((test_clock.clone(), 10)),
         },
         DirectoryConfig {
-            directory_relays: vec![],
-            default_relays: vec![],
-            discovery_indexers: vec![],
-            max_future_skew: Duration::from_secs(60),
-            open_ranking: None,
-            fallback_seeds: vec![],
-            http_builder: Ok,
             test_clock: Some(test_clock),
+            ..directory_config()
         },
         plane.clone(),
         DirectoryState::default(),
     );
-
-    let make_signed_kp =
-        |keys: &Keys, author: &str, kp: KeyPackage, slot: &str, created_at: u64| {
-            let metadata = cgka_engine::key_package_metadata(&kp).unwrap();
-            let unsigned = transport_nostr_adapter::NostrKeyPackagePublication {
-                client_name: None,
-                account_id: cgka_traits::MemberId::new(hex::decode(author).unwrap()),
-                key_package: kp,
-                key_package_slot_id: slot.to_owned(),
-                key_package_ref: metadata.key_package_ref_hex,
-                mls_ciphersuite: format!("0x{:04x}", metadata.ciphersuite),
-                mls_extensions: metadata
-                    .mls_extensions
-                    .iter()
-                    .map(|id| format!("0x{id:04x}"))
-                    .collect(),
-                mls_proposals: metadata
-                    .mls_proposals
-                    .iter()
-                    .map(|id| format!("0x{id:04x}"))
-                    .collect(),
-                app_components: metadata
-                    .app_components
-                    .iter()
-                    .filter(|id| {
-                        **id >= cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START
-                    })
-                    .map(|id| format!("0x{id:04x}"))
-                    .collect(),
-                publish_endpoints: vec![cgka_traits::TransportEndpoint(
-                    "wss://relay.example".into(),
-                )],
-            }
-            .to_event_at(created_at)
-            .unwrap();
-            let tags = unsigned
-                .tags
-                .iter()
-                .map(|tag| Tag::parse(tag.iter().map(String::as_str)).unwrap())
-                .collect::<Vec<_>>();
-            let signed =
-                EventBuilder::new(Kind::from(KIND_MARMOT_KEY_PACKAGE as u16), unsigned.content)
-                    .tags(tags)
-                    .custom_created_at(Timestamp::from_secs(created_at))
-                    .finalize(keys)
-                    .unwrap();
-            (
-                signed.id.to_hex(),
-                RelayEventRecord {
-                    endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-                    event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
-                },
-            )
-        };
 
     let mut authors = Vec::new();
     let mut keys_list = Vec::new();
@@ -1996,20 +1711,12 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
     for i in 0..5 {
         let keys = Keys::generate();
         let author = keys.public_key().to_hex();
-        let mut engine = cgka_engine::EngineBuilder::new(
-            storage_sqlite::SqliteAccountStorage::in_memory().unwrap(),
-        )
-        .identity(hex::decode(&author).unwrap())
-        .account_identity_proof_signer(Arc::new(TestProofSigner(keys.clone())))
-        .peeler(Box::new(transport_nostr_peeler::NostrMlsPeeler::default()))
-        .build()
-        .unwrap();
+        let mut engine = engine_builder(&keys).build().unwrap();
         let kp = engine.fresh_key_package().unwrap();
-        let (event_id, record) =
-            make_signed_kp(&keys, &author, kp, &format!("slot-{i}"), now - 100 + i);
+        let signed = signed_key_package(&keys, kp, &format!("slot-{i}"), now - 100 + i, false);
         authors.push(author);
         keys_list.push(keys);
-        kps.push((event_id, record));
+        kps.push((signed.id.to_hex(), key_package_record(&signed)));
     }
 
     // Seed pre-existing relay lists for `authors[0]` to prove skipping the redundant
@@ -2111,18 +1818,21 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
 
     // 3. Batch containing a KeyPackage and a subsequent kind-5 deletion for that event commits both
     //    in one evidence transaction and clears the projected key package.
-    let del3_event = EventBuilder::new(Kind::from(5), "")
-        .tags([
-            Tag::parse(["e", &kps[3].0]).unwrap(),
-            Tag::parse(["k", &KIND_MARMOT_KEY_PACKAGE.to_string()]).unwrap(),
-        ])
-        .custom_created_at(Timestamp::from_secs(now - 90))
-        .finalize(&keys_list[3])
-        .unwrap();
-    let del3_record = RelayEventRecord {
-        endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-        event: NostrTransportEvent::from_nostr_event(&del3_event).unwrap(),
+    let deletion = |index: usize, created_at| {
+        let signed = EventBuilder::new(Kind::from(5), "")
+            .tags([
+                Tag::parse(["e", &kps[index].0]).unwrap(),
+                Tag::parse(["k", &KIND_MARMOT_KEY_PACKAGE.to_string()]).unwrap(),
+            ])
+            .custom_created_at(Timestamp::from_secs(created_at))
+            .finalize(&keys_list[index])
+            .unwrap();
+        RelayEventRecord {
+            endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
+            event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
+        }
     };
+    let del3_record = deletion(3, now - 90);
     shared_storage_calls.store(0, Ordering::SeqCst);
     let (evidence_txs, replacement_inserts, barrier_inserts) =
         trace_evidence_transactions(&shared, || {
@@ -2163,18 +1873,7 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
 
     // 3b. A kind-5 deletion for a previously cached user (`authors[0]`) clears the cached
     //     KeyPackage on batch ingest (1 evidence transaction with 1 barrier write).
-    let del0_event = EventBuilder::new(Kind::from(5), "")
-        .tags([
-            Tag::parse(["e", &kps[0].0]).unwrap(),
-            Tag::parse(["k", &KIND_MARMOT_KEY_PACKAGE.to_string()]).unwrap(),
-        ])
-        .custom_created_at(Timestamp::from_secs(now - 90))
-        .finalize(&keys_list[0])
-        .unwrap();
-    let del0_record = RelayEventRecord {
-        endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-        event: NostrTransportEvent::from_nostr_event(&del0_event).unwrap(),
-    };
+    let del0_record = deletion(0, now - 90);
     let (evidence_txs, replacement_inserts, barrier_inserts) =
         trace_evidence_transactions(&shared, || {
             directory.ingest_directory_relay_events(vec![del0_record]);
@@ -2197,22 +1896,11 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
     // 4. Direct public `remember_directory_key_package` continues writing replacement evidence.
     let direct_keys = Keys::generate();
     let direct_author = direct_keys.public_key().to_hex();
-    let mut direct_engine =
-        cgka_engine::EngineBuilder::new(storage_sqlite::SqliteAccountStorage::in_memory().unwrap())
-            .identity(hex::decode(&direct_author).unwrap())
-            .account_identity_proof_signer(Arc::new(TestProofSigner(direct_keys.clone())))
-            .peeler(Box::new(transport_nostr_peeler::NostrMlsPeeler::default()))
-            .build()
-            .unwrap();
+    let mut direct_engine = engine_builder(&direct_keys).build().unwrap();
     let direct_kp = direct_engine.fresh_key_package().unwrap();
-    let (direct_event_id, direct_record) = make_signed_kp(
-        &direct_keys,
-        &direct_author,
-        direct_kp,
-        "direct-slot",
-        now - 50,
-    );
-    let direct_fetched = key_package_from_record(direct_record).unwrap();
+    let direct = signed_key_package(&direct_keys, direct_kp, "direct-slot", now - 50, false);
+    let direct_event_id = direct.id.to_hex();
+    let direct_fetched = key_package_from_record(key_package_record(&direct)).unwrap();
     directory
         .remember_directory_key_package(&direct_fetched)
         .unwrap();
@@ -2226,18 +1914,7 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
 
     // 5. Transient batch `shared_storage()` failure falls back to per-event ingestion and stamps
     //    `observed_at` when each evidence write begins (here `now + 10` after clock advance).
-    let del1_event = EventBuilder::new(Kind::from(5), "")
-        .tags([
-            Tag::parse(["e", &kps[1].0]).unwrap(),
-            Tag::parse(["k", &KIND_MARMOT_KEY_PACKAGE.to_string()]).unwrap(),
-        ])
-        .custom_created_at(Timestamp::from_secs(now - 85))
-        .finalize(&keys_list[1])
-        .unwrap();
-    let del1_record = RelayEventRecord {
-        endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-        event: NostrTransportEvent::from_nostr_event(&del1_event).unwrap(),
-    };
+    let del1_record = deletion(1, now - 85);
     fail_shared_storage_calls.store(1, Ordering::SeqCst);
     directory.ingest_directory_relay_events(vec![kps[4].1.clone(), del1_record]);
     let repl4 = shared.public_key_package_replacements(&authors[4]).unwrap();
@@ -2299,27 +1976,10 @@ async fn directory_sync_plan_reads_only_ids_without_loading_follows_or_json() {
     let shared = SqliteSharedStorage::in_memory().unwrap();
     let plane = MarmotRelayPlane::full_history();
     let directory = Directory::new(
-        Resources {
-            account: DirectoryAccount {
-                account_id_hex: local_author.clone(),
-                label: "local".into(),
-                local_signing: true,
-                active_signing: true,
-            },
-            cache: cache.clone(),
-            shared: shared.clone(),
-            changed: None,
-            opening_shared: None,
-        },
+        Resources::new(local_author.clone(), "local", cache.clone(), shared.clone()),
         DirectoryConfig {
-            directory_relays: vec![],
             default_relays: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-            discovery_indexers: vec![],
-            max_future_skew: Duration::from_secs(60),
-            open_ranking: None,
-            fallback_seeds: vec![],
-            http_builder: Ok,
-            test_clock: None,
+            ..directory_config()
         },
         plane.clone(),
         DirectoryState::default(),
@@ -2474,27 +2134,10 @@ async fn ingest_verified_directory_relay_events_enforces_freshness_while_raw_ing
     let test_clock = Arc::new(AtomicU64::new(now));
     let plane = MarmotRelayPlane::full_history();
     let directory = Directory::new(
-        Resources {
-            account: DirectoryAccount {
-                account_id_hex: local_author,
-                label: "local".into(),
-                local_signing: true,
-                active_signing: true,
-            },
-            cache: cache.clone(),
-            shared: shared.clone(),
-            changed: None,
-            opening_shared: None,
-        },
+        Resources::new(local_author, "local", cache.clone(), shared.clone()),
         DirectoryConfig {
-            directory_relays: vec![],
-            default_relays: vec![],
-            discovery_indexers: vec![],
-            max_future_skew: Duration::from_secs(60),
-            open_ranking: None,
-            fallback_seeds: vec![],
-            http_builder: Ok,
             test_clock: Some(test_clock),
+            ..directory_config()
         },
         plane.clone(),
         DirectoryState::default(),

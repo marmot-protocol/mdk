@@ -2926,6 +2926,46 @@ mod tests {
         client.shutdown().await;
     }
 
+    async fn spawn_auth_stall_relay(
+        challenge_sent: Option<Arc<Notify>>,
+    ) -> (RelayUrl, tokio::task::JoinHandle<()>) {
+        use tokio_tungstenite::tungstenite::Message as Ws;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                let Ws::Text(text) = message else {
+                    continue;
+                };
+                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                if let (Some("REQ"), Some(id)) = (frame[0].as_str(), frame[1].as_str()) {
+                    let _ = socket
+                        .send(Ws::Text(
+                            serde_json::json!(["CLOSED", id, "auth-required: sign in"])
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                    if let Some(sent) = &challenge_sent {
+                        let _ = socket
+                            .send(Ws::Text(
+                                serde_json::json!(["AUTH", "stalled-challenge"])
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                        sent.notify_one();
+                    }
+                }
+                // Intentionally never answer `AUTH` with `OK`.
+            }
+        });
+        (url, server)
+    }
+
     /// mdk#3724: opting into `with_challenge_wait` ends a bare `auth-required:`
     /// CLOSED with no `AUTH` challenge as the refusal after the grace period,
     /// while a real `AUTH` challenge still waits until the request deadline,
@@ -2933,45 +2973,6 @@ mod tests {
     /// contract.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn challenge_wait_refuses_bare_auth_required_but_waits_after_challenge() {
-        use tokio_tungstenite::tungstenite::Message as Ws;
-
-        async fn spawn_auth_stall_relay(
-            send_challenge: bool,
-        ) -> (RelayUrl, tokio::task::JoinHandle<()>) {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
-            let server = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-                while let Some(Ok(message)) = socket.next().await {
-                    let Ws::Text(text) = message else {
-                        continue;
-                    };
-                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                    if let (Some("REQ"), Some(id)) = (frame[0].as_str(), frame[1].as_str()) {
-                        let _ = socket
-                            .send(Ws::Text(
-                                serde_json::json!(["CLOSED", id, "auth-required: sign in"])
-                                    .to_string()
-                                    .into(),
-                            ))
-                            .await;
-                        if send_challenge {
-                            let _ = socket
-                                .send(Ws::Text(
-                                    serde_json::json!(["AUTH", "stalled-challenge"])
-                                        .to_string()
-                                        .into(),
-                                ))
-                                .await;
-                        }
-                    }
-                    // Intentionally never answer `AUTH` with `OK`.
-                }
-            });
-            (url, server)
-        }
-
         let filter = Filter::new().kind(Kind::TextNote);
         let cancel = CancellationToken::new();
         let long_limits = FiniteLimits {
@@ -2982,7 +2983,7 @@ mod tests {
         let grace = Duration::from_millis(200);
 
         // 1. Bare CLOSED with no challenge + opt-in challenge_wait -> refused quickly.
-        let (url, server) = spawn_auth_stall_relay(false).await;
+        let (url, server) = spawn_auth_stall_relay(None).await;
         let (finite, client) = client_on(Some(Keys::generate()), &url).await;
         let relay = client.relay(&url).await.unwrap().unwrap();
         let mut auth = finite
@@ -3004,7 +3005,7 @@ mod tests {
         server.abort();
 
         // 2. Real AUTH challenge sent + stalled OK -> still waits until deadline (TimedOut).
-        let (url, server) = spawn_auth_stall_relay(true).await;
+        let (url, server) = spawn_auth_stall_relay(Some(Arc::new(Notify::new()))).await;
         let (finite, client) = client_on(Some(Keys::generate()), &url).await;
         let relay = client.relay(&url).await.unwrap().unwrap();
         let mut auth = finite
@@ -3029,7 +3030,7 @@ mod tests {
         server.abort();
 
         // 3. Default `fetch` (no challenge_wait) keeps the #3667 TimedOut contract.
-        let (url, server) = spawn_auth_stall_relay(false).await;
+        let (url, server) = spawn_auth_stall_relay(None).await;
         let (finite, client) = client_on(Some(Keys::generate()), &url).await;
         let relay = client.relay(&url).await.unwrap().unwrap();
         let reply = finite
@@ -3648,42 +3649,8 @@ mod tests {
     /// instead of waiting until its original deadline (`TimedOut`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shutdown_ends_request_waiting_for_authentication() {
-        use tokio_tungstenite::tungstenite::Message as Ws;
-
         let auth_sent = Arc::new(Notify::new());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
-        let server = tokio::spawn({
-            let auth_sent = auth_sent.clone();
-            async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-                while let Some(Ok(message)) = socket.next().await {
-                    let Ws::Text(text) = message else {
-                        continue;
-                    };
-                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                    if let (Some("REQ"), Some(id)) = (frame[0].as_str(), frame[1].as_str()) {
-                        let _ = socket
-                            .send(Ws::Text(
-                                serde_json::json!(["CLOSED", id, "auth-required: sign in"])
-                                    .to_string()
-                                    .into(),
-                            ))
-                            .await;
-                        let _ = socket
-                            .send(Ws::Text(
-                                serde_json::json!(["AUTH", "stalled-challenge"])
-                                    .to_string()
-                                    .into(),
-                            ))
-                            .await;
-                        auth_sent.notify_one();
-                    }
-                    // Intentionally never answer AUTH with OK so `authenticated()` waits.
-                }
-            }
-        });
+        let (url, server) = spawn_auth_stall_relay(Some(auth_sent.clone())).await;
 
         let (finite, client) = client_on(Some(Keys::generate()), &url).await;
         let relay = client.relay(&url).await.unwrap().unwrap();
@@ -3889,24 +3856,22 @@ mod tests {
         drop(healthy_relays);
     }
 
-    /// Standalone `FiniteRequests::shutdown()` on a still-connected SDK `Client`
-    /// sends `CLOSE` for every already-sent active request and suppresses any
-    /// still-unsent REQ so it never reaches the relay wire (#2895/#2897).
-    #[tokio::test]
-    async fn standalone_shutdown_on_live_client_sends_close_for_active_and_suppresses_unsent_req() {
+    #[derive(Default)]
+    struct WireRequests {
+        req_seen: Notify,
+        close_seen: Notify,
+        requests: Mutex<Vec<String>>,
+        closes: Mutex<Vec<String>>,
+    }
+
+    async fn recording_relay() -> (RelayUrl, Arc<WireRequests>, tokio::task::JoinHandle<()>) {
         use tokio_tungstenite::tungstenite::Message as Ws;
 
-        let req_seen = Arc::new(Notify::new());
-        let close_seen = Arc::new(Notify::new());
-        let seen_reqs = Arc::new(Mutex::new(Vec::<String>::new()));
-        let seen_closes = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = Arc::new(WireRequests::default());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
         let server = tokio::spawn({
-            let req_seen = req_seen.clone();
-            let close_seen = close_seen.clone();
-            let seen_reqs = seen_reqs.clone();
-            let seen_closes = seen_closes.clone();
+            let log = log.clone();
             async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -3917,19 +3882,27 @@ mod tests {
                     let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
                     match (frame[0].as_str(), frame[1].as_str()) {
                         (Some("REQ"), Some(id)) => {
-                            seen_reqs.lock().unwrap().push(id.to_owned());
-                            req_seen.notify_one();
+                            log.requests.lock().unwrap().push(id.to_owned());
+                            log.req_seen.notify_one();
                         }
                         (Some("CLOSE"), Some(id)) => {
-                            seen_closes.lock().unwrap().push(id.to_owned());
-                            close_seen.notify_one();
+                            log.closes.lock().unwrap().push(id.to_owned());
+                            log.close_seen.notify_one();
                         }
                         _ => {}
                     }
                 }
             }
         });
+        (url, log, server)
+    }
 
+    /// Standalone `FiniteRequests::shutdown()` on a still-connected SDK `Client`
+    /// sends `CLOSE` for every already-sent active request and suppresses any
+    /// still-unsent REQ so it never reaches the relay wire (#2895/#2897).
+    #[tokio::test]
+    async fn standalone_shutdown_on_live_client_sends_close_for_active_and_suppresses_unsent_req() {
+        let (url, log, server) = recording_relay().await;
         let (finite, client) = client_on(None, &url).await;
         let sdk_relay = client.relay(&url).await.unwrap().unwrap();
         let filter = Filter::new().kind(Kind::TextNote);
@@ -3948,10 +3921,10 @@ mod tests {
                     .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(5), req_seen.notified())
+        tokio::time::timeout(Duration::from_secs(5), log.req_seen.notified())
             .await
             .expect("first request's REQ must reach the relay");
-        let sent_id = seen_reqs.lock().unwrap()[0].clone();
+        let sent_id = log.requests.lock().unwrap()[0].clone();
 
         // 2. Poll a second request once on this single-threaded runtime so it
         // registers `Binding::Unsent` and spawns `send_msg(req)`, without yet
@@ -3964,7 +3937,7 @@ mod tests {
         // connected: the already-sent request must receive `CLOSE`, and the
         // unsent request must be suppressed and never reach the relay.
         finite.shutdown().await;
-        tokio::time::timeout(Duration::from_secs(5), close_seen.notified())
+        tokio::time::timeout(Duration::from_secs(5), log.close_seen.notified())
             .await
             .expect("standalone shutdown must send CLOSE for active Sent requests");
 
@@ -3979,12 +3952,12 @@ mod tests {
         // Give the live socket a turn to flush any leaked frame before checking.
         tokio::task::yield_now().await;
         assert_eq!(
-            *seen_reqs.lock().unwrap(),
+            *log.requests.lock().unwrap(),
             vec![sent_id.clone()],
             "unsent REQ must be suppressed by shutdown and never reach the relay"
         );
         assert_eq!(
-            *seen_closes.lock().unwrap(),
+            *log.closes.lock().unwrap(),
             vec![sent_id],
             "standalone shutdown must send CLOSE for the already-sent request"
         );
@@ -3999,43 +3972,8 @@ mod tests {
     /// connected (#2895/#2897).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn standalone_shutdown_concurrent_with_fetch_drop_never_loses_close() {
-        use tokio_tungstenite::tungstenite::Message as Ws;
-
         for _ in 0..8 {
-            let req_seen = Arc::new(Notify::new());
-            let close_seen = Arc::new(Notify::new());
-            let seen_reqs = Arc::new(Mutex::new(Vec::<String>::new()));
-            let seen_closes = Arc::new(Mutex::new(Vec::<String>::new()));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
-            let server = tokio::spawn({
-                let req_seen = req_seen.clone();
-                let close_seen = close_seen.clone();
-                let seen_reqs = seen_reqs.clone();
-                let seen_closes = seen_closes.clone();
-                async move {
-                    let (stream, _) = listener.accept().await.unwrap();
-                    let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-                    while let Some(Ok(message)) = socket.next().await {
-                        let Ws::Text(text) = message else {
-                            continue;
-                        };
-                        let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                        match (frame[0].as_str(), frame[1].as_str()) {
-                            (Some("REQ"), Some(id)) => {
-                                seen_reqs.lock().unwrap().push(id.to_owned());
-                                req_seen.notify_one();
-                            }
-                            (Some("CLOSE"), Some(id)) => {
-                                seen_closes.lock().unwrap().push(id.to_owned());
-                                close_seen.notify_one();
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            });
-
+            let (url, log, server) = recording_relay().await;
             let (finite, client) = client_on(None, &url).await;
             let sdk_relay = client.relay(&url).await.unwrap().unwrap();
             let cancel = CancellationToken::new();
@@ -4049,10 +3987,10 @@ mod tests {
                         .await;
                 }
             });
-            tokio::time::timeout(Duration::from_secs(5), req_seen.notified())
+            tokio::time::timeout(Duration::from_secs(5), log.req_seen.notified())
                 .await
                 .expect("REQ must reach the relay");
-            let sent_id = seen_reqs.lock().unwrap()[0].clone();
+            let sent_id = log.requests.lock().unwrap()[0].clone();
 
             // Race aborting (dropping) the active fetch against standalone
             // `finite.shutdown()` on a multi-threaded runtime.
@@ -4077,11 +4015,11 @@ mod tests {
             drop_res.unwrap();
             shutdown_res.unwrap();
 
-            tokio::time::timeout(Duration::from_secs(5), close_seen.notified())
+            tokio::time::timeout(Duration::from_secs(5), log.close_seen.notified())
                 .await
                 .expect("concurrent drop + standalone shutdown must still deliver CLOSE");
             assert!(
-                seen_closes.lock().unwrap().contains(&sent_id),
+                log.closes.lock().unwrap().contains(&sent_id),
                 "sent subscription {sent_id} must receive CLOSE"
             );
 

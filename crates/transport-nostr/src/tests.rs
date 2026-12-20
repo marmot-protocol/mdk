@@ -4010,11 +4010,14 @@ async fn replay_handoff_fences_cursor() {
     plane.shutdown().await;
 }
 
-/// A frame the adapter's fence holds is in no queue, yet a restart past it
-/// would never fetch it again: it caps the commit like a queued delivery,
-/// and stops capping once the owner's plan releases it.
-#[tokio::test(start_paused = true)]
-async fn fence_held_frame_caps_cursor() {
+async fn replay_held_frames(
+    frames: &[(&str, u64)],
+) -> (
+    MarmotRelayPlane,
+    MarmotRelayPlaneAccountAdapter,
+    Arc<RecordingRelayClient>,
+    TransportEndpoint,
+) {
     let (plane, relay) = recording_plane();
     let account = MemberId::new(vec![0xA1; 32]);
     let adapter = plane.account_adapter(account.clone(), relay.clone());
@@ -4033,27 +4036,37 @@ async fn fence_held_frame_caps_cursor() {
         .await
         .unwrap();
     let group = issued_id(&relay, group_batch);
-    let created_at = OPENED_CURSOR + 500;
-    let mut event = group_event("fence-held-history", &transport_group_id);
-    event.created_at = created_at;
-    sign_group_event(&mut event);
-    // The relay's stored copy counts before its EOSE, as the notification
-    // consumer reports it.
-    observe_and_handle(
-        &plane,
-        NostrRelayEvent {
-            endpoint: endpoint.clone(),
-            subscription_id: Some(group),
-            event,
-        },
-    )
-    .await;
+    for &(name, created_at) in frames {
+        let mut event = group_event(name, &transport_group_id);
+        event.created_at = created_at;
+        sign_group_event(&mut event);
+        observe_and_handle(
+            &plane,
+            NostrRelayEvent {
+                endpoint: endpoint.clone(),
+                subscription_id: Some(group.clone()),
+                event,
+            },
+        )
+        .await;
+    }
     let issued = relay.subscriptions.lock().unwrap().clone();
     relay.finish_requests(&endpoint, &issued).await;
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
     assert!(adapter.try_receive_account_delivery().is_none(), "held");
+    (plane, adapter, relay, endpoint)
+}
+
+/// A frame the adapter's fence holds is in no queue, yet a restart past it
+/// would never fetch it again: it caps the commit like a queued delivery,
+/// and stops capping once the owner's plan releases it.
+#[tokio::test(start_paused = true)]
+async fn fence_held_frame_caps_cursor() {
+    let created_at = OPENED_CURSOR + 500;
+    let (plane, adapter, relay, endpoint) =
+        replay_held_frames(&[("fence-held-history", created_at)]).await;
     let ticket = {
         let status = adapter.replay_admission().await;
         assert!(!status.pending, "a held frame is not pending admission");
@@ -4177,47 +4190,11 @@ async fn fence_held_frame_caps_cursor() {
 /// floor does not cover.
 #[tokio::test]
 async fn fence_held_frames_on_both_sides_of_the_floor_cap_at_the_upper() {
-    let (plane, relay) = recording_plane();
-    let account = MemberId::new(vec![0xA1; 32]);
-    let adapter = plane.account_adapter(account.clone(), relay.clone());
-    adapter.open_transport_cursor(Some(OPENED_CURSOR));
-    adapter.enable_replay_fencing().await;
-    let endpoint = TransportEndpoint("wss://relay.example/".into());
-    let transport_group_id = vec![0xD3; 32];
-    adapter
-        .activate_account(group_activation(
-            account,
-            GroupId::new(vec![0xC3; 16]),
-            transport_group_id.clone(),
-            vec![endpoint.clone()],
-            Some(Timestamp(OPENED_CURSOR - 1_000)),
-        ))
-        .await
-        .unwrap();
-    let group = issued_id(&relay, group_batch);
     let floor = OPENED_CURSOR - CURSOR_LOOKBACK;
     let below = floor - 500;
     let above = OPENED_CURSOR + 500;
-    for (name, created_at) in [("fence-held-below", below), ("fence-held-above", above)] {
-        let mut event = group_event(name, &transport_group_id);
-        event.created_at = created_at;
-        sign_group_event(&mut event);
-        observe_and_handle(
-            &plane,
-            NostrRelayEvent {
-                endpoint: endpoint.clone(),
-                subscription_id: Some(group.clone()),
-                event,
-            },
-        )
-        .await;
-    }
-    let issued = relay.subscriptions.lock().unwrap().clone();
-    relay.finish_requests(&endpoint, &issued).await;
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
-    assert!(adapter.try_receive_account_delivery().is_none(), "held");
+    let (plane, adapter, _, _) =
+        replay_held_frames(&[("fence-held-below", below), ("fence-held-above", above)]).await;
     {
         let status = adapter.replay_admission().await;
         assert_eq!(status.fence_held_since(0), Some(below));

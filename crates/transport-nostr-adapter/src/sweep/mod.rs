@@ -600,6 +600,8 @@ impl SweepReport {
 pub(crate) enum Interrupt {
     Cancelled,
     Deadline,
+    RateLimited,
+    Refused(ClosedReason),
 }
 
 /// Run one relay request under a call's cancellation and deadline. A request
@@ -607,7 +609,7 @@ pub(crate) enum Interrupt {
 /// (`interrupt` returns `true`): it then has [`INTERRUPT_GRACE`] to return,
 /// so the relay meters the reply it was reading, and is dropped after that,
 /// which closes its REQ. A cut request's reply is never used.
-pub(crate) async fn ask_until_cut<T>(
+async fn ask_until_cut<T>(
     request: impl Future<Output = T>,
     cancel: &CancellationToken,
     deadline: Option<Instant>,
@@ -631,14 +633,118 @@ impl From<Interrupt> for SweepEnd {
         match interrupt {
             Interrupt::Cancelled => Self::Cancelled,
             Interrupt::Deadline => Self::DeadlineReached,
+            Interrupt::Refused(reason) => Self::Refused(reason),
+            Interrupt::RateLimited => Self::RateLimited,
         }
     }
 }
 
-/// What to do after a refusal.
-enum Refusal {
-    Retry,
-    Stop(SweepEnd),
+pub(crate) struct RequestPacer<'a> {
+    cancel: &'a CancellationToken,
+    deadline: Option<Instant>,
+    policy: &'a SweepPolicy,
+    last_request: Option<Instant>,
+    rate_limited_in_a_row: u32,
+    blocked_in_a_row: u32,
+}
+
+impl<'a> RequestPacer<'a> {
+    pub(crate) fn new(
+        cancel: &'a CancellationToken,
+        deadline: Option<Instant>,
+        policy: &'a SweepPolicy,
+    ) -> Self {
+        Self {
+            cancel,
+            deadline,
+            policy,
+            last_request: None,
+            rate_limited_in_a_row: 0,
+            blocked_in_a_row: 0,
+        }
+    }
+
+    pub(crate) fn check(&self) -> Result<(), Interrupt> {
+        if self.cancel.is_cancelled() {
+            return Err(Interrupt::Cancelled);
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(Interrupt::Deadline);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rate_limited(&self) -> bool {
+        self.rate_limited_in_a_row > 0
+    }
+
+    pub(crate) fn answered(&mut self, answers: &mut u32) {
+        *answers += 1;
+        self.rate_limited_in_a_row = 0;
+        self.blocked_in_a_row = 0;
+    }
+
+    pub(crate) async fn refused(
+        &mut self,
+        reason: ClosedReason,
+        rate_limited_waits: &mut u32,
+        blocked_waits: &mut u32,
+    ) -> Result<(), Interrupt> {
+        let policy = self.policy;
+        let wait = match reason.0 {
+            Some(TransportEndpointRejectionCategory::RateLimited) => {
+                if self.rate_limited_in_a_row >= policy.max_rate_limit_waits {
+                    return Err(Interrupt::RateLimited);
+                }
+                let wait = policy
+                    .rate_limit_backoff
+                    .saturating_mul(1 << self.rate_limited_in_a_row.min(16))
+                    .min(policy.max_rate_limit_backoff);
+                self.rate_limited_in_a_row += 1;
+                *rate_limited_waits += 1;
+                wait
+            }
+            Some(TransportEndpointRejectionCategory::Blocked)
+                if self.blocked_in_a_row < policy.blocked_retries =>
+            {
+                self.blocked_in_a_row += 1;
+                *blocked_waits += 1;
+                policy.rate_limit_backoff.min(policy.max_rate_limit_backoff)
+            }
+            _ => return Err(Interrupt::Refused(reason)),
+        };
+        self.wait_until(Instant::now() + wait).await
+    }
+
+    pub(crate) async fn ask<T>(
+        &mut self,
+        requests: &mut u32,
+        request: impl Future<Output = T>,
+        interrupt: impl FnOnce() -> bool,
+    ) -> Result<T, Interrupt> {
+        if let Some(last) = self.last_request {
+            self.wait_until(last + self.policy.min_request_interval)
+                .await?;
+        }
+        self.last_request = Some(Instant::now());
+        *requests += 1;
+        ask_until_cut(request, self.cancel, self.deadline, interrupt).await
+    }
+
+    async fn wait_until(&self, at: Instant) -> Result<(), Interrupt> {
+        if self.deadline.is_some_and(|deadline| at >= deadline) {
+            // The wait would outlast the call: pause now rather than later.
+            return Err(Interrupt::Deadline);
+        }
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(Interrupt::Cancelled),
+            () = tokio::time::sleep_until(at) => Ok(()),
+        }
+    }
 }
 
 struct Sweep<'a, R: ?Sized, K: ?Sized, C: ?Sized> {
@@ -646,14 +752,11 @@ struct Sweep<'a, R: ?Sized, K: ?Sized, C: ?Sized> {
     relay: &'a R,
     sink: &'a mut K,
     store: &'a C,
-    cancel: &'a CancellationToken,
+    pacer: RequestPacer<'a>,
     caps: RelayCaps,
     cursor: SweepCursor,
     covered: Vec<CoveredSlice>,
     stats: SweepStats,
-    last_request: Option<Instant>,
-    rate_limited_in_a_row: u32,
-    blocked_in_a_row: u32,
     timestamp_split_attempted: Option<u64>,
 }
 
@@ -698,14 +801,11 @@ where
         relay,
         sink,
         store,
-        cancel,
+        pacer: RequestPacer::new(cancel, request.deadline, &request.policy),
         caps: relay.caps(),
         cursor,
         covered: Vec::new(),
         stats: SweepStats::default(),
-        last_request: None,
-        rate_limited_in_a_row: 0,
-        blocked_in_a_row: 0,
         timestamp_split_attempted: None,
     };
     let end = if loaded && sweep.cursor.next_since > request.range.until {
@@ -767,11 +867,8 @@ where
             if since > range.until {
                 return SweepEnd::Finished;
             }
-            if self.cancel.is_cancelled() {
-                return SweepEnd::Cancelled;
-            }
-            if self.past_deadline() {
-                return SweepEnd::DeadlineReached;
+            if let Err(interrupt) = self.pacer.check() {
+                return interrupt.into();
             }
             let until = since.saturating_add(self.cursor.delta - 1).min(range.until);
             let query = SliceQuery {
@@ -786,8 +883,8 @@ where
             };
             let step = match reply {
                 SliceReply::Closed(reason) => match self.refused(reason).await {
-                    Refusal::Retry => continue,
-                    Refusal::Stop(end) => return end,
+                    Ok(()) => continue,
+                    Err(end) => return end,
                 },
                 SliceReply::Unreachable(kind) => return SweepEnd::Unreachable(kind),
                 SliceReply::Busy => return SweepEnd::LocalBusy,
@@ -796,7 +893,7 @@ where
                     received,
                     more,
                 } => {
-                    self.answered();
+                    self.pacer.answered(&mut self.stats.answers);
                     self.slice_answered(since, until, events, received, more)
                         .await
                 }
@@ -876,21 +973,21 @@ where
             };
             return match reply {
                 SecondReply::Complete(events) => {
-                    self.answered();
+                    self.pacer.answered(&mut self.stats.answers);
                     self.cover(second, second, SliceProof::Negentropy, events)
                         .await
                 }
                 SecondReply::Unproven => {
-                    self.answered();
+                    self.pacer.answered(&mut self.stats.answers);
                     Some(SweepEnd::SaturatedSecond { second })
                 }
                 SecondReply::Inconclusive => {
-                    self.answered();
+                    self.pacer.answered(&mut self.stats.answers);
                     Some(SweepEnd::InconclusiveSecond { second })
                 }
                 SecondReply::Closed(reason) => match self.refused(reason).await {
-                    Refusal::Retry => continue,
-                    Refusal::Stop(end) => Some(end),
+                    Ok(()) => continue,
+                    Err(end) => Some(end),
                 },
                 SecondReply::Unreachable(kind) => Some(SweepEnd::Unreachable(kind)),
                 SecondReply::Busy => Some(SweepEnd::LocalBusy),
@@ -971,77 +1068,22 @@ where
             .unwrap_or(self.request.policy.unknown_cap_limit)
     }
 
-    async fn refused(&mut self, reason: ClosedReason) -> Refusal {
-        let policy = self.request.policy;
-        match reason.0 {
-            Some(TransportEndpointRejectionCategory::RateLimited) => {
-                if self.rate_limited_in_a_row >= policy.max_rate_limit_waits {
-                    return Refusal::Stop(SweepEnd::RateLimited);
-                }
-                let wait = policy
-                    .rate_limit_backoff
-                    .saturating_mul(1 << self.rate_limited_in_a_row.min(16))
-                    .min(policy.max_rate_limit_backoff);
-                self.rate_limited_in_a_row += 1;
-                self.stats.rate_limited_waits += 1;
-                match self.wait_until(Instant::now() + wait).await {
-                    Ok(()) => Refusal::Retry,
-                    Err(interrupt) => Refusal::Stop(interrupt.into()),
-                }
-            }
-            Some(TransportEndpointRejectionCategory::Blocked)
-                if self.blocked_in_a_row < policy.blocked_retries =>
-            {
-                self.blocked_in_a_row += 1;
-                self.stats.blocked_waits += 1;
-                let wait = policy.rate_limit_backoff.min(policy.max_rate_limit_backoff);
-                match self.wait_until(Instant::now() + wait).await {
-                    Ok(()) => Refusal::Retry,
-                    Err(interrupt) => Refusal::Stop(interrupt.into()),
-                }
-            }
-            _ => Refusal::Stop(SweepEnd::Refused(reason)),
-        }
+    async fn refused(&mut self, reason: ClosedReason) -> Result<(), SweepEnd> {
+        self.pacer
+            .refused(
+                reason,
+                &mut self.stats.rate_limited_waits,
+                &mut self.stats.blocked_waits,
+            )
+            .await
+            .map_err(Into::into)
     }
 
-    fn answered(&mut self) {
-        self.stats.answers += 1;
-        self.rate_limited_in_a_row = 0;
-        self.blocked_in_a_row = 0;
-    }
-
-    /// Pace, then run one relay request under the call's cancellation and
-    /// deadline ([`ask_until_cut`]).
     async fn ask<T>(&mut self, request: impl Future<Output = T>) -> Result<T, Interrupt> {
-        if let Some(last) = self.last_request {
-            self.wait_until(last + self.request.policy.min_request_interval)
-                .await?;
-        }
-        self.last_request = Some(Instant::now());
-        self.stats.requests += 1;
         let relay = self.relay;
-        ask_until_cut(request, self.cancel, self.request.deadline, || {
-            relay.interrupt()
-        })
-        .await
-    }
-
-    async fn wait_until(&self, at: Instant) -> Result<(), Interrupt> {
-        if self.request.deadline.is_some_and(|deadline| at >= deadline) {
-            // The wait would outlast the call: pause now rather than later.
-            return Err(Interrupt::Deadline);
-        }
-        tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => Err(Interrupt::Cancelled),
-            () = tokio::time::sleep_until(at) => Ok(()),
-        }
-    }
-
-    fn past_deadline(&self) -> bool {
-        self.request
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
+        self.pacer
+            .ask(&mut self.stats.requests, request, || relay.interrupt())
+            .await
     }
 
     async fn save(&mut self) -> Result<(), SweepEnd> {
@@ -1056,5 +1098,54 @@ async fn sleep_until_deadline(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod model_events {
+    use super::{Event, GROUP_MESSAGE_KIND, Kind, SweepRange, Timestamp};
+    use nostr::prelude::{EventId, Keys, PublicKey, Signature, Tag};
+
+    pub(crate) struct EventFactory {
+        pubkey: PublicKey,
+        next: u64,
+    }
+
+    impl EventFactory {
+        pub(crate) fn new() -> Self {
+            Self {
+                pubkey: Keys::generate().public_key(),
+                next: 0,
+            }
+        }
+
+        pub(crate) fn event(&mut self, group: [u8; 32], created_at: u64) -> Event {
+            self.next += 1;
+            // Ids deliberately not in insertion order, so id order cannot stand
+            // in for the relay's same-second order.
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&self.next.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_be_bytes());
+            id[8..16].copy_from_slice(&self.next.to_be_bytes());
+            Event::new(
+                EventId::from_byte_array(id),
+                self.pubkey,
+                Timestamp::from_secs(created_at),
+                Kind::from(GROUP_MESSAGE_KIND),
+                [Tag::parse(["h", &hex::encode(group)]).expect("h tag")],
+                "",
+                Signature::from_byte_array([1; 64]),
+            )
+        }
+        pub(crate) fn spread(
+            &mut self,
+            group: [u8; 32],
+            range: SweepRange,
+            count: u64,
+        ) -> Vec<Event> {
+            let span = range.until - range.since + 1;
+            (0..count)
+                .map(|n| self.event(group, range.since + n * span / count))
+                .collect()
+        }
     }
 }
