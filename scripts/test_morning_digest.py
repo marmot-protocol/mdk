@@ -418,6 +418,113 @@ class MorningDigestTest(unittest.TestCase):
         self.assertIn("(+17 more)", rendered)
         self.assertIn("## Collector Notes", rendered)
 
+    def test_null_review_decision_truncated_action_queue_and_failed_queries(self) -> None:
+        # 1. PRs returned by changesRequested with reviewDecision=None (0-required-approvals)
+        #    must stay in mdk_attention_prs (both young unlabeled and overlapping stale).
+        young_cr_pr = {
+            "number": 901,
+            "title": "Young PR with null reviewDecision",
+            "createdAt": "2026-12-20T12:00:00Z",
+            "updatedAt": "2026-12-20T13:00:00Z",
+            "url": "https://example.invalid/pull/901",
+            "reviewDecision": None,
+            "labels": {"nodes": []},
+        }
+        overlap_pr = {
+            "number": 902,
+            "title": "Stale PR also in changesRequested with null reviewDecision",
+            "createdAt": "2026-12-15T12:00:00Z",
+            "updatedAt": "2026-12-19T12:00:00Z",
+            "url": "https://example.invalid/pull/902",
+            "reviewDecision": None,
+            "labels": {"nodes": []},
+        }
+
+        # 2. Truncated action-queue (201 matches, 200 sampled with no urgent label) -> UNKNOWN.
+        def fake_graphql_truncated(query: str, variables: dict[str, object] | None = None) -> dict[str, object]:
+            q_var = str((variables or {}).get("q") or "")
+            if "r0_repo:" in query:
+                out: dict[str, object] = {"mdk_o24": {"issueCount": 0}, "mdk_c24": {"issueCount": 0}}
+                for idx in range(len(md.ECOSYSTEM_REPOS)):
+                    out[f"r{idx}_repo"] = {"openIssues": {"totalCount": 0}, "openPrs": {"totalCount": 0, "nodes": []}}
+                    out[f"r{idx}_m24"] = {"issueCount": 0}
+                    out[f"r{idx}_m7d"] = {"issueCount": 0}
+                    out[f"r{idx}_o7d"] = {"issueCount": 0}
+                    out[f"r{idx}_c7d"] = {"issueCount": 0}
+                return out
+            if "is:pr is:merged" in q_var or "label:tracking-issue" in q_var:
+                return {"search": {"issueCount": 0, "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}
+            if "org:marmot-protocol is:open" in q_var:
+                return {
+                    "search": {
+                        "issueCount": 201,
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": [
+                            {
+                                "number": 1000 + i,
+                                "title": f"Tier 0b proposal {i}",
+                                "updatedAt": "2026-12-20T10:00:00Z",
+                                "url": f"https://example.invalid/issues/{1000 + i}",
+                                "repository": {"nameWithOwner": "marmot-protocol/mdk"},
+                                "labels": {"nodes": [{"name": "tier-0b"}]},
+                            }
+                            for i in range(200)
+                        ],
+                    }
+                }
+            if "changesRequested:" in query:
+                return {
+                    "changesRequested": {"issueCount": 2, "nodes": [young_cr_pr, overlap_pr]},
+                    "staleOpen": {"issueCount": 1, "nodes": [overlap_pr]},
+                }
+            raise AssertionError(f"unexpected query: {query[:80]}")
+
+        warnings: list[str] = []
+        notes: list[str] = []
+        with mock.patch.object(md, "_gh_graphql", side_effect=fake_graphql_truncated):
+            gh_data = md.collect_github_data(self.now, warnings, notes=notes)
+
+        attn_by_num = {pr["number"]: pr for pr in gh_data["action_queue"]["mdk_attention_prs"]}
+        self.assertEqual(set(attn_by_num.keys()), {901, 902})
+        self.assertIn("changes_requested", attn_by_num[901]["reasons"])
+        self.assertIn("changes_requested", attn_by_num[902]["reasons"])
+        self.assertTrue(any(r.startswith("open_") for r in attn_by_num[902]["reasons"]))
+
+        clean_git = {
+            "tree_state": {"state": "green", "reason": "ok", "updated_at": "2026-12-20T10:00:00Z"},
+            "canary_branch": {"master_sha": "abc123456", "canary_sha": "abc123456", "lag_commits": 0},
+            "canary_telemetry": md.summarize_flake_feed({"runs": []}, self.now),
+            "latest_rc": None,
+        }
+        st_trunc, trunc_reasons = md.compute_overall_status(clean_git, gh_data, warnings)
+        self.assertEqual(st_trunc, "UNKNOWN")
+        self.assertTrue(any("truncated" in r for r in trunc_reasons))
+
+        # Truncated WITH an observed urgent item still reports YELLOW (preserving known findings).
+        gh_data["action_queue"]["labeled_items"][0]["labels"] = ["escalation"]
+        st_urgent, _ = md.compute_overall_status(clean_git, gh_data, warnings)
+        self.assertEqual(st_urgent, "YELLOW")
+
+        # 3. Failed GitHub queries must render Unavailable instead of "None open." / "None."
+        fail_warnings: list[str] = []
+        with mock.patch.object(md, "_gh_graphql", return_value=None):
+            failed_gh = md.collect_github_data(self.now, fail_warnings, notes=[])
+        rendered_failed = md.render_markdown(
+            {
+                "generated_at": "2026-12-20T14:00:00Z",
+                "git": clean_git,
+                "github": failed_gh,
+                "notes": [],
+                "warnings": fail_warnings,
+            }
+        )
+        self.assertIn("**Overall Status: `UNKNOWN`**", rendered_failed)
+        self.assertIn("Unavailable (GitHub action-queue query failed).", rendered_failed)
+        self.assertIn("Unavailable (GitHub ecosystem pulse query failed).", rendered_failed)
+        self.assertIn("Unavailable (GitHub MDK attention-PR query failed).", rendered_failed)
+        self.assertIn("Unavailable (GitHub tracking-issues query failed).", rendered_failed)
+        self.assertNotIn("- None open.", rendered_failed)
+
     def test_invalid_now_cli_exits_2(self) -> None:
         self.assertEqual(md.main(["--now", "not-a-timestamp", "--skip-github"]), 2)
 

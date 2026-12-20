@@ -473,17 +473,22 @@ def collect_git_metadata(repo_dir: Path, now: datetime, warnings: list[str]) -> 
     if isinstance(rc_latest_raw, dict):
         source_sha = rc_latest_raw.get("source_sha")
         commits_since_rc: int | None = None
+        valid_sha: str | None = None
         if isinstance(source_sha, str) and source_sha:
-            rc_cnt, cnt_out, _ = _run_cmd(
-                ["git", "-C", str(repo_dir), "rev-list", "--count", f"{source_sha}..origin/canary"]
-            )
-            if rc_cnt == 0 and cnt_out.strip().isdigit():
-                commits_since_rc = int(cnt_out.strip())
+            if re.fullmatch(r"[0-9a-fA-F]{7,40}", source_sha):
+                valid_sha = source_sha
+                rc_cnt, cnt_out, _ = _run_cmd(
+                    ["git", "-C", str(repo_dir), "rev-list", "--count", f"{valid_sha}..origin/canary"]
+                )
+                if rc_cnt == 0 and cnt_out.strip().isdigit():
+                    commits_since_rc = int(cnt_out.strip())
+            else:
+                warnings.append(f"invalid source_sha in origin/rc-meta:rc/latest.json: {source_sha!r}")
         rc_summary = {
             "version": rc_latest_raw.get("version"),
             "date": rc_latest_raw.get("date"),
             "impact": rc_latest_raw.get("impact"),
-            "source_sha": source_sha[:9] if isinstance(source_sha, str) else None,
+            "source_sha": valid_sha[:9] if valid_sha else None,
             "commits_on_canary_since_rc": commits_since_rc,
         }
 
@@ -519,16 +524,18 @@ def _paginate_search(
     max_items: int,
     warnings: list[str],
     label: str,
-) -> tuple[list[dict[str, Any]], int | None, bool]:
+) -> tuple[list[dict[str, Any]], int | None, bool, bool]:
     items: list[dict[str, Any]] = []
     total_count: int | None = None
     truncated = False
+    ok = True
     cursor: str | None = None
 
     while len(items) < max_items:
         data = _gh_graphql(graphql_template, {"q": query_str, "cursor": cursor})
         if data is None:
             warnings.append(f"GitHub {label} GraphQL query failed.")
+            ok = False
             break
         block = data.get("search") or {}
         if isinstance(block.get("issueCount"), int):
@@ -550,7 +557,7 @@ def _paginate_search(
 
     if total_count is not None and total_count > len(items):
         truncated = True
-    return items, total_count, truncated
+    return items, total_count, truncated, ok
 
 
 def collect_github_data(now: datetime, warnings: list[str], notes: list[str] | None = None) -> dict[str, Any]:
@@ -587,6 +594,7 @@ def collect_github_data(now: datetime, warnings: list[str], notes: list[str] | N
     )
 
     pulse_data = _gh_graphql("query {" + "".join(parts) + "\n}")
+    ecosystem_available = pulse_data is not None
     ecosystem: list[dict[str, Any]] = []
     rc_bump_prs: list[dict[str, Any]] = []
     open_prs_truncated_repos: list[str] = []
@@ -669,7 +677,7 @@ query($q: String!, $cursor: String) {
   }
 }
 """
-    mdk_merged_prs, _, mdk_merged_truncated = _paginate_search(
+    mdk_merged_prs, _, mdk_merged_truncated, _ = _paginate_search(
         f"repo:{MDK_REPO} is:pr is:merged merged:>={since_7d}",
         merged_query,
         max_items=DEFAULT_MAX_MERGED_PRS,
@@ -699,7 +707,7 @@ query($q: String!, $cursor: String) {
   }
 }
 """
-    raw_action_nodes, action_items_total, action_items_truncated = _paginate_search(
+    raw_action_nodes, action_items_total, action_items_truncated, action_items_available = _paginate_search(
         f"org:marmot-protocol is:open label:{label_terms}",
         action_search_query,
         max_items=DEFAULT_MAX_LIST_ITEMS,
@@ -735,7 +743,7 @@ query($q: String!, $cursor: String) {
   }
 }
 """
-    tracking_issues, tracking_total, tracking_truncated = _paginate_search(
+    tracking_issues, tracking_total, tracking_truncated, tracking_available = _paginate_search(
         f"repo:{MDK_REPO} is:issue is:open label:tracking-issue",
         tracking_query,
         max_items=DEFAULT_MAX_LIST_ITEMS,
@@ -761,6 +769,7 @@ query {{
 }}
 """
     attn_data = _gh_graphql(attention_pr_query)
+    mdk_attention_available = attn_data is not None
     mdk_attention_prs: list[dict[str, Any]] = []
     mdk_attention_total = 0
     mdk_attention_cr_total = 0
@@ -773,6 +782,7 @@ query {{
         st_block = attn_data.get("staleOpen") or {}
         cr_nodes = [n for n in (cr_block.get("nodes") or []) if isinstance(n, dict) and n.get("number") is not None]
         st_nodes = [n for n in (st_block.get("nodes") or []) if isinstance(n, dict) and n.get("number") is not None]
+        cr_pr_nums = {int(pr["number"]) for pr in cr_nodes}
         cr_total = cr_block.get("issueCount") if isinstance(cr_block.get("issueCount"), int) else len(cr_nodes)
         st_total = st_block.get("issueCount") if isinstance(st_block.get("issueCount"), int) else len(st_nodes)
         mdk_attention_cr_total = cr_total
@@ -790,7 +800,9 @@ query {{
             decision = pr.get("reviewDecision")
             created_at = parse_iso_utc(pr.get("createdAt"))
             reasons: list[str] = []
-            if decision == "CHANGES_REQUESTED":
+            # Under zero-required-approvals repos, reviewDecision can be null even when
+            # `review:changes_requested` matched, so preserve cr_nodes membership directly.
+            if num in cr_pr_nums or decision == "CHANGES_REQUESTED":
                 reasons.append("changes_requested")
             if any(lbl.lower() in ACTION_LABELS for lbl in labels):
                 reasons.append("action_label")
@@ -826,20 +838,25 @@ query {{
         "mdk_merged_truncated": mdk_merged_truncated,
         "mdk_issue_burn": mdk_issue_burn,
         "ecosystem": ecosystem,
+        "ecosystem_available": ecosystem_available,
         "action_queue": {
             "labeled_items": action_items,
             "labeled_items_total": action_items_total if action_items_total is not None else len(action_items),
             "labeled_items_truncated": action_items_truncated,
+            "labeled_items_available": action_items_available,
             "mdk_attention_prs": mdk_attention_prs,
             "mdk_attention_total": mdk_attention_total,
             "mdk_attention_changes_requested_total": mdk_attention_cr_total,
             "mdk_attention_stale_total": mdk_attention_stale_total,
             "mdk_attention_truncated": mdk_attention_truncated,
+            "mdk_attention_available": mdk_attention_available,
             "rc_bump_prs": rc_bump_prs,
+            "rc_bump_available": ecosystem_available,
             "active_tracking_issues": active_tracking,
             "stale_tracking_issues": stale_tracking,
             "tracking_total": tracking_total if tracking_total is not None else len(tracking_issues),
             "tracking_truncated": tracking_truncated,
+            "tracking_available": tracking_available,
         },
     }
 
@@ -883,8 +900,10 @@ def compute_overall_status(
         else:
             reasons.append(f"Canary 24h failure: {failed_24h}/{total_24h} non-green run(s)")
 
+    action_truncated_no_urgent = False
     if gh_data is not None:
-        labeled = (gh_data.get("action_queue") or {}).get("labeled_items") or []
+        aq = gh_data.get("action_queue") or {}
+        labeled = aq.get("labeled_items") or []
         urgent = [
             item
             for item in labeled
@@ -892,9 +911,13 @@ def compute_overall_status(
         ]
         if urgent:
             reasons.append(f"{len(urgent)} urgent escalation/revert item(s) open")
+        elif aq.get("labeled_items_truncated"):
+            action_truncated_no_urgent = True
 
     if reasons:
         return "YELLOW", reasons
+    if action_truncated_no_urgent:
+        return "UNKNOWN", ["incomplete telemetry: action-queue search truncated with no urgent items in sample"]
     if gh_data is None:
         return "GREEN", ["tree-state green, canary caught up, no 24h Canary failures (GitHub checks skipped)"]
     return "GREEN", ["tree-state green, canary caught up, no 24h Canary failures or urgent escalations"]
@@ -1053,7 +1076,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         labeled = aq.get("labeled_items") or []
         labeled_total = aq.get("labeled_items_total", len(labeled))
         lines.append("### Proposals, Decisions & Escalations")
-        if labeled:
+        if not aq.get("labeled_items_available", True):
+            lines.append("- Unavailable (GitHub action-queue query failed).")
+        elif labeled:
             shown_l = labeled[:15]
             for item in shown_l:
                 lbls = ", ".join(f"`{l}`" for l in item["labels"])
@@ -1066,7 +1091,9 @@ def render_markdown(report: dict[str, Any]) -> str:
 
         rc_prs = aq.get("rc_bump_prs") or []
         lines.extend(["", "### Downstream RC-Bump PRs"])
-        if rc_prs:
+        if not aq.get("rc_bump_available", True):
+            lines.append("- Unavailable (GitHub ecosystem pulse query failed).")
+        elif rc_prs:
             for pr in rc_prs:
                 draft = " [draft]" if pr.get("isDraft") else ""
                 lines.append(f"- [{pr['repo']}#{pr['number']}]({pr['url']}){draft}: {pr['title']}")
@@ -1076,7 +1103,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         attn_prs = aq.get("mdk_attention_prs") or []
         attn_total = aq.get("mdk_attention_total", len(attn_prs))
         lines.extend(["", "### MDK Open PRs Needing Attention (non-draft: changes requested or >48h)"])
-        if attn_prs:
+        if not aq.get("mdk_attention_available", True):
+            lines.append("- Unavailable (GitHub MDK attention-PR query failed).")
+        elif attn_prs:
             shown_p = attn_prs[:10]
             for pr in shown_p:
                 rs = ", ".join(pr["reasons"])
@@ -1096,21 +1125,24 @@ def render_markdown(report: dict[str, Any]) -> str:
         active_tr = aq.get("active_tracking_issues") or []
         stale_tr = aq.get("stale_tracking_issues") or []
         lines.extend(["", "### MDK Tracking Issues"])
-        lines.append(f"- **Active (updated <=7d):** {len(active_tr)}")
-        for iss in active_tr[:8]:
-            lines.append(f"  - [#{iss['number']}]({iss['url']}): {iss['title']}")
-        if len(active_tr) > 8:
-            lines.append(f"  - *… (+{len(active_tr) - 8} more)*")
-        if stale_tr:
-            shown_s = stale_tr[:8]
-            stale_refs = ", ".join(f"[#{iss['number']}]({iss['url']})" for iss in shown_s)
-            extra = f" … (+{len(stale_tr) - len(shown_s)} more)" if len(stale_tr) > len(shown_s) else ""
-            lines.append(f"- **Untouched >{STALE_TRACKING_DAYS}d ({len(stale_tr)}):** {stale_refs}{extra}")
-        if aq.get("tracking_truncated"):
-            lines.append(
-                f"- *Note: tracking-issue sample capped at {DEFAULT_MAX_LIST_ITEMS} of "
-                f"{aq.get('tracking_total', 'many')} open tracking issues.*"
-            )
+        if not aq.get("tracking_available", True):
+            lines.append("- Unavailable (GitHub tracking-issues query failed).")
+        else:
+            lines.append(f"- **Active (updated <=7d):** {len(active_tr)}")
+            for iss in active_tr[:8]:
+                lines.append(f"  - [#{iss['number']}]({iss['url']}): {iss['title']}")
+            if len(active_tr) > 8:
+                lines.append(f"  - *… (+{len(active_tr) - 8} more)*")
+            if stale_tr:
+                shown_s = stale_tr[:8]
+                stale_refs = ", ".join(f"[#{iss['number']}]({iss['url']})" for iss in shown_s)
+                extra = f" … (+{len(stale_tr) - len(shown_s)} more)" if len(stale_tr) > len(shown_s) else ""
+                lines.append(f"- **Untouched >{STALE_TRACKING_DAYS}d ({len(stale_tr)}):** {stale_refs}{extra}")
+            if aq.get("tracking_truncated"):
+                lines.append(
+                    f"- *Note: tracking-issue sample capped at {DEFAULT_MAX_LIST_ITEMS} of "
+                    f"{aq.get('tracking_total', 'many')} open tracking issues.*"
+                )
 
     notes = report.get("notes") or []
     if notes:
