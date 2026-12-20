@@ -78,8 +78,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   (timeline/group projection accessors, the `*_for_group` component reads, the
   kind-1210 group-system row synthesis, and the local-send projection helpers), `receipts.rs` (the synchronized
   transport receipt view, release-journal consumption, and seen-index maintenance), `push.rs` (push-token registration
-  and gossip, with announces and join windows in `push/announce.rs`, repair replies in `push/repair.rs`, and
-  notification-trigger publishing),
+  and gossip, with announces and join windows in `push/announce.rs`, repair replies in `push/repair.rs`, and `kind 446`
+  multi-relay trigger fan-out, opportunistic server `kind 10050` discovery, and bounded non-blocking retries in
+  `push/triggers.rs`),
   `retention.rs` (the engine-owned retention sweep policy, the
   storage-answered expiry/unread scan, per-group outcome orchestration, and decision tests), `chat_history.rs` (a
   chat's history exported as sealed bundles and a sibling's bundle imported with its attachment keys, never for a device group), `history_delivery.rs` (owing from the engine's sibling adds, sending inline or through Blossom, parking, fetching and importing sealed history deliveries), `backup_writer.rs` (the backup pass: the pointer fetch, the archive upload, retention, condemned-blob deletes and takeover), `history_imports.rs` (the host surface of imported history: the per-chat state query and the device names storage resolves rows' sources against), `history_recovery/history_notices.rs` ("history may be incomplete"
@@ -1643,7 +1644,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   owns what the worker decides of a wave), `account_worker/sign_in_reads.rs` (the worker's sign-in slot read and the
   host check that keeps its place behind it, mdk#3466; `account_worker/tests/sign_in_read_tests.rs` owns what the
   worker decides of a read), `account_worker/welcome_route_lookups.rs` (the worker's inbox lookups of route-less
-  invitees, mdk#2261; `account_worker/tests/welcome_route_lookup_tests.rs`), `conversation_window.rs`, `chat_list_window.rs`,
+  invitees, mdk#2261; `account_worker/tests/welcome_route_lookup_tests.rs`), `account_worker/push_triggers.rs`
+  (bounded off-lane `kind 446` push-trigger retries and opportunistic server `kind 10050` lookups, mdk#4668),
+  `conversation_window.rs`, `chat_list_window.rs`,
   `presentation.rs`, `presented_chat_list.rs`, `account_attention.rs` (presentation windows and account-switcher
   attention), `chat_list_selection.rs` (select-all IDs and revalidation), `user_blocks.rs`, `moderation.rs` (reports, admin labels and operator moderation reports),
   `local_submissions.rs`,

@@ -652,3 +652,1066 @@ async fn push_triggers_never_authenticate_on_auth_required_relay() {
     client.relay_plane.shutdown().await;
     auth_server.abort();
 }
+
+/// Real WebSocket relay that rejects the first `fail_count` EVENT frames with
+/// `rate-limited: transient` (retryable) and accepts subsequent EVENT frames,
+/// recording every received `(kind, event_id)`.
+async fn spawn_flaky_push_relay(
+    fail_count: usize,
+    reject_message: &'static str,
+) -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<tokio::sync::Mutex<Vec<(u64, String, bool)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use futures::{SinkExt, StreamExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let events = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let attempts_sink = attempts.clone();
+    let events_sink = events.clone();
+    let server = tokio::spawn(async move {
+        let mut sockets = tokio::task::JoinSet::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            let attempts_sink = attempts_sink.clone();
+            let events_sink = events_sink.clone();
+            sockets.spawn(async move {
+                let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                while let Some(Ok(message)) = socket.next().await {
+                    let Ok(text) = message.into_text() else {
+                        continue;
+                    };
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        continue;
+                    };
+                    if value[0].as_str() == Some("EVENT") {
+                        let id = value[1]["id"].as_str().unwrap_or_default().to_owned();
+                        let kind = value[1]["kind"].as_u64().unwrap_or_default();
+                        let prior = attempts_sink.fetch_add(1, Ordering::SeqCst);
+                        let accepted = prior >= fail_count;
+                        events_sink.lock().await.push((kind, id.clone(), accepted));
+                        let ok = if accepted {
+                            serde_json::json!(["OK", id, true, ""])
+                        } else {
+                            serde_json::json!(["OK", id, false, reject_message])
+                        };
+                        if socket.send(ok.to_string().into()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (url, attempts, events, server)
+}
+
+/// Regression for #4668 (part 1): when a recipient token carries a single
+/// `relay_hint` that is unreachable or rejects, trigger publication must still
+/// fan out to the push server's cached kind-10050 inbox relays and succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_trigger_fans_out_to_server_10050_when_hint_fails() {
+    let inbox_relay = crate::tests::limited_relay::app_relay().await;
+    let inbox_url = inbox_relay.url().await.to_string();
+    let (auth_hint_url, _auth_events, _auth_pubkeys, auth_server) =
+        spawn_auth_required_push_relay().await;
+
+    let (_home, app, client, group, _alice_id) = push_group(&inbox_url, "push 10050 fanout").await;
+    let group_hex = hex::encode(group.as_slice());
+    let server = Keys::generate();
+    let server_hex = server.public_key().to_hex();
+
+    // Seed the push server's kind-10050 inbox list in the directory cache.
+    let mut server_lists = AccountRelayListStatus::empty();
+    server_lists.inbox.created_at = 1_700_000_000;
+    server_lists.inbox.relays = vec![auth_hint_url.clone(), inbox_url.clone()];
+    app.directory()
+        .remember_directory_relay_lists(&server_hex, &server_lists)
+        .unwrap();
+
+    // Recipient token only carries the failing auth-required hint.
+    let v1_tokens = vec![GroupPushTokenRecord {
+        group_id_hex: group_hex.clone(),
+        member_id_hex: "bb".repeat(32),
+        leaf_index: 1,
+        platform: PushPlatform::Apns,
+        token_fingerprint: "token-v1-hint-fail".to_owned(),
+        server_pubkey_hex: server_hex.clone(),
+        relay_hint: Some(auth_hint_url.clone()),
+        encrypted_token: vec![0x41; notifications::PUSH_ENCRYPTED_TOKEN_LEN],
+        owner_ts: 1,
+        owner_sig: String::new(),
+        updated_at_ms: 1,
+    }];
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        client.publish_notification_trigger_tokens(v1_tokens),
+    )
+    .await
+    .expect("v1 fanout trigger must complete promptly")
+    .expect("server kind-10050 inbox relay must satisfy quorum when relay_hint fails");
+
+    let v2_tokens = vec![notifications::StoredGroupPushTokenV2 {
+        record: notifications::push_v2::GroupPushTokenRecordV2 {
+            group_id_hex: group_hex,
+            member_id_hex: "cc".repeat(32),
+            leaf_index: 2,
+            leaf_instance_id_hex: "cc".repeat(32),
+            platform: PushPlatform::Apns,
+            token_fingerprint: "token-v2-hint-fail".to_owned(),
+            server_pubkey_hex: server_hex,
+            relay_hint: Some(auth_hint_url),
+            encrypted_token: vec![
+                0x42;
+                cgka_traits::push_notifications::PUSH_ENCRYPTED_TOKEN_V2_LEN
+            ],
+            owner_ts: 1_800_000_000_000,
+            owner_sig: vec![0xaa; 64],
+        },
+        leaf_sig_key_hash_hex: "dd".repeat(32),
+        record_digest: "ee".repeat(32),
+    }];
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        client.publish_notification_trigger_v2_tokens(v2_tokens),
+    )
+    .await
+    .expect("v2 fanout trigger must complete promptly")
+    .expect("v2 server kind-10050 inbox relay must satisfy quorum when relay_hint fails");
+
+    // Verify both triggers actually landed on the 10050 inbox relay.
+    let reader = crate::network_proxy::nostr_builder().build();
+    reader.add_relay(&inbox_url).await.unwrap();
+    reader.connect().await;
+    let events = reader
+        .fetch_events(nostr_sdk::prelude::ReqTarget::single(
+            &inbox_url,
+            [Filter::new()
+                .kind(Kind::GiftWrap)
+                .pubkey(server.public_key())],
+        ))
+        .timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        events.len(),
+        2,
+        "both v1 and v2 triggers must reach the server kind-10050 relay"
+    );
+
+    reader.shutdown().await;
+    client.relay_plane.shutdown().await;
+    auth_server.abort();
+}
+
+/// Regression for #4668 (part 2): transient publish failures (e.g. `rate-limited:`)
+/// on best-effort kind-446 triggers must recover via short bounded retry rather
+/// than permanently dropping the wake notification on the first error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_trigger_retries_transient_failure_and_recovers() {
+    let group_relay = crate::tests::limited_relay::app_relay().await;
+    let group_url = group_relay.url().await.to_string();
+    let (flaky_url, attempts, events, flaky_server) =
+        spawn_flaky_push_relay(2, "rate-limited: slow down").await;
+
+    let (_home, _app, mut client, group, _alice_id) =
+        push_group(&group_url, "push transient retry").await;
+    let server = Keys::generate();
+    let snapshot = super::GroupPushTriggerSnapshot {
+        v2_tokens: Vec::new(),
+        v1_tokens: vec![GroupPushTokenRecord {
+            group_id_hex: hex::encode(group.as_slice()),
+            member_id_hex: "bb".repeat(32),
+            leaf_index: 1,
+            platform: PushPlatform::Fcm,
+            token_fingerprint: "token-transient".to_owned(),
+            server_pubkey_hex: server.public_key().to_hex(),
+            relay_hint: Some(flaky_url),
+            encrypted_token: vec![0x55; notifications::PUSH_ENCRYPTED_TOKEN_LEN],
+            owner_ts: 1,
+            owner_sig: String::new(),
+            updated_at_ms: 1,
+        }],
+    };
+
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        client.publish_notification_trigger_snapshot_best_effort(snapshot),
+    )
+    .await
+    .expect("bounded retry must finish within deadline");
+
+    assert_eq!(
+        attempts.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "trigger must retry twice after two transient rejections and stop on the 3rd acceptance"
+    );
+    let observed = events.lock().await.clone();
+    assert_eq!(observed.len(), 3);
+    assert!(observed.iter().all(|(kind, _, _)| *kind == 1059));
+    assert_eq!(
+        observed[0].1, observed[1].1,
+        "retries must republish the exact same signed gift wrap id"
+    );
+    assert_eq!(observed[1].1, observed[2].1);
+    assert!(!observed[0].2 && !observed[1].2 && observed[2].2);
+
+    client.relay_plane.shutdown().await;
+    flaky_server.abort();
+}
+
+/// Regression for #4668 (error classification & D67): permanent errors
+/// (`AuthRequired`, `Blocked`, `TooLarge`, `Invalid`, `NotExposed`,
+/// `AccountUnlinked`, `Closed`) must never trigger retries, and unlinking an
+/// account while a retry is in backoff must prevent any post-unlink publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_trigger_retry_never_retries_permanent_or_unlinked_failures() {
+    use super::triggers::{TriggerPublishFailureClass, classify_trigger_publish_error};
+    use cgka_traits::{
+        TransportAdapterError, TransportEndpointFailure, TransportEndpointFailureKind,
+        TransportEndpointRejectionCategory, TransportPublishFailure,
+    };
+
+    let ep_a = TransportEndpoint("wss://a.example".to_owned());
+    let ep_b = TransportEndpoint("wss://b.example".to_owned());
+    let make_ep_failure =
+        |endpoint: TransportEndpoint,
+         kind: TransportEndpointFailureKind,
+         rejection_category: Option<TransportEndpointRejectionCategory>| {
+            TransportEndpointFailure {
+                endpoint,
+                reason: "test".to_owned(),
+                kind,
+                rejection_category,
+                size_class: None,
+                required_pow_difficulty: None,
+                pre_send: false,
+            }
+        };
+
+    // Permanent errors must never retry.
+    assert_eq!(
+        classify_trigger_publish_error(&AppError::AccountHome(
+            marmot_account::AccountHomeError::AccountUnlinked("alice".to_owned())
+        )),
+        TriggerPublishFailureClass::Permanent
+    );
+    assert_eq!(
+        classify_trigger_publish_error(&AppError::InvalidPushServer("bad".to_owned())),
+        TriggerPublishFailureClass::Permanent
+    );
+    assert_eq!(
+        classify_trigger_publish_error(&AppError::Transport(TransportAdapterError::Closed)),
+        TriggerPublishFailureClass::Permanent
+    );
+    assert_eq!(
+        classify_trigger_publish_error(&AppError::Transport(TransportAdapterError::Publish(
+            "this device is unlinked".to_owned()
+        ))),
+        TriggerPublishFailureClass::Permanent
+    );
+    for (kind, category) in [
+        (
+            TransportEndpointFailureKind::RetryableUnavailable,
+            Some(TransportEndpointRejectionCategory::AuthRequired),
+        ),
+        (
+            TransportEndpointFailureKind::TerminalRejected,
+            Some(TransportEndpointRejectionCategory::Blocked),
+        ),
+        (
+            TransportEndpointFailureKind::TerminalRejected,
+            Some(TransportEndpointRejectionCategory::TooLarge),
+        ),
+        (
+            TransportEndpointFailureKind::TerminalRejected,
+            Some(TransportEndpointRejectionCategory::Invalid),
+        ),
+        (
+            TransportEndpointFailureKind::NotExposed,
+            Some(TransportEndpointRejectionCategory::TooLarge),
+        ),
+    ] {
+        let err = AppError::Transport(TransportAdapterError::PublishEndpoints(
+            TransportPublishFailure::with_endpoint_failures(
+                "permanent",
+                vec![make_ep_failure(ep_a.clone(), kind, category)],
+            ),
+        ));
+        assert_eq!(
+            classify_trigger_publish_error(&err),
+            TriggerPublishFailureClass::Permanent,
+            "kind={kind:?} category={category:?} must not retry"
+        );
+    }
+
+    // Mixed [Blocked on ep_a, RateLimited on ep_b] is transient and remembers
+    // ep_a as permanently failed so retries skip it.
+    let mixed = AppError::Transport(TransportAdapterError::PublishEndpoints(
+        TransportPublishFailure::with_endpoint_failures(
+            "mixed",
+            vec![
+                make_ep_failure(
+                    ep_a.clone(),
+                    TransportEndpointFailureKind::TerminalRejected,
+                    Some(TransportEndpointRejectionCategory::Blocked),
+                ),
+                make_ep_failure(
+                    ep_b.clone(),
+                    TransportEndpointFailureKind::RetryableUnavailable,
+                    Some(TransportEndpointRejectionCategory::RateLimited),
+                ),
+            ],
+        ),
+    ));
+    assert_eq!(
+        classify_trigger_publish_error(&mixed),
+        TriggerPublishFailureClass::Transient {
+            permanent_endpoints: vec![ep_a.clone()],
+        }
+    );
+
+    // Real-relay check: `blocked:` and `auth-required:` send exactly 1 frame
+    // and trigger zero retries on best-effort publish.
+    let group_relay = crate::tests::limited_relay::app_relay().await;
+    let group_url = group_relay.url().await.to_string();
+    let (blocked_url, blocked_attempts, _blocked_events, blocked_server) =
+        spawn_flaky_push_relay(100, "blocked: permanent policy refusal").await;
+    let (auth_url, auth_events, _auth_pubkeys, auth_server) =
+        spawn_auth_required_push_relay().await;
+
+    let (_home, app, mut client, group, alice_id) =
+        push_group(&group_url, "push permanent no retry").await;
+    let server = Keys::generate();
+    let make_snapshot = |hint: String| super::GroupPushTriggerSnapshot {
+        v2_tokens: Vec::new(),
+        v1_tokens: vec![GroupPushTokenRecord {
+            group_id_hex: hex::encode(group.as_slice()),
+            member_id_hex: "bb".repeat(32),
+            leaf_index: 1,
+            platform: PushPlatform::Apns,
+            token_fingerprint: "token-perm".to_owned(),
+            server_pubkey_hex: server.public_key().to_hex(),
+            relay_hint: Some(hint),
+            encrypted_token: vec![0x61; notifications::PUSH_ENCRYPTED_TOKEN_LEN],
+            owner_ts: 1,
+            owner_sig: String::new(),
+            updated_at_ms: 1,
+        }],
+    };
+
+    client
+        .publish_notification_trigger_snapshot_best_effort(make_snapshot(blocked_url))
+        .await;
+    assert_eq!(
+        blocked_attempts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "TerminalRejected (`blocked:`) must send once and never retry"
+    );
+
+    client
+        .publish_notification_trigger_snapshot_best_effort(make_snapshot(auth_url))
+        .await;
+    assert_eq!(
+        auth_events.lock().await.len(),
+        1,
+        "AuthRequired on anonymous trigger must send once and never retry"
+    );
+
+    // Unlink check: once the account's publish stop is set, a prepared retry
+    // aborts without publishing a single frame.
+    let (flaky_url, flaky_attempts, _flaky_events, flaky_server) =
+        spawn_flaky_push_relay(0, "rate-limited: transient").await;
+    let retry = client.prepare_trigger_retry(
+        &alice_id,
+        &server.public_key().to_hex(),
+        vec![flaky_url],
+        transport_nostr_peeler::NostrTransportEvent {
+            id: "11".repeat(32),
+            pubkey: "22".repeat(32),
+            created_at: 1_700_000_000,
+            kind: transport_nostr_peeler::KIND_NIP59_GIFT_WRAP,
+            tags: Vec::new(),
+            content: String::new(),
+            sig: Some("33".repeat(64)),
+        },
+        Vec::new(),
+        tokio::time::Instant::now(),
+    );
+    app.stop_unlinked_account_publishing(&alice_id);
+    let outcome = retry.run(tokio_util::sync::CancellationToken::new()).await;
+    assert_eq!(outcome, super::triggers::TriggerRetryOutcome::Cancelled);
+    assert_eq!(
+        flaky_attempts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "unlinked account must never send a retry frame"
+    );
+
+    client.relay_plane.shutdown().await;
+    blocked_server.abort();
+    auth_server.abort();
+    flaky_server.abort();
+}
+
+/// Paused-clock unit test pinning the exact production backoff schedule
+/// (`1s`, `3s`, `7s`), 3-retry budget, 60-second freshness TTL cutoff, skipping
+/// of permanently failed endpoints, and adoption of newly cached kind-10050
+/// relays during retries.
+#[tokio::test(start_paused = true)]
+async fn push_trigger_retry_respects_production_backoff_and_freshness_ttl() {
+    use async_trait::async_trait;
+    use cgka_traits::{
+        TransportAdapterError, TransportEndpoint, TransportEndpointFailure,
+        TransportEndpointFailureKind, TransportEndpointRejectionCategory, TransportPublishFailure,
+    };
+    use transport_nostr_adapter::{
+        NostrNotificationLoss, NostrNotificationLossError, NostrPublishOutcome, NostrRelayClient,
+        NostrSubscribeReport, NostrSubscription,
+    };
+    use transport_nostr_peeler::NostrTransportEvent;
+
+    type ScriptedPublishFn = Box<
+        dyn FnMut(
+                usize,
+                &[TransportEndpoint],
+                &NostrTransportEvent,
+            ) -> Result<NostrPublishOutcome, TransportAdapterError>
+            + Send,
+    >;
+
+    struct ScriptedTriggerRelay {
+        calls: std::sync::Mutex<Vec<(tokio::time::Instant, Vec<TransportEndpoint>, String)>>,
+        behavior: std::sync::Mutex<ScriptedPublishFn>,
+    }
+
+    #[async_trait]
+    impl NostrRelayClient for ScriptedTriggerRelay {
+        fn notification_loss(
+            &self,
+        ) -> Result<
+            tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
+            NostrNotificationLossError,
+        > {
+            Err(NostrNotificationLossError::Unsupported)
+        }
+        async fn subscribe(&self, _: NostrSubscription) -> Result<(), TransportAdapterError> {
+            Ok(())
+        }
+        async fn subscribe_reporting(
+            &self,
+            _: NostrSubscription,
+        ) -> Result<NostrSubscribeReport, TransportAdapterError> {
+            Ok(NostrSubscribeReport::default())
+        }
+        async fn unsubscribe(&self, _: NostrSubscription) -> Result<(), TransportAdapterError> {
+            Ok(())
+        }
+        async fn unsubscribe_account(
+            &self,
+            _: &cgka_traits::MemberId,
+            _: &[NostrSubscription],
+        ) -> Result<(), TransportAdapterError> {
+            Ok(())
+        }
+        async fn publish_event(
+            &self,
+            endpoints: &[TransportEndpoint],
+            event: &NostrTransportEvent,
+            _: usize,
+        ) -> Result<NostrPublishOutcome, TransportAdapterError> {
+            let index = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push((
+                    tokio::time::Instant::now(),
+                    endpoints.to_vec(),
+                    event.id.clone(),
+                ));
+                calls.len() - 1
+            };
+            (self.behavior.lock().unwrap())(index, endpoints, event)
+        }
+        async fn publish_event_for_account(
+            &self,
+            _: &cgka_traits::MemberId,
+            endpoints: &[TransportEndpoint],
+            event: &NostrTransportEvent,
+            required_acks: usize,
+        ) -> Result<NostrPublishOutcome, TransportAdapterError> {
+            self.publish_event(endpoints, event, required_acks).await
+        }
+    }
+
+    #[async_trait]
+    impl transport_nostr::DirectoryRelayFetcher for ScriptedTriggerRelay {
+        async fn fetch_directory_events(
+            &self,
+            _: transport_nostr::DirectoryFetchRequest,
+        ) -> Result<Vec<transport_nostr::DirectoryRelayEventRecord>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    let make_transient_err = |endpoints: &[TransportEndpoint]| {
+        TransportAdapterError::PublishEndpoints(TransportPublishFailure::with_endpoint_failures(
+            "transient",
+            endpoints
+                .iter()
+                .map(|ep| TransportEndpointFailure {
+                    endpoint: ep.clone(),
+                    reason: "rate-limited".to_owned(),
+                    kind: TransportEndpointFailureKind::RetryableUnavailable,
+                    rejection_category: Some(TransportEndpointRejectionCategory::RateLimited),
+                    size_class: None,
+                    required_pow_difficulty: None,
+                    pre_send: false,
+                })
+                .collect(),
+        ))
+    };
+
+    // 1. Exhaustion pins exact production [1s, 3s, 7s] backoff schedule.
+    let home = tempfile::tempdir().unwrap();
+    let alice = AccountHome::open(home.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedTriggerRelay {
+        calls: std::sync::Mutex::new(Vec::new()),
+        behavior: std::sync::Mutex::new(Box::new(move |_, endpoints, _| {
+            Err(make_transient_err(endpoints))
+        })),
+    });
+    let app = MarmotApp::with_relay(home.path(), "wss://hint.example")
+        .with_test_relay_client(relay.clone());
+    let client = app.client("alice").await.unwrap();
+    relay.calls.lock().unwrap().clear();
+    let server_hex = Keys::generate().public_key().to_hex();
+    let start = tokio::time::Instant::now();
+    let event = NostrTransportEvent {
+        id: "aa".repeat(32),
+        pubkey: "bb".repeat(32),
+        created_at: 1_700_000_000,
+        kind: transport_nostr_peeler::KIND_NIP59_GIFT_WRAP,
+        tags: Vec::new(),
+        content: String::new(),
+        sig: Some("cc".repeat(64)),
+    };
+    let retry = client.prepare_trigger_retry(
+        &alice.account_id_hex,
+        &server_hex,
+        vec!["wss://hint.example".to_owned()],
+        event.clone(),
+        Vec::new(),
+        start,
+    );
+    let outcome = retry.run(tokio_util::sync::CancellationToken::new()).await;
+    assert_eq!(outcome, super::triggers::TriggerRetryOutcome::Exhausted);
+    let calls = relay.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 3, "production budget allows exactly 3 retries");
+    assert_eq!(calls[0].0.duration_since(start), Duration::from_secs(1));
+    assert_eq!(calls[1].0.duration_since(start), Duration::from_secs(4));
+    assert_eq!(calls[2].0.duration_since(start), Duration::from_secs(11));
+
+    // 2. Freshness TTL cutoff: advancing near 60s expires before the 3rd retry.
+    relay.calls.lock().unwrap().clear();
+    let stale_start = tokio::time::Instant::now();
+    tokio::time::advance(Duration::from_secs(55)).await;
+    // Remaining freshness is 5s: +1s (56s) and +3s (59s) run; +7s (66s >= 60s)
+    // must expire immediately without sleeping past the 60s freshness deadline.
+    let retry_expiring = client.prepare_trigger_retry(
+        &alice.account_id_hex,
+        &server_hex,
+        vec!["wss://hint.example".to_owned()],
+        event.clone(),
+        Vec::new(),
+        stale_start,
+    );
+    let outcome = retry_expiring
+        .run(tokio_util::sync::CancellationToken::new())
+        .await;
+    assert_eq!(outcome, super::triggers::TriggerRetryOutcome::Expired);
+    let calls = relay.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls.len(),
+        2,
+        "retries past the 60s freshness deadline must not execute"
+    );
+
+    // 3. Newly cached kind-10050 relay joins on retry while permanently failed
+    // hint endpoint is excluded.
+    let home2 = tempfile::tempdir().unwrap();
+    let alice2 = AccountHome::open(home2.path())
+        .create_account("alice")
+        .unwrap();
+    let relay2 = Arc::new(ScriptedTriggerRelay {
+        calls: std::sync::Mutex::new(Vec::new()),
+        behavior: std::sync::Mutex::new(Box::new(|_, _, _| {
+            unreachable!("behavior installed below before running")
+        })),
+    });
+    let app2 = MarmotApp::with_relay(home2.path(), "wss://hint.example")
+        .with_test_relay_client(relay2.clone());
+    let server2_hex = Keys::generate().public_key().to_hex();
+    let app2_for_cb = app2.clone();
+    let server2_for_cb = server2_hex.clone();
+    *relay2.behavior.lock().unwrap() = Box::new(move |attempt, endpoints, _| {
+        if attempt == 0 {
+            let mut lists = AccountRelayListStatus::empty();
+            lists.inbox.created_at = 1_700_000_000;
+            lists.inbox.relays = vec!["wss://backup-10050.example".to_owned()];
+            app2_for_cb
+                .directory()
+                .remember_directory_relay_lists(&server2_for_cb, &lists)
+                .unwrap();
+            Err(TransportAdapterError::PublishEndpoints(
+                TransportPublishFailure::with_endpoint_failures(
+                    "mixed",
+                    vec![
+                        TransportEndpointFailure {
+                            endpoint: TransportEndpoint("wss://blocked-hint.example".to_owned()),
+                            reason: "blocked".to_owned(),
+                            kind: TransportEndpointFailureKind::TerminalRejected,
+                            rejection_category: Some(TransportEndpointRejectionCategory::Blocked),
+                            size_class: None,
+                            required_pow_difficulty: None,
+                            pre_send: false,
+                        },
+                        TransportEndpointFailure {
+                            endpoint: TransportEndpoint("wss://hint.example".to_owned()),
+                            reason: "rate-limited".to_owned(),
+                            kind: TransportEndpointFailureKind::RetryableUnavailable,
+                            rejection_category: Some(
+                                TransportEndpointRejectionCategory::RateLimited,
+                            ),
+                            size_class: None,
+                            required_pow_difficulty: None,
+                            pre_send: false,
+                        },
+                    ],
+                ),
+            ))
+        } else {
+            assert!(
+                endpoints
+                    .iter()
+                    .any(|ep| ep.as_str().contains("backup-10050.example")),
+                "retry must pick up newly cached kind-10050 relay: {endpoints:?}"
+            );
+            assert!(
+                !endpoints
+                    .iter()
+                    .any(|ep| ep.as_str().contains("blocked-hint.example")),
+                "retry must exclude previously permanently-failed endpoint: {endpoints:?}"
+            );
+            Ok(NostrPublishOutcome {
+                message_id: None,
+                accepted: vec![cgka_traits::TransportEndpointReceipt {
+                    endpoint: endpoints[0].clone(),
+                    accepted_at: None,
+                    ack_kind: Some(cgka_traits::TransportEndpointAckKind::Affirmative),
+                }],
+                failed: Vec::new(),
+            })
+        }
+    });
+    let client2 = app2.client("alice").await.unwrap();
+    relay2.calls.lock().unwrap().clear();
+    let retry2 = client2.prepare_trigger_retry(
+        &alice2.account_id_hex,
+        &server2_hex,
+        vec![
+            "wss://blocked-hint.example".to_owned(),
+            "wss://hint.example".to_owned(),
+        ],
+        event,
+        Vec::new(),
+        tokio::time::Instant::now(),
+    );
+    let outcome2 = retry2.run(tokio_util::sync::CancellationToken::new()).await;
+    assert_eq!(outcome2, super::triggers::TriggerRetryOutcome::Succeeded);
+    assert_eq!(relay2.calls.lock().unwrap().len(), 2);
+}
+
+/// Helper: create a live 2-member group (Bob founds and invites Alice, so Bob's
+/// leaf immediately carries `0x8013` for canonical `marmot-push-v2` triggers) on
+/// `group_url` with Bob's v2 push token stored on Alice's account, then release
+/// the direct client so a managed `MarmotAppRuntime` can take over Alice's worker.
+fn two_member_runtime_push_fixture<'a>(
+    group_url: &'a str,
+    server_pubkey_hex: &'a str,
+    bob_relay_hint: Option<String>,
+) -> impl Future<Output = (tempfile::TempDir, tempfile::TempDir, MarmotApp, GroupId)> + 'a {
+    crate::client::boxed(move || async move {
+        let alice_home = tempfile::tempdir().unwrap();
+        let bob_home = tempfile::tempdir().unwrap();
+        let alice = AccountHome::open(alice_home.path())
+            .create_account("alice")
+            .unwrap();
+        let bob = AccountHome::open(bob_home.path())
+            .create_account("bob")
+            .unwrap();
+
+        let cfg = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+        let bob_app = MarmotApp::with_relays_and_config(
+            bob_home.path(),
+            vec![group_url.to_owned()],
+            cfg.clone(),
+        );
+        let alice_app =
+            MarmotApp::with_relays_and_config(alice_home.path(), vec![group_url.to_owned()], cfg);
+
+        // Seed Alice's relay lists and publish Alice's KeyPackage so Bob can found a 2-member group.
+        let mut alice_lists = AccountRelayListStatus::empty();
+        alice_lists.nip65.created_at = 1_700_000_000;
+        alice_lists.nip65.relays = vec![group_url.to_owned()];
+        alice_lists.inbox.created_at = 1_700_000_000;
+        alice_lists.inbox.relays = vec![group_url.to_owned()];
+        alice_app
+            .directory()
+            .remember_directory_relay_lists(&alice.account_id_hex, &alice_lists)
+            .unwrap();
+        bob_app
+            .directory()
+            .remember_directory_relay_lists(&alice.account_id_hex, &alice_lists)
+            .unwrap();
+
+        let mut alice_client = alice_app.client("alice").await.unwrap();
+        alice_client.publish_key_package().await.unwrap();
+
+        let mut bob_client = bob_app.client("bob").await.unwrap();
+        let group = bob_client
+            .create_group("worker push fixture", &[alice.account_id_hex.as_str()])
+            .await
+            .unwrap()
+            .operation
+            .expect("alice must be eligible");
+        bob_client.relay_plane.shutdown().await;
+        drop(bob_client);
+
+        // Wait for Alice to receive Bob's Welcome and accept the group invite.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let _ = alice_client.sync().await;
+            while alice_client.runtime.group_push_v2_context(&group).is_err() {
+                let _ = alice_client.next_event().await;
+            }
+        })
+        .await
+        .expect("alice must join bob's welcome");
+        alice_client.accept_group_invite(&group).unwrap();
+
+        let ctx = alice_client.runtime.group_push_v2_context(&group).unwrap();
+        let bob_leaf = ctx
+            .leaves
+            .iter()
+            .find(|leaf| hex::encode(leaf.member.as_slice()) == bob.account_id_hex)
+            .expect("bob leaf present");
+        let bob_leaf_instance_id_hex = hex::encode(
+            bob_leaf
+                .leaf_instance_id
+                .as_ref()
+                .expect("founder bob leaf carries 0x8013 instance id")
+                .as_bytes(),
+        );
+        let stored_v2 = notifications::StoredGroupPushTokenV2 {
+            record: notifications::push_v2::GroupPushTokenRecordV2 {
+                group_id_hex: hex::encode(group.as_slice()),
+                member_id_hex: bob.account_id_hex,
+                leaf_index: bob_leaf.leaf_index,
+                leaf_instance_id_hex: bob_leaf_instance_id_hex,
+                platform: PushPlatform::Apns,
+                token_fingerprint: "bob-worker-token".to_owned(),
+                server_pubkey_hex: server_pubkey_hex.to_owned(),
+                relay_hint: bob_relay_hint,
+                encrypted_token: vec![
+                    0x77;
+                    cgka_traits::push_notifications::PUSH_ENCRYPTED_TOKEN_V2_LEN
+                ],
+                owner_ts: 1_800_000_000_000,
+                owner_sig: vec![0xaa; 64],
+            },
+            leaf_sig_key_hash_hex: hex::encode(bob_leaf.leaf_sig_key_hash),
+            record_digest: "ee".repeat(32),
+        };
+        alice_app
+            .apply_group_push_token_v2("alice", &stored_v2)
+            .unwrap();
+        drop(alice_client);
+        (alice_home, bob_home, alice_app, group)
+    })
+}
+
+/// Regression for #4668 (worker non-blocking & shutdown cancellation):
+/// on a managed `MarmotAppRuntime` worker, transient `kind 446` trigger failure
+/// must hand retry off the serialized worker lane so `send_message` and
+/// subsequent worker commands do not stall during backoff sleeps, and runtime
+/// shutdown must cancel sleeping retries promptly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_trigger_retry_does_not_block_worker_send_and_cancels_on_shutdown() {
+    let group_relay = crate::tests::limited_relay::app_relay().await;
+    let group_url = group_relay.url().await.to_string();
+    let (flaky_url, attempts, _events, flaky_server) =
+        spawn_flaky_push_relay(100, "rate-limited: slow down").await;
+    let server_hex = Keys::generate().public_key().to_hex();
+
+    let (_alice_home, _bob_home, alice_app, group) =
+        two_member_runtime_push_fixture(&group_url, &server_hex, Some(flaky_url)).await;
+
+    let runtime = crate::MarmotAppRuntime::new(alice_app);
+    runtime.reconcile_accounts().await.unwrap();
+    runtime.catch_up_accounts().await.unwrap();
+
+    // 1. Send returns promptly without waiting on the production 1s+3s+7s
+    // (11s) retry schedule.
+    let send_started = std::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.send_tagged_text(
+            "alice",
+            &group,
+            "hello without stall".to_owned(),
+            Vec::new(),
+        ),
+    )
+    .await
+    .expect("send must not stall on retry backoff")
+    .unwrap();
+    assert!(
+        send_started.elapsed() < Duration::from_secs(5),
+        "send took too long: {:?}",
+        send_started.elapsed()
+    );
+
+    // 2. Subsequent worker command runs immediately on the serialized lane
+    // while the first send's retry sleeps off-lane.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.send_tagged_text(
+            "alice",
+            &group,
+            "second send while retry sleeps".to_owned(),
+            Vec::new(),
+        ),
+    )
+    .await
+    .expect("serialized worker lane must stay responsive while trigger retry sleeps")
+    .unwrap();
+
+    // 3. Shutdown cancels the sleeping retries promptly rather than waiting
+    // out the 11-second production backoff schedule.
+    let shutdown_started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), runtime.shutdown_and_close())
+        .await
+        .expect("runtime shutdown must cancel sleeping push-trigger retries promptly")
+        .unwrap();
+    assert!(
+        shutdown_started.elapsed() < Duration::from_secs(5),
+        "shutdown took too long: {:?}",
+        shutdown_started.elapsed()
+    );
+    let total_attempts = attempts.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        (2..16).contains(&total_attempts),
+        "expected initial attempts to run and retries to cancel before full exhaustion, got {total_attempts}"
+    );
+
+    flaky_server.abort();
+}
+
+/// Regression for #4668 (opportunistic kind-10050 discovery):
+/// when a push server's `kind 10050` inbox relay list is published on Nostr
+/// relays but NOT yet cached locally in the directory, a managed worker send
+/// discovers it non-blockingly in the background so triggers fan out to the
+/// server's `10050` relays even when the token's single `relay_hint` fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_trigger_discovers_uncached_server_10050_and_fans_out_off_worker() {
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Tag};
+
+    let inbox_relay = crate::tests::limited_relay::app_relay().await;
+    let inbox_url = inbox_relay.url().await.to_string();
+    let (auth_hint_url, _auth_events, _auth_pubkeys, auth_server) =
+        spawn_auth_required_push_relay().await;
+
+    // Publish the push server's kind-10050 inbox relay list on `inbox_relay`
+    // (never pre-seeded into Alice's local directory cache).
+    let push_server = Keys::generate();
+    let server_hex = push_server.public_key().to_hex();
+    let relay_list_event = EventBuilder::new(
+        Kind::Custom(notifications::KIND_MARMOT_NOTIFICATION_SERVER_RELAYS as u16),
+        "",
+    )
+    .tags([
+        Tag::custom("relay", [auth_hint_url.as_str()]),
+        Tag::custom("relay", [inbox_url.as_str()]),
+    ])
+    .finalize(&push_server)
+    .unwrap();
+    // Also publish a second push server's kind-10050 for a hintless token
+    // (`relay_hint: None`) so Send 1 exercises the discovery-retry path too.
+    let hintless_server = Keys::generate();
+    let hintless_server_hex = hintless_server.public_key().to_hex();
+    let hintless_relay_list = EventBuilder::new(
+        Kind::Custom(notifications::KIND_MARMOT_NOTIFICATION_SERVER_RELAYS as u16),
+        "",
+    )
+    .tags([Tag::custom("relay", [inbox_url.as_str()])])
+    .finalize(&hintless_server)
+    .unwrap();
+    let publisher = crate::network_proxy::nostr_builder().build();
+    publisher.add_relay(&inbox_url).await.unwrap();
+    publisher.connect().await;
+    publisher.send_event(&relay_list_event).await.unwrap();
+    publisher.send_event(&hintless_relay_list).await.unwrap();
+    publisher.shutdown().await;
+
+    let (_alice_home, _bob_home, alice_app, group) =
+        two_member_runtime_push_fixture(&inbox_url, &server_hex, Some(auth_hint_url.clone())).await;
+
+    // Clone Bob's stored v2 token for the second hintless uncached server.
+    let mut hintless_token = alice_app
+        .active_group_push_tokens_v2("alice", &hex::encode(group.as_slice()))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("bob token stored");
+    hintless_token.record.server_pubkey_hex = hintless_server_hex.clone();
+    hintless_token.record.relay_hint = None;
+    hintless_token.record.token_fingerprint = "bob-worker-hintless".to_owned();
+    hintless_token.record_digest = "ff".repeat(32);
+    alice_app
+        .apply_group_push_token_v2("alice", &hintless_token)
+        .unwrap();
+
+    // Confirm both push servers' kind-10050 lists start uncached.
+    assert!(
+        alice_app
+            .directory()
+            .directory_entry_for_account_id(&server_hex)
+            .unwrap()
+            .is_none(),
+        "server kind-10050 must start uncached"
+    );
+    assert!(
+        alice_app
+            .directory()
+            .directory_entry_for_account_id(&hintless_server_hex)
+            .unwrap()
+            .is_none(),
+        "hintless server kind-10050 must start uncached"
+    );
+
+    let mut lookup_completions = alice_app
+        .inner
+        .push_server_relay_lookups
+        .lock()
+        .unwrap()
+        .subscribe_completions();
+    use futures::StreamExt as _;
+
+    let reader = crate::network_proxy::nostr_builder().build();
+    let mut notifications = reader.notifications();
+    reader.add_relay(&inbox_url).await.unwrap();
+    reader.connect().and_wait(Duration::from_secs(5)).await;
+    reader
+        .subscribe(
+            Filter::new()
+                .kind(Kind::GiftWrap)
+                .pubkey(hintless_server.public_key()),
+        )
+        .await
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(alice_app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    runtime.catch_up_accounts().await.unwrap();
+
+    // Send 1: hinted token fails on auth_hint_url while queuing 10050
+    // discovery; hintless token queues both 10050 discovery and a discovery
+    // retry that delivers automatically once 10050 lands.
+    runtime
+        .send_tagged_text(
+            "alice",
+            &group,
+            "first send triggers 10050 discovery".to_owned(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+    // Wait for background kind-10050 discovery to populate the directory cache
+    // and for the hintless server's discovery retry to deliver Send 1's trigger.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        lookup_completions
+            .wait_for(|_| {
+                alice_app
+                    .directory()
+                    .directory_entry_for_account_id(&server_hex)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|entry| {
+                        entry.relay_lists.inbox.relays.iter().any(|relay| {
+                            relay.trim_end_matches('/') == inbox_url.trim_end_matches('/')
+                        })
+                    })
+            })
+            .await
+            .unwrap();
+        let existing = reader
+            .fetch_events(nostr_sdk::prelude::ReqTarget::single(
+                &inbox_url,
+                [Filter::new()
+                    .kind(Kind::GiftWrap)
+                    .pubkey(hintless_server.public_key())],
+            ))
+            .timeout(Duration::from_secs(5))
+            .await
+            .unwrap();
+        if existing.is_empty() {
+            while let Some(notification) = notifications.next().await {
+                if let nostr_sdk::prelude::ClientNotification::Event { event, .. } = notification
+                    && event.kind == Kind::GiftWrap
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("background lookup must cache 10050 and deliver the hintless trigger retry");
+
+    // Send 2: with the hinted server's kind-10050 now cached, sending succeeds
+    // in delivering the kind-446 trigger to `inbox_relay` despite the failing hint.
+    runtime
+        .send_tagged_text(
+            "alice",
+            &group,
+            "second send fans out to discovered 10050".to_owned(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+    let events = reader
+        .fetch_events(nostr_sdk::prelude::ReqTarget::single(
+            &inbox_url,
+            [Filter::new()
+                .kind(Kind::GiftWrap)
+                .pubkey(push_server.public_key())],
+        ))
+        .timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(
+        !events.is_empty(),
+        "trigger must reach the discovered kind-10050 inbox relay even though relay_hint fails"
+    );
+
+    reader.shutdown().await;
+    runtime.shutdown_and_close().await.unwrap();
+    auth_server.abort();
+}

@@ -2889,23 +2889,44 @@ pub(crate) fn token_records_by_server_v2(
     })
 }
 
+/// Maximum relay endpoints targeted by a single notification trigger publish,
+/// matching `transport-nostr`'s route endpoint cap (`MAX_RELAY_ENDPOINTS_PER_ROUTE`).
+pub(crate) const MAX_NOTIFICATION_TRIGGER_RELAYS: usize = 16;
+
 /// Choose the relays to publish a notification trigger to for one server.
 ///
-/// Per features/push-notifications.md the relay hints carried in stored token
-/// records are preferred; when none exist the fallback is the notification
-/// server account's published kind-10050 NIP-17 inbox relays. If neither is
-/// available the server is unreachable and the result is empty (the caller
-/// skips it as the genuine last resort). Blank entries are dropped and the
-/// result is de-duplicated with a stable order.
+/// Merges the relay hints carried in stored token records (prioritized first)
+/// with the notification server account's published kind-10050 NIP-17 inbox
+/// relays so a single token `relay_hint` is never a single point of failure
+/// (#4668). Blank entries are dropped and the result is de-duplicated with a
+/// stable order, bounded to [`MAX_NOTIFICATION_TRIGGER_RELAYS`]. When distinct
+/// peer-supplied hints would otherwise overflow the cap, up to half of the
+/// budget is reserved for the server's own kind-10050 inbox relays so peer
+/// hints cannot crowd them out. If neither source provides a relay, the result
+/// is empty.
 pub(crate) fn select_notification_trigger_relays(
     record_relay_hints: &[String],
     server_inbox_relays: &[String],
 ) -> Vec<String> {
     let hints = dedup_non_empty_relays(record_relay_hints);
-    if !hints.is_empty() {
-        return hints;
+    let hint_set: BTreeSet<&str> = hints.iter().map(String::as_str).collect();
+    let extra_inboxes = dedup_non_empty_relays(server_inbox_relays)
+        .into_iter()
+        .filter(|relay| !hint_set.contains(relay.as_str()))
+        .collect::<Vec<_>>();
+
+    if hints.len() + extra_inboxes.len() <= MAX_NOTIFICATION_TRIGGER_RELAYS {
+        let mut merged = hints;
+        merged.extend(extra_inboxes);
+        return merged;
     }
-    dedup_non_empty_relays(server_inbox_relays)
+
+    let reserved_inboxes = extra_inboxes.len().min(MAX_NOTIFICATION_TRIGGER_RELAYS / 2);
+    let hint_budget = MAX_NOTIFICATION_TRIGGER_RELAYS.saturating_sub(reserved_inboxes);
+    let mut merged = hints.into_iter().take(hint_budget).collect::<Vec<_>>();
+    let remaining = MAX_NOTIFICATION_TRIGGER_RELAYS.saturating_sub(merged.len());
+    merged.extend(extra_inboxes.into_iter().take(remaining));
+    merged
 }
 
 fn dedup_non_empty_relays(relays: &[String]) -> Vec<String> {

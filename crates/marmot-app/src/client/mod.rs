@@ -1647,6 +1647,9 @@ pub struct AppClient {
     /// The managed account worker replies first, then drives this delivery.
     pub(crate) unpublished_welcome_delivery: Option<Box<UnpublishedWelcomeDelivery>>,
     pub(crate) detached_welcome_waves: bool,
+    /// Detached `kind 446` trigger retries and opportunistic server
+    /// `kind 10050` lookups buffered for the managed account worker (#4668).
+    pub(crate) push_triggers: Box<push::PushTriggerState>,
     pub(crate) invite_plan_wake_due: bool,
     /// Welcome waves started beside the writer that the account worker has
     /// not taken yet (`welcome_waves`).

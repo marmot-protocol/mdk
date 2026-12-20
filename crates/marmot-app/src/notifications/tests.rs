@@ -23,13 +23,42 @@ fn server_pubkey_hex(secret: &SecretKey) -> String {
 }
 
 #[test]
-fn trigger_relays_prefer_record_hints_over_10050_fallback() {
-    // Hint present -> hint (the 10050 list is not consulted).
+fn trigger_relays_merge_record_hints_before_10050_inbox_relays() {
+    // Contract: hints are prioritized first and merged with the server's
+    // kind-10050 inbox relays (deduplicated with stable order) so a single
+    // token relay_hint is never a single point of failure (#4668).
     let selected = select_notification_trigger_relays(
         &["wss://hint.example".to_owned()],
-        &["wss://inbox.example".to_owned()],
+        &[
+            "wss://hint.example".to_owned(),
+            "wss://inbox.example".to_owned(),
+        ],
     );
-    assert_eq!(selected, vec!["wss://hint.example".to_owned()]);
+    assert_eq!(
+        selected,
+        vec![
+            "wss://hint.example".to_owned(),
+            "wss://inbox.example".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn trigger_relays_cap_preserves_10050_relays_when_hints_overflow() {
+    // Regression: many distinct peer-supplied relay_hints must stay within the
+    // 16-endpoint route cap without crowding out the server's kind-10050 relays.
+    let hints = (0..20)
+        .map(|i| format!("wss://hint-{i}.example"))
+        .collect::<Vec<_>>();
+    let inboxes = vec![
+        "wss://inbox-a.example".to_owned(),
+        "wss://inbox-b.example".to_owned(),
+    ];
+    let selected = select_notification_trigger_relays(&hints, &inboxes);
+    assert_eq!(selected.len(), 16);
+    assert_eq!(selected[0], "wss://hint-0.example");
+    assert!(selected.contains(&"wss://inbox-a.example".to_owned()));
+    assert!(selected.contains(&"wss://inbox-b.example".to_owned()));
 }
 
 #[test]
