@@ -1,6 +1,65 @@
 use super::*;
 use crate::SqliteAccountStorage;
 
+fn record_poll_vote(app: &SqliteAppStorage, index: u64) {
+    let at = 100 * (index + 1);
+    let poll_id = format!("{:064x}", 16 * index + 4);
+    let response_id = format!("{:064x}", 16 * index + 5);
+    record(app, &poll(&poll_id, "alice", at + 3));
+    record(
+        app,
+        &poll_response(&response_id, "bob", &poll_id, at + 4, "0", "received"),
+    );
+}
+
+fn record_reacted_target(app: &SqliteAppStorage, text: &str) {
+    record(app, &chat("target", "alice", 1, text));
+    record(app, &reaction("reaction-1", "bob", "target", 2, "+"));
+}
+
+fn record_target_and_unrelated(app: &SqliteAppStorage) {
+    record(app, &chat("target", "alice", 1, "hello"));
+    record(app, &chat("unrelated", "alice", 1, "keep me"));
+}
+
+fn record_two_epochs(store: &SqliteAppStorage) -> StoredAppEvent {
+    let mut system_seven = group_system("system-7", "member_added", 100);
+    system_seven.source_epoch = Some(7);
+    record(store, &system_seven);
+    let mut message_seven = chat("message-7", "alice", 200, "epoch seven");
+    message_seven.source_epoch = Some(7);
+    record(store, &message_seven);
+    let mut system_eight = group_system("system-8", "member_removed", 300);
+    system_eight.source_epoch = Some(8);
+    record(store, &system_eight);
+    let mut message_eight = chat("message-8", "bob", 150, "epoch eight");
+    message_eight.source_epoch = Some(8);
+    record(store, &message_eight);
+    system_eight
+}
+
+fn before_system_eight() -> TimelinePagination {
+    TimelinePagination {
+        before: Some(300),
+        before_message_id: Some("system-8".to_owned()),
+        limit: Some(2),
+        ..Default::default()
+    }
+}
+
+fn record_failed_send(store: &SqliteAppStorage, id: &str) {
+    let send = own_send(id, 1);
+    record(store, &send);
+    store
+        .invalidate_app_event_by_message_id(
+            &send.group_id_hex,
+            &send.message_id_hex,
+            LOCAL_PUBLISH_FAILED_REASON,
+        )
+        .unwrap()
+        .expect("the recorded send should match the invalidation");
+}
+
 #[test]
 fn modifier_lookup_bounds() {
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
@@ -114,11 +173,7 @@ fn modifier_lookups_reuse_their_compiled_statements() {
         record(&app, &chat(&id(1), "alice", at, "hello"));
         record(&app, &reaction(&id(2), "bob", &id(1), at + 1, "+"));
         record(&app, &delete(&id(3), "bob", &id(2), at + 2));
-        record(&app, &poll(&id(4), "alice", at + 3));
-        record(
-            &app,
-            &poll_response(&id(5), "bob", &id(4), at + 4, "0", "received"),
-        );
+        record_poll_vote(&app, index);
     }
     store
         .lock()
@@ -137,20 +192,7 @@ fn poll_vote_pages_preserve_active_and_cached_statements() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     for index in 0..3u64 {
-        let at = 100 * (index + 1);
-        let poll_id = format!("{:064x}", 16 * index + 4);
-        record(&app, &poll(&poll_id, "alice", at + 3));
-        record(
-            &app,
-            &poll_response(
-                &format!("{:064x}", 16 * index + 5),
-                "bob",
-                &poll_id,
-                at + 4,
-                "0",
-                "received",
-            ),
-        );
+        record_poll_vote(&app, index);
     }
     {
         let conn = store.lock().unwrap();
@@ -1653,8 +1695,7 @@ fn batch_confirmation_triggers() {
     for ids in [["a-delete", "z-delete"], ["z-delete", "a-delete"]] {
         let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
         let group = "11".repeat(32);
-        record(&app, &own_send("mine", 1));
-        invalidate(&app, &group, "mine", LOCAL_PUBLISH_FAILED_REASON);
+        record_failed_send(&app, "mine");
         record(&app, &reaction("seen", "peer", "mine", 2, "+"));
         record(&app, &reply("answer", "peer", "mine", 3, "ok"));
         let mut deletes = [(ids[0], "seen", 4), (ids[1], "answer", 5)];
@@ -2230,18 +2271,7 @@ fn authenticated_kind_1210_message_does_not_establish_an_epoch_boundary() {
 #[test]
 fn group_timeline_pagination_uses_canonical_epoch_cursor() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    let mut system_seven = group_system("system-7", "member_added", 100);
-    system_seven.source_epoch = Some(7);
-    record(&store, &system_seven);
-    let mut message_seven = chat("message-7", "alice", 200, "epoch seven");
-    message_seven.source_epoch = Some(7);
-    record(&store, &message_seven);
-    let mut system_eight = group_system("system-8", "member_removed", 300);
-    system_eight.source_epoch = Some(8);
-    record(&store, &system_eight);
-    let mut message_eight = chat("message-8", "bob", 150, "epoch eight");
-    message_eight.source_epoch = Some(8);
-    record(&store, &message_eight);
+    record_two_epochs(&store);
 
     let page = |pagination| {
         store
@@ -2252,12 +2282,7 @@ fn group_timeline_pagination_uses_canonical_epoch_cursor() {
             })
             .unwrap()
     };
-    let older = page(TimelinePagination {
-        before: Some(300),
-        before_message_id: Some("system-8".to_owned()),
-        limit: Some(2),
-        ..TimelinePagination::default()
-    });
+    let older = page(before_system_eight());
     let newer = page(TimelinePagination {
         after: Some(200),
         after_message_id: Some("message-7".to_owned()),
@@ -2272,18 +2297,7 @@ fn group_timeline_pagination_uses_canonical_epoch_cursor() {
 #[test]
 fn group_timeline_pagination_resolves_reprojected_system_cursor_by_stable_id() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    let mut system_seven = group_system("system-7", "member_added", 100);
-    system_seven.source_epoch = Some(7);
-    record(&store, &system_seven);
-    let mut message_seven = chat("message-7", "alice", 200, "epoch seven");
-    message_seven.source_epoch = Some(7);
-    record(&store, &message_seven);
-    let mut system_eight = group_system("system-8", "member_removed", 300);
-    system_eight.source_epoch = Some(8);
-    record(&store, &system_eight);
-    let mut message_eight = chat("message-8", "bob", 150, "epoch eight");
-    message_eight.source_epoch = Some(8);
-    record(&store, &message_eight);
+    let mut system_eight = record_two_epochs(&store);
 
     // Reprocessing the same deterministic system row updates its local
     // observation timestamp after a client has already retained the old cursor.
@@ -2294,12 +2308,7 @@ fn group_timeline_pagination_resolves_reprojected_system_cursor_by_stable_id() {
     let older = store
         .message_timeline(TimelineMessageQuery {
             group_id_hex: Some("11".repeat(32)),
-            pagination: TimelinePagination {
-                before: Some(300),
-                before_message_id: Some("system-8".to_owned()),
-                limit: Some(2),
-                ..TimelinePagination::default()
-            },
+            pagination: before_system_eight(),
             ..TimelineMessageQuery::default()
         })
         .unwrap();
@@ -2331,28 +2340,12 @@ fn group_timeline_pagination_rejects_missing_canonical_cursor() {
 #[test]
 fn wall_clock_timeline_query_orders_by_sender_time() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    let mut system_seven = group_system("system-7", "member_added", 100);
-    system_seven.source_epoch = Some(7);
-    record(&store, &system_seven);
-    let mut message_seven = chat("message-7", "alice", 200, "epoch seven");
-    message_seven.source_epoch = Some(7);
-    record(&store, &message_seven);
-    let mut system_eight = group_system("system-8", "member_removed", 300);
-    system_eight.source_epoch = Some(8);
-    record(&store, &system_eight);
-    let mut message_eight = chat("message-8", "bob", 150, "epoch eight");
-    message_eight.source_epoch = Some(8);
-    record(&store, &message_eight);
+    record_two_epochs(&store);
 
     let page = store
         .message_timeline_by_wall_clock(TimelineMessageQuery {
             group_id_hex: Some("11".repeat(32)),
-            pagination: TimelinePagination {
-                before: Some(300),
-                before_message_id: Some("system-8".to_owned()),
-                limit: Some(2),
-                ..TimelinePagination::default()
-            },
+            pagination: before_system_eight(),
             ..TimelineMessageQuery::default()
         })
         .unwrap();
@@ -2901,8 +2894,7 @@ fn re_recording_message_does_not_delete_existing_timeline_rows() {
 fn reaction_event_reprojects_target_without_full_timeline_rebuild() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    record(&app, &chat("target", "alice", 1, "hello"));
-    record(&app, &chat("unrelated", "alice", 1, "keep me"));
+    record_target_and_unrelated(&app);
     fail_on_timeline_delete(&store);
 
     let mut event = reaction("reaction-1", "bob", "target", 2, "+");
@@ -2949,8 +2941,7 @@ fn reaction_event_reprojects_target_without_full_timeline_rebuild() {
 fn delete_event_reprojects_target_without_full_timeline_rebuild() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    record(&app, &chat("target", "alice", 1, "hello"));
-    record(&app, &chat("unrelated", "alice", 1, "keep me"));
+    record_target_and_unrelated(&app);
     fail_on_timeline_delete(&store);
 
     let update = record(&app, &delete("delete-message", "alice", "target", 2));
@@ -2968,8 +2959,7 @@ fn delete_event_reprojects_target_without_full_timeline_rebuild() {
 fn edit_event_reprojects_target_without_full_timeline_rebuild() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    record(&app, &chat("target", "alice", 1, "hello"));
-    record(&app, &chat("unrelated", "alice", 1, "keep me"));
+    record_target_and_unrelated(&app);
     fail_on_timeline_delete(&store);
 
     let update = record(&app, &edit("edit-1", "alice", "target", 2, "edited"));
@@ -2985,8 +2975,7 @@ fn edit_event_reprojects_target_without_full_timeline_rebuild() {
 fn re_recording_reaction_does_not_full_rebuild() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    record(&app, &chat("target", "alice", 1, "hello"));
-    record(&app, &reaction("reaction-1", "bob", "target", 2, "+"));
+    record_reacted_target(&app, "hello");
     fail_on_timeline_delete(&store);
 
     let update = record(&app, &reaction("reaction-1", "bob", "target", 2, "+"));
@@ -3051,8 +3040,7 @@ fn re_targeting_reaction_reprojects_old_and_new_targets() {
 fn upserting_modifier_as_non_modifier_clears_stale_edges() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    record(&app, &chat("target", "alice", 1, "hello"));
-    record(&app, &reaction("reaction-1", "bob", "target", 2, "+"));
+    record_reacted_target(&app, "hello");
     assert_eq!(modifier_edge_count(&store, "reaction-1"), 1);
     fail_on_timeline_delete(&store);
 
@@ -3656,8 +3644,7 @@ fn parent_invalidation_keeps_parent_as_tombstone_and_reply_preview() {
 #[test]
 fn reaction_source_invalidation_returns_changed_target_projection() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    record(&store, &chat("target", "alice", 1, "hello"));
-    record(&store, &reaction("reaction-1", "bob", "target", 2, "+"));
+    record_reacted_target(&store, "hello");
 
     let update = store
         .invalidate_app_event_by_source("source-reaction-1", "losing_branch")
@@ -3690,8 +3677,7 @@ fn invalidating_a_reaction_retraction_restores_the_reaction() {
     // A rewind that withdraws the delete which retracted a reaction brings the
     // reaction back, and live screens learn it as a reaction added.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    record(&store, &chat("target", "alice", 1, "hello"));
-    record(&store, &reaction("reaction-1", "bob", "target", 2, "+"));
+    record_reacted_target(&store, "hello");
     record(&store, &delete("retract", "bob", "reaction-1", 3));
     assert!(list(&store)[0].reactions.by_emoji.is_empty());
 
@@ -3820,8 +3806,7 @@ fn modifier_edge_count(store: &SqliteAccountStorage, modifier_message_id_hex: &s
 #[test]
 fn reaction_appears_in_summary_via_indexed_edge() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    record(&store, &chat("target", "alice", 1, "hello"));
-    record(&store, &reaction("reaction-1", "bob", "target", 2, "+"));
+    record_reacted_target(&store, "hello");
 
     let message = list(&store).pop().unwrap();
 
@@ -3840,8 +3825,7 @@ fn reaction_appears_in_summary_via_indexed_edge() {
 #[test]
 fn reaction_deleted_by_its_sender_is_excluded_but_other_sender_does_not_retract() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    record(&store, &chat("target", "alice", 1, "hello"));
-    record(&store, &reaction("reaction-1", "bob", "target", 2, "+"));
+    record_reacted_target(&store, "hello");
 
     // A delete from a DIFFERENT sender than the reaction author must not retract
     // the reaction.
@@ -3886,8 +3870,7 @@ fn reaction_deleted_by_its_sender_is_excluded_but_other_sender_does_not_retract(
 #[test]
 fn message_delete_by_sender_clears_content_and_reactions_but_other_sender_does_not() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    record(&store, &chat("target", "alice", 1, "secret"));
-    record(&store, &reaction("reaction-1", "bob", "target", 2, "+"));
+    record_reacted_target(&store, "secret");
 
     // A delete from someone other than the message author leaves it intact.
     record(&store, &delete("mallory-delete", "mallory", "target", 3));
@@ -3912,8 +3895,7 @@ fn message_delete_by_sender_clears_content_and_reactions_but_other_sender_does_n
 #[test]
 fn moderation_grant_delete_tombstones_other_members_message() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    record(&store, &chat("target", "alice", 1, "secret"));
-    record(&store, &reaction("reaction-1", "bob", "target", 2, "+"));
+    record_reacted_target(&store, "secret");
     record(
         &store,
         &moderated_delete("admin-delete", "carol", "target", 3),
@@ -3977,8 +3959,7 @@ fn moderation_grant_does_not_retract_other_members_reaction() {
     // Reaction retraction keeps its sender-equality forged-delete guard;
     // moderation authority applies to messages, not to reaction removal.
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    record(&store, &chat("target", "alice", 1, "hello"));
-    record(&store, &reaction("reaction-1", "bob", "target", 2, "+"));
+    record_reacted_target(&store, "hello");
     record(
         &store,
         &moderated_delete("admin-delete", "carol", "reaction-1", 3),
@@ -5290,8 +5271,7 @@ fn terminal_sweep_settles_a_pending_send_a_peer_reacted_to() {
 fn a_relay_accepted_failed_send_is_not_settled() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);
-    record(&store, &own_send("mine", 1));
-    invalidate(&store, &group, "mine", LOCAL_PUBLISH_FAILED_REASON);
+    record_failed_send(&store, "mine");
     store
         .finalize_app_event_source_retention(
             &group,
@@ -5312,9 +5292,7 @@ fn a_relay_accepted_failed_send_is_not_settled() {
 #[test]
 fn deleting_a_settled_send_reports_the_deletion() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    let group = "11".repeat(32);
-    record(&store, &own_send("mine", 1));
-    invalidate(&store, &group, "mine", LOCAL_PUBLISH_FAILED_REASON);
+    record_failed_send(&store, "mine");
     record(&store, &reaction("seen", "peer", "mine", 2, "+"));
     assert_eq!(delivery(&store, "mine"), (None, true));
     let update = record(&store, &delete("gone", "me", "mine", 3));
@@ -5395,8 +5373,7 @@ fn deleted_failed_send_migration_matches_the_live_projection() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);
     for id in ["quiet", "seen", "retracted", "kept", "second"] {
-        record(&store, &own_send(id, 1));
-        invalidate(&store, &group, id, LOCAL_PUBLISH_FAILED_REASON);
+        record_failed_send(&store, id);
     }
     for target in ["seen", "retracted"] {
         record(
@@ -5463,8 +5440,7 @@ fn deleted_failed_send_migration_matches_the_live_projection() {
 fn settling_a_send_updates_the_replies_that_quote_it() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);
-    record(&store, &own_send("mine", 1));
-    invalidate(&store, &group, "mine", LOCAL_PUBLISH_FAILED_REASON);
+    record_failed_send(&store, "mine");
     record(&store, &reply("answer", "peer", "mine", 2, "ok"));
     let quoted_status = |message: &TimelineMessageRecord| {
         message
@@ -5528,8 +5504,7 @@ fn settling_a_send_updates_the_replies_that_quote_it() {
 fn deleting_the_reaction_and_a_quoting_reply_together_keeps_the_deletion() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);
-    record(&store, &own_send("mine", 1));
-    invalidate(&store, &group, "mine", LOCAL_PUBLISH_FAILED_REASON);
+    record_failed_send(&store, "mine");
     record(&store, &reaction("seen", "peer", "mine", 2, "+"));
     record(&store, &reply("answer", "peer", "mine", 3, "ok"));
     assert!(read_message(&store, &group, "mine").recipient_confirmed);
@@ -5605,8 +5580,7 @@ fn removed_as_cleared(update: &TimelineProjectionUpdate, message_id_hex: &str) -
 fn deleting_a_failed_send_drops_its_row() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);
-    record(&store, &own_send("failed", 1));
-    invalidate(&store, &group, "failed", LOCAL_PUBLISH_FAILED_REASON);
+    record_failed_send(&store, "failed");
     record(
         &store,
         &StoredAppEvent {
@@ -5659,8 +5633,7 @@ fn discard_drops_only_a_failed_send() {
             .unwrap()
     };
     for id in ["failed", "confirmed"] {
-        record(&store, &own_send(id, 1));
-        invalidate(&store, &group, id, LOCAL_PUBLISH_FAILED_REASON);
+        record_failed_send(&store, id);
     }
     record(
         &store,
@@ -5703,8 +5676,7 @@ fn discard_drops_only_a_failed_send() {
 fn discarding_a_send_updates_the_replies_that_quote_it() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);
-    record(&store, &own_send("mine", 1));
-    invalidate(&store, &group, "mine", LOCAL_PUBLISH_FAILED_REASON);
+    record_failed_send(&store, "mine");
     record(
         &store,
         &StoredAppEvent {
