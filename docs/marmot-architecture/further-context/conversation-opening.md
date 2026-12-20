@@ -1,7 +1,7 @@
 ---
 title: "Bounded conversation opening"
 created: 2026-09-14
-updated: 2026-09-15
+updated: 2026-12-21
 status: implementation
 ---
 
@@ -43,13 +43,21 @@ Copying a database also copies its scope identity. A different store or group re
 
 ## Consistency and ownership
 
-All reads share one deferred SQLite transaction. A caller's existing transaction stays caller-owned, including on
-error. Opening never marks messages read, changes manual unread, prepares projections, loads the roster, or starts
-network work. Closed storage remains closed.
+For the pure read-only entry points (`conversation_open`, `conversation_window`, and `conversation_account_snapshot`),
+all reads share one deferred SQLite transaction, and opening never prepares projections. Across all opening entry
+points, a caller's existing transaction stays caller-owned (including on error), opening never marks messages read,
+changes manual unread, loads the roster, or starts network work, and closed storage remains closed.
 
 The read requires the group's unread membership to be prepared, without pending dirty message entries, and aligned
 with its durable read marker and chat-list summary. `ReadStateNotReady` asks the existing projection owner to prepare
-or refresh that group before retrying. It does not trigger a history scan on the opening path. Raw unread counters
+or refresh that group before retrying. The pure read-only entry points (`conversation_open`, `conversation_window`,
+and `conversation_account_snapshot`) never trigger an unread-projection rebuild or history scan to construct read state
+on the opening path (timeline row selection itself stays indexed for single-group and up-to-64-hop `ReInit` lineages,
+falling back to the `CASE` query only past 64 hops). `conversation_account_snapshot_or_refresh`
+keeps the same read-only fast path when ready, and on `ReadStateNotReady` falls back to one write transaction that
+re-checks readiness, runs the keyed chat-list row refresh if still needed, and captures the snapshot atomically in
+that same transaction (committing the repair even if capture fails with an open error like `MessageNotFound`) so
+concurrent ingests cannot re-dirty between repair and capture. Raw unread counters
 are deliberately distinct from C4 account attention: each active unarchived pending invitation adds one
 attention-only item, while archived and departed/departing conversations contribute nothing. Invitation
 message/mention counts remain suppressed until acceptance; the Unread filtered list still excludes invitations.

@@ -1133,3 +1133,1109 @@ fn reinit_anchor_recovers_after_retroactive_predecessor_prepend_across_epoch_res
     assert!(recovered.page.has_more_before);
     assert!(!recovered.page.has_more_after);
 }
+
+#[test]
+fn reinit_three_hop_anchor_recovery_skips_empty_middle_hop_in_both_directions() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let g1 = GROUP;
+    let g2 = "22222222222222222222222222222222";
+    let g3 = "33333333333333333333333333333333";
+    {
+        let conn = store.lock().unwrap();
+        for g in [g1, g2, g3] {
+            conn.execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                 VALUES (?1, '', 'member', 100)",
+                [g],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(&format!(
+            "INSERT INTO app_group_reinit_continuity
+             (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+             VALUES
+                ('{g1}', '{g2}', 5, 32, 200),
+                ('{g2}', '{g3}', 5, 32, 300);"
+        ))
+        .unwrap();
+    }
+    for (g, id, epoch, at) in [
+        (g1, "m1", 1, 10),
+        (g1, "m2-drop", 2, 20),
+        (g3, "m3-drop", 1, 30),
+    ] {
+        app.record_app_event(&StoredAppEvent {
+            group_id_hex: g.to_owned(),
+            ..event(id, epoch, at)
+        })
+        .unwrap();
+    }
+    app.initialize_chat_read_state(LOCAL, g3, &no_mentions)
+        .unwrap();
+    app.refresh_chat_list_row(LOCAL, g3, &no_mentions).unwrap();
+
+    // Capture anchors for m2-drop (end of g1) and m3-drop (only row in g3).
+    let snap = app
+        .conversation_window(
+            g3,
+            ConversationWindowQuery {
+                opening: ConversationOpenQuery {
+                    target: ConversationOpenTarget::Latest,
+                    limit: 10,
+                },
+                before_anchor: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(ids(&snap), ["m1", "m2-drop", "m3-drop"]);
+    let anchor_g1 = snap.anchors[1].clone();
+    let anchor_g3 = snap.anchors[2].clone();
+
+    // Delete m2-drop in g1 -> RecoveredNext must skip empty g2 and land on m3-drop in g3.
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "DELETE FROM message_timeline WHERE group_id_hex = ?1 AND message_id_hex = 'm2-drop'",
+            [g1],
+        )
+        .unwrap();
+    app.refresh_chat_list_row(LOCAL, g3, &no_mentions).unwrap();
+    let next_recovered = app
+        .conversation_window(
+            g3,
+            ConversationWindowQuery {
+                opening: ConversationOpenQuery {
+                    target: ConversationOpenTarget::Anchor(anchor_g1),
+                    limit: 10,
+                },
+                before_anchor: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(ids(&next_recovered), ["m1", "m3-drop"]);
+    assert_eq!(
+        next_recovered.anchor,
+        ConversationOpenAnchorOutcome::RecoveredNext { index: 1 }
+    );
+
+    // Delete m3-drop in g3 -> g3 and g2 are empty; RecoveredPrevious must skip empty g2 and land on m1 in g1.
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "DELETE FROM message_timeline WHERE group_id_hex = ?1 AND message_id_hex = 'm3-drop'",
+            [g3],
+        )
+        .unwrap();
+    app.refresh_chat_list_row(LOCAL, g3, &no_mentions).unwrap();
+    let prev_recovered = app
+        .conversation_window(
+            g3,
+            ConversationWindowQuery {
+                opening: ConversationOpenQuery {
+                    target: ConversationOpenTarget::Anchor(anchor_g3),
+                    limit: 10,
+                },
+                before_anchor: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(ids(&prev_recovered), ["m1"]);
+    assert_eq!(
+        prev_recovered.anchor,
+        ConversationOpenAnchorOutcome::RecoveredPrevious { index: 0 }
+    );
+}
+
+#[test]
+fn conversation_account_snapshot_or_refresh_reads_clean_without_writes_and_repairs_dirty() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    seed(&store);
+    let app = store.app_storage();
+    add(&app, "m1", 1, 10);
+    add(&app, "m2", 2, 20);
+    app.mark_timeline_message_read(LOCAL, GROUP, "m2", &no_mentions)
+        .unwrap();
+
+    // Clean snapshot returns on read-only path with zero SQLite writes.
+    let changes_before = store.lock().unwrap().total_changes();
+    let clean = app
+        .conversation_account_snapshot_or_refresh(
+            LOCAL,
+            GROUP,
+            ConversationWindowQuery::default(),
+            &no_mentions,
+        )
+        .unwrap();
+    assert_eq!(store.lock().unwrap().total_changes(), changes_before);
+    assert_eq!(clean.page.page().messages.len(), 2);
+
+    // Record a new remote message without refreshing chat_list_rows -> raw snapshot returns ReadStateNotReady.
+    app.record_app_event(&event("m3", 3, 30)).unwrap();
+    assert!(matches!(
+        app.conversation_account_snapshot(GROUP, ConversationWindowQuery::default()),
+        Err(ConversationOpenError::ReadStateNotReady)
+    ));
+
+    // conversation_account_snapshot_or_refresh repairs and captures atomically in one transaction.
+    let repaired = app
+        .conversation_account_snapshot_or_refresh(
+            LOCAL,
+            GROUP,
+            ConversationWindowQuery::default(),
+            &no_mentions,
+        )
+        .unwrap();
+    assert_eq!(repaired.read_state.unread_count, 1);
+    assert_eq!(
+        repaired.read_state.first_unread_message_id_hex.as_deref(),
+        Some("m3")
+    );
+    assert_eq!(
+        repaired.anchor,
+        ConversationOpenAnchorOutcome::FirstUnread { index: 2 }
+    );
+    assert_eq!(repaired.page.page().messages.len(), 3);
+
+    // Subsequent clean read performs zero writes again.
+    let changes_after = store.lock().unwrap().total_changes();
+    let second_clean = app
+        .conversation_account_snapshot_or_refresh(
+            LOCAL,
+            GROUP,
+            ConversationWindowQuery::default(),
+            &no_mentions,
+        )
+        .unwrap();
+    assert_eq!(store.lock().unwrap().total_changes(), changes_after);
+    assert_eq!(second_clean.read_state.unread_count, 1);
+
+    // Also prove on a WAL-backed database that a clean call completes on the
+    // read-only path without waiting for the writer slot held by a second connection.
+    use cgka_traits::storage::StorageProvider;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot-or-refresh-wal.sqlite");
+    let key = crate::SqlCipherKey::raw([0x5a; 32]);
+    let wal_store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+    seed(&wal_store);
+    let wal_app = wal_store.app_storage();
+    add(&wal_app, "w1", 1, 10);
+    wal_app
+        .mark_timeline_message_read(LOCAL, GROUP, "w1", &no_mentions)
+        .unwrap();
+
+    let writer_store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+    let (tx_entered_tx, tx_entered_rx) = std::sync::mpsc::channel();
+    let (tx_release_tx, tx_release_rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        writer_store
+            .with_transaction(|s| -> cgka_traits::storage::StorageResult<()> {
+                s.lock()?
+                    .execute(
+                        "UPDATE account_groups SET endpoint = 'held' WHERE group_id_hex = ?1",
+                        [GROUP],
+                    )
+                    .unwrap();
+                let _ = tx_entered_tx.send(());
+                tx_release_rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("writer must wait for explicit release");
+                Ok(())
+            })
+            .unwrap();
+    });
+    tx_entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("writer transaction did not start");
+
+    let wal_changes_before = wal_store.lock().unwrap().total_changes();
+    let reader_app = wal_app.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let snap = reader_app
+            .conversation_account_snapshot_or_refresh(
+                LOCAL,
+                GROUP,
+                ConversationWindowQuery::default(),
+                &no_mentions,
+            )
+            .unwrap();
+        let _ = done_tx.send(snap.page.page().messages.len());
+    });
+    let message_count = done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("clean conversation_account_snapshot_or_refresh blocked on WAL writer");
+    let _ = tx_release_tx.send(());
+    reader.join().unwrap();
+    writer.join().unwrap();
+    assert_eq!(message_count, 1);
+    assert_eq!(
+        wal_store.lock().unwrap().total_changes(),
+        wal_changes_before
+    );
+}
+
+#[test]
+fn conversation_account_snapshot_or_refresh_commits_repair_even_when_capture_returns_message_not_found()
+ {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    seed(&store);
+    let app = store.app_storage();
+    add(&app, "m1", 1, 10);
+    app.mark_timeline_message_read(LOCAL, GROUP, "m1", &no_mentions)
+        .unwrap();
+
+    // Dirty the unread projection with a new incoming message.
+    app.record_app_event(&event("m2", 2, 20)).unwrap();
+    assert!(matches!(
+        app.conversation_account_snapshot(GROUP, ConversationWindowQuery::default()),
+        Err(ConversationOpenError::ReadStateNotReady)
+    ));
+
+    // Open at a missing message ID (e.g. notification tap for a deleted message):
+    // capture fails with MessageNotFound, yet the chat-list repair MUST commit
+    // rather than rolling back and leaving the projection dirty.
+    let result = app.conversation_account_snapshot_or_refresh(
+        LOCAL,
+        GROUP,
+        ConversationWindowQuery {
+            opening: ConversationOpenQuery {
+                target: ConversationOpenTarget::Message("deleted-notification-target".to_owned()),
+                limit: 20,
+            },
+            before_anchor: None,
+        },
+        &no_mentions,
+    );
+    assert!(
+        matches!(result, Err(ConversationOpenError::MessageNotFound)),
+        "expected MessageNotFound, got {result:?}"
+    );
+
+    let dirty_remaining: i64 = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM chat_list_unread_dirty_messages WHERE group_id_hex = ?1",
+            [GROUP],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        dirty_remaining, 0,
+        "repair must commit and clear dirty markers even when capture fails with MessageNotFound"
+    );
+    let row = app
+        .chat_list_row(GROUP)
+        .unwrap()
+        .expect("repaired chat list row");
+    assert_eq!(row.unread_count, 1);
+    assert_eq!(row.first_unread_message_id_hex.as_deref(), Some("m2"));
+
+    // Subsequent read-only snapshot succeeds immediately with zero repair work.
+    let snap = app
+        .conversation_account_snapshot(GROUP, ConversationWindowQuery::default())
+        .expect("subsequent RO snapshot must succeed after committed repair");
+    assert_eq!(snap.read_state.unread_count, 1);
+    assert_eq!(
+        snap.anchor,
+        ConversationOpenAnchorOutcome::FirstUnread { index: 1 }
+    );
+}
+
+#[test]
+fn neighbor_key_hop_by_hop_matches_case_fallback_across_multihop_edges() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let hops: Vec<String> = (0..5u8)
+        .map(|i| format!("{:02x}", i + 1).repeat(16))
+        .collect();
+    {
+        let conn = store.lock().unwrap();
+        for g in &hops {
+            conn.execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                 VALUES (?1, '', 'member', 100)",
+                [g],
+            )
+            .unwrap();
+        }
+        for pair in hops.windows(2) {
+            conn.execute(
+                "INSERT INTO app_group_reinit_continuity
+                 (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+                 VALUES (?1, ?2, 5, 32, 200)",
+                params![&pair[0], &pair[1]],
+            )
+            .unwrap();
+        }
+    }
+
+    // Leave hops[1] and hops[3] completely empty; populate hops[0], hops[2], hops[4]
+    // across all three canonical order classes: legacy epochless rows (class 0),
+    // delivered epoch-ordered ties with identical epoch/at and distinct IDs (class 1),
+    // and unresolved local sends — both pending and invalidated tombstones (class 2).
+    let mut probe_keys: Vec<OwnedTimelineOrderKey> = Vec::new();
+    for (hop_idx, hop_hex) in [(0usize, &hops[0]), (2, &hops[2]), (4, &hops[4])] {
+        for (id, epoch, at, pending, invalid, expected_local_class) in [
+            (format!("h{hop_idx}-legacy"), None, 80u64, false, false, 0u8),
+            (format!("h{hop_idx}-a"), Some(1u64), 100u64, false, false, 1),
+            (format!("h{hop_idx}-b"), Some(1u64), 100u64, false, false, 1),
+            (format!("h{hop_idx}-c"), Some(2u64), 110u64, false, false, 1),
+            (format!("h{hop_idx}-pending"), None, 120u64, true, false, 2),
+            (format!("h{hop_idx}-invalid"), None, 130u64, false, true, 2),
+        ] {
+            let mut ev = event(&id, epoch.unwrap_or(0), at);
+            ev.group_id_hex = hop_hex.clone();
+            ev.source_epoch = epoch;
+            if pending || invalid {
+                ev.direction = "sent".to_owned();
+                ev.sender = LOCAL.to_owned();
+                ev.source_message_id_hex = None;
+            }
+            app.record_app_event(&ev).unwrap();
+            if invalid {
+                app.invalidate_app_event_by_message_id(hop_hex, &id, "local_publish_failed")
+                    .unwrap();
+            }
+            let key = timeline_order_cursor_tx(&store.lock().unwrap(), &hops[4], Some(&hops), &id)
+                .unwrap();
+            assert_eq!(
+                key.0,
+                crate::app::reinit_lineage::hop_class_offset(hop_idx) + expected_local_class,
+                "fixture row {id} should produce canonical local class {expected_local_class}"
+            );
+            probe_keys.push(key);
+        }
+    }
+    // Also probe synthetic keys before hop 0, inside empty hops 1 and 3, and past hop 4.
+    probe_keys.push((0, 0, 0, 0, 0, String::new()));
+    probe_keys.push((
+        crate::app::reinit_lineage::hop_class_offset(1),
+        1,
+        1,
+        100,
+        0,
+        "empty-hop-1".to_owned(),
+    ));
+    probe_keys.push((
+        crate::app::reinit_lineage::hop_class_offset(3) + 2,
+        1,
+        1,
+        100,
+        0,
+        "empty-hop-3".to_owned(),
+    ));
+    probe_keys.push((
+        255,
+        i64::MAX as u64,
+        255,
+        i64::MAX as u64,
+        i64::MAX as u64,
+        "zzz".to_owned(),
+    ));
+
+    let conn = store.lock().unwrap();
+    for key in &probe_keys {
+        for next in [true, false] {
+            let fast = neighbor_key_hop_by_hop(&conn, &hops, key, next).unwrap();
+            let slow = neighbor_key_case_fallback(&conn, &hops, key, next).unwrap();
+            assert_eq!(
+                fast, slow,
+                "neighbor_key_hop_by_hop diverged from CASE fallback for key={key:?} next={next}"
+            );
+        }
+    }
+}
+
+#[test]
+fn conversation_open_handles_64_hop_fast_path_and_65_hop_case_fallback() {
+    for chain_len in [
+        crate::app::reinit_lineage::MAX_DISJOINT_HOP_CHAIN_LEN,
+        crate::app::reinit_lineage::MAX_DISJOINT_HOP_CHAIN_LEN + 1,
+    ] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+        let hops: Vec<String> = (0..chain_len).map(|i| format!("{i:032x}")).collect();
+        {
+            let conn = store.lock().unwrap();
+            for (i, g) in hops.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                     VALUES (?1, '', 'member', ?2)",
+                    params![g, 100 + i as i64],
+                )
+                .unwrap();
+            }
+            for (i, pair) in hops.windows(2).enumerate() {
+                conn.execute(
+                    "INSERT INTO app_group_reinit_continuity
+                     (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+                     VALUES (?1, ?2, 5, 32, ?3)",
+                    params![&pair[0], &pair[1], 200 + i as i64],
+                )
+                .unwrap();
+            }
+        }
+
+        // Interleave epochs across the penultimate and final hops (`penult` gets
+        // epochs 10 & 30; `last` gets epochs 20 & 40):
+        // - At `chain_len == 64` (disjoint offsets 248 vs 252), hop-by-hop sorts
+        //   strictly by hop: [h0-e1, h0-e2, h62-e10, h62-e30, h63-e20, h63-e40].
+        // - At `chain_len == 65` (saturated offset 252 collision between hops 63 & 64),
+        //   the CASE fallback interleaves by epoch: [h0-e1, h0-e2, h63-e10, h64-e20, h63-e30, h64-e40].
+        let penult = chain_len - 2;
+        let last = chain_len - 1;
+        let seeded = [
+            (0usize, 1u64, 1_001u64),
+            (0, 2, 1_002),
+            (penult, 10, 1_010),
+            (penult, 30, 1_030),
+            (last, 20, 1_020),
+            (last, 40, 1_040),
+        ];
+        for (hop_idx, epoch, at) in seeded {
+            let id = format!("len{chain_len}-h{hop_idx}-e{epoch}");
+            let mut ev = event(&id, epoch, at);
+            ev.group_id_hex = hops[hop_idx].clone();
+            app.record_app_event(&ev).unwrap();
+        }
+        let head = hops.last().unwrap();
+        app.initialize_chat_read_state(LOCAL, head, &no_mentions)
+            .unwrap();
+
+        let latest = app
+            .conversation_open(
+                head,
+                ConversationOpenQuery {
+                    target: ConversationOpenTarget::Latest,
+                    limit: 10,
+                },
+            )
+            .unwrap();
+        let is_disjoint = chain_len <= crate::app::reinit_lineage::MAX_DISJOINT_HOP_CHAIN_LEN;
+        let expected_ids: Vec<String> = if is_disjoint {
+            vec![
+                format!("len{chain_len}-h0-e1"),
+                format!("len{chain_len}-h0-e2"),
+                format!("len{chain_len}-h{penult}-e10"),
+                format!("len{chain_len}-h{penult}-e30"),
+                format!("len{chain_len}-h{last}-e20"),
+                format!("len{chain_len}-h{last}-e40"),
+            ]
+        } else {
+            vec![
+                format!("len{chain_len}-h0-e1"),
+                format!("len{chain_len}-h0-e2"),
+                format!("len{chain_len}-h{penult}-e10"),
+                format!("len{chain_len}-h{last}-e20"),
+                format!("len{chain_len}-h{penult}-e30"),
+                format!("len{chain_len}-h{last}-e40"),
+            ]
+        };
+        assert_eq!(ids(&latest), expected_ids, "chain_len={chain_len}");
+
+        // Delete `last-e20` and verify anchor recovery lands on the exact next
+        // row in canonical order:
+        // - 64 hops (disjoint): index 4 -> `h63-e40`
+        // - 65 hops (colliding): index 3 -> `h63-e30` (crosses back into hop 63!)
+        let mid_id = format!("len{chain_len}-h{last}-e20");
+        let tail_id = format!("len{chain_len}-h{last}-e40");
+        let expected_next_id = if is_disjoint {
+            tail_id.clone()
+        } else {
+            format!("len{chain_len}-h{penult}-e30")
+        };
+        let expected_next_index = if is_disjoint { 4 } else { 3 };
+        let expected_prev_id = format!("len{chain_len}-h{penult}-e30");
+        let mid_anchor = latest
+            .anchors
+            .iter()
+            .find(|a| a.message_id_hex() == mid_id)
+            .cloned()
+            .expect("mid anchor");
+        let tail_anchor = latest
+            .anchors
+            .iter()
+            .find(|a| a.message_id_hex() == tail_id)
+            .cloned()
+            .expect("tail anchor");
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM message_timeline WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+                params![head, &mid_id],
+            )
+            .unwrap();
+        app.refresh_chat_list_row(LOCAL, head, &no_mentions)
+            .unwrap();
+
+        let recovered_next = app
+            .conversation_open(
+                head,
+                ConversationOpenQuery {
+                    target: ConversationOpenTarget::Anchor(mid_anchor),
+                    limit: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            recovered_next.anchor,
+            ConversationOpenAnchorOutcome::RecoveredNext {
+                index: expected_next_index
+            },
+            "chain_len={chain_len} must recover exact next across colliding/disjoint hop boundary"
+        );
+        assert_eq!(
+            recovered_next.page.messages[expected_next_index].message_id_hex, expected_next_id,
+            "chain_len={chain_len}"
+        );
+
+        // Delete the tail message (`last-e40`) and verify anchor recovery falls
+        // back across the hop boundary to `penult-e30`.
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM message_timeline WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+                params![head, &tail_id],
+            )
+            .unwrap();
+        app.refresh_chat_list_row(LOCAL, head, &no_mentions)
+            .unwrap();
+
+        let recovered_prev = app
+            .conversation_open(
+                head,
+                ConversationOpenQuery {
+                    target: ConversationOpenTarget::Anchor(tail_anchor),
+                    limit: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            recovered_prev.anchor,
+            ConversationOpenAnchorOutcome::RecoveredPrevious { index: 3 },
+            "chain_len={chain_len} must recover previous across hop boundary"
+        );
+        assert_eq!(
+            recovered_prev.page.messages[3].message_id_hex, expected_prev_id,
+            "chain_len={chain_len}"
+        );
+    }
+}
+
+#[test]
+fn conversation_open_65_hop_first_unread_aligns_when_hop_64_sorts_before_hop_63() {
+    let chain_len = crate::app::reinit_lineage::MAX_DISJOINT_HOP_CHAIN_LEN + 1;
+    let hops: Vec<String> = (0..chain_len).map(|i| format!("{i:032x}")).collect();
+    let head = hops.last().unwrap();
+
+    // Exercise both read-cursor modes when hop 63 and hop 64 share the saturated
+    // `hop_class_offset` (252) and hop 64's unread row (epoch 20) sorts before
+    // hop 63's unread row (epoch 30):
+    // - `with_baseline == true`: read state established at hop 63 epoch 10 before
+    //   seeding the unread rows (shifted canonical read cursor).
+    // - `with_baseline == false`: read state initialized on an empty 65-hop chain
+    //   before seeding the unread rows (direct `initialized_at = 0` cursor).
+    for with_baseline in [true, false] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+        {
+            let conn = store.lock().unwrap();
+            for (i, g) in hops.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                     VALUES (?1, '', 'member', ?2)",
+                    params![g, 100 + i as i64],
+                )
+                .unwrap();
+            }
+            for (i, pair) in hops.windows(2).enumerate() {
+                conn.execute(
+                    "INSERT INTO app_group_reinit_continuity
+                     (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+                     VALUES (?1, ?2, 5, 32, ?3)",
+                    params![&pair[0], &pair[1], 200 + i as i64],
+                )
+                .unwrap();
+            }
+        }
+
+        if with_baseline {
+            let mut baseline = event("h63-e10", 10, 1_010);
+            baseline.group_id_hex = hops[63].clone();
+            app.record_app_event(&baseline).unwrap();
+        }
+        // Establish the durable read baseline, then seed unread messages on hop 63
+        // (epoch 30) and hop 64 (epoch 20) so hop 64's unread sorts before hop 63's.
+        app.initialize_chat_read_state(LOCAL, head, &no_mentions)
+            .unwrap();
+
+        let mut hop63_unread = event("h63-e30", 30, 1_030);
+        hop63_unread.group_id_hex = hops[63].clone();
+        app.record_app_event(&hop63_unread).unwrap();
+
+        let mut hop64_unread = event("h64-e20", 20, 1_020);
+        hop64_unread.group_id_hex = hops[64].clone();
+        app.record_app_event(&hop64_unread).unwrap();
+
+        // Force a full rebuild after seeding (matching `initialize_chat_read_state`
+        // and `refresh_chat_list_row`): the stored `first_unread_message_id_hex`
+        // must match `FIRST_UNREAD_SQL` (`h64-e20`, not `h63-e30`).
+        let initialized = app
+            .initialize_chat_read_state(LOCAL, head, &no_mentions)
+            .unwrap()
+            .expect("head chat row");
+        assert_eq!(initialized.unread_count, 2);
+        assert_eq!(
+            initialized.first_unread_message_id_hex.as_deref(),
+            Some("h64-e20"),
+            "with_baseline={with_baseline}: rebuild must pick hop 64's earlier first unread"
+        );
+
+        // Read-only `conversation_open` must succeed cleanly and anchor at `h64-e20`.
+        let expected_first_unread_index = usize::from(with_baseline);
+        let opened = app
+            .conversation_open(
+                head,
+                ConversationOpenQuery {
+                    target: ConversationOpenTarget::Automatic,
+                    limit: 10,
+                },
+            )
+            .expect("65-hop conversation_open must not return ReadStateNotReady");
+        assert_eq!(opened.read_state.unread_count, 2);
+        assert_eq!(
+            opened.read_state.first_unread_message_id_hex.as_deref(),
+            Some("h64-e20")
+        );
+        assert_eq!(
+            opened.anchor,
+            ConversationOpenAnchorOutcome::FirstUnread {
+                index: expected_first_unread_index
+            }
+        );
+        assert_eq!(
+            opened.page.messages[expected_first_unread_index].message_id_hex,
+            "h64-e20"
+        );
+
+        // `ensure_chat_read_state_initialized` must see the aligned row and
+        // short-circuit on the read-only path with zero writes.
+        let changes_before = store.lock().unwrap().total_changes();
+        let ensured = app
+            .ensure_chat_read_state_initialized(LOCAL, head, &no_mentions)
+            .unwrap()
+            .expect("ensured head row");
+        assert_eq!(
+            store.lock().unwrap().total_changes(),
+            changes_before,
+            "with_baseline={with_baseline}: aligned 65-hop ensure_chat_read_state_initialized must short-circuit"
+        );
+        assert_eq!(
+            ensured.first_unread_message_id_hex.as_deref(),
+            Some("h64-e20")
+        );
+
+        // Clear readiness and verify `conversation_account_snapshot_or_refresh`
+        // repairs and captures cleanly in one shot without looping on `ReadStateNotReady`.
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1",
+                params![head],
+            )
+            .unwrap();
+        let repaired = app
+            .conversation_account_snapshot_or_refresh(
+                LOCAL,
+                head,
+                ConversationWindowQuery {
+                    opening: ConversationOpenQuery {
+                        target: ConversationOpenTarget::Automatic,
+                        limit: 10,
+                    },
+                    before_anchor: None,
+                },
+                &no_mentions,
+            )
+            .expect("65-hop conversation_account_snapshot_or_refresh must repair and open cleanly");
+        assert_eq!(repaired.read_state.unread_count, 2);
+        assert_eq!(
+            repaired.read_state.first_unread_message_id_hex.as_deref(),
+            Some("h64-e20")
+        );
+        assert_eq!(
+            repaired.anchor,
+            ConversationOpenAnchorOutcome::FirstUnread {
+                index: expected_first_unread_index
+            }
+        );
+    }
+}
+
+#[test]
+fn nested_failed_repair_rolls_back_savepoint_and_preserves_unread_count() {
+    let (store, app) = seeded();
+
+    // Establish baseline with message A ("m1") unread (count = 1).
+    app.initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
+        .unwrap();
+    app.record_app_event(&event("m1", 1, 100)).unwrap();
+    let baseline = app
+        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
+        .unwrap()
+        .expect("baseline chat row");
+    assert_eq!(baseline.unread_count, 1);
+    assert_eq!(baseline.first_unread_message_id_hex.as_deref(), Some("m1"));
+
+    // Record message B ("m2") so the projection is dirty.
+    app.record_app_event(&event("m2", 2, 200)).unwrap();
+
+    // Inject a failure on `chat_list_rows` update so `rebuild_unread_membership_tx`
+    // writes `{m1, m2}` into `chat_list_unread_messages` before the row update aborts.
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_chat_list_rows_update
+             BEFORE UPDATE ON chat_list_rows
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected_chat_list_row_failure');
+             END;",
+        )
+        .unwrap();
+
+    // Inside an outer transaction, catch failures from both
+    // `conversation_account_snapshot_or_refresh` and `ensure_chat_read_state_initialized`
+    // and commit unrelated work in the outer transaction.
+    app.with_transaction(|| -> StorageResult<()> {
+        let snap_err = app
+            .conversation_account_snapshot_or_refresh(
+                LOCAL,
+                GROUP,
+                ConversationWindowQuery::default(),
+                &no_mentions,
+            )
+            .expect_err("injected chat_list_rows update abort must surface as storage error");
+        assert!(
+            matches!(&snap_err, ConversationOpenError::Storage(err) if err.to_string().contains("injected_chat_list_row_failure")),
+            "expected Storage error from injected abort, got {snap_err:?}"
+        );
+        let init_err = app
+            .ensure_chat_read_state_initialized(LOCAL, GROUP, &no_mentions)
+            .expect_err("injected chat_list_rows update abort must fail nested initialization");
+        assert!(
+            matches!(&init_err, StorageError::Backend(msg) if msg.contains("injected_chat_list_row_failure")),
+            "expected Backend error from injected abort, got {init_err:?}"
+        );
+        // Commit unrelated work inside the same outer transaction.
+        app.set_group_self_membership(GROUP, crate::SelfMembership::Member)?;
+        Ok(())
+    })
+    .unwrap();
+
+    store
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER temp.fail_chat_list_rows_update;")
+        .unwrap();
+
+    // Savepoint rollback must have undone the partial `chat_list_unread_messages`
+    // rebuild so membership still has only `m1` (matching `unread_count == 1`).
+    let membership_count: i64 = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM chat_list_unread_messages WHERE group_id_hex = ?1",
+            params![GROUP],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        membership_count, 1,
+        "failed nested repair must roll back its savepoint rather than leaking membership rows"
+    );
+
+    // Incremental refresh must now process dirty `m2` cleanly and reach count = 2.
+    let synced = app
+        .sync_chat_list_row(LOCAL, GROUP, &no_mentions)
+        .unwrap()
+        .expect("synced chat row");
+    assert_eq!(synced.unread_count, 2);
+    assert_eq!(synced.first_unread_message_id_hex.as_deref(), Some("m1"));
+
+    // Verify the complementary contract inside a nested transaction: when the
+    // repair succeeds but the subsequent capture returns `MessageNotFound`, the
+    // savepoint commits the repair into the outer transaction.
+    app.record_app_event(&event("m3", 3, 300)).unwrap();
+    app.with_transaction(|| -> StorageResult<()> {
+        let missing = app.conversation_account_snapshot_or_refresh(
+            LOCAL,
+            GROUP,
+            ConversationWindowQuery {
+                opening: ConversationOpenQuery {
+                    target: ConversationOpenTarget::Message("missing-id".to_owned()),
+                    limit: 10,
+                },
+                before_anchor: None,
+            },
+            &no_mentions,
+        );
+        assert!(
+            matches!(missing, Err(ConversationOpenError::MessageNotFound)),
+            "expected MessageNotFound after nested repair, got {missing:?}"
+        );
+        Ok(())
+    })
+    .unwrap();
+    let after_nested_repair = app
+        .conversation_account_snapshot(GROUP, ConversationWindowQuery::default())
+        .expect("repaired projection must remain committed after outer tx commits");
+    assert_eq!(after_nested_repair.read_state.unread_count, 3);
+    assert_eq!(
+        after_nested_repair
+            .read_state
+            .first_unread_message_id_hex
+            .as_deref(),
+        Some("m1")
+    );
+}
+
+#[test]
+fn conversation_open_ignores_unread_on_blocked_pending_predecessor_hop() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let pred = "11".repeat(16);
+    let head = "22".repeat(16);
+    let blocked_inviter = "cc".repeat(32);
+    let unblocked_member = "dd".repeat(32);
+
+    {
+        let conn = store.lock().unwrap();
+        conn.execute(
+            "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, pending_confirmation, welcomer_account_id_hex, updated_at)
+             VALUES (?1, '', 'member', 1, ?2, 100)",
+            params![&pred, &blocked_inviter],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, pending_confirmation, updated_at)
+             VALUES (?1, '', 'member', 0, 101)",
+            params![&head],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO app_group_reinit_continuity
+             (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+             VALUES (?1, ?2, 5, 32, 200)",
+            params![&pred, &head],
+        )
+        .unwrap();
+    }
+
+    app.initialize_chat_read_state(LOCAL, &head, &no_mentions)
+        .unwrap();
+
+    // Blocking the pending predecessor's inviter adds `pred` to `blocked_pending_invites`,
+    // hiding all rows in `pred` from `visible_message_timeline`.
+    app.adopt_block_list(
+        &crate::StoredBlockList {
+            event_id: "block-evt-1".to_owned(),
+            event_created_at: 300,
+            ..Default::default()
+        },
+        &[(blocked_inviter.clone(), false)],
+        300_000,
+        LOCAL,
+        &no_mentions,
+    )
+    .unwrap();
+
+    // Record a message from an unblocked participant on the hidden predecessor hop.
+    let mut pred_msg = event("pred-hidden-msg", 2, 400);
+    pred_msg.group_id_hex = pred.clone();
+    pred_msg.sender = unblocked_member.clone();
+    app.record_app_event(&pred_msg).unwrap();
+
+    // Full rebuild and incremental refresh must both exclude the hidden predecessor
+    // message so automatic opening succeeds cleanly instead of looping on `ReadStateNotReady`.
+    let rebuilt = app
+        .refresh_chat_list_row(LOCAL, &head, &no_mentions)
+        .unwrap()
+        .expect("rebuilt head row");
+    assert_eq!(rebuilt.unread_count, 0);
+    assert_eq!(rebuilt.first_unread_message_id_hex, None);
+
+    let incremental = app
+        .refresh_chat_list_row_for_messages(
+            LOCAL,
+            &head,
+            &["pred-hidden-msg".to_owned()],
+            &no_mentions,
+        )
+        .unwrap()
+        .expect("incremental head row");
+    assert_eq!(incremental.unread_count, 0);
+    assert_eq!(incremental.first_unread_message_id_hex, None);
+
+    let opened_empty = app
+        .conversation_account_snapshot_or_refresh(
+            LOCAL,
+            &head,
+            ConversationWindowQuery {
+                opening: ConversationOpenQuery {
+                    target: ConversationOpenTarget::Automatic,
+                    limit: 10,
+                },
+                before_anchor: None,
+            },
+            &no_mentions,
+        )
+        .expect("automatic open must succeed when only hidden predecessor has messages");
+    assert_eq!(opened_empty.read_state.unread_count, 0);
+    assert_eq!(opened_empty.read_state.first_unread_message_id_hex, None);
+
+    // Transition 1 (blocked -> visible via projection update, no timeline write
+    // or block-list adoption): change the pending predecessor's inviter to an
+    // unblocked account while leaving group-system eligibility unchanged
+    // (`profile_name` empty, `member_count = Some(2)`). Head readiness must be
+    // invalidated so opening discovers `pred-hidden-msg` as `FirstUnread`.
+    let mut pred_unblocked = crate::StoredAccountGroup {
+        group_id_hex: pred.clone(),
+        endpoint: String::new(),
+        profile_name: String::new(),
+        profile_description: String::new(),
+        image_hash_hex: String::new(),
+        image_key_hex: String::new(),
+        image_nonce_hex: String::new(),
+        image_upload_key_hex: String::new(),
+        image_media_type: None,
+        admin_keys_hex: String::new(),
+        archived: false,
+        pending_confirmation: true,
+        member_count: Some(2),
+        direct_member_ids_hex: None,
+        presentation_member_ids_hex: None,
+        welcomer_account_id_hex: Some(unblocked_member.clone()),
+        via_welcome_message_id_hex: None,
+        nostr_routing_last_epoch: 0,
+        prior_nostr_routes: Vec::new(),
+        self_membership: crate::SelfMembership::Member,
+        reinitialized: true,
+        components: Vec::new(),
+    };
+    let head_group = crate::StoredAccountGroup {
+        group_id_hex: head.clone(),
+        pending_confirmation: false,
+        welcomer_account_id_hex: None,
+        reinitialized: false,
+        ..pred_unblocked.clone()
+    };
+    app.save_account_projection_state(
+        &crate::StoredAccountState {
+            groups: vec![pred_unblocked.clone(), head_group.clone()],
+            ..crate::StoredAccountState::default()
+        },
+        450,
+        0,
+    )
+    .unwrap();
+    let opened_unblocked = app
+        .conversation_account_snapshot_or_refresh(
+            LOCAL,
+            &head,
+            ConversationWindowQuery {
+                opening: ConversationOpenQuery {
+                    target: ConversationOpenTarget::Automatic,
+                    limit: 10,
+                },
+                before_anchor: None,
+            },
+            &no_mentions,
+        )
+        .expect("automatic open must surface predecessor unread after inviter becomes unblocked");
+    assert_eq!(opened_unblocked.read_state.unread_count, 1);
+    assert_eq!(
+        opened_unblocked
+            .read_state
+            .first_unread_message_id_hex
+            .as_deref(),
+        Some("pred-hidden-msg")
+    );
+    assert_eq!(
+        opened_unblocked.anchor,
+        ConversationOpenAnchorOutcome::FirstUnread { index: 0 }
+    );
+
+    // Transition 2 (visible -> blocked via projection update, no timeline write
+    // or block-list adoption): switch the pending predecessor's inviter back to
+    // `blocked_inviter`. Head readiness must be invalidated again so opening
+    // drops the hidden predecessor unread cleanly instead of looping.
+    pred_unblocked.welcomer_account_id_hex = Some(blocked_inviter);
+    app.save_account_projection_state(
+        &crate::StoredAccountState {
+            groups: vec![pred_unblocked, head_group],
+            ..crate::StoredAccountState::default()
+        },
+        460,
+        0,
+    )
+    .unwrap();
+    let opened_reblocked = app
+        .conversation_account_snapshot_or_refresh(
+            LOCAL,
+            &head,
+            ConversationWindowQuery {
+                opening: ConversationOpenQuery {
+                    target: ConversationOpenTarget::Automatic,
+                    limit: 10,
+                },
+                before_anchor: None,
+            },
+            &no_mentions,
+        )
+        .expect("automatic open must drop predecessor unread when inviter becomes blocked again");
+    assert_eq!(opened_reblocked.read_state.unread_count, 0);
+    assert_eq!(
+        opened_reblocked.read_state.first_unread_message_id_hex,
+        None
+    );
+
+    // An unread message on the visible accepted head still opens at `FirstUnread`.
+    let mut head_msg = event("head-visible-msg", 6, 500);
+    head_msg.group_id_hex = head.clone();
+    head_msg.sender = unblocked_member;
+    app.record_app_event(&head_msg).unwrap();
+    let opened_head = app
+        .conversation_account_snapshot_or_refresh(
+            LOCAL,
+            &head,
+            ConversationWindowQuery {
+                opening: ConversationOpenQuery {
+                    target: ConversationOpenTarget::Automatic,
+                    limit: 10,
+                },
+                before_anchor: None,
+            },
+            &no_mentions,
+        )
+        .expect("automatic open must anchor on visible head unread");
+    assert_eq!(opened_head.read_state.unread_count, 1);
+    assert_eq!(
+        opened_head
+            .read_state
+            .first_unread_message_id_hex
+            .as_deref(),
+        Some("head-visible-msg")
+    );
+    assert_eq!(
+        opened_head.anchor,
+        ConversationOpenAnchorOutcome::FirstUnread { index: 0 }
+    );
+}

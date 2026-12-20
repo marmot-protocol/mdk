@@ -191,6 +191,11 @@ fn assert_all_ui_reads_succeed(app: &SqliteAppStorage) {
         1
     );
     assert!(app.chat_list_row(GROUP).unwrap().is_some());
+    assert!(
+        app.ensure_chat_read_state_initialized(LOCAL, GROUP, &no_mentions)
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(app.account_attention_total().unwrap().unread_count, 1);
     assert_eq!(app.account_unread_total().unwrap().unread_count, 1);
     assert!(app.chat_presentation(GROUP).is_ok());
@@ -218,6 +223,15 @@ fn assert_all_ui_reads_succeed(app: &SqliteAppStorage) {
         .conversation_account_snapshot(GROUP, ConversationWindowQuery::default())
         .unwrap();
     assert_eq!(snapshot.page.page().messages.len(), 1);
+    let snapshot_or_refresh = app
+        .conversation_account_snapshot_or_refresh(
+            LOCAL,
+            GROUP,
+            ConversationWindowQuery::default(),
+            &no_mentions,
+        )
+        .unwrap();
+    assert_eq!(snapshot_or_refresh.page.page().messages.len(), 1);
 
     let timeline = app
         .message_timeline(TimelineMessageQuery {

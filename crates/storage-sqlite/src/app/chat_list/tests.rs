@@ -7423,3 +7423,750 @@ fn foreign_app_write_epoch_ignores_protocol_commits_but_detects_concurrent_exter
         "declared raw writer alongside sibling protocol commit must still advance foreign_app_write_epoch: before={before_declared_raw_race}, after={after_declared_raw_race}"
     );
 }
+
+#[test]
+fn ensure_chat_read_state_initialized_short_circuits_and_initialize_reclassifies() {
+    let store = setup_store();
+    let app = store.app_storage();
+
+    // First initialization creates conversation_read_state + chat_list_rows.
+    let first = app
+        .ensure_chat_read_state_initialized(LOCAL, GROUP, &no_mentions)
+        .unwrap()
+        .expect("chat row");
+
+    // Repeated call on an already-initialized, aligned group must perform zero SQLite writes.
+    let changes_before = store.lock().unwrap().total_changes();
+    let second = app
+        .ensure_chat_read_state_initialized(LOCAL, GROUP, &no_mentions)
+        .unwrap()
+        .expect("chat row");
+    assert_eq!(
+        store.lock().unwrap().total_changes(),
+        changes_before,
+        "aligned ensure_chat_read_state_initialized must short-circuit without writing"
+    );
+    assert_eq!(second, first);
+
+    // Dirty unread message forces fallback to RW rebuild and reflects the new unread row.
+    app.record_app_event(&chat("incoming-1", REMOTE, 100, "hello"))
+        .unwrap();
+    let after_dirty = app
+        .ensure_chat_read_state_initialized(LOCAL, GROUP, &no_mentions)
+        .unwrap()
+        .expect("chat row");
+    assert_eq!(after_dirty.unread_count, 1);
+    assert_eq!(after_dirty.unread_mention_count, 0);
+    assert_eq!(
+        after_dirty.first_unread_message_id_hex.as_deref(),
+        Some("incoming-1")
+    );
+
+    // Once rebuilt, a subsequent `ensure_chat_read_state_initialized` short-circuits
+    // again with zero writes and zero mention-classifier invocations (reusing the
+    // stored account-scoped unread membership just like `sync_chat_list_row`).
+    let changes_after_rebuild = store.lock().unwrap().total_changes();
+    let classifier_calls = std::sync::atomic::AtomicUsize::new(0);
+    let counting_classifier = |_body: &str, _tags: &[Vec<String>]| {
+        classifier_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    };
+    let third = app
+        .ensure_chat_read_state_initialized(LOCAL, GROUP, &counting_classifier)
+        .unwrap()
+        .expect("chat row");
+    assert_eq!(
+        store.lock().unwrap().total_changes(),
+        changes_after_rebuild,
+        "post-rebuild ensure_chat_read_state_initialized must short-circuit without writing"
+    );
+    assert_eq!(
+        classifier_calls.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "aligned ensure_chat_read_state_initialized must reuse ready unread membership without reclassifying"
+    );
+    assert_eq!(third, after_dirty);
+
+    // By contrast, the existing `initialize_chat_read_state` method MUST still
+    // reclassify with a changed MentionClassifier even on a clean aligned chat.
+    let reclassified = app
+        .initialize_chat_read_state(LOCAL, GROUP, &counting_classifier)
+        .unwrap()
+        .expect("reclassified chat row");
+    assert!(
+        classifier_calls.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+        "initialize_chat_read_state must preserve reclassification under a changed classifier"
+    );
+    assert_eq!(reclassified.unread_mention_count, 1);
+    app.refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
+        .unwrap();
+    classifier_calls.store(0, std::sync::atomic::Ordering::Relaxed);
+
+    // An in-place `conversation_read_state.updated_at` newer than `chat_list_rows.updated_at`
+    // must NOT short-circuit `ensure_chat_read_state_initialized` and must rebuild.
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE conversation_read_state SET updated_at = updated_at + 10 WHERE group_id_hex = ?1",
+            params![GROUP],
+        )
+        .unwrap();
+    let after_newer_read_state = app
+        .ensure_chat_read_state_initialized(LOCAL, GROUP, &counting_classifier)
+        .unwrap()
+        .expect("chat row");
+    assert!(
+        classifier_calls.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+        "stale row.updated_at < read_state.updated_at must fall through to RW rebuild"
+    );
+    assert_eq!(after_newer_read_state.unread_mention_count, 1);
+    // Restore timestamp alignment and original classifier via forced refresh,
+    // and prove the clean short-circuit holds before each subsequent fault.
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE conversation_read_state SET updated_at = updated_at - 10 WHERE group_id_hex = ?1",
+            params![GROUP],
+        )
+        .unwrap();
+    app.refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
+        .unwrap();
+    let changes_before_rename_probe = store.lock().unwrap().total_changes();
+    app.ensure_chat_read_state_initialized(LOCAL, GROUP, &no_mentions)
+        .unwrap()
+        .expect("chat row");
+    assert_eq!(
+        store.lock().unwrap().total_changes(),
+        changes_before_rename_probe,
+        "aligned row must short-circuit before injecting rename fault"
+    );
+
+    // Stale account_groups metadata must NOT short-circuit and must rebuild the row.
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE account_groups SET profile_name = 'Renamed Group' WHERE group_id_hex = ?1",
+            params![GROUP],
+        )
+        .unwrap();
+    let after_rename = app
+        .ensure_chat_read_state_initialized(LOCAL, GROUP, &no_mentions)
+        .unwrap()
+        .expect("chat row");
+    assert_eq!(after_rename.group_name, "Renamed Group");
+    assert_eq!(after_rename.title, "Renamed Group");
+
+    // Prove clean short-circuit again before removing the ready marker.
+    let changes_before_ready_probe = store.lock().unwrap().total_changes();
+    app.ensure_chat_read_state_initialized(LOCAL, GROUP, &no_mentions)
+        .unwrap()
+        .expect("chat row");
+    assert_eq!(
+        store.lock().unwrap().total_changes(),
+        changes_before_ready_probe,
+        "aligned row must short-circuit before injecting missing-ready-marker fault"
+    );
+
+    // Missing ready flag must NOT short-circuit.
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "DELETE FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1",
+            params![GROUP],
+        )
+        .unwrap();
+    let changes_before_ready = store.lock().unwrap().total_changes();
+    let after_unready = app
+        .ensure_chat_read_state_initialized(LOCAL, GROUP, &no_mentions)
+        .unwrap()
+        .expect("chat row");
+    assert!(
+        store.lock().unwrap().total_changes() > changes_before_ready,
+        "missing ready flag must fall through to RW rebuild"
+    );
+    assert_eq!(after_unready.unread_count, 1);
+
+    // Multi-hop ReInit lineage: short-circuits via both head and predecessor when clean,
+    // and falls through to RW rebuild when a predecessor hop becomes dirty.
+    let pred = "ab".repeat(16);
+    let head = "cd".repeat(16);
+    {
+        let conn = store.lock().unwrap();
+        for g in [&pred, &head] {
+            conn.execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                 VALUES (?1, 'fixture', 'member', 100)",
+                [g],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO app_group_reinit_continuity
+             (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+             VALUES (?1, ?2, 3, 32, 150)",
+            params![&pred, &head],
+        )
+        .unwrap();
+    }
+    let head_row = app
+        .ensure_chat_read_state_initialized(LOCAL, &head, &no_mentions)
+        .unwrap()
+        .expect("head row");
+    let changes_before_reinit = store.lock().unwrap().total_changes();
+    assert_eq!(
+        app.ensure_chat_read_state_initialized(LOCAL, &head, &no_mentions)
+            .unwrap()
+            .as_ref(),
+        Some(&head_row)
+    );
+    assert_eq!(
+        app.ensure_chat_read_state_initialized(LOCAL, &pred, &no_mentions)
+            .unwrap()
+            .as_ref(),
+        Some(&head_row)
+    );
+    assert_eq!(
+        store.lock().unwrap().total_changes(),
+        changes_before_reinit,
+        "aligned multi-hop ensure_chat_read_state_initialized must short-circuit via head and predecessor"
+    );
+
+    // A new message recorded on the predecessor hop dirties the lineage and triggers rebuild.
+    let mut pred_msg = chat("pred-new", REMOTE, 200, "pred msg");
+    pred_msg.group_id_hex = pred.clone();
+    app.record_app_event(&pred_msg).unwrap();
+    let rebuilt_lineage = app
+        .ensure_chat_read_state_initialized(LOCAL, &head, &no_mentions)
+        .unwrap()
+        .expect("rebuilt head row");
+    assert_eq!(rebuilt_lineage.unread_count, 1);
+    assert_eq!(
+        rebuilt_lineage.first_unread_message_id_hex.as_deref(),
+        Some("pred-new")
+    );
+}
+
+#[test]
+fn ensure_chat_read_state_initialized_rebuilds_when_roster_expansion_makes_system_event_eligible() {
+    let mut direct = group();
+    direct.profile_name.clear();
+    direct.member_count = Some(2);
+    let store = setup_store_with_group(direct.clone());
+    let app = store.app_storage();
+
+    app.record_app_event(&chat("old", REMOTE, 10, "existing preview"))
+        .unwrap();
+    let initial = app
+        .initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
+        .unwrap()
+        .expect("initial chat row");
+    assert_eq!(initial.unread_count, 0);
+    assert_eq!(
+        initial
+            .last_message
+            .as_ref()
+            .map(|msg| msg.message_id_hex.as_str()),
+        Some("old")
+    );
+
+    // Record a remote admin event in an unnamed two-member conversation:
+    // excluded from chat-list activity while member_count == 2.
+    let payload = r#"{"v":1,"system_type":"admin_added","text":"Admin added"}"#;
+    app.record_app_event(&group_system(
+        "admin-evt",
+        REMOTE,
+        unix_now_seconds() + 1,
+        GROUP_SYSTEM_TYPE_ADMIN_ADDED,
+        payload,
+    ))
+    .unwrap();
+    let before_expand = app
+        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
+        .unwrap()
+        .expect("refreshed chat row");
+    assert_eq!(before_expand.unread_count, 0);
+    assert_eq!(
+        before_expand
+            .last_message
+            .as_ref()
+            .map(|msg| msg.message_id_hex.as_str()),
+        Some("old")
+    );
+
+    // Expanding to three members via save_account_projection_state changes
+    // kind-1210 activity eligibility and must invalidate unread readiness so
+    // `ensure_chat_read_state_initialized` rebuilds instead of short-circuiting.
+    let mut expanded = direct;
+    expanded.member_count = Some(3);
+    app.save_account_projection_state(
+        &StoredAccountState {
+            groups: vec![expanded],
+            ..StoredAccountState::default()
+        },
+        100,
+        0,
+    )
+    .unwrap();
+
+    let after_expand = app
+        .ensure_chat_read_state_initialized(LOCAL, GROUP, &no_mentions)
+        .unwrap()
+        .expect("rebuilt chat row after roster expansion");
+    assert_eq!(after_expand.unread_count, 1);
+    assert_eq!(
+        after_expand.first_unread_message_id_hex.as_deref(),
+        Some("admin-evt")
+    );
+    assert_eq!(
+        after_expand
+            .last_message
+            .as_ref()
+            .map(|msg| msg.message_id_hex.as_str()),
+        Some("admin-evt")
+    );
+}
+
+#[test]
+fn predecessor_row_created_after_head_is_ready_invalidates_unread_readiness() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+
+    // Path 1: save_account_projection_state inserts a previously missing
+    // activity-eligible predecessor row after the continuity edge was stitched
+    // and the head was already rebuilt as ready.
+    let pred_a = "11".repeat(16);
+    let head_a = "22".repeat(16);
+    let mut head_a_group = group();
+    head_a_group.group_id_hex = head_a.clone();
+    head_a_group.profile_name.clear();
+    head_a_group.member_count = Some(2);
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    app.save_account_projection_state(
+        &StoredAccountState {
+            groups: vec![head_a_group.clone()],
+            ..StoredAccountState::default()
+        },
+        100,
+        0,
+    )
+    .unwrap();
+
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(&pred_a).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(&head_a).unwrap()),
+            old_group_epoch: EpochId(4),
+            new_ciphersuite: 0x0021,
+            authenticated_at: cgka_traits::transport::Timestamp(20),
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .stitch_all_pending_reinit_continuity(20, LOCAL, &no_mentions)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let mut pred_old = chat("pred-old", REMOTE, 10, "existing");
+    pred_old.group_id_hex = pred_a.clone();
+    app.record_app_event(&pred_old).unwrap();
+    app.initialize_chat_read_state(LOCAL, &head_a, &no_mentions)
+        .unwrap();
+
+    // Record a kind-1210 system event on the unprojected predecessor, then rebuild
+    // the head as ready while the predecessor still has no `account_groups` row.
+    let payload = r#"{"v":1,"system_type":"admin_added","text":"Admin added"}"#;
+    let mut pred_evt = group_system(
+        "pred-admin-evt",
+        REMOTE,
+        unix_now_seconds() + 1,
+        GROUP_SYSTEM_TYPE_ADMIN_ADDED,
+        payload,
+    );
+    pred_evt.group_id_hex = pred_a.clone();
+    app.record_app_event(&pred_evt).unwrap();
+    let before_pred_insert = app
+        .refresh_chat_list_row(LOCAL, &head_a, &no_mentions)
+        .unwrap()
+        .expect("head row before predecessor projection");
+    assert_eq!(before_pred_insert.unread_count, 0);
+
+    // Inserting the eligible predecessor row must clear the head's ready marker
+    // so `ensure_chat_read_state_initialized` rebuilds and surfaces the kind-1210 event.
+    let mut pred_a_group = group();
+    pred_a_group.group_id_hex = pred_a.clone();
+    pred_a_group.profile_name = "Team".to_owned();
+    pred_a_group.member_count = Some(3);
+    pred_a_group.reinitialized = true;
+    app.save_account_projection_state(
+        &StoredAccountState {
+            groups: vec![pred_a_group, head_a_group],
+            ..StoredAccountState::default()
+        },
+        101,
+        0,
+    )
+    .unwrap();
+
+    let head_a_ready: bool = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1)",
+            params![&head_a],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        !head_a_ready,
+        "inserting an eligible predecessor row must invalidate the head ready marker"
+    );
+    let after_pred_insert = app
+        .ensure_chat_read_state_initialized(LOCAL, &head_a, &no_mentions)
+        .unwrap()
+        .expect("rebuilt head row after predecessor insert");
+    assert_eq!(after_pred_insert.unread_count, 1);
+    assert_eq!(
+        after_pred_insert.first_unread_message_id_hex.as_deref(),
+        Some("pred-admin-evt")
+    );
+
+    // Path 2a: ensure_hidden_reinit_predecessor_for_import backfills a missing
+    // predecessor row while the continuity edge already exists and the head is
+    // ready, rebuilding the head unread count and marking it ready.
+    let pred_b = "33".repeat(16);
+    let head_b = "44".repeat(16);
+    let mut head_b_group = group();
+    head_b_group.group_id_hex = head_b.clone();
+    app.save_account_projection_state(
+        &StoredAccountState {
+            groups: vec![head_b_group],
+            ..StoredAccountState::default()
+        },
+        102,
+        0,
+    )
+    .unwrap();
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(&pred_b).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(&head_b).unwrap()),
+            old_group_epoch: EpochId(4),
+            new_ciphersuite: 0x0021,
+            authenticated_at: cgka_traits::transport::Timestamp(20),
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .stitch_all_pending_reinit_continuity(20, LOCAL, &no_mentions)
+            .unwrap()
+            .len(),
+        1
+    );
+    app.initialize_chat_read_state(LOCAL, &head_b, &no_mentions)
+        .unwrap();
+    let mut pred_b_msg_1 = chat(
+        "pred-b-msg-1",
+        REMOTE,
+        unix_now_seconds() + 1,
+        "late on unprojected pred",
+    );
+    pred_b_msg_1.group_id_hex = pred_b.clone();
+    app.record_app_event(&pred_b_msg_1).unwrap();
+
+    let edge_inserted = store
+        .ensure_hidden_reinit_predecessor_for_import(
+            &pred_b,
+            &head_b,
+            4,
+            0x0021,
+            20,
+            (LOCAL, &no_mentions),
+        )
+        .unwrap();
+    assert!(
+        !edge_inserted,
+        "continuity edge already existed before import backfill"
+    );
+    let after_import_backfill = app
+        .ensure_chat_read_state_initialized(LOCAL, &head_b, &no_mentions)
+        .unwrap()
+        .expect("rebuilt head row after import backfill");
+    assert_eq!(after_import_backfill.unread_count, 1);
+    assert_eq!(
+        after_import_backfill.first_unread_message_id_hex.as_deref(),
+        Some("pred-b-msg-1")
+    );
+
+    // Path 2b: replaying ensure_hidden_reinit_predecessor_for_import AFTER a
+    // remote message lands on an ALREADY-EXISTING predecessor whose head is
+    // already ready (so the insert trigger wrote a dirty marker that import
+    // suppression discards) must still rebuild the head and report the unread
+    // message on both `ensure_chat_read_state_initialized` and `conversation_account_snapshot_or_refresh`.
+    let mut pred_b_msg_2 = chat(
+        "pred-b-msg-2",
+        REMOTE,
+        unix_now_seconds() + 2,
+        "remote message before replayed import",
+    );
+    pred_b_msg_2.group_id_hex = pred_b.clone();
+    app.record_app_event(&pred_b_msg_2).unwrap();
+    let replayed_edge = store
+        .ensure_hidden_reinit_predecessor_for_import(
+            &pred_b,
+            &head_b,
+            4,
+            0x0021,
+            21,
+            (LOCAL, &no_mentions),
+        )
+        .unwrap();
+    assert!(!replayed_edge, "edge still existed on replayed import");
+    let after_replayed_import = app
+        .ensure_chat_read_state_initialized(LOCAL, &head_b, &no_mentions)
+        .unwrap()
+        .expect("head row after replayed import on existing predecessor");
+    assert_eq!(after_replayed_import.unread_count, 2);
+    assert_eq!(
+        after_replayed_import.first_unread_message_id_hex.as_deref(),
+        Some("pred-b-msg-1")
+    );
+    let snapshot_after_replay = app
+        .conversation_account_snapshot_or_refresh(
+            LOCAL,
+            &head_b,
+            crate::ConversationWindowQuery::default(),
+            &no_mentions,
+        )
+        .expect("conversation snapshot after replayed import");
+    assert_eq!(snapshot_after_replay.read_state.unread_count, 2);
+    assert_eq!(
+        snapshot_after_replay
+            .read_state
+            .first_unread_message_id_hex
+            .as_deref(),
+        Some("pred-b-msg-1")
+    );
+
+    // Path 3: an ordinary remote chat message arrives on a stitched predecessor
+    // that has no `account_groups` row (so timeline dirty triggers skip it).
+    // Even while unprojected, both `ensure_chat_read_state_initialized` and
+    // `conversation_account_snapshot_or_refresh` must report the unread message
+    // (opening at `FirstUnread` on `Automatic` rather than stale zero unread);
+    // and inserting the unnamed two-member predecessor later
+    // (`activity_eligibility_changed == false`) must still invalidate head
+    // readiness so initialization discovers subsequent unread messages.
+    let pred_c = "55".repeat(16);
+    let head_c = "66".repeat(16);
+    let mut head_c_group = group();
+    head_c_group.group_id_hex = head_c.clone();
+    head_c_group.profile_name.clear();
+    head_c_group.member_count = Some(2);
+    app.save_account_projection_state(
+        &StoredAccountState {
+            groups: vec![head_c_group.clone()],
+            ..StoredAccountState::default()
+        },
+        103,
+        0,
+    )
+    .unwrap();
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(&pred_c).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(&head_c).unwrap()),
+            old_group_epoch: EpochId(4),
+            new_ciphersuite: 0x0021,
+            authenticated_at: cgka_traits::transport::Timestamp(20),
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .stitch_all_pending_reinit_continuity(20, LOCAL, &no_mentions)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let mut pred_c_old = chat("pred-c-old", REMOTE, 10, "existing");
+    pred_c_old.group_id_hex = pred_c.clone();
+    app.record_app_event(&pred_c_old).unwrap();
+    app.initialize_chat_read_state(LOCAL, &head_c, &no_mentions)
+        .unwrap();
+
+    // First message arrives while predecessor is still unprojected: opening
+    // through `conversation_account_snapshot_or_refresh` BEFORE calling
+    // `ensure_chat_read_state_initialized` must detect unready state, rebuild, report
+    // `unread_count == 1`, and open at `FirstUnread` (`Automatic`) rather than
+    // stale zero unread.
+    let mut pred_c_msg_1 = chat("pred-c-msg-1", REMOTE, 20, "late ordinary 1");
+    pred_c_msg_1.group_id_hex = pred_c.clone();
+    app.record_app_event(&pred_c_msg_1).unwrap();
+    let opened_while_unprojected = app
+        .conversation_account_snapshot_or_refresh(
+            LOCAL,
+            &head_c,
+            crate::ConversationWindowQuery::default(),
+            &no_mentions,
+        )
+        .expect("conversation_account_snapshot_or_refresh must surface unread on unprojected predecessor");
+    assert_eq!(opened_while_unprojected.read_state.unread_count, 1);
+    assert_eq!(
+        opened_while_unprojected
+            .read_state
+            .first_unread_message_id_hex
+            .as_deref(),
+        Some("pred-c-msg-1")
+    );
+    assert!(
+        matches!(
+            opened_while_unprojected.anchor,
+            crate::ConversationOpenAnchorOutcome::FirstUnread { .. }
+        ),
+        "Automatic open must land on FirstUnread, got {:?}",
+        opened_while_unprojected.anchor
+    );
+    let while_unprojected = app
+        .ensure_chat_read_state_initialized(LOCAL, &head_c, &no_mentions)
+        .unwrap()
+        .expect("rebuilt head row while predecessor unprojected");
+    assert_eq!(while_unprojected.unread_count, 1);
+    assert_eq!(
+        while_unprojected.first_unread_message_id_hex.as_deref(),
+        Some("pred-c-msg-1")
+    );
+
+    // Second message arrives while predecessor is still unprojected, then
+    // projection inserts an unnamed two-member predecessor row (eligibility
+    // unchanged): the ready marker must still be cleared.
+    let mut pred_c_msg_2 = chat("pred-c-msg-2", REMOTE, 30, "late ordinary 2");
+    pred_c_msg_2.group_id_hex = pred_c.clone();
+    app.record_app_event(&pred_c_msg_2).unwrap();
+
+    let mut pred_c_group = group();
+    pred_c_group.group_id_hex = pred_c.clone();
+    pred_c_group.profile_name.clear();
+    pred_c_group.member_count = Some(2);
+    pred_c_group.reinitialized = true;
+    app.save_account_projection_state(
+        &StoredAccountState {
+            groups: vec![pred_c_group, head_c_group],
+            ..StoredAccountState::default()
+        },
+        104,
+        0,
+    )
+    .unwrap();
+    let head_c_ready: bool = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1)",
+            params![&head_c],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        !head_c_ready,
+        "inserting a missing unnamed two-member predecessor must invalidate the head ready marker"
+    );
+    let after_pred_c_insert = app
+        .ensure_chat_read_state_initialized(LOCAL, &head_c, &no_mentions)
+        .unwrap()
+        .expect("rebuilt head row after unnamed two-member predecessor insert");
+    assert_eq!(after_pred_c_insert.unread_count, 2);
+    assert_eq!(
+        after_pred_c_insert.first_unread_message_id_hex.as_deref(),
+        Some("pred-c-msg-1")
+    );
+}
+
+#[test]
+fn ensure_chat_read_state_initialized_rebuilds_after_pending_read_marker_reconciles() {
+    let store = setup_store();
+    let app = store.app_storage();
+
+    // 1. Record pending local send P (class 2) and initialize read state with P as marker.
+    let mut pending_p = chat("pending-p", LOCAL, 100, "local pending");
+    pending_p.direction = "sent".to_owned();
+    pending_p.source_epoch = None;
+    pending_p.source_message_id_hex = None;
+    app.record_app_event(&pending_p).unwrap();
+
+    let initialized = app
+        .ensure_chat_read_state_initialized(LOCAL, GROUP, &no_mentions)
+        .unwrap()
+        .expect("initial chat row");
+    assert_eq!(initialized.unread_count, 0);
+    assert_eq!(
+        initialized.last_read_message_id_hex.as_deref(),
+        Some("pending-p")
+    );
+
+    // 2. Receive authenticated message M (class 1, epoch 10) while P is still pending (class 2).
+    // M sorts before pending P, so incremental refresh records zero unread and keeps ready.
+    let mut remote_m = chat("remote-m", REMOTE, 200, "remote authenticated");
+    remote_m.source_epoch = Some(10);
+    remote_m.source_message_id_hex = Some("src-m".to_owned());
+    app.record_app_event(&remote_m).unwrap();
+    let after_m = app
+        .refresh_chat_list_row_for_messages(LOCAL, GROUP, &["remote-m".to_owned()], &no_mentions)
+        .unwrap()
+        .expect("chat row after remote M");
+    assert_eq!(after_m.unread_count, 0);
+
+    // 3. Reconcile P into authenticated history at epoch 5 so P (class 1, epoch 5)
+    // now sorts strictly BEFORE M (class 1, epoch 10).
+    let mut confirmed_p = pending_p;
+    confirmed_p.source_epoch = Some(5);
+    confirmed_p.source_message_id_hex = Some("src-p".to_owned());
+    app.record_app_event(&confirmed_p).unwrap();
+
+    // Marker synchronization must have invalidated unread readiness so incremental
+    // refresh on P only (and subsequent `ensure_chat_read_state_initialized`) rebuilds
+    // and surfaces M as unread instead of returning stale zero unread.
+    let after_p_reconcile = app
+        .refresh_chat_list_row_for_messages(LOCAL, GROUP, &["pending-p".to_owned()], &no_mentions)
+        .unwrap()
+        .expect("chat row after P reconciliation");
+    assert_eq!(after_p_reconcile.unread_count, 1);
+    assert_eq!(
+        after_p_reconcile.first_unread_message_id_hex.as_deref(),
+        Some("remote-m")
+    );
+
+    let ensured = app
+        .ensure_chat_read_state_initialized(LOCAL, GROUP, &no_mentions)
+        .unwrap()
+        .expect("ensured chat row after P reconciliation");
+    assert_eq!(ensured.unread_count, 1);
+    assert_eq!(
+        ensured.first_unread_message_id_hex.as_deref(),
+        Some("remote-m")
+    );
+
+    let snap = app
+        .conversation_account_snapshot_or_refresh(
+            LOCAL,
+            GROUP,
+            crate::ConversationWindowQuery::default(),
+            &no_mentions,
+        )
+        .expect("snapshot after P reconciliation");
+    assert_eq!(snap.read_state.unread_count, 1);
+    assert_eq!(
+        snap.read_state.first_unread_message_id_hex.as_deref(),
+        Some("remote-m")
+    );
+    assert!(matches!(
+        snap.anchor,
+        crate::ConversationOpenAnchorOutcome::FirstUnread { .. }
+    ));
+}

@@ -331,7 +331,11 @@ semantics.
 supporting first-unread/latest opening and scoped anchor recovery; dirty projections return `ReadStateNotReady` for the
 existing owner to refresh. `conversation_window` adds explicit context placement around a retained anchor (latest
 targets always read the tail). `conversation_account_snapshot` captures that window, system provenance, presentation
-inputs, draft descriptors, and persisted controls in one deferred read. `StorageProvider::with_read_snapshot` composes
+inputs, draft descriptors, and persisted controls in one deferred read, while `conversation_account_snapshot_or_refresh`
+tries that read-only snapshot first and falls back on `ReadStateNotReady` to a single write transaction that re-checks
+readiness, refreshes the group's chat-list row if still needed, commits the repair even if the subsequent capture returns
+an open error (such as `MessageNotFound`), and captures the snapshot atomically so concurrent ingests cannot re-dirty
+between refresh and read. `StorageProvider::with_read_snapshot` composes
 public storage calls under one deferred transaction, enforcing and restoring SQLite query-only mode even when nested.
 See the [opening contract](../../docs/marmot-architecture/further-context/conversation-opening.md).
 

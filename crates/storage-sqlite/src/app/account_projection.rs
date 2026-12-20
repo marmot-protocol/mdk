@@ -1313,24 +1313,36 @@ impl SqliteAppStorage {
                 .filter(|(group_id_hex, _)| !locally_deleted_group_ids.contains(group_id_hex.as_ref()))
             {
                 let group_id_hex = group_id_hex.as_ref();
-                // The stored row's Welcome and `kind = 1210` group-system
-                // eligibility, or `None` when the group has no row.
+                // The stored row's Welcome, `kind = 1210` group-system
+                // eligibility, and blocked-pending-invite visibility, or `None`
+                // when the group has no row.
                 let eligible_expr =
                     crate::app::chat_list::group_system_activity_eligible_sql("ag");
                 let stored_row_sql = format!(
-                    "SELECT ag.via_welcome_message_id_hex, {eligible_expr}
+                    "SELECT ag.via_welcome_message_id_hex,
+                            {eligible_expr},
+                            EXISTS(
+                                SELECT 1 FROM blocked_pending_invites AS bpi
+                                WHERE bpi.group_id_hex = ag.group_id_hex
+                            )
                      FROM account_groups AS ag
                      WHERE ag.group_id_hex = ?1"
                 );
                 let stored_row = conn
                     .query_row_cached(&stored_row_sql, params![group_id_hex], |row| {
-                        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)? != 0))
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, i64>(1)? != 0,
+                            row.get::<_, i64>(2)? != 0,
+                        ))
                     })
                     .optional()
                     .storage()?;
                 let group_was_new = stored_row.is_none();
-                let old_group_system_eligible = stored_row.as_ref().map(|(_, eligible)| *eligible);
-                let stored_welcome = stored_row.map(|(welcome, _)| welcome);
+                let old_unread_visibility = stored_row
+                    .as_ref()
+                    .map(|(_, eligible, blocked)| (*eligible, *blocked));
+                let stored_welcome = stored_row.map(|(welcome, _, _)| welcome);
                 let stored_member_count =
                     group.member_count.and_then(|count| i64::try_from(count).ok());
                 let nostr_routing_last_epoch =
@@ -1409,17 +1421,19 @@ impl SqliteAppStorage {
                 .storage()?;
 
                 // Invalidate the resolved head's unread readiness whenever a
-                // group is new or its `kind = 1210` group-system eligibility
-                // (re-evaluated with the shared SQL predicate) flipped, so
-                // neither delta unread reuse nor `chat_list_projection_complete_tx`
-                // can retain stale unread membership across any writer (mdk#4517).
-                let new_group_system_eligible = conn
+                // group is new, its `kind = 1210` group-system eligibility
+                // flipped, or its `blocked_pending_invites` visibility changed
+                // (for example, `pending_confirmation` or `welcomer_account_id_hex`
+                // updated by `block_invite_updated`), so neither delta unread
+                // reuse nor `chat_list_projection_complete_tx` can retain stale
+                // unread membership across any writer (mdk#4517, mdk#4624).
+                let new_unread_visibility = conn
                     .query_row_cached(&stored_row_sql, params![group_id_hex], |row| {
-                        Ok(row.get::<_, i64>(1)? != 0)
+                        Ok((row.get::<_, i64>(1)? != 0, row.get::<_, i64>(2)? != 0))
                     })
                     .optional()
                     .storage()?;
-                if old_group_system_eligible != new_group_system_eligible {
+                if old_unread_visibility != new_unread_visibility {
                     let head_hex = crate::app::reinit_lineage::resolve_reinit_head_hex_tx(
                         &conn,
                         group_id_hex,

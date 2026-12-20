@@ -3127,3 +3127,213 @@ async fn open_and_group_state_reads_bypass_held_rw_and_record_ro_wait_telemetry(
     drop(group_sub);
     runtime.shutdown_and_close().await.unwrap();
 }
+
+// Only the capped NotReady retry timers use the paused clock; fixture setup uses real time.
+#[tokio::test(flavor = "current_thread")]
+async fn open_conversation_window_retries_past_two_seconds_until_readable_before_deadline() {
+    let f = Fixture::new(2).await;
+    f.app
+        .initialize_chat_read_state("alice", &f.group_hex())
+        .unwrap();
+    // Keep `chat_list_unread_ready_groups` cleared for the first 12 refresh
+    // attempts (~2.2 s virtual time, past 2 seconds) and allow attempt 13 to
+    // keep the ready marker. Under the native 30-second deadline, opening must
+    // succeed instead of giving up early.
+    let path = f.app.account_storage_path("alice");
+    let keys = f.app.account_home().load_signing_keys("alice").unwrap();
+    let key = f
+        .app
+        .sqlcipher_key("alice", &keys, &path, crate::SqlcipherDatabaseKind::Session)
+        .unwrap();
+    storage_sqlite::expect_uncounted_writes_for_test(&path);
+    let fault_conn = rusqlite::Connection::open(&path).unwrap();
+    storage_sqlite::open_hardened_sqlcipher(
+        &fault_conn,
+        &key,
+        storage_sqlite::SqlCipherHardening::cipher_only(),
+    )
+    .unwrap();
+    fault_conn
+        .execute_batch(
+            "CREATE TABLE open_retry_audit (n INTEGER NOT NULL);
+             DELETE FROM chat_list_unread_ready_groups;
+             CREATE TRIGGER delay_ready_for_test
+             AFTER INSERT ON chat_list_unread_ready_groups
+             BEGIN
+                 INSERT INTO open_retry_audit(n) VALUES (1);
+                 DELETE FROM chat_list_unread_ready_groups
+                 WHERE group_id_hex = NEW.group_id_hex
+                   AND (SELECT COUNT(*) FROM open_retry_audit) <= 12;
+             END;",
+        )
+        .unwrap();
+
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let opened = timeout(
+        Duration::from_secs(30),
+        f.runtime.open_conversation_window(
+            "alice",
+            &f.group,
+            ConversationOpenQuery {
+                target: ConversationOpenTarget::Automatic,
+                limit: 20,
+            },
+        ),
+    )
+    .await
+    .expect("opening must recover before the 30-second deadline")
+    .expect("opening must succeed once projection becomes readable after >2 s");
+    let elapsed = start.elapsed();
+    tokio::time::resume();
+
+    assert!(
+        elapsed >= Duration::from_millis(2_215) && elapsed < Duration::from_secs(5),
+        "opening should recover after ~2.215 s of capped backoff, got {elapsed:?}"
+    );
+    let attempts: i64 = fault_conn
+        .query_row("SELECT COUNT(*) FROM open_retry_audit", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        attempts, 13,
+        "expected 12 NotReady retries plus 1 succeeding attempt"
+    );
+    assert_eq!(opened.snapshot.page.page().messages.len(), 2);
+    drop(opened);
+    drop(fault_conn);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_local_repairs_dirty_unread_and_captures_atomically_in_one_transaction() {
+    let f = Fixture::new(3).await;
+    f.app
+        .initialize_chat_read_state("alice", &f.group_hex())
+        .unwrap();
+    f.add(4);
+    // Warm up cleanly first to measure the clean RO connection-wait baseline
+    // for a single `Reader::read_local` call.
+    f.store
+        .app_storage()
+        .refresh_chat_list_row(
+            &f.account,
+            &f.group_hex(),
+            &MarmotApp::chat_list_mention_classifier(&f.account),
+        )
+        .unwrap();
+    let epoch = f
+        .store
+        .app_storage()
+        .chat_presentation_version()
+        .unwrap()
+        .store_epoch;
+    let position = ConversationWindowQuery {
+        opening: ConversationOpenQuery {
+            target: ConversationOpenTarget::Automatic,
+            limit: 20,
+        },
+        before_anchor: None,
+    };
+    let (_ready, worker) = watch::channel(None);
+    let mut reader = Reader {
+        telemetry: f.runtime.shared.observer.performance().clone(),
+        authority_ready: None,
+        send_ready: None,
+        send_capture: Arc::new(SendCapture::new(
+            f.group.clone(),
+            epoch.clone(),
+            position.clone(),
+        )),
+        app: f.app.clone(),
+        label: "alice".to_owned(),
+        account_id: f.account.clone(),
+        group: f.group.clone(),
+        store_epoch: epoch,
+        worker,
+    };
+    let ro_waits = Arc::new(AtomicUsize::new(0));
+    let rw_waits = Arc::new(AtomicUsize::new(0));
+    let transactions = Arc::new(AtomicUsize::new(0));
+    {
+        let ro = ro_waits.clone();
+        let rw = rw_waits.clone();
+        let tx = transactions.clone();
+        f.store
+            .set_timing_observer(Some(Arc::new(
+                move |operation, _duration, _success| match operation {
+                    storage_sqlite::SqliteTimingOperation::ReadOnlyConnectionWait => {
+                        ro.fetch_add(1, Ordering::SeqCst);
+                    }
+                    storage_sqlite::SqliteTimingOperation::ConnectionWait => {
+                        rw.fetch_add(1, Ordering::SeqCst);
+                    }
+                    storage_sqlite::SqliteTimingOperation::Transaction => {
+                        tx.fetch_add(1, Ordering::SeqCst);
+                    }
+                    storage_sqlite::SqliteTimingOperation::WriteBegin => {}
+                },
+            )));
+    }
+    let rev = |sequence: u64| ConversationWindowRevision {
+        generation: "gen".to_owned(),
+        sequence,
+    };
+
+    let ro_before_clean = ro_waits.load(Ordering::SeqCst);
+    let rw_before_clean = rw_waits.load(Ordering::SeqCst);
+    let tx_before_clean = transactions.load(Ordering::SeqCst);
+    let clean_snap = reader.read_local(&position, rev(0)).await.unwrap();
+    let ro_clean = ro_waits.load(Ordering::SeqCst) - ro_before_clean;
+    let rw_clean = rw_waits.load(Ordering::SeqCst) - rw_before_clean;
+    let tx_clean = transactions.load(Ordering::SeqCst) - tx_before_clean;
+    assert!(ro_clean > 0, "clean read_local must observe RO waits");
+    assert_eq!(rw_clean, 0, "clean read_local must not acquire RW lock");
+    assert_eq!(
+        tx_clean, 0,
+        "clean read_local must not open a write transaction"
+    );
+    assert_eq!(clean_snap.read_state.unread_count, 1);
+
+    // Dirty the unread projection with a new message: raw read-only snapshot
+    // returns ReadStateNotReady.
+    f.add(5);
+    assert!(matches!(
+        f.store
+            .app_storage()
+            .conversation_account_snapshot(&f.group_hex(), position.clone()),
+        Err(ConversationOpenError::ReadStateNotReady)
+    ));
+
+    // Atomic refresh-plus-capture executes the initial RO probe (same RO wait
+    // count as clean read_local) and then refreshes AND captures inside ONE RW
+    // transaction — never issuing a second post-refresh RO snapshot read where
+    // a concurrent ingest could interleave and re-dirty.
+    let ro_before_dirty = ro_waits.load(Ordering::SeqCst);
+    let rw_before_dirty = rw_waits.load(Ordering::SeqCst);
+    let tx_before_dirty = transactions.load(Ordering::SeqCst);
+    let dirty_snap = reader.read_local(&position, rev(1)).await.unwrap();
+    let ro_dirty = ro_waits.load(Ordering::SeqCst) - ro_before_dirty;
+    let rw_dirty = rw_waits.load(Ordering::SeqCst) - rw_before_dirty;
+    let tx_dirty = transactions.load(Ordering::SeqCst) - tx_before_dirty;
+    assert_eq!(
+        ro_dirty, ro_clean,
+        "atomic refresh-plus-capture must not perform an extra post-refresh RO snapshot read (clean={ro_clean}, dirty={ro_dirty})"
+    );
+    assert_eq!(
+        tx_dirty, 1,
+        "dirty read_local must refresh and capture in exactly one RW transaction (rw_waits={rw_dirty})"
+    );
+    assert!(rw_dirty >= 1, "dirty repair must acquire the RW connection");
+    assert_eq!(dirty_snap.read_state.unread_count, 2);
+    assert_eq!(
+        dirty_snap.read_state.first_unread_message_id_hex.as_deref(),
+        Some(id(4).as_str())
+    );
+    assert_eq!(
+        dirty_snap.anchor,
+        ConversationOpenAnchorOutcome::FirstUnread { index: 3 }
+    );
+    f.close().await;
+}
