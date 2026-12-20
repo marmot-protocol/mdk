@@ -128,8 +128,17 @@ def _layout_errors(name, fields, layout, body, arg):
     optional_boxes = set(re.findall(rf"\bboxed_opt\({arg}\.({_IDENT})\b", compact))
     # C integer fields alone cannot distinguish enum discriminants and flags from plain scalars.
     flags = set(re.findall(rf"\bu8::from\({arg}\.({_IDENT}),?\)", compact))
+    has_flags = set(re.findall(rf"\bu8::from\({arg}\.({_IDENT})\.is_some\(\),?\)", compact))
     discriminants = {field: enum for enum, field in re.findall(
         rf"\bMarmot(\w+)::from\({arg}\.({_IDENT}),?\)asu32\b", compact
+    )}
+    opt_discriminants = {field: enum for field, enum in re.findall(
+        rf"\b{arg}\.({_IDENT})\.map\(\|v\|(?:\w+::)*Marmot(\w+)::from\(v\)asu32\)\.unwrap_or\(0\)",
+        compact,
+    )}
+    vec_discriminants = {field: enum for field, enum in re.findall(
+        rf"\b{arg}\.({_IDENT})\.into_iter\(\)\.map\(\|v\|(?:\w+::)*Marmot(\w+)::from\(v\)asu32\)\.collect\(\)",
+        compact,
     )}
     members = set(fields)
     for field, source in fields.items():
@@ -142,6 +151,23 @@ def _layout_errors(name, fields, layout, body, arg):
             if optional or ty != enum:
                 yield f"{name}.{field}: stale {enum} discriminant conversion"
             expected = "u32"
+        elif field in opt_discriminants:
+            enum = opt_discriminants[field] + "Ffi"
+            if not optional or ty != enum:
+                yield f"{name}.{field}: stale optional {enum} discriminant conversion"
+            members.add(f"has_{field}")
+            expected_flag = "u8" if field in has_flags else "bool"
+            if layout.get(f"has_{field}") != expected_flag:
+                yield f"{name}.{field}: expected {expected_flag} presence flag"
+            expected = "u32"
+        elif field in vec_discriminants:
+            enum = vec_discriminants[field] + "Ffi"
+            if optional or ty != f"Vec<{enum}>":
+                yield f"{name}.{field}: stale {enum} vector discriminant conversion"
+            members.add(f"{field}_len")
+            if layout.get(f"{field}_len") != "usize":
+                yield f"{name}.{field}: expected usize length"
+            expected = "*mutu32"
         elif field in flags:
             if optional or ty != "bool":
                 yield f"{name}.{field}: stale boolean flag conversion"
@@ -176,8 +202,9 @@ def _layout_errors(name, fields, layout, body, arg):
                 expected = "*mut" + expected
             elif optional and not expected.startswith("*"):
                 members.add(f"has_{field}")
-                if layout.get(f"has_{field}") != "bool":
-                    yield f"{name}.{field}: expected bool presence flag"
+                expected_flag = "u8" if field in has_flags else "bool"
+                if layout.get(f"has_{field}") != expected_flag:
+                    yield f"{name}.{field}: expected {expected_flag} presence flag"
         actual = layout.get(field, "")
         if actual != expected:
             yield f"{name}.{field}: expected {expected}, found {actual or 'no member'}"

@@ -3899,6 +3899,7 @@ fn app_error_kind(error: &AppError) -> std::borrow::Cow<'_, str> {
         AppError::RuntimeStopping => "runtime_stopping",
         AppError::RelayCheckRunning => "relay_check_running",
         AppError::RelayWarningNotDismissible => "relay_warning_not_dismissible",
+        AppError::StaleRelayRepairProposal => "stale_relay_repair_proposal",
         AppError::TransportClosed => "transport_closed",
         AppError::Publish(_) => "publish",
         AppError::Storage(_) | AppError::Sqlite(_) | AppError::SqlcipherKeyDerivation(_) => {
@@ -4012,7 +4013,8 @@ fn app_error(error: AppError) -> SubjectError {
         | AppError::MessageDraftRevisionConflict
         | AppError::AttachmentModeRequired
         | AppError::AttachmentAccountSignedOut
-        | AppError::RelayWarningNotDismissible => SubjectFailureCategory::ExpectedRefusal,
+        | AppError::RelayWarningNotDismissible
+        | AppError::StaleRelayRepairProposal => SubjectFailureCategory::ExpectedRefusal,
         AppError::RuntimeBusy
         | AppError::AccountSessionBusy
         | AppError::AccountWorkerBusy

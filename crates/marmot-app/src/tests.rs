@@ -11669,11 +11669,10 @@ fn zero_timestamp_relay_list_event_populates_legacy_empty_state() {
 #[test]
 fn nip65_setter_round_trip_preserves_existing_roles() {
     let current = AccountRelayListState {
-        kind: KIND_NIP65_RELAY_LIST,
-        created_at: 0,
         relays: vec!["wss://both.example".into(), "wss://write.example".into()],
         read_relays: vec!["wss://both.example".into(), "wss://read.example".into()],
         write_relays: vec!["wss://both.example".into(), "wss://write.example".into()],
+        ..AccountRelayListState::empty_for_kind(KIND_NIP65_RELAY_LIST)
     };
     let requested = vec![
         TransportEndpoint("wss://both.example".into()),

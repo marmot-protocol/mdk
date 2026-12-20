@@ -214,6 +214,7 @@ fn every_runtime_error_variant_maps_to_a_distinct_status() {
         MarmotKitError::IncompatibleKeyPackage,
         MarmotKitError::RelayCheckRunning,
         MarmotKitError::RelayWarningNotDismissible,
+        MarmotKitError::StaleRelayRepairProposal,
         MarmotKitError::RatchetTreeBlobUploadFailed,
         MarmotKitError::MemberNotInGroup {
             group_id_hex: "aa".into(),
@@ -452,6 +453,14 @@ fn every_runtime_error_variant_maps_to_a_distinct_status() {
     assert_eq!(
         take_last_error().as_deref(),
         Some("critical relay warnings cannot be dismissed")
+    );
+    assert_eq!(
+        status_from_error(&MarmotKitError::StaleRelayRepairProposal) as i32,
+        142
+    );
+    assert_eq!(
+        take_last_error().as_deref(),
+        Some("relay repair proposal is stale; refresh and confirm again")
     );
     assert_eq!(
         status_from_error(&MarmotKitError::GroupRecoverySourceMismatch {

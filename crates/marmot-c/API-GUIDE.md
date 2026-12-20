@@ -4045,6 +4045,38 @@ Clear all dismissed (snoozed) relay warnings for `account_ref`, then write the u
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotclear_dismissed_relay_warnings)
 
+### `marmot_propose_relay_repair`
+
+Compute a consent-gated relay-list repair proposal for `account_ref` under `scope` (`uint32_t` matching
+`MarmotRelayRepairScope`; out-of-range values return `MARMOT_STATUS_INVALID_ARGUMENT`) and write the owned
+`MarmotRelayRepairProposal` to `*out`. Runs locally without dialing, signing, or publishing. Enum fields and `roles`
+elements are `uint32_t` discriminants and boolean/presence flags are `uint8_t` so the same struct can be passed back
+safely to `marmot_apply_relay_repair`. Free the result with `marmot_relay_repair_proposal_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotpropose_relay_repair)
+
+### `marmot_relay_repair_proposal_free`
+
+Deep-free a `MarmotRelayRepairProposal` returned by `marmot_propose_relay_repair`, including its strings, tag-change
+arrays, summary entry arrays, and role arrays. NULL is a no-op.
+
+### `marmot_apply_relay_repair`
+
+Revalidate the borrowed `*proposal` locally for `account_ref`, returning `MARMOT_STATUS_STALE_RELAY_REPAIR_PROPOSAL`
+without signing or publishing if the account's held lists, dial policy, or relay health no longer match the proposal
+(and `MARMOT_STATUS_INVALID_ARGUMENT` if any pointer or enum discriminant is invalid). When valid and `Applicable`,
+signs and publishes the proposed kind `10050` and/or kind `10002` list(s), updates local cache for acknowledged lists,
+refreshes routing, emits `MARMOT_EVENT_RELAY_HEALTH_CHANGED`, and writes an owned `MarmotRelayRepairApplyOutcome` to
+`*out`. Blocks the calling thread off the UI thread; keep `proposal` alive for the call. Free the result with
+`marmot_relay_repair_apply_outcome_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotapply_relay_repair)
+
+### `marmot_relay_repair_apply_outcome_free`
+
+Deep-free a `MarmotRelayRepairApplyOutcome` returned by `marmot_apply_relay_repair`, including its optional event IDs,
+privacy-safe error kinds, and embedded `MarmotAccountRelayHealth`. NULL is a no-op.
+
 ## Relay liveness
 
 ### `marmot_account_relay_liveness`

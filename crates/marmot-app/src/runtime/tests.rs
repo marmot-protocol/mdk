@@ -1179,25 +1179,17 @@ fn profile_relay_status(
             .map(|relay| (*relay).to_owned())
             .collect(),
         nip65: crate::AccountRelayListState {
-            kind: crate::KIND_NIP65_RELAY_LIST,
-            created_at: 0,
             relays: publish_relays
                 .iter()
                 .map(|relay| (*relay).to_owned())
                 .collect(),
-            read_relays: Vec::new(),
             write_relays: publish_relays
                 .iter()
                 .map(|relay| (*relay).to_owned())
                 .collect(),
+            ..crate::AccountRelayListState::empty_for_kind(crate::KIND_NIP65_RELAY_LIST)
         },
-        inbox: crate::AccountRelayListState {
-            kind: crate::KIND_MARMOT_INBOX_RELAY_LIST,
-            created_at: 0,
-            relays: Vec::new(),
-            read_relays: Vec::new(),
-            write_relays: Vec::new(),
-        },
+        inbox: crate::AccountRelayListState::empty_for_kind(crate::KIND_MARMOT_INBOX_RELAY_LIST),
     };
     status.refresh();
     status

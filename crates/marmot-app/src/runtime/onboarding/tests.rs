@@ -12598,11 +12598,8 @@ async fn auto_inbox_does_not_overwrite_legacy_cached_inbox_routes() {
     // Seed a legacy directory inbox cache entry with created_at == 0 and populated routes.
     let mut legacy = crate::AccountRelayListStatus::empty();
     legacy.inbox = crate::AccountRelayListState {
-        kind: crate::KIND_MARMOT_INBOX_RELAY_LIST,
-        created_at: 0,
         relays: vec!["wss://legacy-inbox.example".into()],
-        read_relays: Vec::new(),
-        write_relays: Vec::new(),
+        ..crate::AccountRelayListState::empty_for_kind(crate::KIND_MARMOT_INBOX_RELAY_LIST)
     };
     legacy.refresh();
     runtime

@@ -38,6 +38,14 @@ use storage_sqlite::{
 };
 use transport_nostr::{DirectoryEventQuery, DirectoryRelayEventRecord as RelayEventRecord};
 
+/// Maximum number of raw tags retained in cached [`AccountRelayListState`]
+/// for lossless post-onboarding relay-list repair.
+pub const MAX_CACHED_RELAY_LIST_RAW_TAGS: usize = 256;
+/// Maximum total UTF-8 byte length across all retained raw tag fields.
+pub const MAX_CACHED_RELAY_LIST_RAW_TAG_BYTES: usize = 32 * 1024;
+/// Maximum UTF-8 byte length retained for cached relay-list event `content`.
+pub const MAX_CACHED_RELAY_LIST_CONTENT_BYTES: usize = 16 * 1024;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccountRelayListStatus {
     pub complete: bool,
@@ -55,20 +63,8 @@ impl AccountRelayListStatus {
             missing: Vec::new(),
             default_relays: Vec::new(),
             bootstrap_relays: Vec::new(),
-            nip65: AccountRelayListState {
-                kind: KIND_NIP65_RELAY_LIST,
-                created_at: 0,
-                relays: Vec::new(),
-                read_relays: Vec::new(),
-                write_relays: Vec::new(),
-            },
-            inbox: AccountRelayListState {
-                kind: KIND_MARMOT_INBOX_RELAY_LIST,
-                created_at: 0,
-                relays: Vec::new(),
-                read_relays: Vec::new(),
-                write_relays: Vec::new(),
-            },
+            nip65: AccountRelayListState::empty_for_kind(KIND_NIP65_RELAY_LIST),
+            inbox: AccountRelayListState::empty_for_kind(KIND_MARMOT_INBOX_RELAY_LIST),
         };
         status.refresh();
         status
@@ -139,6 +135,65 @@ pub struct AccountRelayListState {
     /// `relays` field. Empty for non-NIP-65 lists and for legacy cache records.
     #[serde(default)]
     pub write_relays: Vec<String>,
+    /// Event id of the replaceable event that produced this cached state, when
+    /// known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+    /// Bounded raw Nostr tag vector from the cached event in exact order,
+    /// enabling lossless post-onboarding repair that preserves unknown tags and
+    /// original URL/marker spellings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_tags: Option<Vec<Vec<String>>>,
+    /// Bounded raw event `content` from the cached event when non-empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// `true` when the cached event exceeded safe raw-tag or content retention
+    /// bounds so automatic repair must fall back to manual review rather than
+    /// risk dropping unknown tags or content.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub raw_event_truncated: bool,
+}
+
+impl AccountRelayListState {
+    pub fn empty_for_kind(kind: u64) -> Self {
+        Self {
+            kind,
+            created_at: 0,
+            relays: Vec::new(),
+            read_relays: Vec::new(),
+            write_relays: Vec::new(),
+            event_id: None,
+            raw_tags: None,
+            content: None,
+            raw_event_truncated: false,
+        }
+    }
+
+    /// Attach bounded event metadata (`event_id`, `raw_tags`, `content`, and
+    /// truncation guard) from `event` without changing parsed relay lists.
+    pub fn with_event_metadata(mut self, event: &NostrTransportEvent) -> Self {
+        let trimmed_id = event.id.trim();
+        self.event_id = (!trimmed_id.is_empty()).then(|| trimmed_id.to_owned());
+        let tag_bytes: usize = event
+            .tags
+            .iter()
+            .flat_map(|tag| tag.iter())
+            .map(String::len)
+            .sum();
+        let tags_fit = event.tags.len() <= MAX_CACHED_RELAY_LIST_RAW_TAGS
+            && tag_bytes <= MAX_CACHED_RELAY_LIST_RAW_TAG_BYTES;
+        let content_fits = event.content.len() <= MAX_CACHED_RELAY_LIST_CONTENT_BYTES;
+        if tags_fit && content_fits {
+            self.raw_tags = Some(event.tags.clone());
+            self.content = (!event.content.is_empty()).then(|| event.content.clone());
+            self.raw_event_truncated = false;
+        } else {
+            self.raw_tags = None;
+            self.content = None;
+            self.raw_event_truncated = true;
+        }
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,13 +273,20 @@ pub fn relay_list_state_from_event(event: &NostrTransportEvent) -> Option<Accoun
                 .into_iter()
                 .map(|endpoint| endpoint.0)
                 .collect::<Vec<_>>();
-            Some(AccountRelayListState {
-                kind: KIND_NIP65_RELAY_LIST,
-                created_at: event.created_at,
-                relays: write_relays.clone(),
-                read_relays,
-                write_relays,
-            })
+            Some(
+                AccountRelayListState {
+                    kind: KIND_NIP65_RELAY_LIST,
+                    created_at: event.created_at,
+                    relays: write_relays.clone(),
+                    read_relays,
+                    write_relays,
+                    event_id: None,
+                    raw_tags: None,
+                    content: None,
+                    raw_event_truncated: false,
+                }
+                .with_event_metadata(event),
+            )
         }
         KIND_MARMOT_INBOX_RELAY_LIST => {
             let mut relays = Vec::new();
@@ -235,13 +297,20 @@ pub fn relay_list_state_from_event(event: &NostrTransportEvent) -> Option<Accoun
                     push_unique_strings(&mut relays, [value.clone()]);
                 }
             }
-            Some(AccountRelayListState {
-                kind: KIND_MARMOT_INBOX_RELAY_LIST,
-                created_at: event.created_at,
-                relays,
-                read_relays: Vec::new(),
-                write_relays: Vec::new(),
-            })
+            Some(
+                AccountRelayListState {
+                    kind: KIND_MARMOT_INBOX_RELAY_LIST,
+                    created_at: event.created_at,
+                    relays,
+                    read_relays: Vec::new(),
+                    write_relays: Vec::new(),
+                    event_id: None,
+                    raw_tags: None,
+                    content: None,
+                    raw_event_truncated: false,
+                }
+                .with_event_metadata(event),
+            )
         }
         _ => None,
     }

@@ -415,6 +415,58 @@ class RecordParity(unittest.TestCase):
         self.assertEqual(self.errors(rust, c), "")
         self.assertIn("PageFfi.count", self.errors(rust, c.replace("count: page.count", "count: 0")))
 
+    def test_borrowed_dual_record_u8_presence_and_u32_enum_fields(self):
+        rust = """
+            #[derive(uniffi::Record)]
+            pub struct ProposalFfi {
+                pub scope: ScopeFfi,
+                pub created_at: Option<u64>,
+                pub reason: Option<ReasonFfi>,
+                pub roles: Vec<RoleFfi>,
+            }
+        """
+        c = """
+            #[repr(C)]
+            pub struct MarmotProposal {
+                pub scope: u32,
+                pub has_created_at: u8,
+                pub created_at: u64,
+                pub has_reason: u8,
+                pub reason: u32,
+                pub roles: *mut u32,
+                pub roles_len: usize,
+            }
+            impl From<ProposalFfi> for MarmotProposal {
+                fn from(value: ProposalFfi) -> Self {
+                    let (ptr_roles, len_roles) = owned_vec(
+                        value.roles.into_iter().map(|v| MarmotRole::from(v) as u32).collect()
+                    );
+                    Self {
+                        scope: MarmotScope::from(value.scope) as u32,
+                        has_created_at: u8::from(value.created_at.is_some()),
+                        created_at: value.created_at.unwrap_or_default(),
+                        has_reason: u8::from(value.reason.is_some()),
+                        reason: value.reason.map(|v| MarmotReason::from(v) as u32).unwrap_or(0),
+                        roles: ptr_roles,
+                        roles_len: len_roles,
+                    }
+                }
+            }
+        """
+        self.assertEqual(self.errors(rust, c), "")
+        self.assertIn(
+            "ProposalFfi.created_at",
+            self.errors(rust, c.replace("pub has_created_at: u8", "pub has_created_at: bool")),
+        )
+        self.assertIn(
+            "ProposalFfi.reason",
+            self.errors(rust, c.replace("pub has_reason: u8", "pub has_reason: bool")),
+        )
+        self.assertIn(
+            "ProposalFfi.roles",
+            self.errors(rust, c.replace("pub roles: *mut u32", "pub roles: *mut MarmotRole")),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

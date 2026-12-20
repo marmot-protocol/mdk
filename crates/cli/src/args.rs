@@ -1421,6 +1421,18 @@ pub(crate) enum ProfileCommand {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RelayRepairScopeArg {
+    /// Inspect and repair both kind 10050 (inbox) and kind 10002 (NIP-65) relay lists.
+    #[default]
+    All,
+    /// Inspect and repair only the kind 10050 inbox relay list.
+    Inbox,
+    /// Inspect and repair only the kind 10002 NIP-65 relay list.
+    Nip65,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Subcommand)]
 pub(crate) enum RelaysCommand {
     #[command(about = "List account relay URLs")]
@@ -1462,6 +1474,23 @@ pub(crate) enum RelaysCommand {
         )]
         #[serde(default)]
         check: bool,
+    },
+    #[command(about = "Preview or apply consent-gated relay-list repairs")]
+    Repair {
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = RelayRepairScopeArg::All,
+            help = "Repair scope: all, inbox, or nip65"
+        )]
+        #[serde(default)]
+        scope: RelayRepairScopeArg,
+        #[arg(
+            long,
+            help = "Sign and publish the proposed repair instead of previewing only"
+        )]
+        #[serde(default)]
+        apply: bool,
     },
 }
 

@@ -478,6 +478,10 @@ pub use relay_health::{
     RelayHealthRow, RelayHealthState, RelayListPresence, RelayRepairAction, RelayRole,
     RelayWarningKind, RelayWarningSeverity,
 };
+pub use relay_repair::{
+    RelayRepairApplyOutcome, RelayRepairEntry, RelayRepairMode, RelayRepairProposal,
+    RelayRepairReason, RelayRepairScope, RelayRepairTagChange, RelayRepairTagDisposition,
+};
 pub use storage_sqlite::{
     BackupHistorySource, ChatConversationKind, ChatListAttachmentKind, ChatListAvatar,
     ChatListMessageDeliveryState, ChatListMessagePreview, ChatListQuery, ChatListRow,
@@ -1204,7 +1208,7 @@ impl AccountRelayListBootstrap {
 
     fn published_nip65(
         &self,
-        created_at: u64,
+        event: &NostrTransportEvent,
         directional: Option<&NostrNip65RelaySet>,
     ) -> AccountRelayListState {
         let (reads, writes) = match directional {
@@ -1214,21 +1218,23 @@ impl AccountRelayListBootstrap {
         let write_relays = endpoint_strings(writes);
         AccountRelayListState {
             kind: KIND_NIP65_RELAY_LIST,
-            created_at,
+            created_at: event.created_at,
             relays: write_relays.clone(),
             read_relays: endpoint_strings(reads),
             write_relays,
+            ..AccountRelayListState::empty_for_kind(KIND_NIP65_RELAY_LIST)
         }
+        .with_event_metadata(event)
     }
 
-    fn published_inbox(&self, created_at: u64) -> AccountRelayListState {
+    fn published_inbox(&self, event: &NostrTransportEvent) -> AccountRelayListState {
         AccountRelayListState {
             kind: KIND_MARMOT_INBOX_RELAY_LIST,
-            created_at,
+            created_at: event.created_at,
             relays: endpoint_strings(self.inbox_declaration()),
-            read_relays: Vec::new(),
-            write_relays: Vec::new(),
+            ..AccountRelayListState::empty_for_kind(KIND_MARMOT_INBOX_RELAY_LIST)
         }
+        .with_event_metadata(event)
     }
 }
 
@@ -3435,8 +3441,8 @@ impl MarmotApp {
             missing: Vec::new(),
             default_relays: Vec::new(),
             bootstrap_relays: endpoint_strings(&endpoints),
-            nip65: bootstrap.published_nip65(requests[0].event.created_at, None),
-            inbox: bootstrap.published_inbox(requests[1].event.created_at),
+            nip65: bootstrap.published_nip65(&requests[0].event, None),
+            inbox: bootstrap.published_inbox(&requests[1].event),
         };
         status.refresh();
         self.directory()
@@ -3929,13 +3935,12 @@ impl MarmotApp {
             .directory()
             .account_relay_list_status_for_account_id(&account_id_hex)?;
         for (list_kind, request) in list_kinds.iter().zip(&requests) {
-            let created_at = request.event.created_at;
             match list_kind {
                 NostrAccountRelayListKind::Nip65 => {
-                    status.nip65 = bootstrap.published_nip65(created_at, nip65_relay_set);
+                    status.nip65 = bootstrap.published_nip65(&request.event, nip65_relay_set);
                 }
                 NostrAccountRelayListKind::Inbox => {
-                    status.inbox = bootstrap.published_inbox(created_at);
+                    status.inbox = bootstrap.published_inbox(&request.event);
                 }
             }
         }
@@ -4119,6 +4124,35 @@ impl MarmotApp {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let key = (pubkey.to_owned(), kind);
         self.read_replaceable_identity_floor_locked(&latest, account_ref, &key)
+    }
+
+    /// Reserve a monotonic `created_at` and sign a replaceable identity event
+    /// without adopting it into `relay_list_replication` until publication
+    /// succeeds, preserving typed external-signer errors (`ExternalSignerRejected`,
+    /// etc.) instead of collapsing them to a generic publish error.
+    pub(crate) async fn sign_replaceable_identity_event_unadopted(
+        &self,
+        account_ref: &str,
+        signer: Arc<dyn transport_nostr_peeler::MarmotNostrSigner>,
+        event: &NostrTransportEvent,
+    ) -> Result<NostrTransportEvent, AppError> {
+        let created_at = match self.reserve_replaceable_identity_created_at_within(
+            account_ref,
+            event,
+            u64::MAX,
+        )? {
+            Ok(created_at) | Err(created_at) => created_at,
+        };
+        let unsigned = NostrTransportEvent::new_unsigned_at(
+            event.pubkey.clone(),
+            event.kind,
+            event.tags.clone(),
+            event.content.clone(),
+            created_at,
+        );
+        transport_nostr_adapter::sign_transport_event_for_publish(signer, &unsigned)
+            .await
+            .map_err(AppError::from)
     }
 
     /// Sign a replaceable identity record (kind 0, kind 3, relay lists) with a

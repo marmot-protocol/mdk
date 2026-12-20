@@ -1,10 +1,16 @@
 use crate::CEnum;
+use crate::commands::records::{
+    MarmotRelayRepairMode, MarmotRelayRepairReason, MarmotRelayRepairScope,
+    MarmotRelayRepairTagDisposition,
+};
 use crate::memory::boxed;
 use crate::types::relay::*;
 use marmot_uniffi::conversions::{
     AccountRelayHealthFfi, AccountRelayWarningFfi, RelayHealthFaultFfi, RelayHealthRowFfi,
-    RelayHealthStateFfi, RelayListPresenceFfi, RelayRepairActionFfi, RelayRoleFfi, RelayStatusFfi,
-    RelayWarningKindFfi, RelayWarningSeverityFfi,
+    RelayHealthStateFfi, RelayListPresenceFfi, RelayRepairActionFfi, RelayRepairApplyOutcomeFfi,
+    RelayRepairEntryFfi, RelayRepairModeFfi, RelayRepairProposalFfi, RelayRepairReasonFfi,
+    RelayRepairScopeFfi, RelayRepairTagChangeFfi, RelayRepairTagDispositionFfi, RelayRoleFfi,
+    RelayStatusFfi, RelayWarningKindFfi, RelayWarningSeverityFfi,
 };
 
 #[test]
@@ -243,6 +249,165 @@ fn relay_health_mirrors_every_field_and_frees_deeply() {
         MarmotRelayRepairAction::from_c(5),
         Err(crate::MarmotStatus::InvalidArgument)
     );
+    #[cfg(feature = "alloc-audit")]
+    assert_eq!(crate::memory::audit::live_allocations(), before);
+}
+
+#[test]
+fn relay_repair_proposal_and_outcome_round_trip_and_validate_inputs() {
+    #[cfg(feature = "alloc-audit")]
+    let _guard = crate::memory::audit::test_lock();
+    #[cfg(feature = "alloc-audit")]
+    let before = crate::memory::audit::live_allocations();
+
+    let proposal_ffi = RelayRepairProposalFfi {
+        scope: RelayRepairScopeFfi::All,
+        mode: RelayRepairModeFfi::Applicable,
+        proposal_id: "digest-hex-1".into(),
+        base_inbox_event_id: Some("ev-inbox-1".into()),
+        base_nip65_event_id: None,
+        base_inbox_created_at: Some(1_700_000_010),
+        base_nip65_created_at: None,
+        inbox_changes: vec![
+            RelayRepairTagChangeFfi {
+                disposition: RelayRepairTagDispositionFfi::Removed,
+                url: Some("wss://retired.example".into()),
+                raw_fields: vec!["relay".into(), "wss://retired.example".into()],
+                roles: vec![RelayRoleFfi::Inbox],
+                reason: Some(RelayRepairReasonFfi::Retired),
+            },
+            RelayRepairTagChangeFfi {
+                disposition: RelayRepairTagDispositionFfi::Retained,
+                url: None,
+                raw_fields: vec!["client".into(), "whitenoise".into()],
+                roles: Vec::new(),
+                reason: None,
+            },
+        ],
+        nip65_changes: Vec::new(),
+        adding: vec![RelayRepairEntryFfi {
+            url: "wss://default.example".into(),
+            roles: vec![RelayRoleFfi::Inbox],
+            reason: Some(RelayRepairReasonFfi::RestoresMinimumRedundancy),
+        }],
+        removing: vec![RelayRepairEntryFfi {
+            url: "wss://retired.example".into(),
+            roles: vec![RelayRoleFfi::Inbox],
+            reason: Some(RelayRepairReasonFfi::Retired),
+        }],
+        retaining: vec![RelayRepairEntryFfi {
+            url: "wss://good.example".into(),
+            roles: vec![RelayRoleFfi::Inbox, RelayRoleFfi::Write, RelayRoleFfi::Read],
+            reason: None,
+        }],
+    };
+
+    let mut c_proposal = MarmotRelayRepairProposal::from(proposal_ffi.clone());
+    let round_tripped = unsafe { c_proposal.to_ffi() }.expect("valid C proposal must round-trip");
+    assert_eq!(round_tripped, proposal_ffi);
+
+    // Out-of-range enum discriminants must be rejected without UB.
+    let saved_scope = c_proposal.scope;
+    c_proposal.scope = 99;
+    assert_eq!(
+        unsafe { c_proposal.to_ffi() },
+        Err(crate::MarmotStatus::InvalidArgument)
+    );
+    c_proposal.scope = saved_scope;
+
+    let saved_mode = c_proposal.mode;
+    c_proposal.mode = 99;
+    assert_eq!(
+        unsafe { c_proposal.to_ffi() },
+        Err(crate::MarmotStatus::InvalidArgument)
+    );
+    c_proposal.mode = saved_mode;
+
+    unsafe {
+        let first_change = &mut *c_proposal.inbox_changes;
+        let saved_reason = first_change.reason;
+        first_change.reason = 99;
+        assert_eq!(
+            c_proposal.to_ffi(),
+            Err(crate::MarmotStatus::InvalidArgument)
+        );
+        first_change.reason = saved_reason;
+
+        let first_entry = &mut *c_proposal.adding;
+        let saved_role = *first_entry.roles;
+        *first_entry.roles = 99;
+        assert_eq!(
+            c_proposal.to_ffi(),
+            Err(crate::MarmotStatus::InvalidArgument)
+        );
+        *first_entry.roles = saved_role;
+
+        marmot_relay_repair_proposal_free(boxed(c_proposal));
+        marmot_relay_repair_proposal_free(std::ptr::null_mut());
+    }
+
+    let outcome_ffi = RelayRepairApplyOutcomeFfi {
+        inbox_published: true,
+        nip65_published: false,
+        inbox_event_id: Some("ev-new-inbox".into()),
+        nip65_event_id: None,
+        inbox_error: None,
+        nip65_error: Some("publish".into()),
+        health: AccountRelayHealthFfi {
+            inbox_list: RelayListPresenceFfi::Published,
+            rows: Vec::new(),
+            warnings: Vec::new(),
+            highest_severity: None,
+            falls_back_to_defaults: false,
+            active_highest_severity: None,
+        },
+    };
+    let c_outcome = MarmotRelayRepairApplyOutcome::from(outcome_ffi);
+    assert!(c_outcome.inbox_published);
+    assert!(!c_outcome.nip65_published);
+    assert!(!c_outcome.inbox_event_id.is_null());
+    assert!(c_outcome.nip65_event_id.is_null());
+    assert!(c_outcome.inbox_error.is_null());
+    assert!(!c_outcome.nip65_error.is_null());
+    unsafe {
+        marmot_relay_repair_apply_outcome_free(boxed(c_outcome));
+        marmot_relay_repair_apply_outcome_free(std::ptr::null_mut());
+    }
+
+    // Verify all new C enum discriminant bounds.
+    assert_eq!(
+        MarmotRelayRepairScope::from_c(2),
+        Ok(MarmotRelayRepairScope::Nip65Only)
+    );
+    assert_eq!(
+        MarmotRelayRepairScope::from_c(3),
+        Err(crate::MarmotStatus::InvalidArgument)
+    );
+    assert_eq!(
+        MarmotRelayRepairMode::from_c(2),
+        Ok(MarmotRelayRepairMode::ManualReview)
+    );
+    assert_eq!(
+        MarmotRelayRepairMode::from_c(3),
+        Err(crate::MarmotStatus::InvalidArgument)
+    );
+    assert_eq!(
+        MarmotRelayRepairTagDisposition::from_c(2),
+        Ok(MarmotRelayRepairTagDisposition::Added)
+    );
+    assert_eq!(
+        MarmotRelayRepairTagDisposition::from_c(3),
+        Err(crate::MarmotStatus::InvalidArgument)
+    );
+    assert_eq!(
+        MarmotRelayRepairReason::from_c(9),
+        Ok(MarmotRelayRepairReason::RestoresMinimumRedundancy)
+    );
+    assert_eq!(
+        MarmotRelayRepairReason::from_c(10),
+        Err(crate::MarmotStatus::InvalidArgument)
+    );
+
     #[cfg(feature = "alloc-audit")]
     assert_eq!(crate::memory::audit::live_allocations(), before);
 }

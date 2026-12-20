@@ -1921,3 +1921,133 @@ async fn relay_warning_dismissal_exports_survive_cancellation_and_emit_event() {
         .await
         .expect("shutdown and close marmot kit");
 }
+
+#[tokio::test]
+async fn relay_repair_propose_revalidates_and_applies_via_uniffi() {
+    use cgka_traits::TransportEndpoint;
+    use marmot_app::{AccountRelayListStatus, AccountSetupRequest, MarmotApp, MarmotAppConfig};
+    use marmot_uniffi::conversions::{
+        RelayRepairModeFfi, RelayRepairReasonFfi, RelayRepairScopeFfi,
+    };
+    use marmot_uniffi::{MarmotOptions, RelayPolicyFfi};
+    use nostr_sdk::local_relay::MockRelay;
+
+    install_mock_keyring();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let relay_a = MockRelay::run().await.expect("start mock relay a");
+    let relay_b = MockRelay::run().await.expect("start mock relay b");
+    let relay_a_url = relay_a.url().await.to_string();
+    let relay_b_url = relay_b.url().await.to_string();
+    let retired = format!(
+        "wss://{}",
+        marmot_app::retired_relay_hosts()
+            .first()
+            .expect("retired relay host")
+    );
+
+    let account_id_hex = {
+        let config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+        let account_home =
+            AccountHome::open_with_keychain(dir.path(), config.deployment.keychain_service.clone())
+                .expect("open keychain account home");
+        let app = MarmotApp::try_with_relays_and_account_home_and_config(
+            dir.path(),
+            vec![relay_a_url.clone(), relay_b_url.clone()],
+            account_home,
+            config,
+        )
+        .expect("open MarmotApp");
+        let runtime = app.runtime();
+        let account = runtime
+            .create_identity(AccountSetupRequest {
+                default_relays: vec![
+                    TransportEndpoint(relay_a_url.clone()),
+                    TransportEndpoint(relay_b_url.clone()),
+                ],
+                bootstrap_relays: vec![
+                    TransportEndpoint(relay_a_url.clone()),
+                    TransportEndpoint(relay_b_url.clone()),
+                ],
+                publish_missing_relay_lists: false,
+                publish_initial_key_package: false,
+                ..Default::default()
+            })
+            .await
+            .expect("create identity");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let mut lists = AccountRelayListStatus::empty();
+        lists.inbox.created_at = now + 10;
+        lists.inbox.event_id = Some("seeded-uniffi-inbox-event".into());
+        lists.inbox.relays = vec![relay_a_url.clone(), relay_b_url.clone(), retired.clone()];
+        lists.inbox.raw_tags = Some(vec![
+            vec!["relay".into(), relay_a_url.clone()],
+            vec!["relay".into(), relay_b_url.clone()],
+            vec!["relay".into(), retired.clone()],
+            vec!["client".into(), "uniffi-test".into()],
+        ]);
+        lists.inbox.content = Some("keep-uniffi-inbox-content".into());
+        lists.bootstrap_relays = vec![relay_a_url.clone(), relay_b_url.clone()];
+        lists.refresh();
+        app.directory()
+            .remember_directory_relay_lists(&account.account.account_id_hex, &lists)
+            .expect("seed cached inbox list");
+        runtime
+            .shutdown_and_close()
+            .await
+            .expect("shutdown setup runtime");
+        account.account.account_id_hex
+    };
+
+    let kit = Marmot::new_with_configuration(
+        dir.path().to_string_lossy().into_owned(),
+        vec![relay_a_url.clone(), relay_b_url.clone()],
+        MarmotOptions {
+            relay_policy: Some(RelayPolicyFfi::AllowLoopback),
+            ..MarmotOptions::for_deployment(marmot_uniffi::marmot_deployment_white_noise())
+        },
+    )
+    .expect("open marmot kit");
+
+    let proposal = kit
+        .propose_relay_repair(account_id_hex.clone(), RelayRepairScopeFfi::InboxOnly)
+        .await
+        .expect("propose relay repair");
+    assert_eq!(proposal.mode, RelayRepairModeFfi::Applicable);
+    assert_eq!(proposal.removing.len(), 1);
+    assert_eq!(proposal.removing[0].url, retired);
+    assert_eq!(
+        proposal.removing[0].reason,
+        Some(RelayRepairReasonFfi::Retired)
+    );
+
+    // Tampering with the proposal triggers StaleRelayRepairProposal without publishing.
+    let mut stale = proposal.clone();
+    stale.proposal_id = "tampered".into();
+    let err = kit
+        .apply_relay_repair(account_id_hex.clone(), stale)
+        .await
+        .expect_err("tampered proposal must fail as stale");
+    assert!(matches!(err, MarmotKitError::StaleRelayRepairProposal));
+
+    let outcome = kit
+        .apply_relay_repair(account_id_hex.clone(), proposal)
+        .await
+        .expect("apply relay repair");
+    assert!(outcome.inbox_published);
+    assert!(!outcome.nip65_published);
+    assert!(outcome.inbox_event_id.is_some());
+    assert!(outcome.inbox_error.is_none());
+
+    let after = kit
+        .propose_relay_repair(account_id_hex.clone(), RelayRepairScopeFfi::InboxOnly)
+        .await
+        .expect("re-propose after apply");
+    assert_eq!(after.mode, RelayRepairModeFfi::NoChanges);
+
+    kit.shutdown_and_close()
+        .await
+        .expect("shutdown and close marmot kit");
+}

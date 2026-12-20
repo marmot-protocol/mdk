@@ -9,16 +9,18 @@ use marmot_account::AccountHome;
 use marmot_app::{
     AccountRelayHealth, AccountRelayListState, AccountRelayListStatus, AccountRelayWarning,
     AppError, MarmotApp, MarmotAppRuntime, RelayHealthFault, RelayHealthRow, RelayHealthState,
-    RelayListPresence, RelayLivenessStatus, RelayRepairAction, RelayRole, RelayWarningKind,
+    RelayListPresence, RelayLivenessStatus, RelayRepairAction, RelayRepairApplyOutcome,
+    RelayRepairEntry, RelayRepairMode, RelayRepairProposal, RelayRepairReason, RelayRepairScope,
+    RelayRepairTagChange, RelayRepairTagDisposition, RelayRole, RelayWarningKind,
     RelayWarningSeverity,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use crate::{
-    CommandOutput, RelaysCommand, WnError, ensure_signing_capable, ensure_signing_ready,
-    npub_for_account_id, relay_endpoints, relay_lists_json, replaceable_list_inconclusive,
-    resolve_account, terminal_safe_text, validate_relay_url,
+    CommandOutput, RelayRepairScopeArg, RelaysCommand, WnError, ensure_signing_capable,
+    ensure_signing_ready, npub_for_account_id, relay_endpoints, relay_lists_json,
+    replaceable_list_inconclusive, resolve_account, terminal_safe_text, validate_relay_url,
 };
 
 #[derive(Default)]
@@ -106,6 +108,33 @@ pub(crate) async fn relays_command_with_runtime(
                 runtime.account_relay_health(&account.label).await?
             };
             return relay_health_output(&account, health);
+        }
+        RelaysCommand::Repair { scope, apply } => {
+            let repair_scope = relay_repair_scope_from_arg(scope);
+            if !apply {
+                let proposal = runtime
+                    .propose_relay_repair(&account.label, repair_scope)
+                    .await?;
+                return relay_repair_output(&account, proposal, None);
+            }
+            ensure_signing_ready(runtime, &account).await?;
+            let _edit = match edits {
+                Some(edits) => Some(edits.lock(&account.account_id_hex).await),
+                None => None,
+            };
+            let proposal = runtime
+                .propose_relay_repair(&account.label, repair_scope)
+                .await?;
+            let outcome = if proposal.mode == RelayRepairMode::Applicable {
+                Some(
+                    runtime
+                        .apply_relay_repair(&account.label, proposal.clone())
+                        .await?,
+                )
+            } else {
+                None
+            };
+            return relay_repair_output(&account, proposal, outcome);
         }
         RelaysCommand::Add { url, relay_type } => (url, relay_type, true),
         RelaysCommand::Remove { url, relay_type } => (url, relay_type, false),
@@ -549,6 +578,254 @@ fn relay_repair_action_str(action: RelayRepairAction) -> &'static str {
     }
 }
 
+fn relay_repair_scope_from_arg(scope: RelayRepairScopeArg) -> RelayRepairScope {
+    match scope {
+        RelayRepairScopeArg::All => RelayRepairScope::All,
+        RelayRepairScopeArg::Inbox => RelayRepairScope::InboxOnly,
+        RelayRepairScopeArg::Nip65 => RelayRepairScope::Nip65Only,
+    }
+}
+
+fn relay_repair_scope_str(scope: RelayRepairScope) -> &'static str {
+    match scope {
+        RelayRepairScope::All => "all",
+        RelayRepairScope::InboxOnly => "inbox_only",
+        RelayRepairScope::Nip65Only => "nip65_only",
+    }
+}
+
+fn relay_repair_mode_str(mode: RelayRepairMode) -> &'static str {
+    match mode {
+        RelayRepairMode::Applicable => "applicable",
+        RelayRepairMode::NoChanges => "no_changes",
+        RelayRepairMode::ManualReview => "manual_review",
+    }
+}
+
+fn relay_repair_disposition_str(disposition: RelayRepairTagDisposition) -> &'static str {
+    match disposition {
+        RelayRepairTagDisposition::Retained => "retained",
+        RelayRepairTagDisposition::Added => "added",
+        RelayRepairTagDisposition::Removed => "removed",
+    }
+}
+
+fn relay_repair_reason_str(reason: RelayRepairReason) -> &'static str {
+    match reason {
+        RelayRepairReason::Retired => "retired",
+        RelayRepairReason::Invalid => "invalid",
+        RelayRepairReason::Unsafe => "unsafe",
+        RelayRepairReason::Failing => "failing",
+        RelayRepairReason::PersistentlyUnreachable => "persistently_unreachable",
+        RelayRepairReason::EventLimitTooSmall => "event_limit_too_small",
+        RelayRepairReason::RestrictsSenders => "restricts_senders",
+        RelayRepairReason::RequiresHighPow => "requires_high_pow",
+        RelayRepairReason::ExcessCount => "excess_count",
+        RelayRepairReason::RestoresMinimumRedundancy => "restores_minimum_redundancy",
+    }
+}
+
+fn relay_repair_output(
+    account: &marmot_account::AccountSummary,
+    proposal: RelayRepairProposal,
+    outcome: Option<RelayRepairApplyOutcome>,
+) -> Result<CommandOutput, WnError> {
+    let plain = relay_repair_plain(&proposal, outcome.as_ref());
+    let json = relay_repair_json(account, &proposal, outcome.as_ref())?;
+    Ok(CommandOutput { plain, json })
+}
+
+fn relay_repair_json(
+    account: &marmot_account::AccountSummary,
+    proposal: &RelayRepairProposal,
+    outcome: Option<&RelayRepairApplyOutcome>,
+) -> Result<Value, WnError> {
+    let outcome_json = match outcome {
+        Some(outcome) => Some(json!({
+            "inbox_published": outcome.inbox_published,
+            "nip65_published": outcome.nip65_published,
+            "inbox_event_id": outcome.inbox_event_id,
+            "nip65_event_id": outcome.nip65_event_id,
+            "inbox_error": outcome.inbox_error,
+            "nip65_error": outcome.nip65_error,
+            "health": relay_health_json(account, &outcome.health)?,
+        })),
+        None => None,
+    };
+    Ok(json!({
+        "account_id": account.account_id_hex,
+        "npub": npub_for_account_id(&account.account_id_hex)?,
+        "applied": outcome.is_some(),
+        "proposal": relay_repair_proposal_json(proposal),
+        "outcome": outcome_json,
+    }))
+}
+
+fn relay_repair_proposal_json(proposal: &RelayRepairProposal) -> Value {
+    json!({
+        "proposal_id": proposal.proposal_id,
+        "scope": relay_repair_scope_str(proposal.scope),
+        "mode": relay_repair_mode_str(proposal.mode),
+        "base_inbox_event_id": proposal.base_inbox_event_id,
+        "base_nip65_event_id": proposal.base_nip65_event_id,
+        "base_inbox_created_at": proposal.base_inbox_created_at,
+        "base_nip65_created_at": proposal.base_nip65_created_at,
+        "inbox_changes": proposal
+            .inbox_changes
+            .iter()
+            .map(relay_repair_tag_change_json)
+            .collect::<Vec<_>>(),
+        "nip65_changes": proposal
+            .nip65_changes
+            .iter()
+            .map(relay_repair_tag_change_json)
+            .collect::<Vec<_>>(),
+        "adding": proposal
+            .adding
+            .iter()
+            .map(relay_repair_entry_json)
+            .collect::<Vec<_>>(),
+        "removing": proposal
+            .removing
+            .iter()
+            .map(relay_repair_entry_json)
+            .collect::<Vec<_>>(),
+        "retaining": proposal
+            .retaining
+            .iter()
+            .map(relay_repair_entry_json)
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn relay_repair_tag_change_json(change: &RelayRepairTagChange) -> Value {
+    json!({
+        "disposition": relay_repair_disposition_str(change.disposition),
+        "raw_fields": change.raw_fields,
+        "url": change.url,
+        "roles": change
+            .roles
+            .iter()
+            .copied()
+            .map(relay_role_str)
+            .collect::<Vec<_>>(),
+        "reason": change.reason.map(relay_repair_reason_str),
+    })
+}
+
+fn relay_repair_entry_json(entry: &RelayRepairEntry) -> Value {
+    json!({
+        "url": entry.url,
+        "roles": entry
+            .roles
+            .iter()
+            .copied()
+            .map(relay_role_str)
+            .collect::<Vec<_>>(),
+        "reason": entry.reason.map(relay_repair_reason_str),
+    })
+}
+
+fn relay_repair_plain(
+    proposal: &RelayRepairProposal,
+    outcome: Option<&RelayRepairApplyOutcome>,
+) -> String {
+    let status_note = match (proposal.mode, outcome.is_some()) {
+        (RelayRepairMode::Applicable, true) => "applied",
+        (RelayRepairMode::Applicable, false) => "preview; pass --apply to sign and publish",
+        (RelayRepairMode::NoChanges, _) => "no changes needed",
+        (RelayRepairMode::ManualReview, _) => "manual review required; not applied",
+    };
+    let mut lines = vec![format!(
+        "relay repair: scope={} mode={} ({status_note})",
+        relay_repair_scope_str(proposal.scope),
+        relay_repair_mode_str(proposal.mode),
+    )];
+    if !proposal.adding.is_empty() {
+        lines.push("adding:".to_owned());
+        for entry in &proposal.adding {
+            lines.push(relay_repair_entry_plain('+', entry));
+        }
+    }
+    if !proposal.removing.is_empty() {
+        lines.push("removing:".to_owned());
+        for entry in &proposal.removing {
+            lines.push(relay_repair_entry_plain('-', entry));
+        }
+    }
+    if !proposal.retaining.is_empty() {
+        lines.push("retaining:".to_owned());
+        for entry in &proposal.retaining {
+            lines.push(relay_repair_entry_plain('=', entry));
+        }
+    }
+    if !proposal.inbox_changes.is_empty() {
+        lines.push("inbox changes (kind 10050):".to_owned());
+        for change in &proposal.inbox_changes {
+            lines.push(relay_repair_tag_change_plain(change));
+        }
+    }
+    if !proposal.nip65_changes.is_empty() {
+        lines.push("nip65 changes (kind 10002):".to_owned());
+        for change in &proposal.nip65_changes {
+            lines.push(relay_repair_tag_change_plain(change));
+        }
+    }
+    if let Some(outcome) = outcome {
+        let mut publish_parts = Vec::new();
+        publish_parts.push(format!("inbox_published={}", outcome.inbox_published));
+        publish_parts.push(format!("nip65_published={}", outcome.nip65_published));
+        if let Some(err) = outcome.inbox_error.as_deref() {
+            publish_parts.push(format!("inbox_error={}", terminal_safe_text(err)));
+        }
+        if let Some(err) = outcome.nip65_error.as_deref() {
+            publish_parts.push(format!("nip65_error={}", terminal_safe_text(err)));
+        }
+        lines.push(format!("publish: {}", publish_parts.join(" ")));
+        lines.push(relay_health_plain(&outcome.health));
+    }
+    lines.join("\n")
+}
+
+fn relay_repair_entry_plain(symbol: char, entry: &RelayRepairEntry) -> String {
+    let roles = entry
+        .roles
+        .iter()
+        .copied()
+        .map(relay_role_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    match entry.reason {
+        Some(reason) => format!(
+            "  {symbol} {} [{roles}] ({})",
+            terminal_safe_text(&entry.url),
+            relay_repair_reason_str(reason),
+        ),
+        None => format!("  {symbol} {} [{roles}]", terminal_safe_text(&entry.url)),
+    }
+}
+
+fn relay_repair_tag_change_plain(change: &RelayRepairTagChange) -> String {
+    let symbol = match change.disposition {
+        RelayRepairTagDisposition::Retained => '=',
+        RelayRepairTagDisposition::Added => '+',
+        RelayRepairTagDisposition::Removed => '-',
+    };
+    let rendered_tag = change
+        .raw_fields
+        .iter()
+        .map(|part| format!("{:?}", terminal_safe_text(part)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match change.reason {
+        Some(reason) => format!(
+            "  {symbol} [{rendered_tag}] ({})",
+            relay_repair_reason_str(reason)
+        ),
+        None => format!("  {symbol} [{rendered_tag}]"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,11 +833,10 @@ mod tests {
     #[test]
     fn nip65_update_preserves_unmodified_directional_relays() {
         let state = AccountRelayListState {
-            kind: 10_002,
-            created_at: 0,
             relays: vec!["wss://both.example".into(), "wss://write.example".into()],
             read_relays: vec!["wss://both.example".into(), "wss://read.example".into()],
             write_relays: vec!["wss://both.example".into(), "wss://write.example".into()],
+            ..AccountRelayListState::empty_for_kind(10_002)
         };
 
         let (mut read_relays, mut write_relays) = nip65_relay_roles(state);
@@ -900,5 +1176,113 @@ mod tests {
                 cli.command
             );
         }
+    }
+
+    #[test]
+    fn relay_and_relays_repair_cli_args_parse() {
+        use clap::Parser;
+
+        for (argv, expected_scope, expected_apply, expected_json) in [
+            (
+                vec!["wn", "relays", "repair"],
+                RelayRepairScopeArg::All,
+                false,
+                false,
+            ),
+            (
+                vec!["wn", "relay", "repair", "--scope", "inbox"],
+                RelayRepairScopeArg::Inbox,
+                false,
+                false,
+            ),
+            (
+                vec![
+                    "wn", "--json", "relays", "repair", "--scope", "nip65", "--apply",
+                ],
+                RelayRepairScopeArg::Nip65,
+                true,
+                true,
+            ),
+        ] {
+            let cli = crate::Cli::try_parse_from(&argv).expect("relay repair args should parse");
+            assert_eq!(cli.json, expected_json, "{argv:?}");
+            assert!(
+                matches!(
+                    cli.command,
+                    crate::Command::Relays {
+                        command: RelaysCommand::Repair { scope, apply }
+                    } if scope == expected_scope && apply == expected_apply
+                ),
+                "{argv:?} -> {:?}",
+                cli.command
+            );
+        }
+    }
+
+    #[test]
+    fn relay_repair_output_renders_json_and_sanitizes_hostile_text() {
+        let keys = nostr::prelude::Keys::generate();
+        let account = marmot_account::AccountSummary {
+            label: "alice".to_owned(),
+            account_id_hex: keys.public_key().to_hex(),
+            local_signing: true,
+            external_signing: false,
+            signed_out: false,
+            unlinked: false,
+        };
+        let hostile_url = "wss://evil.example\u{1b}]8;;https://bad.example\u{7}".to_owned();
+        let proposal = RelayRepairProposal {
+            proposal_id: "prop-123".into(),
+            scope: RelayRepairScope::All,
+            mode: RelayRepairMode::Applicable,
+            base_inbox_event_id: Some("ev-in".into()),
+            base_nip65_event_id: None,
+            base_inbox_created_at: Some(1_000),
+            base_nip65_created_at: None,
+            inbox_changes: vec![
+                RelayRepairTagChange {
+                    disposition: RelayRepairTagDisposition::Removed,
+                    raw_fields: vec!["relay".into(), hostile_url.clone()],
+                    url: Some(hostile_url.clone()),
+                    roles: vec![RelayRole::Inbox],
+                    reason: Some(RelayRepairReason::Retired),
+                },
+                RelayRepairTagChange {
+                    disposition: RelayRepairTagDisposition::Added,
+                    raw_fields: vec!["relay".into(), "wss://good.example".into()],
+                    url: Some("wss://good.example".into()),
+                    roles: vec![RelayRole::Inbox],
+                    reason: Some(RelayRepairReason::RestoresMinimumRedundancy),
+                },
+            ],
+            nip65_changes: Vec::new(),
+            adding: vec![RelayRepairEntry {
+                url: "wss://good.example".into(),
+                roles: vec![RelayRole::Inbox],
+                reason: Some(RelayRepairReason::RestoresMinimumRedundancy),
+            }],
+            removing: vec![RelayRepairEntry {
+                url: hostile_url.clone(),
+                roles: vec![RelayRole::Inbox],
+                reason: Some(RelayRepairReason::Retired),
+            }],
+            retaining: Vec::new(),
+        };
+
+        let output = relay_repair_output(&account, proposal, None).expect("repair output");
+        assert!(!output.plain.contains('\u{1b}'));
+        assert!(!output.plain.contains('\u{7}'));
+        assert!(
+            output
+                .plain
+                .contains("mode=applicable (preview; pass --apply")
+        );
+        assert!(output.plain.contains("+ wss://good.example [inbox]"));
+        assert_eq!(output.json["applied"], false);
+        assert_eq!(output.json["outcome"], Value::Null);
+        assert_eq!(output.json["proposal"]["proposal_id"], "prop-123");
+        assert_eq!(output.json["proposal"]["scope"], "all");
+        assert_eq!(output.json["proposal"]["mode"], "applicable");
+        assert_eq!(output.json["proposal"]["removing"][0]["reason"], "retired");
     }
 }

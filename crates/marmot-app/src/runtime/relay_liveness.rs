@@ -220,6 +220,71 @@ impl MarmotAppRuntime {
         self.attach_relay_liveness(&account.label, after_base).await
     }
 
+    /// Compute a pure local, consent-gated repair proposal for `account_ref`
+    /// over cached kind `10050` / `10002` events, dial policy, persisted health
+    /// observations, and deployment defaults. Performs zero network I/O and
+    /// never signs or publishes events.
+    pub async fn propose_relay_repair(
+        &self,
+        account_ref: &str,
+        scope: crate::RelayRepairScope,
+    ) -> Result<crate::RelayRepairProposal, AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.accounts.resolve(account_ref)?;
+        let checks = self
+            .accounts
+            .relay_check_snapshot(&account.account_id_hex)
+            .await;
+        Ok(self
+            .accounts
+            .app
+            .plan_account_relay_repair(&account.label, scope, &checks)?
+            .proposal)
+    }
+
+    /// Revalidate, sign, publish, and commit a user-confirmed
+    /// [`crate::RelayRepairProposal`] for `account_ref`.
+    ///
+    /// Revalidates locally before signing: if cached relay lists, dial policy,
+    /// or persisted health changed since the proposal was computed, returns
+    /// [`AppError::StaleRelayRepairProposal`] without signing or publishing.
+    /// Confirms only list(s) acknowledged by at least one relay, updates the
+    /// local directory cache, refreshes routing, emits
+    /// [`super::MarmotAppEvent::RelayHealthChanged`], and returns per-list
+    /// publication outcomes alongside updated relay health.
+    pub async fn apply_relay_repair(
+        &self,
+        account_ref: &str,
+        proposal: crate::RelayRepairProposal,
+    ) -> Result<crate::RelayRepairApplyOutcome, AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.accounts.resolve(account_ref)?;
+        let checks = self
+            .accounts
+            .relay_check_snapshot(&account.account_id_hex)
+            .await;
+        let before = self
+            .accounts
+            .app
+            .account_relay_health(&account.label, &checks)?;
+        let (mut outcome, published) = self
+            .accounts
+            .app
+            .apply_account_relay_repair(&account.label, proposal, &checks)
+            .await?;
+        let changed = published || before.announced() != outcome.health.clone().announced();
+        self.notify_relay_health_after_dismissal_change(
+            &account.account_id_hex,
+            &account.label,
+            changed,
+        )
+        .await;
+        outcome.health = self
+            .attach_relay_liveness(&account.label, outcome.health)
+            .await?;
+        Ok(outcome)
+    }
+
     async fn attach_relay_liveness(
         &self,
         account_label: &str,
