@@ -6,8 +6,7 @@
 //! its own mark, and a device that can no longer catch up is offered the
 //! explicit reset (D112).
 
-use super::devices::{published_count, status_of};
-use super::heartbeats::{age_heartbeat, devices_storage, entry_of, heartbeat_sent, listed};
+use super::heartbeats::{age_heartbeat, entry_of, heartbeat_sent, listed};
 use super::*;
 use crate::DeviceLinkOp;
 use crate::client::device_inactivity::{
@@ -390,8 +389,7 @@ async fn a_device_stuck_behind_a_missed_commit_is_offered_the_reset() {
     super::heartbeats::age_heartbeat(&devices.phone);
     devices.phone.run_due_maintenance().await.unwrap();
     assert!(published_count(&devices.relay) > cursor);
-    deliver_new(&mut devices.laptop, &devices.relay, &mut cursor).await;
-    devices.laptop.sync().await.unwrap();
+    deliver_and_sync(&mut devices.laptop, &devices.relay, &mut cursor).await;
     assert_eq!(
         devices.laptop.runtime.group_record(&group).unwrap().epoch,
         epoch

@@ -13,29 +13,6 @@ use super::*;
 use cgka_traits::app_components::DeviceRenameId;
 use marmot_session::DeviceRosterEdit;
 
-pub(super) fn alice_id(app: &MarmotApp) -> String {
-    app.account_home().account("alice").unwrap().account_id_hex
-}
-
-pub(super) fn create_chat<'a>(
-    client: &'a mut AppClient,
-    name: &'a str,
-    members: &'a [&'a str],
-) -> impl std::future::Future<Output = GroupId> + 'a {
-    boxed(move || async move {
-        client
-            .create_group(name, members)
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members")
-    })
-}
-
-pub(super) fn status_of(reader: &AppClient, group: &GroupId, device: &AppClient) -> DeviceStatusV1 {
-    roster(reader, group).devices[&slot_of(device)].status
-}
-
 fn linked_clients() -> impl std::future::Future<
     Output = (
         [tempfile::TempDir; 2],
@@ -80,17 +57,7 @@ fn assert_rename_refused<'a>(
 }
 
 fn label_of(reader: &mut AppClient, slot: &str) -> String {
-    reader
-        .linked_devices()
-        .unwrap()
-        .into_iter()
-        .find(|device| device.slot_id_hex == slot)
-        .expect("a listed device")
-        .label
-}
-
-pub(super) fn published_count(relay: &ScriptedPushRelayClient) -> usize {
-    relay.published_events.lock().unwrap().len()
+    heartbeats::listed_slot(reader, slot).label
 }
 
 fn rename_id_of(reader: &mut AppClient, slot: &str) -> Option<DeviceRenameId> {
@@ -141,15 +108,13 @@ async fn any_device_renames_any_device() {
     let laptop_rename = rename_id_of(&mut phone, &laptop_slot);
     assert!(laptop_rename.is_some() && laptop_rename != laptop_founding);
     let mut phone_cursor = published_count(&relay);
-    deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
     assert_eq!(label_of(&mut laptop, &laptop_slot), "Laptop");
     assert_eq!(rename_id_of(&mut laptop, &laptop_slot), laptop_rename);
     assert_eq!(announced(&laptop, &group, &laptop), laptop_announced);
 
     rename(&mut laptop, &phone_slot, "Phone").await;
-    deliver_new(&mut phone, &relay, &mut phone_cursor).await;
-    phone.sync().await.unwrap();
+    deliver_and_sync(&mut phone, &relay, &mut phone_cursor).await;
     assert_eq!(label_of(&mut phone, &phone_slot), "Phone");
 
     let before = published_count(&relay);
@@ -173,8 +138,7 @@ async fn settings_patch_preserves_omitted_and_unrelated_fields() {
     let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let slot = own_slot(&laptop);
     let slot_bytes = <[u8; 32]>::try_from(hex::decode(&slot).unwrap()).unwrap();
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let mut cursors = relay_cursors(&relay);
     let before = phone.trusted_device_roster().unwrap().unwrap().1.devices[&slot_bytes].clone();
     phone
         .update_linked_device_settings(&slot, Some(false), Some(false), Some(true))
@@ -236,8 +200,7 @@ async fn a_later_edit_recovers_the_previous_lost_user_edit_first() {
         let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
         let slot = own_slot(&laptop);
         let slot_bytes = <[u8; 32]>::try_from(hex::decode(&slot).unwrap()).unwrap();
-        let start = published_count(&relay);
-        let mut cursors = (start, start);
+        let mut cursors = relay_cursors(&relay);
         if previous_is_rename {
             rename(&mut phone, &slot, "Laptop").await;
         } else {
@@ -277,8 +240,7 @@ async fn a_later_edit_recovers_the_previous_lost_user_edit_first() {
 async fn a_lost_edit_already_matching_the_roster_allows_the_next_edit() {
     let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let slot = own_slot(&laptop);
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let mut cursors = relay_cursors(&relay);
     rename(&mut phone, &slot, "Laptop").await;
     exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
     let earlier = rename_id_of(&mut phone, &slot);
@@ -454,8 +416,7 @@ pub(super) async fn exchange(
 async fn another_rename_of_the_same_device_stands() {
     let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let laptop_slot = own_slot(&laptop);
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let mut cursors = relay_cursors(&relay);
 
     rename(&mut phone, &laptop_slot, "Laptop").await;
     rename(&mut laptop, &laptop_slot, "Mine").await;
@@ -480,8 +441,7 @@ async fn another_rename_of_the_same_device_stands() {
 async fn a_winning_settings_edit_retires_a_lost_rename() {
     let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let slot = own_slot(&laptop);
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let mut cursors = relay_cursors(&relay);
     rename(&mut phone, &slot, "Laptop").await;
     laptop
         .update_linked_device_settings(&slot, None, None, Some(true))
@@ -541,8 +501,7 @@ async fn settle_renames(
 async fn a_rename_that_loses_a_fork_is_made_again() {
     let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let laptop_slot = own_slot(&laptop);
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let mut cursors = relay_cursors(&relay);
     let founding = rename_id_of(&mut phone, &laptop_slot);
 
     rename(&mut phone, &laptop_slot, "Laptop").await;
@@ -590,8 +549,7 @@ async fn a_rename_that_loses_a_fork_is_made_again() {
 async fn two_renames_that_lose_together_are_made_again() {
     let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let laptop_slot = own_slot(&laptop);
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let mut cursors = relay_cursors(&relay);
 
     for label in ["Work", "Laptop"] {
         rename(&mut phone, &laptop_slot, label).await;
@@ -620,8 +578,7 @@ async fn two_renames_that_lose_together_are_made_again() {
 async fn a_rename_with_a_label_the_loser_also_wrote_stands() {
     let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let laptop_slot = own_slot(&laptop);
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let mut cursors = relay_cursors(&relay);
 
     for label in ["Work", "Laptop"] {
         rename(&mut phone, &laptop_slot, label).await;
@@ -645,8 +602,7 @@ async fn a_rename_with_a_label_the_loser_also_wrote_stands() {
 async fn saving_the_same_label_again_keeps_its_rename() {
     let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let laptop_slot = own_slot(&laptop);
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let mut cursors = relay_cursors(&relay);
 
     rename(&mut phone, &laptop_slot, "Laptop").await;
     edit_own_entry(&mut laptop, &group, &["a", "b"]).await;
@@ -672,8 +628,7 @@ async fn saving_the_same_label_again_keeps_its_rename() {
 async fn saving_the_shown_label_after_a_lost_rename_keeps_it() {
     let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let laptop_slot = own_slot(&laptop);
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let mut cursors = relay_cursors(&relay);
 
     rename(&mut phone, &laptop_slot, "Laptop").await;
     edit_own_entry(&mut laptop, &group, &["a", "b"]).await;
@@ -700,8 +655,7 @@ async fn saving_the_shown_label_after_a_lost_rename_keeps_it() {
 async fn a_lost_rename_is_made_again_after_a_restart() {
     let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let laptop_slot = own_slot(&laptop);
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let mut cursors = relay_cursors(&relay);
 
     rename(&mut phone, &laptop_slot, "Laptop").await;
     phone
@@ -770,10 +724,8 @@ async fn the_runtime_renames_a_device_and_announces_it() {
     let laptop_slot = own_slot(&laptop);
     phone.dev_create_device_group(link).await.unwrap();
     drop(phone);
-    let account_id_hex = alice_id(&phone_app);
-    let runtime = MarmotAppRuntime::new(phone_app.clone());
-    let mut events = runtime.subscribe();
-    runtime.reconcile_accounts().await.unwrap();
+    let account_id_hex = account_id_hex(&phone_app);
+    let (runtime, mut events) = start_observed_runtime(&phone_app).await;
     next_linked_devices_changed(&mut events, &account_id_hex).await;
 
     runtime
@@ -811,21 +763,13 @@ async fn each_device_reports_its_own_client_and_platform() {
     let (_dirs, relay, mut phone, mut laptop, _group) = linked_clients().await;
     let phone_slot = own_slot(&phone);
     let mut laptop_cursor = published_count(&relay);
-    let device = |reader: &mut AppClient| {
-        reader
-            .linked_devices()
-            .unwrap()
-            .into_iter()
-            .find(|device| device.slot_id_hex == phone_slot)
-            .unwrap()
-    };
+    let device = |reader: &mut AppClient| heartbeats::listed_slot(reader, &phone_slot);
     assert_eq!(device(&mut laptop).platform, "");
 
     phone.app.inner_mut().config.key_package_client_name = Some(" whitenoise ".into());
     phone.app.inner_mut().config.device_platform = Some("iOS".into());
     phone.run_due_maintenance().await.unwrap();
-    deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
     let reported = device(&mut laptop);
     assert_eq!(
         (reported.client.as_str(), reported.platform.as_str()),
@@ -842,7 +786,6 @@ async fn each_device_reports_its_own_client_and_platform() {
 
     phone.app.inner_mut().config.device_platform = Some("x".repeat(65));
     phone.run_due_maintenance().await.unwrap();
-    deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
     assert_eq!(device(&mut laptop).platform, "");
 }

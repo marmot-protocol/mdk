@@ -8,7 +8,7 @@
 //! show the roster as it is, so a change lost for good shows, and the user
 //! makes it again. The words and the private half never reach storage.
 
-use super::devices::{edit_own_entry, exchange, published_count, refusal};
+use super::devices::{edit_own_entry, exchange, refusal};
 use super::*;
 use crate::{BackupSettings, RecoveryWords};
 use bip39::{Language, Mnemonic};
@@ -159,10 +159,7 @@ async fn a_lone_device_keeps_its_key_and_founds_its_device_group_with_it() {
     assert_eq!(kept(&phone), Some(public_key.clone()));
     settings(ON_WRITING, &mut phone);
 
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link).await.unwrap();
+    let group = found_device_group(&mut phone, &mut laptop, link).await;
     let founded = AccountEntryV1 {
         backup_writer: Some(slot_of(&phone)),
         recovery_public_key: Some(public_key),
@@ -240,18 +237,9 @@ async fn only_the_words_at_the_confirm_positions_confirm() {
 /// and new words from another device keep that writer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn words_confirmed_in_a_device_group_set_the_account_entry() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let (devices, group) = linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop) = devices.into_clients();
+    let mut cursors = relay_cursors(&relay);
     settings(OFF, &mut laptop);
 
     let first = confirm_new_words(&mut laptop).await;
@@ -291,18 +279,9 @@ async fn words_confirmed_in_a_device_group_set_the_account_entry() {
 /// makes the change again with new words, which keep the winner writing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn of_two_concurrent_turn_ons_one_stands_and_the_other_is_redone() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let (devices, group) = linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop) = devices.into_clients();
+    let mut cursors = relay_cursors(&relay);
 
     let phone_key = confirm_new_words(&mut phone).await;
     let laptop_key = confirm_new_words(&mut laptop).await;
@@ -348,13 +327,9 @@ async fn a_sibling_turning_off_a_founded_key_stands() {
         ..
     } = phone_and_laptop().await;
     confirm_new_words(&mut phone).await;
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link).await.unwrap();
+    let group = found_device_group(&mut phone, &mut laptop, link).await;
     let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut cursor).await;
     let mut cursors = (cursor, cursor);
     exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
     settings(ON, &mut laptop);
@@ -385,13 +360,9 @@ async fn an_unsettled_creation_is_settled_before_backups_change() {
         ..
     } = phone_and_laptop().await;
     let founded_key = confirm_new_words(&mut phone).await;
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link).await.unwrap();
+    let group = found_device_group(&mut phone, &mut laptop, link).await;
     let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut cursor).await;
     let mut cursors = (cursor, cursor);
     exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
     let as_if_trust_failed = |phone: &AppClient, key: &[u8]| {
@@ -450,13 +421,9 @@ async fn a_joining_device_leaves_the_groups_backups_as_they_are() {
     } = phone_and_laptop().await;
     let public_key = confirm_new_words(&mut laptop).await;
     assert_eq!(kept(&laptop), Some(public_key));
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link).await.unwrap();
+    let group = found_device_group(&mut phone, &mut laptop, link).await;
     let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut cursor).await;
     let mut cursors = (cursor, cursor);
     exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
 
@@ -478,18 +445,9 @@ async fn a_joining_device_leaves_the_groups_backups_as_they_are() {
 /// busy and the words stay for another try.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn confirmed_words_wait_for_a_retry_and_a_busy_group_refuses() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let (devices, group) = linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop) = devices.into_clients();
+    let mut cursors = relay_cursors(&relay);
 
     relay.fail_publishes_as_unavailable();
     let public_key = confirm_new_words(&mut phone).await;
@@ -588,8 +546,7 @@ async fn a_reissued_turn_on_is_awaited_and_a_later_turn_off_stands() {
         },
         group,
     ) = linked_devices().await;
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let mut cursors = relay_cursors(&relay);
 
     let public_key = confirm_new_words(&mut phone).await;
     edit_own_entry(&mut laptop, &group, &["macOS", "macOS 27"]).await;
@@ -668,8 +625,7 @@ async fn a_turn_on_whose_reissue_announcement_was_lost_is_still_in_flight() {
         },
         group,
     ) = linked_devices().await;
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let mut cursors = relay_cursors(&relay);
 
     let public_key = confirm_new_words(&mut phone).await;
     let turn_on = phone
@@ -787,18 +743,9 @@ async fn a_turn_on_whose_reissue_announcement_was_lost_is_still_in_flight() {
 /// and new words turn them on with the confirming device writing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn turning_backups_off_clears_the_entry_and_keeps_it_clear() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let (devices, group) = linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop) = devices.into_clients();
+    let mut cursors = relay_cursors(&relay);
 
     let laptop_key = confirm_new_words(&mut laptop).await;
     exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
@@ -923,13 +870,9 @@ async fn the_words_and_the_private_half_never_reach_storage() {
         .confirm_recovery_words(&answers(&kept_words))
         .await
         .unwrap();
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link).await.unwrap();
+    let group = found_device_group(&mut phone, &mut laptop, link).await;
     let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut cursor).await;
     let mut cursors = (cursor, cursor);
     exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
     let committed_words = phone.begin_recovery_words().unwrap();
