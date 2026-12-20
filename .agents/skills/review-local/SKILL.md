@@ -82,9 +82,9 @@ allow rules, so a launch does not stall on a prompt.
 
 | Script | Does |
 | --- | --- |
-| `prepare-round.sh <seat-a> [<seat-b>] --round n [--user-approved] [--context file] [--notes file] [--base ref]` | Fetches, finds the merge base, and gives each seat a checkout plus read-only copies of the diff, commit series, checklist, guidelines, context, notes, and prompt. Prints `REVIEW_DIR`, `OUT_DIR`, `BASE`, `HEAD_SHA`, `ROUND`. Refuses a round past 3 without `--user-approved` |
+| `prepare-round.sh <seat-a> [<seat-b>] --round n [--user-approved \| --arbiter-approved] [--arbiter] [--context file] [--notes file] [--base ref]` | Fetches, finds the merge base, and gives each seat a checkout plus read-only copies of the diff, commit series, checklist, guidelines, context, notes, and prompt. Prints `REVIEW_DIR`, `OUT_DIR`, `BASE`, `HEAD_SHA`, `ROUND`. Refuses a round past 3 without `--arbiter-approved` (round 4 only) or `--user-approved`. Pass `--arbiter` to prepare a Staff Arbiter escalation round (`launch-review.sh` elevates reasoning effort; `check-seat.sh` validates `ARBITER_VERDICT:` lines) |
 | `launch-review.sh <seat> <review-dir> <out-dir>` | Runs one seat with its restriction flags. Review → `<out-dir>/<seat>.md`, stamped with the seat and model; log → `<out-dir>/<seat>.log` |
-| `check-seat.sh <seat> <review-dir> <out-dir> <exit-code>` | Decides one seat: exit 0, a final `VERDICT:` line, and a checkout with no writes |
+| `check-seat.sh <seat> <review-dir> <out-dir> <exit-code>` | Decides one seat: exit 0, a final `VERDICT:` line (or `ARBITER_VERDICT:` in `--arbiter` rounds), and a checkout with no writes |
 | `cleanup-round.sh <review-dir>` | Removes the round's checkouts and inputs |
 
 ## Prepare a round
@@ -110,8 +110,9 @@ review, and each round after you answer findings adds one. A seat rerun after
 a failure, or a fallback replacing a seat, keeps the round's number. Once both
 seats have said merge on some head, the count is over: a later round (after a
 rebase that had to resolve a conflict, say) starts again at 1. A clean rebase
-needs no new round; see land-change step 3. The script refuses a round past 3 unless you
-pass `--user-approved` (see [When review does not
+needs no new round; see land-change step 3. The script refuses a round past 3
+unless you pass `--user-approved`, or `--arbiter-approved` for round 4 only
+after a Staff Arbiter `one-more-round` (see [When review does not
 converge](#when-review-does-not-converge)).
 
 Both seats follow [the code review checklist](review-checks.md), including
@@ -161,9 +162,9 @@ away: the seat, the reason, the log excerpt and any paths it wrote. Then
 check that seat's launch flags.
 
 If a seat fails, rerun it once in a freshly prepared round with the same
-`--round`, `--notes` and `--user-approved` (one that is out of usage goes to
-its fallback instead). If it fails again, stop and tell the user; one review
-is not enough.
+`--round`, `--notes`, and any `--user-approved`, `--arbiter-approved`, or
+`--arbiter` flag (one that is out of usage goes to its fallback instead). If it
+fails again, stop and tell the user; one review is not enough.
 
 When both seats are decided, clean up the round's checkouts and inputs, then keep
 `OUT_DIR` until you have answered the findings:
@@ -223,10 +224,54 @@ Signs of a flawed design or request:
 - A fix that works only by assuming something the system does not guarantee
   (timing, ordering, sizes, a trusted peer).
 
-**Stopping means ending your turn with a report.** If a seat is still
-running, wait for its verdict first, but do not start fixing anything. Then
-step back. Reread the original request and its issue, and the whole branch,
-not only the last round, and ask:
+### Staff Arbiter before human escalation
+
+Before interrupting the human on a non-converging review (when no `AGENTS.md`
+invariant would be weakened), invoke a **Staff Arbiter** through the same
+read-only scripts so every restriction and checkout-write tripwire is enforced.
+Pick 1–2 high-reasoning Arbiter seat(s) (`codex`, `claude`, or `antigravity`)
+distinct from the author (and, when a third seat is available, distinct from
+the prior reviewers). Put the grouped findings across all rounds and your
+responses in `--notes`, then run:
+
+```sh
+bash /abs/repo/.agents/skills/review-local/scripts/prepare-round.sh <arbiter-seat> [<arbiter-seat-2>] --round <n> --arbiter --context /abs/context.md --notes /abs/arbiter-notes.md
+bash /abs/repo/.agents/skills/review-local/scripts/launch-review.sh <arbiter-seat> /abs/review-dir /abs/out-dir
+bash /abs/repo/.agents/skills/review-local/scripts/check-seat.sh <arbiter-seat> /abs/review-dir /abs/out-dir <exit-code>
+bash /abs/repo/.agents/skills/review-local/scripts/cleanup-round.sh /abs/review-dir
+```
+
+`prepare-round.sh --arbiter` writes a read-only `.mode` marker (`arbiter`) and
+an Arbiter prompt; `launch-review.sh` elevates reasoning effort (`codex` high,
+`claude` max, `antigravity` high) while keeping all read-only tool and MCP
+restrictions; `check-seat.sh` verifies zero checkout writes and requires one of
+four exact final verdict lines (keep `<out-dir>/<seat>.md` as audit evidence):
+
+- `ARBITER_VERDICT: override-merge` — the remaining findings are non-blocking
+  nits or false positives and the committed head is safe to ship. Record
+  `Local-Review: <seat-a> + <seat-b> + arbiter(<arbiter-seat>) override-merge @ <reviewed-short-sha>`
+  (or `arbiter(<arbiter-a> + <arbiter-b>)` when two Arbiter seats agreed) and
+  proceed to open/merge.
+- `ARBITER_VERDICT: one-more-round` — a narrow, well-defined tail remains.
+  Apply the Arbiter's surgical instructions and run round 4 with
+  `--arbiter-approved` (`prepare-round.sh` caps `--arbiter-approved` strictly
+  at round 4 so the loop cannot spin). If round 4 still ends without two merge
+  verdicts, escalate to the human.
+- `ARBITER_VERDICT: redesign` — the current approach has a real design flaw;
+  the Arbiter states the root cause and architectural steer. Rework once on a
+  clean design; if the reworked branch still fails to converge, escalate to the
+  human.
+- `ARBITER_VERDICT: escalate-human` — a genuine product, spec, or trade-off
+  decision belongs to the user.
+
+**Anti-deadlock rule:** If two Arbiter seats run and disagree on the verdict,
+do **not** run another Arbiter round — treat disagreement as immediate
+`ARBITER_VERDICT: escalate-human` and emit the human report below.
+
+**Escalating to the human means ending your turn with a report.** If a seat is
+still running, wait for its verdict first, but do not start fixing anything.
+Then step back. Reread the original request and its issue, and the whole
+branch, not only the last round, and ask:
 
 - Does the change still solve the problem that was asked?
 - Was that problem stated correctly?
@@ -239,7 +284,8 @@ they decide with concrete context:
 
 - the request as you understood it, and anything in it that now looks wrong;
 - what you built and why;
-- the findings across all rounds, grouped by root cause rather than by round;
+- the findings across all rounds, grouped by root cause rather than by round,
+  plus the Staff Arbiter's assessment;
 - the flaw you think is behind them, with your evidence;
 - two or three ways forward (for example a different design, a narrower scope,
   accepting a stated limitation, or reworking the request), each with its

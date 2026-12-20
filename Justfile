@@ -1,7 +1,8 @@
 set shell := ["bash", "-cu"]
 
 diagnostics-features := "marmot-app/otlp-export,marmot-uniffi/otlp-export,marmot-c/otlp-export,wn-cli/otlp-export,marmot-app/product-analytics-export,marmot-uniffi/product-analytics-export,marmot-c/product-analytics-export,wn-cli/product-analytics-export,marmot-app/app-performance-telemetry,marmot-uniffi/app-performance-telemetry,marmot-c/app-performance-telemetry,wn-cli/app-performance-telemetry"
-test-features := "wn-cli/test-policy-overrides,cgka-engine/test-policy-overrides,cgka-engine/test-crash-hooks"
+# Fast mode tests a changed crate without `wn-cli`, so each crate gated on its own `test-policy-overrides` is listed explicitly.
+test-features := "wn-cli/test-policy-overrides,marmot-app/test-policy-overrides,marmot-app-tests/test-policy-overrides,marmot-session/test-policy-overrides,cgka-engine/test-policy-overrides,cgka-engine/test-crash-hooks"
 simulator-dedicated-filter := "not (binary(convergence_verification) & not test(/^route_assurance::/) & not test(/^semantic_reduction::/)) and not binary(process_orchestrator)"
 simulator-smoke-filter := simulator-dedicated-filter + " and not (binary(simulator) & (test(=canonical_scenarios::convergence_chaos_family_generates_specs_with_semantic_expectations) | test(=canonical_scenarios::convergence_chaos_family_seed_changes_scenarios) | test(=canonical_scenarios::convergence_e2e_delivery_family_runs_generated_variants) | test(=canonical_scenarios::bounded_convergence_pressure_family_settles_every_seeded_permutation)))"
 
@@ -128,9 +129,11 @@ checkout-hygiene-contract:
 flake-stress package filter count="40" *args="":
     cargo nextest run -p {{quote(package)}} -E {{quote(filter)}} --stress-count {{quote(count)}} --retries 0 --no-fail-fast --test-threads "${FLAKE_STRESS_THREADS:-num-cpus}" {{args}}
 
-# Test every crate changed since `base` and every crate depending on one, with the Canary's test features.
-dependents-nextest base="origin/master":
-    python3 scripts/dependents_nextest.py --base {{quote(base)}} --features {{test-features}}
+# Test directly changed crates and cargo-check reverse dependents (pass `--full` to
+# run nextest across all reverse dependents, or pass a base ref like `origin/canary`).
+[positional-arguments]
+dependents-nextest *args:
+    python3 scripts/dependents_nextest.py --features {{test-features}} "$@"
 
 # Fail when a test file gains real-time waits (sleeps, or timeouts of a second
 # or less) over scripts/test_timing_baseline.json. After removing waits, run

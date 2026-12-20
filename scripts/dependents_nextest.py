@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Run the nextest suites of the crates a change touches and of every crate that depends on them.
+"""Run local verification for crates a change touches and check every crate depending on them.
 
-Team PRs compile nothing in CI, so this is the local stand-in for the Canary's
-workspace tests, scoped to what the change can break. It uses the Canary's
-feature set and runs `marmot-app-tests`' `relay_runtime` suite too. When `wn-cli` is
-affected it then runs `wn-cli`'s subprocess-heavy `cli` binary on its own, as
-CI's `CLI e2e` job does. It leaves out `cgka-conformance-simulator` (the
-land-change smoke and `just simulator-smoke` cover it).
+Team PRs compile nothing in CI, while bare-metal Canary continuously runs the
+full workspace suite after merge. By default (fast mode) this script runs full
+`nextest` on the directly changed crates and `cargo check --all-targets` on
+every reverse-dependent crate so cross-crate API/signature breaks fail locally
+in seconds without running 15 minutes of downstream e2e suites on leaf changes.
+Pass `--full` (or touch a shared build input) to run full `nextest` across the
+entire reverse-dependency closure, including `wn-cli`'s subprocess-heavy `cli`
+binary when `wn-cli` is in scope. It leaves out `cgka-conformance-simulator`
+(the land-change smoke and `just simulator-smoke` cover it).
 
-Usage: python3 scripts/dependents_nextest.py --features <pkg/feat,...> [--base origin/master] [--print]
+Usage: python3 scripts/dependents_nextest.py [base] [--base origin/master] [--features <pkg/feat,...>] [--full] [--print]
 """
 
 from __future__ import annotations
@@ -26,6 +29,10 @@ ROOT = Path(__file__).resolve().parent.parent
 # Inputs every crate builds from: a change here selects the whole workspace.
 SHARED_INPUTS = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/", "vendor/", ".config/nextest.toml")
 EXCLUDED_PACKAGES = frozenset({"cgka-conformance-simulator"})
+# Crates with no tests of their own: a direct change promotes their immediate
+# reverse dependents into fast-mode nextest so `cargo nextest` runs real tests
+# instead of exiting nonzero with "no tests to run".
+TESTLESS_CRATES = frozenset({"marmot-ffi-runtime", "marmot-uniffi-macros", "workspace-hack"})
 TEST_FILTER = "not (package(wn-cli) & binary(cli))"
 
 
@@ -75,8 +82,8 @@ def closure(start: set[str], edges: dict[str, set[str]]) -> set[str]:
     return seen
 
 
-def nextest_commands(files: list[str], metadata: dict, features: list[str]) -> list[list[str]]:
-    """Return the nextest commands for a change, empty when it touches no testable crate."""
+def _selected_packages(files: list[str], metadata: dict) -> tuple[list[str], list[str], dict[str, set[str]]]:
+    """Return (direct_packages, dependent_only_packages, deps_map) excluding simulator."""
     dirs, deps = workspace_graph(metadata)
     rdeps: dict[str, set[str]] = {name: set() for name in deps}
     for name, its_deps in deps.items():
@@ -84,14 +91,52 @@ def nextest_commands(files: list[str], metadata: dict, features: list[str]) -> l
             rdeps[dep].add(name)
     if "marmot-c-bindgen" in rdeps and "marmot-c" in rdeps:
         rdeps["marmot-c-bindgen"].add("marmot-c")
-    selected = sorted(closure(changed_packages(files, dirs), rdeps) - EXCLUDED_PACKAGES)
+    raw_changed = changed_packages(files, dirs)
+    direct_set = set(raw_changed)
+    for crate in raw_changed & TESTLESS_CRATES:
+        direct_set |= rdeps.get(crate, set())
+    direct = sorted(direct_set - EXCLUDED_PACKAGES)
+    all_affected = sorted(closure(raw_changed, rdeps) - EXCLUDED_PACKAGES)
+    direct_filtered = set(direct)
+    dependents_only = [name for name in all_affected if name not in direct_filtered]
+    return direct, dependents_only, deps
+
+
+def _kept_features(packages: list[str], deps: dict[str, set[str]], features: list[str]) -> list[str]:
+    # Cargo accepts `pkg/feature` only for a selected package or a direct dependency of one.
+    in_scope = set(packages).union(*(deps[name] for name in packages))
+    return [f for f in features if f.split("/", 1)[0] in in_scope]
+
+
+def check_commands(
+    files: list[str], metadata: dict, features: list[str], *, full: bool = False
+) -> list[list[str]]:
+    """Return `cargo check` commands for reverse-dependent crates in fast mode; empty in full mode."""
+    if full:
+        return []
+    _direct, dependents_only, deps = _selected_packages(files, metadata)
+    if not dependents_only:
+        return []
+    kept = _kept_features(dependents_only, deps, features)
+    command = ["nice", "-n", "10", "cargo", "check", "--locked", "--all-targets"]
+    for name in dependents_only:
+        command += ["-p", name]
+    if kept:
+        command += ["--features", ",".join(kept)]
+    return [command]
+
+
+def nextest_commands(
+    files: list[str], metadata: dict, features: list[str], *, full: bool = False
+) -> list[list[str]]:
+    """Return the nextest commands for a change, empty when it touches no testable crate."""
+    direct, dependents_only, deps = _selected_packages(files, metadata)
+    selected = sorted(set(direct) | set(dependents_only)) if full else direct
     if not selected:
         return []
 
     def run(packages: list[str], wanted: list[str] = features) -> list[str]:
-        # Cargo accepts `pkg/feature` only for a selected package or a direct dependency of one.
-        in_scope = set(packages).union(*(deps[name] for name in packages))
-        kept = [f for f in wanted if f.split("/", 1)[0] in in_scope]
+        kept = _kept_features(packages, deps, wanted)
         command = ["cargo", "nextest", "run", "--locked", "--profile", "ci", "--no-fail-fast"]
         for name in packages:
             command += ["-p", name]
@@ -130,10 +175,19 @@ def git_changed_files(base: str) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--base", default="origin/master")
+    parser.add_argument("positional_base", nargs="?", default=None, help="Base ref (alternative to --base)")
+    parser.add_argument("--base", default=None, help="Base ref (default: origin/master)")
     parser.add_argument("--features", default="", help="Comma-separated `pkg/feature` list (the Canary's test features)")
-    parser.add_argument("--print", action="store_true", help="Print the command instead of running it")
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="Run nextest across all reverse-dependent crates instead of cargo-checking dependents",
+    )
+    parser.add_argument("--print", action="store_true", help="Print the commands instead of running them")
     args = parser.parse_args(argv)
+    if args.positional_base and args.base:
+        parser.error("specify base either positionally or with --base, not both")
+    base = args.base or args.positional_base or "origin/master"
 
     metadata = json.loads(
         subprocess.run(
@@ -145,20 +199,36 @@ def main(argv: list[str] | None = None) -> int:
         ).stdout
     )
     features = [f for f in args.features.split(",") if f]
-    files = git_changed_files(args.base)
-    commands = nextest_commands(files, metadata, features)
-    if not commands:
-        print(f"dependents-nextest: no testable crate changed since {args.base}")
+    files = git_changed_files(base)
+    checks = check_commands(files, metadata, features, full=args.full)
+    commands = nextest_commands(files, metadata, features, full=args.full)
+    if not commands and not checks:
+        print(f"dependents-nextest: no testable crate changed since {base}")
         return 0
     if args.print:
+        for command in checks:
+            print("dependents-nextest: " + " ".join(command), flush=True)
         for command in commands:
             print("dependents-nextest: " + " ".join(command), flush=True)
         return 0
     # Lazy import keeps isolated check_pr_trailers tests independent of with_verify_lock.py.
     from with_verify_lock import acquire_verify_lock, run_command
 
-    # Compile every test binary before taking a slot: the slot caps concurrent test
-    # execution, and holding it through a cold build would idle the machine.
+    # Typecheck reverse dependents (fast mode) and compile every test binary before
+    # taking a verify slot so holding a slot never idles the machine on compilation.
+    failed = False
+    if checks:
+        print(
+            "dependents-nextest: fast mode checks reverse dependents without running their suites "
+            "(pass --full for cross-crate pub or core invariant changes)",
+            flush=True,
+        )
+    for check in checks:
+        print("dependents-nextest: " + " ".join(check), flush=True)
+        rc, cancelled = run_command(check, cwd=ROOT)
+        if cancelled is not None:
+            return rc
+        failed |= rc != 0
     runnable = []
     for command in commands:
         build = build_command(command)
@@ -168,16 +238,17 @@ def main(argv: list[str] | None = None) -> int:
             return rc
         if rc == 0:
             runnable.append(command)
-    failed = len(runnable) != len(commands)
-    if not runnable:
+    failed |= len(runnable) != len(commands)
+    if commands and not runnable:
         return 1
-    with acquire_verify_lock("dependents-nextest"):
-        for command in runnable:
-            print("dependents-nextest: " + " ".join(command), flush=True)
-            rc, cancelled = run_command(command, cwd=ROOT)
-            if cancelled is not None:
-                return rc
-            failed |= rc != 0
+    if runnable:
+        with acquire_verify_lock("dependents-nextest"):
+            for command in runnable:
+                print("dependents-nextest: " + " ".join(command), flush=True)
+                rc, cancelled = run_command(command, cwd=ROOT)
+                if cancelled is not None:
+                    return rc
+                failed |= rc != 0
     return 1 if failed else 0
 
 
