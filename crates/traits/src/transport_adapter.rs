@@ -2584,6 +2584,19 @@ pub trait EventSizeLimits: Send + Sync {
     /// Never fetches.
     fn max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize>;
 
+    /// Runtime-learned upper bound in serialized event JSON bytes from prior
+    /// `TooLarge` rejections (already floored for small events by the
+    /// adapter); `None` when none is cached. Never fetches.
+    ///
+    /// Kept distinct from [`Self::max_event_bytes`] because a learned refusal
+    /// proves only that larger events will be rejected, never that smaller
+    /// events will be accepted: callers that lift unknown-relay floors consult
+    /// only [`Self::max_event_bytes`], whereas preflight refusal checks
+    /// (`size_class_over`, `welcome_size_class_over`) enforce both.
+    fn learned_max_event_bytes(&self, _endpoint: &TransportEndpoint) -> Option<usize> {
+        None
+    }
+
     /// The endpoint's cached NIP-11 `limitation.max_content_length` limit in
     /// bytes of `event.content`; `None` when unknown or unadvertised. Never
     /// fetches.
@@ -2608,6 +2621,42 @@ pub trait EventSizeLimits: Send + Sync {
 }
 
 impl dyn EventSizeLimits + '_ {
+    /// Tightest refusal upper bound for `endpoint` in serialized event JSON
+    /// bytes, combining any known advertised/configured limit with any
+    /// runtime-learned `TooLarge` bound. `None` when neither is cached.
+    ///
+    /// Use this only to judge whether an event will be refused (`bytes > limit`).
+    /// Never use it to lift an unknown-relay floor: a learned bound proves only
+    /// rejection above it, never acceptance below it.
+    pub fn effective_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+        match (
+            self.max_event_bytes(endpoint),
+            self.learned_max_event_bytes(endpoint),
+        ) {
+            (Some(known), Some(learned)) => Some(known.min(learned)),
+            (Some(known), None) => Some(known),
+            (None, Some(learned)) => Some(learned),
+            (None, None) => None,
+        }
+    }
+
+    /// Safe planning budget for `endpoint` given `unknown_floor` (typically
+    /// `COMMIT_SIZE_FLOOR_BYTES`): uses the known advertised/configured limit
+    /// when available, falls back to `unknown_floor` when unknown (never lifted
+    /// by a learned bound), and tightens with any stricter runtime-learned
+    /// `TooLarge` bound.
+    pub fn planning_event_bytes(
+        &self,
+        endpoint: &TransportEndpoint,
+        unknown_floor: usize,
+    ) -> usize {
+        let base = self.max_event_bytes(endpoint).unwrap_or(unknown_floor);
+        match self.learned_max_event_bytes(endpoint) {
+            Some(learned) => base.min(learned),
+            None => base,
+        }
+    }
+
     /// The size class of an event of `event_len` bytes when it is over the
     /// cached limit of every endpoint of `target` a publish would reach: the
     /// publish would refuse it everywhere, unsent. `None` when one of them
@@ -2620,7 +2669,7 @@ impl dyn EventSizeLimits + '_ {
     ) -> Option<EventSizeClass> {
         let endpoints = self.publish_endpoints(target);
         let fits_one = endpoints.iter().any(|endpoint| {
-            self.max_event_bytes(endpoint)
+            self.effective_max_event_bytes(endpoint)
                 .is_none_or(|limit| event_len <= limit)
         });
         (!endpoints.is_empty() && !fits_one).then(|| EventSizeClass::of_bytes(event_len))
@@ -2651,7 +2700,7 @@ impl dyn EventSizeLimits + '_ {
             eligible
         };
         let fits_one = checked.iter().any(|endpoint| {
-            self.max_event_bytes(endpoint)
+            self.effective_max_event_bytes(endpoint)
                 .is_none_or(|limit| event_len <= limit)
                 && self
                     .max_content_bytes(endpoint)
@@ -4857,6 +4906,124 @@ mod tests {
         assert_eq!(
             dyn_limits.welcome_size_class_over(10_000, 9_600, &target(&["wss://auth-big.example"])),
             None
+        );
+
+        // Learned upper bounds refuse oversized events in both `size_class_over` and
+        // `welcome_size_class_over` even when `max_event_bytes` is `None` (unknown).
+        struct LearnedOnlyLimits {
+            learned: usize,
+        }
+        impl EventSizeLimits for LearnedOnlyLimits {
+            fn max_event_bytes(&self, _endpoint: &TransportEndpoint) -> Option<usize> {
+                None
+            }
+            fn learned_max_event_bytes(&self, _endpoint: &TransportEndpoint) -> Option<usize> {
+                Some(self.learned)
+            }
+        }
+        let learned_limits = LearnedOnlyLimits {
+            learned: 200 * 1024,
+        };
+        let dyn_learned: &dyn EventSizeLimits = &learned_limits;
+        let unknown_target = target(&["wss://unknown-limit.example"]);
+        assert_eq!(
+            dyn_learned.max_event_bytes(&TransportEndpoint("wss://unknown-limit.example".into())),
+            None
+        );
+        assert_eq!(
+            dyn_learned.size_class_over(150 * 1024, &unknown_target),
+            None
+        );
+        assert_eq!(
+            dyn_learned.size_class_over(250 * 1024, &unknown_target),
+            Some(EventSizeClass::From128To256Kib)
+        );
+        assert_eq!(
+            dyn_learned.welcome_size_class_over(150 * 1024, 140 * 1024, &unknown_target),
+            None
+        );
+        assert_eq!(
+            dyn_learned.welcome_size_class_over(250 * 1024, 240 * 1024, &unknown_target),
+            Some(EventSizeClass::From128To256Kib)
+        );
+
+        // `effective_max_event_bytes` and `planning_event_bytes` keep refusal bounds
+        // and unknown-relay floor preservation separated in one place.
+        struct CombinedLimits {
+            known: std::collections::HashMap<String, usize>,
+            learned: std::collections::HashMap<String, usize>,
+        }
+        impl EventSizeLimits for CombinedLimits {
+            fn max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+                self.known.get(endpoint.as_str()).copied()
+            }
+            fn learned_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+                self.learned.get(endpoint.as_str()).copied()
+            }
+        }
+        let combined = CombinedLimits {
+            known: [
+                ("wss://adv-tight.example".to_owned(), 512 * 1024),
+                ("wss://adv-only.example".to_owned(), 512 * 1024),
+            ]
+            .into_iter()
+            .collect(),
+            learned: [
+                ("wss://adv-tight.example".to_owned(), 90 * 1024),
+                ("wss://unknown-low.example".to_owned(), 90 * 1024),
+                ("wss://unknown-high.example".to_owned(), 200 * 1024),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let dyn_combined: &dyn EventSizeLimits = &combined;
+        let floor = 128 * 1024;
+        let ep = |url: &str| TransportEndpoint(url.to_owned());
+
+        // Advertised 512 KiB + learned 90 KiB -> tightened to 90 KiB for both refusal and planning.
+        assert_eq!(
+            dyn_combined.effective_max_event_bytes(&ep("wss://adv-tight.example")),
+            Some(90 * 1024)
+        );
+        assert_eq!(
+            dyn_combined.planning_event_bytes(&ep("wss://adv-tight.example"), floor),
+            90 * 1024
+        );
+        // Advertised 512 KiB only -> stays 512 KiB.
+        assert_eq!(
+            dyn_combined.effective_max_event_bytes(&ep("wss://adv-only.example")),
+            Some(512 * 1024)
+        );
+        assert_eq!(
+            dyn_combined.planning_event_bytes(&ep("wss://adv-only.example"), floor),
+            512 * 1024
+        );
+        // Unknown advertised + learned 90 KiB -> tightens planning below 128 KiB floor.
+        assert_eq!(
+            dyn_combined.effective_max_event_bytes(&ep("wss://unknown-low.example")),
+            Some(90 * 1024)
+        );
+        assert_eq!(
+            dyn_combined.planning_event_bytes(&ep("wss://unknown-low.example"), floor),
+            90 * 1024
+        );
+        // Unknown advertised + learned 200 KiB -> refuses > 200 KiB, never lifts 128 KiB floor.
+        assert_eq!(
+            dyn_combined.effective_max_event_bytes(&ep("wss://unknown-high.example")),
+            Some(200 * 1024)
+        );
+        assert_eq!(
+            dyn_combined.planning_event_bytes(&ep("wss://unknown-high.example"), floor),
+            floor
+        );
+        // Neither known nor learned -> unknown refusal, 128 KiB floor for planning.
+        assert_eq!(
+            dyn_combined.effective_max_event_bytes(&ep("wss://none.example")),
+            None
+        );
+        assert_eq!(
+            dyn_combined.planning_event_bytes(&ep("wss://none.example"), floor),
+            floor
         );
 
         // Publish-time classification: an explicit AuthRequired failure on the

@@ -1153,24 +1153,35 @@ impl AppClient {
             slot: *sibling,
             key_package,
         };
-        let device_group_limit = self.device_group_exchange().ok().flatten().and_then(|ex| {
-            let route = self
-                .routing
-                .group_subscriptions()
-                .into_iter()
-                .find(|r| r.group_id == ex.group_id && r.retained_since.is_none())?;
-            let limits = self.adapter.event_size_limits();
-            let target = TransportPublishTarget::Group {
-                group_id: route.group_id,
-                transport_group_id: route.transport_group_id,
-                endpoints: route.endpoints,
-            };
-            let endpoints = limits.publish_endpoints(&target);
-            endpoints
-                .iter()
-                .filter_map(|ep| limits.max_event_bytes(ep))
-                .max()
-        });
+        let limits = self.adapter.event_size_limits();
+        let device_group_endpoints: Vec<cgka_traits::TransportEndpoint> = self
+            .device_group_exchange()
+            .ok()
+            .flatten()
+            .and_then(|ex| {
+                let route = self
+                    .routing
+                    .group_subscriptions()
+                    .into_iter()
+                    .find(|r| r.group_id == ex.group_id && r.retained_since.is_none())?;
+                let target = TransportPublishTarget::Group {
+                    group_id: route.group_id,
+                    transport_group_id: route.transport_group_id,
+                    endpoints: route.endpoints,
+                };
+                Some(limits.publish_endpoints(&target))
+            })
+            .unwrap_or_default();
+        if !device_group_endpoints.is_empty() {
+            self.adapter
+                .warm_event_limits(&device_group_endpoints)
+                .await;
+        }
+        let device_group_planning_limit = device_group_endpoints
+            .iter()
+            .map(|ep| limits.planning_event_bytes(ep, transport_nostr::COMMIT_SIZE_FLOOR_BYTES))
+            .max()
+            .unwrap_or(transport_nostr::COMMIT_SIZE_FLOOR_BYTES);
         let has_upload_endpoints = !self.ratchet_tree_upload_endpoints(Some(chat)).is_empty();
         let (estimated_event_bytes, use_external) =
             match self.runtime.measure_inline_sibling_add_welcome(
@@ -1181,10 +1192,9 @@ impl AppClient {
                 Ok((raw_inline_bytes, all_support_ref)) => {
                     let estimated = (raw_inline_bytes.saturating_mul(16) / 9).saturating_add(1_024);
                     let inline_threshold = self.app.ratchet_tree_inline_threshold_bytes();
-                    // An unknown device-group limit takes the unknown-relay floor.
-                    let threshold = device_group_limit
-                        .unwrap_or(transport_nostr::COMMIT_SIZE_FLOOR_BYTES)
-                        .min(inline_threshold);
+                    // An unknown device-group limit takes the unknown-relay floor,
+                    // tightened by any learned `TooLarge` bound without lifting it.
+                    let threshold = device_group_planning_limit.min(inline_threshold);
                     (
                         estimated,
                         has_upload_endpoints && all_support_ref && estimated > threshold,
@@ -1207,7 +1217,12 @@ impl AppClient {
             forwarded,
         };
         let sent = if use_external {
-            let inline_fits = device_group_limit.is_none_or(|limit| estimated_event_bytes <= limit);
+            let inline_fits = device_group_endpoints.is_empty()
+                || device_group_endpoints.iter().any(|ep| {
+                    limits
+                        .effective_max_event_bytes(ep)
+                        .is_none_or(|limit| estimated_event_bytes <= limit)
+                });
             self.send_external_sibling_add(chat, intent, audit_context, inline_fits)
                 .await
         } else {

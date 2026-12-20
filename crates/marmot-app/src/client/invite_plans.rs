@@ -474,15 +474,12 @@ fn limit_bounds_for_endpoints(
     let mut max_known = 0_usize;
     let mut all_known = true;
     for endpoint in endpoints {
-        match limits.max_event_bytes(endpoint) {
-            Some(limit) => {
-                min_target = min_target.min(limit);
-                max_known = max_known.max(limit);
-            }
-            None => {
-                all_known = false;
-                min_target = min_target.min(COMMIT_SIZE_FLOOR_BYTES);
-            }
+        let planning = limits.planning_event_bytes(endpoint, COMMIT_SIZE_FLOOR_BYTES);
+        min_target = min_target.min(planning);
+        if limits.max_event_bytes(endpoint).is_some() {
+            max_known = max_known.max(planning);
+        } else {
+            all_known = false;
         }
     }
     TargetLimitBounds {
@@ -3415,5 +3412,49 @@ mod unit_tests {
                 vec!["valid-2".to_owned()],
             ]
         );
+    }
+
+    #[test]
+    fn limit_bounds_tighten_with_learned_bounds_without_lifting_unknown_floor() {
+        struct MockLimits {
+            known: std::collections::HashMap<String, usize>,
+            learned: std::collections::HashMap<String, usize>,
+        }
+        impl cgka_traits::EventSizeLimits for MockLimits {
+            fn max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+                self.known.get(endpoint.as_str()).copied()
+            }
+            fn learned_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+                self.learned.get(endpoint.as_str()).copied()
+            }
+        }
+        let limits = MockLimits {
+            known: [("wss://adv.example".to_owned(), 512 * 1024)]
+                .into_iter()
+                .collect(),
+            learned: [
+                ("wss://adv.example".to_owned(), 90 * 1024),
+                ("wss://unknown-low.example".to_owned(), 90 * 1024),
+                ("wss://unknown-high.example".to_owned(), 200 * 1024),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let ep = |url: &str| vec![TransportEndpoint(url.to_owned())];
+
+        // Advertised 512 KiB tightened by learned 90 KiB.
+        let adv = limit_bounds_for_endpoints(&limits, &ep("wss://adv.example"));
+        assert_eq!(adv.target_bytes, 90 * 1024);
+        assert_eq!(adv.known_max_bytes, Some(90 * 1024));
+
+        // Unknown advertised + learned 90 KiB tightens target without claiming known_max.
+        let low = limit_bounds_for_endpoints(&limits, &ep("wss://unknown-low.example"));
+        assert_eq!(low.target_bytes, 90 * 1024);
+        assert_eq!(low.known_max_bytes, None);
+
+        // Unknown advertised + learned 200 KiB preserves 128 KiB floor and unknown status.
+        let high = limit_bounds_for_endpoints(&limits, &ep("wss://unknown-high.example"));
+        assert_eq!(high.target_bytes, COMMIT_SIZE_FLOOR_BYTES);
+        assert_eq!(high.known_max_bytes, None);
     }
 }

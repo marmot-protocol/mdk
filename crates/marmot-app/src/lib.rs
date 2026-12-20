@@ -2071,6 +2071,66 @@ impl MarmotApp {
             .await
     }
 
+    /// Non-dialing read of the cached NIP-11 capability snapshot and effective
+    /// limits for `endpoint`, ready for `AccountRelayHealth` projection.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "projected into AccountRelayHealth in the follow-up PR once #4645 lands"
+        )
+    )]
+    pub(crate) fn cached_relay_info(&self, endpoint: &str) -> relay_caps::CachedRelayInfo {
+        let deployment_limit = relay_event_limits::configured_limit_for(
+            &self.inner.config.deployment.relay_event_limits,
+            endpoint,
+        );
+        self.inner.relay_caps.cached_relay_info_with_policy(
+            endpoint,
+            &self.inner.config.relay_safety_policy(),
+            deployment_limit,
+        )
+    }
+
+    /// Non-dialing read of effective cached limits for `endpoint`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "projected into AccountRelayHealth in the follow-up PR once #4645 lands"
+        )
+    )]
+    pub(crate) fn cached_effective_limits(
+        &self,
+        endpoint: &str,
+    ) -> relay_caps::CachedEffectiveLimits {
+        let deployment_limit = relay_event_limits::configured_limit_for(
+            &self.inner.config.deployment.relay_event_limits,
+            endpoint,
+        );
+        self.inner.relay_caps.cached_effective_limits_with_policy(
+            endpoint,
+            &self.inner.config.relay_safety_policy(),
+            deployment_limit,
+        )
+    }
+
+    /// Proactively warm cached NIP-11 documents for up to
+    /// [`relay_caps::MAX_WARM_RELAYS`] allowed unique relays.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "called from account worker startup and relay checks in follow-up PR once #4645 lands"
+        )
+    )]
+    pub(crate) async fn warm_relay_caps(&self, endpoints: &[String]) {
+        self.inner
+            .relay_caps
+            .warm_relays_with_policy(endpoints, &self.inner.config.relay_safety_policy())
+            .await;
+    }
+
     /// Effective settings for this app instance, including its active consent permit.
     /// An unstarted instance reports export disabled even if a grant is persisted.
     /// Read `usage_diagnostics_settings` for the consent decision before startup.
@@ -2293,23 +2353,53 @@ impl MarmotApp {
             config.usage_diagnostics_silent
                 || config.cursor_persistence == CursorPersistence::Frozen,
         );
+        let root_path = root.as_ref().to_path_buf();
+        let storage_closed = Arc::new(AtomicBool::new(false));
+        let storage_lifecycle = Arc::new(RwLock::new(()));
+        let root_closers = root_closers::RootClosers::default();
+        let shared_storage = Arc::new(Mutex::new(None));
+        let relay_caps = relay_caps::RelayCapsCache::with_storage_opener({
+            let shared_path = root_path.join(SHARED_DB_FILE);
+            let storage_closed = Arc::clone(&storage_closed);
+            let storage_lifecycle = Arc::clone(&storage_lifecycle);
+            let root_closers = root_closers.clone();
+            let shared_storage = Arc::clone(&shared_storage);
+            move || match open_shared_storage_from_handles(
+                &shared_path,
+                &storage_closed,
+                &storage_lifecycle,
+                &root_closers,
+                &shared_storage,
+            ) {
+                Ok(storage) => Some(storage),
+                Err(_) => {
+                    tracing::debug!(
+                        target: "marmot_app::relay_caps",
+                        method = "open_shared_storage_for_relay_caps",
+                        storage_closed = storage_closed.load(Ordering::Acquire),
+                        "shared storage unavailable for relay capability cache"
+                    );
+                    None
+                }
+            }
+        });
         Self {
             inner: Arc::new(MarmotAppInner {
                 #[cfg(test)]
                 notification_dispatches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                root: root.as_ref().to_path_buf(),
+                root: root_path,
                 root_runtime_lease: Arc::new(Mutex::new(None)),
                 onboarding_transactions: Arc::default(),
                 forget_slots: Arc::new(tokio::sync::Semaphore::new(2)),
-                storage_closed: Arc::new(AtomicBool::new(false)),
+                storage_closed,
                 storage_close_completed: Arc::new(AtomicBool::new(false)),
-                storage_lifecycle: Arc::new(RwLock::new(())),
-                root_closers: root_closers::RootClosers::default(),
+                storage_lifecycle,
+                root_closers,
                 audit_export_lifecycle: audit_export_lifecycle::AuditExportLifecycle::default(),
                 relay_urls,
                 account_home,
                 relay_plane,
-                relay_caps: relay_caps::RelayCapsCache::default(),
+                relay_caps,
                 #[cfg(any(test, feature = "test-support"))]
                 unvouched_relay_replies: false,
                 config,
@@ -2359,7 +2449,7 @@ impl MarmotApp {
                 extra_supported_app_components: Vec::new(),
                 #[cfg(test)]
                 test_ratchet_tree_inline_threshold_bytes: None,
-                shared_storage: Arc::new(Mutex::new(None)),
+                shared_storage,
                 presentation_signals: Arc::new(Default::default()),
                 sign_in_nudges: Arc::new(Default::default()),
                 reinit_lineage_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -9473,34 +9563,13 @@ impl MarmotApp {
     }
 
     pub(crate) fn shared_storage(&self) -> Result<SqliteSharedStorage, AppError> {
-        self.ensure_storage_open("shared storage")?;
-        if let Some(storage) = self
-            .inner
-            .shared_storage
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .cloned()
-        {
-            return Ok(storage);
-        }
-        let lifecycle = self.begin_storage_open("shared storage")?;
-        let _span = tracing::debug_span!(
-            target: "marmot_app::storage",
-            "shared_storage_open",
-            method = "shared_storage"
+        open_shared_storage_from_handles(
+            &self.shared_storage_path(),
+            &self.inner.storage_closed,
+            &self.inner.storage_lifecycle,
+            &self.inner.root_closers,
+            &self.inner.shared_storage,
         )
-        .entered();
-        let storage = SqliteSharedStorage::open(self.shared_storage_path())?;
-        self.inner
-            .root_closers
-            .register(&lifecycle, storage.closer());
-        let mut shared = self
-            .inner
-            .shared_storage
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(shared.get_or_insert_with(|| storage.clone()).clone())
     }
 
     fn relay_client_for_account_id(
@@ -9935,6 +10004,48 @@ pub(crate) fn external_signer_error(
     } else {
         AppError::Publish(format!("{context}: {error}"))
     }
+}
+
+fn open_shared_storage_from_handles(
+    shared_path: &Path,
+    storage_closed: &AtomicBool,
+    storage_lifecycle: &RwLock<()>,
+    root_closers: &root_closers::RootClosers,
+    shared_storage: &Mutex<Option<SqliteSharedStorage>>,
+) -> Result<SqliteSharedStorage, AppError> {
+    let check_open = || {
+        if storage_closed.load(Ordering::Acquire) {
+            return Err(AppError::from(cgka_traits::StorageError::Closed(
+                "shared storage unavailable: app storage is closed".to_owned(),
+            )));
+        }
+        Ok(())
+    };
+    check_open()?;
+    if let Some(storage) = shared_storage
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .cloned()
+    {
+        return Ok(storage);
+    }
+    let lifecycle = storage_lifecycle
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    check_open()?;
+    let _span = tracing::debug_span!(
+        target: "marmot_app::storage",
+        "shared_storage_open",
+        method = "shared_storage"
+    )
+    .entered();
+    let storage = SqliteSharedStorage::open(shared_path)?;
+    root_closers.register(&lifecycle, storage.closer());
+    let mut shared = shared_storage
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Ok(shared.get_or_insert_with(|| storage.clone()).clone())
 }
 
 /// The maintenance scheduling override a runtime should apply, if any.
