@@ -2160,9 +2160,14 @@ impl MarmotApp {
             return Err(AppError::StaleRelayRepairProposal);
         }
         let account = self.account_home().account(label)?;
-        let signer = self.account_signer_for_summary(&account)?;
+        // Serialize against concurrent native relay-list setters and other
+        // repairs for the same account from validation through local cache
+        // persistence so an in-flight manual list edit cannot be overwritten.
+        let _edit_guard = self
+            .lock_account_relay_list_edit(&account.account_id_hex)
+            .await;
 
-        // 1. Revalidate locally before signing anything.
+        // 1. Revalidate locally before looking up the signer or signing anything.
         let planned = self.plan_account_relay_repair(label, proposal.scope, checks)?;
         if planned.proposal.mode != RelayRepairMode::Applicable || planned.proposal != proposal {
             return Err(AppError::StaleRelayRepairProposal);
@@ -2170,6 +2175,7 @@ impl MarmotApp {
         if planned.inbox_event.is_none() && planned.nip65_event.is_none() {
             return Err(AppError::StaleRelayRepairProposal);
         }
+        let signer = self.account_signer_for_summary(&account)?;
 
         // 2. Validate publish route and tag parseability BEFORE calling signer.
         let mut requested_endpoints: Vec<TransportEndpoint> = Vec::new();
@@ -2362,17 +2368,22 @@ impl MarmotApp {
             endpoints.iter().map(|endpoint| endpoint.0.clone()),
         );
         status.refresh();
-        if let Err(error) = self
+        let cache_persisted = match self
             .directory()
             .remember_directory_relay_lists(&account.account_id_hex, &status)
         {
-            tracing::warn!(
-                target: "marmot_app::relay_repair",
-                method = "apply_account_relay_repair",
-                error_kind = error.privacy_safe_kind(),
-                "failed to persist repaired relay lists after relay acknowledgement"
-            );
-        }
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    target: "marmot_app::relay_repair",
+                    method = "apply_account_relay_repair",
+                    error_kind = error.privacy_safe_kind(),
+                    "failed to persist repaired relay lists after relay acknowledgement"
+                );
+                false
+            }
+        };
+        drop(_edit_guard);
 
         let declared_relays: Vec<TransportEndpoint> = status
             .inbox
@@ -2407,17 +2418,24 @@ impl MarmotApp {
             self.spawn_public_indexer_copy(copy);
         }
 
-        let health = match self.account_relay_health(label, checks) {
-            Ok(health) => health,
-            Err(error) => {
-                tracing::warn!(
-                    target: "marmot_app::relay_repair",
-                    method = "apply_account_relay_repair",
-                    error_kind = error.privacy_safe_kind(),
-                    "failed to reload account relay health after publish; projecting from confirmed status"
-                );
-                self.evaluate_account_relay_health_from_status(&status, checks)
+        let health = if cache_persisted {
+            match self.account_relay_health(label, checks) {
+                Ok(health) => health,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "marmot_app::relay_repair",
+                        method = "apply_account_relay_repair",
+                        error_kind = error.privacy_safe_kind(),
+                        "failed to reload account relay health after publish; projecting from confirmed status"
+                    );
+                    self.evaluate_account_relay_health_from_status(label, &status, checks)
+                }
             }
+        } else {
+            // Directory persistence failed while reads may still return the
+            // stale pre-repair lists; project health directly from the
+            // relay-acknowledged in-memory lists.
+            self.evaluate_account_relay_health_from_status(label, &status, checks)
         };
         Ok((
             RelayRepairApplyOutcome {

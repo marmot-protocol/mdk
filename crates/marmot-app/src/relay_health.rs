@@ -1273,21 +1273,51 @@ impl crate::MarmotApp {
         Ok((lists, merged_snapshot, health))
     }
 
-    /// Pure in-memory fallback health projection from an already-updated
-    /// [`AccountRelayListStatus`] and live [`CheckSnapshot`], used if a local
-    /// cache read fails after relay publication has already been confirmed.
-    /// Persisted observations and warning dismissals are omitted in this
-    /// degraded storage-error fallback until the next successful health read.
+    /// Pure in-memory health projection from an already-confirmed
+    /// [`AccountRelayListStatus`] and live [`CheckSnapshot`], used when local
+    /// directory cache persistence or reload fails after relay publication has
+    /// already been acknowledged. Best-effort merges readable persisted
+    /// observations and warning dismissals from `app-cache.sqlite3` without
+    /// failing on storage errors or re-reading stale directory relay lists.
     pub(crate) fn evaluate_account_relay_health_from_status(
         &self,
+        label: &str,
         lists: &AccountRelayListStatus,
         checks: &CheckSnapshot,
     ) -> AccountRelayHealth {
+        let mut merged_results = BTreeMap::new();
+        let mut dismissals = Vec::new();
+        if let Ok(Some(cache)) = self.relay_health_cache(label)
+            && let Ok((obs_rows, dismissal_records)) = cache.relay_health_snapshot()
+        {
+            for record in &obs_rows {
+                if let Some((probe_kind, obs)) = observation_from_record(record) {
+                    merged_results.insert((record.relay_url.clone(), probe_kind), obs);
+                }
+            }
+            for record in dismissal_records {
+                if let Some(dismissal) = dismissal_from_record(&record) {
+                    dismissals.push(dismissal);
+                }
+            }
+        }
+        for (key, live) in &checks.results {
+            let replace = merged_results
+                .get(key)
+                .is_none_or(|persisted| live.checked_at_unix >= persisted.checked_at_unix);
+            if replace {
+                merged_results.insert(key.clone(), *live);
+            }
+        }
+        let merged_snapshot = CheckSnapshot {
+            results: merged_results,
+            checking: checks.checking.clone(),
+        };
         let (health, _) = account_relay_health_with_dismissals(
             lists,
             |urls| self.inner.relay_plane.classify_relay_endpoints(urls),
-            checks,
-            &[],
+            &merged_snapshot,
+            &dismissals,
             crate::unix_now_seconds(),
         );
         health

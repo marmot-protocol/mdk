@@ -816,6 +816,11 @@ impl TimelineReadPolicy {
 #[derive(Clone)]
 pub(crate) struct MarmotAppInner {
     pub(crate) block_list_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Per-account serialization lane shared by native relay-list setters,
+    /// bootstrap relay-list publication, and consent-gated relay repairs from
+    /// validation through relay acknowledgement and local directory cache
+    /// persistence.
+    pub(crate) relay_list_edit_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     timeline_read_policies: Arc<Mutex<HashMap<String, Arc<TimelineReadPolicy>>>>,
     pub(crate) moderation_reports: Arc<moderation_reports::ModerationReportState>,
     pub(crate) block_list_updates: Arc<tokio::sync::watch::Sender<HashMap<Vec<u8>, u64>>>,
@@ -2410,6 +2415,7 @@ impl MarmotApp {
                 unvouched_relay_replies: false,
                 config,
                 block_list_locks: Arc::default(),
+                relay_list_edit_locks: Arc::default(),
                 timeline_read_policies: Arc::default(),
                 moderation_reports: Arc::default(),
                 block_list_updates: Arc::new(tokio::sync::watch::channel(HashMap::new()).0),
@@ -3311,6 +3317,9 @@ impl MarmotApp {
         }
         self.validate_account_relay_list_declarations(&bootstrap, None)?;
         let account = self.account_home().account(label)?;
+        let _relay_list_edit = self
+            .lock_account_relay_list_edit(&account.account_id_hex)
+            .await;
         let signer = self.account_signer_for_summary(&account)?;
         let account_id = MemberId::new(hex::decode(&account.account_id_hex)?);
         // Relay lists and profile metadata are public directory records. Copy
@@ -3729,6 +3738,21 @@ impl MarmotApp {
             .await
     }
 
+    pub(crate) async fn lock_account_relay_list_edit(
+        &self,
+        account_id_hex: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self
+                .inner
+                .relay_list_edit_locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            locks.entry(account_id_hex.to_owned()).or_default().clone()
+        };
+        lock.lock_owned().await
+    }
+
     pub async fn set_account_nip65_relays_with_indexers(
         &self,
         label: &str,
@@ -3736,14 +3760,22 @@ impl MarmotApp {
         bootstrap_relays: Vec<TransportEndpoint>,
         indexer_relays: Vec<TransportEndpoint>,
     ) -> Result<AccountRelayListStatus, AppError> {
+        let account = self.account_home().account(label)?;
+        let _edit_guard = self
+            .lock_account_relay_list_edit(&account.account_id_hex)
+            .await;
         let current = self.account_relay_list_status(label)?.nip65;
         let relay_set = nip65_relay_set_preserving_roles(&current, relays);
-        self.publish_account_nip65_relay_set_with_indexers(
+        let relay_set = NostrNip65RelaySet {
+            read_relays: unique_transport_endpoints(relay_set.read_relays),
+            write_relays: unique_transport_endpoints(relay_set.write_relays),
+        };
+        self.publish_selected_account_relay_lists_with_nip65_locked(
             label,
-            relay_set.read_relays,
-            relay_set.write_relays,
-            bootstrap_relays,
-            indexer_relays,
+            AccountRelayListBootstrap::new(relay_set.write_relays.clone(), bootstrap_relays)
+                .with_indexer_relays(indexer_relays),
+            &[NostrAccountRelayListKind::Nip65],
+            Some(&relay_set),
         )
         .await
     }
@@ -3826,6 +3858,33 @@ impl MarmotApp {
     }
 
     async fn publish_selected_account_relay_lists_with_nip65(
+        &self,
+        label: &str,
+        bootstrap: AccountRelayListBootstrap,
+        list_kinds: &[NostrAccountRelayListKind],
+        nip65_relay_set: Option<&NostrNip65RelaySet>,
+    ) -> Result<AccountRelayListStatus, AppError> {
+        let has_directional_nip65_relays = nip65_relay_set.is_some_and(|relays| {
+            !relays.read_relays.is_empty() || !relays.write_relays.is_empty()
+        });
+        if bootstrap.default_relays.is_empty() && !has_directional_nip65_relays {
+            return Err(AppError::MissingDefaultRelays);
+        }
+        self.validate_account_relay_list_declarations(&bootstrap, nip65_relay_set)?;
+        let account = self.account_home().account(label)?;
+        let _edit_guard = self
+            .lock_account_relay_list_edit(&account.account_id_hex)
+            .await;
+        self.publish_selected_account_relay_lists_with_nip65_locked(
+            label,
+            bootstrap,
+            list_kinds,
+            nip65_relay_set,
+        )
+        .await
+    }
+
+    async fn publish_selected_account_relay_lists_with_nip65_locked(
         &self,
         label: &str,
         bootstrap: AccountRelayListBootstrap,

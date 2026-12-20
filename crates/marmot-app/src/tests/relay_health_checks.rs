@@ -2296,3 +2296,293 @@ async fn relay_repair_defers_legacy_cache_until_same_timestamp_refresh_enriches_
     relay_a.server.abort();
     relay_b.server.abort();
 }
+
+/// A concurrent native relay-list setter (`set_account_inbox_relays`) waiting
+/// on a deferred relay `OK` must serialize ahead of `apply_relay_repair` on the
+/// shared per-account edit lane so the repair observes the newly committed
+/// manual edit and aborts with `StaleRelayRepairProposal` instead of publishing
+/// a newer event that drops the user's manual change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_repair_serializes_behind_pending_native_relay_list_setter() {
+    let event_seen = Arc::new(Notify::new());
+    let allow_ok = Arc::new(Notify::new());
+    let published_count = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gated_url = format!("ws://{}", listener.local_addr().unwrap());
+    let gated_server = tokio::spawn({
+        let event_seen = event_seen.clone();
+        let allow_ok = allow_ok.clone();
+        let published_count = published_count.clone();
+        async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let event_seen = event_seen.clone();
+                let allow_ok = allow_ok.clone();
+                let published_count = published_count.clone();
+                tasks.spawn(async move {
+                    let Ok(mut socket) = accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(message)) = socket.next().await {
+                        let Message::Text(text) = message else {
+                            continue;
+                        };
+                        let Ok(frame) = serde_json::from_str::<serde_json::Value>(&text) else {
+                            continue;
+                        };
+                        if frame[0].as_str() == Some("EVENT") {
+                            let id = frame[1]["id"].as_str().unwrap_or_default().to_owned();
+                            let count = published_count.fetch_add(1, Ordering::SeqCst) + 1;
+                            if count == 1 {
+                                event_seen.notify_one();
+                                allow_ok.notified().await;
+                            }
+                            let reply = serde_json::json!(["OK", id, true, ""]);
+                            let _ = socket.send(Message::Text(reply.to_string().into())).await;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    let relay_b = repair_test_relay(&[]).await;
+    let manual_relay = repair_test_relay(&[]).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let account = home
+        .import_nostr_account(&keys.secret_key().to_secret_hex())
+        .unwrap();
+
+    let app = crate::MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![gated_url.clone()],
+        crate::MarmotAppConfig::default()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_deployment(crate::MarmotDeployment::neutral()),
+    );
+
+    let retired = format!(
+        "wss://{}",
+        crate::retired_relay_hosts()
+            .first()
+            .expect("retired relay host")
+    );
+    let now = crate::unix_now_seconds();
+    let inbox_event = signed_relay_list_event(
+        &keys,
+        10_050,
+        now.saturating_sub(60),
+        vec![
+            vec!["relay".into(), gated_url.clone()],
+            vec!["relay".into(), relay_b.url.clone()],
+            vec!["relay".into(), retired],
+        ],
+        "",
+    );
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.inbox = nostr_directory::relay_list_state_from_event(&inbox_event).unwrap();
+    lists.bootstrap_relays = vec![gated_url.clone()];
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let proposal = runtime
+        .propose_relay_repair(&account.label, crate::RelayRepairScope::InboxOnly)
+        .await
+        .unwrap();
+    assert_eq!(proposal.mode, crate::RelayRepairMode::Applicable);
+
+    // Start a native inbox list edit whose relay OK is deferred.
+    let setter_task = tokio::spawn({
+        let runtime = runtime.clone();
+        let label = account.label.clone();
+        let gated = gated_url.clone();
+        let manual = manual_relay.url.clone();
+        async move {
+            runtime
+                .set_account_inbox_relays(
+                    &label,
+                    vec![
+                        cgka_traits::TransportEndpoint(gated.clone()),
+                        cgka_traits::TransportEndpoint(manual),
+                    ],
+                    vec![cgka_traits::TransportEndpoint(gated)],
+                )
+                .await
+        }
+    });
+
+    timeout(Duration::from_secs(5), event_seen.notified())
+        .await
+        .expect("native setter should send EVENT to gated relay");
+
+    // Start apply_relay_repair while the native setter is still waiting for OK.
+    let repair_task = tokio::spawn({
+        let runtime = runtime.clone();
+        let label = account.label.clone();
+        async move { runtime.apply_relay_repair(&label, proposal).await }
+    });
+
+    // Give the repair task a scheduling window and confirm it stays serialized
+    // behind the native setter instead of publishing a competing event.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        published_count.load(Ordering::SeqCst),
+        1,
+        "repair must wait on the shared per-account edit lane until the pending native setter finishes"
+    );
+
+    allow_ok.notify_one();
+
+    let updated_status = setter_task
+        .await
+        .unwrap()
+        .expect("native setter should succeed once OK arrives");
+    assert!(
+        updated_status.inbox.relays.contains(&manual_relay.url),
+        "native setter must commit manual relay edit"
+    );
+
+    let repair_result = repair_task.await.unwrap();
+    assert!(
+        matches!(
+            repair_result,
+            Err(crate::AppError::StaleRelayRepairProposal)
+        ),
+        "repair must detect staleness after native setter commits, got {repair_result:?}"
+    );
+    assert_eq!(
+        published_count.load(Ordering::SeqCst),
+        1,
+        "stale repair must not publish a second event that overwrites the manual edit"
+    );
+    assert!(
+        app.account_inbox_relays(&account.label)
+            .unwrap()
+            .contains(&manual_relay.url),
+        "local directory must retain the manual relay edit"
+    );
+
+    runtime.shutdown().await;
+    gated_server.abort();
+    relay_b.server.abort();
+    manual_relay.server.abort();
+}
+
+/// If persisting the repaired relay list to the local directory cache fails
+/// after relay acknowledgement while directory reads still succeed,
+/// `apply_relay_repair` must still return `Ok(outcome)` with the confirmed
+/// event ID and project `outcome.health` from the confirmed in-memory lists
+/// rather than re-reading the stale pre-repair lists from SQLite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_repair_projects_confirmed_health_when_directory_write_fails() {
+    let relay_a = repair_test_relay(&[]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let account = home
+        .import_nostr_account(&keys.secret_key().to_secret_hex())
+        .unwrap();
+
+    let app = crate::MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![relay_a.url.clone()],
+        crate::MarmotAppConfig::default()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_deployment(crate::MarmotDeployment::neutral()),
+    );
+
+    let retired = format!(
+        "wss://{}",
+        crate::retired_relay_hosts()
+            .first()
+            .expect("retired relay host")
+    );
+    let now = crate::unix_now_seconds();
+    let nip65_event = signed_relay_list_event(
+        &keys,
+        10_002,
+        now.saturating_sub(60),
+        vec![
+            vec!["r".into(), relay_a.url.clone()],
+            vec!["r".into(), retired.clone()],
+        ],
+        "",
+    );
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.nip65 = nostr_directory::relay_list_state_from_event(&nip65_event).unwrap();
+    lists.bootstrap_relays = vec![relay_a.url.clone()];
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let proposal = runtime
+        .propose_relay_repair(&account.label, crate::RelayRepairScope::Nip65Only)
+        .await
+        .unwrap();
+    assert_eq!(proposal.mode, crate::RelayRepairMode::Applicable);
+
+    // Fail writes to `directory_users` while keeping reads working so
+    // `remember_directory_relay_lists` fails but `account_relay_health` would
+    // still succeed with the stale pre-repair row if called.
+    let conn = rusqlite::Connection::open(app.shared_storage_path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_directory_users_update
+         BEFORE UPDATE ON directory_users
+         BEGIN
+             SELECT RAISE(ABORT, 'simulated directory write failure');
+         END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    // Sanity check: directory reads still succeed and still hold the retired relay.
+    assert!(
+        app.account_relay_list_status(&account.label)
+            .unwrap()
+            .nip65
+            .relays
+            .contains(&retired)
+    );
+
+    let outcome = runtime
+        .apply_relay_repair(&account.label, proposal)
+        .await
+        .expect("confirmed publish must succeed even when local directory write fails");
+    assert!(outcome.nip65_published);
+    assert!(outcome.nip65_event_id.is_some());
+    assert!(outcome.nip65_error.is_none());
+    assert!(
+        outcome.health.rows.iter().any(|row| row.url == relay_a.url),
+        "projected health must keep the confirmed surviving relay"
+    );
+    assert!(
+        !outcome.health.rows.iter().any(|row| row.url == retired),
+        "projected health must not include the retired relay removed by the acknowledged repair"
+    );
+    assert!(
+        !outcome
+            .health
+            .warnings
+            .iter()
+            .any(|warning| warning.relays.contains(&retired)),
+        "projected health must clear warnings for the removed retired relay"
+    );
+    // Confirm the SQLite row truly stayed stale so the test proves in-memory projection ran.
+    assert!(
+        app.account_relay_list_status(&account.label)
+            .unwrap()
+            .nip65
+            .relays
+            .contains(&retired)
+    );
+
+    runtime.shutdown().await;
+    relay_a.server.abort();
+}

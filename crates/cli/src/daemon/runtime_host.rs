@@ -348,6 +348,9 @@ pub(crate) async fn handle_app_runtime_account_setup_request(
 
 /// Execute-path entry: reconcile under the lock, then dispatch the hosted command off the lock
 /// against a cloned runtime handle (#633). This is the common `wn group|message|chats|…` path.
+///
+/// Local-only hosted commands (such as `wn relays repair` preview without `--apply`) bypass
+/// worker reconciliation so a preview never starts stopped workers or dials relays.
 pub(crate) async fn handle_app_runtime_command_request(
     cli: &Cli,
     defaults: &DaemonDefaults,
@@ -357,6 +360,31 @@ pub(crate) async fn handle_app_runtime_command_request(
 ) -> Option<CliOutput> {
     if !app_runtime_enabled(defaults) || !is_hosted_runtime_command(cli) {
         return None;
+    }
+    if is_local_only_hosted_command(cli) {
+        let (existing_runtime, relay_list_edits) = {
+            let guard = workers.lock().await;
+            (
+                guard
+                    .runtime
+                    .runtime
+                    .clone()
+                    .or_else(|| guard.runtime.starting.clone()),
+                guard.relay_list_edits.clone(),
+            )
+        };
+        if let Some(runtime) = existing_runtime {
+            return dispatch_hosted_runtime_command(cli, defaults, &runtime, &relay_list_edits)
+                .await;
+        }
+        let runtime = match open_app_runtime(defaults) {
+            Ok(runtime) => runtime,
+            Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
+        };
+        let output =
+            dispatch_hosted_runtime_command(cli, defaults, &runtime, &relay_list_edits).await;
+        runtime.shutdown().await;
+        return output;
     }
     let (runtime, relay_list_edits) = {
         let guard = reconcile_runtime_workers(defaults, state, events, workers).await;
@@ -372,6 +400,15 @@ pub(crate) async fn handle_app_runtime_command_request(
         ));
     };
     dispatch_hosted_runtime_command(cli, defaults, &runtime, &relay_list_edits).await
+}
+
+fn is_local_only_hosted_command(cli: &Cli) -> bool {
+    matches!(
+        &cli.command,
+        crate::Command::Relays {
+            command: crate::RelaysCommand::Repair { apply: false, .. },
+        }
+    )
 }
 
 /// Dispatch a hosted runtime command against an already-resolved runtime handle. Performs the
