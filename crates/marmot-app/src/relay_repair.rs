@@ -2269,6 +2269,16 @@ impl MarmotApp {
             return Err(AppError::StaleRelayRepairProposal);
         }
 
+        // 3c. Persist signed replacements into any active relay-list
+        //     replication journal under its lock BEFORE publishing so an
+        //     interrupted or post-ack crashed repair never lets maintenance
+        //     resend the superseded pre-repair list (crates/marmot-app/AGENTS.md).
+        let signed_events: Vec<NostrTransportEvent> = requests
+            .iter()
+            .map(|request| request.event.clone())
+            .collect();
+        self.adopt_relay_list_replication_events(label, &signed_events)?;
+
         // 4. Publish and account per-list confirmation truthfully.
         let relay_client = self.relay_client_for_account_id(&account.account_id_hex, nostr_signer);
         let outcomes = relay_client
@@ -2312,16 +2322,6 @@ impl MarmotApp {
                 Ok(publish_outcome) if !publish_outcome.accepted.is_empty() => {
                     self.record_acknowledged_relay_list_head(&request.event);
                     completion.add(&request.event, &request.endpoints, &publish_outcome);
-                    if let Err(error) =
-                        self.adopt_relay_list_replication_event(label, &request.event)
-                    {
-                        tracing::debug!(
-                            target: "marmot_app::relay_repair",
-                            method = "apply_account_relay_repair",
-                            error_kind = error.privacy_safe_kind(),
-                            "best-effort relay-list replication adoption failed after publish"
-                        );
-                    }
                     if let Some(state) = relay_list_state_from_event(&request.event) {
                         match kind {
                             KIND_MARMOT_INBOX_RELAY_LIST => {

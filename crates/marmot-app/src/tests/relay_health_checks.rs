@@ -2766,3 +2766,180 @@ async fn relay_repair_rejects_stale_proposal_when_pending_native_setter_director
     relay_b.server.abort();
     manual_relay.server.abort();
 }
+
+/// When an outstanding relay-list replication journal exists, `apply_relay_repair`
+/// must adopt the signed replacement events into the replication journal under
+/// its lock AFTER final revalidation and BEFORE sending them to relays. Even if
+/// the repair task is interrupted mid-publication (before relay `OK` arrives),
+/// the journal already holds the repaired events so maintenance cannot resend
+/// the superseded broken lists after restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_repair_records_replication_journal_before_publish_even_when_interrupted() {
+    let event_seen = Arc::new(Notify::new());
+    let seen_ids = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gated_url = format!("ws://{}", listener.local_addr().unwrap());
+    let gated_server = tokio::spawn({
+        let event_seen = event_seen.clone();
+        let seen_ids = seen_ids.clone();
+        async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let event_seen = event_seen.clone();
+                let seen_ids = seen_ids.clone();
+                tasks.spawn(async move {
+                    let Ok(mut socket) = accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(message)) = socket.next().await {
+                        let Message::Text(text) = message else {
+                            continue;
+                        };
+                        let Ok(frame) = serde_json::from_str::<serde_json::Value>(&text) else {
+                            continue;
+                        };
+                        if frame[0].as_str() == Some("EVENT") {
+                            let id = frame[1]["id"].as_str().unwrap_or_default().to_owned();
+                            seen_ids.lock().unwrap().push(id);
+                            event_seen.notify_one();
+                            // Intentionally hold OK indefinitely so we can
+                            // abort the repair task mid-publish.
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    let relay_b = repair_test_relay(&[]).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let account = home
+        .import_nostr_account(&keys.secret_key().to_secret_hex())
+        .unwrap();
+
+    let app = crate::MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![gated_url.clone()],
+        crate::MarmotAppConfig::default()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_deployment(crate::MarmotDeployment::neutral()),
+    );
+
+    let retired = format!(
+        "wss://{}",
+        crate::retired_relay_hosts()
+            .first()
+            .expect("retired relay host")
+    );
+    let now = crate::unix_now_seconds();
+    let old_inbox_event = signed_relay_list_event(
+        &keys,
+        10_050,
+        now.saturating_sub(60),
+        vec![
+            vec!["relay".into(), gated_url.clone()],
+            vec!["relay".into(), relay_b.url.clone()],
+            vec!["relay".into(), retired.clone()],
+        ],
+        "",
+    );
+    let old_nip65_event = signed_relay_list_event(
+        &keys,
+        10_002,
+        now.saturating_sub(60),
+        vec![
+            vec!["r".into(), gated_url.clone()],
+            vec!["r".into(), retired.clone()],
+        ],
+        "",
+    );
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.inbox = nostr_directory::relay_list_state_from_event(&old_inbox_event).unwrap();
+    lists.nip65 = nostr_directory::relay_list_state_from_event(&old_nip65_event).unwrap();
+    lists.bootstrap_relays = vec![gated_url.clone()];
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    // Seed an active replication journal holding the superseded pre-repair events.
+    app.begin_relay_list_replication(
+        &account.label,
+        vec![old_nip65_event.clone(), old_inbox_event.clone()],
+        &[cgka_traits::TransportEndpoint(gated_url.clone())],
+        &[cgka_traits::TransportEndpoint(gated_url.clone())],
+    )
+    .unwrap();
+    let before_recorded = app
+        .recorded_relay_lists(&account.label)
+        .unwrap()
+        .expect("active replication journal");
+    assert!(before_recorded.iter().any(|ev| ev.id == old_inbox_event.id));
+    assert!(before_recorded.iter().any(|ev| ev.id == old_nip65_event.id));
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let proposal = runtime
+        .propose_relay_repair(&account.label, crate::RelayRepairScope::All)
+        .await
+        .unwrap();
+    assert_eq!(proposal.mode, crate::RelayRepairMode::Applicable);
+
+    // Start apply_relay_repair and interrupt it as soon as the first signed
+    // EVENT reaches the relay (before any relay OK arrives).
+    let repair_task = tokio::spawn({
+        let runtime = runtime.clone();
+        let label = account.label.clone();
+        async move { runtime.apply_relay_repair(&label, proposal).await }
+    });
+    timeout(Duration::from_secs(5), event_seen.notified())
+        .await
+        .expect("repair should send signed EVENT to gated relay");
+    repair_task.abort();
+    let _ = repair_task.await;
+
+    // Even though publication was interrupted mid-flight, the replication
+    // journal was already updated before publish with both repaired events.
+    let after_recorded = app
+        .recorded_relay_lists(&account.label)
+        .unwrap()
+        .expect("replication journal must remain populated");
+    assert_eq!(after_recorded.len(), 2);
+    let recorded_inbox = after_recorded
+        .iter()
+        .find(|ev| ev.kind == 10_050)
+        .expect("repaired inbox event recorded");
+    let recorded_nip65 = after_recorded
+        .iter()
+        .find(|ev| ev.kind == 10_002)
+        .expect("repaired nip65 event recorded");
+    assert_ne!(recorded_inbox.id, old_inbox_event.id);
+    assert_ne!(recorded_nip65.id, old_nip65_event.id);
+    assert!(
+        !recorded_inbox
+            .tags
+            .iter()
+            .any(|tag| tag.get(1).is_some_and(|url| url == &retired)),
+        "recorded inbox event must not retain retired relay"
+    );
+    assert!(
+        !recorded_nip65
+            .tags
+            .iter()
+            .any(|tag| tag.get(1).is_some_and(|url| url == &retired)),
+        "recorded nip65 event must not retain retired relay"
+    );
+    let sent_ids = seen_ids.lock().unwrap().clone();
+    assert!(
+        sent_ids
+            .iter()
+            .any(|id| id == &recorded_inbox.id || id == &recorded_nip65.id),
+        "event sent to relay must match the replication journal entry recorded before publish"
+    );
+
+    runtime.shutdown().await;
+    gated_server.abort();
+    relay_b.server.abort();
+}

@@ -332,14 +332,31 @@ impl MarmotApp {
         label: &str,
         event: &NostrTransportEvent,
     ) -> Result<(), AppError> {
-        if !LIST_KINDS.contains(&event.kind) {
+        self.adopt_relay_list_replication_events(label, std::slice::from_ref(event))
+    }
+
+    /// Have a recorded replication follow all signed relay lists in `events`
+    /// atomically under the replication lock, before anything sends them.
+    /// Nothing is recorded when no replication is active.
+    pub(crate) fn adopt_relay_list_replication_events(
+        &self,
+        label: &str,
+        events: &[NostrTransportEvent],
+    ) -> Result<(), AppError> {
+        let mut list_events = events
+            .iter()
+            .filter(|event| LIST_KINDS.contains(&event.kind))
+            .peekable();
+        if list_events.peek().is_none() {
             return Ok(());
         }
         let _state = self.relay_list_replication_state();
         let Some(mut replication) = self.load_relay_list_replication(label)? else {
             return Ok(());
         };
-        replication.adopt(event.clone());
+        for event in list_events {
+            replication.adopt(event.clone());
+        }
         self.store_relay_list_replication(label, Some(&replication))
     }
 
