@@ -1664,6 +1664,32 @@ impl AppClient {
                 .any(|state| *state == PendingMessageNotification::Ready)
     }
 
+    /// Whether the client still holds pending subscription refresh, projection,
+    /// spill-loss, or un-published sync-summary state that a catch-up must
+    /// drain rather than short-circuiting.
+    pub(crate) fn has_pending_sync_drain_state(&self) -> bool {
+        self.has_pending_runtime_group_subscription_refresh()
+            || self.has_pending_effect_projections()
+            || self.delivery_spill.loss_recorded()
+            || self.pending_applied_sync_summary != SyncSummary::default()
+            || self.pending_failed_sync_summary != SyncSummary::default()
+            || self.pending_native_sync_summary != SyncSummary::default()
+    }
+
+    /// Reconcile routes and record a pending group-subscription refresh when
+    /// the routing table changed so a follow-up `prepare_live_drain` still
+    /// pushes the updated routes even though `self.routing` already reflects
+    /// them.
+    pub(crate) fn refresh_sync_routes_recording_pending_refresh(
+        &mut self,
+    ) -> Result<bool, AppError> {
+        let changed = self.refresh_sync_routes()?;
+        if changed {
+            self.pending_runtime_group_subscription_refresh = true;
+        }
+        Ok(changed)
+    }
+
     /// Retry an ordinary group-subscription rebuild that was deliberately
     /// moved behind live-ingest visibility. A successful rebuild disarms the
     /// intent; an error leaves it armed so the worker's bounded backoff can

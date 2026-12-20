@@ -4533,6 +4533,24 @@ impl MarmotRelayPlaneAccountAdapter {
         input
     }
 
+    /// Whether every issued subscription for this account is still intact on
+    /// the connection that opened it (no refusal, gap, post-EOSE `CLOSED` drop
+    /// or recount, connection replacement, or unresolved delivery overflow).
+    /// When `require_complete` is true, also requires
+    /// [`AccountSubscriptionInput::complete`].
+    #[doc(hidden)]
+    pub async fn account_subscriptions_reusable(&self, require_complete: bool) -> bool {
+        if self.delivery_overflow.blocks_ordinary_eose() {
+            return false;
+        }
+        self.relay_plane
+            .inner
+            .transport
+            .adapter
+            .account_subscriptions_reusable(&self.account_id, require_complete)
+            .await
+    }
+
     #[doc(hidden)]
     pub async fn receive_account_delivery(
         &self,
@@ -4546,6 +4564,13 @@ impl MarmotRelayPlaneAccountAdapter {
     pub fn try_receive_account_delivery(&self) -> Option<AccountDeliveryReceive> {
         let event = self.delivery_rx.try_lock().ok()?.try_recv().ok()?;
         Some(self.account_delivery_receive(event))
+    }
+
+    /// Whether a live delivery or overflow control record is already buffered
+    /// in the account delivery queue.
+    #[doc(hidden)]
+    pub async fn has_queued_account_delivery(&self) -> bool {
+        !self.delivery_rx.lock().await.is_empty()
     }
 
     /// Wait for a queued item, or for spilled rows to become durable. A

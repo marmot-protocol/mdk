@@ -342,6 +342,18 @@ impl ScriptedRelayMessages {
         self.send(endpoint, Self::eose_message(subscription_id));
     }
 
+    /// `endpoint` ended its stored events for `subscription_id` with a NIP-67
+    /// `auth` hint indicating stored events were withheld pending auth.
+    pub fn eose_with_auth_hint(&self, endpoint: &TransportEndpoint, subscription_id: &str) {
+        self.send(
+            endpoint,
+            RelayMessage::EndOfStoredEvents {
+                subscription_id: std::borrow::Cow::Owned(SubscriptionId::new(subscription_id)),
+                hints: Some(vec![nostr::nips::nip67::EoseHint::Auth]),
+            },
+        );
+    }
+
     /// `endpoint` closed the REQ `subscription_id`, giving `reason`.
     pub fn closed(&self, endpoint: &TransportEndpoint, subscription_id: &str, reason: &str) {
         self.send(

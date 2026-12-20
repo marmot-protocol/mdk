@@ -1608,6 +1608,26 @@ impl NostrTransportAdapter {
             .account_subscription_input(account_id)
     }
 
+    /// Whether every issued subscription for `account_id` is still intact on
+    /// the connection that opened it (no refusal, gap, post-EOSE `CLOSED` drop
+    /// or recount-in-progress, or connection replacement). When
+    /// `require_complete` is true, also requires
+    /// [`AccountSubscriptionInput::complete`].
+    ///
+    /// Use only for subscription-reuse decisions; never for cursor or coverage
+    /// qualification.
+    #[doc(hidden)]
+    pub async fn account_subscriptions_reusable(
+        &self,
+        account_id: &MemberId,
+        require_complete: bool,
+    ) -> bool {
+        self.state
+            .read()
+            .await
+            .account_subscriptions_reusable(account_id, require_complete)
+    }
+
     /// Drain replay loss into the caller's cursor/recovery fence. Import a
     /// returned loss synchronously before awaiting again, then drop the status.
     /// Its read guard keeps replay admission stable through a synchronous seal.
@@ -5053,6 +5073,50 @@ impl AccountReplayCoverage {
         }
     }
 
+    fn subscriptions_reusable(
+        &self,
+        state: &AdapterState,
+        account_id: &MemberId,
+        require_complete: bool,
+    ) -> bool {
+        if self.subscriptions.is_empty() {
+            return false;
+        }
+        if require_complete && !self.input_snapshot().complete {
+            return false;
+        }
+        self.subscriptions.iter().all(|(id, relays)| {
+            !relays.is_empty()
+                && relays.iter().all(|(relay, replay)| {
+                    if matches!(replay, RelayReplay::Refused | RelayReplay::Incomplete) {
+                        return false;
+                    }
+                    let Some(endpoint) = self
+                        .endpoint_deadlines
+                        .get(id)
+                        .and_then(|endpoints| endpoints.get(relay))
+                    else {
+                        return false;
+                    };
+                    let req_intact = if replay.input_ended() {
+                        // A post-EOSE `CLOSED` (dropped or pending recount) clears
+                        // `live_count`, and a NIP-67 `auth` (or empty `more`) hint
+                        // marks `withheld`, while historical `input_ended()` stays true.
+                        endpoint.live_count.is_some_and(|count| !count.withheld)
+                    } else {
+                        !matches!(endpoint.reply_source, ReplayReplySource::Stopped)
+                    };
+                    // Require a recorded, still-matching connection (matching
+                    // `ReplayEndpointView::streaming()`): an unknown original
+                    // connection cannot prove the REQ is still live.
+                    req_intact
+                        && endpoint.connection.is_some_and(|connection| {
+                            state.relay_connection(account_id, *relay) == Some(connection)
+                        })
+                })
+        })
+    }
+
     fn snapshot_with(&self, ended: impl Fn(RelayReplay) -> bool) -> AccountSubscriptionEose {
         let mut progress = AccountSubscriptionEose {
             subscriptions: self.subscriptions.len(),
@@ -6074,6 +6138,18 @@ impl AdapterState {
             .get(account_id)
             .map(AccountReplayCoverage::input_snapshot)
             .unwrap_or_default()
+    }
+
+    fn account_subscriptions_reusable(
+        &self,
+        account_id: &MemberId,
+        require_complete: bool,
+    ) -> bool {
+        self.account_replay_coverage
+            .get(account_id)
+            .is_some_and(|coverage| {
+                coverage.subscriptions_reusable(self, account_id, require_complete)
+            })
     }
 
     fn record_subscription_first_event(
@@ -8542,5 +8618,224 @@ mod batch_tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn account_subscriptions_reusable_rejects_dropped_recounting_and_disconnected_reqs() {
+        let relay = TransportEndpoint("wss://relay.example".to_owned());
+        let account = MemberId::new(vec![0xA1; 32]);
+        let client = Arc::new(ConnectionRelayClient::default());
+        client.reports(Some(RelayConnection::new(1, 1)));
+        let adapter = NostrTransportAdapter::new(client.clone());
+
+        assert!(
+            !adapter
+                .account_subscriptions_reusable(&account, false)
+                .await,
+            "unactivated account has no reusable subscriptions"
+        );
+
+        adapter
+            .activate_account(TransportAccountActivation {
+                account_id: account.clone(),
+                inbox_endpoints: vec![relay.clone()],
+                group_subscriptions: Vec::new(),
+                since: Some(Timestamp(100)),
+            })
+            .await
+            .unwrap();
+        let inbox_id = adapter
+            .state
+            .read()
+            .await
+            .account_subscription_ids(&account)
+            .into_iter()
+            .next()
+            .expect("inbox subscription id");
+
+        assert!(
+            !adapter.account_subscriptions_reusable(&account, true).await,
+            "awaiting subscription is not complete"
+        );
+        assert!(
+            adapter
+                .account_subscriptions_reusable(&account, false)
+                .await,
+            "awaiting subscription on an open connection remains intact for post-join drain"
+        );
+
+        // Pre-EOSE dropped refusal settles input, never completes, and is not reusable.
+        adapter
+            .handle_relay_closed(
+                relay.clone(),
+                inbox_id.clone(),
+                SubscriptionRefusal {
+                    category: Some(TransportEndpointRejectionCategory::Restricted),
+                    disposition: SubscriptionRefusalDisposition::Dropped,
+                },
+            )
+            .await;
+        let input = adapter.account_subscription_input(&account).await;
+        assert!(input.settled && !input.complete);
+        assert!(!adapter.account_subscriptions_reusable(&account, true).await);
+        assert!(
+            !adapter
+                .account_subscriptions_reusable(&account, false)
+                .await
+        );
+
+        // Fresh activation reaches EOSE cleanly.
+        adapter
+            .activate_account(TransportAccountActivation {
+                account_id: account.clone(),
+                inbox_endpoints: vec![relay.clone()],
+                group_subscriptions: Vec::new(),
+                since: Some(Timestamp(100)),
+            })
+            .await
+            .unwrap();
+        let inbox_id = adapter
+            .state
+            .read()
+            .await
+            .account_subscription_ids(&account)
+            .into_iter()
+            .next()
+            .expect("fresh inbox subscription id");
+        adapter
+            .handle_relay_eose(relay.clone(), inbox_id.clone())
+            .await;
+        assert!(adapter.account_subscriptions_reusable(&account, true).await);
+
+        // Post-EOSE Pending CLOSED clears live_count while recounting, then restores after EOSE.
+        adapter
+            .handle_relay_closed(
+                relay.clone(),
+                inbox_id.clone(),
+                SubscriptionRefusal {
+                    category: Some(TransportEndpointRejectionCategory::RateLimited),
+                    disposition: SubscriptionRefusalDisposition::Pending,
+                },
+            )
+            .await;
+        assert!(adapter.account_subscription_input(&account).await.complete);
+        assert!(
+            !adapter.account_subscriptions_reusable(&account, true).await,
+            "pending post-EOSE CLOSED must disable reuse until restored EOSE arrives"
+        );
+        adapter
+            .handle_relay_eose(relay.clone(), inbox_id.clone())
+            .await;
+        assert!(adapter.account_subscriptions_reusable(&account, true).await);
+
+        // Silent connection replacement immediately invalidates reuse even before notification.
+        client.reports(Some(RelayConnection::new(1, 2)));
+        assert!(!adapter.account_subscriptions_reusable(&account, true).await);
+        assert!(
+            !adapter
+                .account_subscriptions_reusable(&account, false)
+                .await
+        );
+        client.reports(Some(RelayConnection::new(1, 1)));
+        assert!(adapter.account_subscriptions_reusable(&account, true).await);
+
+        // Post-EOSE Dropped CLOSED preserves historical `complete` but permanently ends reuse.
+        adapter
+            .handle_relay_closed(
+                relay.clone(),
+                inbox_id,
+                SubscriptionRefusal {
+                    category: Some(TransportEndpointRejectionCategory::Error),
+                    disposition: SubscriptionRefusalDisposition::Dropped,
+                },
+            )
+            .await;
+        assert!(adapter.account_subscription_input(&account).await.complete);
+        assert!(!adapter.account_subscriptions_reusable(&account, true).await);
+        assert!(
+            !adapter
+                .account_subscriptions_reusable(&account, false)
+                .await
+        );
+
+        // NIP-67 `auth` (and empty `more`) EOSE hints settle input with
+        // `withheld = true`; reuse must be rejected so wake #1 reissues after auth.
+        for reply in [
+            EoseReply {
+                sent_nothing: true,
+                more: false,
+                auth: true,
+            },
+            EoseReply {
+                sent_nothing: true,
+                more: true,
+                auth: false,
+            },
+        ] {
+            adapter
+                .activate_account(TransportAccountActivation {
+                    account_id: account.clone(),
+                    inbox_endpoints: vec![relay.clone()],
+                    group_subscriptions: Vec::new(),
+                    since: Some(Timestamp(100)),
+                })
+                .await
+                .unwrap();
+            let inbox_id = adapter
+                .state
+                .read()
+                .await
+                .account_subscription_ids(&account)
+                .into_iter()
+                .next()
+                .expect("withheld inbox subscription id");
+            adapter
+                .handle_relay_eose_reply(relay.clone(), inbox_id, reply)
+                .await;
+            assert!(adapter.account_subscription_input(&account).await.complete);
+            assert!(
+                !adapter.account_subscriptions_reusable(&account, true).await,
+                "withheld EOSE reply must not be treated as reusable"
+            );
+            assert!(
+                !adapter
+                    .account_subscriptions_reusable(&account, false)
+                    .await,
+                "withheld EOSE reply must fail reuse even when require_complete is false"
+            );
+        }
+
+        // An endpoint that reaches EOSE without a recorded connection cannot
+        // prove the REQ is still live, so reuse fails closed.
+        client.reports(None);
+        adapter
+            .activate_account(TransportAccountActivation {
+                account_id: account.clone(),
+                inbox_endpoints: vec![relay.clone()],
+                group_subscriptions: Vec::new(),
+                since: Some(Timestamp(100)),
+            })
+            .await
+            .unwrap();
+        let inbox_id = adapter
+            .state
+            .read()
+            .await
+            .account_subscription_ids(&account)
+            .into_iter()
+            .next()
+            .expect("connectionless inbox subscription id");
+        adapter.handle_relay_eose(relay.clone(), inbox_id).await;
+        assert!(adapter.account_subscription_input(&account).await.complete);
+        assert!(
+            !adapter.account_subscriptions_reusable(&account, true).await,
+            "EOSE without a recorded connection must fail reuse"
+        );
+        assert!(
+            !adapter
+                .account_subscriptions_reusable(&account, false)
+                .await,
+            "unrecorded connection must fail reuse even when require_complete is false"
+        );
     }
 }
