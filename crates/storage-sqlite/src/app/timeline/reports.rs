@@ -41,17 +41,72 @@ pub struct ReportDismissalPage {
 pub(super) fn refresh(conn: &Connection, group: &str, target: &str) -> StorageResult<()> {
     let group = canonical_group_id_hex(group);
     let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group.as_ref())?;
-    let original = raw_app_event_chain_tx(conn, &chain, target)?;
+    refresh_in_chain(conn, &chain, target)
+}
+
+/// Reconcile `content_reports` for every chat message in `chain` during a full
+/// timeline rebuild without paying per-message queries for unreported rows.
+///
+/// Only targets that already hold a `content_reports` row or have a `kind = 1984`
+/// modifier edge in `chain` can change; every other chat message is a proven
+/// no-op (mdk#4517).
+pub(super) fn refresh_chain(
+    conn: &Connection,
+    chain: &[String],
+    chat_ids: &HashSet<String>,
+) -> StorageResult<()> {
+    if chain.is_empty() || chat_ids.is_empty() {
+        return Ok(());
+    }
+    let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
+    let mut query_params: Vec<rusqlite::types::Value> =
+        Vec::with_capacity(chain.len().saturating_mul(2) + 1);
+    for hop in chain {
+        query_params.push(rusqlite::types::Value::Text(hop.clone()));
+    }
+    for hop in chain {
+        query_params.push(rusqlite::types::Value::Text(hop.clone()));
+    }
+    query_params.push(rusqlite::types::Value::Integer(u64_to_i64(
+        MARMOT_APP_EVENT_KIND_REPORT,
+    )?));
+    let dirty_targets: Vec<String> = conn
+        .prepare_cached(&format!(
+            "SELECT DISTINCT message_id_hex
+             FROM content_reports
+             WHERE {group_clause}
+             UNION
+             SELECT DISTINCT target_message_id_hex
+             FROM message_modifier_edges
+             WHERE {group_clause} AND kind = ?"
+        ))
+        .storage()?
+        .query_map(params_from_iter(query_params), |row| {
+            row.get::<_, String>(0)
+        })
+        .storage()?
+        .collect::<Result<Vec<_>, _>>()
+        .storage()?;
+    for target in dirty_targets {
+        if chat_ids.contains(target.as_str()) {
+            refresh_in_chain(conn, chain, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn refresh_in_chain(conn: &Connection, chain: &[String], target: &str) -> StorageResult<()> {
+    let original = raw_app_event_chain_tx(conn, chain, target)?;
     let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
     conn.prepare_cached(&format!(
         "DELETE FROM content_reports WHERE {group_clause} AND message_id_hex=?"
     ))
     .storage()?
-    .execute(chain_params(&chain, params![target]))
+    .execute(chain_params(chain, params![target]))
     .storage()?;
 
     for report in
-        app_events_targeting_message_chain_tx(conn, &chain, MARMOT_APP_EVENT_KIND_REPORT, target)?
+        app_events_targeting_message_chain_tx(conn, chain, MARMOT_APP_EVENT_KIND_REPORT, target)?
     {
         let Some(reference) = parse_report(&report.tags, &report.plaintext) else {
             continue;
@@ -624,11 +679,19 @@ impl SqliteAppStorage {
                     }
                 }
                 if matches!(event.kind, 1984 | 1985 | 4891) {
-                    conn.execute_cached(
-                        "DELETE FROM message_timeline
-                         WHERE group_id_hex = ?1 AND message_id_hex = ?2",
-                        params![event.group_id_hex, event.message_id_hex],
-                    ).storage()?;
+                    let deleted = conn
+                        .execute_cached(
+                            "DELETE FROM message_timeline
+                             WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+                            params![event.group_id_hex, event.message_id_hex],
+                        )
+                        .storage()?;
+                    if deleted > 0 {
+                        crate::app::chat_list::invalidate_unprojected_hop_head_unread_readiness_tx(
+                            &conn,
+                            &event.group_id_hex,
+                        )?;
+                    }
                 }
                 let ids = affected_timeline_message_ids_for_parts_tx(
                     &conn, &event.group_id_hex, &event.message_id_hex, event.kind, &event.tags,
@@ -652,6 +715,9 @@ impl SqliteAppStorage {
                 updates.push(TimelineProjectionUpdate {
                     group_id_hex: group, messages, changes,
                 });
+            }
+            if !updates.is_empty() {
+                crate::app::account_projection::bump_chat_list_write_epoch_tx(&conn)?;
             }
             let cursor = if events.len() < limit {
                 through
@@ -1592,7 +1658,9 @@ mod tests {
                 authenticated_at: Timestamp(150),
             })
             .unwrap();
-        store.stitch_all_pending_reinit_continuity(200).unwrap();
+        store
+            .stitch_all_pending_reinit_continuity(200, "", &|_, _| false)
+            .unwrap();
 
         let mut g1_target = target();
         g1_target.group_id_hex = g1.clone();
@@ -1657,5 +1725,266 @@ mod tests {
         forged.group_id_hex = g2.clone();
         record(&app, &forged);
         assert!(app.timeline_message(&g2, &id(10)).unwrap().is_none());
+    }
+
+    #[test]
+    fn rebuild_message_timeline_refreshes_only_reported_targets() {
+        // mdk#4517: full timeline rebuild must reconcile only targets with
+        // existing content_reports or kind-1984 modifier edges, avoiding an
+        // N+1 report query loop across unreported chat messages.
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+        let group = id(99);
+        record(&app, &target());
+        record(&app, &report(2));
+        for n in 20u8..120u8 {
+            record(&app, &event(n, 10, 9, Vec::new(), "unreported chat"));
+        }
+        // Record a second report targeting id(20), then mark its app_event
+        // invalidated directly without touching content_reports so the stale
+        // projection row obeys FK constraints and refresh_chain must clean it up.
+        let mut stale_report = event(
+            3,
+            11,
+            1984,
+            vec![
+                vec!["e".into(), id(20), "spam".into()],
+                vec!["p".into(), id(10)],
+            ],
+            "stale report",
+        );
+        stale_report.recorded_at = 5;
+        record(&app, &stale_report);
+        assert!(
+            app.timeline_message(&group, &id(20))
+                .unwrap()
+                .unwrap()
+                .has_reports
+        );
+        {
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "UPDATE app_events SET invalidated = 1 WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+                params![&group, id(3)],
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM message_modifier_edges WHERE group_id_hex = ?1 AND modifier_message_id_hex = ?2",
+                params![&group, id(3)],
+            )
+            .unwrap();
+        }
+        app.rebuild_message_timeline_for_group(&group).unwrap();
+
+        let reports = app.content_reports(&group, None, None, 10).unwrap().reports;
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].message_id_hex, id(1));
+        assert!(
+            app.timeline_message(&group, &id(1))
+                .unwrap()
+                .unwrap()
+                .has_reports
+        );
+        assert!(
+            !app.timeline_message(&group, &id(20))
+                .unwrap()
+                .unwrap()
+                .has_reports
+        );
+
+        // Measure `rebuild_message_timeline_for_group_tx` end-to-end (not just
+        // `refresh_chain` in isolation): with 101 chat messages and only 1
+        // reported target, the full rebuild must issue O(1) `content_reports`
+        // statements rather than an N+1 per-chat report reconciliation loop.
+        use crate::base::query_work_test_support::{QUERY_MEASUREMENT, measured};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+        let report_statements = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&report_statements);
+        {
+            let mut conn = store.lock().unwrap();
+            conn.trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: rusqlite::trace::TraceEvent<'_>| {
+                    if let rusqlite::trace::TraceEvent::Stmt(stmt, _) = event
+                        && stmt.sql().contains("content_reports")
+                    {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                }),
+            )
+            .unwrap();
+        }
+        {
+            let conn = store.lock().unwrap();
+            crate::app::timeline::rebuild_message_timeline_for_group_tx(&conn, &group).unwrap();
+        }
+        store
+            .lock()
+            .unwrap()
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::empty(),
+                None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+            )
+            .unwrap();
+        let report_stmt_count = report_statements.load(Ordering::SeqCst);
+        assert!(
+            report_stmt_count <= 8,
+            "rebuild_message_timeline_for_group_tx issued {report_stmt_count} content_reports statements across 101 chats (expected O(1) via refresh_chain)"
+        );
+        measured(
+            &store,
+            "rebuild_message_timeline_for_group_tx on 101 chats / 1 report",
+            35_000,
+            || {
+                let conn = store.lock().unwrap();
+                crate::app::timeline::rebuild_message_timeline_for_group_tx(&conn, &group).unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn backfill_content_reports_advances_foreign_app_write_epoch_for_deletion_and_existing_edit_edge()
+     {
+        // mdk#4517: standalone `backfill_content_reports` can repair
+        // `message_timeline` without writing any triggered durable table (a
+        // historical `kind = 5` deletion skips modifier-edge insertion, and a
+        // historical edit whose `message_modifier_edges` row already exists
+        // hits `INSERT OR IGNORE`). Both paths must bump
+        // `app_chat_list_write_epoch` so another connection invalidates its
+        // warmed chat-list preview.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("backfill-epoch.db");
+        let key = crate::SqlCipherKey::raw([0x63; 32]);
+        let observer = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        let writer = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        let obs_app = observer.app_storage();
+        let w_app = writer.app_storage();
+        let group = id(99);
+        let read_msg = id(5);
+        let target_del = id(10);
+        let target_edit = id(20);
+
+        w_app
+            .save_account_projection_state(
+                &crate::StoredAccountState {
+                    label: "alice".to_owned(),
+                    seen_events: Vec::new(),
+                    last_transport_timestamp: Some(10),
+                    groups: vec![crate::StoredAccountGroup {
+                        group_id_hex: group.clone(),
+                        endpoint: "wss://relay.example".to_owned(),
+                        profile_name: "Backfill Chat".to_owned(),
+                        profile_description: String::new(),
+                        image_hash_hex: String::new(),
+                        image_key_hex: String::new(),
+                        image_nonce_hex: String::new(),
+                        image_upload_key_hex: String::new(),
+                        image_media_type: None,
+                        admin_keys_hex: String::new(),
+                        archived: false,
+                        pending_confirmation: false,
+                        welcomer_account_id_hex: None,
+                        via_welcome_message_id_hex: None,
+                        self_membership: crate::SelfMembership::Member,
+                        nostr_routing_last_epoch: 0,
+                        prior_nostr_routes: Vec::new(),
+                        member_count: Some(3),
+                        direct_member_ids_hex: None,
+                        presentation_member_ids_hex: None,
+                        reinitialized: false,
+                        components: Vec::new(),
+                    }],
+                },
+                32,
+                300,
+            )
+            .unwrap();
+        // Record read anchor, deletion target + kind=5 deletion, and edit target + kind=1009 edit.
+        for ev in [
+            event(5, 9, MARMOT_APP_EVENT_KIND_CHAT, vec![], "read anchor"),
+            event(10, 9, MARMOT_APP_EVENT_KIND_CHAT, vec![], "secret body"),
+            event(
+                11,
+                9,
+                MARMOT_APP_EVENT_KIND_DELETE,
+                vec![vec!["e".into(), target_del.clone()]],
+                "",
+            ),
+            event(20, 9, MARMOT_APP_EVENT_KIND_CHAT, vec![], "before edit"),
+            event(
+                21,
+                9,
+                cgka_traits::app_event::MARMOT_APP_EVENT_KIND_EDIT,
+                vec![vec!["e".into(), target_edit.clone()]],
+                "after edit",
+            ),
+        ] {
+            w_app.record_app_event(&ev).unwrap();
+        }
+        // Make `read_msg` the read marker (so neither target matches the read marker update),
+        // simulate stale pre-backfill timeline rows, warm the chat list, and rewind
+        // `content_report_backfill` so `backfill_content_reports(1)` processes `del_ev` then `edit_ev`.
+        w_app
+            .mark_timeline_message_read(&id(98), &group, &read_msg, &|_, _| false)
+            .unwrap();
+        {
+            let conn = writer.lock().unwrap();
+            conn.execute(
+                "UPDATE message_timeline SET deleted = 0, plaintext = 'stale secret'
+                 WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+                params![&group, &target_del],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE message_timeline SET plaintext = 'stale before edit'
+                 WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+                params![&group, &target_edit],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE content_report_backfill SET after_order = 0, through_order = (SELECT MAX(insert_order) FROM app_events) WHERE singleton = 1",
+                [],
+            )
+            .unwrap();
+        }
+        w_app
+            .refresh_chat_list_row(&id(99), &group, &|_, _| false)
+            .unwrap();
+
+        // 1. Historical `kind = 5` deletion backfill (skips modifier-edge insertion).
+        let epoch_before_del = obs_app.foreign_app_write_epoch().expect("open epoch");
+        let del_updates = w_app.backfill_content_reports(1).unwrap();
+        assert_eq!(del_updates.len(), 1);
+        assert!(
+            w_app
+                .timeline_message(&group, &target_del)
+                .unwrap()
+                .unwrap()
+                .deleted
+        );
+        let epoch_after_del = obs_app.foreign_app_write_epoch().expect("open epoch");
+        assert!(
+            epoch_after_del > epoch_before_del,
+            "kind=5 deletion backfill must advance foreign_app_write_epoch: before={epoch_before_del}, after={epoch_after_del}"
+        );
+
+        // 2. Historical `kind = 1009` edit backfill whose `message_modifier_edges`
+        //    row already exists (`INSERT OR IGNORE` is a no-op).
+        let edit_updates = w_app.backfill_content_reports(1).unwrap();
+        assert_eq!(edit_updates.len(), 1);
+        assert_eq!(
+            w_app
+                .timeline_message(&group, &target_edit)
+                .unwrap()
+                .unwrap()
+                .plaintext,
+            "after edit"
+        );
+        let epoch_after_edit = obs_app.foreign_app_write_epoch().expect("open epoch");
+        assert!(
+            epoch_after_edit > epoch_after_del,
+            "existing-edge edit backfill must advance foreign_app_write_epoch: before={epoch_after_del}, after={epoch_after_edit}"
+        );
     }
 }

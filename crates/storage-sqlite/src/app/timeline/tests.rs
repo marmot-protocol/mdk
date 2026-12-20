@@ -5774,7 +5774,7 @@ fn stitch_groups(
             .unwrap();
     }
     account
-        .stitch_all_pending_reinit_continuity(stitched_at)
+        .stitch_all_pending_reinit_continuity(stitched_at, "", &|_, _| false)
         .unwrap();
 }
 

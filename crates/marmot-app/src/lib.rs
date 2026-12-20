@@ -4673,6 +4673,21 @@ impl MarmotApp {
         Ok(row)
     }
 
+    fn sync_chat_list_row(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+    ) -> Result<Option<ChatListRow>, AppError> {
+        let account = self.account_home().account(label)?;
+        let classifier = Self::chat_list_mention_classifier(&account.account_id_hex);
+        let mut row = self
+            .account_storage(&account.label)?
+            .app_storage()
+            .sync_chat_list_row(&account.account_id_hex, group_id_hex, &classifier)?;
+        self.hydrate_chat_list_row(row.as_mut());
+        Ok(row)
+    }
+
     fn refresh_chat_list_row_for_messages(
         &self,
         label: &str,
@@ -6047,7 +6062,12 @@ impl MarmotApp {
             },
             &[],
             &[],
+            None,
         )?;
+        // No-worker archive writes bypass the sync checkpoint's foreign-commit
+        // check, so keep invalidating the account's warmed chat list here so
+        // concurrent changes from another connection surface on the next read.
+        self.invalidate_chat_list_projection(label);
         Ok(group)
     }
 
@@ -7603,21 +7623,37 @@ impl MarmotApp {
         delta: &AccountState,
         frontiers_to_clear: &[(String, u64)],
         application_event_ids_to_ack: &[MessageId],
+        local_account_id_hex: Option<&str>,
     ) -> Result<(), AppError> {
-        self.account_storage(&delta.label)?
-            .app_storage().save_account_projection_delta_clearing_local_group_deletion_frontiers_and_acking_application_events(
+        let storage = self.account_storage(&delta.label)?;
+        let owned_account_id_hex;
+        let account_id_hex = if delta.groups.is_empty() {
+            ""
+        } else {
+            match local_account_id_hex {
+                Some(id) => id,
+                None => {
+                    owned_account_id_hex =
+                        self.account_home().account(&delta.label)?.account_id_hex;
+                    owned_account_id_hex.as_str()
+                }
+            }
+        };
+        let classifier = Self::chat_list_mention_classifier(account_id_hex);
+        storage
+            .app_storage()
+            .save_account_projection_delta_and_refresh_dirty_chat_list_rows(
                 &stored_state_from_account_state(delta),
                 MAX_SEEN_EVENT_IDS,
                 TRANSPORT_CURSOR_MAX_FUTURE_SKEW.as_secs(),
                 frontiers_to_clear,
                 application_event_ids_to_ack,
+                account_id_hex,
+                &classifier,
             )?;
-        self.inner
-            .chat_list_projection_stale
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .invalidate(&delta.label);
-        self.inner.presentation_signals.wake_account(&delta.label);
+        if !delta.groups.is_empty() {
+            self.inner.presentation_signals.wake_account(&delta.label);
+        }
         Ok(())
     }
 
@@ -7626,10 +7662,10 @@ impl MarmotApp {
         delta: &AccountState,
         frontiers_to_clear: &[(String, u64)],
         application_event_ids_to_ack: &[MessageId],
+        local_account_id_hex: &str,
         group_id_hex: &str,
     ) -> Result<ChatListRow, AppError> {
-        let account = self.account_home().account(&delta.label)?;
-        let classifier = Self::chat_list_mention_classifier(&account.account_id_hex);
+        let classifier = Self::chat_list_mention_classifier(local_account_id_hex);
         let has_other_dirty_groups = delta
             .groups
             .iter()
@@ -7643,7 +7679,7 @@ impl MarmotApp {
                 TRANSPORT_CURSOR_MAX_FUTURE_SKEW.as_secs(),
                 frontiers_to_clear,
                 application_event_ids_to_ack,
-                &account.account_id_hex,
+                local_account_id_hex,
                 group_id_hex,
                 &classifier,
             )?
@@ -8587,6 +8623,8 @@ impl MarmotApp {
         events: &[storage_sqlite::ImportedAppEvent],
         links: &[history_bundle::ReInitLink],
     ) -> Result<(usize, Option<AppProjectionUpdate>, bool), AppError> {
+        let account = self.account_home().account(label)?;
+        let mention_classifier = Self::chat_list_mention_classifier(&account.account_id_hex);
         let storage = self.account_storage(label)?;
         let import = || {
             cgka_traits::StorageProvider::with_transaction(&storage, |storage| {
@@ -8599,6 +8637,7 @@ impl MarmotApp {
                         link.old_epoch,
                         link.ciphersuite,
                         stitched_at,
+                        (&account.account_id_hex, &mention_classifier),
                     )?;
                 }
                 let import = storage.app_storage().import_app_events_with_provenance(
@@ -8608,6 +8647,16 @@ impl MarmotApp {
                     unix_now_seconds(),
                 )?;
                 if import.update.changes.is_empty() {
+                    if linked {
+                        let head_hex = storage
+                            .app_storage()
+                            .resolve_reinit_lineage_head_hex_rw(group_id_hex)?;
+                        let _ = storage.app_storage().sync_chat_list_row(
+                            &account.account_id_hex,
+                            &head_hex,
+                            &mention_classifier,
+                        )?;
+                    }
                     return Ok((import.imported, None, linked));
                 }
                 let head_hex = storage

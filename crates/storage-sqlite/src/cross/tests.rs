@@ -1614,7 +1614,9 @@ fn stitched_reinit_head_wipe_clears_predecessor_and_retains_lineage_guard() {
         authenticated_at: Timestamp(300),
     };
     store.record_group_reinit_lineage(&edge).unwrap();
-    store.stitch_all_pending_reinit_continuity(400).unwrap();
+    store
+        .stitch_all_pending_reinit_continuity(400, "", &|_, _| false)
+        .unwrap();
 
     assert!(store.delete_local_group_data(&g2_hex).unwrap().did_delete());
     assert_eq!(count(&store, "SELECT count(*) FROM account_groups"), 0);
@@ -1719,7 +1721,9 @@ fn stitched_reinit_predecessor_wipe_detaches_prefix_and_reanchors_surviving_head
             authenticated_at: Timestamp(300),
         })
         .unwrap();
-    store.stitch_all_pending_reinit_continuity(400).unwrap();
+    store
+        .stitch_all_pending_reinit_continuity(400, "", &|_, _| false)
+        .unwrap();
 
     // Case A: wiping G1 detaches G1 -> G2 while [G2, G3] survives and shifts G3 read order class 9 -> 5.
     assert!(store.delete_local_group_data(&g1_hex).unwrap().did_delete());
@@ -1823,7 +1827,9 @@ fn stitched_reinit_predecessor_forget_clears_edge_forgets_pred_and_reanchors_hea
             authenticated_at: Timestamp(300),
         })
         .unwrap();
-    store.stitch_all_pending_reinit_continuity(350).unwrap();
+    store
+        .stitch_all_pending_reinit_continuity(350, "", &|_, _| false)
+        .unwrap();
 
     assert!(
         store
@@ -1890,7 +1896,7 @@ fn detached_reinit_predecessor_blocks_restitch_and_is_cleared_by_import_or_forge
     store.record_group_reinit_lineage(&edge).unwrap();
     assert_eq!(
         store
-            .stitch_all_pending_reinit_continuity(350)
+            .stitch_all_pending_reinit_continuity(350, "", &|_, _| false)
             .unwrap()
             .len(),
         1
@@ -1918,7 +1924,7 @@ fn detached_reinit_predecessor_blocks_restitch_and_is_cleared_by_import_or_forge
     );
     assert!(
         store
-            .stitch_all_pending_reinit_continuity(400)
+            .stitch_all_pending_reinit_continuity(400, "", &|_, _| false)
             .unwrap()
             .is_empty(),
         "detached predecessor must not re-stitch while durable lineage guard persists"
@@ -1926,7 +1932,14 @@ fn detached_reinit_predecessor_blocks_restitch_and_is_cleared_by_import_or_forge
 
     // Explicit history/backup import clears app_group_reinit_detached and re-stitches cleanly.
     store
-        .ensure_hidden_reinit_predecessor_for_import(&g1_hex, &g2_hex, 4, 0x0021, 450)
+        .ensure_hidden_reinit_predecessor_for_import(
+            &g1_hex,
+            &g2_hex,
+            4,
+            0x0021,
+            450,
+            ("", &|_, _| false),
+        )
         .unwrap();
     assert_eq!(
         count(&store, "SELECT count(*) FROM app_group_reinit_detached"),
@@ -2041,7 +2054,9 @@ fn stitched_reinit_prefix_wipe_and_forget_purge_head_preview_and_unread_rows() {
                 authenticated_at: Timestamp(100),
             })
             .unwrap();
-        store.stitch_all_pending_reinit_continuity(120).unwrap();
+        store
+            .stitch_all_pending_reinit_continuity(120, "", &|_, _| false)
+            .unwrap();
 
         store
             .lock()
@@ -2161,7 +2176,9 @@ fn stitched_reinit_prefix_wipe_and_forget_purge_head_preview_and_unread_rows() {
             authenticated_at: Timestamp(200),
         })
         .unwrap();
-    store.stitch_all_pending_reinit_continuity(250).unwrap();
+    store
+        .stitch_all_pending_reinit_continuity(250, "", &|_, _| false)
+        .unwrap();
     store
         .lock()
         .unwrap()
@@ -2283,7 +2300,9 @@ fn stitch_batch_interrupted_after_a_commit_returns_the_committed_edges() {
             .unwrap();
     }
 
-    let first = store.stitch_all_pending_reinit_continuity(400).unwrap();
+    let first = store
+        .stitch_all_pending_reinit_continuity(400, "", &|_, _| false)
+        .unwrap();
     assert_eq!(
         first
             .iter()
@@ -2301,7 +2320,9 @@ fn stitch_batch_interrupted_after_a_commit_returns_the_committed_edges() {
         .unwrap()
         .execute_batch("DROP TRIGGER fail_second_hop;")
         .unwrap();
-    let retried = store.stitch_all_pending_reinit_continuity(401).unwrap();
+    let retried = store
+        .stitch_all_pending_reinit_continuity(401, "", &|_, _| false)
+        .unwrap();
     assert_eq!(
         retried
             .iter()
@@ -2426,7 +2447,9 @@ fn forget_group_local_data_cleans_small_state_invitation_decisions_and_attachmen
             authenticated_at: Timestamp(150),
         })
         .unwrap();
-    store.stitch_all_pending_reinit_continuity(160).unwrap();
+    store
+        .stitch_all_pending_reinit_continuity(160, "", &|_, _| false)
+        .unwrap();
 
     // Seed retained attachments after stitching so deleting `app_events` fires
     // the `attachment_body_acquisition_removed` BEFORE DELETE trigger during

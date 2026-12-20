@@ -81,11 +81,14 @@ pub(crate) const TIMELINE: CacheSchema = CacheSchema {
 /// Version 5 continues the counter `chat_list_projection_meta` held: version
 /// 1 counted unread mentions (#750), 2 projected kind-1210 membership rows
 /// (#822), 3 stored per-message unread membership, 5 counted NIP-22 thread
-/// messages as activity. Migration 0243 recorded each database's stored
-/// number, so one built at 5 adopts its tables without a rebuild.
+/// messages as activity. Version 6 keeps the version-5 table shape and bumps
+/// the version once so upgraded databases rebuild unread state under the
+/// correlated `kind = 1210` `account_groups` predicate (dropping any phantom
+/// group-system unreads on unnamed 2-member direct chats and ineligible ReInit
+/// hops) and re-verify legacy stitched unread membership (mdk#4517).
 pub(crate) const CHAT_LIST: CacheSchema = CacheSchema {
     name: "chat_list",
-    version: 5,
+    version: 6,
     tables: &[
         "chat_list_navigation_meta",
         "chat_list_unread_dirty_messages",
@@ -152,6 +155,7 @@ pub(crate) fn install(
             }
             conn.execute_batch(cache.ddl).storage()?;
             (cache.rebuild)(&conn, context)?;
+            crate::app::account_projection::bump_chat_list_write_epoch_tx(&conn)?;
             record_version_tx(&conn, cache.name, cache.version)
         })?;
     }
@@ -192,6 +196,7 @@ fn ensure_stitched_reinit_timelines_reprojected(
             for group_id_hex in successors {
                 heads.insert(resolve_reinit_head_hex_tx(&conn, &group_id_hex)?);
             }
+            let rebuilt_any = !heads.is_empty();
             for head_hex in heads {
                 rebuild_message_timeline_preserving_recovered_tags_tx(&conn, &head_hex)?;
                 rebuild_existing_chat_list_row_for_group_tx(
@@ -200,6 +205,9 @@ fn ensure_stitched_reinit_timelines_reprojected(
                     &head_hex,
                     context.mention_classifier,
                 )?;
+            }
+            if rebuilt_any {
+                crate::app::account_projection::bump_chat_list_write_epoch_tx(&conn)?;
             }
         }
         record_version_tx(
@@ -235,17 +243,21 @@ fn ensure_unstitched_reinit_dividers_cleaned(
             let system_kind =
                 i64::try_from(cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM)
                     .unwrap_or(1210);
-            conn.execute(
-                "DELETE FROM message_timeline
-                 WHERE kind = ?1
-                   AND tags_json = ?2
-                   AND NOT EXISTS (
-                       SELECT 1 FROM app_group_reinit_continuity
-                       WHERE lower(predecessor_group_id_hex) = lower(message_timeline.group_id_hex)
-                   )",
-                rusqlite::params![system_kind, &reinit_system_tags],
-            )
-            .storage()?;
+            let deleted = conn
+                .execute(
+                    "DELETE FROM message_timeline
+                     WHERE kind = ?1
+                       AND tags_json = ?2
+                       AND NOT EXISTS (
+                           SELECT 1 FROM app_group_reinit_continuity
+                           WHERE lower(predecessor_group_id_hex) = lower(message_timeline.group_id_hex)
+                       )",
+                    rusqlite::params![system_kind, &reinit_system_tags],
+                )
+                .storage()?;
+            if deleted > 0 {
+                crate::app::account_projection::bump_chat_list_write_epoch_tx(&conn)?;
+            }
         }
         record_version_tx(
             &conn,
