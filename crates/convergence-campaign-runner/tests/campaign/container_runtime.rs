@@ -5,21 +5,21 @@ use std::path::{Path, PathBuf};
 
 use cgka_conformance_simulator::process_orchestrator::ProcessScenarioReportV1;
 use cgka_conformance_simulator::{
-    QuiescencePolicy, ScenarioAccountV2, ScenarioDeviceV2, ScenarioProcessV2, ScenarioRelayV2,
-    ScenarioSpec, ScenarioStep, ScenarioTopologyV2, assert_default_protocol_projection_pq,
+    ScenarioSpec, ScenarioStep, assert_default_protocol_projection_pq,
     canonical_scenario_ir_sha256, cross_route_app_runtime_recovery_public_scenario,
     validate_cross_route_public_process_report,
 };
 use convergence_campaign_runner::{
     ContainerBackendV1, DistributedBackendV1, DistributedCampaignManifestV1, DistributedFaultV1,
-    DistributedParticipantV1, FaultPeerV1, OciRuntimeV1, ParticipantCiphersuiteModeV1,
-    ScenarioArtifactV1, ScheduledFaultV1, run_manifest,
+    DistributedRunReceiptV1, FaultPeerV1, OciRuntimeV1, ParticipantCiphersuiteModeV1,
+    ScenarioArtifactV1, run_manifest,
 };
 use sha2::Digest;
 
 use crate::node_driver::{
-    CLASSICAL_CIPHERSUITE_ID, GROUP_REINIT_COMPONENT_ID, assert_converged_pair,
+    CLASSICAL_CIPHERSUITE_ID, GROUP_REINIT_COMPONENT_ID, assert_converged_pair, terminal_pair,
 };
+use crate::{container, message, participants, scheduled, tick, two_party_scenario};
 
 struct ContainerArtifactRoot {
     _temporary: Option<tempfile::TempDir>,
@@ -56,123 +56,56 @@ impl ContainerArtifactRoot {
     }
 }
 
-fn in_group(action: ScenarioStep) -> ScenarioStep {
-    ScenarioStep::InGroup {
-        group: "main".into(),
-        action: Box::new(action),
-    }
+fn barrier(name: &str) -> ScenarioStep {
+    ScenarioStep::Barrier { name: name.into() }
 }
 
 fn smoke_scenario() -> ScenarioSpec {
-    let clients = vec!["alice".to_owned(), "bob".to_owned()];
-    ScenarioSpec {
-        name: "distributed-container-smoke/v1".into(),
-        spec_version: "2".into(),
-        clients: clients.clone(),
-        topology: ScenarioTopologyV2 {
-            accounts: clients
-                .iter()
-                .map(|id| ScenarioAccountV2 {
-                    id: id.clone(),
-                    roles: vec!["member".into()],
-                })
-                .collect(),
-            devices: clients
-                .iter()
-                .map(|id| ScenarioDeviceV2 {
-                    id: format!("device:{id}"),
-                    account: id.clone(),
-                    process: format!("process:{id}"),
-                    client: id.clone(),
-                })
-                .collect(),
-            processes: clients
-                .iter()
-                .map(|id| ScenarioProcessV2 {
-                    id: format!("process:{id}"),
-                    binary_version: "container-current".into(),
-                    policy_version: "marmot-convergence-v1".into(),
-                    relays: vec!["relay:primary".into()],
-                })
-                .collect(),
-            groups: Vec::new(),
-            relays: vec![ScenarioRelayV2 {
-                id: "relay:primary".into(),
-                implementation_version: "retained-container-v1".into(),
-                policy_version: "retain-all-v1".into(),
-            }],
-        },
-        steps: vec![
-            in_group(ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "container smoke".into(),
-                invitees: vec!["bob".into()],
-                required_features: Vec::new(),
-                initial_admins: Some(vec!["alice".into()]),
-                pending: "create".into(),
-            }),
+    // The marmot_app_process adapter deliberately omits
+    // ExactConformanceObservation. AwaitQuiescence is its supported
+    // exactness gate: it fails unless every node reports one shared
+    // state_commitment_sha256 and an observably quiescent projection.
+    two_party_scenario(
+        "distributed-container-smoke/v1",
+        "container smoke",
+        "container-current",
+        "retained-container-v1",
+        [
+            barrier("shape-network"),
+            message("alice", "synthetic-container-message"),
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: clients.clone(),
-            },
-            ScenarioStep::Barrier {
-                name: "shape-network".into(),
-            },
-            in_group(ScenarioStep::SendAppMessage {
-                sender: "alice".into(),
-                payload: "synthetic-container-message".into(),
-            }),
+            tick(),
+            barrier("reset-network"),
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: clients.clone(),
-            },
-            ScenarioStep::Barrier {
-                name: "reset-network".into(),
-            },
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: clients.clone(),
-            },
-            // The marmot_app_process adapter deliberately omits
-            // ExactConformanceObservation. AwaitQuiescence is its supported
-            // exactness gate: it fails unless every node reports one shared
-            // state_commitment_sha256 and an observably quiescent projection.
-            ScenarioStep::AwaitQuiescence {
-                policy: QuiescencePolicy::default(),
-            },
+            tick(),
         ],
-    }
+    )
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires `docker build -f Dockerfile.convergence-campaign -t marmot-conformance:local .`"]
-async fn real_container_nodes_survive_network_shaping_and_reach_exact_state() {
-    let root = tempfile::tempdir().unwrap();
-    let scenario_path = root.path().join("scenario.json");
-    let scenario_bytes = serde_json::to_vec_pretty(&smoke_scenario()).unwrap();
-    fs_private::write_private(&scenario_path, &scenario_bytes).unwrap();
+fn campaign(
+    root: &Path,
+    campaign_id: &str,
+    namespace: &str,
+    scenario: &ScenarioSpec,
+    filename: &str,
+) -> DistributedCampaignManifestV1 {
+    let path = root.join(filename);
+    let bytes = serde_json::to_vec_pretty(scenario).unwrap();
+    fs_private::write_private(&path, &bytes).unwrap();
     let image = std::env::var("CGKA_CONVERGENCE_IMAGE")
         .unwrap_or_else(|_| "marmot-conformance:local".into());
-    let manifest = DistributedCampaignManifestV1 {
+    DistributedCampaignManifestV1 {
         schema_version: "1".into(),
-        campaign_id: "distributed-container-smoke-v1".into(),
+        campaign_id: campaign_id.into(),
         scenario: ScenarioArtifactV1 {
-            path: scenario_path,
-            sha256: hex::encode(sha2::Sha256::digest(&scenario_bytes)),
+            path,
+            sha256: hex::encode(sha2::Sha256::digest(&bytes)),
             canonical_ir_sha256: None,
         },
-        participants: ["alice", "bob"]
-            .into_iter()
-            .map(|id| DistributedParticipantV1 {
-                id: id.into(),
-                build_id: "current".into(),
-                container_image: None,
-                ciphersuite_mode: Default::default(),
-            })
-            .collect(),
+        participants: participants(scenario, "current"),
         backend: DistributedBackendV1::Container(ContainerBackendV1 {
             runtime: OciRuntimeV1::Docker,
-            namespace: format!("marmot-smoke-{}", std::process::id()),
+            namespace: format!("marmot-{namespace}-{}", std::process::id()),
             allow_mutable_image_references: true,
             allow_cleartext_isolated_relay: true,
             enable_retained_relay_control: false,
@@ -186,36 +119,58 @@ async fn real_container_nodes_survive_network_shaping_and_reach_exact_state() {
             ],
             node_command: vec!["cgka-conformance-node".into()],
         }),
-        faults: vec![
-            ScheduledFaultV1 {
-                at_barrier: "shape-network".into(),
-                action: DistributedFaultV1::NetworkShape {
-                    participant: "bob".into(),
-                    latency_ms: 50,
-                    jitter_ms: 5,
-                    loss_basis_points: 0,
-                    bandwidth_kbit: 10_000,
-                },
-            },
-            ScheduledFaultV1 {
-                at_barrier: "reset-network".into(),
-                action: DistributedFaultV1::NetworkReset {
-                    participant: "bob".into(),
-                },
-            },
-        ],
-        output_dir: root.path().join("output"),
-    };
-    let receipt = run_manifest(&manifest).await.unwrap();
-    assert!(receipt.completed, "{receipt:#?}");
-    let process_report: ProcessScenarioReportV1 =
-        serde_json::from_slice(&std::fs::read(receipt.process_report.as_ref().unwrap()).unwrap())
-            .unwrap();
-    assert!(process_report.completed);
-    assert!(!process_report.observations.is_empty());
-    for observation in &process_report.observations {
+        faults: Vec::new(),
+        output_dir: root.join("output"),
+    }
+}
+
+fn shape_bob(latency_ms: u32, loss_basis_points: u16) -> DistributedFaultV1 {
+    DistributedFaultV1::NetworkShape {
+        participant: "bob".into(),
+        latency_ms,
+        jitter_ms: 5,
+        loss_basis_points,
+        bandwidth_kbit: 10_000,
+    }
+}
+
+fn process_report(receipt: &DistributedRunReceiptV1) -> ProcessScenarioReportV1 {
+    let path = receipt.process_report.as_ref().unwrap();
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn assert_pq_observations(report: &ProcessScenarioReportV1) {
+    assert!(!report.observations.is_empty());
+    for observation in &report.observations {
         assert_default_protocol_projection_pq(&observation.protocol);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires `docker build -f Dockerfile.convergence-campaign -t marmot-conformance:local .`"]
+async fn real_container_nodes_survive_network_shaping_and_reach_exact_state() {
+    let root = tempfile::tempdir().unwrap();
+    let mut manifest = campaign(
+        root.path(),
+        "distributed-container-smoke-v1",
+        "smoke",
+        &smoke_scenario(),
+        "scenario.json",
+    );
+    manifest.faults = vec![
+        scheduled("shape-network", shape_bob(50, 0)),
+        scheduled(
+            "reset-network",
+            DistributedFaultV1::NetworkReset {
+                participant: "bob".into(),
+            },
+        ),
+    ];
+    let receipt = run_manifest(&manifest).await.unwrap();
+    assert!(receipt.completed, "{receipt:#?}");
+    let report = process_report(&receipt);
+    assert!(report.completed);
+    assert_pq_observations(&report);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -223,62 +178,24 @@ async fn real_container_nodes_survive_network_shaping_and_reach_exact_state() {
 async fn four_party_cross_route_recovery_containers_match_unified_route() {
     let root = ContainerArtifactRoot::for_campaign("cross-route-container-v1");
     let scenario = cross_route_app_runtime_recovery_public_scenario();
-    let scenario_path = root.path().join("canonical-scenario.json");
-    let scenario_bytes = serde_json::to_vec_pretty(&scenario).unwrap();
-    fs_private::write_private(&scenario_path, &scenario_bytes).unwrap();
+    let mut manifest = campaign(
+        root.path(),
+        "cross-route-container-v1",
+        "cross-route",
+        &scenario,
+        "canonical-scenario.json",
+    );
     let canonical_ir_sha256 = canonical_scenario_ir_sha256(&scenario).unwrap();
-    let image = std::env::var("CGKA_CONVERGENCE_IMAGE")
-        .unwrap_or_else(|_| "marmot-conformance:local".into());
-    let manifest = DistributedCampaignManifestV1 {
-        schema_version: "1".into(),
-        campaign_id: "cross-route-container-v1".into(),
-        scenario: ScenarioArtifactV1 {
-            path: scenario_path,
-            sha256: hex::encode(sha2::Sha256::digest(&scenario_bytes)),
-            canonical_ir_sha256: Some(canonical_ir_sha256.clone()),
-        },
-        participants: scenario
-            .clients
-            .iter()
-            .map(|id| DistributedParticipantV1 {
-                id: id.clone(),
-                build_id: "current".into(),
-                container_image: None,
-                ciphersuite_mode: Default::default(),
-            })
-            .collect(),
-        backend: DistributedBackendV1::Container(ContainerBackendV1 {
-            runtime: OciRuntimeV1::Docker,
-            namespace: format!("marmot-cross-route-{}", std::process::id()),
-            allow_mutable_image_references: true,
-            allow_cleartext_isolated_relay: true,
-            enable_retained_relay_control: true,
-            enable_blossom_sidecar: false,
-            default_participant_image: image.clone(),
-            relay_image: image,
-            relay_command: vec![
-                "cgka-conformance-relay".into(),
-                "--bind".into(),
-                "0.0.0.0:8080".into(),
-            ],
-            node_command: vec!["cgka-conformance-node".into()],
-        }),
-        faults: Vec::new(),
-        output_dir: root.path().join("output"),
-    };
+    manifest.scenario.canonical_ir_sha256 = Some(canonical_ir_sha256.clone());
+    container(&mut manifest).enable_retained_relay_control = true;
 
     let receipt = run_manifest(&manifest).await.unwrap();
     assert!(receipt.completed, "{receipt:#?}");
     assert_eq!(receipt.backend, "container");
     assert!(receipt.cleanup_failures.is_empty(), "{receipt:#?}");
-    let process_report: ProcessScenarioReportV1 =
-        serde_json::from_slice(&std::fs::read(receipt.process_report.as_ref().unwrap()).unwrap())
-            .unwrap();
+    let process_report = process_report(&receipt);
     validate_cross_route_public_process_report(&scenario, &process_report).unwrap();
-    assert!(!process_report.observations.is_empty());
-    for observation in &process_report.observations {
-        assert_default_protocol_projection_pq(&observation.protocol);
-    }
+    assert_pq_observations(&process_report);
     assert_eq!(
         process_report.executed_scenario_ir_sha256.as_deref(),
         Some(canonical_ir_sha256.as_str())
@@ -295,211 +212,81 @@ async fn four_party_cross_route_recovery_containers_match_unified_route() {
 }
 
 fn mixed_classical_pq_container_scenario() -> ScenarioSpec {
-    let clients = vec!["alice".to_owned(), "bob".to_owned()];
-    ScenarioSpec {
-        name: "mixed-classical-pq-container-faults/v1".into(),
-        spec_version: "2".into(),
-        clients: clients.clone(),
-        topology: ScenarioTopologyV2 {
-            accounts: clients
-                .iter()
-                .map(|id| ScenarioAccountV2 {
-                    id: id.clone(),
-                    roles: vec!["member".into()],
-                })
-                .collect(),
-            devices: clients
-                .iter()
-                .map(|id| ScenarioDeviceV2 {
-                    id: format!("device:{id}"),
-                    account: id.clone(),
-                    process: format!("process:{id}"),
-                    client: id.clone(),
-                })
-                .collect(),
-            processes: clients
-                .iter()
-                .map(|id| ScenarioProcessV2 {
-                    id: format!("process:{id}"),
-                    binary_version: "container-current".into(),
-                    policy_version: "marmot-convergence-v1".into(),
-                    relays: vec!["relay:primary".into()],
-                })
-                .collect(),
-            groups: Vec::new(),
-            relays: vec![ScenarioRelayV2 {
-                id: "relay:primary".into(),
-                implementation_version: "retained-container-v1".into(),
-                policy_version: "retain-all-v1".into(),
-            }],
-        },
-        steps: vec![
-            in_group(ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "mixed container pq".into(),
-                invitees: vec!["bob".into()],
-                required_features: Vec::new(),
-                initial_admins: Some(vec!["alice".into()]),
-                pending: "create".into(),
-            }),
+    two_party_scenario(
+        "mixed-classical-pq-container-faults/v1",
+        "mixed container pq",
+        "container-current",
+        "retained-container-v1",
+        [
+            barrier("shape-loss"),
+            message("alice", "pre-partition-under-loss"),
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: clients.clone(),
-            },
-            ScenarioStep::Barrier {
-                name: "shape-loss".into(),
-            },
-            in_group(ScenarioStep::SendAppMessage {
-                sender: "alice".into(),
-                payload: "pre-partition-under-loss".into(),
-            }),
+            tick(),
+            barrier("reset-shape"),
+            barrier("partition-bob"),
+            message("alice", "while-bob-partitioned"),
+            barrier("heal-bob"),
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: clients.clone(),
-            },
-            ScenarioStep::Barrier {
-                name: "reset-shape".into(),
-            },
-            ScenarioStep::Barrier {
-                name: "partition-bob".into(),
-            },
-            in_group(ScenarioStep::SendAppMessage {
-                sender: "alice".into(),
-                payload: "while-bob-partitioned".into(),
-            }),
-            ScenarioStep::Barrier {
-                name: "heal-bob".into(),
-            },
+            tick(),
+            barrier("crash-bob"),
+            message("bob", "post-restart-from-classical-bob"),
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: clients.clone(),
-            },
-            ScenarioStep::Barrier {
-                name: "crash-bob".into(),
-            },
-            in_group(ScenarioStep::SendAppMessage {
-                sender: "bob".into(),
-                payload: "post-restart-from-classical-bob".into(),
-            }),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: clients.clone(),
-            },
-            ScenarioStep::AwaitQuiescence {
-                policy: QuiescencePolicy::default(),
-            },
+            tick(),
         ],
-    }
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires `docker build -f Dockerfile.convergence-campaign -t marmot-conformance:local .`"]
 async fn mixed_classical_and_pq_containers_converge_on_classical_under_faults_and_restart() {
     let root = ContainerArtifactRoot::for_campaign("mixed-classical-pq-container-v1");
-    let scenario = mixed_classical_pq_container_scenario();
-    let scenario_path = root.path().join("scenario.json");
-    let scenario_bytes = serde_json::to_vec_pretty(&scenario).unwrap();
-    fs_private::write_private(&scenario_path, &scenario_bytes).unwrap();
-    let image = std::env::var("CGKA_CONVERGENCE_IMAGE")
-        .unwrap_or_else(|_| "marmot-conformance:local".into());
-    let manifest = DistributedCampaignManifestV1 {
-        schema_version: "1".into(),
-        campaign_id: "mixed-classical-pq-container-v1".into(),
-        scenario: ScenarioArtifactV1 {
-            path: scenario_path,
-            sha256: hex::encode(sha2::Sha256::digest(&scenario_bytes)),
-            canonical_ir_sha256: None,
-        },
-        participants: vec![
-            DistributedParticipantV1 {
-                id: "alice".into(),
-                build_id: "pq-default".into(),
-                container_image: None,
-                ciphersuite_mode: ParticipantCiphersuiteModeV1::Default,
+    let mut manifest = campaign(
+        root.path(),
+        "mixed-classical-pq-container-v1",
+        "mixed-pq",
+        &mixed_classical_pq_container_scenario(),
+        "scenario.json",
+    );
+    manifest.participants[0].build_id = "pq-default".into();
+    manifest.participants[1].build_id = "classical-only".into();
+    manifest.participants[1].ciphersuite_mode = ParticipantCiphersuiteModeV1::ClassicalOnly;
+    container(&mut manifest).enable_blossom_sidecar = true;
+    manifest.faults = vec![
+        scheduled("shape-loss", shape_bob(40, 500)),
+        scheduled(
+            "reset-shape",
+            DistributedFaultV1::NetworkReset {
+                participant: "bob".into(),
             },
-            DistributedParticipantV1 {
-                id: "bob".into(),
-                build_id: "classical-only".into(),
-                container_image: None,
-                ciphersuite_mode: ParticipantCiphersuiteModeV1::ClassicalOnly,
+        ),
+        scheduled(
+            "partition-bob",
+            DistributedFaultV1::NetworkPartition {
+                participant: "bob".into(),
+                peer: FaultPeerV1::Relay,
             },
-        ],
-        backend: DistributedBackendV1::Container(ContainerBackendV1 {
-            runtime: OciRuntimeV1::Docker,
-            namespace: format!("marmot-mixed-pq-{}", std::process::id()),
-            allow_mutable_image_references: true,
-            allow_cleartext_isolated_relay: true,
-            enable_retained_relay_control: false,
-            enable_blossom_sidecar: true,
-            default_participant_image: image.clone(),
-            relay_image: image,
-            relay_command: vec![
-                "cgka-conformance-relay".into(),
-                "--bind".into(),
-                "0.0.0.0:8080".into(),
-            ],
-            node_command: vec!["cgka-conformance-node".into()],
-        }),
-        faults: vec![
-            ScheduledFaultV1 {
-                at_barrier: "shape-loss".into(),
-                action: DistributedFaultV1::NetworkShape {
-                    participant: "bob".into(),
-                    latency_ms: 40,
-                    jitter_ms: 5,
-                    loss_basis_points: 500,
-                    bandwidth_kbit: 10_000,
-                },
+        ),
+        scheduled(
+            "heal-bob",
+            DistributedFaultV1::NetworkHeal {
+                participant: "bob".into(),
+                peer: FaultPeerV1::Relay,
             },
-            ScheduledFaultV1 {
-                at_barrier: "reset-shape".into(),
-                action: DistributedFaultV1::NetworkReset {
-                    participant: "bob".into(),
-                },
+        ),
+        scheduled(
+            "crash-bob",
+            DistributedFaultV1::CrashParticipantHost {
+                participant: "bob".into(),
             },
-            ScheduledFaultV1 {
-                at_barrier: "partition-bob".into(),
-                action: DistributedFaultV1::NetworkPartition {
-                    participant: "bob".into(),
-                    peer: FaultPeerV1::Relay,
-                },
-            },
-            ScheduledFaultV1 {
-                at_barrier: "heal-bob".into(),
-                action: DistributedFaultV1::NetworkHeal {
-                    participant: "bob".into(),
-                    peer: FaultPeerV1::Relay,
-                },
-            },
-            ScheduledFaultV1 {
-                at_barrier: "crash-bob".into(),
-                action: DistributedFaultV1::CrashParticipantHost {
-                    participant: "bob".into(),
-                },
-            },
-        ],
-        output_dir: root.path().join("output"),
-    };
+        ),
+    ];
 
     let receipt = run_manifest(&manifest).await.unwrap();
     assert!(receipt.completed, "{receipt:#?}");
     assert!(receipt.cleanup_failures.is_empty(), "{receipt:#?}");
-    let process_report: ProcessScenarioReportV1 =
-        serde_json::from_slice(&std::fs::read(receipt.process_report.as_ref().unwrap()).unwrap())
-            .unwrap();
+    let process_report = process_report(&receipt);
     assert!(process_report.completed, "{process_report:#?}");
-    let terminal: Vec<_> = process_report.observations.iter().rev().take(2).collect();
-    assert_eq!(terminal.len(), 2);
-    let alice = terminal
-        .iter()
-        .find(|obs| obs.participant == "alice")
-        .copied()
-        .unwrap();
-    let bob = terminal
-        .iter()
-        .find(|obs| obs.participant == "bob")
-        .copied()
-        .unwrap();
+    let (alice, bob) = terminal_pair(&process_report.observations);
     assert_converged_pair(
         alice,
         bob,
@@ -529,60 +316,44 @@ struct DockerResourcesGuard {
 #[cfg(feature = "test-policy-overrides")]
 impl DockerResourcesGuard {
     async fn cleanup_and_verify(mut self) {
-        let budget = convergence_campaign_runner::INFRASTRUCTURE_COMMAND_TIMEOUT;
-        for container in &self.containers {
-            let output = tokio::time::timeout(
-                budget,
-                tokio::process::Command::new("docker")
-                    .args(["rm", "--force", container])
-                    .output(),
+        async fn docker(args: &[&str], timeout_message: &str) -> std::process::Output {
+            tokio::time::timeout(
+                convergence_campaign_runner::INFRASTRUCTURE_COMMAND_TIMEOUT,
+                tokio::process::Command::new("docker").args(args).output(),
             )
             .await
-            .expect("docker rm timed out")
-            .unwrap();
+            .expect(timeout_message)
+            .unwrap()
+        }
+        for container in &self.containers {
+            let output = docker(&["rm", "--force", container], "docker rm timed out").await;
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
                 output.status.success() || stderr.contains("No such container"),
                 "failed to remove container {container}: {stderr}"
             );
-            let inspect = tokio::time::timeout(
-                budget,
-                tokio::process::Command::new("docker")
-                    .args(["inspect", container])
-                    .output(),
-            )
-            .await
-            .expect("docker inspect timed out")
-            .unwrap();
+            let inspect = docker(&["inspect", container], "docker inspect timed out").await;
             assert!(
                 !inspect.status.success(),
                 "container {container} still exists after cleanup"
             );
         }
-        let output = tokio::time::timeout(
-            budget,
-            tokio::process::Command::new("docker")
-                .args(["network", "rm", &self.network])
-                .output(),
+        let output = docker(
+            &["network", "rm", &self.network],
+            "docker network rm timed out",
         )
-        .await
-        .expect("docker network rm timed out")
-        .unwrap();
+        .await;
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             output.status.success() || stderr.contains("not found"),
             "failed to remove network {}: {stderr}",
             self.network
         );
-        let inspect = tokio::time::timeout(
-            budget,
-            tokio::process::Command::new("docker")
-                .args(["network", "inspect", &self.network])
-                .output(),
+        let inspect = docker(
+            &["network", "inspect", &self.network],
+            "docker network inspect timed out",
         )
-        .await
-        .expect("docker network inspect timed out")
-        .unwrap();
+        .await;
         assert!(
             !inspect.status.success(),
             "network {} still exists after cleanup",

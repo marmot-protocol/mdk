@@ -153,10 +153,10 @@ fn validate_scenario_binding(
     }
     let compiled = compile_scenario(scenario)
         .map_err(|error| RunnerError::environment("scenario_compile", error))?;
-    let mut barriers = std::collections::BTreeSet::new();
-    for action in &compiled.actions {
+    let mut barriers = BTreeMap::new();
+    for (index, action) in compiled.actions.iter().enumerate() {
         if let cgka_conformance_simulator::ScenarioStep::Barrier { name } = &action.step
-            && !barriers.insert(name.as_str())
+            && barriers.insert(name.as_str(), index).is_some()
         {
             return Err(RunnerError::validation(
                 "duplicate_scenario_barrier",
@@ -165,47 +165,33 @@ fn validate_scenario_binding(
         }
     }
     for fault in &manifest.faults {
-        if !barriers.contains(fault.at_barrier.as_str()) {
+        if !barriers.contains_key(fault.at_barrier.as_str()) {
             return Err(RunnerError::validation(
                 "unknown_fault_barrier",
                 "every scheduled fault must bind to a canonical scenario barrier",
             ));
         }
     }
-    if matches!(manifest.backend, DistributedBackendV1::Container(_))
-        && compiled.topology.relays.len() > 1
-    {
+    if compiled.topology.relays.len() > 1 {
         return Err(RunnerError::validation(
             "multiple_container_relays_unsupported",
             "container campaigns currently require zero or one declared relay",
         ));
     }
-    validate_partition_restart_order(manifest, &compiled)?;
-    Ok(())
+    validate_partition_restart_order(manifest, &barriers)
 }
 
 fn validate_partition_restart_order(
     manifest: &DistributedCampaignManifestV1,
-    compiled: &cgka_conformance_simulator::CompiledScenarioV2,
+    barrier_order: &BTreeMap<&str, usize>,
 ) -> Result<(), RunnerError> {
-    let barrier_order = compiled
-        .actions
-        .iter()
-        .enumerate()
-        .filter_map(|(index, action)| match &action.step {
-            cgka_conformance_simulator::ScenarioStep::Barrier { name } => {
-                Some((name.as_str(), index))
-            }
-            _ => None,
-        })
-        .collect::<BTreeMap<_, _>>();
     let mut faults = manifest.faults.iter().collect::<Vec<_>>();
-    faults.sort_by_key(|fault| barrier_order.get(fault.at_barrier.as_str()).copied());
-    let mut active = std::collections::BTreeSet::<(String, String)>::new();
+    faults.sort_by_key(|fault| barrier_order[fault.at_barrier.as_str()]);
+    let mut active = std::collections::BTreeSet::new();
     for fault in faults {
         match &fault.action {
             crate::DistributedFaultV1::NetworkPartition { participant, peer }
-                if !active.insert((participant.clone(), fault_peer_key(peer))) =>
+                if !active.insert((participant, fault_peer_key(peer))) =>
             {
                 return Err(RunnerError::validation(
                     "duplicate_network_partition",
@@ -213,7 +199,7 @@ fn validate_partition_restart_order(
                 ));
             }
             crate::DistributedFaultV1::NetworkHeal { participant, peer }
-                if !active.remove(&(participant.clone(), fault_peer_key(peer))) =>
+                if !active.remove(&(participant, fault_peer_key(peer))) =>
             {
                 return Err(RunnerError::validation(
                     "unmatched_network_heal",
@@ -222,7 +208,7 @@ fn validate_partition_restart_order(
             }
             crate::DistributedFaultV1::CrashParticipantHost { participant }
                 if active.iter().any(|(subject, peer)| {
-                    subject == participant || peer == &format!("participant:{participant}")
+                    *subject == participant || *peer == Some(participant.as_str())
                 }) =>
             {
                 return Err(RunnerError::validation(
@@ -236,10 +222,10 @@ fn validate_partition_restart_order(
     Ok(())
 }
 
-fn fault_peer_key(peer: &crate::FaultPeerV1) -> String {
+fn fault_peer_key(peer: &crate::FaultPeerV1) -> Option<&str> {
     match peer {
-        crate::FaultPeerV1::Relay => "relay".into(),
-        crate::FaultPeerV1::Participant(participant) => format!("participant:{participant}"),
+        crate::FaultPeerV1::Relay => None,
+        crate::FaultPeerV1::Participant(participant) => Some(participant),
     }
 }
 
@@ -268,53 +254,25 @@ async fn run_container(
     };
     let mut receipts = Vec::new();
     let mut cleanup_failures = Vec::new();
-    for command in &plan.setup {
-        match execute(
-            command,
-            CommandContext {
-                resource_token: Some(resource_token),
-                relay_control_root: relay_control_root.as_deref(),
-                ..Default::default()
-            },
+    let result = async {
+        let context = CommandContext {
+            resource_token: Some(resource_token),
+            relay_control_root: relay_control_root.as_deref(),
+            ..Default::default()
+        };
+        for command in &plan.setup {
+            record_command(execute(command, context).await, &mut receipts)?;
+        }
+        run_container_scenario(
+            manifest,
+            plan,
+            input,
+            resource_token,
+            relay_control,
+            &mut receipts,
         )
         .await
-        {
-            Ok(receipt) => receipts.push(receipt),
-            Err(failure) => {
-                if let Some(receipt) = failure.receipt {
-                    receipts.push(receipt);
-                }
-                cleanup(
-                    plan,
-                    resource_token,
-                    None,
-                    &mut receipts,
-                    &mut cleanup_failures,
-                )
-                .await;
-                let receipt = DistributedRunReceiptV1 {
-                    schema_version: DISTRIBUTED_RUN_RECEIPT_VERSION.into(),
-                    campaign_id: manifest.campaign_id.clone(),
-                    backend: "container".into(),
-                    command_receipts: receipts,
-                    process_report: None,
-                    cleanup_failures,
-                    completed: false,
-                };
-                write_receipt(manifest, &receipt)?;
-                return Err(failure.error);
-            }
-        }
     }
-
-    let result = run_container_scenario(
-        manifest,
-        plan,
-        input,
-        resource_token,
-        relay_control,
-        &mut receipts,
-    )
     .await;
     let run_token = match &result {
         Ok(result) => Some(result.run_token.as_str()),
@@ -325,8 +283,11 @@ async fn run_container(
     }
     cleanup(
         plan,
-        resource_token,
-        run_token,
+        CommandContext {
+            resource_token: Some(resource_token),
+            run_token,
+            ..Default::default()
+        },
         &mut receipts,
         &mut cleanup_failures,
     )
@@ -350,11 +311,8 @@ async fn run_container(
     } else {
         None
     };
-    let completed = result
-        .as_ref()
-        .map(|result| result.report.completed)
-        .unwrap_or(false)
-        && cleanup_failures.is_empty();
+    let completed =
+        result.as_ref().is_ok_and(|result| result.report.completed) && cleanup_failures.is_empty();
     let receipt = DistributedRunReceiptV1 {
         schema_version: DISTRIBUTED_RUN_RECEIPT_VERSION.into(),
         campaign_id: manifest.campaign_id.clone(),
@@ -379,6 +337,15 @@ struct ContainerScenarioFailure {
     run_token: Option<String>,
 }
 
+impl From<RunnerError> for ContainerScenarioFailure {
+    fn from(error: RunnerError) -> Self {
+        Self {
+            error,
+            run_token: None,
+        }
+    }
+}
+
 async fn run_container_scenario(
     manifest: &DistributedCampaignManifestV1,
     plan: &DistributedExecutionPlanV1,
@@ -387,21 +354,10 @@ async fn run_container_scenario(
     relay_control: Option<Arc<dyn ProcessRelayControl>>,
     receipts: &mut Vec<CommandReceiptV1>,
 ) -> Result<ContainerScenarioResult, ContainerScenarioFailure> {
-    let node_launch = container_node_launch(manifest, resource_token).map_err(|error| {
-        ContainerScenarioFailure {
-            error,
-            run_token: None,
-        }
-    })?;
-    let (scenario, crash_cleanup_faults) = lower_container_host_faults(manifest, &input.scenario)
-        .map_err(|error| ContainerScenarioFailure {
-        error,
-        run_token: None,
-    })?;
-    let compiled = compile_scenario(&scenario).map_err(|error| ContainerScenarioFailure {
-        error: RunnerError::environment("scenario_compile", error),
-        run_token: None,
-    })?;
+    let node_launch = container_node_launch(manifest, resource_token)?;
+    let (scenario, crash_cleanup_faults) = lower_container_host_faults(manifest, &input.scenario)?;
+    let compiled = compile_scenario(&scenario)
+        .map_err(|error| RunnerError::environment("scenario_compile", error))?;
     let relay_labels = if compiled.topology.relays.is_empty() {
         vec!["relay:shared".to_owned()]
     } else {
@@ -451,16 +407,11 @@ async fn run_container_scenario(
             .await
         }
     };
-    let mut orchestrator = launch.map_err(|error| ContainerScenarioFailure {
-        error: RunnerError::environment("container_node_launch", error),
-        run_token: None,
-    })?;
+    let mut orchestrator =
+        launch.map_err(|error| RunnerError::environment("container_node_launch", error))?;
     let run_token = orchestrator
         .run_token()
-        .map_err(|error| ContainerScenarioFailure {
-            error: RunnerError::environment("container_run_token", error),
-            run_token: None,
-        })?
+        .map_err(|error| RunnerError::environment("container_run_token", error))?
         .to_owned();
     let DistributedBackendV1::Container(container) = &manifest.backend;
     let runtime_executable = container.runtime.executable().to_owned();
@@ -522,8 +473,13 @@ fn lower_container_host_faults(
         }
     }
     let mut cleanup_faults = BTreeMap::<String, Vec<PlannedFaultV1>>::new();
-    let mut lowered = scenario.clone();
-    lowered.steps = Vec::with_capacity(scenario.steps.len() + crashes.len() * 3);
+    let mut lowered = ScenarioSpec {
+        name: scenario.name.clone(),
+        spec_version: scenario.spec_version.clone(),
+        clients: scenario.clients.clone(),
+        topology: scenario.topology.clone(),
+        steps: Vec::with_capacity(scenario.steps.len() + crashes.len() * 3),
+    };
     for step in &scenario.steps {
         lowered.steps.push(step.clone());
         if let cgka_conformance_simulator::ScenarioStep::Barrier { name } = step
@@ -588,28 +544,23 @@ struct ContainerFaultHook<'a> {
 impl ProcessBarrierHook for ContainerFaultHook<'_> {
     async fn before_barrier(&mut self, name: &str) -> Result<(), ProcessOrchestratorError> {
         let faults = self.faults.remove(name).unwrap_or_default();
-        let mut applied_rollbacks = Vec::<Vec<PlannedCommandV1>>::new();
+        let mut applied_rollbacks = Vec::new();
         for fault in faults {
+            applied_rollbacks.push(fault.rollbacks);
             for command in &fault.commands {
-                match self.execute_fault_command(command).await {
-                    Ok(()) => {}
-                    Err(original_error) => {
-                        applied_rollbacks.push(fault.rollbacks);
-                        let rollback_failed = self.rollback_faults(applied_rollbacks).await;
-                        if rollback_failed {
-                            return Err(ProcessOrchestratorError::new(
-                                "distributed_fault_rollback",
-                                "distributed fault failed and compensation did not restore the prior state",
-                            ));
-                        }
+                if let Err(original_error) = self.execute_fault_command(command).await {
+                    if self.rollback_faults(applied_rollbacks).await {
                         return Err(ProcessOrchestratorError::new(
-                            "distributed_fault",
-                            original_error.to_string(),
+                            "distributed_fault_rollback",
+                            "distributed fault failed and compensation did not restore the prior state",
                         ));
                     }
+                    return Err(ProcessOrchestratorError::new(
+                        "distributed_fault",
+                        original_error.to_string(),
+                    ));
                 }
             }
-            applied_rollbacks.push(fault.rollbacks);
         }
         Ok(())
     }
@@ -625,29 +576,14 @@ impl ContainerFaultHook<'_> {
         } else {
             None
         };
-        match execute(
-            command,
-            CommandContext {
-                resource_token: Some(&self.resource_token),
-                run_token: Some(&self.run_token),
-                host_run_root: Some(&self.host_run_root),
-                relay_ip: resolved_relay_ip.as_deref(),
-                ..Default::default()
-            },
-        )
-        .await
-        {
-            Ok(receipt) => {
-                self.receipts.push(receipt);
-                Ok(())
-            }
-            Err(failure) => {
-                if let Some(receipt) = failure.receipt {
-                    self.receipts.push(receipt);
-                }
-                Err(failure.error)
-            }
-        }
+        let context = CommandContext {
+            resource_token: Some(&self.resource_token),
+            run_token: Some(&self.run_token),
+            host_run_root: Some(&self.host_run_root),
+            relay_ip: resolved_relay_ip.as_deref(),
+            ..Default::default()
+        };
+        record_command(execute(command, context).await, self.receipts)
     }
 
     async fn rollback_faults(&mut self, applied: Vec<Vec<PlannedCommandV1>>) -> bool {
@@ -736,32 +672,30 @@ async fn verify_participant_absent(program: &str, name: &str) -> CommandReceiptV
     }
 }
 
+fn record_command(
+    result: Result<CommandReceiptV1, CommandFailure>,
+    receipts: &mut Vec<CommandReceiptV1>,
+) -> Result<(), RunnerError> {
+    match result {
+        Ok(receipt) => receipts.push(receipt),
+        Err(failure) => {
+            receipts.extend(failure.receipt);
+            return Err(failure.error);
+        }
+    }
+    Ok(())
+}
+
 async fn cleanup(
     plan: &DistributedExecutionPlanV1,
-    resource_token: &str,
-    run_token: Option<&str>,
+    context: CommandContext<'_>,
     receipts: &mut Vec<CommandReceiptV1>,
     failures: &mut Vec<String>,
 ) {
     for command in &plan.cleanup {
-        match execute(
-            command,
-            CommandContext {
-                resource_token: Some(resource_token),
-                run_token,
-                host_run_root: None,
-                ..Default::default()
-            },
-        )
-        .await
-        {
-            Ok(receipt) => receipts.push(receipt),
-            Err(failure) => {
-                if let Some(receipt) = failure.receipt {
-                    receipts.push(receipt);
-                }
-                failures.push(failure.error.code);
-            }
+        let result = execute(command, context).await;
+        if let Err(error) = record_command(result, receipts) {
+            failures.push(error.code);
         }
     }
 }
@@ -803,13 +737,10 @@ async fn resolve_container_ipv4(runtime: &str, container: &str) -> Result<String
             "failed to inspect campaign relay IP address",
         ));
     }
-    let raw = String::from_utf8(output.stdout)
-        .map_err(|_| {
-            RunnerError::validation("relay_ip_non_utf8", "campaign relay IP must be UTF-8")
-        })?
-        .trim()
-        .to_owned();
-    let parsed: std::net::Ipv4Addr = raw.parse().map_err(|_| {
+    let raw = std::str::from_utf8(&output.stdout).map_err(|_| {
+        RunnerError::validation("relay_ip_non_utf8", "campaign relay IP must be UTF-8")
+    })?;
+    let parsed: std::net::Ipv4Addr = raw.trim().parse().map_err(|_| {
         RunnerError::validation(
             "relay_ip_invalid",
             "campaign relay inspect did not return a single IPv4 address",
@@ -830,96 +761,69 @@ struct CommandFailure {
     receipt: Option<CommandReceiptV1>,
 }
 
-async fn execute(
-    command: &PlannedCommandV1,
-    context: CommandContext<'_>,
-) -> Result<CommandReceiptV1, CommandFailure> {
-    execute_with_timeout(command, context, INFRASTRUCTURE_COMMAND_TIMEOUT).await
-}
-
 fn render_command_args(
     command: &PlannedCommandV1,
     context: CommandContext<'_>,
 ) -> Result<Vec<String>, CommandFailure> {
+    let missing = |field: &str, description: &str| CommandFailure {
+        error: RunnerError::validation(
+            format!("missing_{field}"),
+            format!("{} requires an unavailable {description}", command.purpose),
+        ),
+        receipt: None,
+    };
     let mut args = Vec::with_capacity(command.args.len());
     for argument in &command.args {
         let mut rendered = argument.clone();
-        if rendered.contains("{resource_token}") {
-            let token = context.resource_token.ok_or_else(|| CommandFailure {
-                error: RunnerError::validation(
-                    "missing_resource_token",
-                    format!("{} requires an unavailable resource token", command.purpose),
-                ),
-                receipt: None,
-            })?;
-            rendered = rendered.replace("{resource_token}", token);
+        for (marker, field, description, value) in [
+            (
+                "{resource_token}",
+                "resource_token",
+                "resource token",
+                context.resource_token,
+            ),
+            ("{run_token}", "run_token", "run token", context.run_token),
+            ("{relay_ip}", "relay_ip", "relay IP", context.relay_ip),
+        ] {
+            if rendered.contains(marker) {
+                let value = value.ok_or_else(|| missing(field, description))?;
+                rendered = rendered.replace(marker, value);
+            }
         }
-        if rendered.contains("{run_token}") {
-            let token = context.run_token.ok_or_else(|| CommandFailure {
-                error: RunnerError::validation(
-                    "missing_run_token",
-                    format!("{} requires an unavailable run token", command.purpose),
-                ),
-                receipt: None,
-            })?;
-            rendered = rendered.replace("{run_token}", token);
-        }
-        if rendered.contains("{relay_ip}") {
-            let ip = context.relay_ip.ok_or_else(|| CommandFailure {
-                error: RunnerError::validation(
-                    "missing_relay_ip",
-                    format!("{} requires an unavailable relay IP", command.purpose),
-                ),
-                receipt: None,
-            })?;
-            rendered = rendered.replace("{relay_ip}", ip);
-        }
-        if rendered.contains("{host_run_root}") {
-            let root = context.host_run_root.ok_or_else(|| CommandFailure {
-                error: RunnerError::validation(
-                    "missing_host_run_root",
-                    format!("{} requires an unavailable host run root", command.purpose),
-                ),
-                receipt: None,
-            })?;
-            let root = root.to_str().ok_or_else(|| CommandFailure {
-                error: RunnerError::validation(
-                    "non_utf8_host_run_root",
-                    "host run root must be valid UTF-8",
-                ),
-                receipt: None,
-            })?;
-            rendered = rendered.replace("{host_run_root}", root);
-        }
-        if rendered.contains("{relay_control_root}") {
-            let root = context.relay_control_root.ok_or_else(|| CommandFailure {
-                error: RunnerError::validation(
-                    "missing_relay_control_root",
-                    format!(
-                        "{} requires an unavailable relay control root",
-                        command.purpose
+        for (marker, field, description, root) in [
+            (
+                "{host_run_root}",
+                "host_run_root",
+                "host run root",
+                context.host_run_root,
+            ),
+            (
+                "{relay_control_root}",
+                "relay_control_root",
+                "relay control root",
+                context.relay_control_root,
+            ),
+        ] {
+            if rendered.contains(marker) {
+                let root = root.ok_or_else(|| missing(field, description))?;
+                let path = root.to_str().ok_or_else(|| CommandFailure {
+                    error: RunnerError::validation(
+                        format!("non_utf8_{field}"),
+                        format!("{description} must be valid UTF-8"),
                     ),
-                ),
-                receipt: None,
-            })?;
-            let root = root.to_str().ok_or_else(|| CommandFailure {
-                error: RunnerError::validation(
-                    "non_utf8_relay_control_root",
-                    "relay control root must be valid UTF-8",
-                ),
-                receipt: None,
-            })?;
-            rendered = rendered.replace("{relay_control_root}", root);
+                    receipt: None,
+                })?;
+                rendered = rendered.replace(marker, path);
+            }
         }
         args.push(rendered);
     }
     Ok(args)
 }
 
-async fn execute_with_timeout(
+async fn execute(
     command: &PlannedCommandV1,
     context: CommandContext<'_>,
-    command_timeout: Duration,
 ) -> Result<CommandReceiptV1, CommandFailure> {
     let args = render_command_args(command, context)?;
     let mut child = Command::new(&command.program);
@@ -929,7 +833,7 @@ async fn execute_with_timeout(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let status = timeout(command_timeout, child.status())
+    let status = timeout(INFRASTRUCTURE_COMMAND_TIMEOUT, child.status())
         .await
         .map_err(|_| CommandFailure {
             error: RunnerError::validation("command_timeout", &command.purpose),
@@ -966,7 +870,7 @@ fn write_receipt(
     manifest: &DistributedCampaignManifestV1,
     receipt: &DistributedRunReceiptV1,
 ) -> Result<(), RunnerError> {
-    let path = manifest.output_dir.join("distributed-run.json");
+    let path = receipt_path(&manifest.output_dir);
     fs_private::write_private(
         &path,
         &serde_json::to_vec_pretty(receipt)
@@ -1008,6 +912,39 @@ mod tests {
             backend,
             faults: Vec::new(),
             output_dir: root.join("output"),
+        }
+    }
+
+    fn container_manifest(root: &Path, namespace: &str) -> DistributedCampaignManifestV1 {
+        manifest(
+            root,
+            DistributedBackendV1::Container(ContainerBackendV1 {
+                runtime: OciRuntimeV1::Docker,
+                namespace: namespace.into(),
+                allow_mutable_image_references: true,
+                allow_cleartext_isolated_relay: true,
+                enable_retained_relay_control: false,
+                enable_blossom_sidecar: false,
+                default_participant_image: "unused".into(),
+                relay_image: "unused".into(),
+                relay_command: vec!["unused".into()],
+                node_command: vec!["unused".into()],
+            }),
+        )
+    }
+
+    fn barrier_scenario(name: &str, barriers: &[&str]) -> ScenarioSpec {
+        ScenarioSpec {
+            name: name.into(),
+            spec_version: "2".into(),
+            clients: vec!["alice".into(), "bob".into()],
+            topology: Default::default(),
+            steps: barriers
+                .iter()
+                .map(|&name| cgka_conformance_simulator::ScenarioStep::Barrier {
+                    name: name.into(),
+                })
+                .collect(),
         }
     }
 
@@ -1087,23 +1024,17 @@ esac
             "unused",
             vec!["campaign-{resource_token}-network".into()],
         );
-        let first_args = render_command_args(
-            &command,
-            CommandContext {
-                resource_token: Some(&first.token),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let second_args = render_command_args(
-            &command,
-            CommandContext {
-                resource_token: Some(&second.token),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_ne!(first_args, second_args);
+        let args = |lease: &ContainerResourceLease| {
+            render_command_args(
+                &command,
+                CommandContext {
+                    resource_token: Some(&lease.token),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        assert_ne!(args(&first), args(&second));
     }
 
     #[tokio::test]
@@ -1120,22 +1051,11 @@ esac
         assert!(failure.receipt.is_none());
     }
 
-    #[tokio::test]
-    async fn failed_fault_runs_its_compensation_and_records_every_attempt() {
+    async fn failed_barrier(faults: Vec<PlannedFaultV1>, code: &str) -> Vec<CommandReceiptV1> {
         let root = tempfile::tempdir().unwrap();
         let mut receipts = Vec::new();
         let mut hook = ContainerFaultHook {
-            faults: BTreeMap::from([(
-                "fault".into(),
-                vec![PlannedFaultV1 {
-                    manifest_index: 0,
-                    commands: vec![
-                        planned("completed_mutation", "true", Vec::new()),
-                        planned("failed_mutation", "false", Vec::new()),
-                    ],
-                    rollbacks: vec![planned("restore_prior_state", "true", Vec::new())],
-                }],
-            )]),
+            faults: BTreeMap::from([("fault".into(), faults)]),
             runtime: "docker".into(),
             relay_container: "test-relay".into(),
             resource_token: "resource-test".into(),
@@ -1143,106 +1063,101 @@ esac
             host_run_root: root.path().into(),
             receipts: &mut receipts,
         };
-
         let error = hook.before_barrier("fault").await.unwrap_err();
-        assert_eq!(error.code, "distributed_fault");
+        assert_eq!(error.code, code);
+        receipts
+    }
+
+    fn fault(
+        index: usize,
+        commands: &[(&str, &str)],
+        rollbacks: &[(&str, &str)],
+    ) -> PlannedFaultV1 {
+        let plan = |steps: &[(&str, &str)]| {
+            steps
+                .iter()
+                .map(|(purpose, program)| planned(purpose, program, Vec::new()))
+                .collect()
+        };
+        PlannedFaultV1 {
+            manifest_index: index,
+            commands: plan(commands),
+            rollbacks: plan(rollbacks),
+        }
+    }
+
+    fn assert_attempts(receipts: &[CommandReceiptV1], expected: &[(&str, bool)]) {
         assert_eq!(
             receipts
                 .iter()
-                .map(|receipt| (receipt.purpose.as_str(), receipt.accepted))
+                .map(|r| (r.purpose.as_str(), r.accepted))
                 .collect::<Vec<_>>(),
-            [
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_fault_runs_its_compensation_and_records_every_attempt() {
+        let mutation = fault(
+            0,
+            &[("completed_mutation", "true"), ("failed_mutation", "false")],
+            &[("restore_prior_state", "true")],
+        );
+        let receipts = failed_barrier(vec![mutation], "distributed_fault").await;
+        assert_attempts(
+            &receipts,
+            &[
                 ("completed_mutation", true),
                 ("failed_mutation", false),
                 ("restore_prior_state", true),
-            ]
+            ],
         );
     }
 
     #[tokio::test]
     async fn failed_fault_reports_when_compensation_cannot_restore_state() {
-        let root = tempfile::tempdir().unwrap();
-        let mut receipts = Vec::new();
-        let mut hook = ContainerFaultHook {
-            faults: BTreeMap::from([(
-                "fault".into(),
-                vec![PlannedFaultV1 {
-                    manifest_index: 0,
-                    commands: vec![planned("failed_mutation", "false", Vec::new())],
-                    rollbacks: vec![
-                        planned("failed_restore", "false", Vec::new()),
-                        planned("remaining_restore", "true", Vec::new()),
-                    ],
-                }],
-            )]),
-            runtime: "docker".into(),
-            relay_container: "test-relay".into(),
-            resource_token: "resource-test".into(),
-            run_token: "test-run".into(),
-            host_run_root: root.path().into(),
-            receipts: &mut receipts,
-        };
-
-        let error = hook.before_barrier("fault").await.unwrap_err();
-        assert_eq!(error.code, "distributed_fault_rollback");
-        assert_eq!(
-            receipts
-                .iter()
-                .map(|receipt| (receipt.purpose.as_str(), receipt.accepted))
-                .collect::<Vec<_>>(),
-            [
+        let mutation = fault(
+            0,
+            &[("failed_mutation", "false")],
+            &[("failed_restore", "false"), ("remaining_restore", "true")],
+        );
+        let receipts = failed_barrier(vec![mutation], "distributed_fault_rollback").await;
+        assert_attempts(
+            &receipts,
+            &[
                 ("failed_mutation", false),
                 ("failed_restore", false),
                 ("remaining_restore", true),
-            ]
+            ],
         );
     }
 
     #[tokio::test]
     async fn shared_barrier_rolls_back_only_started_faults_in_reverse_order() {
-        let root = tempfile::tempdir().unwrap();
-        let mut receipts = Vec::new();
-        let mut hook = ContainerFaultHook {
-            faults: BTreeMap::from([(
-                "fault".into(),
-                vec![
-                    PlannedFaultV1 {
-                        manifest_index: 0,
-                        commands: vec![planned("first_mutation", "true", Vec::new())],
-                        rollbacks: vec![planned("undo_first", "true", Vec::new())],
-                    },
-                    PlannedFaultV1 {
-                        manifest_index: 1,
-                        commands: vec![planned("second_mutation", "false", Vec::new())],
-                        rollbacks: vec![planned("undo_second", "true", Vec::new())],
-                    },
-                    PlannedFaultV1 {
-                        manifest_index: 2,
-                        commands: vec![planned("unstarted_mutation", "true", Vec::new())],
-                        rollbacks: vec![planned("must_not_run", "false", Vec::new())],
-                    },
-                ],
-            )]),
-            runtime: "docker".into(),
-            relay_container: "test-relay".into(),
-            resource_token: "resource-test".into(),
-            run_token: "test-run".into(),
-            host_run_root: root.path().into(),
-            receipts: &mut receipts,
-        };
-
-        let error = hook.before_barrier("fault").await.unwrap_err();
-        assert_eq!(error.code, "distributed_fault");
+        let faults = vec![
+            fault(0, &[("first_mutation", "true")], &[("undo_first", "true")]),
+            fault(
+                1,
+                &[("second_mutation", "false")],
+                &[("undo_second", "true")],
+            ),
+            fault(
+                2,
+                &[("unstarted_mutation", "true")],
+                &[("must_not_run", "false")],
+            ),
+        ];
+        let receipts = failed_barrier(faults, "distributed_fault").await;
         assert_eq!(
             receipts
                 .iter()
-                .map(|receipt| receipt.purpose.as_str())
+                .map(|r| r.purpose.as_str())
                 .collect::<Vec<_>>(),
             [
                 "first_mutation",
                 "second_mutation",
                 "undo_second",
-                "undo_first",
+                "undo_first"
             ]
         );
     }
@@ -1250,21 +1165,7 @@ esac
     #[tokio::test]
     async fn failed_container_setup_writes_an_incomplete_receipt() {
         let root = tempfile::tempdir().unwrap();
-        let manifest = manifest(
-            root.path(),
-            DistributedBackendV1::Container(ContainerBackendV1 {
-                runtime: OciRuntimeV1::Docker,
-                namespace: "receipt-test".into(),
-                allow_mutable_image_references: true,
-                allow_cleartext_isolated_relay: true,
-                enable_retained_relay_control: false,
-                enable_blossom_sidecar: false,
-                default_participant_image: "unused".into(),
-                relay_image: "unused".into(),
-                relay_command: vec!["unused".into()],
-                node_command: vec!["unused".into()],
-            }),
-        );
+        let manifest = container_manifest(root.path(), "receipt-test");
         fs_private::create_dir_all_private(&manifest.output_dir).unwrap();
         let plan = DistributedExecutionPlanV1 {
             schema_version: "1".into(),
@@ -1272,7 +1173,10 @@ esac
             backend: "container".into(),
             setup: vec![planned("failing_setup", "false", Vec::new())],
             faults: BTreeMap::new(),
-            cleanup: Vec::new(),
+            cleanup: vec![
+                planned("failed_cleanup", "false", Vec::new()),
+                planned("final_cleanup", "true", Vec::new()),
+            ],
         };
         let scenario = ScenarioSpec {
             name: "unused".into(),
@@ -1291,59 +1195,42 @@ esac
             serde_json::from_slice(&std::fs::read(receipt_path(&manifest.output_dir)).unwrap())
                 .unwrap();
         assert!(!receipt.completed);
-        assert_eq!(receipt.command_receipts.len(), 1);
-        assert!(!receipt.command_receipts[0].accepted);
+        assert_eq!(receipt.cleanup_failures, ["command_failed"]);
+        assert_eq!(
+            receipt
+                .command_receipts
+                .iter()
+                .map(|r| (r.purpose.as_str(), r.accepted))
+                .collect::<Vec<_>>(),
+            [
+                ("failing_setup", false),
+                ("failed_cleanup", false),
+                ("final_cleanup", true)
+            ]
+        );
     }
 
     #[test]
     fn host_crash_fault_lowers_to_owned_process_crash_and_restart() {
         let root = tempfile::tempdir().unwrap();
-        let mut manifest = manifest(
-            root.path(),
-            DistributedBackendV1::Container(ContainerBackendV1 {
-                runtime: OciRuntimeV1::Docker,
-                namespace: "crash-lowering".into(),
-                allow_mutable_image_references: true,
-                allow_cleartext_isolated_relay: true,
-                enable_retained_relay_control: false,
-                enable_blossom_sidecar: false,
-                default_participant_image: "unused".into(),
-                relay_image: "unused".into(),
-                relay_command: vec!["unused".into()],
-                node_command: vec!["unused".into()],
-            }),
-        );
+        let mut manifest = container_manifest(root.path(), "crash-lowering");
         manifest.faults = vec![ScheduledFaultV1 {
             at_barrier: "crash".into(),
             action: DistributedFaultV1::CrashParticipantHost {
                 participant: "alice".into(),
             },
         }];
-        let scenario = ScenarioSpec {
-            name: "crash".into(),
-            spec_version: "2".into(),
-            clients: vec!["alice".into(), "bob".into()],
-            topology: cgka_conformance_simulator::ScenarioTopologyV2 {
-                devices: vec![
-                    cgka_conformance_simulator::ScenarioDeviceV2 {
-                        id: "device:alice".into(),
-                        account: "alice".into(),
-                        process: "process:alice".into(),
-                        client: "alice".into(),
-                    },
-                    cgka_conformance_simulator::ScenarioDeviceV2 {
-                        id: "device:bob".into(),
-                        account: "bob".into(),
-                        process: "process:bob".into(),
-                        client: "bob".into(),
-                    },
-                ],
-                ..Default::default()
-            },
-            steps: vec![cgka_conformance_simulator::ScenarioStep::Barrier {
-                name: "crash".into(),
-            }],
-        };
+        let mut scenario = barrier_scenario("crash", &["crash"]);
+        scenario.topology.devices = scenario
+            .clients
+            .iter()
+            .map(|id| cgka_conformance_simulator::ScenarioDeviceV2 {
+                id: format!("device:{id}"),
+                account: id.clone(),
+                process: format!("process:{id}"),
+                client: id.clone(),
+            })
+            .collect();
         let (lowered, cleanup_faults) = lower_container_host_faults(&manifest, &scenario).unwrap();
         assert_ne!(
             cgka_conformance_simulator::canonical_scenario_ir_sha256(&scenario).unwrap(),
@@ -1408,31 +1295,10 @@ esac
                 implementation_version: "test".into(),
                 policy_version: "test".into(),
             });
-        let mut manifest = manifest(
-            root.path(),
-            DistributedBackendV1::Container(ContainerBackendV1 {
-                runtime: OciRuntimeV1::Docker,
-                namespace: "relay-validation".into(),
-                allow_mutable_image_references: true,
-                allow_cleartext_isolated_relay: true,
-                enable_retained_relay_control: false,
-                enable_blossom_sidecar: false,
-                default_participant_image: "unused".into(),
-                relay_image: "unused".into(),
-                relay_command: vec!["unused".into()],
-                node_command: vec!["unused".into()],
-            }),
-        );
-        manifest.participants = scenario
-            .clients
-            .iter()
-            .map(|id| DistributedParticipantV1 {
-                id: id.clone(),
-                build_id: "test".into(),
-                container_image: None,
-                ciphersuite_mode: Default::default(),
-            })
-            .collect();
+        let mut manifest = container_manifest(root.path(), "relay-validation");
+        manifest
+            .participants
+            .retain(|p| scenario.clients.contains(&p.id));
         let error = validate_scenario_binding(&manifest, &scenario).unwrap_err();
         assert_eq!(error.code, "multiple_container_relays_unsupported");
     }
@@ -1440,40 +1306,8 @@ esac
     #[test]
     fn container_binding_rejects_duplicate_barrier_names() {
         let root = tempfile::tempdir().unwrap();
-        let mut scenario = ScenarioSpec {
-            name: "duplicate-barrier".into(),
-            spec_version: "2".into(),
-            clients: vec!["alice".into(), "bob".into()],
-            topology: Default::default(),
-            steps: vec![
-                cgka_conformance_simulator::ScenarioStep::Barrier {
-                    name: "repeat".into(),
-                },
-                cgka_conformance_simulator::ScenarioStep::Barrier {
-                    name: "repeat".into(),
-                },
-            ],
-        };
-        let manifest = manifest(
-            root.path(),
-            DistributedBackendV1::Container(ContainerBackendV1 {
-                runtime: OciRuntimeV1::Docker,
-                namespace: "duplicate-barrier".into(),
-                allow_mutable_image_references: true,
-                allow_cleartext_isolated_relay: true,
-                enable_retained_relay_control: false,
-                enable_blossom_sidecar: false,
-                default_participant_image: "unused".into(),
-                relay_image: "unused".into(),
-                relay_command: vec!["unused".into()],
-                node_command: vec!["unused".into()],
-            }),
-        );
-        scenario.clients = manifest
-            .participants
-            .iter()
-            .map(|participant| participant.id.clone())
-            .collect();
+        let scenario = barrier_scenario("duplicate-barrier", &["repeat", "repeat"]);
+        let manifest = container_manifest(root.path(), "duplicate-barrier");
         let error = validate_scenario_binding(&manifest, &scenario).unwrap_err();
         assert_eq!(error.code, "duplicate_scenario_barrier");
     }
@@ -1481,30 +1315,8 @@ esac
     #[test]
     fn container_binding_rejects_unmatched_network_heal() {
         let root = tempfile::tempdir().unwrap();
-        let scenario = ScenarioSpec {
-            name: "unmatched-heal".into(),
-            spec_version: "2".into(),
-            clients: vec!["alice".into(), "bob".into()],
-            topology: Default::default(),
-            steps: vec![cgka_conformance_simulator::ScenarioStep::Barrier {
-                name: "heal".into(),
-            }],
-        };
-        let mut manifest = manifest(
-            root.path(),
-            DistributedBackendV1::Container(ContainerBackendV1 {
-                runtime: OciRuntimeV1::Docker,
-                namespace: "unmatched-heal".into(),
-                allow_mutable_image_references: true,
-                allow_cleartext_isolated_relay: true,
-                enable_retained_relay_control: false,
-                enable_blossom_sidecar: false,
-                default_participant_image: "unused".into(),
-                relay_image: "unused".into(),
-                relay_command: vec!["unused".into()],
-                node_command: vec!["unused".into()],
-            }),
-        );
+        let scenario = barrier_scenario("unmatched-heal", &["heal"]);
+        let mut manifest = container_manifest(root.path(), "unmatched-heal");
         manifest.faults = vec![ScheduledFaultV1 {
             at_barrier: "heal".into(),
             action: DistributedFaultV1::NetworkHeal {
@@ -1520,36 +1332,10 @@ esac
     #[test]
     fn container_binding_rejects_duplicate_active_partition() {
         let root = tempfile::tempdir().unwrap();
-        let scenario = ScenarioSpec {
-            name: "duplicate-partition".into(),
-            spec_version: "2".into(),
-            clients: vec!["alice".into(), "bob".into()],
-            topology: Default::default(),
-            steps: vec![
-                cgka_conformance_simulator::ScenarioStep::Barrier {
-                    name: "partition-one".into(),
-                },
-                cgka_conformance_simulator::ScenarioStep::Barrier {
-                    name: "partition-two".into(),
-                },
-            ],
-        };
-        let mut manifest = manifest(
-            root.path(),
-            DistributedBackendV1::Container(ContainerBackendV1 {
-                runtime: OciRuntimeV1::Docker,
-                namespace: "duplicate-partition".into(),
-                allow_mutable_image_references: true,
-                allow_cleartext_isolated_relay: true,
-                enable_retained_relay_control: false,
-                enable_blossom_sidecar: false,
-                default_participant_image: "unused".into(),
-                relay_image: "unused".into(),
-                relay_command: vec!["unused".into()],
-                node_command: vec!["unused".into()],
-            }),
-        );
-        manifest.faults = ["partition-one", "partition-two"]
+        let barriers = ["partition-one", "partition-two"];
+        let scenario = barrier_scenario("duplicate-partition", &barriers);
+        let mut manifest = container_manifest(root.path(), "duplicate-partition");
+        manifest.faults = barriers
             .into_iter()
             .map(|at_barrier| ScheduledFaultV1 {
                 at_barrier: at_barrier.into(),

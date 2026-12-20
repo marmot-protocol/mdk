@@ -1,7 +1,9 @@
+use crate::{container, participants};
 use cgka_conformance_simulator::{
     GeneratedScenarioCase, GeneratedScenarioInputV1, GeneratedSubjectKind, ScenarioInputFormatV1,
     ScenarioSpec, canonical_scenario_ir_sha256, cross_route_app_runtime_recovery_public_scenario,
 };
+use convergence_campaign_runner::PlannedCommandV1;
 use convergence_campaign_runner::{
     ContainerBackendV1, DistributedBackendV1, DistributedCampaignManifestV1, DistributedFaultV1,
     DistributedParticipantV1, FaultPeerV1, OciRuntimeV1, ParticipantCiphersuiteModeV1,
@@ -9,6 +11,13 @@ use convergence_campaign_runner::{
     load_manifest, validate_scenario_bytes, verify_manifest_inputs,
 };
 use sha2::Digest;
+fn command<'a>(commands: &'a [PlannedCommandV1], purpose: &str) -> &'a PlannedCommandV1 {
+    commands.iter().find(|c| c.purpose == purpose).unwrap()
+}
+
+fn has_pair(args: &[String], flag: &str, value: &str) -> bool {
+    args.windows(2).any(|pair| pair == [flag, value])
+}
 
 fn container_manifest() -> (tempfile::TempDir, DistributedCampaignManifestV1) {
     let root = tempfile::tempdir().unwrap();
@@ -141,25 +150,19 @@ fn container_plan_covers_network_restart_disk_and_contention_without_shell() {
     assert_eq!(plan.backend, "container");
     assert_eq!(plan.setup.len(), 2);
     assert_eq!(plan.cleanup.len(), 2);
-    assert!(plan.setup.iter().all(|command| {
-        command
-            .args
-            .iter()
-            .any(|argument| argument.contains("{resource_token}"))
-    }));
-    assert!(plan.cleanup.iter().all(|command| {
-        command
-            .args
-            .iter()
-            .any(|argument| argument.contains("{resource_token}"))
-    }));
-    assert!(plan.setup[1].args.windows(2).any(|window| {
-        window
-            == [
-                "--network-alias".to_owned(),
-                "marmot-campaign-relay".to_owned(),
-            ]
-    }));
+    for commands in [&plan.setup, &plan.cleanup] {
+        assert!(commands.iter().all(|command| {
+            command
+                .args
+                .iter()
+                .any(|arg| arg.contains("{resource_token}"))
+        }));
+    }
+    assert!(has_pair(
+        &plan.setup[1].args,
+        "--network-alias",
+        "marmot-campaign-relay"
+    ));
     for barrier in [
         "partition",
         "heal",
@@ -204,50 +207,27 @@ fn container_plan_covers_network_restart_disk_and_contention_without_shell() {
     assert!(shape.args.contains(&"512kbit".into()));
     let partition = fault_commands(&plan, "partition");
     assert!(partition.iter().all(|command| {
-        command
-            .args
-            .windows(2)
-            .any(|pair| pair == ["--cap-add", "NET_ADMIN"])
+        has_pair(&command.args, "--cap-add", "NET_ADMIN")
             && command.args.windows(2).any(|pair| {
                 pair[0] == "--network" && pair[1].starts_with("container:{run_token}-participant-")
             })
     }));
+    for target in ["INPUT", "OUTPUT"] {
+        assert!(
+            partition
+                .iter()
+                .any(|c| c.args.iter().any(|arg| arg == target))
+        );
+    }
+    assert!(partition.iter().all(|c| has_pair(&c.args, "--user", "0:0")));
+    let inbound = command(partition, "partition_network_inbound");
+    let outbound = command(partition, "partition_network_outbound");
     assert!(
-        partition
-            .iter()
-            .any(|command| { command.args.iter().any(|argument| argument == "INPUT") })
-    );
-    assert!(
-        partition
-            .iter()
-            .any(|command| { command.args.iter().any(|argument| argument == "OUTPUT") })
-    );
-    assert!(partition.iter().all(|command| {
-        command
-            .args
-            .windows(2)
-            .any(|pair| pair == ["--user", "0:0"])
-    }));
-    let inbound = partition
-        .iter()
-        .find(|command| command.purpose == "partition_network_inbound")
-        .unwrap();
-    let outbound = partition
-        .iter()
-        .find(|command| command.purpose == "partition_network_outbound")
-        .unwrap();
-    assert!(
-        inbound
-            .args
-            .windows(2)
-            .any(|pair| pair == ["-s", "{relay_ip}"]),
+        has_pair(&inbound.args, "-s", "{relay_ip}"),
         "inbound partition must match resolved numeric relay IP with NET_ADMIN only"
     );
     assert!(
-        outbound
-            .args
-            .windows(2)
-            .any(|pair| pair == ["-d", "{relay_ip}"]),
+        has_pair(&outbound.args, "-d", "{relay_ip}"),
         "outbound partition must match resolved numeric relay IP with NET_ADMIN only"
     );
     let heal = fault_commands(&plan, "heal");
@@ -271,11 +251,7 @@ fn container_plan_covers_network_restart_disk_and_contention_without_shell() {
         "verify_outbound_partition_active",
     ] {
         assert_eq!(
-            partition
-                .iter()
-                .find(|command| command.purpose == purpose)
-                .unwrap()
-                .success_exit_codes,
+            command(partition, purpose).success_exit_codes,
             [0],
             "{purpose}"
         );
@@ -286,28 +262,14 @@ fn container_plan_covers_network_restart_disk_and_contention_without_shell() {
         "flush_network_partition_chain",
         "remove_network_partition_chain",
     ] {
-        assert_eq!(
-            heal.iter()
-                .find(|command| command.purpose == purpose)
-                .unwrap()
-                .success_exit_codes,
-            [0],
-            "{purpose}"
-        );
+        assert_eq!(command(heal, purpose).success_exit_codes, [0], "{purpose}");
     }
     for purpose in [
         "verify_inbound_partition_healed",
         "verify_outbound_partition_healed",
         "verify_network_partition_chain_removed",
     ] {
-        assert_eq!(
-            heal.iter()
-                .find(|command| command.purpose == purpose)
-                .unwrap()
-                .success_exit_codes,
-            [1],
-            "{purpose}"
-        );
+        assert_eq!(command(heal, purpose).success_exit_codes, [1], "{purpose}");
     }
     assert!(
         fault_rollbacks(&plan, "partition")
@@ -390,35 +352,21 @@ fn distributed_manifest_selects_a_generated_input_and_pins_its_canonical_ir() {
 fn container_manifest_selects_the_shared_four_party_cross_route_ir() {
     let (_root, mut manifest) = container_manifest();
     manifest.faults.clear();
-    let DistributedBackendV1::Container(container) = &mut manifest.backend;
-    container.enable_retained_relay_control = true;
+    container(&mut manifest).enable_retained_relay_control = true;
     let scenario = cross_route_app_runtime_recovery_public_scenario();
     let bytes = serde_json::to_vec_pretty(&scenario).unwrap();
     fs_private::write_private(&manifest.scenario.path, &bytes).unwrap();
     manifest.scenario.sha256 = hex::encode(sha2::Sha256::digest(&bytes));
     let canonical_ir_sha256 = canonical_scenario_ir_sha256(&scenario).unwrap();
     manifest.scenario.canonical_ir_sha256 = Some(canonical_ir_sha256.clone());
-    manifest.participants = scenario
-        .clients
-        .iter()
-        .map(|id| DistributedParticipantV1 {
-            id: id.clone(),
-            build_id: "current".into(),
-            container_image: None,
-            ciphersuite_mode: Default::default(),
-        })
-        .collect();
+    manifest.participants = participants(&scenario, "current");
 
     let selected = validate_scenario_bytes(&manifest, &bytes).unwrap();
     assert_eq!(selected.scenario, scenario);
     assert_eq!(selected.provenance.canonical_ir_sha256, canonical_ir_sha256);
     let plan = build_execution_plan(&manifest).unwrap();
     assert_eq!(plan.backend, "container");
-    let relay = plan
-        .setup
-        .iter()
-        .find(|command| command.purpose == "start_retained_relay")
-        .unwrap();
+    let relay = command(&plan.setup, "start_retained_relay");
     assert!(relay.args.iter().any(|arg| arg == "--user"));
     assert!(
         relay
@@ -426,12 +374,11 @@ fn container_manifest_selects_the_shared_four_party_cross_route_ir() {
             .iter()
             .any(|arg| { arg == "type=bind,src={relay_control_root},dst=/campaign-relay-control" })
     );
-    assert!(
-        relay
-            .args
-            .windows(2)
-            .any(|args| { args == ["--control-root", "/campaign-relay-control"] })
-    );
+    assert!(has_pair(
+        &relay.args,
+        "--control-root",
+        "/campaign-relay-control"
+    ));
 }
 
 #[cfg(unix)]
@@ -466,8 +413,7 @@ fn manifest_rejects_empty_output_and_participant_image_override() {
 fn container_namespace_rejects_docker_name_separators_and_edge_punctuation() {
     let (_root, mut manifest) = container_manifest();
     for invalid in ["campaign:one", "-campaign", "campaign-"] {
-        let DistributedBackendV1::Container(container) = &mut manifest.backend;
-        container.namespace = invalid.into();
+        container(&mut manifest).namespace = invalid.into();
         assert_eq!(
             manifest.validate().unwrap_err().code,
             "unsafe_container_namespace"
@@ -478,8 +424,7 @@ fn container_namespace_rejects_docker_name_separators_and_edge_punctuation() {
 #[test]
 fn cleartext_isolated_relay_requires_manifest_level_operator_approval() {
     let (_root, mut manifest) = container_manifest();
-    let DistributedBackendV1::Container(container) = &mut manifest.backend;
-    container.allow_cleartext_isolated_relay = false;
+    container(&mut manifest).allow_cleartext_isolated_relay = false;
     assert_eq!(
         manifest.validate().unwrap_err().code,
         "cleartext_isolated_relay_not_approved"
@@ -489,7 +434,7 @@ fn cleartext_isolated_relay_requires_manifest_level_operator_approval() {
 #[test]
 fn retained_relay_control_requires_the_repo_owned_relay_command() {
     let (_root, mut manifest) = container_manifest();
-    let DistributedBackendV1::Container(container) = &mut manifest.backend;
+    let container = container(&mut manifest);
     container.enable_retained_relay_control = true;
     container.relay_command = vec!["third-party-relay".into()];
     assert_eq!(
@@ -517,30 +462,25 @@ fn container_backend_rejects_vacuous_participant_partitions() {
 #[test]
 fn mutable_container_images_require_an_explicit_local_opt_out() {
     let (_root, mut manifest) = container_manifest();
-    let DistributedBackendV1::Container(container) = &mut manifest.backend;
-    container.allow_mutable_image_references = false;
+    container(&mut manifest).allow_mutable_image_references = false;
     assert_eq!(
         manifest.validate().unwrap_err().code,
         "mutable_container_image"
     );
 
     let digest = "ab".repeat(32);
-    let DistributedBackendV1::Container(container) = &mut manifest.backend;
-    container.default_participant_image = format!("marmot-conformance@sha256:{digest}");
-    container.relay_image = format!("marmot-conformance@sha256:{digest}");
-    for participant in &mut manifest.participants {
-        participant.container_image = Some(format!("marmot-conformance@sha256:{digest}"));
+    for image in [
+        format!("marmot-conformance@sha256:{digest}"),
+        format!("sha256:{digest}"),
+    ] {
+        let backend = container(&mut manifest);
+        backend.default_participant_image = image.clone();
+        backend.relay_image = image.clone();
+        for participant in &mut manifest.participants {
+            participant.container_image = Some(image.clone());
+        }
+        manifest.validate().unwrap();
     }
-    manifest.validate().unwrap();
-
-    let local_image_id = format!("sha256:{digest}");
-    let DistributedBackendV1::Container(container) = &mut manifest.backend;
-    container.default_participant_image = local_image_id.clone();
-    container.relay_image = local_image_id.clone();
-    for participant in &mut manifest.participants {
-        participant.container_image = Some(local_image_id.clone());
-    }
-    manifest.validate().unwrap();
 }
 
 #[test]
@@ -607,40 +547,26 @@ fn mixed_builds_select_an_exact_image_per_participant() {
         launch.child_run_root.as_deref(),
         Some(std::path::Path::new("/campaign"))
     );
-    assert!(
-        launch
-            .args_by_participant
-            .values()
-            .all(|args| !args.iter().any(|arg| arg == "NET_ADMIN"))
-    );
-    assert!(launch.args_by_participant.values().all(|args| {
-        args.iter()
-            .any(|argument| argument == "--allow-cleartext-isolated-relay")
-            && !args.iter().any(|argument| argument == "--relay-proxy")
-    }));
-    assert!(launch.args_by_participant.values().all(|args| {
-        args.windows(2).any(|window| {
-            window
-                == [
-                    "--network".to_owned(),
-                    "marmot-campaign-test-resource-test-network".to_owned(),
-                ]
-        })
-    }));
-    assert!(launch.args_by_participant.values().all(|args| {
-        args.windows(2).any(|window| {
-            window[0] == "--user" && window[1] != "0:0" && !window[1].starts_with("0:")
-        })
-    }));
-    assert!(launch.args_by_participant.values().all(|args| {
-        args.windows(2).any(|window| {
-            window
-                == [
-                    "--relay-proxy-listen".to_owned(),
-                    "127.0.0.1:18080".to_owned(),
-                ]
-        })
-    }));
+    let all_args =
+        |check: fn(&[String]) -> bool| launch.args_by_participant.values().all(|args| check(args));
+    assert!(all_args(|args| !args.iter().any(|arg| arg == "NET_ADMIN")));
+    assert!(all_args(|args| args
+        .iter()
+        .any(|arg| arg == "--allow-cleartext-isolated-relay")
+        && !args.iter().any(|arg| arg == "--relay-proxy")));
+    assert!(all_args(|args| has_pair(
+        args,
+        "--network",
+        "marmot-campaign-test-resource-test-network"
+    )));
+    assert!(all_args(|args| args.windows(2).any(|pair| {
+        pair[0] == "--user" && pair[1] != "0:0" && !pair[1].starts_with("0:")
+    })));
+    assert!(all_args(|args| has_pair(
+        args,
+        "--relay-proxy-listen",
+        "127.0.0.1:18080"
+    )));
 }
 
 #[test]
@@ -664,41 +590,24 @@ fn classical_only_participant_and_blossom_sidecar_wire_expected_container_argv()
     let (_root, mut manifest) = container_manifest();
     manifest.faults.clear();
     manifest.participants[1].ciphersuite_mode = ParticipantCiphersuiteModeV1::ClassicalOnly;
-    let DistributedBackendV1::Container(container) = &mut manifest.backend;
-    container.enable_blossom_sidecar = true;
+    container(&mut manifest).enable_blossom_sidecar = true;
 
     let plan = build_execution_plan(&manifest).unwrap();
-    let relay = plan
-        .setup
-        .iter()
-        .find(|command| command.purpose == "start_retained_relay")
-        .unwrap();
-    assert!(
-        relay
-            .args
-            .windows(2)
-            .any(|pair| pair == ["--blossom-bind", "0.0.0.0:8081"])
-    );
-    assert!(
-        relay
-            .args
-            .windows(2)
-            .any(|pair| pair == ["--blossom-advertise-url", "http://127.0.0.1:18081"])
-    );
+    let relay = command(&plan.setup, "start_retained_relay");
+    assert!(has_pair(&relay.args, "--blossom-bind", "0.0.0.0:8081"));
+    assert!(has_pair(
+        &relay.args,
+        "--blossom-advertise-url",
+        "http://127.0.0.1:18081"
+    ));
 
     let launch = container_node_launch(&manifest, "mixed-pq-test").unwrap();
     assert_eq!(launch.blossom_endpoints, vec!["http://127.0.0.1:18081"]);
     assert!(!launch.args_by_participant["alice"].contains(&"--classical-only".into()));
     assert!(launch.args_by_participant["bob"].contains(&"--classical-only".into()));
     for args in launch.args_by_participant.values() {
-        assert!(
-            args.windows(2)
-                .any(|pair| pair == ["--blossom-proxy-listen", "127.0.0.1:18081"])
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair == ["--blossom-url", "http://127.0.0.1:18081"])
-        );
+        assert!(has_pair(args, "--blossom-proxy-listen", "127.0.0.1:18081"));
+        assert!(has_pair(args, "--blossom-url", "http://127.0.0.1:18081"));
         assert!(!args.iter().any(|arg| arg == "NET_ADMIN"));
     }
 
@@ -707,8 +616,7 @@ fn classical_only_participant_and_blossom_sidecar_wire_expected_container_argv()
     let roundtrip: DistributedCampaignManifestV1 = serde_json::from_str(&serialized).unwrap();
     assert_eq!(roundtrip, manifest);
 
-    let DistributedBackendV1::Container(container) = &mut manifest.backend;
-    container.relay_command = vec!["third-party-relay".into()];
+    container(&mut manifest).relay_command = vec!["third-party-relay".into()];
     assert_eq!(
         manifest.validate().unwrap_err().code,
         "blossom_sidecar_command"

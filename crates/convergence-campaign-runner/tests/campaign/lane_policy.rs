@@ -4,6 +4,8 @@
 )]
 
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::{Command, Output};
 
 use convergence_campaign_runner::{
     CampaignLaneConfigV1, CampaignLaneObservationV1, CampaignLaneStepObservationV1, CampaignLaneV1,
@@ -390,27 +392,47 @@ fn budget_evaluation_reports_every_exceeded_dimension() {
     assert_eq!(evaluation.violations.len(), 7);
 }
 
+const CLI: &str = env!("CARGO_BIN_EXE_cgka-distributed-campaign");
+
+fn observe(name: &str, output: &Path, args: &[&str]) -> Output {
+    Command::new(CLI)
+        .args(["observe-step", "--name", name, "--output"])
+        .arg(output)
+        .args(["--", CLI])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn collect(steps: &Path, artifact: &Path, disk: &Path, output: &Path) -> Output {
+    Command::new(CLI)
+        .args(["collect-observation", "--step-dir"])
+        .arg(steps)
+        .arg("--artifact-root")
+        .arg(artifact)
+        .arg("--disk-root")
+        .arg(disk)
+        .arg("--output")
+        .arg(output)
+        .output()
+        .unwrap()
+}
+
+fn assert_success(output: &Output, operation: &str) {
+    assert!(
+        output.status.success(),
+        "{operation} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn observer_and_collector_cli_write_private_machine_checkable_evidence() {
     let root = tempfile::tempdir().unwrap();
     let steps = root.path().join("steps");
     let observed_step = steps.join("observer-smoke.json");
-    let observer = std::process::Command::new(env!("CARGO_BIN_EXE_cgka-distributed-campaign"))
-        .args(["observe-step", "--name", "observer-smoke", "--output"])
-        .arg(&observed_step)
-        .args([
-            "--",
-            env!("CARGO_BIN_EXE_cgka-distributed-campaign"),
-            "lane",
-            "nightly",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        observer.status.success(),
-        "observer failed: {}",
-        String::from_utf8_lossy(&observer.stderr)
-    );
+    let observer = observe("observer-smoke", &observed_step, &["lane", "nightly"]);
+    assert_success(&observer, "observer");
     let observed: CampaignLaneStepObservationV1 =
         serde_json::from_slice(&std::fs::read(&observed_step).unwrap()).unwrap();
     assert!(observed.succeeded());
@@ -435,22 +457,8 @@ fn observer_and_collector_cli_write_private_machine_checkable_evidence() {
     std::fs::remove_file(observed_step).unwrap();
 
     let usage = root.path().join("observed-usage.v1.json");
-    let collected = std::process::Command::new(env!("CARGO_BIN_EXE_cgka-distributed-campaign"))
-        .args(["collect-observation", "--step-dir"])
-        .arg(&steps)
-        .arg("--artifact-root")
-        .arg(&artifact)
-        .arg("--disk-root")
-        .arg(&disk)
-        .arg("--output")
-        .arg(&usage)
-        .output()
-        .unwrap();
-    assert!(
-        collected.status.success(),
-        "collector failed: {}",
-        String::from_utf8_lossy(&collected.stderr)
-    );
+    let collected = collect(&steps, &artifact, &disk, &usage);
+    assert_success(&collected, "collector");
     let observation: CampaignLaneObservationV1 =
         serde_json::from_slice(&std::fs::read(&usage).unwrap()).unwrap();
     assert_eq!(
@@ -461,18 +469,14 @@ fn observer_and_collector_cli_write_private_machine_checkable_evidence() {
     assert_eq!(observation.disk_bytes, 12);
 
     let evaluation = root.path().join("budget-evaluation.v1.json");
-    let checked = std::process::Command::new(env!("CARGO_BIN_EXE_cgka-distributed-campaign"))
+    let checked = Command::new(CLI)
         .args(["check-budget", "nightly"])
         .arg(&usage)
         .arg("--output")
         .arg(&evaluation)
         .output()
         .unwrap();
-    assert!(
-        checked.status.success(),
-        "budget check failed: {}",
-        String::from_utf8_lossy(&checked.stderr)
-    );
+    assert_success(&checked, "budget check");
 
     #[cfg(unix)]
     for path in [steps.join("completed.json"), usage, evaluation] {
@@ -488,17 +492,11 @@ fn observer_and_collector_cli_write_private_machine_checkable_evidence() {
 fn observer_persists_failure_status_before_returning_failure() {
     let root = tempfile::tempdir().unwrap();
     let observation = root.path().join("failed-step.json");
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cgka-distributed-campaign"))
-        .args(["observe-step", "--name", "expected-failure", "--output"])
-        .arg(&observation)
-        .args([
-            "--",
-            env!("CARGO_BIN_EXE_cgka-distributed-campaign"),
-            "check-evidence",
-            "missing-evidence.json",
-        ])
-        .output()
-        .unwrap();
+    let output = observe(
+        "expected-failure",
+        &observation,
+        &["check-evidence", "missing-evidence.json"],
+    );
     assert!(!output.status.success());
     let observed: CampaignLaneStepObservationV1 =
         serde_json::from_slice(&std::fs::read(observation).unwrap()).unwrap();
@@ -510,17 +508,7 @@ fn observer_persists_failure_status_before_returning_failure() {
     std::fs::create_dir(&artifacts).unwrap();
     std::fs::create_dir(&disk).unwrap();
     let aggregate = root.path().join("failed-observed-usage.v1.json");
-    let collected = std::process::Command::new(env!("CARGO_BIN_EXE_cgka-distributed-campaign"))
-        .args(["collect-observation", "--step-dir"])
-        .arg(root.path())
-        .arg("--artifact-root")
-        .arg(&artifacts)
-        .arg("--disk-root")
-        .arg(&disk)
-        .arg("--output")
-        .arg(&aggregate)
-        .output()
-        .unwrap();
+    let collected = collect(root.path(), &artifacts, &disk, &aggregate);
     assert!(!collected.status.success());
     let aggregate: CampaignLaneObservationV1 =
         serde_json::from_slice(&std::fs::read(aggregate).unwrap()).unwrap();
@@ -566,16 +554,12 @@ fn release_evidence_requires_scoped_coverage_and_a_passing_budget() {
     bundle
         .write_private(&temp.path().join("evidence.json"))
         .unwrap();
-    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_cgka-distributed-campaign"))
+    let cli = Command::new(CLI)
         .current_dir(temp.path())
         .args(["check-evidence", "evidence.json"])
         .output()
         .unwrap();
-    assert!(
-        cli.status.success(),
-        "bare bundle filename failed: {}",
-        String::from_utf8_lossy(&cli.stderr)
-    );
+    assert_success(&cli, "bare bundle filename");
 
     let mut forged_budget = bundle.clone();
     forged_budget.budget.observation.wall_clock_seconds = config.budgets.max_wall_clock_seconds + 1;
