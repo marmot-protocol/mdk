@@ -41,34 +41,23 @@ fn send(
     event: &MarmotAppEvent,
 ) -> SendResult {
     carol
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: event.encode().unwrap(),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(group_id.clone(), event.encode().unwrap()))
         .unwrap()
 }
 
 #[test]
 fn a_send_never_overtakes_the_senders_queued_sends() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
+    let mut alice = client(b"alice");
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut carol =
         build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock.clone());
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "send-order");
+    let group_id = coadmin_pair(&mut alice, &mut carol, "send-order");
 
-    let self_update = alice
-        .send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .unwrap();
-    let (commit, pending) = evolution(self_update);
-    alice.confirm_published(pending).unwrap();
+    let commit = self_update(&mut alice, &group_id);
     let settled_epoch = alice.epoch(&group_id).unwrap();
     assert!(matches!(
-        carol.ingest(route(commit, &group_id)).unwrap(),
+        carol.ingest(commit).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
 
@@ -186,9 +175,9 @@ fn a_send_never_overtakes_the_senders_queued_sends() {
 /// message would otherwise encrypt under whatever epoch the drain finds.
 #[test]
 fn a_pinned_send_behind_a_queued_one_is_refused() {
-    let (mut alice, alice_storage) = build_client(b"alice");
-    let (mut carol, _carol_storage) = build_client(b"carol");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "pinned");
+    let (mut alice, alice_storage) = client_and_storage(b"alice");
+    let mut carol = client(b"carol");
+    let group_id = coadmin_pair(&mut alice, &mut carol, "pinned");
     let pin = alice.epoch_pin(&group_id).unwrap();
     let pinned_epoch = pin.epoch;
     let pinned_payload = app_payload_for(&alice, "media bound to its epoch");
@@ -241,9 +230,9 @@ fn a_pinned_send_behind_a_queued_one_is_refused() {
 /// made then is prepared at once, at the next one.
 #[test]
 fn a_drained_intent_awaiting_its_outcome_holds_no_later_send() {
-    let (mut alice, alice_storage) = build_client(b"alice");
-    let (mut carol, _carol_storage) = build_client(b"carol");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "in-flight");
+    let (mut alice, alice_storage) = client_and_storage(b"alice");
+    let mut carol = client(b"carol");
+    let group_id = coadmin_pair(&mut alice, &mut carol, "in-flight");
     let outbox = alice
         .queue_app_message(group_id.clone(), app_payload_for(&alice, "from the outbox"))
         .unwrap();
@@ -254,12 +243,10 @@ fn a_drained_intent_awaiting_its_outcome_holds_no_later_send() {
     };
 
     let later = alice
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&alice, "sent while the outbox message publishes"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(
+            group_id.clone(),
+            app_payload_for(&alice, "sent while the outbox message publishes"),
+        ))
         .unwrap();
     assert!(
         matches!(later, SendResult::ApplicationMessage { .. }),
@@ -282,9 +269,9 @@ fn a_drained_intent_awaiting_its_outcome_holds_no_later_send() {
 /// waiting forever with every later send queued behind it.
 #[test]
 fn a_queued_change_already_made_holds_no_later_send() {
-    let (mut alice, alice_storage) = build_client(b"alice");
-    let (mut carol, _carol_storage) = build_client(b"carol");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "no-change");
+    let (mut alice, alice_storage) = client_and_storage(b"alice");
+    let mut carol = client(b"carol");
+    let group_id = coadmin_pair(&mut alice, &mut carol, "no-change");
     let enable = SendIntent::EnableDisbanding {
         group_id: group_id.clone(),
     };
@@ -321,12 +308,10 @@ fn a_queued_change_already_made_holds_no_later_send() {
     );
 
     let later = alice
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&alice, "sent once the queue is done"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(
+            group_id.clone(),
+            app_payload_for(&alice, "sent once the queue is done"),
+        ))
         .unwrap();
     assert!(
         matches!(later, SendResult::ApplicationMessage { .. }),
@@ -427,28 +412,7 @@ fn three_member_group(
     carol: &mut Engine<SqliteAccountStorage>,
     bob: &mut Engine<SqliteAccountStorage>,
 ) -> GroupId {
-    let members = vec![
-        carol.fresh_key_package().unwrap(),
-        bob.fresh_key_package().unwrap(),
-    ];
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "three".into(),
-            description: "".into(),
-            members,
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![carol.self_id()],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = create else {
-        panic!("expected GroupCreated, got {create:?}");
-    };
-    let welcomes = seal_and_bind(alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(carol, welcome_for(&welcomes, b"carol")).unwrap();
-    join_raw(bob, welcome_for(&welcomes, b"bob")).unwrap();
-    group_id
+    joined_group("three", vec![carol.self_id()], alice, &mut [carol, bob])
 }
 
 fn queue_message(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId, content: &str) {
@@ -462,9 +426,9 @@ fn queue_message(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId, 
 /// message the member sent before leaving still reaches the group.
 #[test]
 fn a_leave_behind_a_queued_message_goes_out_after_it() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, _carol_storage) = build_client(b"carol");
-    let (mut bob, bob_storage) = build_client(b"bob");
+    let mut alice = client(b"alice");
+    let mut carol = client(b"carol");
+    let (mut bob, bob_storage) = client_and_storage(b"bob");
     let group_id = three_member_group(&mut alice, &mut carol, &mut bob);
     let epoch = bob.epoch(&group_id).unwrap().0;
     queue_message(&mut bob, &group_id, "sent before leaving");
@@ -481,12 +445,10 @@ fn a_leave_behind_a_queued_message_goes_out_after_it() {
     // This later send legitimately queues; the drain must notice that gate
     // immediately after preparing the Leave, preserving its prepared prefix.
     let later = bob
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&bob, "queued after accepting leave"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(
+            group_id.clone(),
+            app_payload_for(&bob, "queued after accepting leave"),
+        ))
         .unwrap();
     let SendResult::Queued {
         intent_id: later_id,
@@ -536,9 +498,9 @@ fn a_leave_behind_a_queued_message_goes_out_after_it() {
 /// The step-down follows from that request.
 #[test]
 fn an_admins_leave_behind_a_queued_message_goes_out_after_it() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut bob, _bob_storage) = build_client(b"bob");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut bob = client(b"bob");
     let group_id = three_member_group(&mut alice, &mut carol, &mut bob);
     let epoch = carol.epoch(&group_id).unwrap().0;
     queue_message(&mut carol, &group_id, "sent before stepping down");
@@ -608,9 +570,9 @@ fn an_admins_leave_behind_a_queued_message_goes_out_after_it() {
 /// leave rather than refusing the last admin.
 #[test]
 fn an_admins_queued_leave_is_blocked_once_its_account_is_the_last_admin() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut bob, _bob_storage) = build_client(b"bob");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut bob = client(b"bob");
     let group_id = three_member_group(&mut alice, &mut carol, &mut bob);
     queue_message(&mut carol, &group_id, "sent before leaving");
     let step_down_and_leave = || SendIntent::StepDownAndLeave {
@@ -679,20 +641,14 @@ fn an_admins_queued_leave_is_blocked_once_its_account_is_the_last_admin() {
 /// so the invitee never reads a message sent before it was invited.
 #[test]
 fn an_invite_behind_a_queued_message_never_shows_it_to_the_invitee() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, _carol_storage) = build_client(b"carol");
-    let (mut dave, _dave_storage) = build_client(b"dave");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "invite");
+    let mut alice = client(b"alice");
+    let mut carol = client(b"carol");
+    let mut dave = client(b"dave");
+    let group_id = coadmin_pair(&mut alice, &mut carol, "invite");
     let epoch = alice.epoch(&group_id).unwrap().0;
     queue_message(&mut alice, &group_id, "sent before the invite");
 
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![dave.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
+    let invite = invite(&mut alice, &group_id, dave.fresh_key_package().unwrap());
     let invite_queued = matches!(invite, SendResult::Queued { .. });
     let mut published = Published::default();
     published.take(&mut alice, &group_id, invite);
@@ -728,7 +684,7 @@ fn an_invite_behind_a_queued_message_never_shows_it_to_the_invitee() {
     assert_eq!(published.kinds, vec!["message", "commit"]);
     assert!(invite_queued, "the invite waits behind the queued message");
 
-    let post_join = send_app(&mut alice, &group_id, b"sent after the invite".to_vec());
+    let post_join = send_app(&mut alice, &group_id, b"sent after the invite");
     let routed = route(post_join, &group_id);
     assert_eq!(
         dave.ingest(routed.clone()).unwrap(),
@@ -775,9 +731,9 @@ fn an_invite_behind_a_queued_message_never_shows_it_to_the_invitee() {
 /// so the removed member still reads the message sent while it was a member.
 #[test]
 fn a_removal_behind_a_queued_message_lets_the_removed_member_read_it() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, _carol_storage) = build_client(b"carol");
-    let (mut bob, _bob_storage) = build_client(b"bob");
+    let mut alice = client(b"alice");
+    let mut carol = client(b"carol");
+    let mut bob = client(b"bob");
     let group_id = three_member_group(&mut alice, &mut carol, &mut bob);
     let epoch = alice.epoch(&group_id).unwrap().0;
     queue_message(&mut alice, &group_id, "sent before the removal");
@@ -807,9 +763,9 @@ fn a_removal_behind_a_queued_message_lets_the_removed_member_read_it() {
 /// the change, so every member applies the change first.
 #[test]
 fn a_message_behind_a_queued_group_change_applies_after_it() {
-    let (mut alice, alice_storage) = build_client(b"alice");
-    let (mut carol, _carol_storage) = build_client(b"carol");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "change");
+    let (mut alice, alice_storage) = client_and_storage(b"alice");
+    let mut carol = client(b"carol");
+    let group_id = coadmin_pair(&mut alice, &mut carol, "change");
     let epoch = alice.epoch(&group_id).unwrap().0;
     // Queued as a send made while the group settled would be.
     queue_intent(
@@ -825,12 +781,10 @@ fn a_message_behind_a_queued_group_change_applies_after_it() {
     );
 
     let message = alice
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&alice, "sent after the rename"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(
+            group_id.clone(),
+            app_payload_for(&alice, "sent after the rename"),
+        ))
         .unwrap();
     let message_queued = matches!(message, SendResult::Queued { .. });
     let mut published = Published::default();
@@ -863,12 +817,7 @@ fn queue_identical(
     payload: &[u8],
 ) -> MessageId {
     match carol
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: payload.to_vec(),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(group_id.clone(), payload.to_vec()))
         .unwrap()
     {
         SendResult::Queued { intent_id, .. } => intent_id,
@@ -877,39 +826,24 @@ fn queue_identical(
 }
 
 fn assert_requeue_in_same_ms_is_collision_free(use_zero_entropy: bool) {
-    let (mut alice, _alice_storage) = build_client(b"alice");
+    let mut alice = client(b"alice");
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let clock = ManualConvergenceClock::new(1_000, 10_000);
-    let mut carol = if use_zero_entropy {
-        EngineBuilder::new(carol_storage.clone())
-            .legacy_compatibility_profile()
-            .identity(pad32(b"carol"))
-            .account_identity_proof_signer(proof_signer(b"carol"))
-            .feature_registry(selfremove_registry())
-            .peeler(Box::new(MockPeeler))
-            .convergence_clock(Arc::new(clock))
-            .maintenance_sources(
-                Arc::new(cgka_engine::SystemWallClock),
-                Arc::new(ZeroEntropy),
-            )
-            .build()
-            .unwrap()
-    } else {
-        build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock)
-    };
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "queue-id-collision");
+    let mut builder = client_builder(b"carol", carol_storage.clone())
+        .peeler(Box::new(MockPeeler))
+        .convergence_clock(Arc::new(clock));
+    if use_zero_entropy {
+        builder = builder.maintenance_sources(
+            Arc::new(cgka_engine::SystemWallClock),
+            Arc::new(ZeroEntropy),
+        );
+    }
+    let mut carol = builder.build().unwrap();
+    let group_id = coadmin_pair(&mut alice, &mut carol, "queue-id-collision");
 
     // Hold a live `PendingPublish` on Carol so subsequent sends queue immediately in the same
     // frozen convergence millisecond.
-    let _pending = match carol
-        .send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { pending, .. } => pending,
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
+    let (_, _pending) = stage_self_update(&mut carol, &group_id);
 
     let payload = app_payload_for(&carol, "identical queued message");
     let id_a = queue_identical(&mut carol, &group_id, &payload);

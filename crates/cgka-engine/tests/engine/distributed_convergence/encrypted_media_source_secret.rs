@@ -9,26 +9,9 @@ use cgka_traits::app_event::MARMOT_APP_EVENT_KIND_REACTION;
 
 #[test]
 fn replayed_media_application_carries_source_secret_past_anchor_horizon() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, _carol_storage) = build_client(b"carol");
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "media source secret".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let mut alice = client(b"alice");
+    let mut carol = client(b"carol");
+    let group_id = joined_group("media source secret", vec![], &mut alice, &mut [&mut carol]);
     let start = carol.epoch(&group_id).unwrap().0;
 
     // One frozen backlog: the commit to E+1, a media application at E+1,
@@ -49,7 +32,7 @@ fn replayed_media_application_carries_source_secret_past_anchor_horizon() {
         &group_id,
         MARMOT_APP_EVENT_KIND_REACTION,
     ));
-    backlog.push(send_app(&mut alice, &group_id, b"plain text".to_vec()));
+    backlog.push(send_app(&mut alice, &group_id, b"plain text"));
     for _ in 0..6 {
         backlog.push(self_update(&mut alice, &group_id));
     }
@@ -107,26 +90,9 @@ fn replayed_media_application_carries_source_secret_past_anchor_horizon() {
 /// and the pass ends at E+7 with the E+1 anchor pruned.
 #[test]
 fn late_media_application_carries_source_secret_past_anchor_horizon() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, _carol_storage) = build_client(b"carol");
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "late media".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let mut alice = client(b"alice");
+    let mut carol = client(b"carol");
+    let group_id = joined_group("late media", vec![], &mut alice, &mut [&mut carol]);
     let start = carol.epoch(&group_id).unwrap().0;
 
     let mut on_time = vec![self_update(&mut alice, &group_id)];
@@ -137,7 +103,7 @@ fn late_media_application_carries_source_secret_past_anchor_horizon() {
         .expect("sender exports the E+1 media secret");
     let media = send_media(&mut alice, &group_id, MARMOT_APP_EVENT_KIND_CHAT);
     let reaction = send_media(&mut alice, &group_id, MARMOT_APP_EVENT_KIND_REACTION);
-    let plain = send_app(&mut alice, &group_id, b"plain text".to_vec());
+    let plain = send_app(&mut alice, &group_id, b"plain text");
     for _ in 0..2 {
         on_time.push(self_update(&mut alice, &group_id));
     }
@@ -234,18 +200,7 @@ fn send_media(
     let payload = MarmotAppEvent::new(author, 1_700_000_000, kind, tags, content)
         .encode()
         .unwrap();
-    match engine
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload,
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .unwrap()
-    {
-        SendResult::ApplicationMessage { msg, .. } => route(msg, group_id),
-        other => panic!("expected ApplicationMessage, got {other:?}"),
-    }
+    send_payload(engine, group_id, payload)
 }
 
 fn received_messages(
@@ -264,16 +219,4 @@ fn received_messages(
             _ => None,
         })
         .collect()
-}
-
-fn self_update(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId) -> TransportMessage {
-    let (commit, pending) = evolution(
-        engine
-            .send(SendIntent::SelfUpdate {
-                group_id: group_id.clone(),
-            })
-            .unwrap(),
-    );
-    engine.confirm_published(pending).unwrap();
-    route(commit, group_id)
 }
