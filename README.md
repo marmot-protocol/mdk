@@ -248,6 +248,7 @@ just wasm-check                                                     # compile-ch
 just android-check                                                  # compile-check marmot-uniffi for Android arm64-v8a (needs NDK)
 just tamarin                                                        # formal models
 just flake-report                                                   # rank tests that failed an attempt in recent CI runs
+just morning-digest [--fetch] [--format json]                       # summarize Canary health, MDK velocity, ecosystem pulse, and action queue
 just flake-stress <package> '<filter>' [count]                      # rerun a filter with no retries to prove a flake fix
 just dependents-nextest [base] [--full]                             # fast: test changed crates + cargo-check dependents (--full tests all dependents)
 just scale-tier [--list | --lane <name> | --dry-run]                # run the bare-metal / weekly scale & process-kill tier

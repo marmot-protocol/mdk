@@ -443,6 +443,7 @@ jobs:
                   python3 scripts/test_scale_tier.py
                   python3 scripts/test_with_verify_lock.py
                   python3 scripts/test_flake_report.py
+                  python3 scripts/test_morning_digest.py
                   python3 scripts/test_target_size_guard.py
                   python3 scripts/test_prune_merged_checkouts.py
               """,

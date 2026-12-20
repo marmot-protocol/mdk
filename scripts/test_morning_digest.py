@@ -1,0 +1,533 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/morning_digest.py."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parent
+sys.path.insert(0, str(SCRIPTS_DIR))
+
+import morning_digest as md  # noqa: E402
+
+
+class MorningDigestTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+
+    def test_ecosystem_repos_match_product_constitution_bidirectionally(self) -> None:
+        constitution = (REPO_ROOT / "docs" / "product-constitution.md").read_text(encoding="utf-8")
+        section_match = re.search(r"^## 5\. Ecosystem Repo Map\b(.*?)(?:^## |\Z)", constitution, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(section_match, "Section 5 Ecosystem Repo Map missing from docs/product-constitution.md")
+        assert section_match is not None
+        section_slugs = set(re.findall(r"`(marmot-protocol/[a-zA-Z0-9_.-]+)`", section_match.group(1)))
+        configured_slugs = {spec.slug for spec in md.ECOSYSTEM_REPOS}
+        self.assertEqual(
+            configured_slugs,
+            section_slugs,
+            "ECOSYSTEM_REPOS in scripts/morning_digest.py drifted from docs/product-constitution.md §5",
+        )
+
+    def test_parse_mdk_metrics_valid_skill_example_and_malformed(self) -> None:
+        body = (
+            "## Summary\nFixes flake.\n\n"
+            '<!-- mdk-metrics: {"tier":"0a","build_secs":42,"test_secs":88,"review_rounds":2,"review_secs":65,"total_secs":240} -->\n'
+        )
+        parsed = md.parse_mdk_metrics(body)
+        self.assertEqual(
+            parsed,
+            {
+                "tier": "0a",
+                "build_secs": 42.0,
+                "test_secs": 88.0,
+                "review_rounds": 2,
+                "review_secs": 65.0,
+                "total_secs": 240.0,
+            },
+        )
+
+        # Canonical template in gh-create-pr/SKILL.md must parse cleanly with a valid tier.
+        skill_text = (REPO_ROOT / ".agents" / "skills" / "gh-create-pr" / "SKILL.md").read_text(encoding="utf-8")
+        from_skill = md.parse_mdk_metrics(skill_text)
+        self.assertIsNotNone(from_skill)
+        assert from_skill is not None
+        self.assertIn(from_skill.get("tier"), md.KNOWN_TIERS)
+
+        # Malformed JSON or invalid/negative/boolean fields degrade cleanly.
+        self.assertIsNone(md.parse_mdk_metrics("<!-- mdk-metrics: {not json} -->"))
+        self.assertIsNone(md.parse_mdk_metrics("no metrics here"))
+        partial = md.parse_mdk_metrics(
+            '<!-- mdk-metrics: {"tier":"invalid","build_secs":-5,"total_secs":true,"review_rounds":1} -->'
+        )
+        self.assertEqual(partial, {"review_rounds": 1})
+
+    def test_revert_and_rc_bump_detection(self) -> None:
+        self.assertTrue(md.is_revert_pr('Revert "feat: foo"', []))
+        self.assertTrue(md.is_revert_pr("revert: undo bad commit", []))
+        self.assertTrue(md.is_revert_pr("Back out change", ["Revert"]))
+        self.assertFalse(md.is_revert_pr("feat: add revertable draft", ["bug"]))
+
+        self.assertTrue(md.is_rc_bump_pr("chore: bump MDK to 0.25.0-rc.1"))
+        self.assertTrue(md.is_rc_bump_pr("Update MarmotKit 0.24.0-rc.5"))
+        self.assertTrue(md.is_rc_bump_pr("marmot-c upgrade to v0.24.0"))
+        self.assertFalse(md.is_rc_bump_pr("fix: update chat list after mdk sync"))
+        self.assertFalse(md.is_rc_bump_pr("fix: show unread badge on archive"))
+
+    def test_summarize_flake_feed_windows_loc_and_malformed_entries(self) -> None:
+        feed = {
+            "schema_version": 1,
+            "runs": [
+                None,
+                "corrupted-entry",
+                42,
+                {
+                    "run_id": "old-run",
+                    "created_at": "2026-12-10T10:00:00Z",  # >7d ago
+                    "complete": True,
+                    "duration_secs": 900,
+                    "rust_lines": {"other": 700000, "test": 600000},
+                },
+                {
+                    "run_id": "week-start",
+                    "created_at": "2026-12-15T10:00:00Z",
+                    "complete": True,
+                    "duration_secs": 1200,
+                    "step_durations": {"fast-ci": 400, "workspace-nextest": 700},
+                    "rust_lines": {"other": 790000, "test": 620000},
+                },
+                {
+                    "run_id": "recent-fail",
+                    "created_at": "2026-12-20T12:00:00Z",
+                    "complete": False,
+                    "duration_secs": 1000,
+                    "failed_step": "workspace-nextest",
+                    "step_durations": {"fast-ci": 380, "workspace-nextest": 590},
+                    "rust_lines": {"other": 791500, "test": 624000},
+                    "outcomes": {
+                        "marmot-app\ttests::foo": {
+                            "classname": "marmot-app",
+                            "name": "tests::foo",
+                            "failed": 2,
+                        }
+                    },
+                },
+                {
+                    "run_id": "recent-green",
+                    "created_at": "2026-12-20T13:00:00Z",
+                    "complete": True,
+                    "duration_secs": 1100,
+                    "step_durations": {"fast-ci": 360, "workspace-nextest": 610},
+                    "rust_lines": {"other": 792000, "test": 624500},
+                },
+            ],
+        }
+        warnings: list[str] = []
+        summary = md.summarize_flake_feed(feed, self.now, warnings=warnings)
+        self.assertEqual(summary["total_recorded_runs"], 4)
+        self.assertEqual(summary["malformed_entries"], 3)
+        self.assertTrue(any("3 malformed" in w for w in warnings))
+
+        w24 = summary["window_24h"]
+        self.assertEqual(w24["total_runs"], 2)
+        self.assertEqual(w24["green_runs"], 1)
+        self.assertEqual(w24["green_pct"], 50.0)
+        self.assertEqual(w24["p50_duration_secs"], 1050.0)
+        self.assertEqual(w24["step_p50_secs"]["fast-ci"], 370.0)
+        self.assertEqual(w24["failed_steps"], [("workspace-nextest", 1)])
+        self.assertEqual(w24["failing_tests"], [("marmot-app::tests::foo", 1)])
+
+        w7 = summary["window_7d"]
+        self.assertEqual(w7["total_runs"], 3)
+        self.assertEqual(w7["green_runs"], 2)
+
+        loc = summary["rust_loc"]
+        self.assertIsNotNone(loc)
+        assert loc is not None
+        self.assertEqual(loc["total"], 792000 + 624500)
+        self.assertEqual(loc["delta_7d_other"], 2000)
+        self.assertEqual(loc["delta_7d_test"], 4500)
+        self.assertEqual(loc["delta_7d_total"], 6500)
+
+    def test_summarize_mdk_merged_prs(self) -> None:
+        prs = [
+            {
+                "number": 1,
+                "title": "fix: fast bug",
+                "mergedAt": "2026-12-20T12:00:00Z",
+                "additions": 30,
+                "deletions": 10,
+                "labels": {"nodes": []},
+                "body": '<!-- mdk-metrics: {"tier":"0a","build_secs":20,"test_secs":40,"review_secs":35,"total_secs":120,"review_rounds":1} -->',
+            },
+            {
+                "number": 2,
+                "title": 'Revert "bad change"',
+                "mergedAt": "2026-12-20T10:00:00Z",
+                "additions": 5,
+                "deletions": 25,
+                "labels": {"nodes": [{"name": "revert"}]},
+                "body": "",
+            },
+            {
+                "number": 3,
+                "title": "feat: older week pr",
+                "mergedAt": "2026-12-16T10:00:00Z",
+                "additions": 100,
+                "deletions": 40,
+                "labels": {"nodes": []},
+                "body": '<!-- mdk-metrics: {"tier":"1","build_secs":60,"test_secs":80,"review_secs":null,"total_secs":300,"review_rounds":3} -->',
+            },
+        ]
+        vel = md.summarize_mdk_merged_prs(prs, self.now)
+        v24 = vel["window_24h"]
+        self.assertEqual(v24["merged_count"], 2)
+        self.assertEqual(v24["by_tier"], {"0a": 1, "0b": 0, "1": 0, "untagged": 1})
+        self.assertEqual(v24["revert_count"], 1)
+        self.assertEqual(v24["revert_pct"], 50.0)
+        self.assertEqual(v24["net_loc"], 0)
+        self.assertEqual(v24["p50_build_secs"], 20.0)
+        self.assertEqual(v24["p50_test_secs"], 40.0)
+        self.assertEqual(v24["p50_review_secs"], 35.0)
+        self.assertEqual(v24["p50_total_secs"], 120.0)
+
+        v7 = vel["window_7d"]
+        self.assertEqual(v7["merged_count"], 3)
+        self.assertEqual(v7["by_tier"], {"0a": 1, "0b": 0, "1": 1, "untagged": 1})
+        self.assertEqual(v7["p50_build_secs"], 40.0)
+        self.assertEqual(v7["p50_test_secs"], 60.0)
+        self.assertEqual(v7["p50_review_secs"], 35.0)
+        self.assertEqual(v7["p50_total_secs"], 210.0)
+        self.assertEqual(v7["p50_review_rounds"], 2.0)
+        self.assertEqual(v7["measured_counts"]["review_secs"], 1)
+
+    def test_overall_status_fails_closed_when_inputs_missing_or_warned(self) -> None:
+        base_git = {
+            "tree_state": {"state": "green", "reason": "ok", "updated_at": "2026-12-20T10:00:00Z"},
+            "canary_branch": {"master_sha": "abc123456", "canary_sha": "abc123456", "lag_commits": 0, "canary_age_hours": 0.5},
+            "canary_telemetry": md.summarize_flake_feed({"runs": []}, self.now),
+            "latest_rc": {"version": "0.24.0-rc.5", "date": "2026-12-17", "impact": "minor", "source_sha": "1a8faa788", "commits_on_canary_since_rc": 12},
+        }
+        status, green_reasons = md.compute_overall_status(base_git, None, [])
+        self.assertEqual(status, "GREEN")
+        self.assertTrue(any("GitHub checks skipped" in r for r in green_reasons))
+
+        # Non-test Canary step failure (empty outcomes) must report YELLOW, not GREEN.
+        step_fail_feed = {
+            "runs": [
+                {
+                    "run_id": "canary-step-fail",
+                    "created_at": "2026-12-20T12:00:00Z",
+                    "complete": False,
+                    "failed_step": "fast-ci",
+                    "outcomes": {},
+                }
+            ]
+        }
+        step_fail_git = dict(base_git, canary_telemetry=md.summarize_flake_feed(step_fail_feed, self.now))
+        st_step_fail, step_reasons = md.compute_overall_status(step_fail_git, None, [])
+        self.assertEqual(st_step_fail, "YELLOW")
+        self.assertTrue(any("fast-ci" in r for r in step_reasons))
+
+        # Missing tree_state must never report GREEN.
+        missing_tree = dict(base_git, tree_state=None)
+        st_missing_tree, reasons_tree = md.compute_overall_status(missing_tree, None, [])
+        self.assertEqual(st_missing_tree, "UNKNOWN")
+        self.assertTrue(any("tree-state" in r for r in reasons_tree))
+
+        # Missing canary lag must never report GREEN.
+        missing_lag = dict(base_git, canary_branch={"master_sha": None, "canary_sha": None, "lag_commits": None})
+        st_missing_lag, _ = md.compute_overall_status(missing_lag, None, [])
+        self.assertEqual(st_missing_lag, "UNKNOWN")
+
+        # Collector warnings (e.g., failed gh auth) must never report GREEN.
+        st_warn, _ = md.compute_overall_status(base_git, None, ["GitHub query failed"])
+        self.assertEqual(st_warn, "UNKNOWN")
+
+        # Red tree-state takes precedence over warnings.
+        red_git = dict(base_git, tree_state={"state": "red", "reason": "meltdown", "updated_at": "2026-12-20T11:00:00Z"})
+        st_red, _ = md.compute_overall_status(red_git, None, ["some warning"])
+        self.assertEqual(st_red, "RED")
+
+        # Offline regression: empty tempdir isolated via GIT_CEILING_DIRECTORIES emits warnings and UNKNOWN status.
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(Path(tmp).resolve().parent)}):
+                report = md.build_report(Path(tmp), fetch=False, skip_github=True, now=self.now)
+            rendered = md.render_markdown(report)
+            self.assertIn("**Overall Status: `UNKNOWN`**", rendered)
+            self.assertTrue(any("origin/master" in w for w in report["warnings"]))
+            self.assertTrue(any("origin/canary" in w for w in report["warnings"]))
+
+    def test_pagination_and_truncation_disclosure_for_over_30_items(self) -> None:
+        # Simulate 35 tracking issues (10 active + 25 stale) across 2 GraphQL pages,
+        # plus 40 action items and 35 stale open PRs so >30 items are never silently dropped.
+        tracking_page_1 = [
+            {
+                "number": 100 + i,
+                "title": f"Active tracking {i}",
+                "updatedAt": "2026-12-19T12:00:00Z",
+                "url": f"https://example.invalid/issues/{100 + i}",
+            }
+            for i in range(10)
+        ] + [
+            {
+                "number": 200 + i,
+                "title": f"Stale tracking {i}",
+                "updatedAt": "2026-11-01T12:00:00Z",
+                "url": f"https://example.invalid/issues/{200 + i}",
+            }
+            for i in range(15)
+        ]
+        tracking_page_2 = [
+            {
+                "number": 300 + i,
+                "title": f"Older stale tracking {i}",
+                "updatedAt": "2026-10-01T12:00:00Z",
+                "url": f"https://example.invalid/issues/{300 + i}",
+            }
+            for i in range(10)
+        ]
+        action_nodes = [
+            {
+                "number": 400 + i,
+                "title": f"Proposal {i}",
+                "updatedAt": "2026-12-19T10:00:00Z",
+                "url": f"https://example.invalid/issues/{400 + i}",
+                "repository": {"nameWithOwner": "marmot-protocol/mdk"},
+                "labels": {"nodes": [{"name": "tier-0b"}]},
+            }
+            for i in range(40)
+        ]
+        stale_prs = [
+            {
+                "number": 500 + i,
+                "title": f"Old PR {i}",
+                "createdAt": "2026-12-10T10:00:00Z",
+                "updatedAt": "2026-12-15T10:00:00Z",
+                "url": f"https://example.invalid/pull/{500 + i}",
+                "reviewDecision": None,
+                "labels": {"nodes": []},
+            }
+            for i in range(35)
+        ]
+
+        changes_req_prs = [
+            {
+                "number": 600 + i,
+                "title": f"Changes requested PR {i}",
+                "createdAt": "2026-12-20T10:00:00Z",
+                "updatedAt": "2026-12-20T12:00:00Z",
+                "url": f"https://example.invalid/pull/{600 + i}",
+                "reviewDecision": "CHANGES_REQUESTED",
+                "labels": {"nodes": []},
+            }
+            for i in range(50)
+        ]
+
+        def fake_graphql(query: str, variables: dict[str, object] | None = None) -> dict[str, object]:
+            q_var = str((variables or {}).get("q") or "")
+            cursor = (variables or {}).get("cursor")
+            if "r0_repo:" in query:
+                out: dict[str, object] = {"mdk_o24": {"issueCount": 1}, "mdk_c24": {"issueCount": 2}}
+                for idx in range(len(md.ECOSYSTEM_REPOS)):
+                    out[f"r{idx}_repo"] = {
+                        "openIssues": {"totalCount": 5},
+                        # Downstream repo 1 has >50 open PRs -> informational note, not warning.
+                        "openPrs": {"totalCount": 55 if idx == 1 else 1, "nodes": []},
+                    }
+                    out[f"r{idx}_m24"] = {"issueCount": 0}
+                    out[f"r{idx}_m7d"] = {"issueCount": 0}
+                    out[f"r{idx}_o7d"] = {"issueCount": 0}
+                    out[f"r{idx}_c7d"] = {"issueCount": 0}
+                return out
+            if "is:pr is:merged" in q_var:
+                return {"search": {"issueCount": 0, "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}
+            if "org:marmot-protocol is:open" in q_var:
+                return {
+                    "search": {
+                        "issueCount": 40,
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": action_nodes,
+                    }
+                }
+            if "label:tracking-issue" in q_var:
+                if cursor is None:
+                    return {
+                        "search": {
+                            "issueCount": 35,
+                            "pageInfo": {"hasNextPage": True, "endCursor": "page2"},
+                            "nodes": tracking_page_1,
+                        }
+                    }
+                return {
+                    "search": {
+                        "issueCount": 35,
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": tracking_page_2,
+                    }
+                }
+            if "changesRequested:" in query:
+                return {
+                    "changesRequested": {"issueCount": 60, "nodes": changes_req_prs},
+                    "staleOpen": {"issueCount": 35, "nodes": stale_prs},
+                }
+            raise AssertionError(f"unexpected query: {query[:80]}")
+
+        warnings: list[str] = []
+        notes: list[str] = []
+        with mock.patch.object(md, "_gh_graphql", side_effect=fake_graphql):
+            gh_data = md.collect_github_data(self.now, warnings, notes=notes)
+
+        self.assertEqual(warnings, [])
+        self.assertTrue(any("sampled most recent 50 PRs" in n for n in notes))
+
+        aq = gh_data["action_queue"]
+        self.assertEqual(len(aq["active_tracking_issues"]), 10)
+        self.assertEqual(len(aq["stale_tracking_issues"]), 25)
+        self.assertEqual(len(aq["labeled_items"]), 40)
+        self.assertTrue(aq["mdk_attention_truncated"])
+        self.assertEqual(aq["mdk_attention_changes_requested_total"], 60)
+        self.assertEqual(aq["mdk_attention_stale_total"], 35)
+        self.assertEqual(aq["mdk_attention_total"], 85)
+
+        rendered = md.render_markdown(
+            {
+                "generated_at": "2026-12-20T14:00:00Z",
+                "git": {
+                    "tree_state": {"state": "green", "reason": "ok", "updated_at": "2026-12-20T10:00:00Z"},
+                    "canary_branch": {"master_sha": "abc123456", "canary_sha": "abc123456", "lag_commits": 0},
+                    "canary_telemetry": md.summarize_flake_feed({"runs": []}, self.now),
+                    "latest_rc": None,
+                },
+                "github": gh_data,
+                "notes": notes,
+                "warnings": warnings,
+            }
+        )
+        self.assertIn("**Overall Status: `GREEN`**", rendered)
+        self.assertIn("showing 15 of 40 matching item(s)", rendered)
+        self.assertIn("showing 10 of at least 85 matching open PR(s) (60 changes-requested, 35 stale >48h)", rendered)
+        self.assertIn("Untouched >14d (25):", rendered)
+        self.assertIn("(+17 more)", rendered)
+        self.assertIn("## Collector Notes", rendered)
+
+    def test_null_review_decision_truncated_action_queue_and_failed_queries(self) -> None:
+        # 1. PRs returned by changesRequested with reviewDecision=None (0-required-approvals)
+        #    must stay in mdk_attention_prs (both young unlabeled and overlapping stale).
+        young_cr_pr = {
+            "number": 901,
+            "title": "Young PR with null reviewDecision",
+            "createdAt": "2026-12-20T12:00:00Z",
+            "updatedAt": "2026-12-20T13:00:00Z",
+            "url": "https://example.invalid/pull/901",
+            "reviewDecision": None,
+            "labels": {"nodes": []},
+        }
+        overlap_pr = {
+            "number": 902,
+            "title": "Stale PR also in changesRequested with null reviewDecision",
+            "createdAt": "2026-12-15T12:00:00Z",
+            "updatedAt": "2026-12-19T12:00:00Z",
+            "url": "https://example.invalid/pull/902",
+            "reviewDecision": None,
+            "labels": {"nodes": []},
+        }
+
+        # 2. Truncated action-queue (201 matches, 200 sampled with no urgent label) -> UNKNOWN.
+        def fake_graphql_truncated(query: str, variables: dict[str, object] | None = None) -> dict[str, object]:
+            q_var = str((variables or {}).get("q") or "")
+            if "r0_repo:" in query:
+                out: dict[str, object] = {"mdk_o24": {"issueCount": 0}, "mdk_c24": {"issueCount": 0}}
+                for idx in range(len(md.ECOSYSTEM_REPOS)):
+                    out[f"r{idx}_repo"] = {"openIssues": {"totalCount": 0}, "openPrs": {"totalCount": 0, "nodes": []}}
+                    out[f"r{idx}_m24"] = {"issueCount": 0}
+                    out[f"r{idx}_m7d"] = {"issueCount": 0}
+                    out[f"r{idx}_o7d"] = {"issueCount": 0}
+                    out[f"r{idx}_c7d"] = {"issueCount": 0}
+                return out
+            if "is:pr is:merged" in q_var or "label:tracking-issue" in q_var:
+                return {"search": {"issueCount": 0, "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}
+            if "org:marmot-protocol is:open" in q_var:
+                return {
+                    "search": {
+                        "issueCount": 201,
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": [
+                            {
+                                "number": 1000 + i,
+                                "title": f"Tier 0b proposal {i}",
+                                "updatedAt": "2026-12-20T10:00:00Z",
+                                "url": f"https://example.invalid/issues/{1000 + i}",
+                                "repository": {"nameWithOwner": "marmot-protocol/mdk"},
+                                "labels": {"nodes": [{"name": "tier-0b"}]},
+                            }
+                            for i in range(200)
+                        ],
+                    }
+                }
+            if "changesRequested:" in query:
+                return {
+                    "changesRequested": {"issueCount": 2, "nodes": [young_cr_pr, overlap_pr]},
+                    "staleOpen": {"issueCount": 1, "nodes": [overlap_pr]},
+                }
+            raise AssertionError(f"unexpected query: {query[:80]}")
+
+        warnings: list[str] = []
+        notes: list[str] = []
+        with mock.patch.object(md, "_gh_graphql", side_effect=fake_graphql_truncated):
+            gh_data = md.collect_github_data(self.now, warnings, notes=notes)
+
+        attn_by_num = {pr["number"]: pr for pr in gh_data["action_queue"]["mdk_attention_prs"]}
+        self.assertEqual(set(attn_by_num.keys()), {901, 902})
+        self.assertIn("changes_requested", attn_by_num[901]["reasons"])
+        self.assertIn("changes_requested", attn_by_num[902]["reasons"])
+        self.assertTrue(any(r.startswith("open_") for r in attn_by_num[902]["reasons"]))
+
+        clean_git = {
+            "tree_state": {"state": "green", "reason": "ok", "updated_at": "2026-12-20T10:00:00Z"},
+            "canary_branch": {"master_sha": "abc123456", "canary_sha": "abc123456", "lag_commits": 0},
+            "canary_telemetry": md.summarize_flake_feed({"runs": []}, self.now),
+            "latest_rc": None,
+        }
+        st_trunc, trunc_reasons = md.compute_overall_status(clean_git, gh_data, warnings)
+        self.assertEqual(st_trunc, "UNKNOWN")
+        self.assertTrue(any("truncated" in r for r in trunc_reasons))
+
+        # Truncated WITH an observed urgent item still reports YELLOW (preserving known findings).
+        gh_data["action_queue"]["labeled_items"][0]["labels"] = ["escalation"]
+        st_urgent, _ = md.compute_overall_status(clean_git, gh_data, warnings)
+        self.assertEqual(st_urgent, "YELLOW")
+
+        # 3. Failed GitHub queries must render Unavailable instead of "None open." / "None."
+        fail_warnings: list[str] = []
+        with mock.patch.object(md, "_gh_graphql", return_value=None):
+            failed_gh = md.collect_github_data(self.now, fail_warnings, notes=[])
+        rendered_failed = md.render_markdown(
+            {
+                "generated_at": "2026-12-20T14:00:00Z",
+                "git": clean_git,
+                "github": failed_gh,
+                "notes": [],
+                "warnings": fail_warnings,
+            }
+        )
+        self.assertIn("**Overall Status: `UNKNOWN`**", rendered_failed)
+        self.assertIn("Unavailable (GitHub action-queue query failed).", rendered_failed)
+        self.assertIn("Unavailable (GitHub ecosystem pulse query failed).", rendered_failed)
+        self.assertIn("Unavailable (GitHub MDK attention-PR query failed).", rendered_failed)
+        self.assertIn("Unavailable (GitHub tracking-issues query failed).", rendered_failed)
+        self.assertNotIn("- None open.", rendered_failed)
+
+    def test_invalid_now_cli_exits_2(self) -> None:
+        self.assertEqual(md.main(["--now", "not-a-timestamp", "--skip-github"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
