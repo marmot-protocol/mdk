@@ -1243,43 +1243,31 @@ enum DeferredStartupCommand {
     CatchUp(oneshot::Sender<Result<(), AccountCatchUpFailure>>),
 }
 
-fn refuse_while_syncing(command: AccountWorkerCommand) -> Option<AccountWorkerCommand> {
+/// While sync owns the live client, these mutations have not started. The
+/// caller can retry them after sync without risking a second application.
+fn defer_during_sync(
+    command: AccountWorkerCommand,
+    published: Option<&watch::Receiver<Arc<crate::client::read_state::ReadState>>>,
+) -> Option<AccountWorkerCommand> {
     match command {
-        AccountWorkerCommand::CaptureConversation {
-            respond, queued, ..
-        } => {
-            if let Some(queued) = queued {
-                (*queued).finish(TelemetryOutcome::NotReady);
-            }
-            let _ = respond.send_not_ready(Err(ConversationWindowError::NotReady));
-            None
-        }
         AccountWorkerCommand::ConfirmGroupRejoin { respond, .. } => {
             let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
-            None
         }
         AccountWorkerCommand::DeclineGroupRejoin { respond, .. } => {
             let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
-            None
         }
         AccountWorkerCommand::AcceptExternalTreeInvite { respond, .. } => {
             let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
-            None
         }
         AccountWorkerCommand::DeclineExternalTreeInvite { respond, .. } => {
             let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
-            None
         }
         AccountWorkerCommand::AcceptGroupInvite { respond, .. } => {
-            // The pinned sync exclusively owns the live client. This
-            // mutation was definitely not started, so a caller may
-            // safely retry after catch-up rather than waiting behind
-            // an arbitrarily slow relay drain.
             let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
-            None
         }
-        other => Some(other),
+        other => return answer_while_held(other, published),
     }
+    None
 }
 
 /// The original startup command policy applies during both the initial sync
@@ -1294,31 +1282,26 @@ fn handle_startup_sync_command(
     deferred: &mut Vec<DeferredStartupCommand>,
     setup_key_package_result: &mut Option<Result<usize, AppError>>,
 ) {
-    let Some(queued) =
-        queued.serve_or_keep(|command| acknowledge_from_published(command, published))
-    else {
-        return;
-    };
-    let Some(queued) = queued.serve_or_keep(refuse_while_syncing) else {
-        return;
-    };
-    let Some(queued) = queued.serve_or_keep(|command| match command {
-        AccountWorkerCommand::CatchUp { respond } => {
-            // Join the initial catch-up at this FIFO position; do not start a
-            // second acquisition while the startup grant is still owned.
-            deferred.push(DeferredStartupCommand::CatchUp(respond));
-            None
-        }
-        AccountWorkerCommand::PublishSetupKeyPackage { respond } => {
-            match setup_key_package_result.take() {
-                Some(result) => {
-                    let _ = answer_off_quiescent(respond, result);
-                    None
-                }
-                None => Some(AccountWorkerCommand::PublishSetupKeyPackage { respond }),
+    let Some(queued) = queued.serve_or_keep(|command| {
+        let command = defer_during_sync(command, published)?;
+        match command {
+            AccountWorkerCommand::CatchUp { respond } => {
+                // Join the initial catch-up at this FIFO position; do not start a
+                // second acquisition while the startup grant is still owned.
+                deferred.push(DeferredStartupCommand::CatchUp(respond));
+                None
             }
+            AccountWorkerCommand::PublishSetupKeyPackage { respond } => {
+                match setup_key_package_result.take() {
+                    Some(result) => {
+                        let _ = answer_off_quiescent(respond, result);
+                        None
+                    }
+                    None => Some(AccountWorkerCommand::PublishSetupKeyPackage { respond }),
+                }
+            }
+            other => Some(other),
         }
-        other => Some(other),
     }) else {
         return;
     };
@@ -1691,8 +1674,7 @@ async fn run_app_runtime_account_worker(
 
     // Keep the writer through transport preparation. The initial live drain
     // then runs as a normal catch-up on the worker scheduler.
-    client.publish_read_state();
-    let published = client.subscribe_read_state();
+    let published = publish_before_unit(&client);
     let mut local_submission_wakeups = shared.local_submission_wakeups.subscribe();
     let mut local_submission_due = true;
     let mut local_submission_retry_at = TokioInstant::now();
@@ -1839,35 +1821,24 @@ async fn run_app_runtime_account_worker(
     let catch_up_result = match startup_sync_result {
         Ok(None) => None,
         Ok(Some(summary)) => {
-            publish.summary(&mut client, &summary);
-            publish.publish_client_pending_projection_updates(&mut client);
             publish
-                .start_post_join_history_after_visibility(&mut client, &summary)
+                .catch_up(&mut client, &shared, "startup_sync", &summary)
                 .await;
-            if sync_summary_triggers_audit_tracker_update(&summary) {
-                shared.schedule_audit_log_tracker_update("startup_sync");
-            }
             Some(Ok(()))
         }
         Err(failure) => {
-            publish.summary_with_audit(
-                &mut client,
-                &failure.partial_summary,
-                &shared,
-                "startup_sync",
-            );
-            publish
-                .start_post_join_history_after_visibility(&mut client, &failure.partial_summary)
+            // Readiness was already signalled. Report the failure and keep serving commands.
+            let error = publish
+                .catch_up_failure(
+                    &mut client,
+                    &shared,
+                    "startup_sync",
+                    "runtime startup receive failed",
+                    &failure,
+                )
                 .await;
-            // A failed initial catch-up surfaces as an account error but must not
-            // fail worker readiness — readiness was already signalled above.
-            let message = account_error_message("runtime startup receive failed", &failure.source);
-            publish.account_error(Emit::Quiescent(&client), message.clone());
             project_startup_open_events(&mut client, publish).await;
-            Some(Err(AccountCatchUpFailure::new(
-                message,
-                failure.classification(),
-            )))
+            Some(Err(error))
         }
     };
     // Follow a stored removal even if transport preparation failed (mdk#2628 D67).
@@ -2372,10 +2343,7 @@ async fn run_app_runtime_account_worker(
         // admissions until the host check is answered; group-scoped commands
         // and the worker's own sends still come in (mdk#3801).
         let parked = if sign_in_reads.holds_place() {
-            pending
-                .iter()
-                .filter(|queued| queued.command().waits_behind_sign_in_check())
-                .count()
+            count_waiting_behind_sign_in(&pending)
         } else {
             0
         };
@@ -3677,8 +3645,7 @@ async fn run_app_runtime_account_worker(
                                                             pending.push_back(QueuedCommand::from_parts(command, wait));
                                                         }
                                                         (AccountWorkerCommand::CaptureConversation { respond, queued, .. }, _) => {
-                                                            if let Some(queued) = queued { (*queued).finish(TelemetryOutcome::NotReady); }
-                                                            let _ = respond.send_not_ready(Err(ConversationWindowError::NotReady));
+                                                            capture_not_ready(queued, respond);
                                                         }
                                                         command => {
                                                             shared.observer.performance().record_runtime(RuntimeOp::ReconnectCommandRejected, Duration::ZERO, TelemetryOutcome::NotReady);
@@ -3700,8 +3667,7 @@ async fn run_app_runtime_account_worker(
                                                 break;
                                             }
                                             Some((AccountWorkerCommand::CaptureConversation { respond, queued, .. }, _)) => {
-                                                if let Some(queued) = queued { (*queued).finish(TelemetryOutcome::NotReady); }
-                                                let _ = respond.send_not_ready(Err(ConversationWindowError::NotReady));
+                                                capture_not_ready(queued, respond);
                                             }
                                             // There is deliberately no engine
                                             // session during this backoff.
@@ -5300,14 +5266,12 @@ async fn run_account_worker_catch_up_slice(
     } else {
         "catch_up"
     };
-    let telemetry = context.shared.observer.performance().clone();
+    let telemetry = context.shared.observer.performance();
     // Group reads answer from A while the sync holds the client (mdk#3273
     // PR 4): publish what they will see first.
-    client.publish_read_state();
-    let published = client.subscribe_read_state();
+    let published = publish_before_unit(client);
     let mut deferred: VecDeque<QueuedCommand> = VecDeque::new();
     let mut commands_open = true;
-    let stage_telemetry = context.shared.observer.performance().clone();
     let yield_signal = Arc::new(crate::client::DrainYieldSignal::default());
     let mut lifecycle_shutdown = context.lifecycle.subscribe_shutdown();
     let mut shutdown_triggered = *lifecycle_shutdown.borrow();
@@ -5364,7 +5328,7 @@ async fn run_account_worker_catch_up_slice(
             }
             client
                 .sync_drain_slice(
-                    Some(&stage_telemetry),
+                    Some(telemetry),
                     activate_transport,
                     first_wait,
                     Some(&yield_signal),
@@ -5372,20 +5336,13 @@ async fn run_account_worker_catch_up_slice(
                 .await
         });
         loop {
-            let admit_group = deferred.len() < DEFERRED_COMMAND_LIMIT;
-            let parked_account_wide = if context.sign_in_held {
-                deferred
-                    .iter()
-                    .filter(|queued| queued.command().waits_behind_sign_in_check())
-                    .count()
-            } else {
-                0
-            };
-            let admit_account = admit_group
-                && (!context.sign_in_held || parked_account_wide < sign_in_reads::PARKED_LIMIT);
             let command = if let Some(command) = pending.pop_front() {
                 Some(command)
             } else {
+                let admit_group = deferred.len() < DEFERRED_COMMAND_LIMIT;
+                let admit_account = admit_group
+                    && (!context.sign_in_held
+                        || count_waiting_behind_sign_in(&deferred) < sign_in_reads::PARKED_LIMIT);
                 tokio::select! {
                     biased;
                     result = &mut sync => break result,
@@ -5423,29 +5380,15 @@ async fn run_account_worker_catch_up_slice(
             let Some(command) = command else {
                 continue;
             };
-            let Some(command) = command
-                .serve_or_keep(|command| acknowledge_from_published(command, published.as_ref()))
-            else {
-                continue;
-            };
-            let deferring = !deferred.is_empty();
-            let Some(command) = command.serve_or_keep(refuse_while_syncing) else {
-                continue;
-            };
-            let Some(command) = command.serve_or_keep(|command| match command {
-                AccountWorkerCommand::RetryRuntimeGroupSubscriptions { respond } => {
-                    // This is worker-owned maintenance, not caller work. Keep
-                    // its retry armed without placing it in the deferred FIFO;
-                    // otherwise later catch-up requests could no longer
-                    // coalesce onto this one.
-                    let _ = answer_off_quiescent(respond, true);
-                    None
+            let Some(command) = command.serve_or_keep(|command| {
+                let command = defer_during_sync(command, published.as_ref())?;
+                match command {
+                    AccountWorkerCommand::CatchUp { respond } if deferred.is_empty() => {
+                        active.coalesce(respond, telemetry);
+                        None
+                    }
+                    command => defer_or_rearm_subscriptions(command),
                 }
-                AccountWorkerCommand::CatchUp { respond } if !deferring => {
-                    active.coalesce(respond, &telemetry);
-                    None
-                }
-                command => Some(command),
             }) else {
                 continue;
             };
@@ -5458,85 +5401,46 @@ async fn run_account_worker_catch_up_slice(
             }
         }
     };
-    if let Ok(slice) = &sync_result
-        && slice.completion == DrainCompletion::Yielded
-    {
-        context.publish.summary(client, &slice.summary);
-        context
-            .publish
-            .publish_client_pending_projection_updates(client);
-        context
-            .publish
-            .start_post_join_history_after_visibility(client, &slice.summary)
-            .await;
-        if sync_summary_triggers_audit_tracker_update(&slice.summary) {
-            context.shared.schedule_audit_log_tracker_update(method);
-        }
-        context.publish.account_changes(client);
-        active.activated = true;
-        active.first_wait = active.first_wait && !slice.had_activity;
-        pending.append(&mut deferred);
-        return CatchUpSliceOutcome {
-            active: Some(active),
-            startup_finished: None,
-            local_submission_woke,
-            worker_stopped,
-        };
-    }
-
     let result = match sync_result {
         Ok(slice) => {
-            context.publish.summary(client, &slice.summary);
             context
                 .publish
-                .publish_client_pending_projection_updates(client);
-            context
-                .publish
-                .start_post_join_history_after_visibility(client, &slice.summary)
+                .catch_up(client, context.shared, method, &slice.summary)
                 .await;
-            if sync_summary_triggers_audit_tracker_update(&slice.summary) {
-                context.shared.schedule_audit_log_tracker_update(method);
+            if slice.completion == DrainCompletion::Yielded {
+                context.publish.account_changes(client);
+                active.activated = true;
+                active.first_wait = active.first_wait && !slice.had_activity;
+                pending.append(&mut deferred);
+                return CatchUpSliceOutcome {
+                    active: Some(active),
+                    startup_finished: None,
+                    local_submission_woke,
+                    worker_stopped,
+                };
             }
             Ok(())
         }
         Err(failure) => {
-            context.publish.summary_with_audit(
-                client,
-                &failure.partial_summary,
-                context.shared,
-                method,
-            );
-            context
-                .publish
-                .start_post_join_history_after_visibility(client, &failure.partial_summary)
-                .await;
             let operation = if active.startup {
                 "runtime startup receive failed"
             } else {
                 "runtime catch-up failed"
             };
-            let message = account_error_message(operation, &failure.source);
-            context
+            Err(context
                 .publish
-                .account_error(Emit::Quiescent(client), message.clone());
-            Err(AccountCatchUpFailure::new(
-                message,
-                failure.classification(),
-            ))
+                .catch_up_failure(client, context.shared, method, operation, &failure)
+                .await)
         }
     };
-    context
-        .shared
-        .observer
-        .performance()
-        .record_classified_result(
-            AppPerformanceOperation::AccountSync,
-            active.started_at.elapsed(),
-            result
-                .as_ref()
-                .err()
-                .map(AccountCatchUpFailure::classification),
-        );
+    telemetry.record_classified_result(
+        AppPerformanceOperation::AccountSync,
+        active.started_at.elapsed(),
+        result
+            .as_ref()
+            .err()
+            .map(AccountCatchUpFailure::classification),
+    );
     let stopped = *lifecycle_shutdown.borrow() || worker_stopped.is_some();
     if active.startup && !stopped && !client.device_unlinked() {
         client.follow_device_group_removal().await;
@@ -6185,15 +6089,11 @@ async fn handle_startup_hydration_command(
             token,
             respond,
         } => {
-            match client
+            let result = match client
                 .prepare_confirm_group_rejoin_step(&welcome_id, &token)
                 .await
             {
-                Ok(crate::client::ConfirmRejoinStep::Immediate(result)) => {
-                    wait.take_up();
-                    publish.pending(client);
-                    let _ = reply(respond, result, client);
-                }
+                Ok(crate::client::ConfirmRejoinStep::Immediate(result)) => result,
                 Ok(crate::client::ConfirmRejoinStep::NeedsFetch(fetch)) => {
                     // External-tree Blossom fetches must run off the worker; defer
                     // until startup hydration finishes and steady-state `spawn_media_http`
@@ -6209,13 +6109,13 @@ async fn handle_startup_hydration_command(
                             wait,
                         ),
                     )));
+                    return;
                 }
-                Err(err) => {
-                    wait.take_up();
-                    publish.pending(client);
-                    let _ = reply(respond, Err(err), client);
-                }
-            }
+                Err(err) => Err(err),
+            };
+            wait.take_up();
+            publish.pending(client);
+            let _ = reply(respond, result, client);
         }
         AccountWorkerCommand::DeclineGroupRejoin {
             welcome_id,
@@ -6235,16 +6135,11 @@ async fn handle_startup_hydration_command(
             delivery_id_hex,
             respond,
         } => {
-            match client
+            let result = match client
                 .prepare_accept_external_tree_invite_step(&delivery_id_hex)
                 .await
             {
-                Ok(crate::client::AcceptExternalTreeInviteStep::Immediate(result)) => {
-                    wait.take_up();
-                    publish.pending(client);
-                    publish_device_group_changes(client, events, account_id_hex, account_label);
-                    let _ = reply(respond, result, client);
-                }
+                Ok(crate::client::AcceptExternalTreeInviteStep::Immediate(result)) => result,
                 Ok(crate::client::AcceptExternalTreeInviteStep::NeedsFetch(fetch)) => {
                     client.cancel_prepared_accept_external_tree_invite_fetch(fetch);
                     deferred.push(DeferredStartupCommand::Command(Box::new(
@@ -6256,14 +6151,14 @@ async fn handle_startup_hydration_command(
                             wait,
                         ),
                     )));
+                    return;
                 }
-                Err(err) => {
-                    wait.take_up();
-                    publish.pending(client);
-                    publish_device_group_changes(client, events, account_id_hex, account_label);
-                    let _ = reply(respond, Err(err), client);
-                }
-            }
+                Err(err) => Err(err),
+            };
+            wait.take_up();
+            publish.pending(client);
+            publish_device_group_changes(client, events, account_id_hex, account_label);
+            let _ = reply(respond, result, client);
         }
         AccountWorkerCommand::DeclineExternalTreeInvite {
             delivery_id_hex,
@@ -7726,21 +7621,16 @@ where
     Fut: Future,
 {
     let mut deferred: VecDeque<QueuedCommand> = VecDeque::new();
-    let mut follow_up = VecDeque::new();
-    let mut catch_up_seen = false;
     let mut commands_open = true;
     let mut work = std::pin::pin!(work);
     let output = loop {
-        let admit_group = deferred.len() + follow_up.len() < DEFERRED_COMMAND_LIMIT;
-        let admit_account = admit_group
-            && (!sign_in_held
-                || count_waiting_behind_sign_in(&deferred)
-                    + count_waiting_behind_sign_in(&follow_up)
-                    + count_waiting_behind_sign_in(pending)
-                    < sign_in_reads::PARKED_LIMIT);
         let command = if let Some(command) = pending.pop_front() {
             Some(command)
         } else {
+            let admit_group = deferred.len() < DEFERRED_COMMAND_LIMIT;
+            let admit_account = admit_group
+                && (!sign_in_held
+                    || count_waiting_behind_sign_in(&deferred) < sign_in_reads::PARKED_LIMIT);
             tokio::select! {
                 biased;
                 result = &mut work => break result,
@@ -7766,41 +7656,53 @@ where
         {
             let _ = waiting.send(());
         }
-        let Some(command) = command
-            .serve_or_keep(|command| acknowledge_from_published(command, published.as_ref()))
-        else {
-            continue;
-        };
-        let Some(command) = command.serve_or_keep(|command| match command {
-            AccountWorkerCommand::CaptureConversation {
-                respond, queued, ..
-            } => {
-                if let Some(queued) = queued {
-                    (*queued).finish(TelemetryOutcome::NotReady);
-                }
-                let _ = respond.send_not_ready(Err(ConversationWindowError::NotReady));
-                None
-            }
-            AccountWorkerCommand::RetryRuntimeGroupSubscriptions { respond } => {
-                let _ = answer_off_quiescent(respond, true);
-                None
-            }
-            command => Some(command),
-        }) else {
-            continue;
-        };
-        if matches!(command.command(), AccountWorkerCommand::CatchUp { .. }) {
-            catch_up_seen = true;
-            follow_up.push_back(command);
-        } else if catch_up_seen {
-            follow_up.push_back(command);
-        } else {
+        if let Some(command) = command.serve_or_keep(|command| {
+            let command = answer_while_held(command, published.as_ref())?;
+            defer_or_rearm_subscriptions(command)
+        }) {
+            // The first CatchUp stays at its FIFO position. Every later
+            // mutation waits behind it, including those still in the channel.
             deferred.push_back(command);
         }
     };
     pending.append(&mut deferred);
-    pending.append(&mut follow_up);
     output
+}
+
+// A worker-owned retry must stay armed without putting a command ahead of
+// a caller's CatchUp. Startup sync queues the retry instead.
+fn defer_or_rearm_subscriptions(command: AccountWorkerCommand) -> Option<AccountWorkerCommand> {
+    if let AccountWorkerCommand::RetryRuntimeGroupSubscriptions { respond } = command {
+        let _ = answer_off_quiescent(respond, true);
+        None
+    } else {
+        Some(command)
+    }
+}
+
+fn answer_while_held(
+    command: AccountWorkerCommand,
+    published: Option<&watch::Receiver<Arc<crate::client::read_state::ReadState>>>,
+) -> Option<AccountWorkerCommand> {
+    match command {
+        AccountWorkerCommand::CaptureConversation {
+            respond, queued, ..
+        } => {
+            capture_not_ready(queued, respond);
+            None
+        }
+        other => acknowledge_from_published(other, published),
+    }
+}
+
+fn capture_not_ready(
+    queued: Option<Box<Observation>>,
+    respond: ReadReply<Result<CapturedConversation, ConversationWindowError>>,
+) {
+    if let Some(queued) = queued {
+        (*queued).finish(TelemetryOutcome::NotReady);
+    }
+    let _ = respond.send_not_ready(Err(ConversationWindowError::NotReady));
 }
 
 /// Acknowledge a hydration request from the latest published A while a unit
@@ -7982,18 +7884,13 @@ impl<'a> WorkerEvents<'a> {
         } = self;
         let mut publication = RuntimeSummaryPublication::default();
         for update in client.take_pending_projection_updates() {
-            publication.attempted += 1;
-            if publish_app_runtime_projection_update(
+            publication.record(publish_app_runtime_projection_update(
                 Emit::Quiescent(client),
                 events,
                 account_id_hex,
                 account_label,
                 update,
-            ) {
-                publication.accepted += 1;
-            } else {
-                publication.no_subscribers += 1;
-            }
+            ));
         }
         record_runtime_publication(
             client,
@@ -8183,6 +8080,38 @@ impl<'a> WorkerEvents<'a> {
                 account_error_message("post-join maintenance subscription failed", &error),
             );
         }
+    }
+
+    async fn catch_up(
+        self,
+        client: &mut AppClient,
+        shared: &RuntimeSharedServices,
+        method: &'static str,
+        summary: &SyncSummary,
+    ) {
+        self.summary(client, summary);
+        self.publish_client_pending_projection_updates(client);
+        self.start_post_join_history_after_visibility(client, summary)
+            .await;
+        if sync_summary_triggers_audit_tracker_update(summary) {
+            shared.schedule_audit_log_tracker_update(method);
+        }
+    }
+
+    async fn catch_up_failure(
+        self,
+        client: &mut AppClient,
+        shared: &RuntimeSharedServices,
+        method: &'static str,
+        operation: &str,
+        failure: &ClassifiedSyncFailure,
+    ) -> AccountCatchUpFailure {
+        self.summary_with_audit(client, &failure.partial_summary, shared, method);
+        self.start_post_join_history_after_visibility(client, &failure.partial_summary)
+            .await;
+        let message = account_error_message(operation, &failure.source);
+        self.account_error(Emit::Quiescent(client), message.clone());
+        AccountCatchUpFailure::new(message, failure.classification())
     }
 
     fn summary_with_audit(
@@ -8559,11 +8488,7 @@ fn account_worker_command_future<'a>(
                 .await;
                 let result = match repaired {
                     Ok(summary) => {
-                        publish.summary(client, &summary);
-                        publish.publish_client_pending_projection_updates(client);
-                        if sync_summary_triggers_audit_tracker_update(&summary) {
-                            shared.schedule_audit_log_tracker_update("repair_full_history");
-                        }
+                        publish.summary_with_audit(client, &summary, shared, "repair_full_history");
                         Ok(())
                     }
                     Err(failure) => {
@@ -9515,14 +9440,11 @@ fn account_worker_command_future<'a>(
             token,
             respond,
         } => crate::client::boxed(move || async move {
-            match client
+            let result = match client
                 .prepare_confirm_group_rejoin_step(&welcome_id, &token)
                 .await
             {
-                Ok(crate::client::ConfirmRejoinStep::Immediate(result)) => {
-                    publish.pending(client);
-                    let _ = reply(respond, result, client);
-                }
+                Ok(crate::client::ConfirmRejoinStep::Immediate(result)) => result,
                 Ok(crate::client::ConfirmRejoinStep::NeedsFetch(fetch)) => {
                     if let Ok(permit) = media_http.permits.clone().try_acquire_owned() {
                         spawn_media_http(
@@ -9542,12 +9464,12 @@ fn account_worker_command_future<'a>(
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .push_back(PendingConfirmRejoinTask { fetch, respond });
                     }
+                    return true;
                 }
-                Err(err) => {
-                    publish.pending(client);
-                    let _ = reply(respond, Err(err), client);
-                }
-            }
+                Err(err) => Err(err),
+            };
+            publish.pending(client);
+            let _ = reply(respond, result, client);
             true
         }),
         AccountWorkerCommand::DeclineGroupRejoin {
@@ -9571,15 +9493,11 @@ fn account_worker_command_future<'a>(
             delivery_id_hex,
             respond,
         } => crate::client::boxed(move || async move {
-            match client
+            let result = match client
                 .prepare_accept_external_tree_invite_step(&delivery_id_hex)
                 .await
             {
-                Ok(crate::client::AcceptExternalTreeInviteStep::Immediate(result)) => {
-                    publish.pending(client);
-                    publish_device_group_changes(client, events, account_id_hex, account_label);
-                    let _ = reply(respond, result, client);
-                }
+                Ok(crate::client::AcceptExternalTreeInviteStep::Immediate(result)) => result,
                 Ok(crate::client::AcceptExternalTreeInviteStep::NeedsFetch(fetch)) => {
                     if let Ok(permit) = media_http.permits.clone().try_acquire_owned() {
                         spawn_media_http(
@@ -9601,13 +9519,13 @@ fn account_worker_command_future<'a>(
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .push_back(PendingAcceptExternalTreeInviteTask { fetch, respond });
                     }
+                    return true;
                 }
-                Err(err) => {
-                    publish.pending(client);
-                    publish_device_group_changes(client, events, account_id_hex, account_label);
-                    let _ = reply(respond, Err(err), client);
-                }
-            }
+                Err(err) => Err(err),
+            };
+            publish.pending(client);
+            publish_device_group_changes(client, events, account_id_hex, account_label);
+            let _ = reply(respond, result, client);
             true
         }),
         AccountWorkerCommand::DeclineExternalTreeInvite {
@@ -11511,6 +11429,17 @@ struct RuntimeSummaryPublication {
     no_subscribers: u64,
 }
 
+impl RuntimeSummaryPublication {
+    fn record(&mut self, accepted: bool) {
+        self.attempted += 1;
+        if accepted {
+            self.accepted += 1;
+        } else {
+            self.no_subscribers += 1;
+        }
+    }
+}
+
 /// Broadcast committed projection progress without retaining snapshots. Only
 /// bounded aggregate counts remain for the existing v5 publication outcome.
 struct ProjectionPublicationProgress {
@@ -11542,13 +11471,7 @@ impl ProjectionPublicationProgress {
             &self.account_label,
             update,
         );
-        let mut publication = self.publication.lock().unwrap();
-        publication.attempted += 1;
-        if accepted {
-            publication.accepted += 1;
-        } else {
-            publication.no_subscribers += 1;
-        }
+        self.publication.lock().unwrap().record(accepted);
     }
 
     fn take_publication(&self) -> RuntimeSummaryPublication {
@@ -11564,22 +11487,14 @@ fn publish_app_runtime_summary(
     summary: &SyncSummary,
 ) -> RuntimeSummaryPublication {
     let mut publication = RuntimeSummaryPublication::default();
-    let mut published = false;
     let mut send = |event| {
-        publication.attempted += 1;
-        let event_at = if !published {
-            published = true;
-            at
-        } else if let Emit::Quiescent(_) = at {
-            Emit::Unpublished(Unpublished::PublishedForSummary)
-        } else {
-            at
+        let event_at = match at {
+            Emit::Quiescent(_) if publication.attempted != 0 => {
+                Emit::Unpublished(Unpublished::PublishedForSummary)
+            }
+            _ => at,
         };
-        if emit(event_at, events, event) {
-            publication.accepted += 1;
-        } else {
-            publication.no_subscribers += 1;
-        }
+        publication.record(emit(event_at, events, event));
     };
     for group_id in &summary.joined_groups {
         send(MarmotAppEvent::GroupJoined {
@@ -12686,8 +12601,8 @@ mod tests {
         assert!(pending.is_empty());
     }
 
-    /// While a held unit defers host commands, the in-memory `deferred` /
-    /// `follow_up` buffer must stop growing past `DEFERRED_COMMAND_LIMIT` and
+    /// While a held unit defers host commands, the in-memory queue must stop
+    /// growing past `DEFERRED_COMMAND_LIMIT` and
     /// apply channel backpressure instead of draining unbounded host commands
     /// (mdk#3801).
     #[tokio::test(flavor = "current_thread")]
