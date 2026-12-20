@@ -487,7 +487,6 @@ struct PreparedLegacyPublishAttempt {
     relay_urls: Vec<String>,
     /// The group its audit rows name: the target's, or a Welcome's own.
     audit_group_id: Option<GroupId>,
-    defers_remaining_fanout_until_confirmation: bool,
     /// A device link's Welcome's delivery deadline: a batch does not start
     /// the attempt from then on.
     deliver_until: Option<Timestamp>,
@@ -8354,24 +8353,22 @@ where
         queue: &mut VecDeque<PublishWork>,
         context: Option<AuditEventContext>,
     ) -> AccountResult<()> {
-        if self.has_legacy_evolution_fanout(&message.id)? {
-            // A crash can land after the first relay acknowledgement and its
-            // durable maintenance-fanout write but before local MLS
-            // confirmation. The accepted target is sufficient evidence to
-            // apply the original staged evolution without another exposure.
-            if let Some(fanout) = self.session.transport_fanout(&message.id)?
-                && fanout
-                    .targets
-                    .iter()
-                    .any(|target| target.state == TransportFanoutAttemptState::Accepted)
-            {
+        if let Some(fanout) = self.legacy_evolution_fanout(&message.id)? {
+            // A crash can land after the first relay acknowledgement was
+            // saved but before MLS confirmation. Apply it before retrying.
+            let accepted = fanout
+                .targets
+                .iter()
+                .any(|target| target.state == TransportFanoutAttemptState::Accepted);
+            drop(fanout);
+            if accepted {
                 return self
                     .confirm_legacy_evolution(&message.id, pending, output, queue)
                     .await;
             }
-            self.publish_legacy_evolution(message, pending, output, queue, context)
-                .await?;
-            return Ok(());
+            return self
+                .publish_legacy_evolution(message, &[], pending, output, queue, context)
+                .await;
         }
 
         // A pending MLS state has one frozen group-message artifact. Its first
@@ -8383,32 +8380,32 @@ where
 
     async fn publish_legacy_evolution(
         &mut self,
-        message: TransportMessage,
+        commit: TransportMessage,
+        welcomes: &[OutboundWelcome],
         pending: PendingStateRef,
         output: &mut AccountDeviceEffects,
         queue: &mut VecDeque<PublishWork>,
         context: Option<AuditEventContext>,
-    ) -> AccountResult<bool> {
-        let id = message.id.clone();
-        let status = self.publish_legacy_one(message, output, context).await?;
+    ) -> AccountResult<()> {
+        let commit_id = commit.id.clone();
+        let status = self.publish_legacy_one(commit, output, context).await?;
         if status.met_required_acks || status.accepted_by_any_endpoint {
-            self.confirm_legacy_evolution(&id, pending, output, queue)
+            self.confirm_legacy_evolution(&commit_id, pending, output, queue)
                 .await?;
-            return Ok(true);
-        }
-        if !status.possible_ambiguous_exposure && !status.retry_deferred {
+            debug_assert!(welcomes.is_empty());
+        } else if !status.possible_ambiguous_exposure && !status.retry_deferred {
             let effects = self.session.publish_failed(pending).await?;
             output
                 .pending
                 .push(PendingResolution::RolledBack { pending });
             output.absorb_session_effects(effects, queue);
         }
-        Ok(false)
+        Ok(())
     }
 
     async fn confirm_legacy_evolution(
         &mut self,
-        id: &cgka_traits::MessageId,
+        message_id: &cgka_traits::MessageId,
         pending: PendingStateRef,
         output: &mut AccountDeviceEffects,
         queue: &mut VecDeque<PublishWork>,
@@ -8418,8 +8415,8 @@ where
             .pending
             .push(PendingResolution::Confirmed { pending });
         output.absorb_session_effects(effects, queue);
-        self.mark_transport_fanout_evolution_confirmed(id);
-        self.finish_transport_fanout(id, output).await
+        self.mark_transport_fanout_evolution_confirmed(message_id);
+        self.finish_transport_fanout(message_id, output).await
     }
 
     async fn publish_group_created(
@@ -8494,14 +8491,10 @@ where
         queue: &mut VecDeque<PublishWork>,
         context: Option<AuditEventContext>,
     ) -> AccountResult<()> {
-        if self.has_legacy_evolution_fanout(&commit.id)? {
-            if self
-                .publish_legacy_evolution(commit, pending, output, queue, context)
-                .await?
-            {
-                debug_assert!(welcomes.is_empty());
-            }
-            return Ok(());
+        if self.legacy_evolution_fanout(&commit.id)?.is_some() {
+            return self
+                .publish_legacy_evolution(commit, &welcomes, pending, output, queue, context)
+                .await;
         }
 
         if let Some(sealed) = self.prepared_welcome_seals.remove(&pending) {
@@ -8606,14 +8599,14 @@ where
     /// legacy `DurableTransportFanout`. Those exact events finish on the path
     /// that already holds their attempt and exposure history. Every new group
     /// evolution uses the frozen `OutboundFanout`, like every other commit.
-    fn has_legacy_evolution_fanout(
+    fn legacy_evolution_fanout(
         &self,
         message_id: &cgka_traits::MessageId,
-    ) -> AccountResult<bool> {
+    ) -> AccountResult<Option<DurableTransportFanout>> {
         Ok(self
             .session
             .transport_fanout(message_id)?
-            .is_some_and(|fanout| fanout.evolution_id.is_some()))
+            .filter(|fanout| fanout.evolution_id.is_some()))
     }
 
     fn mark_transport_fanout_evolution_confirmed(&self, message_id: &cgka_traits::MessageId) {
@@ -10547,7 +10540,6 @@ where
         // Exact signed bytes and the endpoint snapshot are durable before the
         // first network call.
         self.session.put_transport_fanout(&fanout)?;
-        let defers_remaining_fanout_until_confirmation = fanout.evolution_id.is_some();
         if let Some(evolution_id) = fanout.evolution_id.as_ref()
             && let Some(mut evolution) = self
                 .session
@@ -10628,7 +10620,6 @@ where
                 target_kind,
                 relay_urls,
                 audit_group_id,
-                defers_remaining_fanout_until_confirmation,
                 deliver_until,
                 rewrap_material,
                 pow_wraps: Arc::new(welcome_pow::PowWrapCache::default()),
@@ -10757,7 +10748,6 @@ where
             target_kind,
             relay_urls,
             audit_group_id,
-            defers_remaining_fanout_until_confirmation,
             deliver_until: _,
             rewrap_material: _,
             pow_wraps,
@@ -10774,8 +10764,9 @@ where
         let limits = self.adapter.event_size_limits();
         let oversized =
             OversizedEvent::of_first_legacy_welcome_attempt(&fanout, &result, limits.as_ref());
-        let report = match result {
-            Ok(report) => report,
+        let endpoint_report;
+        let report = match &result {
+            Ok(report) => Some(report),
             Err(error) => {
                 // An error may follow a send, so it is a possible exposure
                 // unless it proves, for every relay this attempt named, that
@@ -10790,12 +10781,12 @@ where
                 // hidden. So the status below still owes the targets this
                 // error left unaccepted, and a pre-mdk#2255 evolution commit
                 // is never rolled back on an error, as before.
-                if !publish_error_reached_no_relay(&error, &retry_endpoints) {
+                if !publish_error_reached_no_relay(error, &retry_endpoints) {
                     fanout.possible_exposure = true;
                 }
                 // Keep each endpoint's typed cause when the adapter reported
                 // one (mdk#2264); only whole-call errors stay coarse.
-                let endpoint_report = (!error.publish_endpoint_failures().is_empty()).then(|| {
+                endpoint_report = (!error.publish_endpoint_failures().is_empty()).then(|| {
                     TransportPublishReport {
                         message_id: error
                             .publish_message_id()
@@ -10806,74 +10797,113 @@ where
                         required_acks,
                     }
                 });
-                if let Some(report) = &endpoint_report {
-                    apply_report_to_fanout(
-                        &mut fanout,
-                        &retry_endpoints,
-                        report,
+                endpoint_report.as_ref()
+            }
+        };
+        if let Some(report) = report {
+            apply_report_to_fanout(&mut fanout, &retry_endpoints, report, self.wall_clock.now());
+        } else {
+            for target in &mut fanout.targets {
+                if retry_endpoints.contains(&target.endpoint)
+                    && target.state != TransportFanoutAttemptState::Accepted
+                {
+                    target.attempt_count = target.attempt_count.saturating_add(1);
+                    target.last_attempt_at = Some(self.wall_clock.now());
+                    target.state = TransportFanoutAttemptState::AttemptedFailed;
+                    target.failure_code = Some("adapter_error".into());
+                }
+            }
+        }
+        let accepted_total = if result.is_ok() {
+            accepted_fanout_targets(&fanout)
+        } else {
+            accepted_before
+        };
+        let published = accepted_total >= required_acks.max(1);
+        let is_welcome = matches!(
+            fanout.exact_message.envelope,
+            TransportEnvelope::Welcome { .. }
+        );
+        let settle_welcome = result.is_ok() && is_welcome && published;
+        if settle_welcome && accepted_before < required_acks.max(1) {
+            let secondary_until = self.fanout_retention_deadline();
+            fanout.bounded_until = Some(
+                fanout
+                    .bounded_until
+                    .map_or(secondary_until, |existing| existing.min(secondary_until)),
+            );
+        }
+        let persist = || -> AccountResult<()> {
+            self.put_pass_fanout(
+                &fanout,
+                &v5_welcome,
+                report,
+                &retry_endpoints,
+                Some(&pow_wraps),
+                owned_endpoints,
+            )?;
+            // Whichever attempt meets a Welcome's policy marks it
+            // delivered in the same transaction; the finished row then
+            // reports what the mark left stored.
+            self.settle_met_welcome(&fanout.exact_message, accepted_total, required_acks);
+            Ok(())
+        };
+        if settle_welcome {
+            Self::session_transaction(&self.session.storage, persist)?;
+        } else {
+            persist()?;
+        }
+        if result.is_err() {
+            self.update_welcome_route_refresh_state(&fanout, 0);
+        }
+        self.record_v5_welcome_publish_finished(
+            &v5_welcome,
+            report,
+            &retry_endpoints,
+            Some(accepted_total),
+            required_acks,
+            Some(&pow_wraps),
+            owned_endpoints,
+        );
+        if let Some(report) = report {
+            self.record_audit_event(
+                audit_group_id.as_ref(),
+                Some(publish_context.clone()),
+                AuditEventKind::PublishOutcome {
+                    msg_id: if result.is_ok() {
+                        hex::encode(report.message_id.as_slice())
+                    } else {
+                        msg_id_hex.clone()
+                    },
+                    artifact_kind,
+                    target_kind: target_kind.clone(),
+                    relay_url: None,
+                    accepted_relay_urls: report
+                        .accepted
+                        .iter()
+                        .map(|receipt| receipt.endpoint.0.clone())
+                        .collect(),
+                    failed_relays: report
+                        .failed
+                        .iter()
+                        .map(|failure| PublishRelayFailure {
+                            relay_url: failure.endpoint.0.clone(),
+                            reason: failure.reason.clone(),
+                        })
+                        .collect(),
+                    required_acks: report.required_acks as u64,
+                    met_required_acks: published,
+                    transport: Some(wire.clone()),
+                    event_age_secs: publish_event_age_secs(
+                        &fanout.exact_message,
                         self.wall_clock.now(),
-                    );
-                } else {
-                    for target in &mut fanout.targets {
-                        if retry_endpoints.contains(&target.endpoint)
-                            && target.state != TransportFanoutAttemptState::Accepted
-                        {
-                            target.attempt_count = target.attempt_count.saturating_add(1);
-                            target.last_attempt_at = Some(self.wall_clock.now());
-                            target.state = TransportFanoutAttemptState::AttemptedFailed;
-                            target.failure_code = Some("adapter_error".into());
-                        }
-                    }
-                }
-                self.put_pass_fanout(
-                    &fanout,
-                    &v5_welcome,
-                    endpoint_report.as_ref(),
-                    &retry_endpoints,
-                    Some(&pow_wraps),
-                    owned_endpoints,
-                )?;
-                // An earlier acceptance may already meet the policy, stored
-                // before a stop interrupted its mark.
-                self.settle_met_welcome(&fanout.exact_message, accepted_before, required_acks);
-                self.update_welcome_route_refresh_state(&fanout, 0);
-                self.record_v5_welcome_publish_finished(
-                    &v5_welcome,
-                    endpoint_report.as_ref(),
-                    &retry_endpoints,
-                    Some(accepted_before),
-                    required_acks,
-                    Some(&pow_wraps),
-                    owned_endpoints,
-                );
-                if let Some(report) = &endpoint_report {
-                    self.record_audit_event(
-                        audit_group_id.as_ref(),
-                        Some(publish_context.clone()),
-                        AuditEventKind::PublishOutcome {
-                            msg_id: msg_id_hex.clone(),
-                            artifact_kind,
-                            target_kind: target_kind.clone(),
-                            relay_url: None,
-                            accepted_relay_urls: Vec::new(),
-                            failed_relays: report
-                                .failed
-                                .iter()
-                                .map(|failure| PublishRelayFailure {
-                                    relay_url: failure.endpoint.0.clone(),
-                                    reason: failure.reason.clone(),
-                                })
-                                .collect(),
-                            required_acks: required_acks as u64,
-                            met_required_acks: accepted_before >= required_acks.max(1),
-                            transport: Some(wire.clone()),
-                            event_age_secs: publish_event_age_secs(
-                                &fanout.exact_message,
-                                self.wall_clock.now(),
-                            ),
-                        },
-                    );
-                }
+                    ),
+                },
+            );
+        }
+        let report = match result {
+            Ok(report) => report,
+            Err(error) => {
                 self.record_audit_event(
                     audit_group_id.as_ref(),
                     Some(publish_context),
@@ -10905,88 +10935,8 @@ where
                 ));
             }
         };
-        apply_report_to_fanout(
-            &mut fanout,
-            &retry_endpoints,
-            &report,
-            self.wall_clock.now(),
-        );
-        let accepted_total = accepted_fanout_targets(&fanout);
-        let published = accepted_total >= required_acks.max(1);
-        let is_welcome = matches!(
-            fanout.exact_message.envelope,
-            TransportEnvelope::Welcome { .. }
-        );
-        let settle_welcome = is_welcome && published;
-        if settle_welcome && accepted_before < required_acks.max(1) {
-            let secondary_until = self.fanout_retention_deadline();
-            fanout.bounded_until = Some(
-                fanout
-                    .bounded_until
-                    .map_or(secondary_until, |existing| existing.min(secondary_until)),
-            );
-        }
-        let persist = || -> AccountResult<()> {
-            self.put_pass_fanout(
-                &fanout,
-                &v5_welcome,
-                Some(&report),
-                &retry_endpoints,
-                Some(&pow_wraps),
-                owned_endpoints,
-            )?;
-            // Whichever attempt meets a Welcome's policy marks it
-            // delivered in the same transaction; the finished row then
-            // reports what the mark left stored.
-            self.settle_met_welcome(&fanout.exact_message, accepted_total, required_acks);
-            Ok(())
-        };
-        if settle_welcome {
-            Self::session_transaction(&self.session.storage, persist)?;
-        } else {
-            persist()?;
-        }
-        self.record_v5_welcome_publish_finished(
-            &v5_welcome,
-            Some(&report),
-            &retry_endpoints,
-            Some(accepted_total),
-            required_acks,
-            Some(&pow_wraps),
-            owned_endpoints,
-        );
         let accepted_by_any_endpoint = accepted_total > 0;
         self.update_welcome_route_refresh_state(&fanout, report.accepted.len());
-        self.record_audit_event(
-            audit_group_id.as_ref(),
-            Some(publish_context.clone()),
-            AuditEventKind::PublishOutcome {
-                msg_id: hex::encode(report.message_id.as_slice()),
-                artifact_kind,
-                target_kind: target_kind.clone(),
-                relay_url: None,
-                accepted_relay_urls: report
-                    .accepted
-                    .iter()
-                    .map(|receipt| receipt.endpoint.0.clone())
-                    .collect(),
-                failed_relays: report
-                    .failed
-                    .iter()
-                    .map(|failure| PublishRelayFailure {
-                        relay_url: failure.endpoint.0.clone(),
-                        reason: failure.reason.clone(),
-                    })
-                    .collect(),
-                required_acks: report.required_acks as u64,
-                met_required_acks: published,
-                transport: Some(wire.clone()),
-                event_age_secs: publish_event_age_secs(
-                    &fanout.exact_message,
-                    self.wall_clock.now(),
-                ),
-            },
-        );
         if !published {
             self.record_audit_event(
                 audit_group_id.as_ref(),
@@ -11012,8 +10962,7 @@ where
             });
         }
         output.reports.push(report);
-        if !defers_remaining_fanout_until_confirmation
-            && (self.detached_welcome_adapter.is_none() || !is_welcome)
+        if fanout.evolution_id.is_none() && (self.detached_welcome_adapter.is_none() || !is_welcome)
         {
             self.finish_transport_fanout(&message_id, output).await?;
         }

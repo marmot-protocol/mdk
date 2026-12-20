@@ -3444,12 +3444,7 @@ impl AccountDeviceSession {
         );
         let _selection = self.pause_welcome_publishes().await;
         let event = self.engine.confirm_published(pending);
-        self.refresh_welcome_holds();
-        let event = event?;
-        let mut effects = self.collect_effects(vec![]);
-        if !effects.events.contains(&event) {
-            effects.events.insert(0, event);
-        }
+        let effects = self.collect_confirmation(event)?;
         tracing::debug!(
             target: TRACE_TARGET,
             method = "confirm_published",
@@ -3465,13 +3460,7 @@ impl AccountDeviceSession {
     ) -> SessionResult<SessionEffects> {
         let _selection = self.pause_welcome_publishes().await;
         let event = self.engine.confirm_published_fanout(pending, fanout);
-        self.refresh_welcome_holds();
-        let event = event?;
-        let mut effects = self.collect_effects(vec![]);
-        if !effects.events.contains(&event) {
-            effects.events.insert(0, event);
-        }
-        Ok(effects)
+        self.collect_confirmation(event)
     }
 
     pub(super) async fn confirm_published_fanout_and_retire(
@@ -3483,6 +3472,13 @@ impl AccountDeviceSession {
         let event = self
             .engine
             .confirm_published_fanout_and_retire(pending, fanout);
+        self.collect_confirmation(event)
+    }
+
+    fn collect_confirmation(
+        &mut self,
+        event: Result<GroupEvent, EngineError>,
+    ) -> SessionResult<SessionEffects> {
         self.refresh_welcome_holds();
         let event = event?;
         let mut effects = self.collect_effects(vec![]);
@@ -4795,6 +4791,15 @@ impl AccountDeviceSession {
         false
     }
 
+    fn regenerated_intent(&self, message_id: &MessageId) -> Option<QueuedIntentRef> {
+        self.engine
+            .regenerated_queued_intent_for_message(message_id)
+            .map(|(group_id, intent_id)| QueuedIntentRef {
+                group_id,
+                intent_id,
+            })
+    }
+
     fn collect_effects(&mut self, results: Vec<SendResult>) -> SessionEffects {
         let mut effects = SessionEffects {
             events: self.engine.drain_events(),
@@ -4815,13 +4820,7 @@ impl AccountDeviceSession {
                     retention,
                     authority,
                 } => {
-                    let queued_intent = self
-                        .engine
-                        .regenerated_queued_intent_for_message(&msg.id)
-                        .map(|(group_id, intent_id)| QueuedIntentRef {
-                            group_id,
-                            intent_id,
-                        });
+                    let queued_intent = self.regenerated_intent(&msg.id);
                     effects.publish.push(PublishWork::ApplicationMessage {
                         msg,
                         queued_intent,
@@ -4833,13 +4832,7 @@ impl AccountDeviceSession {
                     });
                 }
                 SendResult::Proposal { msg } => {
-                    let queued_intent = self
-                        .engine
-                        .regenerated_queued_intent_for_message(&msg.id)
-                        .map(|(group_id, intent_id)| QueuedIntentRef {
-                            group_id,
-                            intent_id,
-                        });
+                    let queued_intent = self.regenerated_intent(&msg.id);
                     effects
                         .publish
                         .push(PublishWork::Proposal { msg, queued_intent });
