@@ -91,6 +91,14 @@ fn delivery_id(tag: &[u8], welcome_bytes: &[u8], recipient: &MemberId) -> Messag
     MessageId::new(hasher.finalize().to_vec())
 }
 
+fn delivery(tag: &[u8], welcome: &[u8], recipient: MemberId) -> TransportMessage {
+    raw_welcome_message(
+        delivery_id(tag, welcome, &recipient),
+        welcome.to_vec(),
+        recipient,
+    )
+}
+
 #[derive(Clone, Default)]
 struct FixedClock(Arc<AtomicU64>);
 
@@ -195,6 +203,55 @@ struct TreelessCommitArtifacts {
     ratchet_tree_bytes: Vec<u8>,
 }
 
+fn load_group(storage: &SqliteAccountStorage, group_id: &GroupId) -> MlsGroup {
+    let id = openmls::group::GroupId::from_slice(group_id.as_slice());
+    MlsGroup::load(storage.mls_storage(), &id)
+        .unwrap()
+        .expect("OpenMLS group must exist")
+}
+
+fn stored_tree(storage: &SqliteAccountStorage, group_id: &GroupId) -> Vec<u8> {
+    load_group(storage, group_id)
+        .export_ratchet_tree()
+        .tls_serialize_detached()
+        .unwrap()
+}
+
+fn device_signer(
+    engine: &Engine<SqliteAccountStorage>,
+    storage: &SqliteAccountStorage,
+) -> SignatureKeyPair {
+    SignatureKeyPair::read(
+        storage.mls_storage(),
+        &device_signature_key(engine, storage),
+        DEFAULT_CIPHERSUITE.signature_algorithm(),
+    )
+    .unwrap()
+}
+
+fn commit_message(
+    inviter: &Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    payload: Vec<u8>,
+) -> TransportMessage {
+    let route = inviter
+        .group_context(group_id)
+        .unwrap()
+        .transport_group_id()
+        .unwrap()
+        .to_vec();
+    TransportMessage {
+        id: sha256_id(&payload),
+        payload,
+        timestamp: Timestamp(0),
+        causal_deps: vec![],
+        source: TransportSource("mock".into()),
+        envelope: TransportEnvelope::GroupMessage {
+            transport_group_id: route,
+        },
+    }
+}
+
 /// Stage, extract, and merge an Add Commit on `inviter`'s live OpenMLS group
 /// with `use_ratchet_tree_extension(false)` so the produced Welcome omits the
 /// inline `ratchet_tree` extension while returning both the Welcome bytes and
@@ -209,20 +266,8 @@ fn commit_treeless_add(
     let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, inviter_storage.mls_storage());
-    let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
-    let mut mls_group = MlsGroup::load(provider.storage(), &mls_gid)
-        .unwrap()
-        .expect("inviter OpenMLS group must exist");
-    let binding = inviter_storage
-        .account_device_signer(&inviter.self_id())
-        .unwrap()
-        .expect("inviter device signer binding");
-    let signer = SignatureKeyPair::read(
-        inviter_storage.mls_storage(),
-        &binding.mls_signature_public_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .unwrap();
+    let mut mls_group = load_group(inviter_storage, group_id);
+    let signer = device_signer(inviter, inviter_storage);
     let parsed_kp: MlsKeyPackage = {
         let msg = MlsMessageIn::tls_deserialize_exact(invitee_kp_bytes).unwrap();
         let MlsMessageBodyIn::KeyPackage(kp) = msg.extract() else {
@@ -285,22 +330,7 @@ fn commit_treeless_add(
         "exported ratchet tree must deserialize cleanly as RatchetTreeIn"
     );
 
-    let route = inviter
-        .group_context(group_id)
-        .unwrap()
-        .transport_group_id()
-        .unwrap()
-        .to_vec();
-    let commit_msg = TransportMessage {
-        id: sha256_id(&commit_bytes),
-        payload: commit_bytes,
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("mock".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: route,
-        },
-    };
+    let commit_msg = commit_message(inviter, group_id, commit_bytes);
     TreelessCommitArtifacts {
         commit_msg,
         welcome_bytes,
@@ -328,20 +358,8 @@ fn commit_treeless_removal(
     let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, inviter_storage.mls_storage());
-    let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
-    let mut mls_group = MlsGroup::load(provider.storage(), &mls_gid)
-        .unwrap()
-        .expect("inviter OpenMLS group must exist");
-    let binding = inviter_storage
-        .account_device_signer(&inviter.self_id())
-        .unwrap()
-        .expect("inviter device signer binding");
-    let signer = SignatureKeyPair::read(
-        inviter_storage.mls_storage(),
-        &binding.mls_signature_public_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .unwrap();
+    let mut mls_group = load_group(inviter_storage, group_id);
+    let signer = device_signer(inviter, inviter_storage);
     let leaf_indices: Vec<_> = mls_group
         .members()
         .filter(|member| member.signature_key.as_slice() == removed_sig_key)
@@ -361,22 +379,7 @@ fn commit_treeless_removal(
     let commit_bytes = bundle.into_commit().tls_serialize_detached().unwrap();
     mls_group.merge_pending_commit(&provider).unwrap();
 
-    let route = inviter
-        .group_context(group_id)
-        .unwrap()
-        .transport_group_id()
-        .unwrap()
-        .to_vec();
-    TransportMessage {
-        id: sha256_id(&commit_bytes),
-        payload: commit_bytes,
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("mock".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: route,
-        },
-    }
+    commit_message(inviter, group_id, commit_bytes)
 }
 
 fn commit_self_update_export_tree(
@@ -387,20 +390,8 @@ fn commit_self_update_export_tree(
     let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
-    let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
-    let mut mls_group = MlsGroup::load(provider.storage(), &mls_gid)
-        .unwrap()
-        .expect("OpenMLS group must exist");
-    let binding = storage
-        .account_device_signer(&member.self_id())
-        .unwrap()
-        .expect("device signer binding");
-    let signer = SignatureKeyPair::read(
-        storage.mls_storage(),
-        &binding.mls_signature_public_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .unwrap();
+    let mut mls_group = load_group(storage, group_id);
+    let signer = device_signer(member, storage);
     let _bundle = mls_group
         .commit_builder()
         .force_self_update(true)
@@ -434,15 +425,13 @@ fn tamper_ratchet_tree(valid_tree_bytes: &[u8]) -> Vec<u8> {
 
 fn found_group_with(
     founder: &mut Engine<SqliteAccountStorage>,
-    initial_members: Vec<&mut Engine<SqliteAccountStorage>>,
+    initial_members: &mut [&mut Engine<SqliteAccountStorage>],
     name: &str,
 ) -> GroupId {
-    let mut member_kps = Vec::with_capacity(initial_members.len());
-    let mut members_ref = Vec::with_capacity(initial_members.len());
-    for member in initial_members {
-        member_kps.push(member.fresh_key_package().unwrap());
-        members_ref.push(member);
-    }
+    let member_kps = initial_members
+        .iter_mut()
+        .map(|member| member.fresh_key_package().unwrap())
+        .collect();
     let (group_id, created) = founder
         .create_group(CreateGroupRequest {
             name: name.into(),
@@ -457,9 +446,9 @@ fn found_group_with(
         SendResult::FoundingGroupCreated { welcomes } => welcomes,
         other => panic!("expected FoundingGroupCreated, got {other:?}"),
     };
-    assert_eq!(welcomes.len(), members_ref.len());
-    for (member, welcome) in members_ref.into_iter().zip(welcomes) {
-        let recipient_id = member.self_id().clone();
+    assert_eq!(welcomes.len(), initial_members.len());
+    for (member, welcome) in initial_members.iter_mut().zip(welcomes) {
+        let recipient_id = member.self_id();
         let msg = raw_welcome_message(
             delivery_id(b"founding", &welcome.payload.ciphertext, &recipient_id),
             welcome.payload.ciphertext,
@@ -497,12 +486,8 @@ fn invite_inline(
     };
     inviter.confirm_published(pending).unwrap();
     assert_eq!(welcomes.len(), 1);
-    let welcome_bytes = welcomes[0].payload.ciphertext.clone();
-    let msg = raw_welcome_message(
-        delivery_id(b"inline-invite", &welcome_bytes, recipient),
-        welcome_bytes.clone(),
-        recipient.clone(),
-    );
+    let welcome_bytes = welcomes.into_iter().next().unwrap().payload.ciphertext;
+    let msg = delivery(b"inline-invite", &welcome_bytes, recipient.clone());
     (msg, welcome_bytes)
 }
 
@@ -588,13 +573,13 @@ impl WelcomeSeals {
 fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outbound() {
     let (mut alice, alice_storage) = build_client(b"alice-supplied-join");
     let (mut carol, _) = build_client(b"carol-supplied-join");
-    let gid = found_group_with(&mut alice, vec![&mut carol], "supplied-tree-chat");
+    let gid = found_group_with(&mut alice, &mut [&mut carol], "supplied-tree-chat");
 
-    let alice_id = alice.self_id().clone();
+    let alice_id = alice.self_id();
 
     // Path 1: direct join via `join_welcome_with_ratchet_tree`.
     let (mut bob_direct, bob_direct_storage) = build_client(b"bob-direct-join");
-    let bob_direct_id = bob_direct.self_id().clone();
+    let bob_direct_id = bob_direct.self_id();
     let bob_direct_kp = bob_direct.fresh_key_package().unwrap();
     let add_direct = commit_treeless_add(
         &alice,
@@ -610,11 +595,7 @@ fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outbound()
     carol
         .converge_stored_openmls_messages_at(&gid, 1_000_000)
         .unwrap();
-    let direct_msg = raw_welcome_message(
-        delivery_id(b"direct", &add_direct.welcome_bytes, &bob_direct_id),
-        add_direct.welcome_bytes.clone(),
-        bob_direct_id.clone(),
-    );
+    let direct_msg = delivery(b"direct", &add_direct.welcome_bytes, bob_direct_id.clone());
     assert_eq!(
         bob_direct
             .join_welcome_with_ratchet_tree(
@@ -633,9 +614,9 @@ fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outbound()
     );
 
     // Same content via second delivery dedups cleanly as WelcomeAlreadyProcessed / Duplicate.
-    let direct_dup = raw_welcome_message(
-        delivery_id(b"direct-dup", &add_direct.welcome_bytes, &bob_direct_id),
-        add_direct.welcome_bytes.clone(),
+    let direct_dup = delivery(
+        b"direct-dup",
+        &add_direct.welcome_bytes,
         bob_direct_id.clone(),
     );
     assert!(matches!(
@@ -646,13 +627,9 @@ fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outbound()
         ),
         Err(EngineError::WelcomeAlreadyProcessed)
     ));
-    let direct_ingest_dup = raw_welcome_message(
-        delivery_id(
-            b"direct-ingest-dup",
-            &add_direct.welcome_bytes,
-            &bob_direct_id,
-        ),
-        add_direct.welcome_bytes.clone(),
+    let direct_ingest_dup = delivery(
+        b"direct-ingest-dup",
+        &add_direct.welcome_bytes,
         bob_direct_id.clone(),
     );
     assert_eq!(
@@ -692,7 +669,7 @@ fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outbound()
     // Bob's subsequent outbound invite still carries inline `ratchet_tree` (Dave joins with `None`).
     let (mut dave, _) = build_client(b"dave-inline-check");
     let dave_kp = dave.fresh_key_package().unwrap();
-    let dave_id = dave.self_id().clone();
+    let dave_id = dave.self_id();
     let (dave_welcome_msg, _) = invite_inline(&mut bob_direct, &gid, &dave_id, dave_kp);
     assert_eq!(
         dave.join_welcome_with_ratchet_tree(
@@ -706,17 +683,13 @@ fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outbound()
 
     // Path 2: `ingest_unsealed_with_ratchet_tree`.
     let (mut alice2, alice2_storage) = build_client(b"alice2-ingest");
-    let gid2 = found_group_with(&mut alice2, vec![], "ingest-path-chat");
+    let gid2 = found_group_with(&mut alice2, &mut [], "ingest-path-chat");
     let (mut bob_ingest, bob_ingest_storage) = build_client(b"bob-ingest-join");
-    let bob_ingest_id = bob_ingest.self_id().clone();
+    let bob_ingest_id = bob_ingest.self_id();
     let bob_ingest_kp = bob_ingest.fresh_key_package().unwrap();
     let add_ingest =
         commit_treeless_add(&alice2, &alice2_storage, &gid2, bob_ingest_kp.bytes(), None);
-    let ingest_msg = raw_welcome_message(
-        delivery_id(b"ingest", &add_ingest.welcome_bytes, &bob_ingest_id),
-        add_ingest.welcome_bytes.clone(),
-        bob_ingest_id.clone(),
-    );
+    let ingest_msg = delivery(b"ingest", &add_ingest.welcome_bytes, bob_ingest_id.clone());
     assert_eq!(
         bob_ingest
             .ingest_unsealed_with_ratchet_tree(
@@ -733,11 +706,7 @@ fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outbound()
             .unwrap()
     );
     // Replay of the same Welcome returns Duplicate.
-    let replay_msg = raw_welcome_message(
-        delivery_id(b"ingest-replay", &add_ingest.welcome_bytes, &bob_ingest_id),
-        add_ingest.welcome_bytes.clone(),
-        bob_ingest_id,
-    );
+    let replay_msg = delivery(b"ingest-replay", &add_ingest.welcome_bytes, bob_ingest_id);
     assert_eq!(
         bob_ingest
             .ingest_unsealed_with_ratchet_tree(
@@ -753,15 +722,11 @@ fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outbound()
 
     // Path 3: `ingest_unsealed_with_ratchet_tree_and_audit_context`.
     let (mut bob_audit, bob_audit_storage) = build_client(b"bob-audit-join");
-    let bob_audit_id = bob_audit.self_id().clone();
+    let bob_audit_id = bob_audit.self_id();
     let bob_audit_kp = bob_audit.fresh_key_package().unwrap();
     let add_audit =
         commit_treeless_add(&alice2, &alice2_storage, &gid2, bob_audit_kp.bytes(), None);
-    let audit_msg = raw_welcome_message(
-        delivery_id(b"audit", &add_audit.welcome_bytes, &bob_audit_id),
-        add_audit.welcome_bytes.clone(),
-        bob_audit_id,
-    );
+    let audit_msg = delivery(b"audit", &add_audit.welcome_bytes, bob_audit_id);
     let AuditedIngest::InboxSealed(pending) = bob_audit
         .begin_ingest_with_audit_context(&audit_msg, None)
         .unwrap()
@@ -788,31 +753,15 @@ fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outbound()
 #[test]
 fn r1_dual_tree_sources_refused_without_marking_content_or_consuming_key_package() {
     let (mut alice, alice_storage) = build_client(b"alice-dual-r1");
-    let gid = found_group_with(&mut alice, vec![], "dual-r1");
+    let gid = found_group_with(&mut alice, &mut [], "dual-r1");
     let (mut bob, bob_storage) = build_client(b"bob-dual-r1");
     let bob_kp = bob.fresh_key_package().unwrap();
-    let bob_id = bob.self_id().clone();
+    let bob_id = bob.self_id();
 
     // Ordinary inline Welcome (carries `ratchet_tree` extension).
     let (inline_msg_direct, inline_welcome_bytes) =
         invite_inline(&mut alice, &gid, &bob_id, bob_kp);
-    let alice_tree_bytes = {
-        let crypto = new_crypto();
-        let provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
-            &crypto,
-            alice_storage.mls_storage(),
-        );
-        let group = MlsGroup::load(
-            provider.storage(),
-            &openmls::group::GroupId::from_slice(gid.as_slice()),
-        )
-        .unwrap()
-        .unwrap();
-        group
-            .export_ratchet_tree()
-            .tls_serialize_detached()
-            .unwrap()
-    };
+    let alice_tree_bytes = stored_tree(&alice_storage, &gid);
 
     // 1) Direct join with dual tree sources must refuse (must NOT silently prefer inline).
     assert!(matches!(
@@ -832,11 +781,7 @@ fn r1_dual_tree_sources_refused_without_marking_content_or_consuming_key_package
     assert!(bob.live_group_ids().unwrap().is_empty());
 
     // 2) Ingest path with dual tree sources must also refuse cleanly without marking content.
-    let inline_msg_ingest = raw_welcome_message(
-        delivery_id(b"dual-ingest", &inline_welcome_bytes, &bob_id),
-        inline_welcome_bytes.clone(),
-        bob_id.clone(),
-    );
+    let inline_msg_ingest = delivery(b"dual-ingest", &inline_welcome_bytes, bob_id.clone());
     assert_eq!(
         bob.ingest_unsealed_with_ratchet_tree(
             inline_msg_ingest.clone(),
@@ -857,11 +802,7 @@ fn r1_dual_tree_sources_refused_without_marking_content_or_consuming_key_package
     assert!(bob.live_group_ids().unwrap().is_empty());
 
     // 3) Honest delivery of the exact same inline Welcome bytes with `None` joins cleanly.
-    let honest_msg = raw_welcome_message(
-        delivery_id(b"dual-honest", &inline_welcome_bytes, &bob_id),
-        inline_welcome_bytes.clone(),
-        bob_id,
-    );
+    let honest_msg = delivery(b"dual-honest", &inline_welcome_bytes, bob_id);
     assert_eq!(
         bob.join_welcome_with_ratchet_tree(honest_msg.clone(), raw_unseal(&honest_msg), None)
             .unwrap(),
@@ -877,19 +818,15 @@ fn r1_dual_tree_sources_refused_without_marking_content_or_consuming_key_package
 #[test]
 fn r1_missing_tree_sources_refused_without_marking_content_or_consuming_key_package() {
     let (mut alice, alice_storage) = build_client(b"alice-missing-r1");
-    let gid = found_group_with(&mut alice, vec![], "missing-r1");
+    let gid = found_group_with(&mut alice, &mut [], "missing-r1");
     let (mut bob, bob_storage) = build_client(b"bob-missing-r1");
-    let bob_id = bob.self_id().clone();
+    let bob_id = bob.self_id();
     let bob_kp = bob.fresh_key_package().unwrap();
 
     let add = commit_treeless_add(&alice, &alice_storage, &gid, bob_kp.bytes(), None);
 
     // 1) Direct join on tree-less Welcome with `None` must refuse.
-    let missing_direct = raw_welcome_message(
-        delivery_id(b"missing-direct", &add.welcome_bytes, &bob_id),
-        add.welcome_bytes.clone(),
-        bob_id.clone(),
-    );
+    let missing_direct = delivery(b"missing-direct", &add.welcome_bytes, bob_id.clone());
     assert!(matches!(
         bob.join_welcome_with_ratchet_tree(
             missing_direct.clone(),
@@ -907,11 +844,7 @@ fn r1_missing_tree_sources_refused_without_marking_content_or_consuming_key_pack
     assert!(bob.live_group_ids().unwrap().is_empty());
 
     // 2) Ingest path on tree-less Welcome with `None` must refuse.
-    let missing_ingest = raw_welcome_message(
-        delivery_id(b"missing-ingest", &add.welcome_bytes, &bob_id),
-        add.welcome_bytes.clone(),
-        bob_id.clone(),
-    );
+    let missing_ingest = delivery(b"missing-ingest", &add.welcome_bytes, bob_id.clone());
     assert_eq!(
         bob.ingest_unsealed_with_ratchet_tree(
             missing_ingest.clone(),
@@ -932,11 +865,7 @@ fn r1_missing_tree_sources_refused_without_marking_content_or_consuming_key_pack
     assert!(bob.live_group_ids().unwrap().is_empty());
 
     // 3) Honest delivery of the exact same Welcome bytes with the valid tree joins cleanly.
-    let honest = raw_welcome_message(
-        delivery_id(b"missing-honest", &add.welcome_bytes, &bob_id),
-        add.welcome_bytes.clone(),
-        bob_id,
-    );
+    let honest = delivery(b"missing-honest", &add.welcome_bytes, bob_id);
     assert_eq!(
         bob.ingest_unsealed_with_ratchet_tree(
             honest.clone(),
@@ -952,32 +881,16 @@ fn r1_missing_tree_sources_refused_without_marking_content_or_consuming_key_pack
 #[test]
 fn r3_malformed_and_mismatched_supplied_trees_refused_and_honest_redelivery_joins() {
     let (mut alice, alice_storage) = build_client(b"alice-r3");
-    let gid = found_group_with(&mut alice, vec![], "r3-target");
-    let other_gid = found_group_with(&mut alice, vec![], "r3-unrelated");
+    let gid = found_group_with(&mut alice, &mut [], "r3-target");
+    let other_gid = found_group_with(&mut alice, &mut [], "r3-unrelated");
 
     let (mut bob, bob_storage) = build_client(b"bob-r3");
-    let bob_id = bob.self_id().clone();
+    let bob_id = bob.self_id();
     let bob_kp = bob.fresh_key_package().unwrap();
 
     let add = commit_treeless_add(&alice, &alice_storage, &gid, bob_kp.bytes(), None);
     let wrong_epoch_tree = commit_self_update_export_tree(&alice, &alice_storage, &gid);
-    let unrelated_group_tree = {
-        let crypto = new_crypto();
-        let provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
-            &crypto,
-            alice_storage.mls_storage(),
-        );
-        let group = MlsGroup::load(
-            provider.storage(),
-            &openmls::group::GroupId::from_slice(other_gid.as_slice()),
-        )
-        .unwrap()
-        .unwrap();
-        group
-            .export_ratchet_tree()
-            .tls_serialize_detached()
-            .unwrap()
-    };
+    let unrelated_group_tree = stored_tree(&alice_storage, &other_gid);
     let truncated_tree = add.ratchet_tree_bytes[..add.ratchet_tree_bytes.len() - 1].to_vec();
     let mut trailing_byte_tree = add.ratchet_tree_bytes.clone();
     trailing_byte_tree.push(0x00);
@@ -995,11 +908,7 @@ fn r3_malformed_and_mismatched_supplied_trees_refused_and_honest_redelivery_join
     ];
 
     for (label, bad_tree) in &bad_trees {
-        let bad_msg = raw_welcome_message(
-            delivery_id(label, &add.welcome_bytes, &bob_id),
-            add.welcome_bytes.clone(),
-            bob_id.clone(),
-        );
+        let bad_msg = delivery(label, &add.welcome_bytes, bob_id.clone());
         let outcome = bob.join_welcome_with_ratchet_tree(
             bad_msg.clone(),
             raw_unseal(&bad_msg),
@@ -1019,11 +928,7 @@ fn r3_malformed_and_mismatched_supplied_trees_refused_and_honest_redelivery_join
     }
 
     // Also exercise an ingest-path refusal with the tampered tree under a distinct delivery id.
-    let tampered_ingest = raw_welcome_message(
-        delivery_id(b"tampered-ingest", &add.welcome_bytes, &bob_id),
-        add.welcome_bytes.clone(),
-        bob_id.clone(),
-    );
+    let tampered_ingest = delivery(b"tampered-ingest", &add.welcome_bytes, bob_id.clone());
     assert_eq!(
         bob.ingest_unsealed_with_ratchet_tree(
             tampered_ingest.clone(),
@@ -1043,11 +948,7 @@ fn r3_malformed_and_mismatched_supplied_trees_refused_and_honest_redelivery_join
     );
 
     // Honest redelivery with the exact matching tree joins cleanly.
-    let honest = raw_welcome_message(
-        delivery_id(b"r3-honest", &add.welcome_bytes, &bob_id),
-        add.welcome_bytes.clone(),
-        bob_id,
-    );
+    let honest = delivery(b"r3-honest", &add.welcome_bytes, bob_id);
     assert_eq!(
         bob.join_welcome_with_ratchet_tree(
             honest.clone(),
@@ -1072,7 +973,7 @@ fn r4_supplied_tree_reset_date_and_sender_refusals_isolate_delivery_only() {
     let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut bob = build_client_with_clock(b"bob-r4-reset", bob_storage.clone(), bob_clock.clone());
 
-    let gid = found_group_with(&mut alice, vec![&mut bob, &mut carol], "reset-group");
+    let gid = found_group_with(&mut alice, &mut [&mut bob, &mut carol], "reset-group");
     let bob_sig_key = device_signature_key(&bob, &bob_storage);
     assert!(bob.forget_group_local(&gid).unwrap());
     assert!(bob.live_group_ids().unwrap().is_empty());
@@ -1083,15 +984,11 @@ fn r4_supplied_tree_reset_date_and_sender_refusals_isolate_delivery_only() {
     let bob_kp2 = bob.fresh_key_package().unwrap();
     let kp_count = bob_storage.stored_key_package_bundles().unwrap().len();
     let readd = commit_treeless_add(&alice, &alice_storage, &gid, bob_kp2.bytes(), None);
-    let bob_id = bob.self_id().clone();
+    let bob_id = bob.self_id();
     let mut seals = WelcomeSeals::default();
 
     // 1) Missing authenticated timestamp.
-    let no_time_msg = raw_welcome_message(
-        delivery_id(b"no-time", &readd.welcome_bytes, &bob_id),
-        readd.welcome_bytes.clone(),
-        bob_id.clone(),
-    );
+    let no_time_msg = delivery(b"no-time", &readd.welcome_bytes, bob_id.clone());
     assert!(matches!(
         bob.join_welcome_with_ratchet_tree(
             no_time_msg.clone(),
@@ -1113,7 +1010,7 @@ fn r4_supplied_tree_reset_date_and_sender_refusals_isolate_delivery_only() {
             tag,
             &readd.welcome_bytes,
             &bob_id,
-            alice.self_id().clone(),
+            alice.self_id(),
             Timestamp(ts),
         );
         assert!(matches!(
@@ -1137,7 +1034,7 @@ fn r4_supplied_tree_reset_date_and_sender_refusals_isolate_delivery_only() {
         b"wrong-sender",
         &readd.welcome_bytes,
         &bob_id,
-        carol.self_id().clone(),
+        carol.self_id(),
         Timestamp(1_001),
     );
     assert!(matches!(
@@ -1162,7 +1059,7 @@ fn r4_supplied_tree_reset_date_and_sender_refusals_isolate_delivery_only() {
         b"honest-after-reset",
         &readd.welcome_bytes,
         &bob_id,
-        alice.self_id().clone(),
+        alice.self_id(),
         Timestamp(1_001),
     );
     assert_eq!(
@@ -1196,7 +1093,7 @@ fn r4_non_last_resort_private_key_package_survives_every_supplied_tree_refusal()
     // so `gid_treeless` carries a local reset cutoff at `1_000`.
     let gid_treeless = found_group_with(
         &mut bob_primary,
-        vec![&mut bob_secondary],
+        &mut [&mut bob_secondary],
         "sibling-treeless",
     );
     let bob_sec_sig_key = device_signature_key(&bob_secondary, &bob_sec_storage);
@@ -1208,7 +1105,7 @@ fn r4_non_last_resort_private_key_package_survives_every_supplied_tree_refusal()
         &bob_sec_sig_key,
     );
 
-    let gid_inline = found_group_with(&mut bob_primary, vec![], "sibling-inline");
+    let gid_inline = found_group_with(&mut bob_primary, &mut [], "sibling-inline");
 
     // Issue one single-use non-last-resort private KeyPackage on `bob_secondary`.
     assert_eq!(
@@ -1240,7 +1137,7 @@ fn r4_non_last_resort_private_key_package_survives_every_supplied_tree_refusal()
         &private_kp_record.key_package,
         None,
     );
-    let bob_sec_id = bob_secondary.self_id().clone();
+    let bob_sec_id = bob_secondary.self_id();
     let (_, inline_welcome_bytes) = invite_inline(
         &mut bob_primary,
         &gid_inline,
@@ -1385,9 +1282,9 @@ fn supplied_tree_rejoin_offer_confirm_and_trusted_removal_retry() {
     // with missing/wrong/valid tree via `confirm_group_rejoin_with_ratchet_tree`.
     let (mut alice, alice_storage) = build_client(b"alice-rejoin-consent");
     let (mut bob, bob_storage) = build_client(b"bob-rejoin-consent");
-    let gid = found_group_with(&mut alice, vec![&mut bob], "rejoin-consent");
+    let gid = found_group_with(&mut alice, &mut [&mut bob], "rejoin-consent");
     let initial_epoch = bob.group_record(&gid).unwrap().epoch;
-    let bob_id = bob.self_id().clone();
+    let bob_id = bob.self_id();
     let bob_sig_key = device_signature_key(&bob, &bob_storage);
 
     // Remove Bob without delivering the Remove commit so Bob stays active,
@@ -1398,11 +1295,7 @@ fn supplied_tree_rejoin_offer_confirm_and_trusted_removal_retry() {
     let wrong_tree = commit_self_update_export_tree(&alice, &alice_storage, &gid);
 
     // Invalid/missing tree must refuse without creating a rejoin offer.
-    let bad_offer = raw_welcome_message(
-        delivery_id(b"offer-wrong-tree", &readd.welcome_bytes, &bob_id),
-        readd.welcome_bytes.clone(),
-        bob_id.clone(),
-    );
+    let bad_offer = delivery(b"offer-wrong-tree", &readd.welcome_bytes, bob_id.clone());
     assert_eq!(
         bob.ingest_unsealed_with_ratchet_tree(
             bad_offer.clone(),
@@ -1416,11 +1309,7 @@ fn supplied_tree_rejoin_offer_confirm_and_trusted_removal_retry() {
     );
     assert!(!bob.has_rejoin_offers().unwrap());
 
-    let missing_offer = raw_welcome_message(
-        delivery_id(b"offer-missing-tree", &readd.welcome_bytes, &bob_id),
-        readd.welcome_bytes.clone(),
-        bob_id.clone(),
-    );
+    let missing_offer = delivery(b"offer-missing-tree", &readd.welcome_bytes, bob_id.clone());
     assert_eq!(
         bob.ingest_unsealed_with_ratchet_tree(
             missing_offer.clone(),
@@ -1435,11 +1324,7 @@ fn supplied_tree_rejoin_offer_confirm_and_trusted_removal_retry() {
     assert!(!bob.has_rejoin_offers().unwrap());
 
     // Valid supplied tree on active copy stores the rejoin offer and requests confirmation.
-    let valid_offer = raw_welcome_message(
-        delivery_id(b"offer-valid", &readd.welcome_bytes, &bob_id),
-        readd.welcome_bytes.clone(),
-        bob_id.clone(),
-    );
+    let valid_offer = delivery(b"offer-valid", &readd.welcome_bytes, bob_id.clone());
     assert_eq!(
         bob.ingest_unsealed_with_ratchet_tree(
             valid_offer.clone(),
@@ -1499,8 +1384,8 @@ fn supplied_tree_rejoin_offer_confirm_and_trusted_removal_retry() {
     // Part 2: `PreparedRejoin::apply_with_ratchet_tree` after trusted removal.
     let (mut alice2, alice2_storage) = build_client(b"alice2-retry");
     let (mut eve, eve_storage) = build_client(b"eve-retry");
-    let gid2 = found_group_with(&mut alice2, vec![&mut eve], "retry-group");
-    let eve_id = eve.self_id().clone();
+    let gid2 = found_group_with(&mut alice2, &mut [&mut eve], "retry-group");
+    let eve_id = eve.self_id();
     let eve_sig_key = device_signature_key(&eve, &eve_storage);
 
     let remove_eve = commit_treeless_removal(&alice2, &alice2_storage, &gid2, &eve_sig_key);
@@ -1509,11 +1394,7 @@ fn supplied_tree_rejoin_offer_confirm_and_trusted_removal_retry() {
         commit_treeless_add(&alice2, &alice2_storage, &gid2, eve_readd_kp.bytes(), None);
 
     // Replacement Welcome arrives before removal -> held as rejoin offer.
-    let offer_msg = raw_welcome_message(
-        delivery_id(b"eve-offer", &eve_readd.welcome_bytes, &eve_id),
-        eve_readd.welcome_bytes.clone(),
-        eve_id.clone(),
-    );
+    let offer_msg = delivery(b"eve-offer", &eve_readd.welcome_bytes, eve_id.clone());
     assert_eq!(
         eve.ingest_unsealed_with_ratchet_tree(
             offer_msg.clone(),
