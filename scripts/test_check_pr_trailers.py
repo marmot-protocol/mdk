@@ -759,15 +759,36 @@ class PrTrailerTests(unittest.TestCase):
         )
         self.assertEqual(r5_denied.returncode, 3)
 
-        # Round 4 with --arbiter-approved succeeds.
+        # Round 1 includes blast-radius proportionality but no re-review scope lock;
+        # Round 2+ enforces the re-review scope lock.
+        r1_ok = subprocess.run(
+            ["bash", str(prepare), "claude", "--round", "1", "--base", "origin/master"],
+            cwd=repo, capture_output=True, text=True,
+        )
+        self.assertEqual(r1_ok.returncode, 0, r1_ok.stderr)
+        r1_kv = dict(line.split("=", 1) for line in r1_ok.stdout.strip().splitlines())
+        try:
+            r1_prompt = (Path(r1_kv["REVIEW_DIR"]) / "claude-input" / "prompt.md").read_text(encoding="utf-8")
+            self.assertIn("Match scrutiny to blast radius", r1_prompt)
+            self.assertNotIn("re-review scope lock", r1_prompt)
+        finally:
+            subprocess.run(["bash", str(cleanup), r1_kv["REVIEW_DIR"]], cwd=repo, check=True)
+            Path(r1_kv["OUT_DIR"]).rmdir()
+
+        # Round 4 with --arbiter-approved succeeds and includes the re-review scope lock.
         r4_ok = subprocess.run(
             ["bash", str(prepare), "claude", "--round", "4", "--arbiter-approved", "--notes", str(ext_notes), "--base", "origin/master"],
             cwd=repo, capture_output=True, text=True,
         )
         self.assertEqual(r4_ok.returncode, 0, r4_ok.stderr)
         kv = dict(line.split("=", 1) for line in r4_ok.stdout.strip().splitlines())
-        subprocess.run(["bash", str(cleanup), kv["REVIEW_DIR"]], cwd=repo, check=True)
-        Path(kv["OUT_DIR"]).rmdir()
+        try:
+            r4_prompt = (Path(kv["REVIEW_DIR"]) / "claude-input" / "prompt.md").read_text(encoding="utf-8")
+            self.assertIn("Round 4 re-review scope lock", r4_prompt)
+            self.assertIn("Do NOT open new should-fix findings", r4_prompt)
+        finally:
+            subprocess.run(["bash", str(cleanup), kv["REVIEW_DIR"]], cwd=repo, check=True)
+            Path(kv["OUT_DIR"]).rmdir()
 
         # --arbiter prepares an arbiter prompt and check-seat validates all 4 ARBITER_VERDICT values.
         arb = subprocess.run(

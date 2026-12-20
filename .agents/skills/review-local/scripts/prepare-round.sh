@@ -223,11 +223,14 @@ $input/simplicity-guidelines.md. Do not edit files, build or run the reviewed
 code, commit, push, or post anything.
 
 Decide which single action is right for this branch:
-- ARBITER_VERDICT: override-merge — remaining objections are non-blocking nits
-  or false positives and this head is safe to ship without weakening any
-  AGENTS.md invariant.
-- ARBITER_VERDICT: one-more-round — a narrow, well-defined tail remains; give
-  exact surgical instructions for one final round (capped at round 4).
+- ARBITER_VERDICT: override-merge — remaining objections are non-blocking nits,
+  speculative edge cases, a growing tail of low-probability findings on round 3+
+  while another seat already recommends merge, or false positives, and this head
+  is safe to ship without weakening any AGENTS.md invariant. Prefer this when
+  the change meets its goal and is good enough to merge.
+- ARBITER_VERDICT: one-more-round — a concrete defect or broken contract remains
+  that is narrow and well-defined; give exact surgical instructions for one
+  final round (capped at round 4).
 - ARBITER_VERDICT: redesign — the approach has a structural flaw; state the
   root cause and the architectural direction to take instead.
 - ARBITER_VERDICT: escalate-human — a genuine product, spec, or invariant
@@ -258,29 +261,51 @@ verdict. Read $input/karpathy-guidelines.md and $input/simplicity-guidelines.md
 when judging the design. Do not edit files, build or run the reviewed code,
 commit, push, or post anything.
 
-Skip pure style preferences. Lead with the verdict and put required findings
-before minor ones, most severe first. Give each finding a severity, file:line,
-a concrete failure or cost, and a suggested fix. If the approach is wrong,
-lead with why and skip nits on code that should go. Severities:
+Skip pure style preferences and do not manufacture findings to justify your
+review. Match scrutiny to blast radius: crypto, protocol state, persistence and
+migrations, concurrency, FFI/ABI, and security or privacy boundaries warrant
+strict rigor; internal tooling, scripts, and docs should not be blocked over
+speculative or low-probability edge cases whose effect is cosmetic, recoverable,
+or already surfaced by a warning (report those as minor with VERDICT: merge).
+
+Lead with the verdict and put required findings before minor ones, most severe
+first. Give each finding a severity, file:line, a concrete failure or cost, and
+a suggested fix. If the approach is wrong, lead with why and skip nits on code
+that should go. Severities:
 
 - blocker: the change should not land as built. It is wrong, unsafe, breaks
   a documented invariant, or should not exist. If missing evidence prevents
   a decision on a material risk, name the gap as a blocker without claiming
   a defect.
-- should-fix: a real defect that normal use or a normal caller will hit, or
+- should-fix: a concrete defect that normal use or a normal caller will hit, or
   a rare one whose damage is severe or cannot be undone: data loss or
-  corruption, a security or privacy hole, state that cannot recover.
+  corruption, a security or privacy hole, state that cannot recover. Do not use
+  should-fix for speculative edge cases or incremental polish on non-critical
+  tooling.
 - minor: everything else worth saying, such as a small cleanup, a weak test
-  name, or a rare edge case whose effect is recoverable (a retry, a reload or
-  a restart fixes it).
+  name, defensive polish, or a low-probability edge case whose effect is
+  recoverable (a retry, a reload, a restart, or an existing warning covers it).
 
 The verdict follows from severity. Say VERDICT: merge when no blocker or
 should-fix remains, even if you list minor findings; minor findings never
 block a merge. Say VERDICT: changes-needed only for a blocker or a
-should-fix.
+should-fix. When the change meets its goal and is good enough to ship safely,
+approve it rather than hunting for another round.
 EOF
+      if [[ "$round" -ge 2 ]]; then
+        cat <<EOF
+
+Round $round re-review scope lock: verify that prior findings were addressed
+and check for defects or regressions introduced by the new fix commits. Flag
+only genuine blockers (security/privacy hole, data loss/corruption, broken
+documented invariant, or crash in normal use) on code unchanged from earlier
+rounds. Do NOT open new should-fix findings on previously untouched edge cases;
+record those as minor if worth noting and return VERDICT: merge when no blocker
+or unaddressed should-fix remains.
+EOF
+      fi
       if [[ -n "$notes_file" ]]; then
-        printf '\nLater round: use the previous head and findings in %s to recheck the change.\n' \
+        printf '\nUse the previous head and findings in %s to recheck the change.\n' \
           "$input/notes.md"
       fi
       printf '\nEnd with exactly one line: VERDICT: merge or VERDICT: changes-needed\n'

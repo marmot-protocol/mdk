@@ -117,7 +117,12 @@ converge](#when-review-does-not-converge)).
 
 Both seats follow [the code review checklist](review-checks.md), including
 MDK's release and formal-model checks. Reviewers read the committed code as
-text. The author owns test execution.
+text. The author owns test execution. `prepare-round.sh` calibrates review
+scrutiny to blast radius (strict on crypto, protocol state, persistence, FFI,
+and security/privacy; pragmatic on internal tooling and docs) and enforces a
+**round 2+ re-review scope lock** so later rounds verify prior findings and new
+regressions instead of fishing for brand-new `should-fix` edge cases on
+untouched earlier-round code.
 
 Each finding gives a severity (blocker, should-fix, or minor), `file:line`,
 a concrete failure or cost, and a fix. The last line is `VERDICT: merge`
@@ -248,7 +253,10 @@ restrictions; `check-seat.sh` verifies zero checkout writes and requires one of
 four exact final verdict lines (keep `<out-dir>/<seat>.md` as audit evidence):
 
 - `ARBITER_VERDICT: override-merge` — the remaining findings are non-blocking
-  nits or false positives and the committed head is safe to ship. Record
+  nits, speculative edge cases, a growing tail of low-probability findings on
+  round 3+ while another seat already recommends merge, or false positives, and
+  the committed head is safe to ship without weakening any `AGENTS.md`
+  invariant. Record
   `Local-Review: <seat-a> + <seat-b> + arbiter(<arbiter-seat>) override-merge @ <reviewed-short-sha>`
   (or `arbiter(<arbiter-a> + <arbiter-b>)` when two Arbiter seats agreed) and
   proceed to open/merge.
