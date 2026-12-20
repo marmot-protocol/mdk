@@ -360,7 +360,9 @@ impl Account {
 
     /// A second connection to the database, only to inject write faults.
     fn fault_connection(&self) -> rusqlite::Connection {
-        let connection = rusqlite::Connection::open(self._dir.path().join(ACCOUNT_DB)).unwrap();
+        let path = self._dir.path().join(ACCOUNT_DB);
+        storage_sqlite::expect_uncounted_writes_for_test(&path);
+        let connection = rusqlite::Connection::open(path).unwrap();
         storage_sqlite::open_hardened_sqlcipher(
             &connection,
             &account_key(),

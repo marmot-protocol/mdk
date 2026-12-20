@@ -1745,6 +1745,7 @@ mod tests {
         storage
             .trace_queries_for_test(TraceEventCodes::empty(), None)
             .unwrap();
+        storage_sqlite::expect_uncounted_writes_for_test(&db_path);
         let fault_conn = rusqlite::Connection::open(&db_path).unwrap();
         storage_sqlite::open_hardened_sqlcipher(
             &fault_conn,
