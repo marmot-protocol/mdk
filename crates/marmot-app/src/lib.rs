@@ -813,6 +813,8 @@ impl TimelineReadPolicy {
     }
 }
 
+type AcknowledgedRelayListHeads = Arc<Mutex<HashMap<(String, u64), (u64, String)>>>;
+
 #[derive(Clone)]
 pub(crate) struct MarmotAppInner {
     pub(crate) block_list_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
@@ -821,6 +823,11 @@ pub(crate) struct MarmotAppInner {
     /// validation through relay acknowledgement and local directory cache
     /// persistence.
     pub(crate) relay_list_edit_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Latest relay-acknowledged `(created_at, event_id)` per `(account_id_hex,
+    /// list_kind)` tracked independently of local directory persistence so a
+    /// stale repair never overwrites an acknowledged manual list edit even if
+    /// `remember_directory_relay_lists` fails.
+    pub(crate) acknowledged_relay_list_heads: AcknowledgedRelayListHeads,
     timeline_read_policies: Arc<Mutex<HashMap<String, Arc<TimelineReadPolicy>>>>,
     pub(crate) moderation_reports: Arc<moderation_reports::ModerationReportState>,
     pub(crate) block_list_updates: Arc<tokio::sync::watch::Sender<HashMap<Vec<u8>, u64>>>,
@@ -2416,6 +2423,7 @@ impl MarmotApp {
                 config,
                 block_list_locks: Arc::default(),
                 relay_list_edit_locks: Arc::default(),
+                acknowledged_relay_list_heads: Arc::default(),
                 timeline_read_policies: Arc::default(),
                 moderation_reports: Arc::default(),
                 block_list_updates: Arc::new(tokio::sync::watch::channel(HashMap::new()).0),
@@ -3753,6 +3761,62 @@ impl MarmotApp {
         lock.lock_owned().await
     }
 
+    pub(crate) fn record_acknowledged_relay_list_head(&self, event: &NostrTransportEvent) {
+        if event.kind != KIND_MARMOT_INBOX_RELAY_LIST && event.kind != KIND_NIP65_RELAY_LIST {
+            return;
+        }
+        let mut heads = self
+            .inner
+            .acknowledged_relay_list_heads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (event.pubkey.to_ascii_lowercase(), event.kind);
+        let replace = match heads.get(&key) {
+            None => true,
+            Some((existing_ts, existing_id)) => {
+                event.created_at > *existing_ts
+                    || (event.created_at == *existing_ts && event.id < *existing_id)
+            }
+        };
+        if replace {
+            heads.insert(key, (event.created_at, event.id.clone()));
+        }
+    }
+
+    pub(crate) fn proposal_superseded_by_acknowledged_head(
+        &self,
+        account_id_hex: &str,
+        proposal: &RelayRepairProposal,
+    ) -> bool {
+        let heads = self
+            .inner
+            .acknowledged_relay_list_heads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let account_key = account_id_hex.to_ascii_lowercase();
+        let superseded = |kind: u64, base_ts: Option<u64>, base_id: Option<&str>| -> bool {
+            let Some((ack_ts, ack_id)) = heads.get(&(account_key.clone(), kind)) else {
+                return false;
+            };
+            let base_ts = base_ts.unwrap_or(0);
+            *ack_ts > base_ts || (*ack_ts == base_ts && base_id != Some(ack_id.as_str()))
+        };
+        let check_inbox = proposal.scope != RelayRepairScope::Nip65Only;
+        let check_nip65 = proposal.scope != RelayRepairScope::InboxOnly;
+        (check_inbox
+            && superseded(
+                KIND_MARMOT_INBOX_RELAY_LIST,
+                proposal.base_inbox_created_at,
+                proposal.base_inbox_event_id.as_deref(),
+            ))
+            || (check_nip65
+                && superseded(
+                    KIND_NIP65_RELAY_LIST,
+                    proposal.base_nip65_created_at,
+                    proposal.base_nip65_event_id.as_deref(),
+                ))
+    }
+
     pub async fn set_account_nip65_relays_with_indexers(
         &self,
         label: &str,
@@ -4037,6 +4101,7 @@ impl MarmotApp {
         for (index, (outcome, request)) in outcomes.into_iter().zip(requests).enumerate() {
             match outcome {
                 Ok(outcome) if !outcome.accepted.is_empty() => {
+                    self.record_acknowledged_relay_list_head(&request.event);
                     completion.add(&request.event, &request.endpoints, &outcome);
                 }
                 Ok(_) => {

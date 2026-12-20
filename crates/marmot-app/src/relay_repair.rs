@@ -2168,6 +2168,9 @@ impl MarmotApp {
             .await;
 
         // 1. Revalidate locally before looking up the signer or signing anything.
+        if self.proposal_superseded_by_acknowledged_head(&account.account_id_hex, &proposal) {
+            return Err(AppError::StaleRelayRepairProposal);
+        }
         let planned = self.plan_account_relay_repair(label, proposal.scope, checks)?;
         if planned.proposal.mode != RelayRepairMode::Applicable || planned.proposal != proposal {
             return Err(AppError::StaleRelayRepairProposal);
@@ -2256,6 +2259,9 @@ impl MarmotApp {
         //     NIP-46/Amber can wait tens of seconds) so a concurrent relay-list
         //     edit or persisted-health shift during signing aborts before
         //     publishing.
+        if self.proposal_superseded_by_acknowledged_head(&account.account_id_hex, &proposal) {
+            return Err(AppError::StaleRelayRepairProposal);
+        }
         let post_sign_plan = self.plan_account_relay_repair(label, proposal.scope, checks)?;
         if post_sign_plan.proposal.mode != RelayRepairMode::Applicable
             || post_sign_plan.proposal != proposal
@@ -2304,6 +2310,7 @@ impl MarmotApp {
         for ((kind, request), outcome) in publish_kinds.into_iter().zip(requests).zip(outcomes) {
             match outcome {
                 Ok(publish_outcome) if !publish_outcome.accepted.is_empty() => {
+                    self.record_acknowledged_relay_list_head(&request.event);
                     completion.add(&request.event, &request.endpoints, &publish_outcome);
                     if let Err(error) =
                         self.adopt_relay_list_replication_event(label, &request.event)
