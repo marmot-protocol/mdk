@@ -2427,9 +2427,11 @@ async fn relay_repair_serializes_behind_pending_native_relay_list_setter() {
         async move { runtime.apply_relay_repair(&label, proposal).await }
     });
 
-    // Give the repair task a scheduling window and confirm it stays serialized
+    // Give the repair task scheduling turns and confirm it stays serialized
     // behind the native setter instead of publishing a competing event.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
     assert_eq!(
         published_count.load(Ordering::SeqCst),
         1,

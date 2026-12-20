@@ -3035,8 +3035,10 @@ async fn daemon_relays_repair_preview_does_not_reconcile_stopped_worker_or_dial_
         "preview must emit a non-empty proposal_id"
     );
 
-    // Give any accidental background worker dial a short window to land.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Give any accidental background task scheduling turns before asserting.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
     assert_eq!(
         dial_count.load(Ordering::SeqCst),
         0,
