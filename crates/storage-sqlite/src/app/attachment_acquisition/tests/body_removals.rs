@@ -18,6 +18,22 @@ fn no_removals_since(app: &SqliteAppStorage, cursor: &str) -> bool {
         .is_empty()
 }
 
+fn insert_ready_file(conn: &rusqlite::Connection, file: &[u8; 16]) {
+    conn.execute(
+        "INSERT INTO media_files(id,file_key,state,category,byte_len,plaintext_digest,created_at,last_used_at)
+         VALUES(?1,zeroblob(32),1,1,?2,?3,12,12)",
+        params![file.as_slice(), BODY.len() as i64, digest().as_slice()],
+    ).unwrap();
+}
+
+fn attach_file(conn: &rusqlite::Connection, asset: &AttachmentAssetRef, file: &[u8; 16]) {
+    conn.execute(
+        "INSERT INTO media_file_refs(token,file_id) VALUES(?1,?2)",
+        params![asset.token, file.as_slice()],
+    )
+    .unwrap();
+}
+
 fn baseline(app: &SqliteAppStorage) -> String {
     let page = app.attachment_removals(None, 1).unwrap();
     assert!(page.reset_required);
@@ -174,13 +190,8 @@ fn removal_migration_and_loss() {
             let file = [7u8; 16];
             {
                 let conn = store.lock().unwrap();
-                conn.execute("INSERT INTO media_files(id,file_key,state,category,byte_len,plaintext_digest,created_at,last_used_at)
-                    VALUES(?1,zeroblob(32),1,1,?2,?3,12,12)", params![file.as_slice(), BODY.len() as i64, digest().as_slice()]).unwrap();
-                conn.execute(
-                    "INSERT INTO media_file_refs(token,file_id) VALUES(?1,?2)",
-                    params![asset.token, file.as_slice()],
-                )
-                .unwrap();
+                insert_ready_file(&conn, &file);
+                attach_file(&conn, &asset, &file);
             }
             assert!(app.drop_migrated_legacy_body(&body).unwrap());
             assert!(no_removals_since(&app, &cursor), "migration is not loss");
@@ -213,23 +224,13 @@ fn shared_file_loss_pages() {
 
     let (store, app) = memory();
     let file = [7u8; 16];
-    execute(
-        &store,
-        "INSERT INTO media_files(
-            id, file_key, state, category, byte_len, plaintext_digest, created_at, last_used_at
-         ) VALUES(?1, zeroblob(32), 1, 1, ?2, ?3, 12, 12)",
-        params![file.as_slice(), BODY.len() as i64, digest().as_slice()],
-    );
+    insert_ready_file(&store.lock().unwrap(), &file);
     for message in ["one", "two"] {
         seed(&store, message);
         let asset = request(&app, message);
         publish(&app, &asset);
         let body = app.legacy_attachment_bodies(1).unwrap().remove(0);
-        execute(
-            &store,
-            "INSERT INTO media_file_refs(token,file_id) VALUES(?1,?2)",
-            params![asset.token, file.as_slice()],
-        );
+        attach_file(&store.lock().unwrap(), &asset, &file);
         assert!(app.drop_migrated_legacy_body(&body).unwrap());
     }
     let cursor = baseline(&app);
@@ -404,13 +405,8 @@ fn removal_cursor_reopen_reset() {
         publish(&app, &asset);
         if reverse {
             let conn = store.lock().unwrap();
-            conn.execute("INSERT INTO media_files(id,file_key,state,category,byte_len,plaintext_digest,created_at,last_used_at)
-                VALUES(zeroblob(16),zeroblob(32),1,1,?1,?2,12,12)", params![BODY.len() as i64, digest().as_slice()]).unwrap();
-            conn.execute(
-                "INSERT INTO media_file_refs(token,file_id) VALUES(?1,zeroblob(16))",
-                [&asset.token],
-            )
-            .unwrap();
+            insert_ready_file(&conn, &[0; 16]);
+            attach_file(&conn, &asset, &[0; 16]);
             conn.execute(
                 "DELETE FROM retained_attachment_bytes WHERE token=?1",
                 [&asset.token],

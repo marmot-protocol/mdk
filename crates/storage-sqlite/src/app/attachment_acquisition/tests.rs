@@ -73,10 +73,7 @@ fn comment_attachment_is_live() {
         if rebuild {
             app.rebuild_message_timeline_for_group(GROUP).unwrap();
         }
-        let slot = app
-            .attachment_control_entry(GROUP, "comment", "source-comment", 0, 12)
-            .unwrap()
-            .unwrap();
+        let slot = control_entry(&app, "comment", "source-comment", 12);
         assert_eq!(slot.slot, serde_json::json!(comment.tags[0]));
         assert_eq!(slot.source_epoch, Some(3));
         assert!(matches!(
@@ -94,6 +91,17 @@ fn comment_attachment_is_live() {
             .unwrap()
             .is_none()
     );
+}
+
+fn control_entry(
+    app: &SqliteAppStorage,
+    message: &str,
+    source: &str,
+    now: u64,
+) -> crate::AttachmentHistoryEntry {
+    app.attachment_control_entry(GROUP, message, source, 0, now)
+        .unwrap()
+        .unwrap()
 }
 
 fn request(store: &SqliteAppStorage, message: &str) -> AttachmentAssetRef {
@@ -115,6 +123,14 @@ fn requested(message: &str) -> (SqliteAccountStorage, SqliteAppStorage, Attachme
     let (store, app) = memory();
     seed(&store, message);
     let asset = request(&app, message);
+    (store, app, asset)
+}
+
+fn park_with_prefix(message: &str) -> (SqliteAccountStorage, SqliteAppStorage, AttachmentAssetRef) {
+    let (store, app, asset) = requested(message);
+    let job = claim(&app, &asset, 12, 100);
+    checkpoint(&app, &job, &partial_identity(10), 0, b"abc", 12).unwrap();
+    park(&app, &job, 8192, 12);
     (store, app, asset)
 }
 
@@ -2075,10 +2091,7 @@ fn automatic_history_replacement_is_independent_but_slot_removal_stays_suppresse
         &store,
         "UPDATE message_timeline SET source_message_id_hex='replacement',source_epoch=4 WHERE message_id_hex='one'",
     );
-    let entry = app
-        .attachment_control_entry(GROUP, "one", "replacement", 0, 12)
-        .unwrap()
-        .unwrap();
+    let entry = control_entry(&app, "one", "replacement", 12);
     let policy = policy(true, 100);
     let (status, queued, _) = app
         .request_automatic_attachment(GROUP, &entry, digest(), 12, (&policy, true))
@@ -2092,10 +2105,7 @@ fn automatic_history_replacement_is_independent_but_slot_removal_stays_suppresse
         &store,
         "UPDATE message_timeline SET source_message_id_hex='third-source' WHERE message_id_hex='one'",
     );
-    let entry = app
-        .attachment_control_entry(GROUP, "one", "third-source", 0, 12)
-        .unwrap()
-        .unwrap();
+    let entry = control_entry(&app, "one", "third-source", 12);
     let (status, queued, _) = app
         .request_automatic_attachment(GROUP, &entry, digest(), 12, (&policy, true))
         .unwrap();
@@ -2340,10 +2350,7 @@ fn attachment_permission_readmission_is_bounded_and_skips_denied_categories() {
             }
         }
         app.record_app_event(&event).unwrap();
-        let entry = app
-            .attachment_control_entry(GROUP, &message, &format!("source-{message}"), 0, 12)
-            .unwrap()
-            .unwrap();
+        let entry = control_entry(&app, &message, &format!("source-{message}"), 12);
         let AttachmentDemand::Requested(asset) = app
             .request_attachment_acquisition(GROUP, &entry, digest(), 12)
             .unwrap()
@@ -2675,20 +2682,13 @@ fn readmission_is_not_starved_by_a_page_admission_refuses() {
     let (store, app) = memory();
     let limit = 8 * 1024 * 1024;
     let saved = 6 * 1024 * 1024;
-    let prioritize = |asset: &AttachmentAssetRef, priority: i64| {
-        execute(
-            &store,
-            "UPDATE attachment_acquisition SET priority_at=?2 WHERE token=?1",
-            params![asset.token, priority],
-        );
-    };
     for index in 0..ATTACHMENT_ACQUISITION_BATCH_LIMIT {
         let message = format!("busy{index}");
         seed(&store, &message);
         let asset = request(&app, &message);
         let job = claim(&app, &asset, 12, 100);
         park(&app, &job, 1024, 12);
-        prioritize(&asset, 100);
+        prioritize(&store, &asset, 100);
     }
     seed(&store, "saved");
     let asset = request(&app, "saved");
@@ -2696,7 +2696,7 @@ fn readmission_is_not_starved_by_a_page_admission_refuses() {
     let identity = partial_identity(limit);
     assert!(checkpoint(&app, &job, &identity, 0, &vec![7; saved as usize], 12).unwrap());
     park(&app, &job, 1024, 12);
-    prioritize(&asset, 0);
+    prioritize(&store, &asset, 0);
     // Room for the saved job's remaining checkpoint and store file only.
     let free = 1000 + 2 * limit - saved;
     let admission = admission(1000, free, limit);
@@ -2715,10 +2715,7 @@ fn readmission_is_not_starved_by_a_page_admission_refuses() {
 /// pinning quota forever.
 #[test]
 fn cancelled_storage_park_releases_its_prefix_on_expiry() {
-    let (store, app, asset) = requested("parked");
-    let job = claim(&app, &asset, 12, 100);
-    checkpoint(&app, &job, &partial_identity(10), 0, b"abc", 12).unwrap();
-    park(&app, &job, 8192, 12);
+    let (store, app, asset) = park_with_prefix("parked");
     app.cancel_attachment_acquisition(&asset).unwrap();
     assert_eq!(parked_headroom(&store, &asset), None);
     assert_transfer(&app, "parked", true, AttachmentTransferState::Cancelled);
@@ -2839,10 +2836,7 @@ fn repeated_parks_record_their_own_need_and_back_off() {
 #[test]
 fn retry_after_a_park_longer_than_a_day_keeps_the_prefix() {
     for explicit in [false, true] {
-        let (_store, app, asset) = requested("parked");
-        let job = claim(&app, &asset, 12, 100);
-        checkpoint(&app, &job, &partial_identity(10), 0, b"abc", 12).unwrap();
-        park(&app, &job, 8192, 12);
+        let (_store, app, asset) = park_with_prefix("parked");
         let later = 12 + 72 * 60 * 60;
         assert_eq!(
             app.prune_attachment_partials(later, 64).unwrap(),
@@ -2881,10 +2875,7 @@ fn retry_after_a_park_longer_than_a_day_keeps_the_prefix() {
 /// stays parked and simply starts the body over when it is readmitted.
 #[test]
 fn storage_parked_prefixes_expire_after_the_maximum_parked_age() {
-    let (store, app, asset) = requested("stale");
-    let job = claim(&app, &asset, 12, 100);
-    checkpoint(&app, &job, &partial_identity(10), 0, b"abc", 12).unwrap();
-    park(&app, &job, 8192, 12);
+    let (store, app, asset) = park_with_prefix("stale");
     let limit = 12 + STORAGE_PARKED_PREFIX_MAX_AGE_SECONDS;
     assert_eq!(app.prune_attachment_partials(limit - 1, 64).unwrap(), 0);
     assert_eq!(partial_usage(&store), 3);
@@ -3315,6 +3306,22 @@ fn usage(store: &SqliteAccountStorage) -> u64 {
         .unwrap()
 }
 
+fn pending_event(message: &str) -> StoredAppEvent {
+    StoredAppEvent {
+        source_message_id_hex: None,
+        source_epoch: None,
+        ..sent_source(message)
+    }
+}
+
+fn upload_count(store: &SqliteAccountStorage, token: &[u8]) -> i64 {
+    scalar(
+        store,
+        "SELECT count(*) FROM outgoing_attachment_uploads WHERE token=?1",
+        [token],
+    )
+}
+
 fn ownerless_uploads(
     store: &SqliteAccountStorage,
     stage: impl Fn(&SqliteAppStorage, &str) -> Vec<u8>,
@@ -3322,11 +3329,11 @@ fn ownerless_uploads(
     let app = store.app_storage();
     seed(store, "seed");
     for (id, pending) in [("pending-ownerless", true), ("confirmed-ownerless", false)] {
-        let mut event = sent_source(id);
-        if pending {
-            event.source_message_id_hex = None;
-            event.source_epoch = None;
-        }
+        let event = if pending {
+            pending_event(id)
+        } else {
+            sent_source(id)
+        };
         app.record_app_event(&event).unwrap();
         let token = stage(&app, id);
         sql(
@@ -3382,17 +3389,11 @@ fn automatic_request_moves_queued_work_ahead_of_newer_backlog_but_not_taps() {
     };
     // Background demand follows message recency.
     assert_eq!(order(30), ["newer", "shown", "tapped"]);
-    let tapped = app
-        .attachment_control_entry(GROUP, "tapped", "source-tapped", 0, 25)
-        .unwrap()
-        .unwrap();
+    let tapped = control_entry(&app, "tapped", "source-tapped", 25);
     app.request_explicit_attachment(GROUP, &tapped, digest(), 25)
         .unwrap();
     let policy = policy(true, 100);
-    let shown = app
-        .attachment_control_entry(GROUP, "shown", "source-shown", 0, 30)
-        .unwrap()
-        .unwrap();
+    let shown = control_entry(&app, "shown", "source-shown", 30);
     let (status, newly_queued, reprioritized) = app
         .request_automatic_attachment(GROUP, &shown, digest(), 30, (&policy, true))
         .unwrap();
@@ -3410,10 +3411,7 @@ fn automatic_request_moves_queued_work_ahead_of_newer_backlog_but_not_taps() {
             [message],
         )
     };
-    let newer = app
-        .attachment_control_entry(GROUP, "newer", "source-newer", 0, 30)
-        .unwrap()
-        .unwrap();
+    let newer = control_entry(&app, "newer", "source-newer", 30);
     let moved: Vec<bool> = (0..3)
         .map(|_| {
             app.request_automatic_attachment(GROUP, &newer, digest(), 30, (&policy, true))
@@ -3521,12 +3519,16 @@ fn park_with_priority(
     let asset = request(&app, message);
     let job = claim(&app, &asset, 12, 100);
     park(&app, &job, headroom, 12);
+    prioritize(store, &asset, priority);
+    asset
+}
+
+fn prioritize(store: &SqliteAccountStorage, asset: &AttachmentAssetRef, priority: i64) {
     execute(
         store,
         "UPDATE attachment_acquisition SET priority_at=?2 WHERE token=?1",
         params![asset.token, priority],
     );
-    asset
 }
 
 /// The parked job's recorded target, or `None` once it left `StorageBlocked`.
