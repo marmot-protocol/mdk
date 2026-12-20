@@ -4,7 +4,6 @@
 //! slot, never counts them as unread, and never moves its read position. No
 //! device group gives or takes history.
 
-use super::devices::create_chat;
 use super::*;
 use crate::history_bundle::{
     BundledEvent, ChatPosition, HISTORY_BUNDLE_MAX_PLAINTEXT, HistoryBundle, ReInitLink,
@@ -43,14 +42,6 @@ fn text(content: &str) -> AppMessageIntent {
         content: content.to_owned(),
     }
 }
-pub(super) fn has_message(
-    storage: &storage_sqlite::SqliteAppStorage,
-    chat: &str,
-    id: &str,
-) -> bool {
-    storage.timeline_message(chat, id).unwrap().is_some()
-}
-
 pub(super) fn alice_and_bob() -> impl std::future::Future<
     Output = (
         tempfile::TempDir,
@@ -108,12 +99,10 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
         .operation
         .expect("eligible fixture members");
     let mut cursor = 0;
-    deliver_new(&mut bob, &relay, &mut cursor).await;
-    bob.sync().await.unwrap();
+    deliver_and_sync(&mut bob, &relay, &mut cursor).await;
     bob.accept_group_invite(&chat).unwrap();
     let live = send(&mut alice, &chat, text("after bob joined")).await;
-    deliver_new(&mut bob, &relay, &mut cursor).await;
-    bob.sync().await.unwrap();
+    deliver_and_sync(&mut bob, &relay, &mut cursor).await;
     let storage = app.account_storage("bob").unwrap();
     let storage = storage.app_storage();
     assert!(!has_message(&storage, &chat_hex, &first));
@@ -320,21 +309,23 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
         .unwrap()
         .expect("the honest event is new");
     assert!(has_message(&storage, &chat_hex, &honest.id));
-    assert!(!has_message(&storage, &chat_hex, &forged.id));
-    assert!(
-        !has_message(&storage, &chat_hex, &device_group_control.id),
-        "history never projects a device-group control as a chat event"
-    );
-    assert_eq!(
-        storage
-            .app_event_import_provenance(&chat_hex, &device_group_control.id)
-            .unwrap(),
-        None
-    );
-    assert!(
-        !has_message(&storage, &chat_hex, &rejected_comment.id),
-        "comments obey the live path's message-fatal legacy media validation"
-    );
+    for (case, event) in [
+        ("rewritten event", &forged),
+        ("device-group control", &device_group_control),
+        ("malformed comment attachment", &rejected_comment),
+    ] {
+        assert!(
+            !has_message(&storage, &chat_hex, &event.id),
+            "projected {case}"
+        );
+        assert_eq!(
+            storage
+                .app_event_import_provenance(&chat_hex, &event.id)
+                .unwrap(),
+            None,
+            "recorded provenance for {case}"
+        );
+    }
     for event in custom_events {
         let imported = storage
             .timeline_message(&chat_hex, &event.id)
@@ -452,9 +443,7 @@ async fn an_imported_photo_comes_with_its_attachment_key() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
-    let mut cursor = 0;
-    deliver_new(&mut bob, &relay, &mut cursor).await;
-    bob.sync().await.unwrap();
+    deliver_all(&mut bob, &relay).await;
     bob.accept_group_invite(&chat).unwrap();
     let source = crate::media::MediaAttachmentReference {
         source_epoch: epoch,
@@ -669,8 +658,7 @@ async fn a_device_group_never_gives_or_takes_history() {
         .unwrap();
     let device_group = phone.dev_create_device_group(link).await.unwrap();
     let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut cursor).await;
     let event = MarmotAppEvent::new(
         "bb".repeat(32),
         1,

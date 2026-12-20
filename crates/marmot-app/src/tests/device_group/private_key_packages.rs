@@ -4,8 +4,6 @@
 //! hand-off by asking again, and send again what reached no relay. A sibling
 //! Welcome (3.5b) adds a device to a chat with one of them.
 
-use super::devices::{alice_id, create_chat, published_count};
-use super::heartbeats::{devices_storage, group_messages_since};
 use super::*;
 use crate::tests::canonical_membership::deliver_events;
 use base64::Engine as _;
@@ -108,6 +106,20 @@ fn add_with_private_key<'a>(
         client
             .add_sibling_to_chat(chat, slot, private_candidate(client, slot))
             .await
+    })
+}
+
+fn send_hand_off(
+    client: &mut AppClient,
+    group: &GroupId,
+    hand_off: &PrivateKeyPackageHandOff,
+) -> impl std::future::Future<Output = ()> {
+    boxed(move || async move {
+        let content = base64::engine::general_purpose::STANDARD.encode(hand_off.encode().unwrap());
+        client
+            .send_device_group_message(group, KIND_PRIVATE_KEY_PACKAGE_HAND_OFF, content)
+            .await
+            .unwrap();
     })
 }
 
@@ -233,15 +245,7 @@ async fn a_device_takes_only_its_siblings_own_key_packages() {
             .map(|record| KeyPackage::new(record.key_package))
             .collect(),
     };
-    devices
-        .laptop
-        .send_device_group_message(
-            &group,
-            KIND_PRIVATE_KEY_PACKAGE_HAND_OFF,
-            base64::engine::general_purpose::STANDARD.encode(forwarded.encode().unwrap()),
-        )
-        .await
-        .unwrap();
+    send_hand_off(&mut devices.laptop, &group, &forwarded).await;
     // And asks in the name of a slot the roster does not list.
     let stranger = PrivateKeyPackageRequest {
         from: [0x77; 32],
@@ -305,15 +309,7 @@ async fn a_device_takes_only_its_siblings_own_key_packages() {
             .collect(),
     };
     assert_eq!(retry.key_packages.len(), 10);
-    devices
-        .laptop
-        .send_device_group_message(
-            &group,
-            KIND_PRIVATE_KEY_PACKAGE_HAND_OFF,
-            base64::engine::general_purpose::STANDARD.encode(retry.encode().unwrap()),
-        )
-        .await
-        .unwrap();
+    send_hand_off(&mut devices.laptop, &group, &retry).await;
     deliver_all(&mut devices.phone, &devices.relay).await;
     assert_eq!(received_from(&devices.phone, &laptop_slot).len(), 10);
     let selected = devices
@@ -1321,19 +1317,7 @@ async fn deliver_group_messages_letting_projection_fail(
         .iter()
         .filter(|event| event.kind == transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE)
     {
-        let delivery = cgka_traits::TransportDelivery {
-            account_id: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
-            group_id_hint: None,
-            message: event.to_transport_message().unwrap(),
-            received_at: cgka_traits::Timestamp(unix_now_seconds()),
-            source: cgka_traits::TransportDeliverySource {
-                transport: cgka_traits::transport::TransportSource("nostr".into()),
-                plane: cgka_traits::TransportDeliveryPlane::Group,
-                endpoint: None,
-                subscription_id: None,
-                wire: None,
-            },
-        };
+        let delivery = group_delivery(&account.account_id_hex, event);
         failed += usize::from(client.ingest_received_delivery(delivery).await.is_err());
     }
     failed
@@ -2535,7 +2519,7 @@ fn prepare_bob(
     boxed(move || async move {
         published_key_package(&mut devices.phone, &devices.relay).await;
         published_key_package(&mut devices.laptop, &devices.relay).await;
-        let alice = alice_id(&devices.phone_app);
+        let alice = account_id_hex(&devices.phone_app);
         let bob_dir = tempfile::tempdir().unwrap();
         AccountHome::open(bob_dir.path())
             .create_account("bob")
@@ -2874,7 +2858,7 @@ async fn sibling_answer_while_deleted_then_recreated(declined: bool) {
     let (mut devices, _device_group) = tagging_devices().await;
     published_key_package(&mut devices.phone, &devices.relay).await;
     published_key_package(&mut devices.laptop, &devices.relay).await;
-    let alice = alice_id(&devices.phone_app);
+    let alice = account_id_hex(&devices.phone_app);
     let bob_dir = tempfile::tempdir().unwrap();
     AccountHome::open(bob_dir.path())
         .create_account("bob")
@@ -3294,12 +3278,7 @@ async fn a_pre_welcome_decline_survives_a_failed_join_projection_checkpoint() {
 }
 
 fn sibling_config(suites: &[u16]) -> MarmotAppConfig {
-    MarmotAppConfig::default()
-        .with_dev_settlement_quiescence_ms(0)
-        .with_dev_scheduled_convergence_delay_ms(0)
-        .with_device_groups(true)
-        .with_allow_loopback_blob_endpoints(true)
-        .with_supported_ciphersuites(suites.iter().copied())
+    device_group_defaults().with_supported_ciphersuites(suites.iter().copied())
 }
 
 fn siblings_with_suites(
@@ -3308,18 +3287,7 @@ fn siblings_with_suites(
     expected_suite: Option<u16>,
 ) -> impl std::future::Future<Output = (Devices, String)> {
     boxed(move || async move {
-        let dirs: [tempfile::TempDir; 2] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
-        let home = AccountHome::open(dirs[0].path());
-        let alice_id = home.create_account("alice").unwrap().account_id_hex;
-        let secret = home
-            .load_signing_keys("alice")
-            .unwrap()
-            .secret_key()
-            .to_secret_hex();
-        AccountHome::open(dirs[1].path())
-            .import_account("alice", &secret)
-            .unwrap();
-
+        let (dirs, alice_id) = separate_alice_homes();
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let phone_app = device_group_app_with(&dirs[0], relay.clone(), sibling_config(suites));
         let laptop_app = device_group_app_with(&dirs[1], relay.clone(), sibling_config(suites));
@@ -3366,38 +3334,12 @@ fn link_siblings(devices: &mut Devices) -> impl std::future::Future<Output = Gro
             relay,
             ..
         } = devices;
-        laptop
-            .dev_record_confirmed_device_link(link.clone())
-            .unwrap();
-        let group = boxed(|| phone.dev_create_device_group(link.clone()))
-            .await
-            .unwrap();
-        let mut cursor = 0;
-        boxed(|| deliver_new(laptop, relay, &mut cursor)).await;
-        boxed(|| laptop.sync()).await.unwrap();
+        let group = found_device_group(phone, laptop, link.clone()).await;
+        deliver_all(laptop, relay).await;
         for client in [phone, laptop] {
             boxed(|| client.drive_small_state()).await;
         }
         group
-    })
-}
-
-fn tag_siblings(devices: &mut Devices) -> impl std::future::Future<Output = ()> {
-    boxed(move || async move {
-        let Devices {
-            phone,
-            laptop,
-            relay,
-            ..
-        } = devices;
-        let start = relay.published_events.lock().unwrap().len();
-        let (mut phone_cursor, mut laptop_cursor) = (start, start);
-        boxed(|| laptop.run_due_maintenance()).await.unwrap();
-        boxed(|| deliver_new(phone, relay, &mut phone_cursor)).await;
-        boxed(|| phone.sync()).await.unwrap();
-        boxed(|| phone.run_due_maintenance()).await.unwrap();
-        boxed(|| deliver_new(laptop, relay, &mut laptop_cursor)).await;
-        boxed(|| laptop.sync()).await.unwrap();
     })
 }
 
@@ -3409,7 +3351,7 @@ async fn pq_tagging_devices() -> (Devices, GroupId) {
     let (mut devices, _) =
         siblings_with_suites(&[DEFAULT_CIPHERSUITE_ID, PQ_SUITE], 0x5c, Some(PQ_SUITE)).await;
     let group = link_siblings(&mut devices).await;
-    tag_siblings(&mut devices).await;
+    exchange_tag_updates(&mut devices.phone, &mut devices.laptop, &devices.relay).await;
     for _ in 0..4 {
         let before = published_count(&devices.relay);
         boxed(|| devices.laptop.run_due_maintenance())
@@ -3750,7 +3692,7 @@ async fn classical_sibling_rejects_pq_kind459_v2_and_mixed_or_pq_kind460_hand_of
             );
             remember_test_member_inbox(&devices.phone_app, &alice_id, "wss://relay.example");
             devices.phone = boxed(|| devices.phone_app.client("alice")).await.unwrap();
-            tag_siblings(&mut devices).await;
+            exchange_tag_updates(&mut devices.phone, &mut devices.laptop, &devices.relay).await;
             let Devices {
                 _dirs,
                 mut phone,
@@ -3805,14 +3747,7 @@ async fn classical_sibling_rejects_pq_kind459_v2_and_mixed_or_pq_kind460_hand_of
                 to: laptop_slot,
                 key_packages: vec![classical_kp, pq_kp],
             };
-            phone
-                .send_device_group_message(
-                    &group,
-                    KIND_PRIVATE_KEY_PACKAGE_HAND_OFF,
-                    base64::engine::general_purpose::STANDARD.encode(mixed.encode().unwrap()),
-                )
-                .await
-                .unwrap();
+            send_hand_off(&mut phone, &group, &mixed).await;
             deliver_all(&mut laptop, &relay).await;
             assert_eq!(received_from(&laptop, &phone_slot).len(), received_before);
         })

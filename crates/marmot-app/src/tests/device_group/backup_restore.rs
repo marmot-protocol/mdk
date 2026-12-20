@@ -104,19 +104,7 @@ async fn incomplete_backup_pointer_views_preserve_the_private_catalog_and_report
         devices.laptop.backup_history_availability(&chat).unwrap()[0].backups,
         1
     );
-    let account = devices.laptop.app.account_home().account("alice").unwrap();
-    let directory = devices.laptop.app.directory();
-    let mut entry = directory
-        .directory_entry_for_account_id(&account.account_id_hex)
-        .unwrap()
-        .unwrap_or_else(|| directory.empty_directory_record_for_test(&account.account_id_hex));
-    entry.relay_lists.nip65.created_at = unix_now_seconds();
-    entry.relay_lists.nip65.relays = vec![
-        "wss://completed-empty.example".into(),
-        "wss://unfinished-pointer.example".into(),
-    ];
-    entry.relay_lists.refresh();
-    directory.save_directory_entry_for_test(&entry).unwrap();
+    install_partial_pointer_relays(&devices.laptop.app);
     let complete_plane = devices.laptop.app.inner.relay_plane.clone();
     for (visible, any_completed, expected) in [
         (false, true, BackupRestorePhase::Unavailable),
@@ -190,13 +178,7 @@ async fn backup_restore_imports_only_current_memberships_and_catalog_survives_a_
     let blossom = local_blossom();
     let (mut devices, chat, words) = lone_writer(&blossom).await;
     let first = first_message(&devices.phone, &chat);
-    let unknown = devices
-        .phone
-        .create_group("not joined yet", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let unknown = create_chat(&mut devices.phone, "not joined yet", &[]).await;
     let unknown_message = send_text(&mut devices.phone, &unknown, "history for later").await;
     devices
         .phone_app
@@ -205,7 +187,7 @@ async fn backup_restore_imports_only_current_memberships_and_catalog_survives_a_
     // A standalone writer may retain small state from an earlier link.
     // Record real local settings through the storage sync owner; the app's
     // live DG broadcaster correctly does nothing without a device group.
-    let writer_state = storage(&devices.phone_app);
+    let writer_state = alice_storage(&devices.phone_app);
     writer_state.start_small_state().unwrap();
     let account = devices.phone_app.account_home().account("alice").unwrap();
     writer_state
@@ -239,7 +221,7 @@ async fn backup_restore_imports_only_current_memberships_and_catalog_survives_a_
     assert!(devices.laptop.runtime.own_leaf_index(&chat).is_ok());
     let current_words = confirm_words(&mut devices.laptop).await;
     assert_ne!(current_words.public, words.public);
-    let reader = storage(&devices.laptop_app);
+    let reader = alice_storage(&devices.laptop_app);
     assert!(
         reader
             .timeline_message(&hex::encode(chat.as_slice()), &first)
@@ -249,13 +231,7 @@ async fn backup_restore_imports_only_current_memberships_and_catalog_survives_a_
     let before_state = reader.small_state_items().unwrap();
     let before_key = reader.kept_recovery_key().unwrap();
     let before_pin = devices.laptop.runtime.epoch_pin(&chat).unwrap();
-    let unrelated = devices
-        .laptop
-        .create_group("not in the archive", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let unrelated = create_chat(&mut devices.laptop, "not in the archive", &[]).await;
     let published = devices.relay.published_event_ids();
     drop(devices.laptop);
     let plane = MarmotRelayPlane::new(None, devices.relay.clone());
@@ -370,7 +346,7 @@ async fn backup_restore_imports_only_current_memberships_and_catalog_survives_a_
             .unhydrated_group_ids()
             .contains(&unrelated)
     );
-    let reader = storage(&devices.laptop_app);
+    let reader = alice_storage(&devices.laptop_app);
     assert_eq!(
         devices.laptop.backup_restore_status().phase,
         BackupRestorePhase::Idle
@@ -463,13 +439,7 @@ async fn remove_reader_leaf(devices: &mut Devices, chat: &GroupId) {
 async fn losing_own_leaf_before_fetch_or_before_apply_prevents_backup_history() {
     let blossom = local_blossom();
     let (mut devices, one, words) = lone_writer(&blossom).await;
-    let two = devices
-        .phone
-        .create_group("second current chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let two = create_chat(&mut devices.phone, "second current chat", &[]).await;
     send_text(&mut devices.phone, &two, "old second message").await;
     let messages = HashMap::from([
         (one.clone(), first_message(&devices.phone, &one)),
@@ -538,7 +508,7 @@ async fn losing_own_leaf_before_fetch_or_before_apply_prevents_backup_history() 
     // Finishing the final result releases its secrets immediately; another
     // media credit/prepare call is not needed to complete the operation.
     assert!(devices.laptop.prepare_backup_restore().unwrap().is_none());
-    let reader = storage(&devices.laptop_app);
+    let reader = alice_storage(&devices.laptop_app);
     for (chat, id) in messages {
         assert!(
             reader
@@ -562,13 +532,7 @@ async fn losing_own_leaf_before_fetch_or_before_apply_prevents_backup_history() 
 async fn manual_backup_restore_cancels_and_closes_while_a_blob_is_held() {
     let blossom = local_blossom();
     let (mut devices, one, words) = lone_writer(&blossom).await;
-    let two = devices
-        .phone
-        .create_group("second chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let two = create_chat(&mut devices.phone, "second chat", &[]).await;
     send_text(&mut devices.phone, &two, "second history").await;
     write_backup(&mut devices.phone).await;
     let entries = pointer(&devices.relay, &words.public);
@@ -620,7 +584,7 @@ async fn manual_backup_restore_cancels_and_closes_while_a_blob_is_held() {
         devices.laptop.backup_restore_status().phase,
         BackupRestorePhase::Cancelled
     );
-    let before_worker = storage(&devices.laptop_app);
+    let before_worker = alice_storage(&devices.laptop_app);
     for (chat, id) in &ids {
         assert!(
             before_worker
@@ -631,13 +595,7 @@ async fn manual_backup_restore_cancels_and_closes_while_a_blob_is_held() {
         );
     }
     // Ordinary encrypted-media downloads share the worker's HTTP credits.
-    let media_chat = devices
-        .laptop
-        .create_group("media capacity", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let media_chat = create_chat(&mut devices.laptop, "media capacity", &[]).await;
     let uploaded = devices
         .laptop
         .upload_media(
@@ -670,7 +628,7 @@ async fn manual_backup_restore_cancels_and_closes_while_a_blob_is_held() {
     } = devices;
     drop(laptop);
     let root = laptop_app.account_home().root().to_path_buf();
-    let reader = storage(&laptop_app);
+    let reader = alice_storage(&laptop_app);
     let runtime = MarmotAppRuntime::new(laptop_app.clone());
     runtime.reconcile_accounts().await.unwrap();
     let mut watch = runtime.watch_backup_restore("alice").await.unwrap();
@@ -790,7 +748,7 @@ async fn manual_backup_restore_cancels_and_closes_while_a_blob_is_held() {
     .expect("a surviving watch owns neither the worker nor its secrets");
     held_retry.release();
     let reopened = device_group_app_at(&_dirs[1], relay);
-    let reopened_storage = storage(&reopened);
+    let reopened_storage = alice_storage(&reopened);
     assert!(
         reopened_storage
             .timeline_message(&hex::encode(ordered[0].0.as_slice()), &ids[&ordered[0].0])
@@ -858,13 +816,7 @@ async fn a_partial_backup_restore_keeps_its_prefix_and_retries_older_unique_hist
     .await;
     add_laptop(&mut devices, &older_chat).await;
     assert!(devices.phone.forget_group_local(&older_chat).await.unwrap());
-    let newer_chat = devices
-        .phone
-        .create_group("newer chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let newer_chat = create_chat(&mut devices.phone, "newer chat", &[]).await;
     let newer_event = send_text(&mut devices.phone, &newer_chat, "newer available history").await;
     due_now(&devices.phone);
     write_backup(&mut devices.phone).await;
@@ -884,7 +836,7 @@ async fn a_partial_backup_restore_keeps_its_prefix_and_retries_older_unique_hist
     assert_eq!(status.failed_archives, 0);
     assert_eq!(status.failed_bundles, 1);
     assert_eq!(status.imported_events, 1);
-    let reader = storage(&devices.laptop_app);
+    let reader = alice_storage(&devices.laptop_app);
     assert_eq!(
         reader
             .timeline_message(&hex::encode(newer_chat.as_slice()), &newer_event)
@@ -932,22 +884,12 @@ async fn a_partial_backup_restore_keeps_its_prefix_and_retries_older_unique_hist
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_12_word_v1_backup_writes_and_restores_end_to_end() {
     let blossom = local_blossom();
-    let mut devices = phone_and_laptop_on(MarmotDeployment {
-        new_group_media_endpoints: vec![blossom.url.clone()],
-        ..MarmotDeployment::white_noise()
-    })
-    .await;
+    let mut devices = phone_and_laptop_on(backup_deployment(&blossom)).await;
     let v1_words = legacy_v1_words([0x15; RECOVERY_V1_ENTROPY_LEN]);
-    storage(&devices.phone_app)
+    alice_storage(&devices.phone_app)
         .keep_recovery_key(&v1_words.public)
         .unwrap();
-    let chat = devices
-        .phone
-        .create_group("legacy v1 chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut devices.phone, "legacy v1 chat", &[]).await;
     let message_id = send_text(&mut devices.phone, &chat, "from legacy v1 backup").await;
     write_backup(&mut devices.phone).await;
 
@@ -956,7 +898,7 @@ async fn legacy_12_word_v1_backup_writes_and_restores_end_to_end() {
     assert_eq!(status.phase, BackupRestorePhase::Complete);
     assert_eq!(status.imported_events, 1);
 
-    let reader = storage(&devices.laptop_app);
+    let reader = alice_storage(&devices.laptop_app);
     let row = reader
         .timeline_message(&hex::encode(chat.as_slice()), &message_id)
         .unwrap()
@@ -979,22 +921,12 @@ async fn legacy_12_word_v1_backup_writes_and_restores_end_to_end() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upgrading_v1_to_v2_preserves_independent_catalogs_and_restores_both() {
     let blossom = local_blossom();
-    let mut devices = phone_and_laptop_on(MarmotDeployment {
-        new_group_media_endpoints: vec![blossom.url.clone()],
-        ..MarmotDeployment::white_noise()
-    })
-    .await;
+    let mut devices = phone_and_laptop_on(backup_deployment(&blossom)).await;
     let v1_words = legacy_v1_words([0x21; RECOVERY_V1_ENTROPY_LEN]);
-    storage(&devices.phone_app)
+    alice_storage(&devices.phone_app)
         .keep_recovery_key(&v1_words.public)
         .unwrap();
-    let chat = devices
-        .phone
-        .create_group("upgraded chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut devices.phone, "upgraded chat", &[]).await;
     let v1_message_id = send_text(&mut devices.phone, &chat, "history before v2 upgrade").await;
     write_backup(&mut devices.phone).await;
 
@@ -1017,7 +949,7 @@ async fn upgrading_v1_to_v2_preserves_independent_catalogs_and_restores_both() {
     assert_eq!(v2_status.phase, BackupRestorePhase::Complete);
     assert_eq!(v2_status.imported_events, 1);
 
-    let reader = storage(&devices.laptop_app);
+    let reader = alice_storage(&devices.laptop_app);
     let chat_hex = hex::encode(chat.as_slice());
     let row_v1 = reader
         .timeline_message(&chat_hex, &v1_message_id)
@@ -1062,13 +994,7 @@ async fn a_backup_written_after_a_reinit_restores_both_groups_as_one_conversatio
     let blossom = local_blossom();
     let (mut devices, old, words) = lone_writer(&blossom).await;
     let before = first_message(&devices.phone, &old);
-    let new = devices
-        .phone
-        .create_group("team, upgraded", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let new = create_chat(&mut devices.phone, "team, upgraded", &[]).await;
     let after = send_text(&mut devices.phone, &new, "after the upgrade").await;
     let (old_hex, new_hex) = (hex::encode(old.as_slice()), hex::encode(new.as_slice()));
     write_backup(&mut devices.phone).await;
@@ -1080,7 +1006,7 @@ async fn a_backup_written_after_a_reinit_restores_both_groups_as_one_conversatio
     assert_eq!((unlinked.v, unlinked.lineage), (1, None));
 
     record_and_stitch_reinit(&mut devices.phone, &old, &new, 0x0021);
-    let old_epoch = storage(&devices.phone_app)
+    let old_epoch = alice_storage(&devices.phone_app)
         .list_reinit_continuity_edges()
         .unwrap()[0]
         .old_group_epoch;
@@ -1089,7 +1015,7 @@ async fn a_backup_written_after_a_reinit_restores_both_groups_as_one_conversatio
     let status = restore(&mut devices.laptop, &words).await;
     assert_eq!(status.phase, BackupRestorePhase::Complete);
     assert_eq!(status.imported_events, 1, "only the held group's history");
-    let reader = storage(&devices.laptop_app);
+    let reader = alice_storage(&devices.laptop_app);
     assert!(
         reader
             .timeline_message(&old_hex, &before)
@@ -1177,7 +1103,7 @@ async fn a_backup_written_after_a_reinit_restores_both_groups_as_one_conversatio
         vec![before.clone(), after]
     );
     assert!(matches!(
-        storage(&devices.laptop_app)
+        alice_storage(&devices.laptop_app)
             .app_event_import_provenance(&old_hex, &before)
             .unwrap(),
         Some(HistoryImportProvenance::Backup(_))
@@ -1202,19 +1128,9 @@ async fn a_backup_written_after_a_reinit_restores_both_groups_as_one_conversatio
 async fn a_pq_backup_restores_a_pq_chat_and_the_restored_device_keeps_messaging() {
     const PQ_SUITE: u16 = 0x0020;
     let blossom = local_blossom();
-    let mut devices = pq_phone_and_laptop_on(MarmotDeployment {
-        new_group_media_endpoints: vec![blossom.url.clone()],
-        ..MarmotDeployment::white_noise()
-    })
-    .await;
+    let mut devices = pq_phone_and_laptop_on(backup_deployment(&blossom)).await;
     let words = confirm_words(&mut devices.phone).await;
-    let chat = devices
-        .phone
-        .create_group("team", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut devices.phone, "team", &[]).await;
     assert_eq!(
         devices.phone.runtime.group_ciphersuite_id(&chat).unwrap(),
         PQ_SUITE
@@ -1222,15 +1138,12 @@ async fn a_pq_backup_restores_a_pq_chat_and_the_restored_device_keeps_messaging(
     let chat_hex = hex::encode(chat.as_slice());
     let first = send_text(&mut devices.phone, &chat, "before the backup").await;
 
-    devices
-        .laptop
-        .dev_record_confirmed_device_link(devices.link.clone())
-        .unwrap();
-    let group = devices
-        .phone
-        .dev_create_device_group(devices.link.clone())
-        .await
-        .unwrap();
+    let group = found_device_group(
+        &mut devices.phone,
+        &mut devices.laptop,
+        devices.link.clone(),
+    )
+    .await;
     deliver_all(&mut devices.laptop, &devices.relay).await;
     for device in [&devices.phone, &devices.laptop] {
         assert_eq!(
@@ -1268,7 +1181,7 @@ async fn a_pq_backup_restores_a_pq_chat_and_the_restored_device_keeps_messaging(
         devices.laptop.runtime.group_ciphersuite_id(&chat).unwrap(),
         PQ_SUITE
     );
-    let reader = storage(&devices.laptop_app);
+    let reader = alice_storage(&devices.laptop_app);
     assert!(
         reader
             .timeline_message(&chat_hex, &first)
@@ -1291,7 +1204,7 @@ async fn a_pq_backup_restores_a_pq_chat_and_the_restored_device_keeps_messaging(
     let reply = send_text(&mut devices.laptop, &chat, "after the restore").await;
     deliver_all(&mut devices.phone, &devices.relay).await;
     assert_eq!(
-        storage(&devices.phone_app)
+        alice_storage(&devices.phone_app)
             .timeline_message(&chat_hex, &reply)
             .unwrap()
             .unwrap()
