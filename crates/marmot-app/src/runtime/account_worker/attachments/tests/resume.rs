@@ -1,4 +1,5 @@
 use super::*;
+use crate::client::boxed;
 use crate::media::attachment_resume::AttachmentResume;
 use sha2::{Digest, Sha256};
 use storage_sqlite::SqliteAppStorage;
@@ -29,18 +30,6 @@ fn partial(
         .unwrap()
 }
 
-fn identity(reference: &crate::MediaAttachmentReference, total: u64) -> AttachmentPartialIdentity {
-    AttachmentPartialIdentity {
-        ciphertext_digest: hex::decode(&reference.ciphertext_sha256)
-            .unwrap()
-            .try_into()
-            .unwrap(),
-        locator_digest: Sha256::digest(reference.locators[0].value.as_bytes()).into(),
-        etag: "\"v1\"".into(),
-        total,
-    }
-}
-
 async fn second_locator(
     reference: &mut crate::MediaAttachmentReference,
 ) -> tokio::net::TcpListener {
@@ -53,36 +42,21 @@ async fn second_locator(
     listener
 }
 
-async fn opted_in_client(
-    dir: &std::path::Path,
-    reference: &crate::MediaAttachmentReference,
-) -> (AppClient, SqliteAccountStorage) {
-    let (client, store) = crate::client::boxed(|| {
-        client_at_with_mode(
-            dir,
-            reference,
-            true,
-            crate::AttachmentAcquisitionMode::HostManaged,
-        )
-    })
-    .await;
-    opt_in(&client).await;
-    (client, store)
-}
-
-async fn client_at(
+fn client_at(
     dir: &std::path::Path,
     reference: &crate::MediaAttachmentReference,
     create: bool,
-) -> (AppClient, SqliteAccountStorage) {
-    client_at_with_mode(
-        dir,
-        reference,
-        create,
-        crate::AttachmentAcquisitionMode::NativeAutomatic,
-    )
-    .await
+) -> impl Future<Output = (AppClient, SqliteAccountStorage)> {
+    boxed(|| {
+        client_at_with_mode(
+            dir,
+            reference,
+            create,
+            crate::AttachmentAcquisitionMode::NativeAutomatic,
+        )
+    })
 }
+
 async fn client_at_with_mode(
     dir: &std::path::Path,
     reference: &crate::MediaAttachmentReference,
@@ -112,7 +86,7 @@ async fn client_at_with_mode(
         },
     )
     .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
+    let mut client = boxed(|| app.client("alice")).await.unwrap();
     let store = app.account_storage("alice").unwrap();
     if create {
         store
@@ -132,16 +106,44 @@ async fn client_at_with_mode(
     cache_epoch_secret(&store);
     (client, store)
 }
-fn claim(store: &SqliteAccountStorage) -> AttachmentAcquisition {
-    let app = store.app_storage();
-    let now = crate::unix_now_seconds();
-    app.resume_attachment_acquisitions(now, 64).unwrap();
-    admit_demands(&app, now, true).unwrap();
-    let asset = app.due_attachment_acquisitions(now, 1).unwrap().remove(0);
-    app.claim_attachment_acquisition(&asset, now, now + 1200)
-        .unwrap()
-        .unwrap()
+
+fn claimed_download(
+    reference: &crate::MediaAttachmentReference,
+) -> impl Future<
+    Output = (
+        tempfile::TempDir,
+        AppClient,
+        SqliteAccountStorage,
+        AttachmentAcquisition,
+    ),
+> {
+    boxed(move || async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, store) = client_at(dir.path(), reference, true).await;
+        let job = claim(&store);
+        (dir, client, store, job)
+    })
 }
+
+fn host_download(
+    reference: &crate::MediaAttachmentReference,
+) -> impl Future<Output = (tempfile::TempDir, AppClient, SqliteAccountStorage)> {
+    boxed(move || async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, store) = boxed(|| {
+            client_at_with_mode(
+                dir.path(),
+                reference,
+                true,
+                crate::AttachmentAcquisitionMode::HostManaged,
+            )
+        })
+        .await;
+        boxed(|| opt_in(&client)).await;
+        (dir, client, store)
+    })
+}
+
 fn resume_context(
     store: &SqliteAccountStorage,
     job: &AttachmentAcquisition,
@@ -203,13 +205,28 @@ fn wire_files(dir: &std::path::Path) -> usize {
         .count()
 }
 
+fn checkpoint_identity(
+    reference: &crate::MediaAttachmentReference,
+    total: usize,
+) -> AttachmentPartialIdentity {
+    AttachmentPartialIdentity {
+        ciphertext_digest: hex::decode(&reference.ciphertext_sha256)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        locator_digest: Sha256::digest(reference.locators[0].value.as_bytes()).into(),
+        etag: "\"v1\"".into(),
+        total: total as u64,
+    }
+}
+
 /// Saves `bytes` as a new checkpoint at offset zero, at the time `clock`
 /// reports.
 fn checkpoint(
     store: &SqliteAccountStorage,
     dir: &std::path::Path,
     job: &AttachmentAcquisition,
-    identity: &AttachmentPartialIdentity,
+    identity: AttachmentPartialIdentity,
     bytes: &[u8],
     clock: fn() -> u64,
 ) -> bool {
@@ -217,7 +234,7 @@ fn checkpoint(
         .checkpoint_append(
             &store
                 .app_storage()
-                .attachment_checkpoint(job, identity.clone(), clock),
+                .attachment_checkpoint(job, identity, clock),
             0,
             bytes,
         )
@@ -240,6 +257,74 @@ fn saved_prefix(
     )
     .unwrap()
     .map(|(_, bytes)| bytes)
+}
+
+fn checkpoint_body(context: &AttachmentResume, locator: &str, total: usize, bytes: &[u8]) -> bool {
+    let identity = AttachmentPartialIdentity {
+        ciphertext_digest: context.ciphertext_digest,
+        locator_digest: Sha256::digest(locator.as_bytes()).into(),
+        etag: "\"v1\"".into(),
+        total: total as u64,
+    };
+    checkpoint(
+        &context.storage,
+        &context.directory,
+        &context.job,
+        identity,
+        bytes,
+        crate::unix_now_seconds,
+    )
+}
+
+fn fetch_file(
+    url: &str,
+    transport: &crate::media::BlossomHttpTransport,
+    staging: &std::path::Path,
+    context: Arc<AttachmentResume>,
+) -> impl Future<
+    Output = Result<crate::media::file_transfer::DownloadedCiphertext, AttachmentDownloadFailure>,
+> {
+    boxed(move || {
+        crate::media::fetch_blossom_file_with_transport(
+            url,
+            transport,
+            staging,
+            context.ciphertext_digest,
+            crate::MAX_FILE_MEDIA_CIPHERTEXT_BYTES,
+            Arc::default(),
+            context,
+        )
+    })
+}
+
+fn assert_no_retained_bytes(store: &SqliteAccountStorage, job: &AttachmentAcquisition) {
+    assert!(
+        store
+            .app_storage()
+            .read_retained_attachment(&job.reference, crate::unix_now_seconds(), 0, 10)
+            .unwrap()
+            .is_none()
+    );
+}
+
+fn assert_not_published(
+    store: &SqliteAccountStorage,
+    client: &AppClient,
+    job: &AttachmentAcquisition,
+) {
+    assert!(
+        read_retained(
+            store,
+            &client.app,
+            &client.state.label,
+            &job.reference,
+            crate::unix_now_seconds(),
+            0,
+            10
+        )
+        .unwrap()
+        .is_none()
+    );
 }
 
 /// Exercise the file sink on small fixtures: the same implementation handles
@@ -278,26 +363,14 @@ async fn file_attachment_resume_survives_irregular_chunks_and_publishes_authenti
         )
         .await;
     });
-    let dir = tempfile::tempdir().unwrap();
-    let (client, store) = client_at(dir.path(), &reference, true).await;
-    let job = claim(&store);
+    let (dir, client, store, job) = claimed_download(&reference).await;
     let mut context = resume_context(&store, &job, dir.path(), &reference);
     context.automatic = false;
     let context = Arc::new(context);
     let url = &reference.locators[0].value;
     let transport = crate::media::BlossomHttpTransport::new(true);
     let staging = dir.path().join("media-staging");
-    let fetch = || {
-        crate::media::fetch_blossom_file_with_transport(
-            url,
-            &transport,
-            &staging,
-            context.ciphertext_digest,
-            crate::MAX_FILE_MEDIA_CIPHERTEXT_BYTES,
-            Arc::new(crate::MediaFileTransferControl::default()),
-            context.clone(),
-        )
-    };
+    let fetch = || fetch_file(url, &transport, &staging, context.clone());
     assert!(fetch().await.is_err());
     let prefix = context
         .load_wire(
@@ -312,19 +385,7 @@ async fn file_attachment_resume_survives_irregular_chunks_and_publishes_authenti
     // is staged.
     assert_eq!(prefix.received, (ATTACHMENT_CHECKPOINT_BYTES + 123) as u64);
     assert_eq!(std::fs::read_dir(&staging).map_or(0, |d| d.count()), 0);
-    assert!(
-        read_retained(
-            &store,
-            &client.app,
-            &client.state.label,
-            &job.reference,
-            crate::unix_now_seconds(),
-            0,
-            10
-        )
-        .unwrap()
-        .is_none()
-    );
+    assert_not_published(&store, &client, &job);
     drop(prefix);
     let downloaded = fetch().await.unwrap();
     assert_eq!(downloaded.len, plain.len() as u64 + 16);
@@ -403,27 +464,16 @@ async fn file_attachment_complete_checkpoint_is_verified_without_network() {
     let job = claim(&store);
     let context = Arc::new(resume_context(&store, &job, dir.path(), &reference));
     let url = url::Url::parse(&reference.locators[0].value).unwrap();
-    let identity = AttachmentPartialIdentity {
-        ciphertext_digest: context.ciphertext_digest,
-        locator_digest: Sha256::digest(url.as_str().as_bytes()).into(),
-        etag: "\"v1\"".into(),
-        total: cipher.len() as u64,
-    };
-    assert!(checkpoint(
-        &store,
-        dir.path(),
-        &job,
-        &identity,
-        &cipher,
-        crate::unix_now_seconds
+    assert!(checkpoint_body(
+        &context,
+        url.as_str(),
+        cipher.len(),
+        &cipher
     ));
-    let result = crate::media::fetch_blossom_file_with_transport(
+    let result = fetch_file(
         url.as_str(),
         &crate::media::BlossomHttpTransport::new(true),
         &dir.path().join("media-staging"),
-        context.ciphertext_digest,
-        crate::MAX_FILE_MEDIA_CIPHERTEXT_BYTES,
-        Arc::new(crate::MediaFileTransferControl::default()),
         context,
     )
     .await
@@ -500,27 +550,16 @@ async fn file_attachment_invalid_range_restarts_without_mixing_representations()
         let context = Arc::new(resume_context(&store, &job, dir.path(), &reference));
         let (_, valid_cipher) =
             crate::media::tests::attachment_worker_fixture(b"restart validated representation");
-        let identity = AttachmentPartialIdentity {
-            ciphertext_digest: context.ciphertext_digest,
-            locator_digest: Sha256::digest(checkpoint_url.as_str().as_bytes()).into(),
-            etag: "\"v1\"".into(),
-            total: len as u64,
-        };
-        assert!(checkpoint(
-            &store,
-            dir.path(),
-            &job,
-            &identity,
-            &valid_cipher[..8],
-            crate::unix_now_seconds
+        assert!(checkpoint_body(
+            &context,
+            checkpoint_url.as_str(),
+            len,
+            &valid_cipher[..8]
         ));
-        let file = crate::media::fetch_blossom_file_with_transport(
+        let file = fetch_file(
             url.as_str(),
             &crate::media::BlossomHttpTransport::new(true),
             &dir.path().join("media-staging"),
-            context.ciphertext_digest,
-            crate::MAX_FILE_MEDIA_CIPHERTEXT_BYTES,
-            Arc::new(crate::MediaFileTransferControl::default()),
             context,
         )
         .await
@@ -588,33 +627,10 @@ async fn check_resume_failure(failure: ResumeFailure) {
     let job = claim(&store);
     let context = Arc::new(resume_context(&store, &job, dir.path(), &reference));
     let url = url::Url::parse(&reference.locators[0].value).unwrap();
-    let identity = AttachmentPartialIdentity {
-        ciphertext_digest: context.ciphertext_digest,
-        locator_digest: Sha256::digest(url.as_str().as_bytes()).into(),
-        etag: "\"v1\"".into(),
-        total: len as u64,
-    };
-    assert!(checkpoint(
-        &store,
-        dir.path(),
-        &job,
-        &identity,
-        &prefix,
-        crate::unix_now_seconds
-    ));
+    assert!(checkpoint_body(&context, url.as_str(), len, &prefix));
     let staging = dir.path().join("media-staging");
     let transport = crate::media::BlossomHttpTransport::new(true);
-    let fetch = || {
-        crate::media::fetch_blossom_file_with_transport(
-            url.as_str(),
-            &transport,
-            &staging,
-            context.ciphertext_digest,
-            crate::MAX_FILE_MEDIA_CIPHERTEXT_BYTES,
-            Arc::default(),
-            context.clone(),
-        )
-    };
+    let fetch = || fetch_file(url.as_str(), &transport, &staging, context.clone());
     let error = fetch().await.err().unwrap();
     if overflow {
         assert!(
@@ -634,13 +650,7 @@ async fn check_resume_failure(failure: ResumeFailure) {
             .unwrap()
             .is_none()
     );
-    assert!(
-        store
-            .app_storage()
-            .read_retained_attachment(&job.reference, crate::unix_now_seconds(), 0, 10)
-            .unwrap()
-            .is_none()
-    );
+    assert_no_retained_bytes(&store, &job);
     if !overflow {
         assert_eq!(fetch().await.unwrap().len, len as u64);
     }
@@ -725,15 +735,7 @@ async fn check_disk_reserve(length: ResponseLength) {
     let context = Arc::new(context);
     let staging = dir.path().join("media-staging");
     let transport = crate::media::BlossomHttpTransport::new(true);
-    let result = crate::media::fetch_blossom_file_with_transport(
-        &reference.locators[0].value,
-        &transport,
-        &staging,
-        context.ciphertext_digest,
-        crate::MAX_FILE_MEDIA_CIPHERTEXT_BYTES,
-        Arc::default(),
-        context,
-    );
+    let result = fetch_file(&reference.locators[0].value, &transport, &staging, context);
     assert!(
         matches!(
             result.await,
@@ -741,13 +743,7 @@ async fn check_disk_reserve(length: ResponseLength) {
         ),
         "disk pressure must park the job before private staging consumes the reserve"
     );
-    assert!(
-        store
-            .app_storage()
-            .read_retained_attachment(&job.reference, crate::unix_now_seconds(), 0, 10)
-            .unwrap()
-            .is_none()
-    );
+    assert_no_retained_bytes(&store, &job);
     assert_eq!(std::fs::read_dir(&staging).map_or(0, |dir| dir.count()), 0);
     server.await.unwrap();
 }
@@ -773,13 +769,10 @@ async fn file_attachment_corrupt_ciphertext_is_terminal_and_never_readable() {
     let (_, store) = client_at(dir.path(), &reference, true).await;
     let job = claim(&store);
     let context = Arc::new(resume_context(&store, &job, dir.path(), &reference));
-    let result = crate::media::fetch_blossom_file_with_transport(
+    let result = fetch_file(
         &reference.locators[0].value,
         &crate::media::BlossomHttpTransport::new(true),
         &dir.path().join("media-staging"),
-        context.ciphertext_digest,
-        crate::MAX_FILE_MEDIA_CIPHERTEXT_BYTES,
-        Arc::new(crate::MediaFileTransferControl::default()),
         context.clone(),
     )
     .await;
@@ -795,13 +788,7 @@ async fn file_attachment_corrupt_ciphertext_is_terminal_and_never_readable() {
             .unwrap()
             .is_none()
     );
-    assert!(
-        store
-            .app_storage()
-            .read_retained_attachment(&job.reference, crate::unix_now_seconds(), 0, 10)
-            .unwrap()
-            .is_none()
-    );
+    assert_no_retained_bytes(&store, &job);
     assert_eq!(
         std::fs::read_dir(dir.path().join("media-staging")).map_or(0, |d| d.count()),
         0
@@ -829,13 +816,10 @@ async fn file_redirect_limit_stops() {
     let (_, store) = client_at(dir.path(), &reference, true).await;
     let job = claim(&store);
     let context = Arc::new(resume_context(&store, &job, dir.path(), &reference));
-    let result = crate::media::fetch_blossom_file_with_transport(
+    let result = fetch_file(
         &reference.locators[0].value,
         &crate::media::BlossomHttpTransport::new(true),
         &dir.path().join("media-staging"),
-        context.ciphertext_digest,
-        crate::MAX_FILE_MEDIA_CIPHERTEXT_BYTES,
-        Arc::new(crate::MediaFileTransferControl::default()),
         context,
     )
     .await;
@@ -915,9 +899,7 @@ async fn attachment_resume_interrupted_transfer_reopens_and_publishes_verified_b
         )
         .await;
     });
-    let dir = tempfile::tempdir().unwrap();
-    let (client, store) = client_at(dir.path(), &reference, true).await;
-    let old = claim(&store);
+    let (dir, client, store, old) = claimed_download(&reference).await;
     let prepared = prepare(&client, reference.clone());
     assert!(matches!(
         prepared
@@ -926,19 +908,7 @@ async fn attachment_resume_interrupted_transfer_reopens_and_publishes_verified_b
         Err(AttachmentDownloadFailure::Retry(_))
     ));
     assert_eq!(partial(&store, &old).unwrap().received, prefix as u64);
-    assert!(
-        read_retained(
-            &store,
-            &client.app,
-            &client.state.label,
-            &old.reference,
-            crate::unix_now_seconds(),
-            0,
-            10
-        )
-        .unwrap()
-        .is_none()
-    );
+    assert_not_published(&store, &client, &old);
     store.close().unwrap();
     drop(client);
     drop(store);
@@ -1069,15 +1039,13 @@ async fn attachment_resume_validates_ranges_and_restarts_incompatible_responses(
                 }
             }
         });
-        let dir = tempfile::tempdir().unwrap();
-        let (client, store) = client_at(dir.path(), &reference, true).await;
-        let job = claim(&store);
-        let identity = identity(&reference, total as u64);
+        let (dir, client, store, job) = claimed_download(&reference).await;
+        let identity = checkpoint_identity(&reference, total);
         checkpoint(
             &store,
             dir.path(),
             &job,
-            &identity,
+            identity,
             &saved,
             crate::unix_now_seconds,
         );
@@ -1153,9 +1121,7 @@ async fn attachment_resume_cancellation_keeps_only_committed_ciphertext() {
         .await;
         std::future::pending::<()>().await;
     });
-    let dir = tempfile::tempdir().unwrap();
-    let (client, store) = client_at(dir.path(), &reference, true).await;
-    let job = claim(&store);
+    let (dir, client, store, job) = claimed_download(&reference).await;
     let prepared = prepare(&client, reference.clone());
     let task =
         tokio::spawn(prepared.run_classified(resume_context(&store, &job, dir.path(), &reference)));
@@ -1178,19 +1144,7 @@ async fn attachment_resume_cancellation_keeps_only_committed_ciphertext() {
         partial(&store, &next).unwrap().received,
         ATTACHMENT_CHECKPOINT_BYTES as u64
     );
-    assert!(
-        read_retained(
-            &store,
-            &client.app,
-            &client.state.label,
-            &next.reference,
-            crate::unix_now_seconds(),
-            0,
-            10
-        )
-        .unwrap()
-        .is_none()
-    );
+    assert_not_published(&store, &client, &next);
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
 }
@@ -1205,9 +1159,7 @@ async fn attachment_resume_without_strong_validator_uses_full_download() {
             request_headers(&mut socket).await;
             respond(&mut socket, "200 OK", etag, &cipher[..8], cipher.len()).await;
         });
-        let dir = tempfile::tempdir().unwrap();
-        let (client, store) = client_at(dir.path(), &reference, true).await;
-        let job = claim(&store);
+        let (dir, client, store, job) = claimed_download(&reference).await;
         let prepared = prepare(&client, reference.clone());
         assert!(
             prepared
@@ -1243,15 +1195,13 @@ async fn attachment_resume_failover_does_not_mix_locator_validators() {
         assert!(!request.contains("\r\nif-range:"));
         respond(&mut socket, "200 OK", "ETag: \"v1\"\r\n", &cipher, total).await;
     });
-    let dir = tempfile::tempdir().unwrap();
-    let (client, store) = client_at(dir.path(), &reference, true).await;
-    let job = claim(&store);
-    let identity = identity(&reference, total as u64);
+    let (dir, client, store, job) = claimed_download(&reference).await;
+    let identity = checkpoint_identity(&reference, total);
     checkpoint(
         &store,
         dir.path(),
         &job,
-        &identity,
+        identity,
         &saved,
         crate::unix_now_seconds,
     );
@@ -1348,22 +1298,13 @@ async fn attachment_resume_failed_fallback_preserves_prefix_across_reopen() {
                 _ => unreachable!(),
             }
         });
-        let dir = tempfile::tempdir().unwrap();
-        let (client, store) = client_at(dir.path(), &reference, true).await;
-        let job = claim(&store);
+        let (dir, client, store, job) = claimed_download(&reference).await;
         let context = resume_context(&store, &job, dir.path(), &reference);
-        assert!(checkpoint(
-            &store,
-            dir.path(),
-            &job,
-            &AttachmentPartialIdentity {
-                ciphertext_digest: context.ciphertext_digest,
-                locator_digest: Sha256::digest(reference.locators[0].value.as_bytes()).into(),
-                etag: "\"v1\"".into(),
-                total: total as u64,
-            },
-            &prefix,
-            crate::unix_now_seconds
+        assert!(checkpoint_body(
+            &context,
+            &reference.locators[0].value,
+            total,
+            &prefix
         ));
         let prepared = prepare(&client, reference.clone());
         assert!(matches!(
@@ -1398,9 +1339,7 @@ async fn attachment_resume_failed_fallback_preserves_prefix_across_reopen() {
 async fn attachment_resume_cleanup_error_preserves_terminal_integrity_failure() {
     let (listener, reference, mut cipher) =
         listener_fixture(b"must remain a terminal hash failure").await;
-    let dir = tempfile::tempdir().unwrap();
-    let (client, store) = client_at(dir.path(), &reference, true).await;
-    let job = claim(&store);
+    let (dir, client, store, job) = claimed_download(&reference).await;
     let closing = store.clone();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
@@ -1441,9 +1380,7 @@ async fn attachment_resume_complete_small_body_does_not_write_checkpoint() {
         )
         .await;
     });
-    let dir = tempfile::tempdir().unwrap();
-    let (client, store) = client_at(dir.path(), &reference, true).await;
-    let job = claim(&store);
+    let (dir, client, store, job) = claimed_download(&reference).await;
     let context = resume_context(&store, &job, dir.path(), &reference);
     let prepared = prepare(&client, reference.clone());
     let result = prepared.run_classified(context).await.unwrap();
@@ -1476,9 +1413,7 @@ async fn attachment_resume_full_disk_during_checkpoint_write_parks() {
             .await;
         let _ = socket.write_all(&cipher).await;
     });
-    let dir = tempfile::tempdir().unwrap();
-    let (client, store) = client_at(dir.path(), &reference, true).await;
-    let job = claim(&store);
+    let (dir, client, store, job) = claimed_download(&reference).await;
     let context = resume_context(&store, &job, dir.path(), &reference);
     context.media.simulate_full_wire_for_test(true);
     let media = context.media.clone();
@@ -1542,12 +1477,12 @@ async fn attachment_resume_disabled_acquisition_still_prunes_expired_checkpoints
     let (dir, mut client, store, reference) = offline_fixture().await;
     let job = claim(&store);
     let earlier = crate::unix_now_seconds() - 86401;
-    let identity = identity(&reference, 10);
+    let identity = checkpoint_identity(&reference, 10);
     assert!(checkpoint(
         &store,
         dir.path(),
         &job,
-        &identity,
+        identity,
         b"abc",
         earlier_clock
     ));
@@ -1611,22 +1546,13 @@ async fn attachment_resume_hash_failure_clears_redirected_replacement() {
         cipher[0] ^= 1;
         respond(&mut socket, "200 OK", "ETag: \"v2\"\r\n", &cipher, total).await;
     });
-    let dir = tempfile::tempdir().unwrap();
-    let (client, store) = client_at(dir.path(), &reference, true).await;
-    let job = claim(&store);
+    let (dir, client, store, job) = claimed_download(&reference).await;
     let context = resume_context(&store, &job, dir.path(), &reference);
-    assert!(checkpoint(
-        &store,
-        dir.path(),
-        &job,
-        &AttachmentPartialIdentity {
-            ciphertext_digest: context.ciphertext_digest,
-            locator_digest: Sha256::digest(reference.locators[0].value.as_bytes()).into(),
-            etag: "\"v1\"".into(),
-            total: total as u64,
-        },
-        &prefix,
-        crate::unix_now_seconds
+    assert!(checkpoint_body(
+        &context,
+        &reference.locators[0].value,
+        total,
+        &prefix
     ));
     let prepared = prepare(&client, reference);
     assert!(matches!(
@@ -1687,15 +1613,13 @@ async fn attachment_resume_hash_miss_retries_from_zero_after_reopen() {
                 }
                 respond(&mut socket, "200 OK", "ETag: \"v1\"\r\n", &body, total).await;
             });
-            let dir = tempfile::tempdir().unwrap();
-            let (client, store) = client_at(dir.path(), &reference, true).await;
-            let job = claim(&store);
-            let identity = identity(&reference, total as u64);
+            let (dir, client, store, job) = claimed_download(&reference).await;
+            let identity = checkpoint_identity(&reference, total);
             assert!(checkpoint(
                 &store,
                 dir.path(),
                 &job,
-                &identity,
+                identity,
                 &saved,
                 crate::unix_now_seconds
             ));
@@ -1777,9 +1701,7 @@ async fn attachment_controls_interrupt_http_and_release_capacity_without_publish
         let shared = RuntimeSharedServices::default();
         let (http, mut completions) = context();
         let mut admission = Admission::default();
-        schedule(&client, &shared, &http, &mut admission).unwrap();
-        admission.ready().await;
-        schedule(&client, &shared, &http, &mut admission).unwrap();
+        schedule_through_permit(&client, &shared, &http, &mut admission).await;
         started.await.unwrap();
         let entry = store
             .app_storage()
@@ -1887,9 +1809,7 @@ async fn attachment_body_idle_deadline_releases_global_capacity_and_retries() {
     let shared = RuntimeSharedServices::default();
     let (http, mut completions) = context();
     let mut admission = Admission::default();
-    schedule(&client, &shared, &http, &mut admission).unwrap();
-    admission.ready().await;
-    schedule(&client, &shared, &http, &mut admission).unwrap();
+    schedule_through_permit(&client, &shared, &http, &mut admission).await;
     let done = tokio::time::timeout(Duration::from_secs(40), completions.recv())
         .await
         .unwrap()
@@ -1938,8 +1858,7 @@ async fn attachment_http_attempt_budget_includes_transport_retries() {
                 .unwrap();
         }
     });
-    let dir = tempfile::tempdir().unwrap();
-    let (client, store) = opted_in_client(dir.path(), &reference).await;
+    let (dir, client, store) = host_download(&reference).await;
     let mut job = claim(&store);
     let asset = job.reference.clone();
     for _ in 0..4 {
@@ -2079,14 +1998,10 @@ async fn attachment_retained_media_body_is_not_downloaded_again() {
                 .is_err()
         );
     });
-    let dir = tempfile::tempdir().unwrap();
-    let (client, store) = opted_in_client(dir.path(), &reference).await;
+    let (dir, client, store) = host_download(&reference).await;
     let job = claim(&store);
     let group = GroupId::new(vec![0xab; 16]);
-    let prepared = client
-        .prepare_background_attachment_download(&group, reference.clone(), 64 * 1024 * 1024)
-        .unwrap()
-        .unwrap();
+    let prepared = prepare(&client, reference.clone());
     let result = prepared
         .run_classified(resume_context(&store, &job, dir.path(), &reference))
         .await;
@@ -2159,8 +2074,7 @@ async fn attachment_verified_http_body_publishes_after_permission_and_policy_rev
         request_headers(&mut socket).await;
         respond(&mut socket, "200 OK", "", &ciphertext, ciphertext.len()).await;
     });
-    let dir = tempfile::tempdir().unwrap();
-    let (client, store) = opted_in_client(dir.path(), &reference).await;
+    let (dir, client, store) = host_download(&reference).await;
     let job = claim(&store);
     let prepared = prepare(&client, reference.clone());
     let resume = resume_context(&store, &job, dir.path(), &reference);
@@ -2265,8 +2179,7 @@ async fn attachment_disk_pressure_parks_before_receipt_and_readmits_when_space_f
             let _ = socket.write_all(&cipher).await;
         }
     });
-    let dir = tempfile::tempdir().unwrap();
-    let (client, store) = opted_in_client(dir.path(), &reference).await;
+    let (dir, client, store) = host_download(&reference).await;
     let job = claim(&store);
     let mut context = resume_context(&store, &job, dir.path(), &reference);
     let unavailable_reserve = i64::MAX as u64 / 2;
@@ -2286,12 +2199,7 @@ async fn attachment_disk_pressure_parks_before_receipt_and_readmits_when_space_f
     );
     assert_eq!(status.due, None, "no timer runs while parked");
     assert_eq!(
-        store
-            .app_storage()
-            .attachment_transfer_status(GROUP, &"11".repeat(32), &"22".repeat(32), 0, 20, true)
-            .unwrap()
-            .unwrap()
-            .state,
+        transfer_status(&store.app_storage(), GROUP, 20).state,
         storage_sqlite::AttachmentTransferState::StorageBlocked
     );
     let now = crate::unix_now_seconds();
@@ -2363,9 +2271,7 @@ async fn attachment_missing_on_every_locator_fails_without_retry() {
             respond(&mut socket, status, "", &[], 0).await;
         }
     });
-    let dir = tempfile::tempdir().unwrap();
-    let (client, store) = client_at(dir.path(), &reference, true).await;
-    let job = claim(&store);
+    let (dir, client, store, job) = claimed_download(&reference).await;
     let prepared = prepare(&client, reference.clone());
     let result = prepared
         .run_classified(resume_context(&store, &job, dir.path(), &reference))
@@ -2380,12 +2286,7 @@ async fn attachment_missing_on_every_locator_fails_without_retry() {
     assert!(status.due.is_none());
     let now = crate::unix_now_seconds();
     assert_eq!(
-        store
-            .app_storage()
-            .attachment_transfer_status(GROUP, &"11".repeat(32), &"22".repeat(32), 0, now, true)
-            .unwrap()
-            .unwrap()
-            .state,
+        transfer_status(&store.app_storage(), GROUP, now).state,
         storage_sqlite::AttachmentTransferState::Failed
     );
     assert!(
