@@ -5505,7 +5505,7 @@ fn daemon_forwarded_send_supports_text_stdin_and_client_token() {
         "--client-token",
         "daemon-tok-1",
     ];
-    let first = run_json_with_stdin(home.path(), &send_args, &format!("{body}\n"));
+    let first = run_json_with_stdin_command(wn(home.path()), &send_args, &format!("{body}\n"));
     assert_eq!(first["status"], "completed");
     assert_eq!(first["client_token"], "daemon-tok-1");
     assert_eq!(
@@ -5513,7 +5513,7 @@ fn daemon_forwarded_send_supports_text_stdin_and_client_token() {
         serde_json::json!([first["message_id"]])
     );
 
-    let repeated = run_json_with_stdin(home.path(), &send_args, &format!("{body}\n"));
+    let repeated = run_json_with_stdin_command(wn(home.path()), &send_args, &format!("{body}\n"));
     assert_eq!(repeated, first);
 
     let status = run_json(
