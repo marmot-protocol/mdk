@@ -3135,6 +3135,17 @@ impl AccountManager {
         account_ref: &str,
         now_ms: u64,
     ) -> Result<RetentionSweepReport, AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.resolve(account_ref)?;
+        if account.signed_out && account.can_sign() {
+            // Retention is local storage work (mdk#4070): a signed-out
+            // account that keeps history needs its expired rows pruned
+            // without starting a signing worker or opening a relay-backed
+            // session. The storage path needs no signer.
+            return self
+                .app
+                .sweep_expired_retention_for_label(&account.label, now_ms);
+        }
         self.send_command(account_ref, |respond| {
             AccountWorkerCommand::SweepExpiredRetention { now_ms, respond }
         })
@@ -3146,6 +3157,15 @@ impl AccountManager {
         account_ref: &str,
         now_ms: u64,
     ) -> Result<Option<u64>, AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.resolve(account_ref)?;
+        if account.signed_out && account.can_sign() {
+            // Same local-only path as the sweep itself (mdk#4070), so a host
+            // with only signed-out accounts still gets a deadline to schedule.
+            return self
+                .app
+                .next_retention_sweep_due_for_label(&account.label, now_ms);
+        }
         self.read_command(
             account_ref,
             ReadClass::R3,

@@ -8940,6 +8940,130 @@ async fn app_runtime_retention_sweep_prunes_with_the_supplied_clock() {
     runtime.shutdown().await;
 }
 
+/// mdk#4070: a signed-out account that keeps its history can still have its
+/// expired disappearing messages swept (and scheduled) without a signing
+/// worker, signer, or relay connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_runtime_retention_sweep_runs_for_signed_out_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+
+    let (_relay, app, _url) = mock_app(&dir).await;
+    let mut alice = app.client("alice").await.unwrap();
+    let group_id = alice
+        .create_group("signed-out retention", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let group_id_hex = hex::encode(group_id.as_slice());
+    alice.update_message_retention(&group_id, 60).await.unwrap();
+    let sent = alice
+        .send(&group_id, b"expire while signed out")
+        .await
+        .unwrap();
+    let sent_id = sent.message_ids.into_iter().next().expect("send accepted");
+    let expires_at = app
+        .timeline_messages_with_query(
+            "alice",
+            TimelineMessageQuery {
+                group_id_hex: Some(group_id_hex.clone()),
+                ..TimelineMessageQuery::default()
+            },
+        )
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|message| message.message_id_hex == sent_id)
+        .and_then(|message| message.retention_expires_at)
+        .expect("expiring message pins retention_expires_at");
+    drop(alice);
+
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.start().await.unwrap();
+    runtime
+        .sign_out("alice", SignOutOptions::default())
+        .await
+        .unwrap();
+    assert!(home.account("alice").unwrap().signed_out);
+    assert!(
+        !runtime
+            .accounts()
+            .managed_accounts()
+            .unwrap()
+            .into_iter()
+            .find(|account| account.label == "alice")
+            .expect("signed-out account remains listed")
+            .running,
+        "sign-out must leave no running worker for the retention path"
+    );
+
+    let supplied_now_ms = expires_at.saturating_add(120).saturating_mul(1_000);
+    assert_eq!(
+        runtime
+            .next_retention_sweep_due("alice", supplied_now_ms)
+            .await
+            .unwrap(),
+        Some(supplied_now_ms),
+        "a signed-out account with an expired row is due now, without a worker"
+    );
+
+    let report = runtime
+        .sweep_expired_retention("alice", supplied_now_ms)
+        .await
+        .unwrap();
+    let outcome = report
+        .groups
+        .iter()
+        .find(|outcome| outcome.group_id_hex == group_id_hex)
+        .expect("signed-out sweep reports the group");
+    assert_eq!(outcome.status, RetentionSweepStatus::Pruned);
+    assert!(outcome.pruned_messages > 0);
+    assert_eq!(outcome.failure_kind, None);
+    assert!(
+        !app.timeline_messages_with_query(
+            "alice",
+            TimelineMessageQuery {
+                group_id_hex: Some(group_id_hex.clone()),
+                ..TimelineMessageQuery::default()
+            },
+        )
+        .unwrap()
+        .messages
+        .iter()
+        .any(|message| message.message_id_hex == sent_id),
+        "the expired row must be pruned for the signed-out account"
+    );
+    assert!(
+        !runtime
+            .accounts()
+            .managed_accounts()
+            .unwrap()
+            .into_iter()
+            .find(|account| account.label == "alice")
+            .expect("signed-out account remains listed")
+            .running,
+        "retention must not start the signing worker"
+    );
+
+    // A wiped/unknown account still errors instead of sweeping nothing.
+    assert!(
+        runtime
+            .sweep_expired_retention("missing", supplied_now_ms)
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime
+            .next_retention_sweep_due("missing", supplied_now_ms)
+            .await
+            .is_err()
+    );
+
+    runtime.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relay_app_runtime_synthesizes_initial_retention_row_on_join() {
     let dir = tempfile::tempdir().unwrap();

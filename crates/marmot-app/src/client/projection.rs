@@ -1767,18 +1767,6 @@ impl AppClient {
         )
     }
 
-    pub(crate) fn secure_delete_read_expired_plaintext_for_group_at(
-        &self,
-        group_id: &GroupId,
-        now_seconds: u64,
-    ) -> Result<SecureDeleteExpiredResult, AppError> {
-        self.app.secure_prune_read_expired_account_app_events(
-            &self.state.label,
-            &hex::encode(group_id.as_slice()),
-            now_seconds,
-        )
-    }
-
     fn deleted_event_scrub_horizons(
         &self,
         group_id: &GroupId,
