@@ -6,13 +6,34 @@
 //! carried meanwhile already cover them. A request counts as an announce
 //! whose `have` is empty.
 //!
-//! This state lives in memory. A reply lost to a restart waits for the
-//! announcer's next announce, which draws a new ranking.
+//! Pending responder asks and 24 h rate-limit timestamps are persisted in
+//! SQLite (`group_push_repair_asks`, `group_push_repair_replies`) so short-lived
+//! mobile sessions and `Frozen` (NSE) wakes do not lose repair obligations
+//! across restarts (#4666).
+//!
+//! Crash-safety note: each repair intent commits its pre-send SQLite claim
+//! before touching the network so termination after publication or outbox
+//! acceptance never replays already-sent lists or bypasses the 24-hour rate
+//! limit. A crash in the narrow window between committing that claim and
+//! transmitting the event drops this responder's attempt; recovery is handled
+//! by the other two ranked responders or the announcer's bounded retry.
+//!
+//! Multi-process note: a `Frozen` notification-extension wake may upsert a newer
+//! ask while an `Advance` process already holds an older in-memory copy of the
+//! same `(group, announcer_leaf, version)` key. If the `Advance` process clears
+//! its older ask concurrently, that rare overwrite is accepted and recoverable
+//! through the announcer's bounded retry or next announce. Once an ask holds an
+//! active multi-list claim (`claimed_at_ms.is_some()`), subsequent announces
+//! from the same peer leave that claimed ask intact so its remaining unsent
+//! lists still finish; a claimed ask still ends on max age, member departure,
+//! or group forget.
 
 use std::collections::{HashMap, HashSet};
 
 use cgka_traits::GroupId;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use storage_sqlite::{PushRepairClaimOutcome, SqliteAppStorage, StoredPushRepairAsk};
 
 use super::PushGossipGate;
 use crate::AppError;
@@ -26,18 +47,67 @@ const PUSH_REPAIR_RESPONDERS: usize = 3;
 /// announcer's leaf in one group.
 const PUSH_REPAIR_RATE_LIMIT_MS: i64 = 24 * 60 * 60 * 1_000;
 
+/// Maximum age of an unsent repair ask before a restarted device discards it
+/// rather than answering an ancient announce.
+const PUSH_REPAIR_ASK_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1_000;
+
 /// A record key: 4-tuple for `marmot-push-v1` or 6-tuple for `marmot-push-v2`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum PushRecordKey {
     V1(String, u32, PushPlatform, String),
     V2(String, u32, String, String, PushPlatform, String),
 }
 
 /// An ordering stamp: `owner_ts`, then the record digest as lowercase hex.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 enum PushStamp {
     V1(i64, String),
     V2(u64, String),
+}
+
+fn push_gossip_version_to_u8(version: PushGossipVersion) -> u8 {
+    match version {
+        PushGossipVersion::V1 => 1,
+        PushGossipVersion::V2 => 2,
+    }
+}
+
+fn push_gossip_version_from_u8(version: u8) -> Option<PushGossipVersion> {
+    match version {
+        1 => Some(PushGossipVersion::V1),
+        2 => Some(PushGossipVersion::V2),
+        _ => None,
+    }
+}
+
+fn encode_have_prefixes(have: &PushHave) -> Vec<u8> {
+    let mut prefixes = have.iter().copied().collect::<Vec<_>>();
+    prefixes.sort_unstable();
+    let mut bytes = Vec::with_capacity(prefixes.len().saturating_mul(8));
+    for prefix in prefixes {
+        bytes.extend_from_slice(&prefix);
+    }
+    bytes
+}
+
+fn decode_have_prefixes(bytes: &[u8]) -> Option<PushHave> {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    Some(chunks.iter().copied().collect())
+}
+
+fn encode_entries_json(
+    entries: &HashMap<PushRecordKey, PushStamp>,
+) -> Result<String, serde_json::Error> {
+    let pairs: Vec<(&PushRecordKey, &PushStamp)> = entries.iter().collect();
+    serde_json::to_string(&pairs)
+}
+
+fn decode_entries_json(json: &str) -> Result<HashMap<PushRecordKey, PushStamp>, serde_json::Error> {
+    let pairs: Vec<(PushRecordKey, PushStamp)> = serde_json::from_str(json)?;
+    Ok(pairs.into_iter().collect())
 }
 
 impl PushStamp {
@@ -60,9 +130,120 @@ pub(crate) struct PushRepairs {
 }
 
 impl PushRepairs {
+    /// Load persisted repair asks and rate-limit timestamps from SQLite without
+    /// mutating the database, so `Frozen` opens remain read-only.
+    pub(crate) fn load(storage: &SqliteAppStorage) -> Self {
+        let mut repairs = Self::default();
+        match storage.push_repair_asks() {
+            Ok(rows) => {
+                for row in rows {
+                    let Some(version) = push_gossip_version_from_u8(row.gossip_version) else {
+                        continue;
+                    };
+                    let Ok(group_bytes) = hex::decode(&row.group_id_hex) else {
+                        continue;
+                    };
+                    let Ok(rank) = usize::try_from(row.rank) else {
+                        continue;
+                    };
+                    if rank >= PUSH_REPAIR_RESPONDERS {
+                        continue;
+                    }
+                    let Some(have) = decode_have_prefixes(&row.have_prefixes) else {
+                        continue;
+                    };
+                    let Ok(covered) = decode_entries_json(&row.covered_json) else {
+                        continue;
+                    };
+                    let reply = match (row.decided_due_at_ms, row.decided_lacking_json.as_deref()) {
+                        (Some(due_at_ms), Some(lacking_json)) => {
+                            let Ok(lacking) = decode_entries_json(lacking_json) else {
+                                continue;
+                            };
+                            Some(PushRepairReply { due_at_ms, lacking })
+                        }
+                        (None, None) => None,
+                        _ => continue,
+                    };
+                    if row.claimed_at_ms.is_some() && reply.is_none() {
+                        continue;
+                    }
+                    repairs.asks.insert(
+                        (GroupId::new(group_bytes), row.announcer_leaf_index, version),
+                        PushRepairAsk {
+                            rank,
+                            epoch: row.source_epoch,
+                            created_at_ms: row.created_at_ms,
+                            have,
+                            covered,
+                            reply,
+                            claimed_at_ms: row.claimed_at_ms,
+                        },
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "marmot_app::notifications",
+                    method = "push_repairs_load",
+                    error_kind = AppError::from(error).privacy_safe_kind(),
+                    "persisted push repair asks could not be loaded",
+                );
+            }
+        }
+        match storage.push_repair_replies() {
+            Ok(rows) => {
+                for row in rows {
+                    let Some(version) = push_gossip_version_from_u8(row.gossip_version) else {
+                        continue;
+                    };
+                    let Ok(group_bytes) = hex::decode(&row.group_id_hex) else {
+                        continue;
+                    };
+                    repairs.replied_at_ms.insert(
+                        (GroupId::new(group_bytes), row.announcer_leaf_index, version),
+                        row.replied_at_ms,
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "marmot_app::notifications",
+                    method = "push_repairs_load",
+                    error_kind = AppError::from(error).privacy_safe_kind(),
+                    "persisted push repair replies could not be loaded",
+                );
+            }
+        }
+        repairs
+    }
+
     /// Whether an ask is held, to decide or reply to (mdk#2923).
     pub(crate) fn holds_asks(&self) -> bool {
         !self.asks.is_empty()
+    }
+
+    /// Distinct groups currently holding at least one repair ask.
+    pub(super) fn group_ids(&self) -> HashSet<GroupId> {
+        self.asks
+            .keys()
+            .map(|(group_id, _, _)| group_id.clone())
+            .collect()
+    }
+
+    /// Groups with an undecided ask or a decided ask whose reply deadline has
+    /// already arrived (so catch-up settle is what gates them).
+    pub(super) fn groups_awaiting_settle(&self, now_ms: i64) -> HashSet<GroupId> {
+        self.asks
+            .iter()
+            .filter_map(|((group_id, _, _), ask)| {
+                let needs_settle = ask
+                    .reply
+                    .as_ref()
+                    .is_none_or(|reply| reply.due_at_ms <= now_ms);
+                needs_settle.then(|| group_id.clone())
+            })
+            .collect()
     }
 }
 
@@ -75,12 +256,21 @@ struct PushRepairAsk {
     rank: usize,
     /// The epoch of the group message that carried it.
     epoch: u64,
+    /// When this device recorded the ask (Unix ms), used to expire ancient asks.
+    created_at_ms: i64,
     have: PushHave,
     /// For each record key, the highest stamp among the kind 448 and 449
     /// entries this device processed since, carried in `epoch` or later.
     covered: HashMap<PushRecordKey, PushStamp>,
     /// Set once this device decided to reply.
     reply: Option<PushRepairReply>,
+    /// Set once the first intent of a multi-list reply has claimed the 24 h
+    /// rate-limit slot in SQLite (and while any repair send step is in flight);
+    /// preserves the active reply across subsequent announces from the same
+    /// peer so remaining unsent lists resume across transient errors or
+    /// restarts without replaying sent lists. A claimed ask still ends on
+    /// `PUSH_REPAIR_ASK_MAX_AGE_MS`, member departure, or group forget.
+    claimed_at_ms: Option<i64>,
 }
 
 /// A reply waiting for its rank's slots: when it is due, and what the
@@ -129,6 +319,35 @@ impl PushRepairs {
             .get(peer)
             .is_some_and(|replied| now_ms.saturating_sub(*replied) < PUSH_REPAIR_RATE_LIMIT_MS)
     }
+
+    fn record_replied_at(&mut self, peer: &PushRepairPeer, replied_at_ms: i64) {
+        self.replied_at_ms
+            .entry(peer.clone())
+            .and_modify(|existing| *existing = (*existing).max(replied_at_ms))
+            .or_insert(replied_at_ms);
+    }
+}
+
+fn merge_covered_entries(
+    covered: &mut HashMap<PushRecordKey, PushStamp>,
+    entries: &[PushEntry],
+) -> bool {
+    let mut changed = false;
+    for (key, stamp) in entries {
+        match covered.get_mut(key) {
+            Some(existing) => {
+                if *existing < *stamp {
+                    *existing = stamp.clone();
+                    changed = true;
+                }
+            }
+            None => {
+                covered.insert(key.clone(), stamp.clone());
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 #[cfg(all(test, feature = "test-policy-overrides"))]
@@ -145,6 +364,17 @@ impl PushRepairs {
         for replied_at_ms in self.replied_at_ms.values_mut() {
             *replied_at_ms = replied_at_ms.saturating_sub(PUSH_REPAIR_RATE_LIMIT_MS);
         }
+    }
+
+    /// Drop the in-memory rate-limit cache without touching SQLite, simulating
+    /// a `PushRepairs::load()` read failure on `group_push_repair_replies`.
+    pub(crate) fn test_clear_in_memory_replied_at(&mut self) {
+        self.replied_at_ms.clear();
+    }
+
+    /// Whether any in-memory repair ask currently carries `claimed_at_ms`.
+    pub(crate) fn test_any_ask_claimed(&self) -> bool {
+        self.asks.values().any(|ask| ask.claimed_at_ms.is_some())
     }
 }
 
@@ -202,6 +432,15 @@ fn removal_entry_v2(tombstone: &notifications::StoredPushTokenTombstoneV2) -> Pu
         ),
         PushStamp::V2(removal.owner_ts, tombstone.record_digest.clone()),
     )
+}
+
+/// Prepared kind 448 and 449 intents for one repair reply paired with the
+/// exact entries each intent carries, so each step can advance durable cover
+/// atomically before emitting on the network.
+struct PreparedPushRepairLists {
+    token_lists: usize,
+    removal_lists: usize,
+    steps: Vec<(crate::messages::AppMessageIntent, Vec<PushEntry>)>,
 }
 
 /// The relayable entries `group_id_hex` holds for one wire version: each record
@@ -319,10 +558,33 @@ impl AppClient {
         leaves: impl IntoIterator<Item = u32>,
         have: PushHave,
     ) {
-        let (group_id, announcer_leaf, _) = &peer;
+        if self
+            .push_repairs
+            .asks
+            .get(&peer)
+            .is_some_and(|ask| ask.claimed_at_ms.is_some())
+        {
+            return;
+        }
+        let (group_id, announcer_leaf, version) = &peer;
         let group_id = group_id.clone();
+        let group_id_hex = hex::encode(group_id.as_slice());
         let announcer_leaf = *announcer_leaf;
-        self.push_repairs.asks.remove(&peer);
+        let version_u8 = push_gossip_version_to_u8(*version);
+        if self.push_repairs.asks.remove(&peer).is_some()
+            && let Err(error) = self.app.delete_push_repair_ask(
+                &self.state.label,
+                &group_id_hex,
+                announcer_leaf,
+                version_u8,
+            )
+        {
+            super::push_warning(
+                "note_push_repair_ask",
+                &error,
+                "superseded push repair ask was not deleted",
+            );
+        }
         let Some(announce_id) = hex::decode(announce_id_hex)
             .ok()
             .and_then(|id| <[u8; 32]>::try_from(id).ok())
@@ -346,17 +608,42 @@ impl AppClient {
         else {
             return;
         };
+        let created_at_ms = self.push_now_ms();
+        let stored = StoredPushRepairAsk {
+            group_id_hex,
+            announcer_leaf_index: announcer_leaf,
+            gossip_version: version_u8,
+            rank: u32::try_from(rank).unwrap_or(u32::MAX),
+            source_epoch: epoch,
+            have_prefixes: encode_have_prefixes(&have),
+            covered_json: "[]".to_owned(),
+            decided_due_at_ms: None,
+            decided_lacking_json: None,
+            created_at_ms,
+            claimed_at_ms: None,
+        };
+        if let Err(error) = self.app.upsert_push_repair_ask(&self.state.label, &stored) {
+            super::push_warning(
+                "note_push_repair_ask",
+                &error,
+                "push repair ask was not persisted",
+            );
+        }
         self.push_repairs.asks.insert(
             peer,
             PushRepairAsk {
                 rank,
                 epoch,
+                created_at_ms,
                 have,
                 covered: HashMap::new(),
                 reply: None,
+                claimed_at_ms: None,
             },
         );
-        self.push_registration_share_queued = true;
+        if self.app.cursor_persistence() != crate::CursorPersistence::Frozen {
+            self.push_registration_share_queued = true;
+        }
     }
 
     /// Note the verified v1 entries of a kind 448 or 449 carried in `group_id`
@@ -430,25 +717,82 @@ impl AppClient {
         version: PushGossipVersion,
         entries: &[PushEntry],
     ) {
-        for ((group, _, ask_version), ask) in &mut self.push_repairs.asks {
+        let mut updated_covers = Vec::new();
+        for ((group, announcer_leaf, ask_version), ask) in &mut self.push_repairs.asks {
             if group != group_id || *ask_version != version || ask.epoch > epoch {
                 continue;
             }
-            for (key, stamp) in entries {
-                let covered = ask
-                    .covered
-                    .entry(key.clone())
-                    .or_insert_with(|| stamp.clone());
-                if *covered < *stamp {
-                    *covered = stamp.clone();
+            let changed = merge_covered_entries(&mut ask.covered, entries);
+            if changed && let Ok(covered_json) = encode_entries_json(&ask.covered) {
+                updated_covers.push((*announcer_leaf, covered_json));
+            }
+        }
+        if !updated_covers.is_empty() {
+            let group_id_hex = hex::encode(group_id.as_slice());
+            let version_u8 = push_gossip_version_to_u8(version);
+            for (announcer_leaf, covered_json) in updated_covers {
+                if let Err(error) = self.app.update_push_repair_ask_cover(
+                    &self.state.label,
+                    &group_id_hex,
+                    announcer_leaf,
+                    version_u8,
+                    &covered_json,
+                ) {
+                    super::push_warning(
+                        "apply_push_repair_cover",
+                        &error,
+                        "push repair ask cover was not persisted",
+                    );
                 }
             }
+        }
+    }
+
+    fn delete_persisted_push_repair_ask(&self, peer: &PushRepairPeer) {
+        let group_id_hex = hex::encode(peer.0.as_slice());
+        let version_u8 = push_gossip_version_to_u8(peer.2);
+        if let Err(error) =
+            self.app
+                .delete_push_repair_ask(&self.state.label, &group_id_hex, peer.1, version_u8)
+        {
+            super::push_warning(
+                "delete_persisted_push_repair_ask",
+                &error,
+                "push repair ask was not deleted",
+            );
         }
     }
 
     /// `leaves` left `group_id`.
     pub(crate) fn forget_push_repair_leaves(&mut self, group_id: &GroupId, leaves: &[u32]) {
         self.push_repairs.forget_leaves(group_id, leaves);
+        if !leaves.is_empty()
+            && let Err(error) = self.app.delete_push_repair_state_for_leaves(
+                &self.state.label,
+                &hex::encode(group_id.as_slice()),
+                leaves,
+            )
+        {
+            super::push_warning(
+                "forget_push_repair_leaves",
+                &error,
+                "departed leaves push repair state was not deleted",
+            );
+        }
+    }
+
+    #[cfg(all(test, feature = "test-policy-overrides"))]
+    pub(crate) fn clear_push_repairs(&mut self) {
+        *self.push_repairs = PushRepairs::default();
+        let _ = self.app.clear_all_push_repair_state(&self.state.label);
+    }
+
+    #[cfg(all(test, feature = "test-policy-overrides"))]
+    pub(crate) fn test_age_push_repair_replies_past_rate_limit(&mut self) {
+        self.push_repairs.test_age_replies_past_rate_limit();
+        let _ = self
+            .app
+            .age_push_repair_replies_by(&self.state.label, PUSH_REPAIR_RATE_LIMIT_MS);
     }
 
     /// Earliest strictly future reply deadline across decided repair asks whose
@@ -456,6 +800,9 @@ impl AppClient {
     /// (`NotYet`) groups return `None` so `Job::Push` never busy-loops on a
     /// zero-duration wait.
     pub(super) fn next_future_push_repair_due_at_ms(&self, now_ms: i64) -> Option<i64> {
+        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+            return None;
+        }
         self.push_repairs
             .asks
             .iter()
@@ -476,20 +823,24 @@ impl AppClient {
 
     /// Whether repair work is due in a group whose state does not hold it
     /// back: an ask to decide once this device has processed what it was
-    /// catching up on, or a reply whose slots have passed.
+    /// catching up on, or a reply whose slots have passed and whose group has
+    /// settled after any restart catch-up.
     pub(crate) fn has_due_push_repair(&self) -> bool {
+        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+            return false;
+        }
         let now_ms = self.push_now_ms();
-        let settled = self
-            .push_fetch_clock
-            .settled(self.push_announce_timing.catch_up_settle, now_ms);
+        let settle = self.push_announce_timing.catch_up_settle;
         self.push_repairs
             .asks
             .iter()
             .any(|((group_id, _, _), ask)| {
-                let due = match &ask.reply {
-                    None => settled,
-                    Some(reply) => reply.due_at_ms <= now_ms,
-                };
+                let settled = self.push_fetch_clock.settled_for(group_id, settle, now_ms);
+                let due = settled
+                    && match &ask.reply {
+                        None => true,
+                        Some(reply) => reply.due_at_ms <= now_ms,
+                    };
                 due && !matches!(
                     self.push_gossip_gate(&hex::encode(group_id.as_slice()), None),
                     PushGossipGate::NotYet
@@ -497,33 +848,86 @@ impl AppClient {
             })
     }
 
-    /// Decide every ask received since this device last could, then send
-    /// every reply whose slots have passed. Returns whether a reply that
-    /// could be sent failed and remains owed.
-    ///
-    /// Asks wait until this client has watched the device able to fetch for
-    /// the settle time, so a device catching up decides only once it has
-    /// processed the backlog, and replies others already sent can cancel its
-    /// own. Its slots count from then.
-    pub(crate) async fn send_due_push_repairs(&mut self) -> bool {
-        if self.push_repairs.asks.is_empty() {
-            return false;
+    /// Decide every settled undecided repair ask and prune expired repair
+    /// state. Called from `Job::Push` right after advancing the fetch clock so
+    /// jittered reply deadlines are armed directly without an extra retry hop.
+    pub(crate) fn decide_due_push_repairs(&mut self) {
+        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen
+            || (self.push_repairs.asks.is_empty() && self.push_repairs.replied_at_ms.is_empty())
+        {
+            return;
         }
         let now_ms = self.push_now_ms();
-        if self
-            .push_fetch_clock
-            .settled(self.push_announce_timing.catch_up_settle, now_ms)
-        {
-            self.decide_push_repairs(now_ms);
-        }
-        let due = self
+        self.prune_expired_push_repair_state(now_ms);
+        self.decide_push_repairs(now_ms);
+    }
+
+    fn prune_expired_push_repair_state(&mut self, now_ms: i64) {
+        let expired_asks = self
             .push_repairs
             .asks
             .iter()
             .filter(|(_, ask)| {
-                ask.reply
-                    .as_ref()
-                    .is_some_and(|reply| reply.due_at_ms <= now_ms)
+                now_ms.saturating_sub(ask.created_at_ms) >= PUSH_REPAIR_ASK_MAX_AGE_MS
+            })
+            .map(|(peer, _)| peer.clone())
+            .collect::<Vec<_>>();
+        for peer in expired_asks {
+            self.push_repairs.asks.remove(&peer);
+            self.delete_persisted_push_repair_ask(&peer);
+        }
+
+        let cutoff_ms = now_ms.saturating_sub(PUSH_REPAIR_RATE_LIMIT_MS);
+        let had_expired_replies = self
+            .push_repairs
+            .replied_at_ms
+            .values()
+            .any(|replied_at_ms| *replied_at_ms <= cutoff_ms);
+        if had_expired_replies {
+            self.push_repairs
+                .replied_at_ms
+                .retain(|_, replied_at_ms| *replied_at_ms > cutoff_ms);
+            if let Err(error) = self
+                .app
+                .prune_push_repair_replies_before(&self.state.label, cutoff_ms)
+            {
+                super::push_warning(
+                    "prune_expired_push_repair_state",
+                    &error,
+                    "expired push repair rate-limit entries were not pruned",
+                );
+            }
+        }
+    }
+
+    /// Decide every ask received since this device last could, then send
+    /// every reply whose slots have passed once its group's catch-up settled.
+    /// Returns whether a reply that could be sent failed and remains owed.
+    ///
+    /// Asks wait until this client has watched the group able to fetch for
+    /// the settle time, so a device catching up decides (and after a restart,
+    /// sends an already-decided reply) only once it has processed the backlog,
+    /// and replies others already sent can cancel its own.
+    pub(crate) async fn send_due_push_repairs(&mut self) -> bool {
+        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen
+            || self.push_repairs.asks.is_empty()
+        {
+            return false;
+        }
+        let now_ms = self.push_now_ms();
+        self.prune_expired_push_repair_state(now_ms);
+        self.decide_push_repairs(now_ms);
+        let settle = self.push_announce_timing.catch_up_settle;
+        let due = self
+            .push_repairs
+            .asks
+            .iter()
+            .filter(|((group_id, _, _), ask)| {
+                self.push_fetch_clock.settled_for(group_id, settle, now_ms)
+                    && ask
+                        .reply
+                        .as_ref()
+                        .is_some_and(|reply| reply.due_at_ms <= now_ms)
             })
             .map(|(peer, _)| peer.clone())
             .collect::<Vec<_>>();
@@ -534,14 +938,17 @@ impl AppClient {
         pending
     }
 
-    /// Decide whether to reply to each undecided ask whose group can take
-    /// gossip now; drop it when not.
+    /// Decide whether to reply to each undecided ask whose group has settled
+    /// and can take gossip now; drop it when not.
     fn decide_push_repairs(&mut self, now_ms: i64) {
+        let settle = self.push_announce_timing.catch_up_settle;
         let undecided = self
             .push_repairs
             .asks
             .iter()
-            .filter(|(_, ask)| ask.reply.is_none())
+            .filter(|((group_id, _, _), ask)| {
+                ask.reply.is_none() && self.push_fetch_clock.settled_for(group_id, settle, now_ms)
+            })
             .map(|(peer, _)| peer.clone())
             .collect::<Vec<_>>();
         let mut replies = 0_u64;
@@ -552,6 +959,7 @@ impl AppClient {
                 PushGossipGate::NotYet => continue,
                 PushGossipGate::Void => {
                     self.push_repairs.asks.remove(&peer);
+                    self.delete_persisted_push_repair_ask(&peer);
                     dropped += 1;
                     continue;
                 }
@@ -559,13 +967,42 @@ impl AppClient {
             }
             match self.push_repair_decision(&peer, now_ms) {
                 Ok(Some(reply)) => {
+                    let due_at_ms = reply.due_at_ms;
+                    let lacking_json = encode_entries_json(&reply.lacking);
                     if let Some(ask) = self.push_repairs.asks.get_mut(&peer) {
                         ask.reply = Some(reply);
                         replies += 1;
                     }
+                    match lacking_json {
+                        Ok(lacking_json) => {
+                            if let Err(error) = self.app.update_push_repair_ask_decision(
+                                &self.state.label,
+                                &group_id_hex,
+                                peer.1,
+                                push_gossip_version_to_u8(peer.2),
+                                due_at_ms,
+                                &lacking_json,
+                            ) {
+                                super::push_warning(
+                                    "decide_push_repairs",
+                                    &error,
+                                    "push repair decision was not persisted",
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                target: "marmot_app::notifications",
+                                method = "decide_push_repairs",
+                                error_kind = AppError::from(error).privacy_safe_kind(),
+                                "push repair decision serialization failed",
+                            );
+                        }
+                    }
                 }
                 Ok(None) => {
                     self.push_repairs.asks.remove(&peer);
+                    self.delete_persisted_push_repair_ask(&peer);
                     dropped += 1;
                 }
                 Err(error) => {
@@ -576,6 +1013,7 @@ impl AppClient {
                         "push repair decision failed",
                     );
                     self.push_repairs.asks.remove(&peer);
+                    self.delete_persisted_push_repair_ask(&peer);
                     dropped += 1;
                 }
             }
@@ -658,31 +1096,104 @@ impl AppClient {
         }))
     }
 
+    fn snapshot_push_repair_ask(&self, peer: &PushRepairPeer) -> Option<StoredPushRepairAsk> {
+        let ask = self.push_repairs.asks.get(peer)?;
+        let covered_json = encode_entries_json(&ask.covered).ok()?;
+        let (decided_due_at_ms, decided_lacking_json) = match &ask.reply {
+            Some(reply) => (
+                Some(reply.due_at_ms),
+                Some(encode_entries_json(&reply.lacking).ok()?),
+            ),
+            None => (None, None),
+        };
+        Some(StoredPushRepairAsk {
+            group_id_hex: hex::encode(peer.0.as_slice()),
+            announcer_leaf_index: peer.1,
+            gossip_version: push_gossip_version_to_u8(peer.2),
+            rank: u32::try_from(ask.rank).unwrap_or(u32::MAX),
+            source_epoch: ask.epoch,
+            have_prefixes: encode_have_prefixes(&ask.have),
+            covered_json,
+            decided_due_at_ms,
+            decided_lacking_json,
+            created_at_ms: ask.created_at_ms,
+            claimed_at_ms: ask.claimed_at_ms,
+        })
+    }
+
+    fn snapshot_remaining_push_repair_ask(
+        &self,
+        peer: &PushRepairPeer,
+        step_entries: &[PushEntry],
+        claim_at_ms: i64,
+    ) -> Option<StoredPushRepairAsk> {
+        let ask = self.push_repairs.asks.get(peer)?;
+        let mut next_covered = ask.covered.clone();
+        merge_covered_entries(&mut next_covered, step_entries);
+        let covered_json = encode_entries_json(&next_covered).ok()?;
+        let reply = ask.reply.as_ref()?;
+        let decided_lacking_json = encode_entries_json(&reply.lacking).ok()?;
+        Some(StoredPushRepairAsk {
+            group_id_hex: hex::encode(peer.0.as_slice()),
+            announcer_leaf_index: peer.1,
+            gossip_version: push_gossip_version_to_u8(peer.2),
+            rank: u32::try_from(ask.rank).unwrap_or(u32::MAX),
+            source_epoch: ask.epoch,
+            have_prefixes: encode_have_prefixes(&ask.have),
+            covered_json,
+            decided_due_at_ms: Some(reply.due_at_ms),
+            decided_lacking_json: Some(decided_lacking_json),
+            created_at_ms: ask.created_at_ms,
+            claimed_at_ms: Some(claim_at_ms),
+        })
+    }
+
     /// Send `peer` the reply this device decided on, less what entries
     /// processed since cover: for each item, what this device now holds for
     /// its record key, when that is as new as the item and the announcer
-    /// lacks it. Returns whether the reply failed and remains owed.
+    /// lacks it. Returns whether a remaining reply list failed and stays owed.
+    ///
+    /// Commits a per-intent pre-send SQLite claim (`claim_push_repair_send_step`)
+    /// before emitting each list on the network so termination or a post-publish
+    /// checkpoint error never replays already-sent lists or bypasses the 24-hour
+    /// rate limit, while a confirmed pre-admission failure on a later list
+    /// preserves the unsent suffix for retry or reopen.
     async fn send_push_repair(&mut self, peer: &PushRepairPeer) -> bool {
         let group_id = &peer.0;
         let version = peer.2;
+        let version_u8 = push_gossip_version_to_u8(version);
         let group_id_hex = hex::encode(group_id.as_slice());
         match self.push_gossip_gate(&group_id_hex, None) {
             PushGossipGate::NotYet => return false,
             PushGossipGate::Void => {
                 self.push_repairs.asks.remove(peer);
+                self.delete_persisted_push_repair_ask(peer);
                 return false;
             }
             PushGossipGate::Due => {}
         }
+        let Some((ask_epoch, ask_created_at_ms, mut active_claim_at_ms)) = self
+            .push_repairs
+            .asks
+            .get(peer)
+            .map(|ask| (ask.epoch, ask.created_at_ms, ask.claimed_at_ms))
+        else {
+            return false;
+        };
         let now_ms = self.push_now_ms();
-        if self.push_repairs.rate_limited(peer, now_ms) {
+        // Only enforce the in-memory 24 h rate limit before the first list of
+        // this reply claims its slot; continuing an already-claimed multi-list
+        // reply must finish its remaining unsent lists.
+        if active_claim_at_ms.is_none() && self.push_repairs.rate_limited(peer, now_ms) {
             self.push_repairs.asks.remove(peer);
+            self.delete_persisted_push_repair_ask(peer);
             return false;
         }
-        let lists = match self.push_repair_lists(peer) {
-            Ok(Some(lists)) => lists,
+        let prepared = match self.push_repair_lists(peer) {
+            Ok(Some(prepared)) => prepared,
             Ok(None) => {
                 self.push_repairs.asks.remove(peer);
+                self.delete_persisted_push_repair_ask(peer);
                 tracing::debug!(
                     target: "marmot_app::notifications",
                     method = "send_push_repair",
@@ -697,21 +1208,66 @@ impl AppClient {
                     "push repair reply preparation failed",
                 );
                 self.push_repairs.asks.remove(peer);
+                self.delete_persisted_push_repair_ask(peer);
                 return false;
             }
         };
-        let token_lists = lists.token_lists.len();
-        let removal_lists = lists.removal_lists.len();
-        for intent in lists.intents(version) {
-            match self.send_app_event(group_id, intent).await {
-                Ok(_) => {}
-                // The group's state changed since it was checked; its next
-                // announce draws a new ranking.
-                Err(
-                    AppError::GroupRemoved(_)
-                    | AppError::GroupDisbanding(_)
-                    | AppError::UserBlocked,
-                ) => {
+        let token_lists = prepared.token_lists;
+        let removal_lists = prepared.removal_lists;
+        let total_steps = prepared.steps.len();
+
+        for (idx, (intent, step_entries)) in prepared.steps.into_iter().enumerate() {
+            let is_last = idx + 1 == total_steps;
+            let is_same_ask = self.push_repairs.asks.get(peer).is_some_and(|ask| {
+                ask.epoch == ask_epoch
+                    && ask.created_at_ms == ask_created_at_ms
+                    && ask.reply.is_some()
+            });
+            if !is_same_ask {
+                // Superseded by a newer announce or cleared by leaf departure
+                // while an earlier list was sending.
+                return false;
+            }
+            let Some(pre_step_ask) = self.snapshot_push_repair_ask(peer) else {
+                self.push_repairs.asks.remove(peer);
+                self.delete_persisted_push_repair_ask(peer);
+                return false;
+            };
+            let step_claim_at_ms = active_claim_at_ms.unwrap_or_else(|| self.push_now_ms());
+            let rate_limit_cutoff_ms = step_claim_at_ms.saturating_sub(PUSH_REPAIR_RATE_LIMIT_MS);
+            let remaining_ask = if is_last {
+                None
+            } else {
+                let Some(next_ask) =
+                    self.snapshot_remaining_push_repair_ask(peer, &step_entries, step_claim_at_ms)
+                else {
+                    self.push_repairs.asks.remove(peer);
+                    self.delete_persisted_push_repair_ask(peer);
+                    return false;
+                };
+                Some(next_ask)
+            };
+            // Atomically enforce membership + 24 h rate limit and persist this
+            // list's claim before touching the network.
+            let previous_replied_at_ms = match self.app.claim_push_repair_send_step(
+                &self.state.label,
+                &group_id_hex,
+                peer.1,
+                version_u8,
+                step_claim_at_ms,
+                rate_limit_cutoff_ms,
+                active_claim_at_ms,
+                remaining_ask.as_ref(),
+            ) {
+                Ok(PushRepairClaimOutcome::Claimed {
+                    previous_replied_at_ms,
+                }) => previous_replied_at_ms,
+                Ok(PushRepairClaimOutcome::RateLimited { replied_at_ms }) => {
+                    self.push_repairs.asks.remove(peer);
+                    self.push_repairs.record_replied_at(peer, replied_at_ms);
+                    return false;
+                }
+                Ok(PushRepairClaimOutcome::GroupNotMember) => {
                     self.push_repairs.asks.remove(peer);
                     return false;
                 }
@@ -719,16 +1275,144 @@ impl AppClient {
                     super::push_warning(
                         "send_push_repair",
                         &error,
-                        "push repair reply remains owed",
+                        "push repair reply intent was not persisted; send deferred",
                     );
                     return true;
                 }
+            };
+
+            // Mark the in-memory ask claimed before awaiting the network send
+            // so a kind 447 arriving mid-send (processed during
+            // `sync_runtime_groups_for_send`) cannot clobber the active claim.
+            if let Some(ask) = self.push_repairs.asks.get_mut(peer) {
+                ask.claimed_at_ms = Some(step_claim_at_ms);
+            }
+
+            let mut intent_admitted_or_unknown = false;
+            match self
+                .send_app_event_tracking_admission(
+                    group_id,
+                    intent,
+                    &mut intent_admitted_or_unknown,
+                )
+                .await
+            {
+                Ok(_) => {
+                    active_claim_at_ms = Some(step_claim_at_ms);
+                    self.push_repairs.record_replied_at(peer, step_claim_at_ms);
+                    let same_ask = self.push_repairs.asks.get(peer).is_some_and(|ask| {
+                        ask.epoch == ask_epoch
+                            && ask.created_at_ms == ask_created_at_ms
+                            && ask.reply.is_some()
+                    });
+                    if same_ask {
+                        if is_last {
+                            self.push_repairs.asks.remove(peer);
+                        } else if let Some(ask) = self.push_repairs.asks.get_mut(peer) {
+                            merge_covered_entries(&mut ask.covered, &step_entries);
+                            ask.claimed_at_ms = Some(step_claim_at_ms);
+                        }
+                    }
+                }
+                Err(error) if intent_admitted_or_unknown => {
+                    // The intent was already published, durably queued, or left
+                    // with ambiguous wire exposure before this error (e.g., a
+                    // post-publish checkpoint failure). Keep the committed
+                    // SQLite claim rather than rolling it back and replaying.
+                    self.push_repairs.record_replied_at(peer, step_claim_at_ms);
+                    let same_ask = self.push_repairs.asks.get(peer).is_some_and(|ask| {
+                        ask.epoch == ask_epoch
+                            && ask.created_at_ms == ask_created_at_ms
+                            && ask.reply.is_some()
+                    });
+                    if same_ask {
+                        if is_last {
+                            self.push_repairs.asks.remove(peer);
+                        } else if let Some(ask) = self.push_repairs.asks.get_mut(peer) {
+                            merge_covered_entries(&mut ask.covered, &step_entries);
+                            ask.claimed_at_ms = Some(step_claim_at_ms);
+                        }
+                    }
+                    super::push_warning(
+                        "send_push_repair",
+                        &error,
+                        if is_last {
+                            "push repair reply post-send checkpoint failed"
+                        } else {
+                            "push repair reply post-send checkpoint failed; remaining lists stay owed"
+                        },
+                    );
+                    return !is_last;
+                }
+                // Confirmed pre-admission terminal group state; drop the ask
+                // and roll back the rate-limit row only if no earlier list of
+                // this reply was sent.
+                Err(
+                    AppError::GroupRemoved(_)
+                    | AppError::GroupDisbanding(_)
+                    | AppError::UserBlocked,
+                ) => {
+                    self.push_repairs.asks.remove(peer);
+                    let restore_reply = active_claim_at_ms
+                        .is_none()
+                        .then_some(previous_replied_at_ms);
+                    if let Err(comp_err) = self.app.restore_push_repair_after_send_failure(
+                        &self.state.label,
+                        &group_id_hex,
+                        peer.1,
+                        version_u8,
+                        None,
+                        restore_reply,
+                    ) {
+                        super::push_warning(
+                            "send_push_repair",
+                            &comp_err,
+                            "push repair rate-limit compensation failed",
+                        );
+                    }
+                    return false;
+                }
+                // Confirmed pre-admission transient error: restore only this
+                // step's SQLite claim and in-memory `claimed_at_ms` so
+                // retry/reopen resends only unsent lists (and a retried first
+                // list still writes `group_push_repair_replies`).
+                Err(error) => {
+                    let restore_reply = active_claim_at_ms
+                        .is_none()
+                        .then_some(previous_replied_at_ms);
+                    let same_ask = self.push_repairs.asks.get(peer).is_some_and(|ask| {
+                        ask.epoch == ask_epoch
+                            && ask.created_at_ms == ask_created_at_ms
+                            && ask.reply.is_some()
+                    });
+                    if same_ask {
+                        if let Some(ask) = self.push_repairs.asks.get_mut(peer) {
+                            ask.claimed_at_ms = active_claim_at_ms;
+                        }
+                        if let Err(comp_err) = self.app.restore_push_repair_after_send_failure(
+                            &self.state.label,
+                            &group_id_hex,
+                            peer.1,
+                            version_u8,
+                            Some(&pre_step_ask),
+                            restore_reply,
+                        ) {
+                            super::push_warning(
+                                "send_push_repair",
+                                &comp_err,
+                                "push repair ask rollback failed after pre-send error",
+                            );
+                        }
+                    }
+                    super::push_warning(
+                        "send_push_repair",
+                        &error,
+                        "push repair reply remains owed",
+                    );
+                    return same_ask;
+                }
             }
         }
-        self.push_repairs.asks.remove(peer);
-        self.push_repairs
-            .replied_at_ms
-            .insert(peer.clone(), self.push_now_ms());
         tracing::debug!(
             target: "marmot_app::notifications",
             method = "send_push_repair",
@@ -739,11 +1423,12 @@ impl AppClient {
         false
     }
 
-    /// The lists of `peer`'s reply, or `None` when nothing is left to send.
+    /// The lists of `peer`'s reply paired with the exact entries each intent
+    /// carries, or `None` when nothing is left to send.
     fn push_repair_lists(
         &self,
         peer: &PushRepairPeer,
-    ) -> Result<Option<notifications::PushGossipLists>, AppError> {
+    ) -> Result<Option<PreparedPushRepairLists>, AppError> {
         let Some(ask) = self.push_repairs.asks.get(peer) else {
             return Ok(None);
         };
@@ -758,17 +1443,22 @@ impl AppClient {
             return Ok(None);
         }
         // Each item is sent as this device now holds it, unless entries
-        // others sent since cover what it holds: a cover of the item as
-        // decided does not cover a newer entry for its key.
+        // others sent (or earlier lists of this same reply) cover what it
+        // holds: a cover of the item as decided does not cover a newer entry
+        // for its key.
         fn selected<T>(
             entries: Vec<(PushEntry, T)>,
             wanted: impl Fn(&PushRecordKey, &PushStamp) -> bool,
-        ) -> Vec<T> {
-            entries
-                .into_iter()
-                .filter(|((key, stamp), _)| wanted(key, stamp))
-                .map(|(_, item)| item)
-                .collect()
+        ) -> (Vec<PushEntry>, Vec<T>) {
+            let mut keys = Vec::new();
+            let mut items = Vec::new();
+            for (entry, item) in entries {
+                if wanted(&entry.0, &entry.1) {
+                    keys.push(entry);
+                    items.push(item);
+                }
+            }
+            (keys, items)
         }
         let wanted = |key: &PushRecordKey, stamp: &PushStamp| {
             reply.lacking.get(key).is_some_and(|item| {
@@ -781,45 +1471,78 @@ impl AppClient {
             .account_home()
             .account(&self.state.label)?
             .account_id_hex;
-        let lists = match relayable {
+        let (lists, token_entries, tombstone_entries) = match relayable {
             PushRelayable::V1 {
                 records,
                 tombstones,
             } => {
-                let tokens = selected(records, wanted);
-                let tombstones = selected(tombstones, wanted);
+                let (token_entries, tokens) = selected(records, wanted);
+                let (tombstone_entries, tombstones) = selected(tombstones, wanted);
                 if tokens.is_empty() && tombstones.is_empty() {
                     return Ok(None);
                 }
-                notifications::push_gossip_lists(
+                let lists = notifications::push_gossip_lists(
                     &tokens,
                     &tombstones,
                     &sender_hex,
                     peer.0.as_slice().len(),
-                )?
+                )?;
+                (lists, token_entries, tombstone_entries)
             }
             PushRelayable::V2 {
                 records,
                 tombstones,
             } => {
-                let tokens = selected(records, wanted);
-                let tombstones = selected(tombstones, wanted);
+                let (token_entries, tokens) = selected(records, wanted);
+                let (tombstone_entries, tombstones) = selected(tombstones, wanted);
                 if tokens.is_empty() && tombstones.is_empty() {
                     return Ok(None);
                 }
-                notifications::push_gossip_lists_v2(
+                let lists = notifications::push_gossip_lists_v2(
                     &tokens,
                     &tombstones,
                     &sender_hex,
                     ctx.ciphersuite_id,
                     peer.0.as_slice().len(),
-                )?
+                )?;
+                (lists, token_entries, tombstone_entries)
             }
         };
         if lists.token_lists.is_empty() && lists.removal_lists.is_empty() {
             return Ok(None);
         }
-        Ok(Some(lists))
+        let token_lists = lists.token_lists.len();
+        let removal_lists = lists.removal_lists.len();
+        let mut steps = Vec::with_capacity(token_lists + removal_lists);
+        for (content, indices) in lists.token_lists.into_iter().zip(lists.token_list_indices) {
+            let carried = indices
+                .into_iter()
+                .filter_map(|idx| token_entries.get(idx).cloned())
+                .collect();
+            steps.push((
+                crate::messages::AppMessageIntent::PushTokenList { version, content },
+                carried,
+            ));
+        }
+        for (content, indices) in lists
+            .removal_lists
+            .into_iter()
+            .zip(lists.removal_list_indices)
+        {
+            let carried = indices
+                .into_iter()
+                .filter_map(|idx| tombstone_entries.get(idx).cloned())
+                .collect();
+            steps.push((
+                crate::messages::AppMessageIntent::PushTokenRemoval { version, content },
+                carried,
+            ));
+        }
+        Ok(Some(PreparedPushRepairLists {
+            token_lists,
+            removal_lists,
+            steps,
+        }))
     }
 
     /// Every entry this device holds in `group_id` for `version` and can relay

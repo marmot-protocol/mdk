@@ -62,15 +62,31 @@ impl SqliteAppStorage {
         Ok(next.map(|at| u64::try_from(at).unwrap_or(0)))
     }
 
-    /// Whether a push join window is open or an announce is owed. Both wait
-    /// on fetch time, which only sampling counts, so the worker samples it
-    /// every 15 s while either holds. Both use their partial indexes.
-    pub fn push_gossip_timing_pending(&self) -> StorageResult<bool> {
+    /// Whether a push join window is open, an announce is owed, or a bounded
+    /// unresponded-announce retry is already due at `now_ms`. All three use
+    /// their partial indexes.
+    pub fn push_gossip_timing_pending(&self, now_ms: i64) -> StorageResult<bool> {
+        self.lock()?
+            .query_row_cached(
+                "SELECT EXISTS(SELECT 1 FROM group_push_gossip_state
+                                WHERE joining_since_ms IS NOT NULL)
+                     OR EXISTS(SELECT 1 FROM group_push_gossip_state
+                                WHERE announce_owed_at_ms IS NOT NULL)
+                     OR EXISTS(SELECT 1 FROM group_push_gossip_state
+                                WHERE announce_retry_after_ms IS NOT NULL
+                                  AND announce_retry_after_ms <= ?1)",
+                [now_ms],
+                |row| row.get(0),
+            )
+            .storage()
+    }
+
+    /// Earliest scheduled bounded announce-retry timestamp across all groups
+    /// (Unix ms), or `None` when none is scheduled.
+    pub fn next_push_announce_retry_after_ms(&self) -> StorageResult<Option<i64>> {
         self.worker_scalar(
-            "SELECT EXISTS(SELECT 1 FROM group_push_gossip_state
-                            WHERE joining_since_ms IS NOT NULL)
-                 OR EXISTS(SELECT 1 FROM group_push_gossip_state
-                            WHERE announce_owed_at_ms IS NOT NULL)",
+            "SELECT MIN(announce_retry_after_ms) FROM group_push_gossip_state
+             WHERE announce_retry_after_ms IS NOT NULL",
         )
     }
 
@@ -119,7 +135,8 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let app = store.app_storage();
         assert!(!app.device_pairing_state_exists().unwrap());
-        assert!(!app.push_gossip_timing_pending().unwrap());
+        assert!(!app.push_gossip_timing_pending(0).unwrap());
+        assert_eq!(app.next_push_announce_retry_after_ms().unwrap(), None);
         assert_eq!(app.history_dispatch_next_at(true).unwrap(), Some(0));
         assert_eq!(app.history_dispatch_next_at(false).unwrap(), None);
     }

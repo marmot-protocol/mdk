@@ -83,23 +83,51 @@ impl AppClient {
         false
     }
 
-    /// Whether push gossip waits on fetch time or jitter: a join window open,
-    /// an announce owed, a repair ask held, or an inviter push snapshot waiting
-    /// on its jitter window. The fetch clock counts only when sampled, so the
-    /// worker samples it every 15 s (or sooner when a jitter deadline arrives).
+    /// Whether push gossip waits on fetch time or jitter now: a join window
+    /// open, an announce owed, a due announce retry, a repair ask held, or an
+    /// inviter push snapshot waiting on its jitter window. `Frozen` (NSE)
+    /// runtimes never send push gossip and return `false`. Future announce
+    /// retries rest on [`Self::next_push_wall_deadline_secs`] instead of
+    /// polling here.
     pub(crate) fn push_timing_owed(&self) -> bool {
+        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+            return false;
+        }
+        let now_ms = self.push_now_ms();
         self.push_repairs.holds_asks()
             || self.has_pending_push_snapshot_jitter()
             || self
                 .app
                 .account_storage(&self.state.label)
-                .and_then(|storage| Ok(storage.app_storage().push_gossip_timing_pending()?))
+                .and_then(|storage| Ok(storage.app_storage().push_gossip_timing_pending(now_ms)?))
                 .unwrap_or(true)
     }
 
+    /// Earliest strictly future wall-clock second for a scheduled
+    /// unresponded-announce retry, so `Job::Push` rests cleanly until the
+    /// backoff expires instead of polling every 15 s (#4666).
+    pub(crate) fn next_push_wall_deadline_secs(&self) -> Option<u64> {
+        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+            return None;
+        }
+        let now_ms = self.push_now_ms();
+        let next_ms = self
+            .app
+            .account_storage(&self.state.label)
+            .ok()?
+            .app_storage()
+            .next_push_announce_retry_after_ms()
+            .ok()??;
+        if next_ms <= now_ms {
+            return None;
+        }
+        u64::try_from(next_ms.saturating_add(999) / 1_000).ok()
+    }
+
     /// Next deadline for `Job::Push`: `None` when nothing is owed, otherwise
-    /// the earlier of the 15 s fallback `retry` and any pending jittered
-    /// snapshot or repair-reply deadline.
+    /// the earliest of the 15 s fallback `retry`, any pending fetch-clock wait
+    /// (catch-up timeout, settle, or 5 s join-window sampling), and any
+    /// pending jittered snapshot or repair-reply deadline.
     pub(crate) fn next_push_job_deadline(
         &self,
         now: tokio::time::Instant,
@@ -109,10 +137,11 @@ impl AppClient {
             return None;
         }
         let jitter_deadline = self.next_push_jitter_wait().map(|wait| now + wait);
-        match (fallback, jitter_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let fetch_deadline = self.next_push_fetch_clock_wait().map(|wait| now + wait);
+        [fallback, jitter_deadline, fetch_deadline]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// When the KeyPackage catch-up next comes due by time alone, in unix

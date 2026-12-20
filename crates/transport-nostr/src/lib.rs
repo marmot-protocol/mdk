@@ -9,10 +9,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use cgka_traits::transport::Timestamp;
 use cgka_traits::{
-    MemberId, MessageId, TransportAccountActivation, TransportAdapter, TransportAdapterError,
-    TransportDelivery, TransportDeliveryPlane, TransportEndpoint, TransportEndpointFailure,
-    TransportEndpointFailureKind, TransportGroupSubscription, TransportGroupSync, TransportMessage,
-    TransportPublishFailure, TransportPublishReport, TransportPublishRequest, TransportReadBack,
+    GroupId, MemberId, MessageId, TransportAccountActivation, TransportAdapter,
+    TransportAdapterError, TransportDelivery, TransportDeliveryPlane, TransportEndpoint,
+    TransportEndpointFailure, TransportEndpointFailureKind, TransportGroupSubscription,
+    TransportGroupSync, TransportMessage, TransportPublishFailure, TransportPublishReport,
+    TransportPublishRequest, TransportReadBack,
 };
 use futures::{FutureExt, Stream, StreamExt, stream::FuturesUnordered};
 use nostr_sdk::prelude::{
@@ -4577,6 +4578,31 @@ impl MarmotRelayPlaneAccountAdapter {
             .adapter
             .account_subscriptions_reusable(&self.account_id, require_complete)
             .await
+    }
+
+    /// Per-group current-reply readiness so one group's unresponsive relay
+    /// does not block another group's push gossip catch-up. Like
+    /// [`Self::account_subscription_input`], use only for waits and
+    /// subscription lifecycle; cursor and coverage qualification retain their
+    /// independent guards.
+    #[doc(hidden)]
+    pub async fn account_group_subscription_inputs(
+        &self,
+    ) -> HashMap<GroupId, AccountSubscriptionInput> {
+        let mut inputs = self
+            .relay_plane
+            .inner
+            .transport
+            .adapter
+            .account_group_subscription_inputs(&self.account_id)
+            .await;
+        if self.delivery_overflow.blocks_ordinary_eose() {
+            for input in inputs.values_mut() {
+                input.complete = false;
+                input.any = false;
+            }
+        }
+        inputs
     }
 
     #[doc(hidden)]

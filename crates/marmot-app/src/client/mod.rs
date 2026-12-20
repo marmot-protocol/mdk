@@ -138,7 +138,7 @@ use push::event_wakes_members;
 #[cfg(all(test, feature = "test-policy-overrides"))]
 pub(crate) use push::{AcceptedPushAnnounce, PushAnnounceTiming};
 #[cfg(test)]
-pub(crate) use push::{TestPushOverride, TestPushOverrideGuard};
+pub(crate) use push::{TestPushNowGuard, TestPushOverride, TestPushOverrideGuard};
 #[cfg(test)]
 pub(crate) use sync::epoch_stall_now_ms;
 pub(crate) use sync::{
@@ -1480,7 +1480,7 @@ pub struct AppClient {
     pub(super) push_announce_timing: push::PushAnnounceTiming,
     /// The time during which this device could fetch, as this client has
     /// seen it; only that time counts toward a push join window.
-    pub(super) push_fetch_clock: push::PushFetchClock,
+    pub(super) push_fetch_clock: Box<push::PushFetchClock>,
     /// Groups where the runtime accepted a push announce into the outbox
     /// without publishing it. This client sends no other there until the
     /// outbox publishes or drops it, or a Welcome opens a new window.
@@ -5250,14 +5250,9 @@ impl AppClient {
             self.pending_push_v2_leaf_reconciliations.remove(hop);
             self.pending_member_add_push_shares.remove(hop);
             self.pending_own_add_push_snapshots.remove(hop);
-            self.accepted_push_announces.remove(hop);
             self.history_recovery.forget_settled_recovery_copy(hop);
-            self.push_repairs.forget_group(hop);
+            self.forget_push_gossip_memory_for_group(hop);
             self.link_chat_add_failed_until
-                .retain(|(group, _), _| group != hop);
-            self.push_join_window_jitter
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|(group, _), _| group != hop);
         }
         for group_hex in &chain_hex {
@@ -5590,8 +5585,21 @@ impl AppClient {
                 &hex::encode(group_id.as_slice()),
                 SelfMembership::Left,
             )?;
+            self.forget_push_gossip_memory_for_group(group_id);
         }
         Ok(summary)
+    }
+
+    /// Clear in-memory push gossip caches and clocks for a group whose
+    /// durable push gossip/repair state was retired, left, removed, or reset.
+    pub(crate) fn forget_push_gossip_memory_for_group(&mut self, group_id: &GroupId) {
+        self.push_repairs.forget_group(group_id);
+        self.push_fetch_clock.forget_group(group_id);
+        self.accepted_push_announces.remove(group_id);
+        self.push_join_window_jitter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(group, _), _| group != group_id);
     }
 
     /// One-time open/upgrade backfill of `account_groups.self_membership`.
@@ -6233,6 +6241,30 @@ impl AppClient {
             .await
     }
 
+    /// Like [`Self::send_app_event`], but also records in `admitted_or_unknown`
+    /// whether the intent may already have been published, durably queued, or
+    /// left with ambiguous wire exposure before an error occurred (for example,
+    /// a post-publish checkpoint error). Callers with a durable pre-send claim
+    /// must only compensate it when `*admitted_or_unknown` stays `false`.
+    pub(super) async fn send_app_event_tracking_admission(
+        &mut self,
+        group_id: &GroupId,
+        intent: AppMessageIntent,
+        admitted_or_unknown: &mut bool,
+    ) -> Result<(MarmotInnerEvent, SendSummary), AppError> {
+        *admitted_or_unknown = false;
+        self.send_app_event_with_context(
+            group_id,
+            intent,
+            |_| {},
+            None,
+            None,
+            None,
+            Some(admitted_or_unknown),
+        )
+        .await
+    }
+
     pub(crate) async fn send_app_event_with_local_projection<F>(
         &mut self,
         group_id: &GroupId,
@@ -6256,8 +6288,16 @@ impl AppClient {
     where
         F: FnMut(crate::AppProjectionUpdate),
     {
-        self.send_app_event_with_context(group_id, intent, on_local_projection, draft, None, None)
-            .await
+        self.send_app_event_with_context(
+            group_id,
+            intent,
+            on_local_projection,
+            draft,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn publish_local_submission<F>(
@@ -6332,6 +6372,7 @@ impl AppClient {
             None,
             Some((event, payload)),
             only_to_members,
+            None,
         )
         .await
         .map(|(_, summary)| summary)
@@ -6368,6 +6409,10 @@ impl AppClient {
         validate_stamped_poll_response(&poll_event, response_created_at, option_ids)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal send pipeline threads optional draft, prebuilt event, audience, and admission tracker"
+    )]
     async fn send_app_event_with_context<F>(
         &mut self,
         group_id: &GroupId,
@@ -6376,6 +6421,7 @@ impl AppClient {
         draft: Option<(crate::MessageDraftRevision, Option<String>)>,
         prepared: Option<(MarmotInnerEvent, Vec<u8>)>,
         only_to_members: Option<Vec<cgka_traits::MemberId>>,
+        mut admitted_or_unknown: Option<&mut bool>,
     ) -> Result<(MarmotInnerEvent, SendSummary), AppError>
     where
         F: FnMut(crate::AppProjectionUpdate),
@@ -6735,7 +6781,27 @@ impl AppClient {
                         }
                         None => self.runtime.send(send_intent).await,
                     }
-                    .map_err(AppError::from)
+                    .map_err(|error| {
+                        // `AccountDeviceRuntime::send` runs `session.send` and
+                        // then `publish_accepted`; a storage or transport error
+                        // here can arise after engine acceptance or wire send.
+                        if matches!(
+                            &error,
+                            marmot_session::AccountError::Transport(_)
+                                | marmot_session::AccountError::Session(
+                                    marmot_session::SessionError::Engine(
+                                        cgka_traits::error::EngineError::Storage(_)
+                                    )
+                                )
+                                | marmot_session::AccountError::Engine(
+                                    cgka_traits::error::EngineError::Storage(_)
+                                )
+                        ) && let Some(flag) = admitted_or_unknown.as_deref_mut()
+                        {
+                            *flag = true;
+                        }
+                        AppError::from(error)
+                    })
                 }
                 // The inactive-account queue carries no epoch pin, so an
                 // epoch-bound payload cannot take it: it would drain under
@@ -6822,6 +6888,9 @@ impl AppClient {
                     &mut on_local_projection,
                 );
                 return Err(publish_err);
+            }
+            if let Some(flag) = admitted_or_unknown.as_deref_mut() {
+                *flag = true;
             }
             if let Some(context) = &audit_context {
                 self.record_human_action_succeeded(group_id, context, &effects);

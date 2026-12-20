@@ -1628,6 +1628,20 @@ impl NostrTransportAdapter {
             .account_subscriptions_reusable(account_id, require_complete)
     }
 
+    /// Per-group current-reply readiness so one group's unresponsive relay does
+    /// not block another group's push gossip catch-up. This read neither
+    /// consumes loss nor grants cursor or history certificates.
+    #[doc(hidden)]
+    pub async fn account_group_subscription_inputs(
+        &self,
+        account_id: &MemberId,
+    ) -> HashMap<GroupId, AccountSubscriptionInput> {
+        self.state
+            .read()
+            .await
+            .account_group_subscription_inputs(account_id)
+    }
+
     /// Drain replay loss into the caller's cursor/recovery fence. Import a
     /// returned loss synchronously before awaiting again, then drop the status.
     /// Its read guard keeps replay admission stable through a synchronous seal.
@@ -4017,46 +4031,58 @@ impl AccountReplayCoverage {
             })
     }
 
+    fn group_request_admitted(
+        &self,
+        id: &str,
+        group_id: &GroupId,
+        relay: Option<RelayIndex>,
+    ) -> bool {
+        let Some(group) = self.groups.get(group_id) else {
+            return false;
+        };
+        if (self.ingress.is_none() && group.placements != self.held_pins(group_id, group))
+            || !self.request_ready(group, id)
+        {
+            return false;
+        }
+        let Some(expected_routes) = group.routes.get(id) else {
+            return false;
+        };
+        let mut route = None;
+        let mut routes = 0;
+        let mut complete = false;
+        for (owner, stream) in group
+            .streams
+            .iter()
+            .filter(|(owner, _)| owner.request.as_ref() == id)
+        {
+            if route != Some(&owner.route) {
+                if route.is_some() && !complete {
+                    return false;
+                }
+                route = Some(&owner.route);
+                routes += 1;
+                complete = false;
+            }
+            // A fence holds its frames back for order, not because the
+            // relay's range is incomplete.
+            if stream.claims.iter().any(|claim| !group.holds_id(claim)) {
+                return false;
+            }
+            complete |= relay.is_none_or(|relay| relay == owner.relay)
+                && stream.phase == ReplayAdmission::Complete;
+        }
+        complete && routes == expected_routes.len()
+    }
+
     fn request_admitted(&self, id: &str, relay: Option<RelayIndex>) -> bool {
         if !self.subscriptions.contains_key(id) {
             return false;
         }
         let mut grouped = false;
         for group_id in self.request_groups.get(id).into_iter().flatten() {
-            let Some(group) = self.groups.get(group_id) else {
-                return false;
-            };
             grouped = true;
-            if (self.ingress.is_none() && group.placements != self.held_pins(group_id, group))
-                || !self.request_ready(group, id)
-            {
-                return false;
-            }
-            let mut route = None;
-            let mut routes = 0;
-            let mut complete = false;
-            for (owner, stream) in group
-                .streams
-                .iter()
-                .filter(|(owner, _)| owner.request.as_ref() == id)
-            {
-                if route != Some(&owner.route) {
-                    if route.is_some() && !complete {
-                        return false;
-                    }
-                    route = Some(&owner.route);
-                    routes += 1;
-                    complete = false;
-                }
-                // A fence holds its frames back for order, not because the
-                // relay's range is incomplete.
-                if stream.claims.iter().any(|claim| !group.holds_id(claim)) {
-                    return false;
-                }
-                complete |= relay.is_none_or(|relay| relay == owner.relay)
-                    && stream.phase == ReplayAdmission::Complete;
-            }
-            if !complete || routes != group.routes[id].len() {
+            if !self.group_request_admitted(id, group_id, relay) {
                 return false;
             }
         }
@@ -5117,6 +5143,47 @@ impl AccountReplayCoverage {
         })
     }
 
+    fn group_input_snapshots(&self) -> HashMap<GroupId, AccountSubscriptionInput> {
+        let mut snapshots = HashMap::with_capacity(self.groups.len());
+        for (group_id, group) in &self.groups {
+            let mut progress = AccountSubscriptionEose::default();
+            for id in group.routes.keys() {
+                let Some(relays) = self.subscriptions.get(id) else {
+                    continue;
+                };
+                progress.subscriptions += 1;
+                let eose = relays
+                    .iter()
+                    .filter(|(relay, replay)| {
+                        replay.input_ended()
+                            && self.group_request_admitted(id, group_id, Some(**relay))
+                    })
+                    .count();
+                let refused = relays
+                    .values()
+                    .filter(|replay| **replay == RelayReplay::Refused)
+                    .count();
+                progress.relay_subscription_attempts += relays.len();
+                progress.relay_subscription_attempts_with_eose += eose;
+                progress.relay_subscription_attempts_refused += refused;
+                progress.with_eose += usize::from(eose > 0);
+                progress.subscriptions_refused +=
+                    usize::from(!relays.is_empty() && refused == relays.len());
+            }
+            if progress.subscriptions > 0 {
+                snapshots.insert(
+                    group_id.clone(),
+                    AccountSubscriptionInput {
+                        complete: progress.complete(),
+                        settled: progress.settled(),
+                        any: progress.any(),
+                    },
+                );
+            }
+        }
+        snapshots
+    }
+
     fn snapshot_with(&self, ended: impl Fn(RelayReplay) -> bool) -> AccountSubscriptionEose {
         let mut progress = AccountSubscriptionEose {
             subscriptions: self.subscriptions.len(),
@@ -6152,6 +6219,16 @@ impl AdapterState {
             })
     }
 
+    fn account_group_subscription_inputs(
+        &self,
+        account_id: &MemberId,
+    ) -> HashMap<GroupId, AccountSubscriptionInput> {
+        self.account_replay_coverage
+            .get(account_id)
+            .map(AccountReplayCoverage::group_input_snapshots)
+            .unwrap_or_default()
+    }
+
     fn record_subscription_first_event(
         &mut self,
         subscription_id: &str,
@@ -6969,6 +7046,118 @@ mod batch_tests {
                 "current input ended even though the original query remains unproved"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn group_input_snapshots_isolate_healthy_groups_from_unresponsive_relays() {
+        let adapter = NostrTransportAdapter::new(Arc::new(ConnectionRelayClient::default()));
+        let account = MemberId::new(vec![0xA2; 32]);
+        let good = TransportEndpoint("wss://good.example/".into());
+        let dead = TransportEndpoint("wss://dead.example/".into());
+        let refused = TransportEndpoint("wss://refused.example/".into());
+
+        let healthy_group = GroupId::new(vec![0x11; 16]);
+        let mixed_group = GroupId::new(vec![0x22; 16]);
+        let dead_only_group = GroupId::new(vec![0x33; 16]);
+        let refused_mixed_group = GroupId::new(vec![0x44; 16]);
+
+        adapter
+            .activate_account(TransportAccountActivation {
+                account_id: account.clone(),
+                inbox_endpoints: vec![dead.clone()],
+                group_subscriptions: vec![
+                    TransportGroupSubscription {
+                        group_id: healthy_group.clone(),
+                        transport_group_id: vec![0x11; 32],
+                        endpoints: vec![good.clone()],
+                        retained_since: Some(Timestamp(100)),
+                    },
+                    TransportGroupSubscription {
+                        group_id: mixed_group.clone(),
+                        transport_group_id: vec![0x22; 32],
+                        endpoints: vec![good.clone(), dead.clone()],
+                        retained_since: Some(Timestamp(100)),
+                    },
+                    TransportGroupSubscription {
+                        group_id: dead_only_group.clone(),
+                        transport_group_id: vec![0x33; 32],
+                        endpoints: vec![dead.clone()],
+                        retained_since: Some(Timestamp(100)),
+                    },
+                    TransportGroupSubscription {
+                        group_id: refused_mixed_group.clone(),
+                        transport_group_id: vec![0x44; 32],
+                        endpoints: vec![good.clone(), refused.clone()],
+                        retained_since: Some(Timestamp(100)),
+                    },
+                ],
+                since: Some(Timestamp(100)),
+            })
+            .await
+            .unwrap();
+
+        let sources: Vec<(String, Vec<TransportEndpoint>)> = {
+            let status = adapter.take_replay_status(&account).await;
+            status
+                .sources()
+                .map(|source| {
+                    (
+                        source.id().to_owned(),
+                        source
+                            .endpoints()
+                            .map(|endpoint| endpoint.endpoint().clone())
+                            .collect(),
+                    )
+                })
+                .collect()
+        };
+
+        for (request_id, endpoints) in sources {
+            if endpoints.contains(&good) {
+                adapter
+                    .handle_relay_eose(good.clone(), request_id.clone())
+                    .await;
+            }
+            if endpoints.contains(&refused) {
+                adapter
+                    .handle_relay_closed(
+                        refused.clone(),
+                        request_id,
+                        SubscriptionRefusal {
+                            category: None,
+                            disposition: SubscriptionRefusalDisposition::Dropped,
+                        },
+                    )
+                    .await;
+            }
+        }
+
+        let account_input = adapter.account_subscription_input(&account).await;
+        let per_group = adapter.account_group_subscription_inputs(&account).await;
+        assert!(
+            !account_input.complete && !account_input.settled && account_input.any,
+            "account-wide input remains incomplete while dead relay subscriptions stay awaiting: account_input={account_input:?}, per_group={per_group:?}"
+        );
+        let healthy = per_group[&healthy_group];
+        assert!(
+            healthy.complete && healthy.settled && healthy.any,
+            "healthy group must be complete despite dead inbox and sibling group relays: {healthy:?}"
+        );
+        let mixed = per_group[&mixed_group];
+        assert!(
+            !mixed.complete && !mixed.settled && mixed.any,
+            "group with one EOSE relay and one silent relay must report any=true, complete=false: {mixed:?}"
+        );
+        let dead_only = per_group[&dead_only_group];
+        assert!(
+            !dead_only.complete && !dead_only.settled && !dead_only.any,
+            "group with only silent relays must report any=false: {dead_only:?}"
+        );
+        let refused_mixed = per_group[&refused_mixed_group];
+        assert!(
+            !refused_mixed.complete && refused_mixed.settled && refused_mixed.any,
+            "group with one EOSE relay and one dropped refusal must report settled=true, any=true: {refused_mixed:?}"
+        );
     }
 
     fn route(index: u8, endpoint: &str, since: Option<u64>) -> NostrSubscription {

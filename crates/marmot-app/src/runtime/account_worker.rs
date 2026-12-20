@@ -2119,9 +2119,7 @@ async fn run_app_runtime_account_worker(
         let push_turn_wake = client.test_push_turn_wake();
         #[cfg(not(test))]
         let push_turn_wake = true;
-        if push_turn_wake && !schedule.pending(schedule::Job::Push) && client.push_timing_owed() {
-            schedule.wake(schedule::Job::Push);
-        }
+        refresh_push_job_schedule(&mut schedule, &client, push_turn_wake);
         if !schedule.pending(schedule::Job::DevicePairing) && client.device_pairing_owed() {
             schedule.wake(schedule::Job::DevicePairing);
         }
@@ -2286,9 +2284,7 @@ async fn run_app_runtime_account_worker(
             &command_tx,
         );
         schedule_push_work_after_turn(&mut client, &mut scheduled_push_retry, &command_tx);
-        if push_turn_wake && !schedule.pending(schedule::Job::Push) && client.push_timing_owed() {
-            schedule.wake(schedule::Job::Push);
-        }
+        refresh_push_job_schedule(&mut schedule, &client, push_turn_wake);
         schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
         // Whichever seam parked or woke a convergence pass (mdk#2684), its
         // schedule read above queued the notice.
@@ -3226,6 +3222,12 @@ async fn run_app_runtime_account_worker(
                 // imports replay loss, so each runs it once. A repeat pass on
                 // an inactive adapter returns early (mdk#3238).
                 schedule.wake(schedule::Job::Recovery);
+                if push_turn_wake
+                    && client.push_timing_owed()
+                    && client.push_fetch_clock_awaiting_catch_up()
+                {
+                    schedule.wake(schedule::Job::Push);
+                }
                 publish.account_changes(&mut client);
             }
             // Resume a yielded bounded catch-up slice once commands, eligible
@@ -4277,16 +4279,22 @@ async fn run_app_runtime_account_worker(
                 // their rank's slots.
                 let step = telemetry.observe(RuntimeOp::WorkerMaintenancePush);
                 crate::client::boxed(|| client.advance_push_join_windows()).await;
+                client.decide_due_push_repairs();
                 if client.has_due_push_snapshot()
                     || client.has_due_push_announce()
                     || client.has_due_push_repair()
                 {
-                    scheduled_push_retry.observe_pending(true, &command_tx);
+                    scheduled_push_retry.observe_pending_immediate(true, &command_tx);
                 }
                 step.finish(TelemetryOutcome::Success);
-                schedule.arm(
+                let arm_now = TokioInstant::now();
+                let arm_wall = crate::unix_now_seconds();
+                schedule.arm_timed(
                     schedule::Job::Push,
-                    client.next_push_job_deadline(TokioInstant::now(), retry()),
+                    client.next_push_job_deadline(arm_now, retry()),
+                    client.next_push_wall_deadline_secs(),
+                    arm_wall,
+                    arm_now,
                 );
             }
             if schedule.due(schedule::Job::HistoryDispatch, now, now_wall) {
@@ -10587,6 +10595,35 @@ impl RetryWork {
 /// checking after every turn notices it without polling. A join window
 /// ending, and a repair reply's slots passing, are noticed by the maintenance
 /// tick.
+/// Keep `Job::Push` woken or armed at the earliest needed push deadline:
+/// - wake immediately when owed timing has no active monotonic deadline or a
+///   newly arrived group has not yet been sampled into `push_fetch_clock`;
+/// - otherwise pull an existing deadline earlier when a shorter settle/jitter
+///   deadline exists, and keep any future announce retry wall deadline armed.
+fn refresh_push_job_schedule(
+    schedule: &mut schedule::Schedule,
+    client: &AppClient,
+    push_turn_wake: bool,
+) {
+    if !push_turn_wake {
+        return;
+    }
+    if client.push_timing_owed()
+        && (!schedule.has_active_deadline(schedule::Job::Push)
+            || client.push_fetch_clock_has_unsampled_group())
+    {
+        schedule.wake(schedule::Job::Push);
+        return;
+    }
+    let now = TokioInstant::now();
+    if let Some(deadline) = client.next_push_job_deadline(now, None) {
+        schedule.arm_earlier(schedule::Job::Push, deadline);
+    }
+    if let Some(wall) = client.next_push_wall_deadline_secs() {
+        schedule.arm_wall_earlier(schedule::Job::Push, wall, crate::unix_now_seconds(), now);
+    }
+}
+
 fn schedule_push_work_after_turn(
     client: &mut AppClient,
     scheduled: &mut ScheduledRetry,
@@ -10628,7 +10665,17 @@ impl ScheduledRetry {
         if !pending {
             self.disarm();
         } else if !self.is_armed() {
-            self.arm(commands.clone());
+            self.arm_with_initial_delay(commands.clone(), false);
+        }
+    }
+
+    /// Dispatch attempt 1 immediately once push timing/jitter has already
+    /// elapsed, keeping exponential backoff for subsequent failure retries.
+    fn observe_pending_immediate(&mut self, pending: bool, commands: &WorkerCommands) {
+        if !pending {
+            self.disarm();
+        } else if !self.is_armed() {
+            self.arm_with_initial_delay(commands.clone(), true);
         }
     }
 
@@ -10637,16 +10684,23 @@ impl ScheduledRetry {
             self.disarm();
             return;
         }
-        self.arm(commands.clone());
+        self.arm_with_initial_delay(commands.clone(), false);
     }
 
-    fn arm(&mut self, commands: WorkerCommands) {
+    fn arm_with_initial_delay(&mut self, commands: WorkerCommands, immediate_first: bool) {
         self.disarm();
         let work = self.work;
         self.timer_task = Some(tokio::spawn(async move {
-            let mut attempt = 1;
+            let mut attempt: u32 = 1;
             loop {
-                sleep(work.delay(attempt)).await;
+                if !immediate_first || attempt > 1 {
+                    let delay_attempt = if immediate_first {
+                        attempt.saturating_sub(1)
+                    } else {
+                        attempt
+                    };
+                    sleep(work.delay(delay_attempt)).await;
+                }
                 let (respond, response) = oneshot::channel();
                 if commands.send(work.command(respond)).await.is_err() {
                     return;

@@ -55,9 +55,11 @@ pub use app::account_projection::{
     AccountNotificationSettings, AccountPendingPushRegistrationRemoval, AccountPushLeafBindingV2,
     AccountPushRegistration, AccountPushServerKemConfig, AccountPushTokenRemovalProof,
     AccountStoredPushRegistration, AppEventReplayCursor, DeleteLocalGroupDataResult,
-    LocalGroupDeletionInvitation, PushV2ReconcileOutcome, SelfMembership, StoredAccountGroup,
-    StoredAccountGroupComponent, StoredAccountState, StoredAppMessageQuery, StoredAppMessageRecord,
-    StoredEpochBackfillIntent, StoredGroupStanding, StoredNostrRoute, clamp_to_max_future_skew,
+    LocalGroupDeletionInvitation, PushAnnounceRetryPlan, PushRepairClaimOutcome,
+    PushV2ReconcileOutcome, SelfMembership, StoredAccountGroup, StoredAccountGroupComponent,
+    StoredAccountState, StoredAppMessageQuery, StoredAppMessageRecord, StoredEpochBackfillIntent,
+    StoredGroupStanding, StoredNostrRoute, StoredPushRepairAsk, StoredPushRepairReply,
+    clamp_to_max_future_skew,
 };
 pub use app::attachment_acquisition::{
     ATTACHMENT_ACQUISITION_BATCH_LIMIT, ATTACHMENT_CHECKPOINT_BYTES, ATTACHMENT_REMOVAL_BATCH,

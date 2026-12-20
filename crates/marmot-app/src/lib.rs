@@ -2875,6 +2875,9 @@ impl MarmotApp {
             &open.adapter,
         )
         .await;
+        let push_repairs = Box::new(client::push::PushRepairs::load(
+            &self.account_storage(&open.state.label)?.app_storage(),
+        ));
         let cursor_audit_placements = open.adapter.delivery_placement_counts();
         let audit = open.runtime.audit_recorder().clone();
         let audit_v5_enabled = marmot_forensics::ForensicRecorder::records_v5(&audit);
@@ -3007,9 +3010,9 @@ impl MarmotApp {
             pending_member_add_push_shares: Default::default(),
             pending_own_add_push_snapshots: Default::default(),
             push_announce_timing: Default::default(),
-            push_fetch_clock: client::PushFetchClock::new(notifications::unix_now_ms()),
+            push_fetch_clock: Box::new(client::PushFetchClock::new(notifications::unix_now_ms())),
             accepted_push_announces: Default::default(),
-            push_repairs: Box::default(),
+            push_repairs,
             push_join_window_jitter: std::sync::Mutex::new(HashMap::new()),
             push_snapshot_due_at_ms: std::sync::Mutex::new(HashMap::new()),
             pending_failed_sync_summary: SyncSummary::default(),
@@ -5694,10 +5697,49 @@ impl MarmotApp {
             .count_push_join_window_time(counted_ms)?)
     }
 
+    /// Count per-group fetch time toward each specified group whose join window
+    /// is open and join-completed.
+    pub(crate) fn count_push_join_window_time_for_groups(
+        &self,
+        account_ref: &str,
+        updates: &[(&str, i64)],
+    ) -> Result<usize, AppError> {
+        Ok(self
+            .app_storage_for(account_ref)?
+            .count_push_join_window_time_for_groups(updates)?)
+    }
+
+    /// Groups with an unresponded-announce retry scheduled at or before
+    /// `now_ms`.
+    pub(crate) fn due_group_push_announce_retry_states(
+        &self,
+        account_ref: &str,
+        now_ms: i64,
+    ) -> Result<Vec<storage_sqlite::AccountGroupPushGossipState>, AppError> {
+        Ok(self
+            .app_storage_for(account_ref)?
+            .due_group_push_announce_retry_states(now_ms)?)
+    }
+
+    /// Persist the randomized join-window jitter draw for the current join
+    /// window so restarts preserve the same effective window end.
+    pub(crate) fn record_group_push_join_window_jitter_draw(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        joining_since_ms: i64,
+        draw: u64,
+    ) -> Result<bool, AppError> {
+        Ok(self
+            .app_storage_for(account_ref)?
+            .record_group_push_join_window_jitter_draw(group_id_hex, joining_since_ms, draw)?)
+    }
+
     /// Record that this device published, at `announced_at_ms`, an announce
     /// in `group_id_hex` built while the owed announce stood at
     /// `settles_owed`, settling it if it still does. Returns false unless
     /// this device is a member of the projected group.
+    #[cfg(test)]
     pub(crate) fn record_group_push_gossip_announce(
         &self,
         account_ref: &str,
@@ -5708,6 +5750,192 @@ impl MarmotApp {
         Ok(self
             .app_storage_for(account_ref)?
             .record_group_push_gossip_announce(group_id_hex, announced_at_ms, settles_owed)?)
+    }
+
+    /// Record a published push announce and atomically update its bounded
+    /// unresponded-announce retry plan.
+    pub(crate) fn record_group_push_gossip_announce_with_retry(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        announced_at_ms: i64,
+        settles_owed: Option<i64>,
+        retry_plan: storage_sqlite::PushAnnounceRetryPlan,
+    ) -> Result<bool, AppError> {
+        Ok(self
+            .app_storage_for(account_ref)?
+            .record_group_push_gossip_announce_with_retry(
+                group_id_hex,
+                announced_at_ms,
+                settles_owed,
+                retry_plan,
+            )?)
+    }
+
+    /// Cancel any scheduled unresponded-announce retry for `group_id_hex`.
+    pub(crate) fn clear_group_push_announce_retry(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+    ) -> Result<bool, AppError> {
+        Ok(self
+            .app_storage_for(account_ref)?
+            .clear_group_push_announce_retry(group_id_hex)?)
+    }
+
+    /// Persist a pending push repair ask for a ranked responder.
+    pub(crate) fn upsert_push_repair_ask(
+        &self,
+        account_ref: &str,
+        ask: &storage_sqlite::StoredPushRepairAsk,
+    ) -> Result<bool, AppError> {
+        Ok(self
+            .app_storage_for(account_ref)?
+            .upsert_push_repair_ask(ask)?)
+    }
+
+    /// Persist updated cover entries for a pending push repair ask.
+    pub(crate) fn update_push_repair_ask_cover(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        announcer_leaf: u32,
+        version: u8,
+        covered_json: &str,
+    ) -> Result<bool, AppError> {
+        Ok(self
+            .app_storage_for(account_ref)?
+            .update_push_repair_ask_cover(group_id_hex, announcer_leaf, version, covered_json)?)
+    }
+
+    /// Persist the reply decision (`due_at_ms` + `lacking_json`) for a pending
+    /// push repair ask.
+    pub(crate) fn update_push_repair_ask_decision(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        announcer_leaf: u32,
+        version: u8,
+        due_at_ms: i64,
+        lacking_json: &str,
+    ) -> Result<bool, AppError> {
+        Ok(self
+            .app_storage_for(account_ref)?
+            .update_push_repair_ask_decision(
+                group_id_hex,
+                announcer_leaf,
+                version,
+                due_at_ms,
+                lacking_json,
+            )?)
+    }
+
+    /// Delete a pending push repair ask.
+    pub(crate) fn delete_push_repair_ask(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        announcer_leaf: u32,
+        version: u8,
+    ) -> Result<bool, AppError> {
+        Ok(self.app_storage_for(account_ref)?.delete_push_repair_ask(
+            group_id_hex,
+            announcer_leaf,
+            version,
+        )?)
+    }
+
+    /// Atomically enforce membership + 24 h rate limit and persist the pre-send
+    /// claim for one repair reply step.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards the atomic pre-send claim parameters to SQLite storage"
+    )]
+    pub(crate) fn claim_push_repair_send_step(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        announcer_leaf: u32,
+        version: u8,
+        claim_at_ms: i64,
+        rate_limit_cutoff_ms: i64,
+        existing_claim_at_ms: Option<i64>,
+        remaining_ask: Option<&storage_sqlite::StoredPushRepairAsk>,
+    ) -> Result<storage_sqlite::PushRepairClaimOutcome, AppError> {
+        Ok(self
+            .app_storage_for(account_ref)?
+            .claim_push_repair_send_step(
+                group_id_hex,
+                announcer_leaf,
+                version,
+                claim_at_ms,
+                rate_limit_cutoff_ms,
+                existing_claim_at_ms,
+                remaining_ask,
+            )?)
+    }
+
+    /// Compensate a pre-send [`Self::claim_push_repair_send_step`] claim when
+    /// the claimed intent is confirmed not to have been published or accepted.
+    pub(crate) fn restore_push_repair_after_send_failure(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        announcer_leaf: u32,
+        version: u8,
+        restore_ask: Option<&storage_sqlite::StoredPushRepairAsk>,
+        restore_reply: Option<Option<i64>>,
+    ) -> Result<(), AppError> {
+        self.app_storage_for(account_ref)?
+            .restore_push_repair_after_send_failure(
+                group_id_hex,
+                announcer_leaf,
+                version,
+                restore_ask,
+                restore_reply,
+            )?;
+        Ok(())
+    }
+
+    /// Delete persisted repair asks and rate-limit records for departed leaves.
+    pub(crate) fn delete_push_repair_state_for_leaves(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        leaves: &[u32],
+    ) -> Result<(), AppError> {
+        self.app_storage_for(account_ref)?
+            .delete_push_repair_state_for_leaves(group_id_hex, leaves)?;
+        Ok(())
+    }
+
+    /// Prune expired push repair rate-limit entries older than `cutoff_ms`.
+    pub(crate) fn prune_push_repair_replies_before(
+        &self,
+        account_ref: &str,
+        cutoff_ms: i64,
+    ) -> Result<usize, AppError> {
+        Ok(self
+            .app_storage_for(account_ref)?
+            .prune_push_repair_replies_before(cutoff_ms)?)
+    }
+
+    #[cfg(all(test, feature = "test-policy-overrides"))]
+    pub(crate) fn clear_all_push_repair_state(&self, account_ref: &str) -> Result<(), AppError> {
+        Ok(self
+            .app_storage_for(account_ref)?
+            .clear_all_push_repair_state()?)
+    }
+
+    #[cfg(all(test, feature = "test-policy-overrides"))]
+    pub(crate) fn age_push_repair_replies_by(
+        &self,
+        account_ref: &str,
+        delta_ms: i64,
+    ) -> Result<(), AppError> {
+        self.app_storage_for(account_ref)?
+            .age_push_repair_replies_by(delta_ms)?;
+        Ok(())
     }
 
     /// Replace the owed snapshot epoch of `group_id_hex` with `replacement`

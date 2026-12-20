@@ -4007,6 +4007,9 @@ fn push_gossip_state_tracks_the_current_membership() {
         announce_owed_at_ms: None,
         last_announced_at_ms: Some(50),
         snapshot_owed_after_epoch: None,
+        join_window_jitter_draw: None,
+        announce_retry_count: 0,
+        announce_retry_after_ms: None,
     });
     assert_eq!(state("aa"), recorded);
     // Saving the projection again keeps a still-joined group's row.
@@ -4197,6 +4200,286 @@ fn an_owed_push_announce_lasts_until_an_announce_built_under_it_or_a_new_welcome
     );
     save("w2");
     assert_eq!(owed(), None, "a new Welcome drops it");
+}
+
+/// Durable mobile push gossip state: per-group join-window counting, persisted
+/// jitter draw, bounded announce retries with outbox CAS protection, and
+/// repair ask/reply persistence + cleanup across membership/leaf/ReInit ends.
+#[test]
+fn mobile_push_gossip_and_repair_persistence_contracts() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let mut g_aa = group("aa", "alpha");
+    g_aa.via_welcome_message_id_hex = Some("w1".to_owned());
+    let mut g_bb = group("bb", "beta");
+    g_bb.via_welcome_message_id_hex = Some("w2".to_owned());
+    save_groups(&app, 16, vec![g_aa.clone(), g_bb.clone()]);
+
+    let aa_joining = app
+        .group_push_gossip_state("aa")
+        .unwrap()
+        .unwrap()
+        .joining_since_ms
+        .unwrap();
+    assert!(app.record_group_push_gossip_join("aa", 10).unwrap());
+    assert!(app.record_group_push_gossip_join("bb", 10).unwrap());
+
+    // Jitter draw persists once per (group, joining_since_ms), including high-bit u64s.
+    let draw = u64::MAX - 42;
+    assert!(
+        app.record_group_push_join_window_jitter_draw("aa", aa_joining, draw)
+            .unwrap()
+    );
+    assert!(
+        !app.record_group_push_join_window_jitter_draw("aa", aa_joining, 7)
+            .unwrap()
+    );
+    assert_eq!(
+        app.group_push_gossip_state("aa")
+            .unwrap()
+            .unwrap()
+            .join_window_jitter_draw,
+        Some(draw)
+    );
+
+    // Per-group counting advances only the named group.
+    assert_eq!(
+        app.count_push_join_window_time_for_groups(&[("aa", 5_000), ("bb", 0)])
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        app.group_push_gossip_state("aa")
+            .unwrap()
+            .unwrap()
+            .join_window_counted_ms,
+        5_000
+    );
+    assert_eq!(
+        app.group_push_gossip_state("bb")
+            .unwrap()
+            .unwrap()
+            .join_window_counted_ms,
+        0
+    );
+
+    // Announce schedules retry and clears jitter draw; CAS prevents outbox race
+    // from re-arming a retry cleared by an inbound 448/449.
+    assert!(
+        app.record_group_push_gossip_announce_with_retry(
+            "aa",
+            1_000,
+            None,
+            crate::PushAnnounceRetryPlan {
+                retry_count: 0,
+                retry_after_ms: Some(121_000),
+                expected_retry_after_ms: None,
+            },
+        )
+        .unwrap()
+    );
+    let aa_state = app.group_push_gossip_state("aa").unwrap().unwrap();
+    assert_eq!(aa_state.join_window_jitter_draw, None);
+    assert_eq!(aa_state.announce_retry_after_ms, Some(121_000));
+    assert!(
+        app.due_group_push_announce_retry_states(120_999)
+            .unwrap()
+            .is_empty(),
+        "future announce retry must not be due before its timestamp"
+    );
+    assert_eq!(
+        app.due_group_push_announce_retry_states(121_000)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        app.next_push_announce_retry_after_ms().unwrap(),
+        Some(121_000)
+    );
+    // Close bb's join window so only aa's future retry exists and verify
+    // push_gossip_timing_pending directly.
+    assert!(
+        app.record_group_push_gossip_announce("bb", 1_000, None)
+            .unwrap()
+    );
+    assert!(
+        !app.push_gossip_timing_pending(120_999).unwrap(),
+        "future announce retry alone must not report timing pending before due"
+    );
+    assert!(
+        app.push_gossip_timing_pending(121_000).unwrap(),
+        "due announce retry must report timing pending once its timestamp arrives"
+    );
+    assert!(app.clear_group_push_announce_retry("aa").unwrap());
+    // Outbox retry built expecting 121_000 must not re-arm after clear.
+    assert!(
+        app.record_group_push_gossip_announce_with_retry(
+            "aa",
+            122_000,
+            None,
+            crate::PushAnnounceRetryPlan {
+                retry_count: 1,
+                retry_after_ms: Some(722_000),
+                expected_retry_after_ms: Some(121_000),
+            },
+        )
+        .unwrap()
+    );
+    let aa_after = app.group_push_gossip_state("aa").unwrap().unwrap();
+    assert_eq!(aa_after.last_announced_at_ms, Some(122_000));
+    assert_eq!(aa_after.announce_retry_after_ms, None);
+    assert_eq!(aa_after.announce_retry_count, 0);
+
+    // Repair asks and rate-limit replies round-trip and clean up on leaf departure,
+    // group leave, and ReInit retirement.
+    let ask = crate::StoredPushRepairAsk {
+        group_id_hex: "aa".to_owned(),
+        announcer_leaf_index: 2,
+        gossip_version: 2,
+        rank: 1,
+        source_epoch: 5,
+        have_prefixes: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        covered_json: "[]".to_owned(),
+        decided_due_at_ms: None,
+        decided_lacking_json: None,
+        created_at_ms: 500,
+        claimed_at_ms: None,
+    };
+    assert!(app.upsert_push_repair_ask(&ask).unwrap());
+    assert!(
+        app.update_push_repair_ask_cover("aa", 2, 2, "[[\"k\",\"s\"]]")
+            .unwrap()
+    );
+    assert!(
+        app.update_push_repair_ask_decision("aa", 2, 2, 16_000, "[[\"k2\",\"s2\"]]")
+            .unwrap()
+    );
+    let loaded = app.push_repair_asks().unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].decided_due_at_ms, Some(16_000));
+    assert_eq!(loaded[0].covered_json, "[[\"k\",\"s\"]]");
+    assert_eq!(loaded[0].claimed_at_ms, None);
+
+    // Multi-step pre-send claim: step 0 claims the 24 h rate limit and keeps the
+    // remaining ask with updated cover and claimed_at_ms.
+    let remaining_ask = crate::StoredPushRepairAsk {
+        covered_json: "[[\"k\",\"s\"],[\"k2\",\"s2\"]]".to_owned(),
+        decided_due_at_ms: Some(16_000),
+        decided_lacking_json: Some("[[\"k2\",\"s2\"]]".to_owned()),
+        claimed_at_ms: Some(16_500),
+        ..ask.clone()
+    };
+    assert_eq!(
+        app.claim_push_repair_send_step(
+            "aa",
+            2,
+            2,
+            16_500,
+            16_500 - 86_400_000,
+            None,
+            Some(&remaining_ask),
+        )
+        .unwrap(),
+        crate::PushRepairClaimOutcome::Claimed {
+            previous_replied_at_ms: None,
+        }
+    );
+    let after_step0 = app.push_repair_asks().unwrap();
+    assert_eq!(after_step0.len(), 1);
+    assert_eq!(after_step0[0].claimed_at_ms, Some(16_500));
+    assert_eq!(after_step0[0].covered_json, remaining_ask.covered_json);
+    assert_eq!(app.push_repair_replies().unwrap()[0].replied_at_ms, 16_500);
+
+    // A fresh unclaimed attempt within 24 h is rejected atomically by SQLite
+    // even if the caller's in-memory cache is empty.
+    assert_eq!(
+        app.claim_push_repair_send_step("aa", 2, 2, 16_550, 16_550 - 86_400_000, None, None)
+            .unwrap(),
+        crate::PushRepairClaimOutcome::RateLimited {
+            replied_at_ms: 16_500,
+        }
+    );
+    assert!(app.push_repair_asks().unwrap().is_empty());
+
+    // Continuation step with existing_claim_at_ms bypasses the 24 h block,
+    // leaves replied_at_ms untouched, and supports step rollback without
+    // wiping group_push_repair_replies.
+    assert!(app.upsert_push_repair_ask(&remaining_ask).unwrap());
+    assert_eq!(
+        app.claim_push_repair_send_step(
+            "aa",
+            2,
+            2,
+            16_500,
+            16_500 - 86_400_000,
+            Some(16_500),
+            None,
+        )
+        .unwrap(),
+        crate::PushRepairClaimOutcome::Claimed {
+            previous_replied_at_ms: None,
+        }
+    );
+    assert!(app.push_repair_asks().unwrap().is_empty());
+    app.restore_push_repair_after_send_failure("aa", 2, 2, Some(&remaining_ask), None)
+        .unwrap();
+    assert_eq!(app.push_repair_asks().unwrap().len(), 1);
+    assert_eq!(app.push_repair_replies().unwrap()[0].replied_at_ms, 16_500);
+
+    // First-step compensation restores the ask and removes/restores the rate-limit row.
+    app.restore_push_repair_after_send_failure("aa", 2, 2, Some(&ask), Some(None))
+        .unwrap();
+    assert_eq!(app.push_repair_asks().unwrap().len(), 1);
+    assert_eq!(app.push_repair_asks().unwrap()[0].claimed_at_ms, None);
+    assert!(app.push_repair_replies().unwrap().is_empty());
+    assert_eq!(
+        app.claim_push_repair_send_step("aa", 2, 2, 16_600, 16_600 - 86_400_000, None, None)
+            .unwrap(),
+        crate::PushRepairClaimOutcome::Claimed {
+            previous_replied_at_ms: None,
+        }
+    );
+    app.restore_push_repair_after_send_failure("aa", 2, 2, None, Some(Some(15_000)))
+        .unwrap();
+    assert!(app.push_repair_asks().unwrap().is_empty());
+    assert_eq!(app.push_repair_replies().unwrap()[0].replied_at_ms, 15_000);
+
+    // Leaf departure clears both asks and replies for that leaf only.
+    assert!(app.upsert_push_repair_ask(&ask).unwrap());
+    app.remove_group_push_tokens_for_leaves("aa", &[("m2".to_owned(), 2)], &[])
+        .unwrap();
+    assert!(app.push_repair_asks().unwrap().is_empty());
+    assert!(app.push_repair_replies().unwrap().is_empty());
+
+    // ReInit retirement clears asks and replies for that group, and claiming
+    // against a retired group returns GroupNotMember.
+    assert!(app.upsert_push_repair_ask(&ask).unwrap());
+    assert_eq!(
+        app.claim_push_repair_send_step("aa", 3, 1, 17_000, 17_000 - 86_400_000, None, None)
+            .unwrap(),
+        crate::PushRepairClaimOutcome::Claimed {
+            previous_replied_at_ms: None,
+        }
+    );
+    assert!(app.mark_group_reinitialized_and_retire_push("aa").unwrap());
+    assert!(app.push_repair_asks().unwrap().is_empty());
+    assert!(app.push_repair_replies().unwrap().is_empty());
+    assert_eq!(
+        app.claim_push_repair_send_step("aa", 3, 1, 17_100, 17_100 - 86_400_000, None, None)
+            .unwrap(),
+        crate::PushRepairClaimOutcome::GroupNotMember
+    );
+
+    // Self-membership departure clears asks and replies for bb.
+    let bb_ask = crate::StoredPushRepairAsk {
+        group_id_hex: "bb".to_owned(),
+        ..ask
+    };
+    assert!(app.upsert_push_repair_ask(&bb_ask).unwrap());
+    app.set_group_self_membership("bb", SelfMembership::Left)
+        .unwrap();
+    assert!(app.push_repair_asks().unwrap().is_empty());
 }
 
 /// An owed push snapshot needs a joined group, keeps the latest owed epoch,

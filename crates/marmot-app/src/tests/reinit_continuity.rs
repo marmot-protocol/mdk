@@ -1348,6 +1348,7 @@ async fn reinit_stale_local_submission_rejected_and_cross_hop_actions_route_via_
             joining_since_ms: Some(100),
             app_event_ids: vec!["announce-1".to_owned()],
             settles_owed: None,
+            retry_from: None,
         },
     );
     client.pending_member_add_push_shares.insert(g2.clone());

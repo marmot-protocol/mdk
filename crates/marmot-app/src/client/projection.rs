@@ -906,18 +906,13 @@ impl AppClient {
         let group_id_hex = hex::encode(group_id.as_slice());
         self.app_storage()?
             .mark_group_reinitialized_and_retire_push(&group_id_hex)?;
-        self.push_repairs.forget_group(group_id);
+        self.forget_push_gossip_memory_for_group(group_id);
         self.link_chat_add_failed_until
-            .retain(|(group, _), _| group != group_id);
-        self.push_join_window_jitter
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(group, _), _| group != group_id);
         self.push_snapshot_due_at_ms
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(group, _), _| group != &group_id_hex);
-        self.accepted_push_announces.remove(group_id);
         self.pending_member_add_push_shares.remove(group_id);
         self.pending_own_add_push_snapshots.remove(group_id);
         self.pending_push_leaf_reconciliations.remove(group_id);

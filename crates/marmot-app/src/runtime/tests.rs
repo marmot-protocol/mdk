@@ -5161,6 +5161,370 @@ async fn the_worker_samples_push_timing_only_while_owed() {
     runtime.shutdown().await;
 }
 
+/// Regression for #4666 worker invariants:
+/// 1. When `Job::Push` is awaiting relay EOSE catch-up, `replay_changes` wakes
+///    it right away instead of waiting for the 15 s fallback tick.
+/// 2. When a group only has a future bounded announce retry
+///    (`announce_retry_after_ms > now_ms`), `Job::Push` rests on its wall-clock
+///    deadline with zero 15 s polling and zero `WatchdogMissedWakePush`.
+#[tokio::test(flavor = "current_thread")]
+async fn the_worker_wakes_push_on_eose_and_rests_on_future_announce_retry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let account = AccountHome::open(dir.path())
+        .create_account("alice")
+        .expect("create alice");
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = crate::tests::push_v1_app(dir.path()).with_test_relay_client(relay.clone());
+    let group = {
+        let mut client = app.client(&account.label).await.expect("client");
+        client
+            .create_group("push eose wake", &[])
+            .await
+            .expect("group")
+            .operation
+            .expect("no members to resolve")
+    };
+    let group_hex = hex::encode(group.as_slice());
+    let now_ms = crate::notifications::unix_now_ms();
+    app.record_group_push_announce_owed(&account.label, &group_hex, now_ms)
+        .expect("owed announce");
+
+    // Hold EOSE while the worker opens so Job::Push runs once and enters
+    // awaiting_catch_up.
+    relay.hold_replies(Some(|_, _| true));
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.accounts().reconcile().await.expect("alice starts");
+    let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
+    let push_runs = || startup_stage_snapshot(&runtime, RuntimeOp::WorkerMaintenancePush).started;
+    let missed = || count(RuntimeOp::WatchdogMissedWakePush);
+
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while push_runs() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("initial Job::Push ran before EOSE");
+    let runs_before_eose = push_runs();
+
+    // Pause the Tokio clock so the 15 s fallback timer cannot fire, then
+    // release EOSE: replay_changes must wake Job::Push with zero clock advance.
+    tokio::time::pause();
+    let eose_released_at = tokio::time::Instant::now();
+    relay.hold_replies(None);
+    relay.release_held_replies(|_, _| true).await;
+    for _ in 0..200 {
+        if push_runs() > runs_before_eose {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let elapsed_on_paused_clock =
+        tokio::time::Instant::now().saturating_duration_since(eose_released_at);
+    tokio::time::resume();
+    assert!(
+        push_runs() > runs_before_eose,
+        "EOSE replay_changes must wake Job::Push without waiting for the 15 s fallback"
+    );
+    assert!(
+        elapsed_on_paused_clock < Duration::from_secs(1),
+        "EOSE wake must happen before any fallback deadline; virtual elapsed={elapsed_on_paused_clock:?}"
+    );
+    assert_eq!(missed(), 0, "EOSE wake must not count as a watchdog miss");
+
+    // Now clear the owed announce and arm only a far-future announce retry
+    // (+300 s): Job::Push must rest across two 15 s ticks without polling or
+    // tripping the watchdog.
+    let retry_after_ms = crate::notifications::unix_now_ms() + 300_000;
+    app.record_group_push_gossip_announce_with_retry(
+        &account.label,
+        &group_hex,
+        crate::notifications::unix_now_ms(),
+        Some(now_ms),
+        storage_sqlite::PushAnnounceRetryPlan {
+            retry_count: 0,
+            retry_after_ms: Some(retry_after_ms),
+            expected_retry_after_ms: None,
+        },
+    )
+    .expect("arm future announce retry");
+
+    // Let any in-flight settle deadline run once and observe only the future
+    // wall retry, then verify two consecutive 15 s steps stay completely quiet.
+    let mut quiet = 0;
+    for _ in 0..5 {
+        let before = push_runs();
+        advance_held_clock(Duration::from_millis(15_001)).await;
+        quiet = if push_runs() == before { quiet + 1 } else { 0 };
+        if quiet == 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        quiet, 2,
+        "Job::Push must rest on its future wall deadline instead of polling every 15 s"
+    );
+    assert_eq!(
+        missed(),
+        0,
+        "future announce retry resting on wall deadline must not trip WatchdogMissedWakePush"
+    );
+    runtime.shutdown().await;
+}
+
+/// Regression for #4666 Round 4 (multi-group `Job::Push` wake): when group A
+/// already holds `Job::Push` on the 15 s fallback (with `awaiting_catch_up ==
+/// false`) and a new kind 447 repair ask arrives for already caught-up group B,
+/// the worker immediately samples group B and pulls `Job::Push` forward to
+/// group B's 3 s settle deadline so group B's ask is decided well before group
+/// A's 15 s fallback, with zero `WatchdogMissedWakePush` and bounded runs.
+#[tokio::test(flavor = "current_thread")]
+async fn the_worker_wakes_push_for_new_group_repair_while_another_group_holds_fallback() {
+    const RELAY: &str = "wss://relay.example";
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let alice_dir = tempfile::tempdir().expect("alice tempdir");
+    let bob_dir = tempfile::tempdir().expect("bob tempdir");
+    let config = crate::MarmotAppConfig::white_noise()
+        .with_dev_settlement_quiescence_ms(0)
+        .with_dev_scheduled_convergence_delay_ms(0)
+        .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID])
+        .with_device_groups(false);
+    let alice_app = MarmotApp::with_relay_and_config(alice_dir.path(), RELAY, config.clone())
+        .with_test_relay_client(relay.clone());
+    let bob_app = MarmotApp::with_relay_and_config(bob_dir.path(), RELAY, config)
+        .with_test_relay_client(relay.clone());
+    alice_app
+        .account_home()
+        .create_account("alice")
+        .expect("create alice");
+    let bob_account = bob_app
+        .account_home()
+        .create_account("bob")
+        .expect("create bob");
+    remember_test_member_inbox(&alice_app, &bob_account.account_id_hex, RELAY);
+
+    let alice_runtime = MarmotAppRuntime::new(alice_app.clone());
+    let plane = alice_runtime.shared_services().relay_plane().clone();
+    let mut bob_client = bob_app
+        .client_with_relay_plane("bob", &plane, None)
+        .await
+        .expect("open bob");
+    bob_client.sync().await.expect("bob publishes key package");
+
+    let mut alice_client = alice_app
+        .client_with_relay_plane("alice", &plane, None)
+        .await
+        .expect("open alice");
+    let group_a = alice_client
+        .create_group("fallback-holder-a", &[bob_account.account_id_hex.as_str()])
+        .await
+        .expect("create group A")
+        .operation
+        .expect("group A");
+    let group_b = alice_client
+        .create_group("repair-target-b", &[bob_account.account_id_hex.as_str()])
+        .await
+        .expect("create group B")
+        .operation
+        .expect("group B");
+    let group_a_hex = hex::encode(group_a.as_slice());
+    let group_b_hex = hex::encode(group_b.as_slice());
+
+    // Bob joins both groups; Alice registers and shares a push token so she
+    // holds a relayable record in group B.
+    let joined = bob_client.sync().await.expect("bob joins groups");
+    assert!(joined.joined_groups.contains(&group_b));
+    bob_client
+        .accept_group_invite(&group_b)
+        .expect("bob accepts group B");
+    let server = nostr::prelude::Keys::generate();
+    alice_app
+        .set_native_push_enabled("alice", true)
+        .expect("enable push");
+    alice_app
+        .upsert_push_registration(
+            "alice",
+            crate::PushPlatform::Fcm,
+            "alice-token",
+            &server.public_key().to_hex(),
+            Some(RELAY.to_owned()),
+        )
+        .expect("register push");
+    assert_eq!(
+        alice_client
+            .share_push_registration()
+            .await
+            .expect("share push")
+            .succeeded_groups,
+        2
+    );
+
+    // Put group A into disbanding-in-progress (`PushGossipGate::NotYet`) with
+    // an owed announce so once group A settles on the healthy relay, `Job::Push`
+    // stays armed solely on the 15 s fallback with `awaiting_catch_up == false`.
+    let mut push_now_ms = crate::notifications::unix_now_ms();
+    alice_client
+        .disband_group(&group_a)
+        .await
+        .expect("start group A disband");
+    assert!(
+        alice_client
+            .runtime
+            .disbanding_in_progress(&group_a)
+            .expect("disband state")
+    );
+    alice_app
+        .record_group_push_announce_owed("alice", &group_a_hex, push_now_ms)
+        .expect("arm owed announce on group A");
+    drop(alice_client);
+
+    let push_now =
+        crate::client::TestPushNowGuard::set(alice_app.account_dir("alice"), push_now_ms);
+    alice_runtime
+        .accounts()
+        .reconcile()
+        .await
+        .expect("alice starts");
+    crate::worker_fences::worker_startup_finished(&alice_runtime, "alice")
+        .await
+        .expect("alice startup finished");
+    let count = |operation| startup_stage_snapshot(&alice_runtime, operation).completed;
+    let push_runs =
+        || startup_stage_snapshot(&alice_runtime, RuntimeOp::WorkerMaintenancePush).started;
+    let missed = || count(RuntimeOp::WatchdogMissedWakePush);
+
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while push_runs() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("initial Job::Push ran");
+
+    // Pause the Tokio clock and advance past group A's 3 s settle so group A
+    // settles into `PushGossipGate::NotYet` and arms the 15 s fallback.
+    tokio::time::pause();
+    let settle_ms = i64::try_from(
+        crate::client::push::PushAnnounceTiming::default()
+            .catch_up_settle
+            .as_millis(),
+    )
+    .expect("settle ms");
+    for _ in 0..8 {
+        push_now_ms += 500;
+        push_now.set_now_ms(push_now_ms);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+    let runs_before_ask = push_runs();
+    // Advance 1 s on the paused clock: Job::Push must still be resting on
+    // group A's 15 s fallback (14 s remaining).
+    push_now_ms += 1_000;
+    push_now.set_now_ms(push_now_ms);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        push_runs(),
+        runs_before_ask,
+        "group A must be resting on the 15 s fallback before group B's ask arrives"
+    );
+
+    // Bob sends a kind 447 request in already caught-up group B.
+    bob_client
+        .send_app_event(
+            &group_b,
+            crate::messages::AppMessageIntent::PushTokenUpdate {
+                version: crate::notifications::PushGossipVersion::V1,
+                content: serde_json::json!({
+                    "v": crate::notifications::PUSH_VERSION,
+                    "tokens": []
+                })
+                .to_string(),
+            },
+        )
+        .await
+        .expect("bob sends kind 447 request in group B");
+
+    let alice_storage = alice_app.account_storage("alice").expect("alice storage");
+    let group_b_ask = || {
+        alice_storage
+            .app_storage()
+            .push_repair_asks()
+            .expect("read asks")
+            .into_iter()
+            .find(|ask| ask.group_id_hex == group_b_hex)
+    };
+    // Let the worker admit Bob's live event and tick the paused timer wheel by
+    // 1 ms so `sleep_until(now)` for the woken `Job::Push` fires immediately
+    // (Tokio rounds timer wheel entries up to the next millisecond).
+    for _ in 0..200 {
+        if group_b_ask().is_some() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        group_b_ask().is_some(),
+        "alice worker must admit bob's kind 447 ask for group B"
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    for _ in 0..200 {
+        if push_runs() > runs_before_ask {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        push_runs() > runs_before_ask,
+        "new repair ask on unsampled group B must wake Job::Push immediately despite group A's 15 s fallback"
+    );
+
+    // Advance by `catch_up_settle` + 500 ms (still well below group A's
+    // remaining ~14 s fallback): group B's ask must be decided on its 3 s
+    // settle deadline.
+    let target_advance_ms = settle_ms + 500;
+    let mut advanced_ms = 0_i64;
+    while advanced_ms < target_advance_ms {
+        push_now_ms += 500;
+        advanced_ms += 500;
+        push_now.set_now_ms(push_now_ms);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+        }
+        if group_b_ask().is_some_and(|ask| ask.decided_due_at_ms.is_some()) {
+            break;
+        }
+    }
+
+    let decided_ask = group_b_ask().expect("group B ask still tracked before jittered send");
+    assert!(
+        decided_ask.decided_due_at_ms.is_some(),
+        "group B's repair ask must be decided after catch_up_settle ({settle_ms} ms) without waiting for group A's 15 s fallback"
+    );
+    assert!(
+        advanced_ms <= target_advance_ms,
+        "decision must finish within settle + margin ({target_advance_ms} ms), took {advanced_ms} ms"
+    );
+    let runs_delta = push_runs().saturating_sub(runs_before_ask);
+    assert!(
+        (2..=5).contains(&runs_delta),
+        "Job::Push must run a bounded number of times for group B's sample + settle decision, ran {runs_delta} times"
+    );
+    assert_eq!(
+        missed(),
+        0,
+        "multi-group Job::Push wake must not trip WatchdogMissedWakePush"
+    );
+
+    tokio::time::resume();
+    alice_runtime.shutdown().await;
+}
+
 /// An account with owed untimed session maintenance work (an overdue
 /// component recheck that cannot finish because the epoch-gap read fails)
 /// retries 15 s after its last run by the worker's clock, as the tick did,

@@ -164,7 +164,7 @@ async fn settle(devices: &mut [&mut Device]) {
     for device in devices.iter_mut() {
         device.can_fetch().await;
         device.client.push_announce_timing.repair_slot = Duration::ZERO;
-        *device.client.push_repairs = Default::default();
+        device.client.clear_push_repairs();
     }
 }
 
@@ -499,10 +499,7 @@ async fn a_member_replies_to_each_leaf_at_most_once_a_day_body() {
     for (round, expected) in [3, 0, 3].into_iter().enumerate() {
         if round == 2 {
             for device in [&mut fx.alice, &mut fx.bob, &mut fx.carol] {
-                device
-                    .client
-                    .push_repairs
-                    .test_age_replies_past_rate_limit();
+                device.client.test_age_push_repair_replies_past_rate_limit();
             }
         }
         // A request may also leave `tokens` out.
@@ -809,5 +806,737 @@ async fn next_push_job_deadline_never_spins_on_overdue_or_held_repair_reply() {
             .next_push_job_deadline(tick_now, Some(fallback)),
         Some(fallback),
         "overdue repair reply on a NotYet group must not spin Job::Push at now"
+    );
+}
+
+/// Regression for #4666 (failure mode 3): a ranked responder's repair obligation
+/// survives runtime restart (both undecided and decided-before-deadline), waits
+/// for fresh catch-up after reopen so a peer's reply sent while closed cancels
+/// it, sends the reply when still uncovered, and persists the 24 h rate limit
+/// across restarts.
+#[test]
+fn responder_repair_obligation_survives_restart_and_replies_after_reopen() {
+    run_composed_app_runtime_test(
+        "push-repair-survives-restart",
+        responder_repair_obligation_survives_restart_and_replies_after_reopen_body,
+    );
+}
+
+async fn responder_repair_obligation_survives_restart_and_replies_after_reopen_body() {
+    let mut fx = four_members().await;
+    let relay = fx.relay.clone();
+    let group = fx.group.clone();
+    let group_hex = fx.group_hex();
+    let all = held_records(&fx.alice, &group_hex);
+
+    // Dave sends a request; rank 0 receives it, decides its reply with a future
+    // deadline, and restarts before sending; rank 1 receives it undecided and
+    // restarts before deciding.
+    let ranks = request_from_dave(&mut fx).await;
+    let now_ms = notifications::unix_now_ms();
+    ranks[0].client.push_announce_timing.repair_slot = Duration::from_secs(30);
+    ranks[0].client.test_push_now_ms = Some(now_ms);
+    ranks[0].receive(&relay).await;
+    assert!(!repair(ranks[0]).await);
+    assert!(replies(ranks[0], 0).is_empty(), "rank 0 waits for jitter");
+
+    ranks[1].client.test_push_device_can_fetch = Some(false);
+    ranks[1].client.advance_push_join_windows().await;
+    ranks[1].receive(&relay).await;
+
+    // Identify which fixture devices are rank 0 and rank 1 so we can reopen them.
+    let rank0_hex = ranks[0].account_id_hex.clone();
+    let rank1_hex = ranks[1].account_id_hex.clone();
+    let (mut rank0, mut rank1) = if fx.alice.account_id_hex == rank0_hex {
+        if fx.bob.account_id_hex == rank1_hex {
+            (fx.alice.reopen().await, fx.bob.reopen().await)
+        } else {
+            (fx.alice.reopen().await, fx.carol.reopen().await)
+        }
+    } else if fx.bob.account_id_hex == rank0_hex {
+        if fx.alice.account_id_hex == rank1_hex {
+            (fx.bob.reopen().await, fx.alice.reopen().await)
+        } else {
+            (fx.bob.reopen().await, fx.carol.reopen().await)
+        }
+    } else if fx.alice.account_id_hex == rank1_hex {
+        (fx.carol.reopen().await, fx.alice.reopen().await)
+    } else {
+        (fx.carol.reopen().await, fx.bob.reopen().await)
+    };
+
+    // After reopen, rank 0 still holds its persisted obligation, refuses to send
+    // before catch-up settles even once due_at_ms passed, and replies once settled.
+    assert!(
+        rank0.client.push_repairs.holds_asks(),
+        "persisted repair ask must survive reopen"
+    );
+    assert!(
+        rank0.client.push_timing_owed(),
+        "persisted repair ask must keep push timing owed after reopen"
+    );
+    rank0.client.test_push_now_ms = Some(now_ms + 30_000);
+    assert!(
+        !rank0.client.has_due_push_repair(),
+        "reopened responder must wait for catch-up settle before sending"
+    );
+    assert!(!repair(&mut rank0).await);
+    assert!(replies(&rank0, 0).is_empty());
+
+    rank0.can_fetch().await;
+    assert!(rank0.client.has_due_push_repair());
+    let from = gossip_sent(&rank0);
+    assert!(!repair(&mut rank0).await);
+    assert_eq!(
+        listed_records(&replies(&rank0, from)),
+        all,
+        "reopened rank 0 must send the persisted repair reply once settled"
+    );
+    assert!(
+        !rank0.client.push_repairs.holds_asks(),
+        "persisted repair ask must clear once sent"
+    );
+
+    // Rank 1 reopens, catches up on rank 0's reply sent while it was closed,
+    // settles, and cancels without sending a duplicate reply.
+    assert!(
+        rank1.client.push_repairs.holds_asks(),
+        "undecided repair ask must survive restart"
+    );
+    assert!(
+        rank1.client.push_timing_owed(),
+        "undecided repair ask must keep push timing owed after reopen"
+    );
+    rank1.receive(&relay).await;
+    rank1.can_fetch().await;
+    rank1.client.push_announce_timing.repair_slot = Duration::ZERO;
+    let rank1_from = gossip_sent(&rank1);
+    assert!(!repair(&mut rank1).await);
+    assert!(
+        replies(&rank1, rank1_from).is_empty(),
+        "reopened rank 1 must cancel when catch-up brings rank 0's covering reply"
+    );
+    assert!(
+        !rank1.client.push_repairs.holds_asks(),
+        "cancelled repair ask must clear from memory and storage"
+    );
+
+    // Rate limit survives restart: reopening rank 0 right after replying and
+    // receiving a second request from Dave draws no second reply within 24 h.
+    let mut rank0 = rank0.reopen().await;
+    rank0.can_fetch().await;
+    rank0.client.push_announce_timing.repair_slot = Duration::ZERO;
+    send_447(&mut fx.dave, &group, request()).await;
+    rank0.receive(&relay).await;
+    let rate_limit_from = gossip_sent(&rank0);
+    assert!(!repair(&mut rank0).await);
+    assert!(
+        replies(&rank0, rate_limit_from).is_empty(),
+        "24 h per-peer repair rate limit must survive restart"
+    );
+}
+
+/// Regression for #4666 (failure mode 3, Frozen NSE): a `CursorPersistence::Frozen`
+/// runtime that decrypts a kind 447 announce during a wake-collection pass must
+/// send zero push gossip yet persist the responder repair obligation so the next
+/// `Advance` open fulfills it.
+#[test]
+fn frozen_nse_wake_persists_repair_ask_without_sending_for_next_advance_open() {
+    run_composed_app_runtime_test(
+        "push-repair-frozen-nse",
+        frozen_nse_wake_persists_repair_ask_without_sending_for_next_advance_open_body,
+    );
+}
+
+async fn frozen_nse_wake_persists_repair_ask_without_sending_for_next_advance_open_body() {
+    let mut fx = four_members().await;
+    let relay = fx.relay.clone();
+    let group = fx.group.clone();
+    let group_hex = fx.group_hex();
+    let all = held_records(&fx.alice, &group_hex);
+
+    // Close Alice's Advance client and reopen her account in Frozen (NSE) mode.
+    let alice_label = fx.alice.label.clone();
+    let alice_cursor = fx.alice.cursor;
+    let alice_advance_app = fx.alice.client.app.clone();
+    drop(fx.alice.client);
+
+    let frozen_app = MarmotApp::with_relay_and_config(
+        fx._dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID])
+            .with_cursor_persistence(CursorPersistence::Frozen),
+    )
+    .with_test_relay_client(relay.clone());
+
+    // Dave sends a request; Alice ranks in top 3 (only 3 peers in a 4-member group).
+    send_447(&mut fx.dave, &group, request()).await;
+
+    // Frozen NSE wake ingests Dave's kind 447 (marking it processed in SQLite),
+    // sends nothing, reports no pending/timing push work, and closes.
+    let mut alice_frozen_cursor = alice_cursor;
+    {
+        let mut frozen_client = frozen_app.client(&alice_label).await.unwrap();
+        frozen_client.push_announce_timing.repair_slot = Duration::ZERO;
+        frozen_client.push_announce_timing.catch_up_settle = Duration::ZERO;
+        frozen_client.test_push_device_can_fetch = Some(true);
+        super::canonical_membership::deliver_new(
+            &mut frozen_client,
+            &relay,
+            &mut alice_frozen_cursor,
+        )
+        .await;
+        frozen_client.sync().await.unwrap();
+        assert!(!frozen_client.has_pending_push_registration_work());
+        assert!(!frozen_client.push_timing_owed());
+        assert!(
+            !frozen_client
+                .retry_pending_push_registration_shares_best_effort()
+                .await
+        );
+        assert!(
+            frozen_client.test_sent_push_gossip.is_empty(),
+            "Frozen NSE wake must never send push gossip"
+        );
+    }
+
+    // Next Advance open sees the persisted repair obligation and replies once settled.
+    let mut alice_advance = Device::open(
+        &alice_advance_app,
+        &alice_label,
+        &fx.alice.account_id_hex,
+        alice_frozen_cursor,
+    )
+    .await;
+    assert!(
+        alice_advance.client.push_timing_owed(),
+        "Advance open must pick up the repair ask persisted during the Frozen NSE wake"
+    );
+    alice_advance.can_fetch().await;
+    alice_advance.client.push_announce_timing.repair_slot = Duration::ZERO;
+    let from = gossip_sent(&alice_advance);
+    assert!(!repair(&mut alice_advance).await);
+    assert_eq!(
+        listed_records(&replies(&alice_advance, from)),
+        all,
+        "Advance open must send the repair reply for the ask received in Frozen mode"
+    );
+}
+
+/// Regression for #4666 cleanup: persisted repair obligations clear from SQLite
+/// when the announcer's leaf departs or the local device leaves the group, so
+/// reopening never resurrects stale asks.
+#[test]
+fn persisted_repair_obligations_clear_on_leaf_departure_and_group_leave() {
+    run_composed_app_runtime_test(
+        "push-repair-cleanup-persistence",
+        persisted_repair_obligations_clear_on_leaf_departure_and_group_leave_body,
+    );
+}
+
+async fn persisted_repair_obligations_clear_on_leaf_departure_and_group_leave_body() {
+    let mut fx = four_members().await;
+    let relay = fx.relay.clone();
+    let group = fx.group.clone();
+    let dave_leaf = fx.dave.leaf(&group).1;
+    let ranks = request_from_dave(&mut fx).await;
+    for device in ranks {
+        device.client.test_push_device_can_fetch = Some(false);
+        device.client.advance_push_join_windows().await;
+        device.receive(&relay).await;
+        assert!(device.client.push_repairs.holds_asks());
+    }
+
+    // All three peers rank in the top 3; verify departed announcer leaf clears
+    // persisted asks across reopen on Alice.
+    fx.alice
+        .client
+        .forget_push_repair_leaves(&group, &[dave_leaf]);
+    let alice = fx.alice.reopen().await;
+    assert!(
+        !alice.client.push_repairs.holds_asks(),
+        "departed announcer leaf must not keep persisted repair asks across reopen"
+    );
+
+    // Leaving the group clears persisted asks across reopen on Bob.
+    fx.bob.client.leave_group(&group).await.unwrap();
+    let bob = fx.bob.reopen().await;
+    assert!(
+        !bob.client.push_repairs.holds_asks(),
+        "leaving a group must not keep persisted repair asks across reopen"
+    );
+}
+
+/// Regression for #4666 review feedback (multi-step crash safety):
+/// 1. On a clean pre-send failure (`reject_next_publish`), SQLite compensation
+///    restores the repair ask and removes the tentative rate-limit row so a
+///    reopened client retries and delivers the reply.
+/// 2. At the exact moment a kind 448/449 repair hits the relay wire (before
+///    `send_push_repair` returns), the durable SQLite ask is already cleared
+///    and the 24-hour rate limit is already recorded, so termination between
+///    publication and post-send return cannot replay or bypass the rate limit.
+#[test]
+fn pre_send_repair_claim_survives_mid_publish_interruption_and_rolls_back_on_pre_send_failure() {
+    run_composed_app_runtime_test(
+        "push-repair-pre-send-claim",
+        pre_send_repair_claim_survives_mid_publish_interruption_and_rolls_back_on_pre_send_failure_body,
+    );
+}
+
+async fn pre_send_repair_claim_survives_mid_publish_interruption_and_rolls_back_on_pre_send_failure_body()
+ {
+    let mut fx = four_members().await;
+    let relay = fx.relay.clone();
+    let group_hex = fx.group_hex();
+    let all = held_records(&fx.alice, &group_hex);
+    let ranks = request_from_dave(&mut fx).await;
+    for device in ranks {
+        device.receive(&relay).await;
+    }
+
+    // 1. Clean pre-send failure compensates both SQLite tables AND resets
+    // in-memory `claimed_at_ms` back to `None` so an in-memory retry (and a
+    // retry after reopen) both write `group_push_repair_replies` again.
+    relay.reject_next_publish();
+    assert!(
+        repair(&mut fx.alice).await,
+        "pre-send failure must keep the repair reply owed"
+    );
+    assert!(
+        !fx.alice.client.push_repairs.test_any_ask_claimed(),
+        "clean first-list pre-send failure must reset in-memory claimed_at_ms to None"
+    );
+    let mut alice = fx.alice.reopen().await;
+    assert!(
+        alice.client.push_repairs.holds_asks(),
+        "compensated repair ask must survive reopen after clean pre-send failure"
+    );
+    assert!(
+        alice
+            .client
+            .app
+            .account_storage(&alice.label)
+            .unwrap()
+            .app_storage()
+            .push_repair_replies()
+            .unwrap()
+            .is_empty(),
+        "clean pre-send failure must roll back the tentative rate-limit row"
+    );
+
+    // 2. Reject once more after reopen and then retry IN MEMORY (without
+    // reopening) to prove the in-memory `claimed_at_ms` reset makes the retry
+    // treat list 0 as a fresh first claim and persist `group_push_repair_replies`
+    // BEFORE the repair hits the wire.
+    alice.can_fetch().await;
+    alice.client.push_announce_timing.repair_slot = Duration::ZERO;
+    relay.reject_next_publish();
+    assert!(
+        repair(&mut alice).await,
+        "second pre-send failure must keep the repair reply owed"
+    );
+    assert!(
+        !alice.client.push_repairs.test_any_ask_claimed(),
+        "first-list rollback must clear in-memory claimed_at_ms before an in-memory retry"
+    );
+    assert!(
+        alice
+            .client
+            .app
+            .account_storage(&alice.label)
+            .unwrap()
+            .app_storage()
+            .push_repair_replies()
+            .unwrap()
+            .is_empty(),
+        "second pre-send failure must keep group_push_repair_replies empty before retry"
+    );
+    let observed_at_wire = Arc::new(std::sync::Mutex::new(None::<(usize, usize)>));
+    let observed_slot = observed_at_wire.clone();
+    let app_for_hook = alice.client.app.clone();
+    let label_for_hook = alice.label.clone();
+    *relay.on_published.lock().unwrap() = Some(Box::new(move |_| {
+        let storage = app_for_hook.account_storage(&label_for_hook).unwrap();
+        let app_storage = storage.app_storage();
+        let asks = app_storage.push_repair_asks().unwrap().len();
+        let replies = app_storage.push_repair_replies().unwrap().len();
+        *observed_slot.lock().unwrap() = Some((asks, replies));
+    }));
+    let from = gossip_sent(&alice);
+    assert!(!repair(&mut alice).await);
+    *relay.on_published.lock().unwrap() = None;
+
+    assert_eq!(
+        *observed_at_wire.lock().unwrap(),
+        Some((0, 1)),
+        "SQLite ask must be deleted and 24 h rate limit committed BEFORE the repair hits the wire"
+    );
+    assert_eq!(listed_records(&replies(&alice, from)), all);
+}
+
+/// Regression for #4666 review feedback (multi-list partial failure): when a
+/// repair reply spans multiple intents (kind 448 token list followed by kind
+/// 449 removal list) and the 2nd publish fails cleanly pre-admission, the
+/// responder retains the already-committed 24 h rate limit AND persists the
+/// remaining ask with the 1st list marked covered, so reopening sends ONLY the
+/// unsent 2nd list without duplicating the 1st list.
+#[test]
+fn multi_list_repair_partial_failure_resumes_only_unsent_lists_across_restart() {
+    run_composed_app_runtime_test(
+        "push-repair-multi-list-partial-failure",
+        multi_list_repair_partial_failure_resumes_only_unsent_lists_across_restart_body,
+    );
+}
+
+async fn multi_list_repair_partial_failure_resumes_only_unsent_lists_across_restart_body() {
+    let mut fx = four_members().await;
+    let relay = fx.relay.clone();
+    let group = fx.group.clone();
+    let group_hex = fx.group_hex();
+    let all_tokens = held_records(&fx.alice, &group_hex);
+
+    // Seed a signed removal tombstone on Alice for a second server on Bob so
+    // Alice's reply to Dave's request spans TWO intents: kind 448 + kind 449.
+    let (bob_member_id_hex, bob_leaf_index) = fx.bob.leaf(&group);
+    let bob_keys = fx
+        .bob
+        .client
+        .app
+        .account_home()
+        .load_signing_keys(&fx.bob.label)
+        .unwrap();
+    let mut removal = notifications::PushTokenRemovalRecord {
+        member_id_hex: bob_member_id_hex.clone(),
+        leaf_index: bob_leaf_index,
+        platform: PushPlatform::Fcm,
+        token_fingerprint: notifications::push_token_fingerprint(
+            group.as_slice(),
+            &bob_member_id_hex,
+            PushPlatform::Fcm,
+            &[9],
+        )
+        .unwrap(),
+        server_pubkey_hex: format!("{:064x}", 99_u64),
+        owner_ts: notifications::unix_now_ms(),
+        owner_sig: String::new(),
+    };
+    removal.sign_owner(&group_hex, &bob_keys).unwrap();
+    let tombstone =
+        crate::conversions::account_push_token_tombstone_from_removal(&group_hex, &removal, 1)
+            .unwrap();
+    fx.alice
+        .client
+        .app
+        .account_storage(&fx.alice.label)
+        .unwrap()
+        .app_storage()
+        .apply_group_push_token_tombstone(&tombstone)
+        .unwrap();
+
+    // Dave requests everything; Alice receives the ask.
+    let ranks = request_from_dave(&mut fx).await;
+    for device in ranks {
+        device.receive(&relay).await;
+    }
+
+    // Let intent 0 (kind 448) succeed, and reject intent 1 (kind 449) cleanly.
+    let relay_for_hook = relay.clone();
+    *relay.on_published.lock().unwrap() = Some(Box::new(move |_| {
+        relay_for_hook.reject_next_publish();
+    }));
+    let from_before_restart = gossip_sent(&fx.alice);
+    assert!(
+        repair(&mut fx.alice).await,
+        "partial multi-list failure must keep the unsent trailing list owed"
+    );
+    *relay.on_published.lock().unwrap() = None;
+
+    let first_attempt = replies(&fx.alice, from_before_restart);
+    assert_eq!(
+        first_attempt.len(),
+        1,
+        "only intent 0 should have published before intent 1 was rejected"
+    );
+    assert_eq!(
+        first_attempt[0].0,
+        notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST
+    );
+    assert_eq!(listed_records(&first_attempt), all_tokens);
+
+    // SQLite must hold BOTH the 24 h rate-limit row (from intent 0) AND the
+    // claimed ask carrying intent 0's entries in `covered_json`.
+    let storage = fx
+        .alice
+        .client
+        .app
+        .account_storage(&fx.alice.label)
+        .unwrap();
+    let asks = storage.app_storage().push_repair_asks().unwrap();
+    assert_eq!(asks.len(), 1);
+    assert!(
+        asks[0].claimed_at_ms.is_some(),
+        "partially sent multi-list ask must persist claimed_at_ms across restart"
+    );
+    assert_eq!(
+        storage.app_storage().push_repair_replies().unwrap().len(),
+        1
+    );
+
+    // Reopen Alice; Dave sends a second kind 447 request BEFORE Alice resumes
+    // the unfinished multi-list reply. Receiving the superseding kind 447 must
+    // preserve the active claimed ask (not overwrite it with an unclaimed ask
+    // that the 24 h rate limit would suppress), and resuming must send ONLY
+    // the unsent kind 449 removal list without replaying kind 448.
+    send_447(&mut fx.dave, &group, request()).await;
+    let mut alice = fx.alice.reopen().await;
+    alice.receive(&relay).await;
+    assert!(
+        alice.client.push_repairs.test_any_ask_claimed(),
+        "subsequent kind 447 must preserve the active in-memory claimed ask"
+    );
+    let asks_after_second_447 = alice
+        .client
+        .app
+        .account_storage(&alice.label)
+        .unwrap()
+        .app_storage()
+        .push_repair_asks()
+        .unwrap();
+    assert_eq!(asks_after_second_447.len(), 1);
+    assert!(
+        asks_after_second_447[0].claimed_at_ms.is_some(),
+        "subsequent kind 447 must preserve claimed_at_ms in SQLite"
+    );
+    alice.can_fetch().await;
+    alice.client.push_announce_timing.repair_slot = Duration::ZERO;
+    let from_after_restart = gossip_sent(&alice);
+    assert!(!repair(&mut alice).await);
+    let resumed = replies(&alice, from_after_restart);
+    assert_eq!(
+        resumed.len(),
+        1,
+        "reopened responder must send only the unsent trailing list"
+    );
+    assert_eq!(
+        resumed[0].0,
+        notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
+        "reopened responder must not replay the already-sent kind 448 token list"
+    );
+    assert_eq!(
+        resumed[0].1["removals"].as_array().unwrap().len(),
+        1,
+        "trailing kind 449 must carry the unsent tombstone"
+    );
+    assert!(!alice.client.push_repairs.holds_asks());
+
+    // Dave receives both lists (kind 448 from before restart + kind 449 after),
+    // and a follow-up request from Dave still hits Alice's 24 h rate limit.
+    fx.dave.receive(&relay).await;
+    assert_eq!(
+        fx.dave
+            .client
+            .app
+            .group_push_token_tombstones(&fx.dave.label, &group_hex)
+            .unwrap()
+            .len(),
+        1,
+        "requester must receive the resumed kind 449 tombstone"
+    );
+    send_447(&mut fx.dave, &group, request()).await;
+    alice.receive(&relay).await;
+    let from_second_req = gossip_sent(&alice);
+    assert!(!repair(&mut alice).await);
+    assert!(
+        replies(&alice, from_second_req).is_empty(),
+        "24 h rate limit from intent 0 must remain enforced after multi-list completion"
+    );
+}
+
+/// Regression for #4666 review feedback (post-publish checkpoint error): if
+/// `send_app_event` fails AFTER wire publication (e.g. a SQLite error during
+/// the post-send `save_state` checkpoint), `send_push_repair` must NOT roll
+/// back the pre-send repair claim, so reopening neither duplicates the reply
+/// nor bypasses the 24 h rate limit.
+#[test]
+fn post_publish_checkpoint_failure_preserves_pre_send_repair_claim() {
+    run_composed_app_runtime_test(
+        "push-repair-post-publish-checkpoint-failure",
+        post_publish_checkpoint_failure_preserves_pre_send_repair_claim_body,
+    );
+}
+
+async fn post_publish_checkpoint_failure_preserves_pre_send_repair_claim_body() {
+    let mut fx = four_members().await;
+    let relay = fx.relay.clone();
+    let group = fx.group.clone();
+    let ranks = request_from_dave(&mut fx).await;
+    for device in ranks {
+        device.receive(&relay).await;
+    }
+
+    // Ensure `saved_transport_timestamp` is populated so an out-of-range
+    // stored cursor forces the post-publish `save_state` checkpoint at the end
+    // of `send_app_event_with_context` to write `account_state`. Inside
+    // `on_published` (AFTER the kind 448 is accepted on the wire), bump the
+    // stored cursor past max future skew and arm a SQLite trigger so that
+    // post-publish checkpoint fails deterministically.
+    const FUTURE_CURSOR: u64 = 999_999_999_999;
+    fx.alice.client.checkpointed_transport_timestamp = Some(1);
+    fx.alice.client.saved_transport_timestamp = Some(1);
+    let app_for_hook = fx.alice.client.app.clone();
+    let label_for_hook = fx.alice.label.clone();
+    let published_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let published_slot = published_count.clone();
+    *relay.on_published.lock().unwrap() = Some(Box::new(move |_| {
+        published_slot.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        app_for_hook
+            .account_storage(&label_for_hook)
+            .unwrap()
+            .execute_batch_for_test(&format!(
+                "UPDATE account_state
+                 SET last_transport_timestamp = {FUTURE_CURSOR}
+                 WHERE label = '{label_for_hook}';
+                 CREATE TRIGGER fail_repair_post_publish_checkpoint_ins
+                 BEFORE INSERT ON account_state
+                 BEGIN SELECT RAISE(ABORT, 'injected post-publish checkpoint failure'); END;
+                 CREATE TRIGGER fail_repair_post_publish_checkpoint_upd
+                 BEFORE UPDATE ON account_state
+                 BEGIN SELECT RAISE(ABORT, 'injected post-publish checkpoint failure'); END;"
+            ))
+            .unwrap();
+    }));
+
+    assert!(
+        !repair(&mut fx.alice).await,
+        "post-publish checkpoint error on the final repair list must not leave the ask owed"
+    );
+    *relay.on_published.lock().unwrap() = None;
+    let alice_storage = fx
+        .alice
+        .client
+        .app
+        .account_storage(&fx.alice.label)
+        .unwrap();
+    alice_storage
+        .execute_batch_for_test(
+            "DROP TRIGGER fail_repair_post_publish_checkpoint_ins;
+             DROP TRIGGER fail_repair_post_publish_checkpoint_upd;",
+        )
+        .unwrap();
+
+    assert_eq!(
+        published_count.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "repair list must have hit the relay wire before the checkpoint error"
+    );
+    assert_eq!(
+        alice_storage
+            .app_storage()
+            .stored_transport_cursor(&fx.alice.label)
+            .unwrap(),
+        Some(FUTURE_CURSOR),
+        "injected trigger must have caused the post-publish save_state checkpoint to fail (otherwise the cursor would have been clamped)"
+    );
+    alice_storage
+        .execute_batch_for_test(&format!(
+            "UPDATE account_state SET last_transport_timestamp = 1 WHERE label = '{}';",
+            fx.alice.label
+        ))
+        .unwrap();
+    assert!(
+        !fx.alice.client.push_repairs.holds_asks(),
+        "in-memory repair ask must be cleared after post-publish checkpoint error"
+    );
+
+    // Reopen Alice: SQLite must NOT have rolled back the pre-send claim.
+    let mut alice = fx.alice.reopen().await;
+    assert!(
+        !alice.client.push_repairs.holds_asks(),
+        "reopened responder must not resurrect an already-published repair ask"
+    );
+    let storage = alice.client.app.account_storage(&alice.label).unwrap();
+    assert!(storage.app_storage().push_repair_asks().unwrap().is_empty());
+    assert_eq!(
+        storage.app_storage().push_repair_replies().unwrap().len(),
+        1,
+        "24 h rate limit must remain persisted after a post-publish checkpoint failure"
+    );
+
+    // A follow-up request from Dave still hits Alice's 24 h rate limit.
+    alice.can_fetch().await;
+    alice.client.push_announce_timing.repair_slot = Duration::ZERO;
+    send_447(&mut fx.dave, &group, request()).await;
+    alice.receive(&relay).await;
+    let from = gossip_sent(&alice);
+    assert!(!repair(&mut alice).await);
+    assert!(
+        replies(&alice, from).is_empty(),
+        "reopened responder must still enforce the 24 h rate limit"
+    );
+}
+
+/// Regression for #4666 review feedback (atomic SQLite rate-limit check): even
+/// if the in-memory `replied_at_ms` cache is empty (simulating a
+/// `PushRepairs::load()` read failure), `claim_push_repair_send_step` enforces
+/// the 24 h rate limit atomically in SQLite without sending and self-heals the
+/// in-memory cache.
+#[test]
+fn sqlite_claim_enforces_rate_limit_atomically_when_memory_cache_is_missing() {
+    run_composed_app_runtime_test(
+        "push-repair-sqlite-atomic-rate-limit",
+        sqlite_claim_enforces_rate_limit_atomically_when_memory_cache_is_missing_body,
+    );
+}
+
+async fn sqlite_claim_enforces_rate_limit_atomically_when_memory_cache_is_missing_body() {
+    let mut fx = four_members().await;
+    let relay = fx.relay.clone();
+    let group = fx.group.clone();
+
+    // First request: Alice replies and persists the 24 h rate-limit row.
+    let ranks = request_from_dave(&mut fx).await;
+    for device in ranks {
+        device.receive(&relay).await;
+    }
+    let from_first = gossip_sent(&fx.alice);
+    assert!(!repair(&mut fx.alice).await);
+    assert_eq!(replies(&fx.alice, from_first).len(), 1);
+
+    // Wipe Alice's in-memory `replied_at_ms` cache (simulating a load failure)
+    // while SQLite still holds the recent reply timestamp.
+    fx.alice
+        .client
+        .push_repairs
+        .test_clear_in_memory_replied_at();
+
+    // Dave sends a second request within 24 h; Alice receives and decides it
+    // (because her in-memory cache is empty), then `claim_push_repair_send_step`
+    // rejects it atomically in SQLite before touching the wire.
+    send_447(&mut fx.dave, &group, request()).await;
+    fx.alice.receive(&relay).await;
+    let from_second = gossip_sent(&fx.alice);
+    assert!(!repair(&mut fx.alice).await);
+    assert!(
+        replies(&fx.alice, from_second).is_empty(),
+        "SQLite atomic rate-limit check must block duplicate repair even with empty memory cache"
+    );
+    assert!(
+        !fx.alice.client.push_repairs.holds_asks(),
+        "rate-limited ask must be removed from memory"
+    );
+    assert!(
+        fx.alice
+            .client
+            .app
+            .account_storage(&fx.alice.label)
+            .unwrap()
+            .app_storage()
+            .push_repair_asks()
+            .unwrap()
+            .is_empty(),
+        "rate-limited ask must be deleted from SQLite"
     );
 }

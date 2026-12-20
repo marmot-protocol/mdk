@@ -241,6 +241,39 @@ impl Schedule {
         state.woken || state.deadline.is_some() || state.wall.is_some()
     }
 
+    /// Whether `job` has a wake or a monotonic deadline pending (excluding a
+    /// far-future wall-clock wait).
+    pub(super) fn has_active_deadline(&self, job: Job) -> bool {
+        let state = self.get(job);
+        state.woken || state.deadline.is_some()
+    }
+
+    /// Move `job`'s monotonic deadline no later than `at` without clearing a
+    /// pending wake or moving an existing earlier deadline later.
+    pub(super) fn arm_earlier(&mut self, job: Job, at: Instant) {
+        let state = self.state(job);
+        if state.woken {
+            return;
+        }
+        state.deadline = Some(state.deadline.map_or(at, |cur| cur.min(at)));
+    }
+
+    /// Ensure `job`'s wall-clock wait is no later than `wall` without waking
+    /// it early or disturbing an active wake or monotonic deadline.
+    pub(super) fn arm_wall_earlier(&mut self, job: Job, wall: u64, now_wall: u64, now: Instant) {
+        let state = self.state(job);
+        if state.woken {
+            return;
+        }
+        if wall <= now_wall {
+            let retry = now + RETRY_WHILE_OWED;
+            state.deadline = Some(state.deadline.map_or(retry, |at| at.min(retry)));
+            state.wall = None;
+        } else {
+            state.wall = Some(state.wall.map_or(wall, |cur| cur.min(wall)));
+        }
+    }
+
     /// Whether `job` should run now.
     pub(super) fn due(&self, job: Job, now: Instant, now_wall: u64) -> bool {
         let state = self.get(job);
@@ -456,5 +489,39 @@ mod tests {
         assert_eq!(schedule.late(job, false), None, "nothing late");
         assert_eq!(schedule.late(job, true), Some(true), "first miss logs");
         assert_eq!(schedule.late(job, true), Some(false));
+    }
+
+    /// `arm_earlier` never clears a pending wake, arms an unset deadline, and
+    /// only moves an existing deadline earlier.
+    #[test]
+    fn arm_earlier_preserves_wakes_and_only_pulls_deadlines_forward() {
+        let now = Instant::now();
+        let mut schedule = Schedule::opened();
+        for job in Job::ALL {
+            schedule.arm(job, None);
+        }
+        // Preserves a pending wake.
+        schedule.wake(Job::Push);
+        schedule.arm_earlier(Job::Push, now + Duration::from_secs(3));
+        assert!(schedule.woken(Job::Push));
+        assert_eq!(schedule.next_for_job_at(Job::Push, now, WALL), Some(now));
+
+        // Arms an unset deadline, pulls a later one forward, ignores a later one.
+        schedule.arm(Job::Push, None);
+        schedule.arm_earlier(Job::Push, now + Duration::from_secs(15));
+        assert_eq!(
+            schedule.next_for_job_at(Job::Push, now, WALL),
+            Some(now + Duration::from_secs(15))
+        );
+        schedule.arm_earlier(Job::Push, now + Duration::from_secs(3));
+        assert_eq!(
+            schedule.next_for_job_at(Job::Push, now, WALL),
+            Some(now + Duration::from_secs(3))
+        );
+        schedule.arm_earlier(Job::Push, now + Duration::from_secs(10));
+        assert_eq!(
+            schedule.next_for_job_at(Job::Push, now, WALL),
+            Some(now + Duration::from_secs(3))
+        );
     }
 }

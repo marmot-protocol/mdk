@@ -887,7 +887,8 @@ CREATE TABLE group_push_gossip_state (
             joined_at_ms INTEGER,
             last_announced_at_ms INTEGER
         , snapshot_owed_after_epoch INTEGER
-            CHECK(snapshot_owed_after_epoch >= 0), joining_since_ms INTEGER, join_window_counted_ms INTEGER NOT NULL DEFAULT 0, announce_owed_at_ms INTEGER);
+            CHECK(snapshot_owed_after_epoch >= 0), joining_since_ms INTEGER, join_window_counted_ms INTEGER NOT NULL DEFAULT 0, announce_owed_at_ms INTEGER, join_window_jitter_draw INTEGER, announce_retry_count INTEGER NOT NULL DEFAULT 0
+            CHECK(announce_retry_count >= 0), announce_retry_after_ms INTEGER);
 CREATE TABLE account_recovery_coverage (
             route_kind INTEGER NOT NULL CHECK (route_kind IN (0, 1)),
             route_id BLOB NOT NULL,
@@ -1946,6 +1947,31 @@ CREATE TABLE app_chat_list_write_epoch (
              singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
              generation INTEGER NOT NULL
          );
+CREATE TABLE group_push_repair_asks (
+            group_id_hex TEXT NOT NULL
+                REFERENCES account_groups(group_id_hex) ON DELETE CASCADE,
+            announcer_leaf_index INTEGER NOT NULL CHECK(announcer_leaf_index >= 0),
+            gossip_version INTEGER NOT NULL CHECK(gossip_version IN (1, 2)),
+            rank INTEGER NOT NULL CHECK(rank >= 0),
+            source_epoch INTEGER NOT NULL CHECK(source_epoch >= 0),
+            have_prefixes BLOB NOT NULL,
+            covered_json TEXT NOT NULL DEFAULT '[]',
+            decided_due_at_ms INTEGER,
+            decided_lacking_json TEXT,
+            created_at_ms INTEGER NOT NULL,
+            claimed_at_ms INTEGER,
+            PRIMARY KEY (group_id_hex, announcer_leaf_index, gossip_version),
+            CHECK((decided_due_at_ms IS NULL) = (decided_lacking_json IS NULL)),
+            CHECK(claimed_at_ms IS NULL OR decided_due_at_ms IS NOT NULL)
+         );
+CREATE TABLE group_push_repair_replies (
+            group_id_hex TEXT NOT NULL
+                REFERENCES account_groups(group_id_hex) ON DELETE CASCADE,
+            announcer_leaf_index INTEGER NOT NULL CHECK(announcer_leaf_index >= 0),
+            gossip_version INTEGER NOT NULL CHECK(gossip_version IN (1, 2)),
+            replied_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (group_id_hex, announcer_leaf_index, gossip_version)
+         );
 CREATE INDEX idx_cgka_queued_outbound_group
     ON cgka_queued_outbound (group_id, insert_order);
 CREATE UNIQUE INDEX idx_app_events_source_message
@@ -2278,6 +2304,9 @@ CREATE INDEX idx_held_ratchet_tree_welcomes_consent
             ON held_ratchet_tree_welcomes (awaiting_consent, received_at, delivery_id_hex);
 CREATE INDEX idx_outbound_fanout_pending_welcomes_welcome
              ON cgka_outbound_fanout_pending_welcomes(welcome_id);
+CREATE INDEX group_push_gossip_state_announce_retry
+            ON group_push_gossip_state(announce_retry_after_ms, group_id_hex)
+            WHERE announce_retry_after_ms IS NOT NULL;
 CREATE VIEW visible_message_timeline AS SELECT * FROM message_timeline
             WHERE sender NOT IN (SELECT public_key FROM user_blocks)
             AND group_id_hex NOT IN (SELECT group_id_hex FROM blocked_pending_invites);
