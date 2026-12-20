@@ -630,3 +630,556 @@ async fn inviter_push_snapshot_waits_for_randomized_jitter_before_sending() {
     assert!(group_message_count(&relay) > before);
     assert_eq!(owed(&fx.alice, &group_hex), None);
 }
+
+fn sibling_slot_of(client: &AppClient) -> cgka_traits::app_components::DeviceSlotId {
+    let slot_hex = client
+        .key_package_maintenance_status()
+        .unwrap()
+        .unwrap()
+        .stable_slot_id;
+    hex::decode(slot_hex).unwrap().try_into().unwrap()
+}
+
+fn sibling_private_candidate(
+    client: &AppClient,
+    issuer: &cgka_traits::app_components::DeviceSlotId,
+) -> storage_sqlite::ReceivedPrivateKeyPackage {
+    let suite =
+        marmot_session::preferred_ciphersuite_ids(&client.runtime.supported_ciphersuite_ids())[0];
+    client
+        .app
+        .account_storage(&client.state.label)
+        .unwrap()
+        .app_storage()
+        .received_private_key_packages_from(&hex::encode(issuer), unix_now_seconds())
+        .unwrap()
+        .into_iter()
+        .find(|record| {
+            marmot_session::private_key_package_ciphersuite_id(&record.key_package) == Some(suite)
+        })
+        .expect("a private KeyPackage in the chat's suite")
+}
+
+/// Adding a linked sibling device to an existing chat owes and sends a push
+/// token snapshot so the sibling learns offline peers' tokens immediately and
+/// wakes them on its first message (mdk#4667).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sibling_add_owes_and_delivers_push_snapshot_to_linked_device() {
+    let (mut devices, _device_group, [chat]) =
+        super::device_group::tagging_devices_with_chats::<1>().await;
+    let chat_hex = hex::encode(chat.as_slice());
+    let server = nostr::prelude::Keys::generate();
+    let server_hex = server.public_key().to_hex();
+    let (sk, pk) = super::push_v2::derive_test_xwing_keypair(0x67);
+
+    // Bob joins the chat and shares a v2 push token, then goes offline.
+    let bob_id = AccountHome::open(devices._dirs[1].path())
+        .create_account("bob")
+        .unwrap()
+        .account_id_hex;
+    remember_test_member_inbox(&devices.laptop_app, &bob_id, "wss://relay.example");
+    let mut bob = devices.laptop_app.client("bob").await.unwrap();
+    bob.publish_key_package().await.unwrap();
+    devices
+        .laptop
+        .invite_members(&chat, &[&bob_id])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    // Drain the invite's own snapshot so only the later sibling add owes one.
+    devices.laptop.push_announce_timing.snapshot_jitter_max = Duration::ZERO;
+    assert!(!devices.laptop.send_owed_push_snapshots().await);
+    assert_eq!(
+        devices
+            .laptop_app
+            .group_push_snapshot_owed("alice", &chat_hex)
+            .unwrap(),
+        None
+    );
+
+    super::device_group::deliver_all(&mut bob, &devices.relay).await;
+    bob.accept_group_invite(&chat).unwrap();
+    let bob_self_update = bob
+        .runtime
+        .send(cgka_traits::engine::SendIntent::SelfUpdate {
+            group_id: chat.clone(),
+        })
+        .await
+        .unwrap();
+    bob.observe_drained_session_events(&bob_self_update)
+        .await
+        .unwrap();
+    devices
+        .laptop_app
+        .set_native_push_enabled("bob", true)
+        .unwrap();
+    bob.upsert_and_share_push_registration_v2(
+        PushPlatform::Apns,
+        &"22".repeat(32),
+        &server_hex,
+        Some(&pk),
+        Some("wss://relay.example".to_owned()),
+    )
+    .await
+    .unwrap();
+    super::device_group::deliver_all(&mut devices.laptop, &devices.relay).await;
+    assert_eq!(
+        devices
+            .laptop_app
+            .active_group_push_tokens_v2("alice", &chat_hex)
+            .unwrap()
+            .len(),
+        1,
+        "laptop holds Bob's v2 token before adding phone"
+    );
+
+    // Clear any prior push wake edge, then add the linked phone sibling.
+    let _ = devices.laptop.take_queued_push_registration_share();
+    let now_ms = notifications::unix_now_ms();
+    devices.laptop.push_announce_timing = crate::client::push::PushAnnounceTiming::default();
+    devices.laptop.test_push_now_ms = Some(now_ms);
+    let epoch_before = devices.laptop.runtime.epoch_state(&chat).unwrap().epoch().0;
+    let phone_slot = sibling_slot_of(&devices.phone);
+    let candidate = sibling_private_candidate(&devices.laptop, &phone_slot);
+
+    devices
+        .laptop
+        .add_sibling_to_chat(&chat, &phone_slot, candidate)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        devices
+            .laptop_app
+            .group_push_snapshot_owed("alice", &chat_hex)
+            .unwrap(),
+        Some(epoch_before),
+        "sibling add must record an owed push snapshot for the pre-add epoch"
+    );
+    assert!(
+        devices.laptop.take_queued_push_registration_share(),
+        "sibling add must wake worker push scheduling"
+    );
+    assert!(
+        devices.laptop.push_timing_owed(),
+        "worker Job::Push must stay armed while snapshot jitter is pending"
+    );
+
+    // Once jitter elapses, laptop sends the snapshot and settles the debt.
+    devices.laptop.test_push_now_ms = Some(now_ms + 20_000);
+    assert!(devices.laptop.has_pending_push_registration_work());
+    let before = group_message_count(&devices.relay);
+    assert!(!devices.laptop.send_owed_push_snapshots().await);
+    assert!(
+        group_message_count(&devices.relay) > before,
+        "snapshot must publish kind-448 push token list"
+    );
+    assert_eq!(
+        devices
+            .laptop_app
+            .group_push_snapshot_owed("alice", &chat_hex)
+            .unwrap(),
+        None
+    );
+
+    // Phone joins via the kind-461 sibling Welcome and ingests laptop's snapshot
+    // while Bob stays offline.
+    super::device_group::deliver_all(&mut devices.phone, &devices.relay).await;
+    devices.phone.join_stashed_sibling_welcomes().await;
+    super::device_group::deliver_all(&mut devices.phone, &devices.relay).await;
+    let phone_tokens = devices
+        .phone_app
+        .active_group_push_tokens_v2("alice", &chat_hex)
+        .unwrap();
+    assert_eq!(
+        phone_tokens.len(),
+        1,
+        "linked sibling must learn Bob's token from laptop's snapshot"
+    );
+    assert_eq!(phone_tokens[0].record.member_id_hex, bob_id);
+
+    // Phone's first message immediately wakes offline Bob via kind 446 v2 trigger.
+    let from = devices.relay.published_events.lock().unwrap().len();
+    devices
+        .phone
+        .send(&chat, b"hello from newly linked sibling")
+        .await
+        .unwrap();
+    let woken =
+        super::push_v2::decrypt_v2_trigger_tokens(&devices.relay, from, &server, &[(&sk, &pk)]);
+    assert_eq!(woken, vec![(PushPlatform::Apns, vec![0x22_u8; 32])]);
+}
+
+/// `add_sibling_to_chat` skips recording on no-op, leaves prior owed state
+/// untouched when persistence/stock/staging/publish fail, and keeps the owed
+/// snapshot durable until a queued sibling Add merges (mdk#4667).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sibling_add_restores_or_skips_owed_push_snapshot_on_noop_refusal_and_rejection() {
+    let (mut devices, _device_group, [chat]) =
+        super::device_group::tagging_devices_with_chats::<1>().await;
+    let chat_hex = hex::encode(chat.as_slice());
+    let phone_slot = sibling_slot_of(&devices.phone);
+    devices.laptop.push_announce_timing.snapshot_jitter_max = Duration::ZERO;
+
+    // Add Bob so we can open a settlement window later and plant a held token.
+    let bob_id = AccountHome::open(devices._dirs[1].path())
+        .create_account("bob")
+        .unwrap()
+        .account_id_hex;
+    remember_test_member_inbox(&devices.laptop_app, &bob_id, "wss://relay.example");
+    let mut bob = devices.laptop_app.client("bob").await.unwrap();
+    bob.publish_key_package().await.unwrap();
+    devices
+        .laptop
+        .invite_members(&chat, &[&bob_id])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    assert!(!devices.laptop.send_owed_push_snapshots().await);
+    super::device_group::deliver_all(&mut bob, &devices.relay).await;
+    bob.accept_group_invite(&chat).unwrap();
+
+    // 1. No-op when a declined invitation disallows sibling add: owes nothing,
+    //    spends no stock, and advances no epoch.
+    let alice_id = devices
+        .laptop_app
+        .account_home()
+        .account("alice")
+        .unwrap()
+        .account_id_hex;
+    remember_test_member_inbox(&devices.laptop_app, &alice_id, "wss://relay.example");
+    devices.laptop.publish_key_package().await.unwrap();
+    let declined_chat = bob
+        .create_group("declined sibling add", &[&alice_id])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let declined_chat_hex = hex::encode(declined_chat.as_slice());
+    super::device_group::deliver_all(&mut devices.laptop, &devices.relay).await;
+    {
+        use cgka_traits::storage::GroupStorage as _;
+        let storage = devices.laptop_app.account_storage("alice").unwrap();
+        let admission = storage
+            .invitation_admission(&declined_chat)
+            .unwrap()
+            .expect("invited chat carries an invitation admission");
+        storage
+            .app_storage()
+            .record_invitation_decision(&declined_chat_hex, admission.generation, true)
+            .unwrap();
+    }
+    let _ = devices.laptop.take_queued_push_registration_share();
+    let candidate = sibling_private_candidate(&devices.laptop, &phone_slot);
+    let stock_before_noop = devices
+        .laptop_app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .received_private_key_packages()
+        .unwrap()
+        .len();
+    let declined_epoch_before = devices
+        .laptop
+        .runtime
+        .epoch_state(&declined_chat)
+        .unwrap()
+        .epoch()
+        .0;
+    devices
+        .laptop
+        .add_sibling_to_chat(&declined_chat, &phone_slot, candidate.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        devices
+            .laptop_app
+            .group_push_snapshot_owed("alice", &declined_chat_hex)
+            .unwrap(),
+        None
+    );
+    assert!(!devices.laptop.take_queued_push_registration_share());
+    assert_eq!(
+        devices
+            .laptop
+            .runtime
+            .epoch_state(&declined_chat)
+            .unwrap()
+            .epoch()
+            .0,
+        declined_epoch_before
+    );
+    assert_eq!(
+        devices
+            .laptop_app
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .received_private_key_packages()
+            .unwrap()
+            .len(),
+        stock_before_noop
+    );
+
+    // 2. Snapshot persistence failure spends no KeyPackage, stages no Commit,
+    //    and preserves an earlier owed snapshot.
+    assert!(
+        devices
+            .laptop_app
+            .record_group_push_snapshot_owed("alice", &chat_hex, 0)
+            .unwrap()
+    );
+    let epoch_before = devices.laptop.runtime.epoch_state(&chat).unwrap().epoch().0;
+    let stock_before = devices
+        .laptop_app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .received_private_key_packages()
+        .unwrap()
+        .len();
+    let raw_conn = {
+        let path = devices.laptop_app.account_storage_path("alice");
+        let keys = devices
+            .laptop_app
+            .account_home()
+            .load_signing_keys("alice")
+            .unwrap();
+        let key = devices
+            .laptop_app
+            .sqlcipher_key("alice", &keys, &path, SqlcipherDatabaseKind::Session)
+            .unwrap();
+        storage_sqlite::expect_uncounted_writes_for_test(&path);
+        let conn = rusqlite::Connection::open(path).unwrap();
+        storage_sqlite::open_hardened_sqlcipher(
+            &conn,
+            &key,
+            storage_sqlite::SqlCipherHardening::cipher_only(),
+        )
+        .unwrap();
+        conn
+    };
+    raw_conn
+        .execute_batch(
+            "CREATE TRIGGER fail_sibling_snapshot BEFORE UPDATE ON group_push_gossip_state
+             BEGIN SELECT RAISE(FAIL, 'injected sibling snapshot failure'); END;",
+        )
+        .unwrap();
+    let persist_err = devices
+        .laptop
+        .add_sibling_to_chat(&chat, &phone_slot, candidate.clone())
+        .await
+        .expect_err("snapshot persistence trigger must fail add_sibling_to_chat");
+    assert!(
+        persist_err
+            .to_string()
+            .contains("injected sibling snapshot failure"),
+        "expected injected snapshot trigger failure, got: {persist_err}"
+    );
+    raw_conn
+        .execute_batch("DROP TRIGGER fail_sibling_snapshot")
+        .unwrap();
+    assert_eq!(
+        devices
+            .laptop_app
+            .group_push_snapshot_owed("alice", &chat_hex)
+            .unwrap(),
+        Some(0)
+    );
+    assert_eq!(
+        devices.laptop.runtime.epoch_state(&chat).unwrap().epoch().0,
+        epoch_before
+    );
+    assert_eq!(
+        devices
+            .laptop_app
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .received_private_key_packages()
+            .unwrap()
+            .len(),
+        stock_before,
+        "failed snapshot persistence must not spend private KeyPackage stock"
+    );
+
+    // 3. Missing/wrong-issuer stock restores the prior owed snapshot.
+    let mut wrong_issuer = candidate.clone();
+    wrong_issuer.issuer_slot_hex = "ff".repeat(32);
+    assert!(matches!(
+        devices
+            .laptop
+            .add_sibling_to_chat(&chat, &phone_slot, wrong_issuer)
+            .await,
+        Err(AppError::DeviceGroupRefused("no_private_key_package"))
+    ));
+    assert_eq!(
+        devices
+            .laptop_app
+            .group_push_snapshot_owed("alice", &chat_hex)
+            .unwrap(),
+        Some(0)
+    );
+
+    // 4. Engine refusal before staging (`SiblingAddUnsettled`) restores the
+    //    prior owed snapshot and returns stock.
+    let settling = |ms| marmot_session::CanonicalizationPolicy {
+        settlement_quiescence_ms: ms,
+        ..marmot_session::CanonicalizationPolicy::default()
+    };
+    devices
+        .laptop
+        .runtime
+        .session_mut()
+        .set_convergence_policy(settling(3_600_000))
+        .unwrap();
+    let mut cursor = devices.relay.published_events.lock().unwrap().len();
+    bob.runtime
+        .send(cgka_traits::engine::SendIntent::SelfUpdate {
+            group_id: chat.clone(),
+        })
+        .await
+        .unwrap();
+    super::canonical_membership::deliver_new(&mut devices.laptop, &devices.relay, &mut cursor)
+        .await;
+    devices
+        .laptop
+        .state
+        .groups
+        .get_hex_mut(&chat_hex)
+        .unwrap()
+        .welcomer_account_id_hex = Some(bob_id.clone());
+    let unsettled_err = devices
+        .laptop
+        .add_sibling_to_chat(&chat, &phone_slot, candidate.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            unsettled_err.as_engine_error(),
+            Some(cgka_traits::EngineError::SiblingAddUnsettled { .. })
+        ),
+        "{unsettled_err}"
+    );
+    assert_eq!(
+        devices
+            .laptop_app
+            .group_push_snapshot_owed("alice", &chat_hex)
+            .unwrap(),
+        Some(0),
+        "SiblingAddUnsettled refusal must restore prior owed snapshot"
+    );
+
+    // 5. Relay rejection of the sibling Add Commit restores owed snapshot to None.
+    devices
+        .laptop
+        .state
+        .groups
+        .get_hex_mut(&chat_hex)
+        .unwrap()
+        .welcomer_account_id_hex = None;
+    devices
+        .laptop
+        .runtime
+        .session_mut()
+        .set_convergence_policy(settling(0))
+        .unwrap();
+    devices.laptop.retry_group_convergence(&chat).await.unwrap();
+    assert!(
+        devices
+            .laptop_app
+            .replace_group_push_snapshot_owed("alice", &chat_hex, 0, None)
+            .unwrap()
+    );
+    devices.relay.reject_next_publish();
+    assert!(
+        devices
+            .laptop
+            .add_sibling_to_chat(&chat, &phone_slot, candidate)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        devices
+            .laptop_app
+            .group_push_snapshot_owed("alice", &chat_hex)
+            .unwrap(),
+        None,
+        "relay-rejected sibling Add Commit must not leave a snapshot owed"
+    );
+
+    // 6. Queued sibling Add records the owed snapshot, holds it while queued,
+    //    and sends once convergence merges the Commit.
+    devices
+        .laptop
+        .runtime
+        .session_mut()
+        .set_convergence_policy(settling(3_600_000))
+        .unwrap();
+    let mut cursor = devices.relay.published_events.lock().unwrap().len();
+    bob.runtime
+        .send(cgka_traits::engine::SendIntent::SelfUpdate {
+            group_id: chat.clone(),
+        })
+        .await
+        .unwrap();
+    super::canonical_membership::deliver_new(&mut devices.laptop, &devices.relay, &mut cursor)
+        .await;
+    let queued_epoch = devices.laptop.runtime.epoch_state(&chat).unwrap().epoch().0;
+    let next_candidate = sibling_private_candidate(&devices.laptop, &phone_slot);
+    devices
+        .laptop
+        .add_sibling_to_chat(&chat, &phone_slot, next_candidate)
+        .await
+        .unwrap();
+    assert!(
+        devices
+            .laptop
+            .runtime
+            .has_queued_outbound_intents(&chat)
+            .unwrap()
+    );
+    assert_eq!(
+        devices
+            .laptop_app
+            .group_push_snapshot_owed("alice", &chat_hex)
+            .unwrap(),
+        Some(queued_epoch)
+    );
+    assert!(!devices.laptop.send_owed_push_snapshots().await);
+    assert_eq!(
+        devices
+            .laptop_app
+            .group_push_snapshot_owed("alice", &chat_hex)
+            .unwrap(),
+        Some(queued_epoch),
+        "snapshot must stay owed while the sibling Add is still queued"
+    );
+
+    devices
+        .laptop
+        .runtime
+        .session_mut()
+        .set_convergence_policy(settling(0))
+        .unwrap();
+    devices.laptop.retry_group_convergence(&chat).await.unwrap();
+    assert!(
+        !devices
+            .laptop
+            .runtime
+            .has_queued_outbound_intents(&chat)
+            .unwrap()
+    );
+    assert!(devices.laptop.runtime.epoch_state(&chat).unwrap().epoch().0 > queued_epoch);
+    assert!(devices.laptop.has_pending_push_registration_work());
+    assert!(!devices.laptop.send_owed_push_snapshots().await);
+    assert_eq!(
+        devices
+            .laptop_app
+            .group_push_snapshot_owed("alice", &chat_hex)
+            .unwrap(),
+        None
+    );
+}

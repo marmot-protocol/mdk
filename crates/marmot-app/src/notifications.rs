@@ -843,7 +843,7 @@ fn decode_hex_32(value: &str, name: &str) -> Result<[u8; 32], AppError> {
         .map_err(|_| AppError::InvalidPushGossip(format!("{name} must be 32-byte hex")))
 }
 
-fn normalized_relay_hint(relay_hint: Option<&str>) -> Option<&str> {
+pub(crate) fn normalized_relay_hint(relay_hint: Option<&str>) -> Option<&str> {
     relay_hint.map(str::trim).filter(|hint| !hint.is_empty())
 }
 
@@ -1287,6 +1287,7 @@ pub(crate) async fn local_token_gossip_payload(
     member_id_hex: String,
     leaf_index: u32,
     registration: &StoredPushRegistration,
+    owner_ts: i64,
     signer: &dyn MarmotNostrSigner,
 ) -> Result<(PushTokenGossipPayload, GroupPushTokenRecord), AppError> {
     let group_id = hex::decode(&group_id_hex)
@@ -1313,7 +1314,7 @@ pub(crate) async fn local_token_gossip_payload(
         relay_hint: normalized_relay_hint(registration.registration.relay_hint.as_deref())
             .map(str::to_owned),
         encrypted_token,
-        owner_ts: now,
+        owner_ts,
         owner_sig: String::new(),
         updated_at_ms: now,
     };
@@ -1327,22 +1328,9 @@ pub(crate) async fn local_token_gossip_payload(
 
 pub(crate) async fn local_token_removal_payload(
     group_id_hex: &str,
-    member_id_hex: String,
-    leaf_index: u32,
-    platform: PushPlatform,
-    token_fingerprint: String,
-    server_pubkey_hex: String,
+    mut record: PushTokenRemovalRecord,
     signer: &dyn MarmotNostrSigner,
 ) -> Result<(PushTokenRemovalPayload, PushTokenRemovalRecord), AppError> {
-    let mut record = PushTokenRemovalRecord {
-        member_id_hex,
-        leaf_index,
-        platform,
-        token_fingerprint,
-        server_pubkey_hex,
-        owner_ts: unix_now_ms(),
-        owner_sig: String::new(),
-    };
     record.sign_owner_with_signer(group_id_hex, signer).await?;
     let payload = PushTokenRemovalPayload {
         v: PUSH_VERSION.to_owned(),

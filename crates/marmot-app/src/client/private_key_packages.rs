@@ -1147,6 +1147,7 @@ impl AppClient {
         if !self.invitation_allows_sibling_add(chat)? {
             return Ok(());
         }
+        let _ = self.runtime.ensure_group_hydrated(chat);
         let forwarded = self.forwarded_invitation(chat);
         let key_package = Self::received_private_key_package(&candidate);
         let sibling_kp = SiblingKeyPackage {
@@ -1192,8 +1193,36 @@ impl AppClient {
                 }
                 Err(_) => (0, false),
             };
-        if !self.take_private_key_package_exact(sibling, &candidate)? {
-            return Err(AppError::DeviceGroupRefused("no_private_key_package"));
+        let epoch_state_before = self.runtime.epoch_state(chat);
+        let after_epoch = epoch_state_before.as_ref().map(|state| {
+            if state.is_resolving_local_publish() {
+                state.epoch().0.saturating_sub(1)
+            } else {
+                state.epoch().0
+            }
+        });
+        let had_queued_before = self
+            .runtime
+            .has_queued_outbound_intents(chat)
+            .unwrap_or(false);
+        let mut push_snapshot = match after_epoch {
+            Some(after_epoch) => Some(self.record_push_snapshot_owed(chat, after_epoch)?),
+            None => None,
+        };
+        match self.take_private_key_package_exact(sibling, &candidate) {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Some(snapshot) = push_snapshot.take() {
+                    self.restore_push_snapshot_owed(snapshot);
+                }
+                return Err(AppError::DeviceGroupRefused("no_private_key_package"));
+            }
+            Err(error) => {
+                if let Some(snapshot) = push_snapshot.take() {
+                    self.restore_push_snapshot_owed(snapshot);
+                }
+                return Err(error);
+            }
         }
         let audit_context = Self::local_human_action_context(
             "add_own_account_devices",
@@ -1216,24 +1245,48 @@ impl AppClient {
                 .await
                 .map_err(AppError::from)
         };
-        if let Err(error) = &sent
-            && (matches!(
+        if let Err(error) = &sent {
+            if let Some(snapshot) = push_snapshot.take()
+                && self.runtime.epoch_state(chat) == epoch_state_before
+                && (had_queued_before
+                    || !self
+                        .runtime
+                        .has_queued_outbound_intents(chat)
+                        .unwrap_or(true))
+            {
+                self.restore_push_snapshot_owed(snapshot);
+            }
+            if (matches!(
                 error.as_engine_error(),
                 Some(EngineError::SiblingAddUnsettled { .. })
             ) || matches!(error, AppError::RatchetTreeBlobUploadFailed))
-            && self
-                .app_storage()?
-                .return_received_private_key_package(&candidate, unix_now_seconds())?
-        {
-            // Back in stock as a hand-off would put it: this pass's selection
-            // sees it again, and a chat waiting for this sibling's stock wakes.
-            self.received_private_key_package_generation =
-                self.received_private_key_package_generation.wrapping_add(1);
-            self.sibling_gap_stock_arrived(sibling);
+                && self
+                    .app_storage()?
+                    .return_received_private_key_package(&candidate, unix_now_seconds())?
+            {
+                // Back in stock as a hand-off would put it: this pass's selection
+                // sees it again, and a chat waiting for this sibling's stock wakes.
+                self.received_private_key_package_generation =
+                    self.received_private_key_package_generation.wrapping_add(1);
+                self.sibling_gap_stock_arrived(sibling);
+            }
         }
         let effects = sent?;
-        self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-            .await?;
+        if let Err(error) = self
+            .observe_recovery_evidence_then_fail_if_publish_failed(&effects)
+            .await
+        {
+            if let Some(snapshot) = push_snapshot.take()
+                && effects.queued.is_empty()
+                && self.runtime.epoch_state(chat).is_some_and(|state| {
+                    !state.is_resolving_local_publish() && Some(state.epoch().0) == after_epoch
+                })
+            {
+                self.restore_push_snapshot_owed(snapshot);
+            }
+            return Err(error);
+        }
+        self.push_registration_share_queued |= push_snapshot.is_some() && effects.queued.is_empty();
         // The shared sender reads its device group's hold itself, and
         // leaves the durable Welcome owed if that readiness cannot be read.
         self.send_owed_sibling_welcomes(&[]).await;
