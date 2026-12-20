@@ -3996,29 +3996,54 @@ Frees a user emoji list, its sets and missing coordinates. NULL is safe.
 
 ### `marmot_account_relay_health`
 
-Write the account's relay health from its cached lists, the dial policy and this process's inbox checks: `rows`
-(`roles`, `state`, `fault` read only when `has_fault`, `liveness`, `checked_at_unix` read only when
-`has_checked_at_unix`, `checking`), `warnings` about invitations sent through the published inbox list, ordered from the most severe, `highest_severity` read only when
-`has_highest_severity`, `inbox_list` and `falls_back_to_defaults`. A local read that never dials; the call blocks the
-calling thread. Re-read on `MARMOT_EVENT_RELAY_HEALTH_CHANGED`. Keep a default case over the warning kind, fault,
+Write the account's relay health from its cached lists, the dial policy, persisted reachability observations and warning
+dismissals: `rows` (`roles`, `state`, `fault` read only when `has_fault`, `liveness`, `checked_at_unix` read only when
+`has_checked_at_unix`, `checking`, `last_healthy_unix` read only when `has_last_healthy_unix`, `unhealthy_since_unix`
+read only when `has_unhealthy_since_unix`, `consecutive_failures`), `warnings` ordered from the most severe (with
+`observed_value` read only when `has_observed_value`, `recommended_value` read only when `has_recommended_value`,
+`dismissed`, `affected_relays_fingerprint`, and `dismissed_until_unix` read only when `has_dismissed_until_unix`),
+`highest_severity` read only when `has_highest_severity`, `inbox_list`, `falls_back_to_defaults`, and
+`active_highest_severity` read only when `has_active_highest_severity`. A local read that never dials; the call blocks
+the calling thread. Re-read on `MARMOT_EVENT_RELAY_HEALTH_CHANGED`. Keep a default case over the warning kind, fault,
 action, role and state enums. Free the result with `marmot_account_relay_health_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotaccount_relay_health)
 
 ### `marmot_account_relay_health_free`
 
-Deep-free a record returned by `marmot_account_relay_health`, including its rows, warnings, URLs, role and action arrays. NULL is a no-op.
+Deep-free a record returned by `marmot_account_relay_health`, `marmot_check_account_relays`,
+`marmot_dismiss_relay_warning`, or `marmot_clear_dismissed_relay_warnings`, including its rows, warnings, URLs,
+fingerprints, and role and action arrays. NULL is a no-op.
 
 ### `marmot_check_account_relays`
 
-Ask the account's worker to check whether its inbox relays serve the account's inbox, then write the account's relay
-health as it reads after the check. Each row gains `checked_at_unix` (read only when `has_checked_at_unix`) and
-`checking`. The call blocks the calling thread for up to about 15 seconds, so keep it off the UI thread. While a check
-of the account runs it returns `MARMOT_STATUS_RELAY_CHECK_RUNNING` at once; without a running account worker it fails
-and dials nothing. A relay the policy refuses is never dialed; a check no relay answered changes nothing. Free the
-result with `marmot_account_relay_health_free`.
+Ask the account's worker to probe its allowed inbox and NIP-65 relays, then write the account's relay health as it reads
+after the check. Persists reachability observations across restarts. The call blocks the calling thread for up to about
+15 seconds, so keep it off the UI thread. While a check of the account runs it returns
+`MARMOT_STATUS_RELAY_CHECK_RUNNING` at once; without a running account worker it fails and dials nothing. A relay the
+policy refuses is never dialed; when all targets are unreachable, MDK checks independent online corroboration before
+counting failures, and a check no relay answered changes nothing. Free the result with
+`marmot_account_relay_health_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotcheck_account_relays)
+
+### `marmot_dismiss_relay_warning`
+
+Dismiss (snooze) the active non-`Critical` relay warning identified by `kind` (a `uint32_t` matching
+`MarmotRelayWarningKind`; out-of-range values return `MARMOT_STATUS_INVALID_ARGUMENT`, and `Critical` warnings return
+`MARMOT_STATUS_RELAY_WARNING_NOT_DISMISSIBLE`) and `affected_relays_fingerprint` for 14 days in the account's cache,
+then write the updated `MarmotAccountRelayHealth` to `*out`. Blocks the calling thread for local persistence; never
+dials. Free the result with `marmot_account_relay_health_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotdismiss_relay_warning)
+
+### `marmot_clear_dismissed_relay_warnings`
+
+Clear all dismissed (snoozed) relay warnings for `account_ref`, then write the updated `MarmotAccountRelayHealth` to
+`*out`. Blocks the calling thread for local persistence; never dials. Free the result with
+`marmot_account_relay_health_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotclear_dismissed_relay_warnings)
 
 ## Relay liveness
 

@@ -1797,12 +1797,14 @@ mod tests {
                 params![follow, other_kp_json],
             )
             .unwrap();
-        // Roll back v6, insert a pre-v6 Ready row for the secondary slot, and upgrade via reopen.
+        // Roll back v6+, insert a pre-v6 Ready row for the secondary slot, and upgrade via reopen.
         cache
             .lock()
             .unwrap()
             .execute_batch(
-                "DELETE FROM app_cache_schema_migrations WHERE version = 6;
+                "DELETE FROM app_cache_schema_migrations WHERE version >= 6;
+                 DROP TABLE relay_health_observations;
+                 DROP TABLE relay_warning_dismissals;
                  ALTER TABLE follow_availability DROP COLUMN key_package_ciphersuite;",
             )
             .unwrap();

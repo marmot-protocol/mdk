@@ -8,6 +8,8 @@
 //! exports.
 
 pub(crate) const SWIFT_AWAITS_COMPLETION: &[&str] = &[
+    "uniffi_marmot_uniffi_fn_method_marmot_clear_dismissed_relay_warnings",
+    "uniffi_marmot_uniffi_fn_method_marmot_dismiss_relay_warning",
     "uniffi_marmot_uniffi_fn_method_marmot_login",
     "uniffi_marmot_uniffi_fn_method_marmot_login_external_signer",
     "uniffi_marmot_uniffi_fn_method_marmot_login_recovering_incomplete_setup",

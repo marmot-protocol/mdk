@@ -1051,6 +1051,302 @@ impl DirectoryCache {
         .map(|value| value.is_some())
         .map_err(DirectoryError::from)
     }
+
+    fn query_relay_health_observations(
+        conn: &Connection,
+    ) -> Result<Vec<RelayHealthObservationRecord>, DirectoryError> {
+        let mut statement = conn.prepare_cached(
+            "SELECT relay_url, probe_kind, last_healthy_unix, first_unhealthy_unix,
+                    consecutive_failures, last_state, last_fault, checked_at_unix
+             FROM relay_health_observations
+             ORDER BY relay_url, probe_kind",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let last_healthy_unix = row
+                .get::<_, Option<i64>>(2)?
+                .and_then(|v| u64::try_from(v).ok());
+            let first_unhealthy_unix = row
+                .get::<_, Option<i64>>(3)?
+                .and_then(|v| u64::try_from(v).ok());
+            let consecutive_failures =
+                u32::try_from(row.get::<_, i64>(4)?.max(0)).unwrap_or(u32::MAX);
+            let checked_at_unix = u64::try_from(row.get::<_, i64>(7)?.max(0)).unwrap_or(0);
+            Ok(RelayHealthObservationRecord {
+                relay_url: row.get(0)?,
+                probe_kind: row.get(1)?,
+                last_healthy_unix,
+                first_unhealthy_unix,
+                consecutive_failures,
+                last_state: row.get(5)?,
+                last_fault: row.get(6)?,
+                checked_at_unix,
+            })
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(row?);
+        }
+        Ok(records)
+    }
+
+    fn query_relay_warning_dismissals(
+        conn: &Connection,
+    ) -> Result<Vec<RelayWarningDismissalRecord>, DirectoryError> {
+        let mut statement = conn.prepare_cached(
+            "SELECT warning_kind, affected_relays_fingerprint, severity,
+                    dismissed_at_unix, expires_at_unix
+             FROM relay_warning_dismissals
+             ORDER BY warning_kind, affected_relays_fingerprint",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let dismissed_at_unix = u64::try_from(row.get::<_, i64>(3)?.max(0)).unwrap_or(0);
+            let expires_at_unix = u64::try_from(row.get::<_, i64>(4)?.max(0)).unwrap_or(0);
+            Ok(RelayWarningDismissalRecord {
+                warning_kind: row.get(0)?,
+                affected_relays_fingerprint: row.get(1)?,
+                severity: row.get(2)?,
+                dismissed_at_unix,
+                expires_at_unix,
+            })
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(row?);
+        }
+        Ok(records)
+    }
+
+    /// Load all persisted per-relay health observations and warning dismissals
+    /// from one consistent SQLite snapshot.
+    pub fn relay_health_snapshot(
+        &self,
+    ) -> Result<
+        (
+            Vec<RelayHealthObservationRecord>,
+            Vec<RelayWarningDismissalRecord>,
+        ),
+        DirectoryError,
+    > {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let observations = Self::query_relay_health_observations(&tx)?;
+        let dismissals = Self::query_relay_warning_dismissals(&tx)?;
+        Ok((observations, dismissals))
+    }
+
+    /// Load all persisted per-relay health observations for this account.
+    pub fn relay_health_observations(
+        &self,
+    ) -> Result<Vec<RelayHealthObservationRecord>, DirectoryError> {
+        let conn = self.lock()?;
+        Self::query_relay_health_observations(&conn)
+    }
+
+    /// Upsert persisted per-relay health observations in one transaction.
+    pub fn upsert_relay_health_observations(
+        &self,
+        observations: &[RelayHealthObservationRecord],
+    ) -> Result<(), DirectoryError> {
+        if observations.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        {
+            let mut statement = tx.prepare_cached(
+                "INSERT INTO relay_health_observations (
+                    relay_url,
+                    probe_kind,
+                    last_healthy_unix,
+                    first_unhealthy_unix,
+                    consecutive_failures,
+                    last_state,
+                    last_fault,
+                    checked_at_unix
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(relay_url, probe_kind) DO UPDATE SET
+                    last_healthy_unix = excluded.last_healthy_unix,
+                    first_unhealthy_unix = excluded.first_unhealthy_unix,
+                    consecutive_failures = excluded.consecutive_failures,
+                    last_state = excluded.last_state,
+                    last_fault = excluded.last_fault,
+                    checked_at_unix = excluded.checked_at_unix",
+            )?;
+            for record in observations {
+                let last_healthy = record
+                    .last_healthy_unix
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+                let first_unhealthy = record
+                    .first_unhealthy_unix
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+                let checked_at = i64::try_from(record.checked_at_unix).unwrap_or(i64::MAX);
+                statement.execute(params![
+                    &record.relay_url,
+                    &record.probe_kind,
+                    last_healthy,
+                    first_unhealthy,
+                    i64::from(record.consecutive_failures),
+                    &record.last_state,
+                    &record.last_fault,
+                    checked_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Delete obsolete persisted relay health observations whose
+    /// `(relay_url, probe_kind, checked_at_unix)` still match `obsolete`
+    /// exactly so a concurrently persisted newer check is never clobbered.
+    pub fn delete_obsolete_relay_health_observations(
+        &self,
+        obsolete: &[(String, String, u64)],
+    ) -> Result<(), DirectoryError> {
+        if obsolete.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        {
+            let mut statement = tx.prepare_cached(
+                "DELETE FROM relay_health_observations
+                 WHERE relay_url = ?1
+                   AND probe_kind = ?2
+                   AND checked_at_unix = ?3",
+            )?;
+            for (relay_url, probe_kind, checked_at_unix) in obsolete {
+                let checked_at = i64::try_from(*checked_at_unix).unwrap_or(i64::MAX);
+                statement.execute(params![relay_url, probe_kind, checked_at])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load all persisted relay warning dismissals for this account.
+    pub fn relay_warning_dismissals(
+        &self,
+    ) -> Result<Vec<RelayWarningDismissalRecord>, DirectoryError> {
+        let conn = self.lock()?;
+        Self::query_relay_warning_dismissals(&conn)
+    }
+
+    /// Persist a relay warning dismissal, replacing any prior dismissal for the same warning kind.
+    pub fn put_relay_warning_dismissal(
+        &self,
+        dismissal: &RelayWarningDismissalRecord,
+    ) -> Result<(), DirectoryError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        tx.prepare_cached("DELETE FROM relay_warning_dismissals WHERE warning_kind = ?1")?
+            .execute(params![&dismissal.warning_kind])?;
+        let dismissed_at = i64::try_from(dismissal.dismissed_at_unix).unwrap_or(i64::MAX);
+        let expires_at = i64::try_from(dismissal.expires_at_unix).unwrap_or(i64::MAX);
+        tx.prepare_cached(
+            "INSERT INTO relay_warning_dismissals (
+                warning_kind,
+                affected_relays_fingerprint,
+                severity,
+                dismissed_at_unix,
+                expires_at_unix
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?
+        .execute(params![
+            &dismissal.warning_kind,
+            &dismissal.affected_relays_fingerprint,
+            &dismissal.severity,
+            dismissed_at,
+            expires_at,
+        ])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Delete exact stale persisted dismissals (matched on all columns so a
+    /// concurrently replaced dismissal for the same warning kind is never lost).
+    pub fn delete_stale_relay_warning_dismissals(
+        &self,
+        stale: &[RelayWarningDismissalRecord],
+    ) -> Result<(), DirectoryError> {
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        {
+            let mut statement = tx.prepare_cached(
+                "DELETE FROM relay_warning_dismissals
+                 WHERE warning_kind = ?1
+                   AND affected_relays_fingerprint = ?2
+                   AND severity = ?3
+                   AND dismissed_at_unix = ?4
+                   AND expires_at_unix = ?5",
+            )?;
+            for record in stale {
+                let dismissed_at = i64::try_from(record.dismissed_at_unix).unwrap_or(i64::MAX);
+                let expires_at = i64::try_from(record.expires_at_unix).unwrap_or(i64::MAX);
+                statement.execute(params![
+                    &record.warning_kind,
+                    &record.affected_relays_fingerprint,
+                    &record.severity,
+                    dismissed_at,
+                    expires_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Clear all persisted relay warning dismissals for this account.
+    pub fn clear_relay_warning_dismissals(&self) -> Result<(), DirectoryError> {
+        let conn = self.lock()?;
+        conn.prepare_cached("DELETE FROM relay_warning_dismissals")?
+            .execute([])?;
+        Ok(())
+    }
+}
+
+/// Persisted per-relay, per-probe-kind reachability/check observation stored in
+/// `app-cache.sqlite3`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RelayHealthObservationRecord {
+    pub relay_url: String,
+    pub probe_kind: String,
+    pub last_healthy_unix: Option<u64>,
+    pub first_unhealthy_unix: Option<u64>,
+    pub consecutive_failures: u32,
+    pub last_state: String,
+    pub last_fault: Option<String>,
+    pub checked_at_unix: u64,
+}
+
+impl std::fmt::Debug for RelayHealthObservationRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayHealthObservationRecord")
+            .field("relay_url", &"<redacted>")
+            .field("probe_kind", &self.probe_kind)
+            .field("last_healthy_unix", &self.last_healthy_unix)
+            .field("first_unhealthy_unix", &self.first_unhealthy_unix)
+            .field("consecutive_failures", &self.consecutive_failures)
+            .field("last_state", &self.last_state)
+            .field("last_fault", &self.last_fault)
+            .field("checked_at_unix", &self.checked_at_unix)
+            .finish()
+    }
+}
+
+/// Persisted per-account relay warning dismissal / snooze record stored in `app-cache.sqlite3`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayWarningDismissalRecord {
+    pub warning_kind: String,
+    pub affected_relays_fingerprint: String,
+    pub severity: String,
+    pub dismissed_at_unix: u64,
+    pub expires_at_unix: u64,
 }
 
 fn search_match_quality(haystack: &str, query: &str) -> u8 {
@@ -1544,6 +1840,7 @@ mod tests {
                     (4, "0004_follows_created_at".into()),
                     (5, "0005_public_event_share_reference".into()),
                     (6, "0006_follow_availability_ciphersuite".into()),
+                    (7, "0007_relay_health_persistence".into()),
                 ]
             );
             let count: i64 = conn.query_row(
@@ -1557,7 +1854,7 @@ mod tests {
         cache.close().unwrap();
         let key = SqlCipherKey::raw([0x42; 32]);
         let cache = DirectoryCache::open(dir.path().join("directory.sqlite3"), &key).unwrap();
-        assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 6);
+        assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 7);
     }
 
     #[test]
@@ -1582,6 +1879,8 @@ mod tests {
                 "DROP TABLE app_cache_schema_migrations;
                  DROP TABLE public_event_previews;
                  DROP TABLE follow_availability;
+                 DROP TABLE relay_health_observations;
+                 DROP TABLE relay_warning_dismissals;
                  ALTER TABLE directory_users DROP COLUMN follows_created_at;
                  ALTER TABLE directory_search_graph_users DROP COLUMN follows_created_at;",
             )
@@ -1598,7 +1897,7 @@ mod tests {
             cache.search_graph_follows(&account_id(3)).unwrap(),
             Some(vec![account_id(4)])
         );
-        assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 6);
+        assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 7);
     }
 
     #[test]
@@ -1608,7 +1907,7 @@ mod tests {
             .lock()
             .unwrap()
             .execute(
-                "INSERT INTO app_cache_schema_migrations VALUES (7, 'private-name', 0)",
+                "INSERT INTO app_cache_schema_migrations VALUES (8, 'private-name', 0)",
                 [],
             )
             .unwrap();
@@ -1619,15 +1918,15 @@ mod tests {
             DirectoryCache::open(path.clone(), &key),
             Err(DirectoryError::Storage(
                 cgka_traits::storage::StorageError::UnsupportedSchemaVersion {
-                    found: 7,
-                    latest_supported: 6
+                    found: 8,
+                    latest_supported: 7
                 }
             ))
         ));
         let conn = Connection::open(&path).unwrap();
         open_hardened_sqlcipher(&conn, &key, SqlCipherHardening::live_cache()).unwrap();
         conn.execute_batch(
-            "DELETE FROM app_cache_schema_migrations WHERE version = 7;
+            "DELETE FROM app_cache_schema_migrations WHERE version = 8;
             UPDATE app_cache_schema_migrations SET name = 'private-name'",
         )
         .unwrap();
@@ -1687,7 +1986,7 @@ mod tests {
         )
         .unwrap();
         migrations::run_all(&mut conn).unwrap();
-        assert_eq!(migration_rows(&conn).len(), 6);
+        assert_eq!(migration_rows(&conn).len(), 7);
         assert!(!DirectoryCache::table_exists_locked(&conn, "user_directory_records").unwrap());
     }
 
@@ -1983,7 +2282,7 @@ mod tests {
         assert_eq!(entry.follows, vec![bob]);
         assert_eq!(user_count, 1);
         assert!(!legacy_table_exists);
-        assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 6);
+        assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 7);
     }
 
     #[test]
@@ -2092,5 +2391,139 @@ mod tests {
             .execute("UPDATE directory_users SET relay_lists_json = 'broken'", [])
             .unwrap();
         assert_eq!(cache.known_user_ids().unwrap(), expected_ids);
+    }
+
+    #[test]
+    fn relay_health_observations_and_dismissals_round_trip_and_redact_urls() {
+        let (dir, cache) = test_cache();
+        let obs_a = RelayHealthObservationRecord {
+            relay_url: "wss://a.example".into(),
+            probe_kind: "inbox".into(),
+            last_healthy_unix: Some(1_000),
+            first_unhealthy_unix: None,
+            consecutive_failures: 0,
+            last_state: "healthy".into(),
+            last_fault: None,
+            checked_at_unix: 1_000,
+        };
+        let obs_a_nip65 = RelayHealthObservationRecord {
+            relay_url: "wss://a.example".into(),
+            probe_kind: "nip65".into(),
+            last_healthy_unix: None,
+            first_unhealthy_unix: Some(1_050),
+            consecutive_failures: 1,
+            last_state: "suspected".into(),
+            last_fault: Some("timed_out".into()),
+            checked_at_unix: 1_050,
+        };
+        let obs_b = RelayHealthObservationRecord {
+            relay_url: "wss://b.example".into(),
+            probe_kind: "inbox".into(),
+            last_healthy_unix: Some(900),
+            first_unhealthy_unix: Some(1_000),
+            consecutive_failures: 2,
+            last_state: "suspected".into(),
+            last_fault: Some("unreachable".into()),
+            checked_at_unix: 45_000,
+        };
+        assert!(!format!("{obs_b:?}").contains("b.example"));
+        cache
+            .upsert_relay_health_observations(&[obs_b.clone(), obs_a_nip65.clone(), obs_a.clone()])
+            .unwrap();
+        assert_eq!(
+            cache.relay_health_observations().unwrap(),
+            vec![obs_a.clone(), obs_a_nip65.clone(), obs_b.clone()]
+        );
+
+        let updated_b = RelayHealthObservationRecord {
+            last_healthy_unix: Some(50_000),
+            first_unhealthy_unix: None,
+            consecutive_failures: 0,
+            last_state: "healthy".into(),
+            last_fault: None,
+            checked_at_unix: 50_000,
+            ..obs_b
+        };
+        cache
+            .upsert_relay_health_observations(std::slice::from_ref(&updated_b))
+            .unwrap();
+
+        let dismissal_a = RelayWarningDismissalRecord {
+            warning_kind: "too_many_inbox_relays".into(),
+            affected_relays_fingerprint: "fp1".into(),
+            severity: "notice".into(),
+            dismissed_at_unix: 1_000,
+            expires_at_unix: 10_000,
+        };
+        let dismissal_b = RelayWarningDismissalRecord {
+            warning_kind: "inbox_relay_unreachable".into(),
+            affected_relays_fingerprint: "fp2".into(),
+            severity: "warning".into(),
+            dismissed_at_unix: 1_100,
+            expires_at_unix: 10_100,
+        };
+        cache.put_relay_warning_dismissal(&dismissal_a).unwrap();
+        cache.put_relay_warning_dismissal(&dismissal_b).unwrap();
+        // Replacing same warning_kind overwrites previous fingerprint row.
+        let dismissal_a2 = RelayWarningDismissalRecord {
+            affected_relays_fingerprint: "fp1-updated".into(),
+            severity: "warning".into(),
+            ..dismissal_a
+        };
+        cache.put_relay_warning_dismissal(&dismissal_a2).unwrap();
+        assert_eq!(
+            cache.relay_warning_dismissals().unwrap(),
+            vec![dismissal_b.clone(), dismissal_a2.clone()]
+        );
+
+        // Survives close and reopen of encrypted cache.
+        cache.close().unwrap();
+        let key = SqlCipherKey::raw([0x42; 32]);
+        let reopened = DirectoryCache::open(dir.path().join("directory.sqlite3"), &key).unwrap();
+        assert_eq!(
+            reopened.relay_health_observations().unwrap(),
+            vec![obs_a.clone(), obs_a_nip65.clone(), updated_b.clone()]
+        );
+        assert_eq!(
+            reopened.relay_warning_dismissals().unwrap(),
+            vec![dismissal_b, dismissal_a2.clone()]
+        );
+
+        let dismissal_a_stale = RelayWarningDismissalRecord {
+            affected_relays_fingerprint: "fp1".into(),
+            severity: "notice".into(),
+            ..dismissal_a2.clone()
+        };
+        // Deleting an older snapshot for the same kind must not remove the newer replacement.
+        reopened
+            .delete_stale_relay_warning_dismissals(&[dismissal_a_stale])
+            .unwrap();
+        assert_eq!(reopened.relay_warning_dismissals().unwrap().len(), 2);
+        // Deleting the exact observed record removes it.
+        reopened
+            .delete_stale_relay_warning_dismissals(&[dismissal_a2])
+            .unwrap();
+        assert_eq!(reopened.relay_warning_dismissals().unwrap().len(), 1);
+        reopened.clear_relay_warning_dismissals().unwrap();
+        assert!(reopened.relay_warning_dismissals().unwrap().is_empty());
+
+        // CAS deletion of obsolete observations removes exact matches and leaves
+        // rows whose `checked_at_unix` advanced untouched.
+        reopened
+            .delete_obsolete_relay_health_observations(&[
+                (
+                    obs_a.relay_url.clone(),
+                    obs_a.probe_kind.clone(),
+                    obs_a.checked_at_unix,
+                ),
+                (
+                    updated_b.relay_url.clone(),
+                    updated_b.probe_kind.clone(),
+                    updated_b.checked_at_unix - 1, // stale timestamp
+                ),
+            ])
+            .expect("delete obsolete observations");
+        let after_prune = reopened.relay_health_observations().unwrap();
+        assert_eq!(after_prune, vec![obs_a_nip65, updated_b]);
     }
 }

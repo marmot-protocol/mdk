@@ -926,6 +926,11 @@ fn app_error_json(err: &AppError) -> Value {
                 "status": "wn relays health",
             },
         }),
+        AppError::RelayWarningNotDismissible => json!({
+            "code": "relay_warning_not_dismissible",
+            "message": err.to_string(),
+            "safe_to_retry": false,
+        }),
         AppError::AccountWorkerResponseTimedOut => json!({
             "code": "account_worker_response_timed_out",
             "message": err.to_string(),

@@ -110,20 +110,22 @@ impl MarmotAppRuntime {
         Ok(health)
     }
 
-    /// Check whether the account's inbox relays serve this account's inbox,
-    /// and return the account's relay health after it. The account's worker
-    /// runs it: each allowed inbox relay (at most 16) gets one bounded read
-    /// of the account's gift wraps (kind 1059 addressed to it) on a
-    /// connection of its own, within 15 seconds, answered with the signer
-    /// the worker holds: a remote or host signer may be asked to sign the
-    /// relay's authentication challenge. A relay the policy refuses is never
-    /// dialed. One check runs per account: a call while one runs is refused
-    /// at once with [`AppError::RelayCheckRunning`]. Without a running
-    /// worker the call fails as the account not being active and dials
-    /// nothing. A check in which no relay answered changes nothing. Results
-    /// belong to the worker's client and go with it. The returned health is
-    /// the answer; [`super::MarmotAppEvent::RelayHealthChanged`] follows a
-    /// changed answer from the worker.
+    /// Check whether the account's allowed inbox and NIP-65 relays are
+    /// reachable and serving, and return the account's relay health after it.
+    /// The account's worker runs it: each allowed inbox relay (at most 16)
+    /// gets one bounded authenticated read of the account's gift wraps (kind
+    /// 1059 addressed to it), and each allowed NIP-65-only relay (at most 16)
+    /// gets one bounded unauthenticated kind 10002 reachability read, on a
+    /// connection of its own within 15 seconds. A remote or host signer may be
+    /// asked to sign an inbox relay's authentication challenge, never a NIP-65
+    /// probe. A relay the policy refuses is never dialed. One check runs per
+    /// account: a call while one runs is refused at once with
+    /// [`AppError::RelayCheckRunning`]. Without a running worker the call
+    /// fails as the account not being active and dials nothing. A check in
+    /// which no relay answered changes nothing. Observations persist in
+    /// `app-cache.sqlite3` across restarts. The returned health is the answer;
+    /// [`super::MarmotAppEvent::RelayHealthChanged`] follows a changed answer
+    /// from the worker.
     pub async fn check_account_relays(
         &self,
         account_ref: &str,
@@ -132,6 +134,138 @@ impl MarmotAppRuntime {
         let account = self.accounts.resolve(account_ref)?;
         self.accounts.check_inbox_relays(&account.label).await?;
         self.account_relay_health(&account.label).await
+    }
+
+    /// Dismiss (snooze) the active relay warning matching `(kind,
+    /// affected_relays_fingerprint)` for `account_ref`, returning the updated
+    /// [`crate::AccountRelayHealth`]. Rejects `Critical` warnings with
+    /// [`AppError::RelayWarningNotDismissible`]. Dismissing a warning that is
+    /// absent, already dismissed, or whose fingerprint no longer matches (due
+    /// to a concurrent relay-set change) is an idempotent no-op returning the
+    /// refreshed health without snoozing the replacement warning. Persists in
+    /// the account's encrypted `app-cache.sqlite3` with MDK's 14-day snooze
+    /// TTL and emits [`super::MarmotAppEvent::RelayHealthChanged`] when the
+    /// announced health changes.
+    pub async fn dismiss_relay_warning(
+        &self,
+        account_ref: &str,
+        kind: crate::RelayWarningKind,
+        affected_relays_fingerprint: &str,
+    ) -> Result<crate::AccountRelayHealth, AppError> {
+        if kind.is_critical_kind() {
+            return Err(AppError::RelayWarningNotDismissible);
+        }
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.accounts.resolve(account_ref)?;
+        let checks = self
+            .accounts
+            .relay_check_snapshot(&account.account_id_hex)
+            .await;
+        let before = self
+            .accounts
+            .app
+            .account_relay_health(&account.label, &checks)?;
+        self.accounts.app.dismiss_relay_warning(
+            &account.label,
+            kind,
+            affected_relays_fingerprint,
+            &checks,
+        )?;
+        let after_base = self
+            .accounts
+            .app
+            .account_relay_health(&account.label, &checks)?;
+        let changed = before.announced() != after_base.clone().announced();
+        self.notify_relay_health_after_dismissal_change(
+            &account.account_id_hex,
+            &account.label,
+            changed,
+        )
+        .await;
+        self.attach_relay_liveness(&account.label, after_base).await
+    }
+
+    /// Clear all dismissed (snoozed) relay warnings for `account_ref`,
+    /// returning the updated [`crate::AccountRelayHealth`]. Emits
+    /// [`super::MarmotAppEvent::RelayHealthChanged`] when the announced health
+    /// changes.
+    pub async fn clear_dismissed_relay_warnings(
+        &self,
+        account_ref: &str,
+    ) -> Result<crate::AccountRelayHealth, AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.accounts.resolve(account_ref)?;
+        let checks = self
+            .accounts
+            .relay_check_snapshot(&account.account_id_hex)
+            .await;
+        let before = self
+            .accounts
+            .app
+            .account_relay_health(&account.label, &checks)?;
+        self.accounts
+            .app
+            .clear_dismissed_relay_warnings(&account.label)?;
+        let after_base = self
+            .accounts
+            .app
+            .account_relay_health(&account.label, &checks)?;
+        let changed = before.announced() != after_base.clone().announced();
+        self.notify_relay_health_after_dismissal_change(
+            &account.account_id_hex,
+            &account.label,
+            changed,
+        )
+        .await;
+        self.attach_relay_liveness(&account.label, after_base).await
+    }
+
+    async fn attach_relay_liveness(
+        &self,
+        account_label: &str,
+        mut health: crate::AccountRelayHealth,
+    ) -> Result<crate::AccountRelayHealth, AppError> {
+        let liveness = self.account_relay_liveness(account_label).await?;
+        for row in &mut health.rows {
+            if let Ok(index) = liveness.binary_search_by(|current| current.url.cmp(&row.url)) {
+                row.liveness = liveness[index].status;
+            }
+        }
+        Ok(health)
+    }
+
+    async fn notify_relay_health_after_dismissal_change(
+        &self,
+        account_id_hex: &str,
+        account_label: &str,
+        changed: bool,
+    ) {
+        if let Ok(Some(lane)) = self.accounts.existing_worker_commands(account_label).await {
+            let (respond, response) = tokio::sync::oneshot::channel();
+            if lane
+                .commands
+                .send(super::AccountWorkerCommand::RefreshRelayHealth { respond })
+                .await
+                .is_ok()
+                && matches!(response.await, Ok(true))
+            {
+                return;
+            }
+        }
+        // Fallback when no worker is active or the worker could not refresh
+        // immediately: emit directly so subscribers re-read. In the rare
+        // worker-busy fallback case the worker's next reconciliation may emit
+        // one duplicate `RelayHealthChanged`, which is explicitly benign
+        // because `account_relay_health` is the source of truth.
+        if changed {
+            let _ = self
+                .accounts
+                .events
+                .send(super::MarmotAppEvent::RelayHealthChanged {
+                    account_id_hex: account_id_hex.to_owned(),
+                    account_label: account_label.to_owned(),
+                });
+        }
     }
 
     /// Subscribe before reading, so a concurrent transport or list change is retained.

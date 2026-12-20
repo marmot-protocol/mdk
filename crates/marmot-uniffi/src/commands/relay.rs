@@ -79,17 +79,19 @@ impl Marmot {
             .into())
     }
 
-    /// Check whether the account's inbox relays serve its inbox, and return
-    /// the account's relay health after it. The account's worker runs it: one
-    /// bounded read per allowed inbox relay (at most 16, 15 seconds each) on
-    /// a connection of its own, answered with the signer the worker holds; a
-    /// remote or host signer may be asked to sign a relay's authentication
-    /// challenge. A relay the policy refuses is never dialed. Refused at once
-    /// with `RelayCheckRunning` while a check of the account runs; without a
-    /// running account worker it fails as the account not being active and
-    /// dials nothing. A check no relay answered changes nothing. The returned
-    /// health is the answer; `RelayHealthChanged` follows a changed answer
-    /// from the worker.
+    /// Check whether the account's allowed inbox and NIP-65 relays are
+    /// reachable and serving, and return the account's relay health after it.
+    /// The account's worker runs it: one bounded authenticated read per allowed
+    /// inbox relay (at most 16, 15 seconds each) and one bounded
+    /// unauthenticated reachability read per allowed NIP-65-only relay (at most
+    /// 16, 15 seconds each) on isolated connections. A remote or host signer
+    /// may be asked to sign an inbox relay's authentication challenge, never a
+    /// NIP-65 probe. A relay the policy refuses is never dialed. Refused at
+    /// once with `RelayCheckRunning` while a check of the account runs; without
+    /// a running account worker it fails as the account not being active and
+    /// dials nothing. A check no relay answered changes nothing. Observations
+    /// persist across restarts. The returned health is the answer;
+    /// `RelayHealthChanged` follows a changed answer from the worker.
     pub async fn check_account_relays(
         &self,
         account_ref: String,
@@ -97,6 +99,43 @@ impl Marmot {
         Ok(self
             .runtime
             .check_account_relays(&account_ref)
+            .await?
+            .into())
+    }
+
+    /// Dismiss (snooze) the active relay warning matching `(kind,
+    /// affected_relays_fingerprint)` for this account, returning the updated
+    /// relay health. Rejects `Critical` warnings with
+    /// `MarmotKitError::RelayWarningNotDismissible`. Persists in the account's
+    /// cache with MDK's 14-day snooze window and auto-clears if severity
+    /// escalates or the affected relay set changes. Survives caller
+    /// cancellation once started so persisted state and `RelayHealthChanged`
+    /// never diverge.
+    #[marmot_uniffi_macros::survives_cancellation]
+    pub async fn dismiss_relay_warning(
+        &self,
+        account_ref: String,
+        kind: conversions::RelayWarningKindFfi,
+        affected_relays_fingerprint: String,
+    ) -> Result<conversions::AccountRelayHealthFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .dismiss_relay_warning(&account_ref, kind.into(), &affected_relays_fingerprint)
+            .await?
+            .into())
+    }
+
+    /// Clear all dismissed (snoozed) relay warnings for this account, returning
+    /// the updated relay health. Survives caller cancellation once started so
+    /// persisted state and `RelayHealthChanged` never diverge.
+    #[marmot_uniffi_macros::survives_cancellation]
+    pub async fn clear_dismissed_relay_warnings(
+        &self,
+        account_ref: String,
+    ) -> Result<conversions::AccountRelayHealthFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .clear_dismissed_relay_warnings(&account_ref)
             .await?
             .into())
     }

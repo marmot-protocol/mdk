@@ -1748,3 +1748,176 @@ async fn group_mls_state_reports_encryption_status_for_active_and_terminal_group
         .await
         .expect("shutdown and close marmot kit");
 }
+
+#[tokio::test]
+async fn relay_warning_dismissal_exports_survive_cancellation_and_emit_event() {
+    use cgka_traits::TransportEndpoint;
+    use marmot_app::{AccountSetupRequest, MarmotApp, MarmotAppConfig};
+    use marmot_uniffi::conversions::{
+        AccountRelayHealthFfi, MarmotEventFfi, RelayWarningKindFfi, RelayWarningSeverityFfi,
+    };
+    use marmot_uniffi::{MarmotOptions, RelayPolicyFfi};
+    use nostr_sdk::local_relay::MockRelay;
+
+    install_mock_keyring();
+    let relay = MockRelay::run().await.expect("start loopback relay");
+    let relay_url = relay.url().await.to_string();
+    let endpoint = TransportEndpoint(relay_url.clone());
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let account_id_hex = {
+        let config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+        let account_home =
+            AccountHome::open_with_keychain(tmp.path(), config.deployment.keychain_service.clone())
+                .expect("open keychain account home");
+        let app = MarmotApp::try_with_relays_and_account_home_and_config(
+            tmp.path(),
+            vec![relay_url.clone()],
+            account_home,
+            config,
+        )
+        .expect("open MarmotApp");
+        let runtime = app.runtime();
+        let account = runtime
+            .create_identity(AccountSetupRequest {
+                default_relays: vec![endpoint.clone()],
+                bootstrap_relays: vec![endpoint.clone()],
+                publish_missing_relay_lists: true,
+                publish_initial_key_package: false,
+                ..Default::default()
+            })
+            .await
+            .expect("create identity");
+        runtime
+            .shutdown_and_close()
+            .await
+            .expect("shutdown setup runtime");
+        account.account.account_id_hex
+    };
+
+    let kit = Marmot::new_with_configuration(
+        tmp.path().to_string_lossy().into_owned(),
+        vec![relay_url.clone()],
+        MarmotOptions {
+            relay_policy: Some(RelayPolicyFfi::AllowLoopback),
+            ..MarmotOptions::for_deployment(marmot_uniffi::marmot_deployment_white_noise())
+        },
+    )
+    .expect("open marmot kit");
+    let events = kit.subscribe_events();
+    kit.start().await.expect("start marmot kit");
+
+    let wait_for_health = |require_event: bool, predicate: fn(&AccountRelayHealthFfi) -> bool| {
+        let kit = &kit;
+        let events = &events;
+        let account_id_hex = &account_id_hex;
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                if !require_event {
+                    let health = kit
+                        .account_relay_health(account_id_hex.clone())
+                        .await
+                        .expect("read relay health");
+                    if predicate(&health) {
+                        return health;
+                    }
+                }
+                loop {
+                    match events.next().await {
+                        Some(MarmotEventFfi::RelayHealthChanged {
+                            account_id_hex: id, ..
+                        }) if id == *account_id_hex => {
+                            let health = kit
+                                .account_relay_health(account_id_hex.clone())
+                                .await
+                                .expect("read relay health after RelayHealthChanged");
+                            if predicate(&health) {
+                                return health;
+                            }
+                        }
+                        Some(_) => {}
+                        None => panic!("event stream closed while waiting for RelayHealthChanged"),
+                    }
+                }
+            })
+            .await
+            .expect("expected relay health state via RelayHealthChanged")
+        }
+    };
+
+    // Wait for the initial SingleInboxRelay warning to be visible.
+    let initial = wait_for_health(false, |health| {
+        health
+            .warnings
+            .iter()
+            .any(|w| w.kind == RelayWarningKindFfi::SingleInboxRelay && !w.dismissed)
+    })
+    .await;
+    assert_eq!(
+        initial.active_highest_severity,
+        Some(RelayWarningSeverityFfi::Notice)
+    );
+    let single_fp = initial
+        .warnings
+        .iter()
+        .find(|w| w.kind == RelayWarningKindFfi::SingleInboxRelay)
+        .expect("single inbox warning present")
+        .affected_relays_fingerprint
+        .clone();
+
+    // Critical warnings are rejected with a typed error.
+    for critical_kind in [
+        RelayWarningKindFfi::InboxListEmpty,
+        RelayWarningKindFfi::NoAllowedInboxRelay,
+        RelayWarningKindFfi::AllInboxRelaysUnreachable,
+    ] {
+        let err = kit
+            .dismiss_relay_warning(account_id_hex.clone(), critical_kind, single_fp.clone())
+            .await
+            .expect_err("critical warnings must not be dismissible");
+        assert!(matches!(err, MarmotKitError::RelayWarningNotDismissible));
+    }
+
+    // Poll dismiss_relay_warning once and immediately cancel (drop) the caller future.
+    {
+        let mut call = Box::pin(kit.dismiss_relay_warning(
+            account_id_hex.clone(),
+            RelayWarningKindFfi::SingleInboxRelay,
+            single_fp,
+        ));
+        let waker = futures::task::noop_waker();
+        let _ =
+            std::future::Future::poll(call.as_mut(), &mut std::task::Context::from_waker(&waker));
+    }
+    let after_dismiss = wait_for_health(true, |health| {
+        health
+            .warnings
+            .iter()
+            .any(|w| w.kind == RelayWarningKindFfi::SingleInboxRelay && w.dismissed)
+    })
+    .await;
+    assert_eq!(after_dismiss.active_highest_severity, None);
+
+    // Poll clear_dismissed_relay_warnings once and immediately cancel (drop) the caller future.
+    {
+        let mut call = Box::pin(kit.clear_dismissed_relay_warnings(account_id_hex.clone()));
+        let waker = futures::task::noop_waker();
+        let _ =
+            std::future::Future::poll(call.as_mut(), &mut std::task::Context::from_waker(&waker));
+    }
+    let after_clear = wait_for_health(true, |health| {
+        health
+            .warnings
+            .iter()
+            .any(|w| w.kind == RelayWarningKindFfi::SingleInboxRelay && !w.dismissed)
+    })
+    .await;
+    assert_eq!(
+        after_clear.active_highest_severity,
+        Some(RelayWarningSeverityFfi::Notice)
+    );
+
+    kit.shutdown_and_close()
+        .await
+        .expect("shutdown and close marmot kit");
+}

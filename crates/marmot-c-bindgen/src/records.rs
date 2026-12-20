@@ -70,6 +70,7 @@ impl Record {
             }
             "OnboardingRepairProposalFfi" => &[("follows", "string_list")],
             "RetainedAttachmentSummaryFfi" => &[("target", "flatten")],
+            "AccountRelayHealthFfi" => &[("active_highest_severity", "inline")],
             _ => &[],
         };
         record.rules.extend(rules.iter().copied());

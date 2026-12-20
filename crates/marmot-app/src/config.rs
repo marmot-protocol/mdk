@@ -263,6 +263,10 @@ pub struct MarmotAppConfig {
     /// Groups requiring `0x8011` or using a PQ ciphersuite already enforce
     /// this policy unconditionally.
     pub require_push_v2_only: bool,
+    /// Test-only override for the account worker's 6-hour periodic relay
+    /// reachability check interval.
+    #[cfg(test)]
+    pub(crate) periodic_relay_check_interval: Option<std::time::Duration>,
 }
 
 /// Compiled or app-level default collector URLs for product analytics and
@@ -317,6 +321,8 @@ impl Default for MarmotAppConfig {
             reinit_auto_upgrade_tiers: ReInitAutoUpgradeTiers::all(),
             welcome_receive_policy: cgka_traits::peeler::WelcomeReceivePolicy::Transitional,
             require_push_v2_only: false,
+            #[cfg(test)]
+            periodic_relay_check_interval: None,
         }
     }
 }

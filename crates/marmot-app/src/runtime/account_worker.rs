@@ -630,10 +630,17 @@ pub(crate) enum AccountWorkerCommand {
     CheckSignIns {
         respond: oneshot::Sender<Result<Vec<crate::UnrecognizedSignIn>, AppError>>,
     },
-    /// Check the account's inbox relays (relay health); refused with
+    /// Check the account's inbox and NIP-65 relays (relay health); refused with
     /// `RelayCheckRunning` while a check runs.
     CheckRelays {
         respond: oneshot::Sender<Result<(), AppError>>,
+    },
+    /// Re-evaluate announced relay health after a dismissal change so the
+    /// worker's debounce cache stays coherent and `RelayHealthChanged` fires once.
+    /// Replies `true` when the worker published the update and `false` if handled
+    /// through the fallback arm while another unit held the client.
+    RefreshRelayHealth {
+        respond: oneshot::Sender<bool>,
     },
     StartFresh {
         respond: oneshot::Sender<Result<(), AppError>>,
@@ -1850,7 +1857,12 @@ async fn run_app_runtime_account_worker(
     client.detach_sign_in_reads();
     let mut sign_in_reads = sign_in_reads::SignInReads::default();
     // The account's inbox relay check, beside the writer too.
-    let mut relay_checks = relay_checks::RelayChecks::default();
+    #[cfg(test)]
+    let periodic_relay_check_override = app.inner.config.periodic_relay_check_interval;
+    #[cfg(not(test))]
+    let periodic_relay_check_override = None;
+    let mut relay_checks =
+        relay_checks::RelayChecks::new(&account_id_hex, periodic_relay_check_override);
     pending.extend(
         deferred
             .into_iter()
@@ -1890,8 +1902,6 @@ async fn run_app_runtime_account_worker(
     let mut relay_config_work = RelayConfigWork::Ready;
     // The relay health hosts last heard of; `None` until the first answer.
     let mut announced_relay_health = None;
-    // This client's own inbox check has started, or never will.
-    let mut inbox_check_started = false;
     let mut account_wakeups = app
         .inner
         .presentation_signals
@@ -2422,17 +2432,17 @@ async fn run_app_runtime_account_worker(
                     }
                 };
                 let health_read = publish_relay_health_change(
-                    &client,
+                    &mut client,
                     &events,
                     &account_id_hex,
                     &account_label,
-                    &relay_check_state.borrow().clone(),
+                    &relay_check_state,
+                    &mut relay_checks,
                     &mut announced_relay_health,
                 );
                 // Once per client, beside it: the first configuration with
-                // an allowed inbox relay starts the inbox check.
-                if health_read && !inbox_check_started {
-                    inbox_check_started = relay_checks.start_own(&client, &account_label);
+                // checkable relays starts the worker's automatic check (local key only).
+                if health_read && relay_checks.start_own(&client, &account_label) {
                     publish_relay_check_state(&relay_check_state, &client, &relay_checks);
                 }
                 relay_config_work = match client.sync_relay_liveness().await {
@@ -2505,25 +2515,54 @@ async fn run_app_runtime_account_worker(
                     }
                 }
             }
-            // An inbox check ended: keep what it established, announce the
-            // answer if it changed (or retry the read with the configuration
-            // work), then answer the host that asked.
-            outcome = relay_checks.next(), if relay_checks.is_running() => {
+            // Either a running relay check settled, or the periodic reachability
+            // interval (6h + jitter) elapsed while idle.
+            event = relay_checks.next_event() => {
                 client.open_read_state_unit();
-                let answered = relay_checks.settle(&mut client, outcome);
-                publish_relay_check_state(&relay_check_state, &client, &relay_checks);
-                if !publish_relay_health_change(
-                    &client,
-                    &events,
-                    &account_id_hex,
-                    &account_label,
-                    &relay_check_state.borrow().clone(),
-                    &mut announced_relay_health,
-                ) {
-                    relay_config_work = RelayConfigWork::Ready;
-                }
-                if let Some((respond, result)) = answered {
-                    let _ = reply(respond, result, &client);
+                match event {
+                    relay_checks::RelayCheckEvent::Settled(outcome) => {
+                        let answered = relay_checks.settle(&mut client, &account_label, outcome);
+                        publish_relay_check_state(&relay_check_state, &client, &relay_checks);
+                        let health_read = publish_relay_health_change(
+                            &mut client,
+                            &events,
+                            &account_id_hex,
+                            &account_label,
+                            &relay_check_state,
+                            &mut relay_checks,
+                            &mut announced_relay_health,
+                        );
+                        if !health_read {
+                            relay_config_work = RelayConfigWork::Ready;
+                        }
+                        if let Some((respond, result)) = answered {
+                            let _ = reply(respond, result, &client);
+                        }
+                        // If an inbox list arrived while a NIP-65-only startup check was
+                        // in flight, re-evaluate automatic checks now that it settled.
+                        if health_read && relay_checks.start_own(&client, &account_label) {
+                            publish_relay_check_state(&relay_check_state, &client, &relay_checks);
+                        }
+                    }
+                    relay_checks::RelayCheckEvent::PeriodicDue => {
+                        if relay_checks.start_periodic(&client, &account_label) {
+                            publish_relay_check_state(&relay_check_state, &client, &relay_checks);
+                        }
+                    }
+                    relay_checks::RelayCheckEvent::LocalWakeup => {
+                        let health_read = publish_relay_health_change(
+                            &mut client,
+                            &events,
+                            &account_id_hex,
+                            &account_label,
+                            &relay_check_state,
+                            &mut relay_checks,
+                            &mut announced_relay_health,
+                        );
+                        if !health_read {
+                            relay_config_work = RelayConfigWork::Ready;
+                        }
+                    }
                 }
             }
             result = relay_config_updates.recv() => {
@@ -2729,6 +2768,20 @@ async fn run_app_runtime_account_worker(
                             AccountWorkerCommand::CheckRelays { respond } => {
                                 wait.take_up();
                                 take_relay_check_request(&mut relay_checks, &client, &account_label, respond, &relay_check_state);
+                                continue;
+                            }
+                            AccountWorkerCommand::RefreshRelayHealth { respond } => {
+                                wait.take_up();
+                                let published = publish_relay_health_change(
+                                    &mut client,
+                                    &events,
+                                    &account_id_hex,
+                                    &account_label,
+                                    &relay_check_state,
+                                    &mut relay_checks,
+                                    &mut announced_relay_health,
+                                );
+                                let _ = reply(respond, published, &client);
                                 continue;
                             }
                             AccountWorkerCommand::CheckSignIns { respond } => {
@@ -3449,11 +3502,10 @@ async fn run_app_runtime_account_worker(
                         // So does each inbox lookup; the new client's
                         // session owes its own.
                         welcome_route_lookups.replace();
-                        // So does an inbox check, and what checks
-                        // established: the new client starts unchecked and
-                        // runs its own check.
+                        // Cancel any in-flight check when replacing the client;
+                        // persisted observations stay in `app-cache.sqlite3` and
+                        // the replacement client runs a fresh automatic check.
                         relay_checks.replace();
-                        inbox_check_started = false;
                         relay_check_state.send_replace(Default::default());
                         // A outlives the client: its successor continues
                         // the versions (mdk#3273).
@@ -8062,6 +8114,12 @@ fn account_worker_command_future<'a>(
             let _ = reply(respond, Err(AppError::RelayCheckRunning), client);
             true
         }),
+        AccountWorkerCommand::RefreshRelayHealth { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = reply(respond, false, client);
+                true
+            })
+        }
         AccountWorkerCommand::ConnectivityRestored { respond } => {
             crate::client::boxed(move || async move {
                 let result = client.note_connectivity_restored().map(|_| ());
@@ -11656,15 +11714,20 @@ fn publish_device_link_activity_change(
 /// False when the answer could not be read, so the caller retries the
 /// reconciliation rather than lose the announcement.
 fn publish_relay_health_change(
-    client: &AppClient,
+    client: &mut AppClient,
     events: &broadcast::Sender<MarmotAppEvent>,
     account_id_hex: &str,
     account_label: &str,
-    checks: &crate::relay_health::CheckSnapshot,
+    relay_check_state: &watch::Sender<crate::relay_health::CheckSnapshot>,
+    relay_checks: &mut relay_checks::RelayChecks,
     announced: &mut Option<crate::AccountRelayHealth>,
 ) -> bool {
-    let health = match client.app.account_relay_health(account_label, checks) {
-        Ok(health) => health.announced(),
+    let checks = relay_check_state.borrow().clone();
+    let (raw_health, inbox_known, nip65_known) = match client
+        .app
+        .account_relay_health_with_list_presence(account_label, &checks)
+    {
+        Ok(result) => result,
         Err(error) => {
             tracing::debug!(
                 target: "marmot_app::relay_health",
@@ -11675,6 +11738,35 @@ fn publish_relay_health_change(
             return false;
         }
     };
+    if !client.inbox_relay_checks.is_empty() && (inbox_known || nip65_known) {
+        let active_keys: std::collections::BTreeSet<(&str, crate::relay_health::ProbeKind)> =
+            raw_health
+                .rows
+                .iter()
+                .map(|row| {
+                    let probe_kind = if row.roles.contains(&crate::RelayRole::Inbox) {
+                        crate::relay_health::ProbeKind::Inbox
+                    } else {
+                        crate::relay_health::ProbeKind::Nip65
+                    };
+                    (row.url.as_str(), probe_kind)
+                })
+                .collect();
+        let before_len = client.inbox_relay_checks.len();
+        client.inbox_relay_checks.retain(|(url, probe_kind), _| {
+            let list_known = match probe_kind {
+                crate::relay_health::ProbeKind::Inbox => inbox_known,
+                crate::relay_health::ProbeKind::Nip65 => nip65_known,
+            };
+            !list_known || active_keys.contains(&(url.as_str(), *probe_kind))
+        });
+        if client.inbox_relay_checks.len() != before_len {
+            publish_relay_check_state(relay_check_state, client, relay_checks);
+        }
+    }
+    let next_local_wakeup_unix = raw_health.next_local_wakeup_unix(crate::unix_now_seconds());
+    relay_checks.sync_local_wakeup(next_local_wakeup_unix);
+    let health = raw_health.announced();
     if announced.as_ref() == Some(&health) {
         return true;
     }

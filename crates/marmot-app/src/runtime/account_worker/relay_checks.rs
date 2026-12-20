@@ -1,29 +1,52 @@
-//! The account worker's inbox relay check (relay health; see
-//! `client::relay_checks`).
+//! The account worker's relay health check (see `client::relay_checks`).
 //!
 //! One check runs per account at a time, beside the writer: a host check
 //! while one runs is refused at once with [`AppError::RelayCheckRunning`],
 //! and the worker's own check at its start (the account's own key only) is
-//! skipped when one already runs, since every check covers every inbox
-//! relay. Its continuation runs on the writer: the client keeps what it
-//! established, the worker publishes the check state and announces a changed
-//! answer, then answers the host. A check belongs to the client that started
-//! it: before the worker replaces its client it cancels it
-//! ([`RelayChecks::replace`]), and before the worker returns it cancels it
-//! and waits for its task ([`RelayChecks::end`]). A host waiting on a
-//! cancelled check gets the error a dropped worker reply gives.
+//! skipped when one already runs, since every check covers all checkable
+//! inbox and NIP-65 relays. Its continuation runs on the writer: the client
+//! merges and persists what it established, the worker publishes the check
+//! state and announces a changed answer, then answers the host. A check
+//! belongs to the client that started it: before the worker replaces its
+//! client it cancels it ([`RelayChecks::replace`]), and before the worker
+//! returns it cancels it and waits for its task ([`RelayChecks::end`]). A
+//! host waiting on a cancelled check gets the error a dropped worker reply
+//! gives.
 
 use std::collections::BTreeSet;
+use std::pin::Pin;
+use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
+use tokio::time::{Instant, Sleep};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::relay_checks::RunningInboxCheck;
-use crate::relay_health::RunOutcome;
+use crate::relay_health::{CheckMode, RunOutcome};
 use crate::{AppClient, AppError};
+
+/// Target interval between periodic reachability checks on a running account
+/// worker (6 hours, per `docs/marmot-architecture/account-relay-health.md`).
+const PERIODIC_RELAY_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Maximum deterministic jitter added to each periodic check interval (30 min).
+const PERIODIC_RELAY_CHECK_JITTER_MAX_SECS: u64 = 30 * 60;
 
 /// A host check's reply.
 pub(super) type HostCheckReply = oneshot::Sender<Result<(), AppError>>;
+
+/// Events produced by [`RelayChecks::next_event`].
+pub(super) enum RelayCheckEvent {
+    /// The running check ended with `outcome`.
+    Settled(Option<RunOutcome>),
+    /// No check is running and the periodic reachability interval elapsed.
+    PeriodicDue,
+    /// The earliest active warning snooze expired or an eligible failure
+    /// streak crossed the 12-hour hysteresis threshold; local relay health
+    /// should be re-evaluated and announced (independent of network probes).
+    LocalWakeup,
+}
 
 struct Running {
     check: RunningInboxCheck,
@@ -31,17 +54,103 @@ struct Running {
     respond: Option<HostCheckReply>,
 }
 
-#[derive(Default)]
+/// Progress of the worker's automatic startup check for the current client.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum AutoCheckState {
+    #[default]
+    Pending,
+    /// An automatic check ran when only NIP-65 relays were present; once
+    /// inbox relays arrive, run one more automatic check covering them.
+    Nip65Only,
+    /// Automatic check complete for this client (or skipped under non-local signing).
+    Complete,
+}
+
 pub(super) struct RelayChecks {
     running: Option<Running>,
+    auto_check: AutoCheckState,
     /// Cancels the current client's check.
     cancel: CancellationToken,
     /// Checks of a replaced client, still finishing. The worker waits for
     /// them when it returns.
     retired: Vec<RunningInboxCheck>,
+    /// Periodic reachability check timer (6h + jitter, or test override).
+    periodic_sleep: Pin<Box<Sleep>>,
+    periodic_account_seed: String,
+    periodic_cycle: u64,
+    periodic_override: Option<Duration>,
+    /// Local wakeup timer for the earliest warning snooze expiry or
+    /// 12-hour unreachability hysteresis threshold crossing.
+    local_wakeup_sleep: Option<Pin<Box<Sleep>>>,
+    local_wakeup_unix: Option<u64>,
 }
 
 impl RelayChecks {
+    pub(super) fn new(account_id_hex: &str, periodic_override: Option<Duration>) -> Self {
+        let initial_delay = Self::periodic_delay(account_id_hex, 0, periodic_override);
+        Self {
+            running: None,
+            auto_check: AutoCheckState::Pending,
+            cancel: CancellationToken::new(),
+            retired: Vec::new(),
+            periodic_sleep: Box::pin(tokio::time::sleep_until(Instant::now() + initial_delay)),
+            periodic_account_seed: account_id_hex.to_owned(),
+            periodic_cycle: 1,
+            periodic_override,
+            local_wakeup_sleep: None,
+            local_wakeup_unix: None,
+        }
+    }
+
+    /// Arm, update, or clear the local wakeup timer for the earliest active
+    /// warning snooze expiry or 12-hour hysteresis threshold crossing.
+    pub(super) fn sync_local_wakeup(&mut self, earliest_wakeup_unix: Option<u64>) {
+        match earliest_wakeup_unix {
+            None => {
+                self.local_wakeup_unix = None;
+                self.local_wakeup_sleep = None;
+            }
+            Some(wakeup_unix) => {
+                if self.local_wakeup_unix == Some(wakeup_unix) && self.local_wakeup_sleep.is_some()
+                {
+                    return;
+                }
+                let now = crate::unix_now_seconds();
+                let delay = Duration::from_secs(wakeup_unix.saturating_sub(now).max(1));
+                self.local_wakeup_unix = Some(wakeup_unix);
+                self.local_wakeup_sleep =
+                    Some(Box::pin(tokio::time::sleep_until(Instant::now() + delay)));
+            }
+        }
+    }
+
+    fn periodic_delay(
+        account_id_hex: &str,
+        cycle: u64,
+        periodic_override: Option<Duration>,
+    ) -> Duration {
+        if let Some(override_delay) = periodic_override {
+            return override_delay;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(account_id_hex.as_bytes());
+        hasher.update(cycle.to_le_bytes());
+        let digest = hasher.finalize();
+        let raw = u64::from_le_bytes(digest[..8].try_into().expect("sha256 >= 8 bytes"));
+        let jitter_secs = raw % (PERIODIC_RELAY_CHECK_JITTER_MAX_SECS + 1);
+        PERIODIC_RELAY_CHECK_INTERVAL + Duration::from_secs(jitter_secs)
+    }
+
+    fn arm_periodic(&mut self) {
+        let delay = Self::periodic_delay(
+            &self.periodic_account_seed,
+            self.periodic_cycle,
+            self.periodic_override,
+        );
+        self.periodic_cycle = self.periodic_cycle.wrapping_add(1);
+        self.periodic_sleep.as_mut().reset(Instant::now() + delay);
+    }
+
     /// The host asks for a check of account `label`. Returns the reply to
     /// send now: refused while a check runs, answered when there is nothing
     /// to dial or the check cannot start; `None` once a check started, which
@@ -55,7 +164,7 @@ impl RelayChecks {
         if self.running.is_some() {
             return Some((respond, Err(AppError::RelayCheckRunning)));
         }
-        match client.begin_inbox_relay_check(label, false) {
+        match client.begin_inbox_relay_check(label, CheckMode::Manual) {
             Ok(Some(start)) => {
                 self.running = Some(Running {
                     check: start.spawn(self.cancel.clone()),
@@ -68,13 +177,18 @@ impl RelayChecks {
         }
     }
 
-    /// The worker's own check, once per client: true once it started, a
-    /// check already runs, or it never will (a remote or host signer); false
-    /// while the lists hold no inbox relay to dial or cannot be read, to ask
-    /// again when they change.
+    /// The worker's own automatic check, once per client (local key only).
+    /// Returns `true` when this call started a new check so the caller can
+    /// publish updated `checking` state.
     pub(super) fn start_own(&mut self, client: &AppClient, label: &str) -> bool {
-        if self.running.is_some() {
-            return true;
+        if self.auto_check == AutoCheckState::Complete {
+            return false;
+        }
+        if let Some(running) = &self.running {
+            if running.check.has_inbox() {
+                self.auto_check = AutoCheckState::Complete;
+            }
+            return false;
         }
         if !client
             .app
@@ -82,9 +196,41 @@ impl RelayChecks {
             .account(label)
             .is_ok_and(|account| account.local_signing)
         {
-            return true;
+            self.auto_check = AutoCheckState::Complete;
+            return false;
         }
-        match client.begin_inbox_relay_check(label, true) {
+        match client.begin_inbox_relay_check(label, CheckMode::Startup) {
+            Ok(Some(start)) => {
+                if self.auto_check == AutoCheckState::Nip65Only && !start.has_inbox() {
+                    return false;
+                }
+                self.auto_check = if start.has_inbox() {
+                    AutoCheckState::Complete
+                } else {
+                    AutoCheckState::Nip65Only
+                };
+                self.running = Some(Running {
+                    check: start.spawn(self.cancel.clone()),
+                    respond: None,
+                });
+                true
+            }
+            Ok(None) | Err(_) => false,
+        }
+    }
+
+    /// Start one bounded periodic reachability check if no check is currently
+    /// running, and re-arm the periodic timer for the next cycle.
+    ///
+    /// For local-key accounts this runs a full check; for external-signer
+    /// accounts it runs unauthenticated reachability-only probes without
+    /// prompting NIP-46 or Amber.
+    pub(super) fn start_periodic(&mut self, client: &AppClient, label: &str) -> bool {
+        self.arm_periodic();
+        if self.running.is_some() {
+            return false;
+        }
+        match client.begin_inbox_relay_check(label, CheckMode::Periodic) {
             Ok(Some(start)) => {
                 self.running = Some(Running {
                     check: start.spawn(self.cancel.clone()),
@@ -96,10 +242,6 @@ impl RelayChecks {
         }
     }
 
-    pub(super) fn is_running(&self) -> bool {
-        self.running.is_some()
-    }
-
     /// The relays the running check dials.
     pub(super) fn checking(&self) -> BTreeSet<String> {
         self.running
@@ -108,26 +250,55 @@ impl RelayChecks {
             .unwrap_or_default()
     }
 
-    /// The running check's outcome, once its task ends. Pending while none
-    /// runs. Cancel-safe.
-    pub(super) async fn next(&mut self) -> Option<RunOutcome> {
-        match &mut self.running {
-            Some(running) => running.check.result().await,
-            None => std::future::pending().await,
+    /// Next relay-check event: either the running check's outcome, the
+    /// periodic reachability check timer when idle, or a local wakeup (warning
+    /// snooze expiration or 12-hour hysteresis threshold crossing). Cancel-safe.
+    pub(super) async fn next_event(&mut self) -> RelayCheckEvent {
+        let running = &mut self.running;
+        let periodic_sleep = &mut self.periodic_sleep;
+        let wakeup_sleep = &mut self.local_wakeup_sleep;
+        let wakeup_unix = &mut self.local_wakeup_unix;
+        let wakeup_fut = async {
+            match wakeup_sleep.as_mut() {
+                Some(sleep) => sleep.as_mut().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let check_or_periodic = async {
+            match running {
+                Some(active) => RelayCheckEvent::Settled(active.check.result().await),
+                None => {
+                    periodic_sleep.as_mut().await;
+                    RelayCheckEvent::PeriodicDue
+                }
+            }
+        };
+        tokio::select! {
+            event = check_or_periodic => event,
+            () = wakeup_fut => {
+                *wakeup_sleep = None;
+                *wakeup_unix = None;
+                RelayCheckEvent::LocalWakeup
+            }
         }
     }
 
-    /// The continuation, on the writer: the client keeps what the check
-    /// established. Returns the host reply to send, if a host asked.
+    /// The continuation, on the writer: the client merges and persists what
+    /// the check established. Returns the host reply to send, if a host asked.
     pub(super) fn settle(
         &mut self,
         client: &mut AppClient,
+        label: &str,
         outcome: Option<RunOutcome>,
     ) -> Option<(HostCheckReply, Result<(), AppError>)> {
         let running = self.running.take()?;
+        self.arm_periodic();
         let result = match outcome {
             Some(outcome) => {
-                client.finish_inbox_relay_check(&outcome);
+                if running.check.has_inbox() {
+                    self.auto_check = AutoCheckState::Complete;
+                }
+                client.finish_inbox_relay_check(label, &outcome);
                 Ok(())
             }
             None => Err(AppError::TransportClosed),
@@ -142,6 +313,10 @@ impl RelayChecks {
         self.retired.retain(|check| !check.is_finished());
         self.cancel.cancel();
         self.cancel = CancellationToken::new();
+        self.auto_check = AutoCheckState::Pending;
+        self.arm_periodic();
+        self.local_wakeup_sleep = None;
+        self.local_wakeup_unix = None;
         self.retired
             .extend(self.running.take().map(|running| running.check));
     }

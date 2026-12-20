@@ -2560,6 +2560,36 @@ impl MarmotRelayPlane {
             .map(drop)
     }
 
+    /// Relay health's unauthenticated reachability probe of `endpoint`: one
+    /// bounded kind-10002 read classified strictly ([`DirectoryFetchRequest::verifying_inbox`])
+    /// without signing, so explicit wire `CLOSED` frames (including
+    /// `error: temporarily unavailable`) map to `Unexplained` or policy errors
+    /// rather than `Unreachable`, while verified records returned before a
+    /// timeout or disconnect stay wrapped in `Partial`. No event is kept.
+    #[doc(hidden)]
+    pub async fn inspect_relay_reachability(
+        &self,
+        endpoint: TransportEndpoint,
+        author: String,
+    ) -> Result<(), directory::DirectoryInspectionError> {
+        let endpoints = self
+            .inner
+            .relay_safety
+            .sanitize_endpoints(vec![endpoint], "relay reachability check")
+            .map_err(|_| directory::DirectoryInspectionError::InvalidRequest)?;
+        let request = DirectoryFetchRequest::new(
+            endpoints,
+            vec![DirectoryEventQuery::new(10002, vec![author], 1)],
+        )
+        .map_err(|_| directory::DirectoryInspectionError::InvalidRequest)?
+        .verifying_inbox();
+        self.inner
+            .directory
+            .inspect_events(request, None)
+            .await
+            .map(drop)
+    }
+
     /// Narrow discovered relay endpoints to the safe ones, dropping the rest.
     ///
     /// Unlike the fail-closed sanitize on the dial path, this is for endpoints

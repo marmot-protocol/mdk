@@ -300,18 +300,21 @@ pub enum RelayRoleFfi {
 }
 
 /// What MDK knows of a relay. `Healthy`, `Suspected` and `Failing` come from
-/// an inbox check (`check_account_relays`, or the account worker's own check
-/// at its start) and describe one read of the account's inbox at the row's
-/// `checked_at_unix`; they apply to inbox rows only and last while the
-/// account's worker runs its current client. Later versions may add states: keep a default branch.
+/// a relay check (`check_account_relays`, or the account worker's own check
+/// at its start) and describe the latest established probe at the row's
+/// `checked_at_unix` (an authenticated kind-1059 inbox read for inbox rows, or
+/// a bounded unauthenticated kind-10002 reachability probe for NIP-65-only
+/// rows); observations persist in the account's cache across restarts. Later
+/// versions may add states: keep a default branch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum RelayHealthStateFfi {
-    /// Allowed, and no check has established anything about it.
+    /// Allowed, and no check matching the relay's current role has established
+    /// anything about it.
     Unchecked,
-    /// The relay answered the inbox check: it ended a query for this
-    /// account's gift wraps with EOSE, retried after authenticating when it
-    /// asked for that. An EOSE saying the relay may withhold events until
-    /// authentication still counts.
+    /// The relay answered the check cleanly with EOSE (retrying after
+    /// authenticating when an inbox relay asked for that) without withholding
+    /// events behind authentication; an EOSE carrying NIP-67 `auth` projects
+    /// as `Suspected`.
     Healthy,
     /// The check could not verify the relay; `fault` says why. Render it as
     /// "could not verify", never as a failure.
@@ -387,6 +390,54 @@ pub enum RelayWarningKindFfi {
     /// when checked (see its row's `checked_at_unix`). `relays` are the
     /// failing entries.
     InboxRelayFailing,
+    /// Notice (> 4) or Warning (> 10): the published inbox list names more
+    /// relays than recommended. `observed_value` is the inbox relay count;
+    /// `recommended_value` is 4.
+    TooManyInboxRelays,
+    /// Notice (> 8) or Warning (> 16): the account's combined inbox and NIP-65
+    /// lists name more distinct relays than recommended. `observed_value` is
+    /// the total distinct relay count; `recommended_value` is 8.
+    TooManyRelays,
+    /// Warning: one or more inbox relays have been persistently unreachable or
+    /// timing out for at least 12 hours across at least 2 failed checks (under
+    /// the offline-device rule), beside at least one other usable inbox relay.
+    /// `observed_value` is the longest observed unreachability span in seconds;
+    /// `recommended_value` is 43200 (12 hours).
+    InboxRelayUnreachable,
+    /// Critical: zero usable inbox relays remain and at least one allowed,
+    /// non-failing inbox relay has been persistently unreachable or timing out
+    /// for at least 12 hours across at least 2 corroborated failed checks
+    /// (covers both all-unreachable lists and mixed broken lists).
+    /// `observed_value` is the shortest observed unreachability span in seconds
+    /// among `relays`; `recommended_value` is 43200 (12 hours).
+    AllInboxRelaysUnreachable,
+    /// Warning: one or more NIP-65-only relays (not also in the inbox list)
+    /// have been persistently unreachable or timing out for at least 12 hours
+    /// across at least 2 corroborated failed checks. `observed_value` is the
+    /// longest observed unreachability span in seconds; `recommended_value` is
+    /// 43200 (12 hours).
+    Nip65RelayUnreachable,
+    /// Warning: the NIP-65 list names relays refused by policy.
+    /// `observed_value` and `recommended_value` are `None`.
+    Nip65RelaysNotAllowed,
+}
+
+impl From<RelayWarningKindFfi> for marmot_app::RelayWarningKind {
+    fn from(kind: RelayWarningKindFfi) -> Self {
+        match kind {
+            RelayWarningKindFfi::InboxListEmpty => Self::InboxListEmpty,
+            RelayWarningKindFfi::NoAllowedInboxRelay => Self::NoAllowedInboxRelay,
+            RelayWarningKindFfi::InboxRelaysNotAllowed => Self::InboxRelaysNotAllowed,
+            RelayWarningKindFfi::SingleInboxRelay => Self::SingleInboxRelay,
+            RelayWarningKindFfi::InboxRelayFailing => Self::InboxRelayFailing,
+            RelayWarningKindFfi::TooManyInboxRelays => Self::TooManyInboxRelays,
+            RelayWarningKindFfi::TooManyRelays => Self::TooManyRelays,
+            RelayWarningKindFfi::InboxRelayUnreachable => Self::InboxRelayUnreachable,
+            RelayWarningKindFfi::AllInboxRelaysUnreachable => Self::AllInboxRelaysUnreachable,
+            RelayWarningKindFfi::Nip65RelayUnreachable => Self::Nip65RelayUnreachable,
+            RelayWarningKindFfi::Nip65RelaysNotAllowed => Self::Nip65RelaysNotAllowed,
+        }
+    }
 }
 
 /// How loudly to present a relay warning, from the least severe.
@@ -408,6 +459,12 @@ pub enum RelayRepairActionFfi {
     AddInboxRelay,
     /// Remove the warning's relays from the inbox list.
     RemoveInboxRelay,
+    /// Remove the warning's relays from the NIP-65 general relay list.
+    RemoveNip65Relay,
+    /// Trim excess relays from the inbox list down toward the recommended count.
+    TrimInboxRelays,
+    /// Trim excess relays across the account's configured relay lists.
+    TrimRelays,
 }
 
 /// One relay the account's inbox and NIP-65 lists name.
@@ -423,11 +480,20 @@ pub struct RelayHealthRowFfi {
     pub fault: Option<RelayHealthFaultFfi>,
     /// The connection state `account_relay_liveness` reports.
     pub liveness: RelayStatusFfi,
-    /// When the inbox check that decided `state` asked the relay, in Unix
+    /// When the check that decided `state` asked the relay, in Unix
     /// seconds; `None` while no check has established anything about it.
     pub checked_at_unix: Option<u64>,
-    /// An inbox check of this relay is running.
+    /// A check of this relay is running.
     pub checking: bool,
+    /// When this relay last answered a check cleanly (`Healthy`), in Unix
+    /// seconds, persisted across restarts.
+    pub last_healthy_unix: Option<u64>,
+    /// When the current continuous non-healthy streak started, in Unix
+    /// seconds, persisted across restarts; `None` when healthy or unchecked.
+    pub unhealthy_since_unix: Option<u64>,
+    /// Number of consecutive failed checks in the current non-healthy streak,
+    /// persisted across restarts; `0` when healthy or unchecked.
+    pub consecutive_failures: u32,
 }
 
 redact!(RelayHealthRowFfi);
@@ -441,12 +507,27 @@ pub struct AccountRelayWarningFfi {
     pub relays: Vec<String>,
     /// What would fix it, in order.
     pub actions: Vec<RelayRepairActionFfi>,
+    /// MDK-observed metric for this warning, in the same unit as
+    /// `recommended_value` (relay count or unreachability duration in seconds).
+    pub observed_value: Option<u64>,
+    /// MDK-recommended threshold for this warning, in the same unit as
+    /// `observed_value`.
+    pub recommended_value: Option<u64>,
+    /// Whether the user has dismissed (snoozed) this exact warning within its
+    /// snooze window without severity escalation or a change to `relays`.
+    pub dismissed: bool,
+    /// Deterministic SHA-256 hex digest of sorted, deduplicated canonical URLs
+    /// in `relays`. Pass alongside `kind` to `dismiss_relay_warning` so a
+    /// concurrent relay-set change cannot snooze a warning the user never saw.
+    pub affected_relays_fingerprint: String,
+    /// Unix timestamp when an active snooze expires (`Some` iff `dismissed`).
+    pub dismissed_until_unix: Option<u64>,
 }
 
 redact!(AccountRelayWarningFfi);
 
-/// The account's relay health from its held lists, the relay policy and this
-/// process's inbox checks.
+/// The account's relay health from its held lists, the relay policy, persisted
+/// reachability observations and warning dismissals.
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AccountRelayHealthFfi {
     /// Inbox warnings need a published inbox list; `Unknown` raises none.
@@ -455,6 +536,7 @@ pub struct AccountRelayHealthFfi {
     pub rows: Vec<RelayHealthRowFfi>,
     /// Ordered from the most severe.
     pub warnings: Vec<AccountRelayWarningFfi>,
+    /// Highest severity across all warnings (including dismissed ones),
     /// `None` without warnings.
     pub highest_severity: Option<RelayWarningSeverityFfi>,
     /// The inbox route MDK builds from the held lists is the configured
@@ -462,6 +544,9 @@ pub struct AccountRelayHealthFfi {
     /// `inbox_list` is `Unknown`, so on its own it says nothing about
     /// invitations; the warnings do.
     pub falls_back_to_defaults: bool,
+    /// Highest severity among active (non-dismissed) warnings, `None` when
+    /// there are no active warnings.
+    pub active_highest_severity: Option<RelayWarningSeverityFfi>,
 }
 
 redact!(AccountRelayHealthFfi);
@@ -493,6 +578,14 @@ impl From<marmot_app::AccountRelayHealth> for AccountRelayHealthFfi {
                         Kind::InboxRelaysNotAllowed => RelayWarningKindFfi::InboxRelaysNotAllowed,
                         Kind::InboxRelayFailing => RelayWarningKindFfi::InboxRelayFailing,
                         Kind::SingleInboxRelay => RelayWarningKindFfi::SingleInboxRelay,
+                        Kind::TooManyInboxRelays => RelayWarningKindFfi::TooManyInboxRelays,
+                        Kind::TooManyRelays => RelayWarningKindFfi::TooManyRelays,
+                        Kind::InboxRelayUnreachable => RelayWarningKindFfi::InboxRelayUnreachable,
+                        Kind::AllInboxRelaysUnreachable => {
+                            RelayWarningKindFfi::AllInboxRelaysUnreachable
+                        }
+                        Kind::Nip65RelayUnreachable => RelayWarningKindFfi::Nip65RelayUnreachable,
+                        Kind::Nip65RelaysNotAllowed => RelayWarningKindFfi::Nip65RelaysNotAllowed,
                     },
                     severity: severity(warning.severity),
                     relays: warning.relays,
@@ -502,12 +595,21 @@ impl From<marmot_app::AccountRelayHealth> for AccountRelayHealthFfi {
                         .map(|action| match action {
                             Action::AddInboxRelay => RelayRepairActionFfi::AddInboxRelay,
                             Action::RemoveInboxRelay => RelayRepairActionFfi::RemoveInboxRelay,
+                            Action::RemoveNip65Relay => RelayRepairActionFfi::RemoveNip65Relay,
+                            Action::TrimInboxRelays => RelayRepairActionFfi::TrimInboxRelays,
+                            Action::TrimRelays => RelayRepairActionFfi::TrimRelays,
                         })
                         .collect(),
+                    observed_value: warning.observed_value,
+                    recommended_value: warning.recommended_value,
+                    dismissed: warning.dismissed,
+                    affected_relays_fingerprint: warning.affected_relays_fingerprint,
+                    dismissed_until_unix: warning.dismissed_until_unix,
                 })
                 .collect(),
             highest_severity: value.highest_severity.map(severity),
             falls_back_to_defaults: value.falls_back_to_defaults,
+            active_highest_severity: value.active_highest_severity.map(severity),
         }
     }
 }
@@ -547,6 +649,9 @@ impl From<marmot_app::RelayHealthRow> for RelayHealthRowFfi {
             liveness: row.liveness.into(),
             checked_at_unix: row.checked_at_unix,
             checking: row.checking,
+            last_healthy_unix: row.last_healthy_unix,
+            unhealthy_since_unix: row.unhealthy_since_unix,
+            consecutive_failures: row.consecutive_failures,
         }
     }
 }
@@ -575,6 +680,9 @@ mod tests {
                     liveness: RelayLivenessStatus::Offline,
                     checked_at_unix: None,
                     checking: false,
+                    last_healthy_unix: None,
+                    unhealthy_since_unix: None,
+                    consecutive_failures: 0,
                 },
                 RelayHealthRow {
                     url: "wss://failing.example".into(),
@@ -584,19 +692,41 @@ mod tests {
                     liveness: RelayLivenessStatus::Connected,
                     checked_at_unix: Some(1_700_000_000),
                     checking: true,
+                    last_healthy_unix: Some(1_699_900_000),
+                    unhealthy_since_unix: Some(1_699_950_000),
+                    consecutive_failures: 3,
                 },
             ],
-            warnings: vec![AccountRelayWarning {
-                kind: RelayWarningKind::NoAllowedInboxRelay,
-                severity: RelayWarningSeverity::Critical,
-                relays: vec!["wss://refused.example".into()],
-                actions: vec![
-                    RelayRepairAction::RemoveInboxRelay,
-                    RelayRepairAction::AddInboxRelay,
-                ],
-            }],
+            warnings: vec![
+                AccountRelayWarning {
+                    kind: RelayWarningKind::NoAllowedInboxRelay,
+                    severity: RelayWarningSeverity::Critical,
+                    relays: vec!["wss://refused.example".into()],
+                    actions: vec![
+                        RelayRepairAction::RemoveInboxRelay,
+                        RelayRepairAction::AddInboxRelay,
+                    ],
+                    observed_value: None,
+                    recommended_value: None,
+                    dismissed: false,
+                    affected_relays_fingerprint: "fp-refused".into(),
+                    dismissed_until_unix: None,
+                },
+                AccountRelayWarning {
+                    kind: RelayWarningKind::InboxRelayUnreachable,
+                    severity: RelayWarningSeverity::Warning,
+                    relays: vec!["wss://failing.example".into()],
+                    actions: vec![RelayRepairAction::RemoveInboxRelay],
+                    observed_value: Some(50_000),
+                    recommended_value: Some(43_200),
+                    dismissed: true,
+                    affected_relays_fingerprint: "fp-failing".into(),
+                    dismissed_until_unix: Some(1_701_209_600),
+                },
+            ],
             highest_severity: Some(RelayWarningSeverity::Critical),
             falls_back_to_defaults: true,
+            active_highest_severity: Some(RelayWarningSeverity::Critical),
         });
         assert_eq!(
             health,
@@ -611,6 +741,9 @@ mod tests {
                         liveness: RelayStatusFfi::Offline,
                         checked_at_unix: None,
                         checking: false,
+                        last_healthy_unix: None,
+                        unhealthy_since_unix: None,
+                        consecutive_failures: 0,
                     },
                     RelayHealthRowFfi {
                         url: "wss://failing.example".into(),
@@ -620,21 +753,92 @@ mod tests {
                         liveness: RelayStatusFfi::Connected,
                         checked_at_unix: Some(1_700_000_000),
                         checking: true,
+                        last_healthy_unix: Some(1_699_900_000),
+                        unhealthy_since_unix: Some(1_699_950_000),
+                        consecutive_failures: 3,
                     },
                 ],
-                warnings: vec![AccountRelayWarningFfi {
-                    kind: RelayWarningKindFfi::NoAllowedInboxRelay,
-                    severity: RelayWarningSeverityFfi::Critical,
-                    relays: vec!["wss://refused.example".into()],
-                    actions: vec![
-                        RelayRepairActionFfi::RemoveInboxRelay,
-                        RelayRepairActionFfi::AddInboxRelay,
-                    ],
-                }],
+                warnings: vec![
+                    AccountRelayWarningFfi {
+                        kind: RelayWarningKindFfi::NoAllowedInboxRelay,
+                        severity: RelayWarningSeverityFfi::Critical,
+                        relays: vec!["wss://refused.example".into()],
+                        actions: vec![
+                            RelayRepairActionFfi::RemoveInboxRelay,
+                            RelayRepairActionFfi::AddInboxRelay,
+                        ],
+                        observed_value: None,
+                        recommended_value: None,
+                        dismissed: false,
+                        affected_relays_fingerprint: "fp-refused".into(),
+                        dismissed_until_unix: None,
+                    },
+                    AccountRelayWarningFfi {
+                        kind: RelayWarningKindFfi::InboxRelayUnreachable,
+                        severity: RelayWarningSeverityFfi::Warning,
+                        relays: vec!["wss://failing.example".into()],
+                        actions: vec![RelayRepairActionFfi::RemoveInboxRelay],
+                        observed_value: Some(50_000),
+                        recommended_value: Some(43_200),
+                        dismissed: true,
+                        affected_relays_fingerprint: "fp-failing".into(),
+                        dismissed_until_unix: Some(1_701_209_600),
+                    },
+                ],
                 highest_severity: Some(RelayWarningSeverityFfi::Critical),
                 falls_back_to_defaults: true,
+                active_highest_severity: Some(RelayWarningSeverityFfi::Critical),
             }
         );
+        // Round-trip every RelayWarningKindFfi variant into core RelayWarningKind.
+        for (ffi, core) in [
+            (
+                RelayWarningKindFfi::InboxListEmpty,
+                RelayWarningKind::InboxListEmpty,
+            ),
+            (
+                RelayWarningKindFfi::NoAllowedInboxRelay,
+                RelayWarningKind::NoAllowedInboxRelay,
+            ),
+            (
+                RelayWarningKindFfi::InboxRelaysNotAllowed,
+                RelayWarningKind::InboxRelaysNotAllowed,
+            ),
+            (
+                RelayWarningKindFfi::SingleInboxRelay,
+                RelayWarningKind::SingleInboxRelay,
+            ),
+            (
+                RelayWarningKindFfi::InboxRelayFailing,
+                RelayWarningKind::InboxRelayFailing,
+            ),
+            (
+                RelayWarningKindFfi::TooManyInboxRelays,
+                RelayWarningKind::TooManyInboxRelays,
+            ),
+            (
+                RelayWarningKindFfi::TooManyRelays,
+                RelayWarningKind::TooManyRelays,
+            ),
+            (
+                RelayWarningKindFfi::InboxRelayUnreachable,
+                RelayWarningKind::InboxRelayUnreachable,
+            ),
+            (
+                RelayWarningKindFfi::AllInboxRelaysUnreachable,
+                RelayWarningKind::AllInboxRelaysUnreachable,
+            ),
+            (
+                RelayWarningKindFfi::Nip65RelayUnreachable,
+                RelayWarningKind::Nip65RelayUnreachable,
+            ),
+            (
+                RelayWarningKindFfi::Nip65RelaysNotAllowed,
+                RelayWarningKind::Nip65RelaysNotAllowed,
+            ),
+        ] {
+            assert_eq!(RelayWarningKind::from(ffi), core);
+        }
         let rendered = format!("{health:?} {:?} {:?}", health.rows, health.warnings);
         for url in ["refused.example", "failing.example"] {
             assert!(!rendered.contains(url), "{rendered}");

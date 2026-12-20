@@ -1115,96 +1115,130 @@ Direct-chat creation remains atomic. A peer that cannot resolve produces an erro
 
 ## Account relay health
 
-`account_relay_health(account_ref)` says what MDK already holds about invitations sent through the account's published
-inbox list: the account's cached inbox (kind 10050) and NIP-65 lists, the relay policy that
-`classify_relay_endpoints` exposes, and what this process's inbox checks found (below). It never dials, waits on a
-relay or stores anything. A sender on another install
-sends an invitation (Welcome) to the relays of the published inbox list; an MDK sender finds no route when that list is
-empty or the policy allows none of it, and never falls back to defaults. This device's inbox route is the entries of the
-list the policy allows, or the configured defaults when it allows none. A sender on this same install (another local
-account, or this account linking a new device) resolves the route through the same fallback to the defaults and may
-still get through. The answer describes the route MDK builds from the held lists: a running device takes a changed route
-at its next routing refresh, so a warning that clears says the lists are fixed, not yet that this device listens on
-them. Without a check it says nothing about whether an allowed relay is up or serves invitations; `liveness` is only
-the connection state.
+`account_relay_health(account_ref)` reports what MDK already holds about the account's published inbox (kind 10050) and
+NIP-65 (kind 10002) relay lists: the cached lists, the relay policy that `classify_relay_endpoints` exposes, persisted
+reachability observations and warning dismissals from `app-cache.sqlite3`, and any in-flight check state. It never
+dials or waits on a relay. A sender on another install sends an invitation (Welcome) to the relays of the published
+inbox list; an MDK sender finds no route when that list is empty or the policy allows none of it, and never falls back
+to defaults. This device's inbox route is the entries of the list the policy allows, or the configured defaults when it
+allows none. A sender on this same install (another local account, or this account linking a new device) resolves the
+route through the same fallback to the defaults and may still get through. The answer describes the route MDK builds
+from the held lists: a running device takes a changed route at its next routing refresh, so a warning that clears says
+the lists are fixed, not yet that this device listens on them. Without a check it says nothing about whether an allowed
+relay is up or serves invitations; `liveness` is only the connection state.
 
 `AccountRelayHealthFfi` holds:
 
 - `inbox_list`: `Published` when MDK holds an inbox list, possibly an empty one, or `Unknown` when it holds none.
   `Unknown` covers both "not loaded yet" (a fresh start, an empty cache) and "never published": MDK keeps no record that
-  a read found none, so it cannot tell them apart, and raises no warning for it.
+  a read found none, so it cannot tell them apart, and raises no inbox-list warning for it.
 - `rows`: one `RelayHealthRowFfi` per relay the inbox and NIP-65 lists name, ordered by `url`. `url` is the canonical
   URL that `account_relay_liveness` rows use; an entry that does not parse appears as published. `roles` lists `Inbox`,
   `Write` (NIP-65 write or unmarked) and `Read` (NIP-65 read or unmarked), in that order. `state` is `NotAllowed` (the
   policy refuses it; this device never dials it), `Unchecked` (allowed, and no check established anything), or one of
   the check states below. `fault` says why for `NotAllowed` (`Retired`, `Invalid` or `Unsafe`: plaintext, a private
   address, localhost or onion), `Failing` and `Suspected`, and is `None` otherwise. `liveness` is the row's
-  `account_relay_liveness` status. `checked_at_unix` is when the check that decided `state` asked the relay, and
-  `checking` says a check of it is running.
-- `warnings`, ordered from the most severe, and `highest_severity`, the first one's (`None` without warnings).
+  `account_relay_liveness` status. `checked_at_unix` is when the check that decided `state` asked the relay, `checking`
+  says a check of it is running, `last_healthy_unix` is when it last answered cleanly (`Healthy`),
+  `unhealthy_since_unix` is when its current continuous non-healthy streak started, and `consecutive_failures` is the
+  number of consecutive failed checks in that streak (persisted across restarts).
+- `warnings`, ordered from the most severe; `highest_severity`, the highest severity across all warnings (`None` without
+  warnings); and `active_highest_severity`, the highest severity among non-dismissed warnings (`None` when no active
+  warnings remain).
 - `falls_back_to_defaults`: no inbox relay MDK holds is allowed, so the inbox route MDK builds is the configured
   defaults. It is also true while `inbox_list` is `Unknown`, when the real list may name those same relays, so on its
   own it says nothing about invitations; the warnings do.
 
-Each warning has a `kind`, a `severity`, the `relays` it is about (row URLs) and the `actions` that would fix it. Every
-kind needs `inbox_list == Published`; "allowed" means the policy allows it, counting each canonical URL once:
+Each warning has a `kind`, a `severity`, the `relays` it is about (row URLs), the `actions` that would fix it, optional
+`observed_value` and `recommended_value` metrics in matching units (so hosts render MDK's exact thresholds without
+hardcoding them), `dismissed` (whether a non-expired dismissal matches the warning), `affected_relays_fingerprint`
+(opaque token identifying the warning's affected relay set, passed back to `dismiss_relay_warning`), and
+`dismissed_until_unix` (Unix timestamp when an active snooze expires, `None` when not dismissed). Inbox-list kinds need
+`inbox_list == Published`; NIP-65 and total-count kinds apply whenever matching rows exist; "allowed" means the policy
+allows it, counting each canonical URL once:
 
-| Kind | Severity | Condition | `relays` | `actions` |
-| --- | --- | --- | --- | --- |
-| `InboxListEmpty` | `Critical` | The published inbox list names no relay: an invitation sent through it has nowhere to go | none | `AddInboxRelay` |
-| `NoAllowedInboxRelay` | `Critical` | It names relays and each is not allowed or `Failing`: this device never listens on a refused one, and each failing one refused to serve this account's inbox when checked | every entry | `RemoveInboxRelay`, `AddInboxRelay` |
-| `InboxRelaysNotAllowed` | `Warning` | Some entries are not allowed, beside at least one allowed entry that is not `Failing`: an invitation sent only to those does not reach this device | the entries not allowed | `RemoveInboxRelay` |
-| `InboxRelayFailing` | `Warning` | Some entries are `Failing`, beside at least one allowed entry that is not: each refused to serve this account's inbox when checked (see its `checked_at_unix`) | the failing entries | `RemoveInboxRelay` |
-| `SingleInboxRelay` | `Notice` | Exactly one entry is allowed and not `Failing`: an invitation sent through the list reaches this device at most there | that relay | `AddInboxRelay` |
+| Kind | Severity | Condition | `relays` | `actions` | Metrics (`observed` / `recommended`) |
+| --- | --- | --- | --- | --- | --- |
+| `InboxListEmpty` | `Critical` | The published inbox list names no relay: an invitation sent through it has nowhere to go | none | `AddInboxRelay` | none |
+| `NoAllowedInboxRelay` | `Critical` | It names relays and each is not allowed or `Failing`: this device never listens on a refused one, and each failing one refused to serve this account's inbox when checked | every entry | `RemoveInboxRelay`, `AddInboxRelay` | none |
+| `AllInboxRelaysUnreachable` | `Critical` | Every allowed, non-failing inbox relay has been persistently unreachable or timing out for at least 12 hours across at least 2 corroborated failed checks (including mixed lists with refused or failing entries; suppresses lower-severity inbox warnings) | the unreachable entries | `RemoveInboxRelay`, `AddInboxRelay` | shortest unhealthy seconds / `43200` |
+| `InboxRelaysNotAllowed` | `Warning` | Some inbox entries are not allowed, beside at least one usable inbox relay | the entries not allowed | `RemoveInboxRelay` | none |
+| `InboxRelayFailing` | `Warning` | Some inbox entries are `Failing`, beside at least one usable inbox relay: each refused to serve this account's inbox when checked | the failing entries | `RemoveInboxRelay` | none |
+| `InboxRelayUnreachable` | `Warning` | Some inbox entries have been persistently unreachable or timing out for at least 12 hours across at least 2 corroborated failed checks, beside at least one other usable inbox relay | the unreachable entries | `RemoveInboxRelay` | max unhealthy seconds / `43200` |
+| `SingleInboxRelay` | `Notice` | Exactly one inbox entry is usable (allowed, not `Failing`, and not persistently unreachable): an invitation sent through the list reaches this device at most there | that relay | `AddInboxRelay` | `1` / `2` |
+| `TooManyInboxRelays` | `Notice` (> 4) / `Warning` (> 10) | The published inbox list names more allowed relays than recommended (MDK truncates inbox checks and fanout at 16) | allowed inbox entries | `TrimInboxRelays` | allowed inbox count / `4` |
+| `TooManyRelays` | `Notice` (> 8) / `Warning` (> 16) | Combined inbox and NIP-65 lists name more distinct relays than recommended | every row | `TrimRelays` | total count / `8` |
+| `Nip65RelayUnreachable` | `Warning` | One or more NIP-65-only relays (not also in the inbox list) have been persistently unreachable or timing out for at least 12 hours across at least 2 corroborated failed checks | the unreachable NIP-65 entries | `RemoveNip65Relay` | max unhealthy seconds / `43200` |
+| `Nip65RelaysNotAllowed` | `Warning` | The NIP-65 list names relays refused by policy | the refused NIP-65 entries | `RemoveNip65Relay` | none |
 
-`Unchecked` and `Suspected` entries count as usable: only a refusal a check established takes an entry out, so neither
-ever raises a `Critical`. A list with one usable entry and some refused or failing ones raises the matching `Warning`
-and `SingleInboxRelay`. The two
-`Critical` kinds are about senders that use the published list; a sender on this same install (another local account, or
-this account linking a new device) resolves the route through the same fallback to the defaults and may still get
-through. Severity is for presentation: for example a blocking banner for `Critical`, a dismissible one for `Warning` and
-a settings badge for `Notice`. Actions name what the user would change; MDK never edits, removes or republishes a list
-on its own. For `NoAllowedInboxRelay`, make `RemoveInboxRelay` and `AddInboxRelay` one `set_account_inbox_relays` call:
-removing every entry first would save an empty inbox list, which that call rejects. NIP-65 write relays get rows but no
-warning: when none is allowed, this device publishes its KeyPackages to its defaults, and an MDK sender that allows none
-reads them from its own defaults, so what MDK holds cannot say that invitations will not arrive.
+`Unchecked` and transiently `Suspected` entries (< 12 hours or < 2 failed checks) count as usable: only a refusal a
+check established takes an entry out for `NoAllowedInboxRelay`, and persistent unreachability (>= 12 hours and >= 2
+corroborated failed checks) takes an entry out of the usable set (so 1 healthy + 1 persistently unreachable inbox relay
+also emits `SingleInboxRelay`, and all remaining allowed inbox relays persistently unreachable emits
+`AllInboxRelaysUnreachable`). The `Critical` inbox kinds are about senders that use the published list; a sender on this
+same install (another local account, or this account linking a new device) resolves the route through the same fallback
+to the defaults and may still get through. Severity is for presentation: for example a non-dismissible banner for
+`Critical`, a dismissible one for `Warning` and a settings badge for `Notice`. Actions name what the user would change;
+MDK never edits, removes or republishes a list on its own. For `NoAllowedInboxRelay` and `AllInboxRelaysUnreachable`,
+make `RemoveInboxRelay` and `AddInboxRelay` one `set_account_inbox_relays` call: removing every entry first would save
+an empty inbox list, which that call rejects.
+
+### Warning dismissals
+
+`dismiss_relay_warning(account_ref, kind, affected_relays_fingerprint)` snoozes the matching non-`Critical` warning of
+`kind` for 14 days in the account's encrypted `app-cache.sqlite3`, keyed by `(warning_kind,
+affected_relays_fingerprint)` and the warning's severity, and returns the updated `AccountRelayHealthFfi`. Attempting to
+dismiss a `Critical` warning (`InboxListEmpty`, `NoAllowedInboxRelay`, `AllInboxRelaysUnreachable`) fails with
+`MarmotKitError.RelayWarningNotDismissible`. If `affected_relays_fingerprint` does not match the currently active
+warning of `kind`, the call is a no-op and returns the current health. A matching dismissal sets `dismissed = true`,
+populates `dismissed_until_unix`, and lowers `active_highest_severity` while leaving `highest_severity` unchanged.
+Dismissals auto-clear when the snooze window expires, when severity escalates (for example `Notice` to `Warning`), or
+when the warning's affected relay set changes. `clear_dismissed_relay_warnings(account_ref)` clears all stored
+dismissals for the account and returns the updated `AccountRelayHealthFfi`. Both calls survive caller cancellation
+(`survives_cancellation`, mdk#3670) and emit `RelayHealthChanged` when the announced health changes.
 
 ### Inbox checks
 
-An inbox check asks each allowed inbox relay (the first 16 by URL) once for this account's gift wraps (kind 1059
-addressed to it), on a connection of its own, never the live pool's, answered with the signer the account worker holds,
-and keeps no event. It proves whether the relay served that read when asked, not what any sender will experience. The
-account worker runs it beside its loop. `check_account_relays(account_ref)` asks it for a check and returns
-`account_relay_health` as it reads afterwards; that return value is the answer, and `RelayHealthChanged` follows a
-changed answer from the worker. Without a running account worker the call fails as the account not being active and
-dials nothing. Each relay gets at most 15 seconds; a relay the policy refuses is never dialed. One check runs per account
-at a time: a call while one runs is refused at once with `MarmotKitError.RelayCheckRunning` (nothing was checked; ask
-again once no row says `checking`). The worker also checks once each time it starts or reconnects, only when the
-account's own key signs: a remote or host signer (NIP-46, Amber) is asked to sign a relay's authentication challenge only
-when the host calls `check_account_relays`, so call it from a user action for such an account. Results belong to the
-worker's client and go with it: they last while the account runs, nothing is stored, and a reconnected, restarted or
-re-imported account starts `Unchecked`.
+A relay check probes each allowed inbox relay (the first 16 by URL) with one bounded authenticated read of this
+account's gift wraps (kind 1059 addressed to it) and each allowed NIP-65-only relay (the first 16 by URL) with one
+bounded unauthenticated read of kind 10002, each on an isolated connection of its own, never the live pool's, keeping
+no event. The account worker runs it beside its loop. `check_account_relays(account_ref)` asks it for a check and
+returns `account_relay_health` as it reads afterwards; that return value is the answer, and `RelayHealthChanged` follows
+a changed answer from the worker. Without a running account worker the call fails as the account not being active and
+dials nothing. Each relay gets at most 15 seconds; a relay the policy refuses is never dialed. One check runs per
+account at a time: a call while one runs is refused at once with `MarmotKitError.RelayCheckRunning` (nothing was
+checked; ask again once no row says `checking`). The worker also runs a check on startup (and reconnect) when the
+account's own key signs, plus a bounded periodic check every 6 hours (with deterministic 0–30 minute jitter) while
+running. For remote or host signers (NIP-46, Amber), startup skips unprompted checks, and periodic checks run
+unauthenticated reachability-only probes that never prompt the signer (clearing prior unreachability back to
+`Unchecked` when a relay answers, without claiming `Healthy` or `Failing`); call `check_account_relays` from a user
+action for an authenticated check. NIP-65 reachability probes never prompt a signer. Observations persist per
+`(canonical_relay_url, probe_kind)` in the account's `app-cache.sqlite3` so reachability state and >= 12-hour
+unreachability hysteresis survive restarts.
 
 | State | When |
 | --- | --- |
-| `Healthy` | The relay ended the read with EOSE, retried after authenticating when it asked for that. An EOSE carrying NIP-67 `auth` (the relay may withhold events until authentication) still counts: the check proves the relay answered, not that it held nothing back |
-| `Failing` | The account's own key signs and the relay gave an explicit policy answer about this account: it required authentication and then refused the AUTH as `restricted:`, `blocked:` or `payment-required:` (`AuthenticationRequired`), or it closed the read as `payment-required:` (`PaymentRequired`), `restricted:` or `blocked:` (`Restricted`). A refusal like that does not change by asking again |
-| `Suspected` | The same refusals under a remote or host signer, which may not have answered the challenge; an authentication that ended any other way (accepted and still refused, refused for an unexplained or `error:` reason, no reply, a dropped notification, or a signer still signing at the deadline); no connection (`Unreachable`) or no answer in 15 seconds (`TimedOut`) while another relay of the same check answered; or a close that names no refusal (`Unexplained`). Render it as "could not verify" |
+| `Healthy` | The relay ended the read with EOSE (retried after authenticating when an inbox relay asked for that) without withholding events behind authentication. An EOSE carrying NIP-67 `auth` projects as `Suspected` (`AuthenticationRequired`). Resets `unhealthy_since_unix` and `consecutive_failures` and updates `last_healthy_unix` |
+| `Failing` | An inbox relay checked under the account's own key gave an explicit policy refusal about this account: it required authentication and refused the AUTH as `restricted:`, `blocked:` or `payment-required:` (`AuthenticationRequired`), or it closed the read as `payment-required:` (`PaymentRequired`), `restricted:` or `blocked:` (`Restricted`). A refusal like that does not change by asking again |
+| `Suspected` | The same refusals under a remote or host signer or on an unauthenticated NIP-65 probe; an authentication that ended any other way (accepted and still refused, refused for an unexplained or `error:` reason, no reply, a dropped notification, or a signer still signing at the deadline); no connection (`Unreachable`) or no answer in 15 seconds (`TimedOut`) while another relay in the run or an independent corroboration probe answered; or a close that names no refusal (`Unexplained`). Render it as "could not verify" |
 
-A check in which no relay answered establishes nothing and changes no row: the device may be offline. A relay that
-answers `rate-limited:`, to the read or to its authentication, keeps its previous state, and a failed connection never
-makes a relay `Failing`. The worker's own check runs once per start; when the device is offline then, it establishes
-nothing until the next start or a check command. A later check replaces a relay's state with what it establishes.
+When every target relay in a run is `Unreachable` or `TimedOut`, MDK checks for an independent online signal — first a
+live `Connected` non-target relay, otherwise a bounded unauthenticated probe against up to 4 policy-allowed deployment
+default relays (reference-only; never added to `rows` or warnings) — before counting the failures. If no relay answers,
+the device may be offline and the check establishes nothing and changes no row, failure streak, or
+`unhealthy_since_unix`. A relay that answers `rate-limited:` (or answers an unauthenticated reachability-only inbox
+probe) clears any prior unreachability streak back to `Unchecked` without falsely claiming `Healthy`, and a failed
+connection never makes a relay `Failing`.
 
 `RelayHealthChanged { account_id_hex, account_label }` says to read the query again. It fires when the answer, apart
-from each row's `liveness`, `checked_at_unix` and `checking`, differs from the one last announced, which a change to the
-account's held relay lists or a state an inbox check established causes, and once each time the account's worker
-starts. It follows the relay lists and check results, not connects and disconnects: connection changes come from
-`subscribe_relay_liveness`. A check that confirms every state, or one starting, fires nothing; the check commands
-return their answer. Only a running account worker sends it: a list that changes while none runs
-(an external-signer account whose signer is not registered, say) announces nothing, so read the query when the account
-starts and when the relay screen opens. It carries no relays, and a missed, late or repeated event is harmless because
-the query is the source of truth.
+from each row's `liveness`, `checked_at_unix`, `checking`, `last_healthy_unix`, `unhealthy_since_unix`,
+`consecutive_failures`, elapsed unreachable durations, and `dismissed_until_unix`, differs from the one last announced —
+which a change to the account's held relay lists, a state/warning transition, or a warning dismissal change causes, and
+once each time the account's worker starts. It follows meaningful health transitions, not connects and disconnects:
+connection changes come from `subscribe_relay_liveness`. A check that confirms every state and warning, or one starting,
+fires nothing; the check and dismissal commands return their answer. Only a running account worker sends check- or
+list-driven events, so also read the query when the account starts and when the relay screen opens. It carries no
+relays, and a missed, late or repeated event is harmless because the query is the source of truth.
 
 Later versions add kinds, faults, actions and states. Keep a default branch in every `match`/`when`/`switch` over
 `RelayWarningKindFfi`, `RelayHealthFaultFfi`, `RelayRepairActionFfi`, `RelayRoleFfi` and `RelayHealthStateFfi`. Rows

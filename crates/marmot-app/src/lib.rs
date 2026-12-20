@@ -474,8 +474,9 @@ pub use notifications::{
 };
 pub use profile_pseudonyms::{default_profile_pseudonym, random_profile_pseudonym};
 pub use relay_health::{
-    AccountRelayHealth, AccountRelayWarning, RelayHealthFault, RelayHealthRow, RelayHealthState,
-    RelayListPresence, RelayRepairAction, RelayRole, RelayWarningKind, RelayWarningSeverity,
+    AccountRelayHealth, AccountRelayWarning, DEFAULT_RELAY_WARNING_SNOOZE_SECS, RelayHealthFault,
+    RelayHealthRow, RelayHealthState, RelayListPresence, RelayRepairAction, RelayRole,
+    RelayWarningKind, RelayWarningSeverity,
 };
 pub use storage_sqlite::{
     BackupHistorySource, ChatConversationKind, ChatListAttachmentKind, ChatListAvatar,

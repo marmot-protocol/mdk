@@ -87,6 +87,7 @@ FROZEN_DIRECTORY_SCHEMAS = {
     "v4.sql": "6d6ec7f1f97d87a3232d27731c8e61bbc523ee33f5dbb3bf0193a8799e0b83ba",
     "v5.sql": "e663e654fedc716afefad817af06468d5a97c060fcd86f2ffc69ea38ef3dd706",
     "v6.sql": "7e8b4e231dc996aab8472af068816838d9214123387e4befe4b830a42a26289a",
+    "v7.sql": "2bb84b3d59ac1f195e34258dc1dfad675432edd04b411bc2291a8c567e99de42",
 }
 
 NIP59_WRAP = re.compile(
