@@ -5629,11 +5629,29 @@ fn reinitialized_projection_monotonicity_atomic_retirement_and_push_exclusion() 
     );
 }
 
-#[test]
-fn visible_app_messages_and_insert_order_follow_reinit_lineage_while_raw_stays_per_group() {
+fn stitch_projected_groups(
+    store: &SqliteAccountStorage,
+    g1: cgka_traits::GroupId,
+    g2: cgka_traits::GroupId,
+) {
     use cgka_traits::GroupStorage;
     use cgka_traits::group::GroupReInitLineageEdge;
 
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: g1,
+            successor_group_id: g2,
+            old_group_epoch: EpochId(1),
+            new_ciphersuite: 0x0021,
+            authenticated_at: cgka_traits::Timestamp(150),
+        })
+        .unwrap();
+    store
+        .stitch_all_pending_reinit_continuity(200, "", &|_, _| false)
+        .unwrap();
+}
+#[test]
+fn visible_app_messages_and_insert_order_follow_reinit_lineage_while_raw_stays_per_group() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     let g1 = crate::base::test_support::gid(0x41);
@@ -5650,18 +5668,7 @@ fn visible_app_messages_and_insert_order_follow_reinit_lineage_while_raw_stays_p
     app.record_app_event_with_retention(&ev1, None).unwrap();
     app.record_app_event_with_retention(&ev2, None).unwrap();
 
-    store
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: g1.clone(),
-            successor_group_id: g2.clone(),
-            old_group_epoch: EpochId(1),
-            new_ciphersuite: 0x0021,
-            authenticated_at: cgka_traits::Timestamp(150),
-        })
-        .unwrap();
-    store
-        .stitch_all_pending_reinit_continuity(200, "", &|_, _| false)
-        .unwrap();
+    stitch_projected_groups(&store, g1, g2);
 
     let visible_head = app
         .visible_app_messages(messages_in(g2_hex.clone()))
@@ -5700,9 +5707,6 @@ fn visible_app_messages_and_insert_order_follow_reinit_lineage_while_raw_stays_p
 
 #[test]
 fn reinit_hidden_continuity_import_stub_excluded_from_account_list_and_preserved_on_save() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     let g1 = crate::base::test_support::gid(0x51);
@@ -5715,18 +5719,7 @@ fn reinit_hidden_continuity_import_stub_excluded_from_account_list_and_preserved
     stub.components = Vec::new();
     let live = group(&g2_hex, "");
     save_groups(&app, 16_384, vec![stub, live.clone()]);
-    store
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: g1,
-            successor_group_id: g2,
-            old_group_epoch: EpochId(1),
-            new_ciphersuite: 0x0021,
-            authenticated_at: cgka_traits::Timestamp(150),
-        })
-        .unwrap();
-    store
-        .stitch_all_pending_reinit_continuity(200, "", &|_, _| false)
-        .unwrap();
+    stitch_projected_groups(&store, g1, g2);
 
     // Keyed lookup sees G1 while full-account projection hides superseded stub.
     assert!(app.account_groups(Some(&g1_hex)).unwrap().len() == 1);
