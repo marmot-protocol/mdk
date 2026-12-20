@@ -62,8 +62,11 @@ fn device_group_app_on(
 }
 
 fn device_group_config(deployment: MarmotDeployment) -> MarmotAppConfig {
+    device_group_defaults().with_deployment(deployment)
+}
+
+fn device_group_defaults() -> MarmotAppConfig {
     MarmotAppConfig::default()
-        .with_deployment(deployment)
         .with_dev_settlement_quiescence_ms(0)
         .with_dev_scheduled_convergence_delay_ms(0)
         .with_device_groups(true)
@@ -79,8 +82,6 @@ fn device_group_app_with(
         .with_test_relay_client(relay)
 }
 
-/// Alice's phone and laptop, each with a published KeyPackage, and the link
-/// confirming the laptop's under `device_group_id`.
 /// Link a fresh device of `client`'s account into `group` at `slot` with
 /// `entry`, standing in for another device's link. The Add binds the new
 /// leaf's key to its entry, as every roster Commit that adds a leaf must
@@ -148,6 +149,169 @@ pub(super) struct Devices {
     pub(super) link: ConfirmedDeviceLink,
 }
 
+impl Devices {
+    fn into_clients(
+        self,
+    ) -> (
+        [tempfile::TempDir; 2],
+        Arc<ScriptedPushRelayClient>,
+        AppClient,
+        AppClient,
+    ) {
+        (self._dirs, self.relay, self.phone, self.laptop)
+    }
+
+    fn exchange(
+        &mut self,
+        group: &GroupId,
+        cursors: &mut (usize, usize),
+    ) -> impl std::future::Future<Output = ()> {
+        boxed(|| {
+            devices::exchange(
+                &mut self.phone,
+                &mut self.laptop,
+                &self.relay,
+                group,
+                cursors,
+            )
+        })
+    }
+}
+
+fn create_chat(
+    client: &mut AppClient,
+    name: &str,
+    members: &[&str],
+) -> impl std::future::Future<Output = GroupId> {
+    boxed(move || async move {
+        client
+            .create_group(name, members)
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members")
+    })
+}
+
+fn found_device_group(
+    phone: &mut AppClient,
+    laptop: &mut AppClient,
+    link: ConfirmedDeviceLink,
+) -> impl std::future::Future<Output = GroupId> {
+    boxed(move || async move {
+        laptop
+            .dev_record_confirmed_device_link(link.clone())
+            .unwrap();
+        boxed(|| phone.dev_create_device_group(link)).await.unwrap()
+    })
+}
+
+fn published_count(relay: &ScriptedPushRelayClient) -> usize {
+    relay.published_events.lock().unwrap().len()
+}
+
+fn relay_cursors(relay: &ScriptedPushRelayClient) -> (usize, usize) {
+    let end = published_count(relay);
+    (end, end)
+}
+
+fn group_messages_since(relay: &ScriptedPushRelayClient, since: usize) -> usize {
+    relay.published_events.lock().unwrap()[since..]
+        .iter()
+        .filter(|event| event.kind == transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE)
+        .count()
+}
+
+fn alice_storage(app: &MarmotApp) -> storage_sqlite::SqliteAppStorage {
+    app.account_storage("alice").unwrap().app_storage()
+}
+
+fn account_id_hex(app: &MarmotApp) -> String {
+    app.account_home().account("alice").unwrap().account_id_hex
+}
+
+fn drive_pairing_now(client: &mut AppClient) -> impl std::future::Future<Output = ()> {
+    boxed(|| client.drive_device_pairing_at(crate::unix_now_seconds()))
+}
+
+fn status_of(reader: &AppClient, group: &GroupId, device: &AppClient) -> DeviceStatusV1 {
+    roster(reader, group).devices[&slot_of(device)].status
+}
+
+fn group_delivery(
+    account_id_hex: &str,
+    event: &NostrTransportEvent,
+) -> cgka_traits::TransportDelivery {
+    cgka_traits::TransportDelivery {
+        account_id: MemberId::new(hex::decode(account_id_hex).unwrap()),
+        group_id_hint: None,
+        message: event.to_transport_message().unwrap(),
+        received_at: cgka_traits::Timestamp(unix_now_seconds()),
+        source: cgka_traits::TransportDeliverySource {
+            transport: cgka_traits::transport::TransportSource("nostr".into()),
+            plane: cgka_traits::TransportDeliveryPlane::Group,
+            endpoint: None,
+            subscription_id: None,
+            wire: None,
+        },
+    }
+}
+
+fn exchange_tag_updates(
+    phone: &mut AppClient,
+    laptop: &mut AppClient,
+    relay: &ScriptedPushRelayClient,
+) -> impl std::future::Future<Output = ()> {
+    boxed(move || async move {
+        let (mut phone_cursor, mut laptop_cursor) = relay_cursors(relay);
+        boxed(|| laptop.run_due_maintenance()).await.unwrap();
+        deliver_and_sync(phone, relay, &mut phone_cursor).await;
+        boxed(|| phone.run_due_maintenance()).await.unwrap();
+        deliver_and_sync(laptop, relay, &mut laptop_cursor).await;
+    })
+}
+
+fn start_observed_runtime(
+    app: &MarmotApp,
+) -> impl std::future::Future<
+    Output = (
+        MarmotAppRuntime,
+        tokio::sync::broadcast::Receiver<MarmotAppEvent>,
+    ),
+> {
+    boxed(move || async move {
+        let runtime = MarmotAppRuntime::new(app.clone());
+        let events = runtime.subscribe();
+        runtime.reconcile_accounts().await.unwrap();
+        (runtime, events)
+    })
+}
+
+fn separate_alice_homes() -> ([tempfile::TempDir; 2], String) {
+    let dirs = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+    let home = AccountHome::open(dirs[0].path());
+    let alice_id = home.create_account("alice").unwrap().account_id_hex;
+    let secret = home
+        .load_signing_keys("alice")
+        .unwrap()
+        .secret_key()
+        .to_secret_hex();
+    AccountHome::open(dirs[1].path())
+        .import_account("alice", &secret)
+        .unwrap();
+    (dirs, alice_id)
+}
+
+fn has_message(storage: &storage_sqlite::SqliteAppStorage, chat: &str, id: &str) -> bool {
+    storage.timeline_message(chat, id).unwrap().is_some()
+}
+
+fn devices_storage(client: &AppClient) -> storage_sqlite::SqliteAppStorage {
+    alice_storage(&client.app)
+}
+
+/// Alice's phone and laptop, each with a published KeyPackage, and the link
+/// confirming the laptop's under `device_group_id`.
 pub(super) fn phone_and_laptop() -> impl std::future::Future<Output = Devices> {
     boxed(|| phone_and_laptop_on(loopback_media_deployment()))
 }
@@ -253,9 +417,7 @@ fn phone_and_laptop_with(
 }
 
 fn trust(app: &MarmotApp, group: &GroupId) -> Option<DeviceGroupTrust> {
-    app.account_storage("alice")
-        .unwrap()
-        .app_storage()
+    alice_storage(app)
         .device_group(&hex::encode(group.as_slice()))
         .unwrap()
         .map(|record| record.trust)
@@ -395,8 +557,7 @@ async fn a_confirmed_link_creates_a_hidden_device_group_both_devices_trust() {
     let group = phone.dev_create_device_group(link.clone()).await.unwrap();
     assert_eq!(group, link.device_group_id);
     let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut cursor).await;
 
     assert_eq!(trust(&phone_app, &group), Some(DeviceGroupTrust::Created));
     assert_eq!(trust(&laptop_app, &group), Some(DeviceGroupTrust::Linked));
@@ -420,34 +581,15 @@ async fn a_confirmed_link_creates_a_hidden_device_group_both_devices_trust() {
         .into_iter()
         .find(|(_, entry)| entry.linked_by.is_some())
         .expect("the laptop's entry");
-    let update = encode_device_roster_update_v1(
-        &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
-            laptop_slot.0,
-            DeviceEntryV1 {
-                label: "Renamed".into(),
-                ..laptop_slot.1
-            },
-        )])
-        .unwrap(),
-    )
-    .unwrap();
-    let effects = phone
-        .runtime
-        .send(SendIntent::UpdateAppComponents {
-            group_id: group.clone(),
-            updates: vec![cgka_traits::app_components::AppComponentData {
-                component_id: DEVICE_ROSTER_COMPONENT_ID,
-                data: update,
-            }],
-        })
-        .await
-        .unwrap();
-    phone
-        .observe_drained_session_events(&effects)
-        .await
-        .unwrap();
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    let operations = vec![DeviceRosterOperationV1::SetDevice(
+        laptop_slot.0,
+        DeviceEntryV1 {
+            label: "Renamed".into(),
+            ..laptop_slot.1
+        },
+    )];
+    boxed(|| crate::tests::sign_ins::commit_roster(&mut phone, &group, operations)).await;
+    deliver_and_sync(&mut laptop, &relay, &mut cursor).await;
     for (app, client) in [(&phone_app, &phone), (&laptop_app, &laptop)] {
         assert_eq!(roster(client, &group).leaf_tag_key, leaf_tag_key);
         assert_eq!(roster_devices(client, &group), 2);
@@ -480,9 +622,7 @@ async fn a_device_group_welcome_no_link_waits_for_is_refused() {
         ..
     } = phone_and_laptop().await;
     let group = phone.dev_create_device_group(link).await.unwrap();
-    let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_all(&mut laptop, &relay).await;
 
     assert_eq!(trust(&laptop_app, &group), None);
     assert_not_held(&laptop_app, &laptop, &group);
@@ -524,8 +664,7 @@ async fn a_welcome_from_another_device_is_refused_and_the_real_one_still_joins()
     let forged = holder.dev_create_device_group(link.clone()).await.unwrap();
     assert_eq!(forged, link.device_group_id);
     let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut cursor).await;
     assert_eq!(
         trust(&laptop_app, &forged),
         Some(DeviceGroupTrust::AwaitingWelcome)
@@ -533,8 +672,7 @@ async fn a_welcome_from_another_device_is_refused_and_the_real_one_still_joins()
     assert_not_held(&laptop_app, &laptop, &forged);
 
     let group = phone.dev_create_device_group(link).await.unwrap();
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut cursor).await;
     assert_eq!(trust(&laptop_app, &group), Some(DeviceGroupTrust::Linked));
     assert_eq!(laptop.trusted_device_group().unwrap(), Some(group.clone()));
     assert_eq!(roster_devices(&laptop, &group), 2);
@@ -565,10 +703,7 @@ async fn an_expired_or_withdrawn_link_joins_no_welcome() {
         })
         .unwrap();
     assert!(
-        laptop_app
-            .account_storage("alice")
-            .unwrap()
-            .app_storage()
+        alice_storage(&laptop_app)
             .set_device_group_trust(
                 &hex::encode(expired.as_slice()),
                 DeviceGroupTrust::AwaitingWelcome,
@@ -600,9 +735,7 @@ async fn an_expired_or_withdrawn_link_joins_no_welcome() {
     );
     assert_eq!(trust(&laptop_app, &link.device_group_id), None);
     let group = phone.dev_create_device_group(link).await.unwrap();
-    let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_all(&mut laptop, &relay).await;
     assert_eq!(trust(&laptop_app, &group), None);
     assert_not_held(&laptop_app, &laptop, &group);
 }
@@ -622,10 +755,7 @@ async fn a_waiting_row_left_without_its_expectation_is_dropped() {
         ..
     } = phone_and_laptop().await;
     assert!(
-        laptop_app
-            .account_storage("alice")
-            .unwrap()
-            .app_storage()
+        alice_storage(&laptop_app)
             .insert_device_group(&storage_sqlite::DeviceGroupRecord {
                 group_id_hex: hex::encode(link.device_group_id.as_slice()),
                 trust: DeviceGroupTrust::AwaitingWelcome,
@@ -638,13 +768,8 @@ async fn a_waiting_row_left_without_its_expectation_is_dropped() {
     let mut laptop = laptop_app.client("alice").await.unwrap();
     assert_eq!(trust(&laptop_app, &link.device_group_id), None);
 
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link).await.unwrap();
-    let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    let group = found_device_group(&mut phone, &mut laptop, link).await;
+    deliver_all(&mut laptop, &relay).await;
     assert_eq!(trust(&laptop_app, &group), Some(DeviceGroupTrust::Linked));
 }
 
@@ -661,7 +786,7 @@ async fn the_founding_add_takes_only_the_confirmed_key_package() {
         link,
         ..
     } = phone_and_laptop().await;
-    let before = relay.published_events.lock().unwrap().len();
+    let before = published_count(&relay);
     let other_ref = ConfirmedDeviceLink {
         key_package_ref_hex: "00".repeat(32),
         ..link.clone()
@@ -680,7 +805,7 @@ async fn the_founding_add_takes_only_the_confirmed_key_package() {
             "{result:?}"
         );
     }
-    assert_eq!(relay.published_events.lock().unwrap().len(), before);
+    assert_eq!(published_count(&relay), before);
     assert_eq!(trust(&phone_app, &link.device_group_id), None);
 
     let group = phone.dev_create_device_group(link.clone()).await.unwrap();
@@ -753,11 +878,8 @@ async fn an_interrupted_creation_settles_on_restart() {
         mut laptop,
         link,
     } = phone_and_laptop().await;
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link).await.unwrap();
-    let storage = phone_app.account_storage("alice").unwrap().app_storage();
+    let group = found_device_group(&mut phone, &mut laptop, link).await;
+    let storage = alice_storage(&phone_app);
     let creating = |id: &GroupId| storage_sqlite::DeviceGroupRecord {
         group_id_hex: hex::encode(id.as_slice()),
         trust: DeviceGroupTrust::Creating,
@@ -791,12 +913,7 @@ async fn an_interrupted_creation_settles_on_restart() {
     assert!(!phone.take_linked_devices_changed());
 
     // The engine holds a chat under the id: the chat stays a chat.
-    let chat = phone
-        .create_group("chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut phone, "chat", &[]).await;
     assert!(storage.insert_device_group(&creating(&chat)).unwrap());
     phone.reconcile_hydrated_account_state().unwrap();
     assert_eq!(trust(&phone_app, &chat), None);
@@ -804,10 +921,8 @@ async fn an_interrupted_creation_settles_on_restart() {
 
     // The engine holds the device group as a Welcome installed it: the row
     // goes, and the group settles as one no row names.
-    let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
-    let laptop_storage = laptop_app.account_storage("alice").unwrap().app_storage();
+    deliver_all(&mut laptop, &relay).await;
+    let laptop_storage = alice_storage(&laptop_app);
     assert!(
         laptop_storage
             .delete_device_group(&group_hex, DeviceGroupTrust::Linked)
@@ -842,10 +957,7 @@ async fn an_interrupted_creation_settles_before_hydration() {
     } = phone_and_laptop().await;
     let group = phone.dev_create_device_group(link).await.unwrap();
     assert!(
-        phone_app
-            .account_storage("alice")
-            .unwrap()
-            .app_storage()
+        alice_storage(&phone_app)
             .set_device_group_trust(
                 &hex::encode(group.as_slice()),
                 DeviceGroupTrust::Created,
@@ -885,14 +997,9 @@ async fn a_join_the_app_never_saw_settles() {
         link,
         ..
     } = phone_and_laptop().await;
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link.clone()).await.unwrap();
-    let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
-    let storage = || laptop_app.account_storage("alice").unwrap().app_storage();
+    let group = found_device_group(&mut phone, &mut laptop, link.clone()).await;
+    deliver_all(&mut laptop, &relay).await;
+    let storage = || alice_storage(&laptop_app);
     let group_hex = hex::encode(group.as_slice());
 
     // The link was recorded and the join never seen.
@@ -957,13 +1064,8 @@ async fn a_link_never_names_a_chat() {
         mut laptop,
         link,
     } = phone_and_laptop().await;
-    let chat = phone
-        .create_group("chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let before = relay.published_events.lock().unwrap().len();
+    let chat = create_chat(&mut phone, "chat", &[]).await;
+    let before = published_count(&relay);
     let result = phone
         .dev_create_device_group(ConfirmedDeviceLink {
             device_group_id: chat.clone(),
@@ -977,16 +1079,11 @@ async fn a_link_never_names_a_chat() {
         ),
         "{result:?}"
     );
-    assert_eq!(relay.published_events.lock().unwrap().len(), before);
+    assert_eq!(published_count(&relay), before);
     assert_eq!(trust(&phone_app, &chat), None);
     assert!(phone.state_group_record(&chat).is_some());
 
-    let laptop_chat = laptop
-        .create_group("chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let laptop_chat = create_chat(&mut laptop, "chat", &[]).await;
     let result = laptop.dev_record_confirmed_device_link(ConfirmedDeviceLink {
         device_group_id: laptop_chat.clone(),
         ..link
@@ -1001,10 +1098,7 @@ async fn a_link_never_names_a_chat() {
     assert_eq!(trust(&laptop_app, &laptop_chat), None);
 
     assert!(
-        laptop_app
-            .account_storage("alice")
-            .unwrap()
-            .app_storage()
+        alice_storage(&laptop_app)
             .insert_device_group(&storage_sqlite::DeviceGroupRecord {
                 group_id_hex: hex::encode(laptop_chat.as_slice()),
                 trust: DeviceGroupTrust::AwaitingWelcome,
@@ -1032,11 +1126,7 @@ async fn a_chat_welcome_under_a_waiting_link_is_refused() {
         link,
         ..
     } = phone_and_laptop().await;
-    let alice_id = laptop_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
+    let alice_id = account_id_hex(&laptop_app);
     let bob_dir = tempfile::tempdir().unwrap();
     AccountHome::open(bob_dir.path())
         .create_account("bob")
@@ -1044,12 +1134,7 @@ async fn a_chat_welcome_under_a_waiting_link_is_refused() {
     let bob_app = device_group_app_at(&bob_dir, relay.clone());
     remember_test_member_inbox(&bob_app, &alice_id, "wss://relay.example");
     let mut bob = bob_app.client("bob").await.unwrap();
-    let chat = bob
-        .create_group("chat", &[&alice_id])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut bob, "chat", &[&alice_id]).await;
     let link = ConfirmedDeviceLink {
         device_group_id: chat.clone(),
         ..link
@@ -1059,8 +1144,7 @@ async fn a_chat_welcome_under_a_waiting_link_is_refused() {
         .unwrap();
 
     let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut cursor).await;
     assert_eq!(
         trust(&laptop_app, &chat),
         Some(DeviceGroupTrust::AwaitingWelcome)
@@ -1068,8 +1152,7 @@ async fn a_chat_welcome_under_a_waiting_link_is_refused() {
     assert_not_held(&laptop_app, &laptop, &chat);
 
     assert_eq!(phone.dev_create_device_group(link).await.unwrap(), chat);
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut cursor).await;
     assert_eq!(trust(&laptop_app, &chat), Some(DeviceGroupTrust::Linked));
     assert_eq!(laptop.trusted_device_group().unwrap(), Some(chat.clone()));
     assert_hidden(&laptop_app, &laptop, &chat);
@@ -1125,10 +1208,7 @@ async fn a_device_group_welcome_stays_out_of_host_redelivery() {
     relay.fail_publishes_of_kind(1059);
     let group = phone.dev_create_device_group(link).await.unwrap();
     let group_hex = hex::encode(group.as_slice());
-    let pending = phone_app
-        .account_storage("alice")
-        .unwrap()
-        .app_storage()
+    let pending = alice_storage(&phone_app)
         .list_pending_welcome_deliveries()
         .unwrap();
     let device_welcome = pending
@@ -1169,10 +1249,7 @@ async fn a_device_group_welcome_stays_out_of_host_redelivery() {
         "rejected device-group Welcome must not be published"
     );
     assert!(
-        phone_app
-            .account_storage("alice")
-            .unwrap()
-            .app_storage()
+        alice_storage(&phone_app)
             .list_pending_welcome_deliveries()
             .unwrap()
             .iter()
@@ -1196,12 +1273,7 @@ async fn the_host_never_learns_of_the_device_group() {
         ..
     } = phone_and_laptop().await;
     let group = phone.dev_create_device_group(link).await.unwrap();
-    let chat = phone
-        .create_group("chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut phone, "chat", &[]).await;
     let chat_hex = hex::encode(chat.as_slice());
 
     phone
@@ -1353,8 +1425,7 @@ async fn each_device_lists_the_trusted_roster_itself_first() {
     assert!(phone.take_linked_devices_changed());
     laptop.take_linked_devices_changed();
     let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut cursor).await;
     assert!(laptop.take_linked_devices_changed());
 
     let founding = phone.linked_devices().unwrap();
@@ -1441,8 +1512,7 @@ async fn each_device_lists_the_trusted_roster_itself_first() {
         ),
     )
     .await;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut cursor).await;
     assert!(laptop.take_linked_devices_changed());
 
     let tablet = LinkedDevice {
@@ -1664,14 +1734,8 @@ async fn the_runtime_announces_a_device_group_join_and_lists_its_devices() {
         .dev_record_confirmed_device_link(link.clone())
         .unwrap();
     drop(laptop);
-    let account_id_hex = laptop_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
-    let runtime = MarmotAppRuntime::new(laptop_app.clone());
-    let mut events = runtime.subscribe();
-    runtime.reconcile_accounts().await.unwrap();
+    let account_id_hex = account_id_hex(&laptop_app);
+    let (runtime, mut events) = start_observed_runtime(&laptop_app).await;
     runtime.catch_up_accounts().await.unwrap();
     assert!(runtime.linked_devices("alice").await.unwrap().is_empty());
     next_linked_devices_changed(&mut events, &account_id_hex).await;
@@ -1756,12 +1820,7 @@ async fn an_unreadable_roster_never_names_the_group_and_a_terminal_one_lists_not
     assert!(phone.runtime.group_record(&group).is_err());
     unavailable(&mut phone);
     unavailable(&mut phone);
-    let chat = phone
-        .create_group("chat during deferred quarantine", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut phone, "chat during deferred quarantine", &[]).await;
     assert_eq!(phone.runtime.members(&chat).unwrap().len(), 1);
     assert_eq!(
         phone.runtime.group_record(&chat).unwrap().epoch,
@@ -1778,12 +1837,7 @@ async fn an_unreadable_roster_never_names_the_group_and_a_terminal_one_lists_not
     let mut phone = phone_app.client("alice").await.unwrap();
     unavailable(&mut phone);
     assert_eq!(phone.runtime.members(&managed_chat).unwrap().len(), 1);
-    let chat = phone
-        .create_group("chat during eager quarantine", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut phone, "chat during eager quarantine", &[]).await;
     assert_eq!(phone.runtime.members(&chat).unwrap().len(), 1);
 
     let mut removed = stored();
@@ -1806,10 +1860,7 @@ async fn a_restart_that_settles_trust_announces_it() {
     } = phone_and_laptop().await;
     let group = phone.dev_create_device_group(link).await.unwrap();
     assert!(
-        phone_app
-            .account_storage("alice")
-            .unwrap()
-            .app_storage()
+        alice_storage(&phone_app)
             .set_device_group_trust(
                 &hex::encode(group.as_slice()),
                 DeviceGroupTrust::Created,
@@ -1820,14 +1871,8 @@ async fn a_restart_that_settles_trust_announces_it() {
             .unwrap()
     );
     drop(phone);
-    let account_id_hex = phone_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
-    let runtime = MarmotAppRuntime::new(phone_app.clone());
-    let mut events = runtime.subscribe();
-    runtime.reconcile_accounts().await.unwrap();
+    let account_id_hex = account_id_hex(&phone_app);
+    let (runtime, mut events) = start_observed_runtime(&phone_app).await;
     next_linked_devices_changed(&mut events, &account_id_hex).await;
     assert_eq!(trust(&phone_app, &group), Some(DeviceGroupTrust::Created));
     runtime.shutdown().await;
@@ -1849,14 +1894,8 @@ async fn a_reconnect_announces_again() {
     } = phone_and_laptop().await;
     phone.dev_create_device_group(link).await.unwrap();
     drop(phone);
-    let account_id_hex = phone_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
-    let runtime = MarmotAppRuntime::new(phone_app.clone());
-    let mut events = runtime.subscribe();
-    runtime.reconcile_accounts().await.unwrap();
+    let account_id_hex = account_id_hex(&phone_app);
+    let (runtime, mut events) = start_observed_runtime(&phone_app).await;
     next_linked_devices_changed(&mut events, &account_id_hex).await;
     next_key_package_refresh_overdue_changed(&mut events, &account_id_hex).await;
     assert_eq!(runtime.linked_devices("alice").await.unwrap().len(), 2);
@@ -1979,39 +2018,32 @@ async fn a_settled_device_groups_maintenance_takes_no_writer() {
 
 /// `devices` with the phone's client reopened with the audit log on, which a
 /// client reads when it opens.
-async fn with_phone_audit_log(devices: Devices) -> Devices {
-    let Devices {
-        _dirs,
-        relay,
-        phone_app,
-        laptop_app,
-        phone,
-        laptop,
-        link,
-    } = devices;
-    drop(phone);
-    phone_app
-        .set_audit_log_settings(crate::AuditLogSettings { enabled: true })
-        .unwrap();
-    let phone = phone_app.client("alice").await.unwrap();
-    Devices {
-        _dirs,
-        relay,
-        phone_app,
-        laptop_app,
-        phone,
-        laptop,
-        link,
-    }
+fn with_phone_audit_log(mut devices: Devices) -> impl std::future::Future<Output = Devices> {
+    boxed(move || async move {
+        drop(devices.phone);
+        devices
+            .phone_app
+            .set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+            .unwrap();
+        devices.phone = boxed(|| devices.phone_app.client("alice")).await.unwrap();
+        devices
+    })
 }
 
 pub(super) fn deliver_all<'a>(
     client: &'a mut AppClient,
     relay: &'a ScriptedPushRelayClient,
 ) -> impl std::future::Future<Output = ()> + 'a {
+    boxed(move || async move { deliver_and_sync(client, relay, &mut 0).await })
+}
+
+fn deliver_and_sync(
+    client: &mut AppClient,
+    relay: &ScriptedPushRelayClient,
+    cursor: &mut usize,
+) -> impl std::future::Future<Output = ()> {
     boxed(move || async move {
-        let mut cursor = 0;
-        boxed(|| deliver_new(client, relay, &mut cursor)).await;
+        boxed(|| deliver_new(client, relay, cursor)).await;
         boxed(|| client.sync()).await.unwrap();
     })
 }
@@ -2020,13 +2052,12 @@ pub(super) fn deliver_all<'a>(
 fn linked_devices() -> impl std::future::Future<Output = (Devices, GroupId)> {
     boxed(|| async {
         let mut devices = phone_and_laptop().await;
-        devices
-            .laptop
-            .dev_record_confirmed_device_link(devices.link.clone())
-            .unwrap();
-        let group = boxed(|| devices.phone.dev_create_device_group(devices.link.clone()))
-            .await
-            .unwrap();
+        let group = found_device_group(
+            &mut devices.phone,
+            &mut devices.laptop,
+            devices.link.clone(),
+        )
+        .await;
         let mut cursor = 0;
         boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut cursor)).await;
         // Settling the join names the group to tag from at once (mdk#2628 3.1d).
@@ -2062,16 +2093,7 @@ pub(super) fn tagging_devices() -> impl std::future::Future<Output = (Devices, G
 /// Tag an already linked pair, including chats it established before private
 /// stock was available. Later-Add tests keep those chats as their input.
 async fn tag_linked_devices(mut devices: Devices, group: GroupId) -> (Devices, GroupId) {
-    let start = devices.relay.published_events.lock().unwrap().len();
-    let (mut phone_cursor, mut laptop_cursor) = (start, start);
-    boxed(|| devices.laptop.run_due_maintenance())
-        .await
-        .unwrap();
-    boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-    boxed(|| devices.phone.sync()).await.unwrap();
-    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-    boxed(|| devices.laptop.sync()).await.unwrap();
+    exchange_tag_updates(&mut devices.phone, &mut devices.laptop, &devices.relay).await;
     for device in [&devices.phone, &devices.laptop] {
         for reader in [&devices.phone, &devices.laptop] {
             assert_eq!(announced(reader, &group, device), current_ref(device));
@@ -2093,50 +2115,31 @@ pub(super) fn tagging_devices_with_chats<const N: usize>()
         let (mut devices, group) = linked_devices().await;
         let mut chats = Vec::with_capacity(N);
         for _ in 0..N {
-            chats.push(
-                devices
-                    .laptop
-                    .create_group("existing chat", &[])
-                    .await
-                    .unwrap()
-                    .operation
-                    .expect("eligible fixture members"),
-            );
+            chats.push(create_chat(&mut devices.laptop, "existing chat", &[]).await);
         }
         let (devices, group) = tag_linked_devices(devices, group).await;
         (devices, group, chats.try_into().unwrap())
     })
 }
 
+fn key_status(client: &AppClient) -> cgka_traits::KeyPackageLifecycleState {
+    client.key_package_maintenance_status().unwrap().unwrap()
+}
+
 fn own_slot(client: &AppClient) -> String {
-    client
-        .key_package_maintenance_status()
-        .unwrap()
-        .unwrap()
-        .stable_slot_id
+    key_status(client).stable_slot_id
 }
 
 /// The KeyPackage `reader`'s copy of the roster announces for `device`.
 fn announced(reader: &AppClient, group: &GroupId, device: &AppClient) -> Option<String> {
-    let bytes = reader
-        .runtime
-        .app_component(group, DEVICE_ROSTER_COMPONENT_ID)
-        .unwrap()
-        .unwrap();
-    let slot: [u8; 32] = hex::decode(own_slot(device)).unwrap().try_into().unwrap();
-    decode_device_roster_v1(&bytes).unwrap().devices[&slot]
+    roster(reader, group).devices[&slot_of(device)]
         .announced_key_package
         .as_ref()
         .map(hex::encode)
 }
 
 fn current_ref(client: &AppClient) -> Option<String> {
-    client
-        .key_package_maintenance_status()
-        .unwrap()
-        .unwrap()
-        .current_key_package_ref
-        .map(hex::encode)
+    key_status(client).current_key_package_ref.map(hex::encode)
 }
 
 /// What a linked device's first maintenance pass publishes: the commit
@@ -2187,21 +2190,13 @@ fn published_kinds(relay: &ScriptedPushRelayClient, since: usize) -> Vec<u64> {
 /// the KeyPackage the sibling sees announced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_key_package_is_announced_before_it_reaches_the_slot() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = settled_linked_devices().await;
+    let (devices, group) = settled_linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop) = devices.into_clients();
     for client in [&phone, &laptop] {
         assert_eq!(announced(client, &group, &laptop), current_ref(&laptop));
         assert_eq!(announced(client, &group, &phone), current_ref(&phone));
     }
-    let mut phone_cursor = relay.published_events.lock().unwrap().len();
+    let mut phone_cursor = published_count(&relay);
     phone.run_due_maintenance().await.unwrap();
     assert!(published_kinds(&relay, phone_cursor).is_empty());
 
@@ -2217,8 +2212,7 @@ async fn a_key_package_is_announced_before_it_reaches_the_slot() {
         expected,
         "the roster commit goes out before the KeyPackage"
     );
-    deliver_new(&mut phone, &relay, &mut phone_cursor).await;
-    phone.sync().await.unwrap();
+    deliver_and_sync(&mut phone, &relay, &mut phone_cursor).await;
     assert_eq!(announced(&phone, &group, &laptop), Some(rotated_ref));
 }
 
@@ -2236,7 +2230,7 @@ async fn a_key_package_waits_for_its_announcement() {
         },
         group,
     ) = settled_linked_devices().await;
-    let before = relay.published_events.lock().unwrap().len();
+    let before = published_count(&relay);
     let announced_before = announced(&laptop, &group, &laptop);
     relay.reject_next_publish();
     let error = laptop.rotate_key_package().await.unwrap_err();
@@ -2246,12 +2240,7 @@ async fn a_key_package_waits_for_its_announcement() {
     );
     assert!(published_kinds(&relay, before).is_empty());
     assert_eq!(announced(&laptop, &group, &laptop), announced_before);
-    let pending = laptop
-        .key_package_maintenance_status()
-        .unwrap()
-        .unwrap()
-        .pending_replacement
-        .unwrap();
+    let pending = key_status(&laptop).pending_replacement.unwrap();
 
     laptop.run_due_maintenance().await.unwrap();
     let pending_ref = hex::encode(&pending.key_package_ref);
@@ -2271,20 +2260,11 @@ async fn a_key_package_waits_for_its_announcement() {
 /// one, so its current one still serves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_republish_that_needs_a_fresh_key_package_announces_that_one() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
-    let mut laptop_cursor = relay.published_events.lock().unwrap().len();
+    let (devices, group) = linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop) = devices.into_clients();
+    let mut laptop_cursor = published_count(&relay);
     phone.run_due_maintenance().await.unwrap();
-    deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
     assert!(laptop.runtime.key_package_republish_falls_back().unwrap());
     // The device group's Welcome consumed the laptop's KeyPackage at the
     // group's suite; a secondary one is republished in the same call.
@@ -2312,7 +2292,7 @@ async fn assert_fresh_publication_is_announced(
     key_packages: usize,
 ) {
     let previous = current_ref(device);
-    let before = relay.published_events.lock().unwrap().len();
+    let before = published_count(relay);
     let published = device.publish_key_package().await.unwrap();
     let published_ref = marmot_session::key_package_metadata(&published)
         .unwrap()
@@ -2320,16 +2300,7 @@ async fn assert_fresh_publication_is_announced(
     assert_ne!(previous, Some(published_ref.clone()));
     assert_eq!(current_ref(device), Some(published_ref.clone()));
     assert_eq!(announced(device, group, device), Some(published_ref));
-    assert!(
-        device
-            .key_package_maintenance_status()
-            .unwrap()
-            .unwrap()
-            .authored_event_created_at
-            .unwrap()
-            .0
-            > newer_than
-    );
+    assert!(key_status(device).authored_event_created_at.unwrap().0 > newer_than);
     let mut kinds = vec![transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE; tag_key_commits + 1];
     kinds.extend(std::iter::repeat_n(30443, key_packages));
     assert_eq!(published_kinds(relay, before), kinds);
@@ -2346,7 +2317,7 @@ async fn an_unreadable_device_group_refuses_publication() {
         mut phone,
         ..
     } = phone_and_laptop().await;
-    let storage = phone_app.account_storage("alice").unwrap().app_storage();
+    let storage = alice_storage(&phone_app);
     assert!(
         storage
             .insert_device_group(&storage_sqlite::DeviceGroupRecord {
@@ -2375,7 +2346,7 @@ async fn an_unreadable_device_group_refuses_publication() {
             .is_some()
     );
 
-    let before = relay.published_events.lock().unwrap().len();
+    let before = published_count(&relay);
     assert!(phone.publish_key_package().await.is_err());
     assert!(published_kinds(&relay, before).is_empty());
 }
@@ -2416,7 +2387,7 @@ async fn a_refresh_held_back_a_week_is_overdue_until_it_publishes() {
     let _ = laptop.take_key_package_refresh_overdue_changed();
 
     age_publication(&laptop_app, 8);
-    let before = relay.published_events.lock().unwrap().len();
+    let before = published_count(&relay);
     laptop.run_due_maintenance().await.unwrap();
     assert_eq!(
         published_kinds(&relay, before),
@@ -2431,7 +2402,7 @@ async fn a_refresh_held_back_a_week_is_overdue_until_it_publishes() {
 
     age_publication(&laptop_app, 8);
     relay.reject_next_publish();
-    let before = relay.published_events.lock().unwrap().len();
+    let before = published_count(&relay);
     laptop.run_due_maintenance().await.unwrap();
     assert!(published_kinds(&relay, before).is_empty());
     assert!(laptop.key_package_refresh_overdue().unwrap());
@@ -2491,12 +2462,7 @@ fn leaf_claim(
 fn key_package_claim(client: &AppClient, roster: &DeviceRosterV1) -> DeviceTagClaim {
     use openmls::prelude::{MlsMessageBodyIn, MlsMessageIn, ProtocolVersion};
     use tls_codec::Deserialize as _;
-    let key_package = client
-        .key_package_maintenance_status()
-        .unwrap()
-        .unwrap()
-        .current_key_package
-        .unwrap();
+    let key_package = key_status(client).current_key_package.unwrap();
     let MlsMessageBodyIn::KeyPackage(key_package) =
         MlsMessageIn::tls_deserialize_exact(key_package.bytes())
             .unwrap()
@@ -2538,16 +2504,8 @@ fn key_package_claim(client: &AppClient, roster: &DeviceRosterV1) -> DeviceTagCl
 /// untagged one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_device_tags_from_the_device_group_it_trusts() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
+    let (devices, group) = linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop) = devices.into_clients();
     let (phone_slot, laptop_slot) = (slot_of(&phone), slot_of(&laptop));
     let founding = roster(&laptop, &group);
     assert_eq!(
@@ -2572,7 +2530,7 @@ async fn each_device_tags_from_the_device_group_it_trusts() {
         key_package_claim(&laptop, &founding),
         DeviceTagClaim::Unclaimed
     );
-    let mut phone_cursor = relay.published_events.lock().unwrap().len();
+    let mut phone_cursor = published_count(&relay);
     let since = phone_cursor;
     laptop.run_due_maintenance().await.unwrap();
     assert_eq!(
@@ -2580,8 +2538,7 @@ async fn each_device_tags_from_the_device_group_it_trusts() {
         tag_key_then_key_packages(&laptop, &group),
         "the key goes out before the KeyPackage's announcement"
     );
-    deliver_new(&mut phone, &relay, &mut phone_cursor).await;
-    phone.sync().await.unwrap();
+    deliver_and_sync(&mut phone, &relay, &mut phone_cursor).await;
     for reader in [&phone, &laptop] {
         let roster = roster(reader, &group);
         assert_eq!(
@@ -2617,16 +2574,8 @@ async fn each_device_tags_from_the_device_group_it_trusts() {
 /// entry lost the key writes it again with its next announcement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_device_keeps_its_history_key_in_its_own_entry() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
+    let (devices, group) = linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop) = devices.into_clients();
     let (phone_slot, laptop_slot) = (slot_of(&phone), slot_of(&laptop));
     // History keys are the device group's suite's HPKE keys.
     let suite = phone.runtime.group_ciphersuite_id(&group).unwrap();
@@ -2646,7 +2595,7 @@ async fn each_device_keeps_its_history_key_in_its_own_entry() {
     );
     assert_eq!(founding.devices[&laptop_slot].history_key, None);
 
-    let mut phone_cursor = relay.published_events.lock().unwrap().len();
+    let mut phone_cursor = published_count(&relay);
     let since = phone_cursor;
     laptop.run_due_maintenance().await.unwrap();
     assert_eq!(
@@ -2654,8 +2603,7 @@ async fn each_device_keeps_its_history_key_in_its_own_entry() {
         tag_key_then_key_packages(&laptop, &group),
         "the history key rides on the tag-key commit"
     );
-    deliver_new(&mut phone, &relay, &mut phone_cursor).await;
-    phone.sync().await.unwrap();
+    deliver_and_sync(&mut phone, &relay, &mut phone_cursor).await;
     for reader in [&phone, &laptop] {
         let entry = &roster(reader, &group).devices[&laptop_slot];
         assert_eq!(
@@ -2696,7 +2644,7 @@ async fn each_device_keeps_its_history_key_in_its_own_entry() {
 
     // The phone clears the laptop's key; the laptop's next announcement
     // writes it back.
-    let mut laptop_cursor = relay.published_events.lock().unwrap().len();
+    let mut laptop_cursor = published_count(&relay);
     let cleared = phone
         .runtime
         .edit_device_roster_entry(&group, &laptop_slot, &[], |entry| {
@@ -2705,16 +2653,14 @@ async fn each_device_keeps_its_history_key_in_its_own_entry() {
         .await
         .unwrap();
     assert!(matches!(cleared, DeviceRosterEdit::Committed(_)));
-    deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
     assert_eq!(
         roster(&laptop, &group).devices[&laptop_slot].history_key,
         None
     );
-    let mut phone_cursor = relay.published_events.lock().unwrap().len();
+    let mut phone_cursor = published_count(&relay);
     laptop.run_due_maintenance().await.unwrap();
-    deliver_new(&mut phone, &relay, &mut phone_cursor).await;
-    phone.sync().await.unwrap();
+    deliver_and_sync(&mut phone, &relay, &mut phone_cursor).await;
     for reader in [&phone, &laptop] {
         assert_eq!(
             roster(reader, &group).devices[&laptop_slot].history_key,
@@ -2742,7 +2688,7 @@ async fn a_key_package_waits_for_the_tag_signature_key() {
     ) = linked_devices().await;
     let laptop_slot = slot_of(&laptop);
     let current = current_ref(&laptop);
-    let before = relay.published_events.lock().unwrap().len();
+    let before = published_count(&relay);
     relay.reject_next_publish();
     laptop.run_due_maintenance().await.unwrap();
     relay.reject_next_publish();
@@ -2752,7 +2698,7 @@ async fn a_key_package_waits_for_the_tag_signature_key() {
         "account_key_package_announcement_pending"
     );
     assert!(published_kinds(&relay, before).is_empty());
-    let status = laptop.key_package_maintenance_status().unwrap().unwrap();
+    let status = key_status(&laptop);
     assert!(status.pending_replacement.is_none(), "nothing is staged");
     assert_eq!(current_ref(&laptop), current);
     assert!(!link_made(&laptop, &group, &laptop_slot));
@@ -2790,10 +2736,7 @@ async fn an_untagged_staged_key_package_is_replaced_once_the_device_tags() {
     } = phone_and_laptop().await;
     relay.reject_next_publish();
     phone.rotate_key_package().await.unwrap_err();
-    let untagged = phone
-        .key_package_maintenance_status()
-        .unwrap()
-        .unwrap()
+    let untagged = key_status(&phone)
         .pending_replacement
         .expect("the refused replacement stays staged")
         .key_package_ref;
@@ -2864,12 +2807,7 @@ async fn an_open_names_the_device_group_to_tag_from_once_it_is_hydrated() {
         group,
     ) = linked_devices().await;
     assert_eq!(phone.runtime.device_tag_group(), Some(&group));
-    let chat = phone
-        .create_group("unrelated chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
+    let chat = create_chat(&mut phone, "unrelated chat", &[]).await;
     drop(phone);
     let phone = phone_app.client("alice").await.unwrap();
     assert_eq!(phone.runtime.device_tag_group(), Some(&group));
@@ -2901,16 +2839,8 @@ async fn an_open_names_the_device_group_to_tag_from_once_it_is_hydrated() {
 /// is gone, maintenance owes the roster nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removed_device_record_is_dropped_after_30_days() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = settled_linked_devices().await;
+    let (devices, group) = settled_linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop) = devices.into_clients();
     let now = unix_now_seconds();
     let rejected = |reason, days_ago: u64, tag_signature_key| RejectedSlotV1 {
         reason,
@@ -2918,44 +2848,25 @@ async fn a_removed_device_record_is_dropped_after_30_days() {
         tag_signature_key,
     };
     let (expired, young, not_me) = ([7; 32], [8; 32], [9; 32]);
-    let update = encode_device_roster_update_v1(
-        &DeviceRosterUpdateV1::new(vec![
-            DeviceRosterOperationV1::SetRejectedSlot(
-                expired,
-                rejected(RejectedSlotReasonV1::Removed, 31, None),
-            ),
-            DeviceRosterOperationV1::SetRejectedSlot(
-                young,
-                rejected(RejectedSlotReasonV1::Removed, 29, None),
-            ),
-            DeviceRosterOperationV1::SetRejectedSlot(
-                not_me,
-                rejected(RejectedSlotReasonV1::NotMe, 31, None),
-            ),
-        ])
-        .unwrap(),
-    )
-    .unwrap();
-    let mut laptop_cursor = relay.published_events.lock().unwrap().len();
-    let effects = phone
-        .runtime
-        .send(SendIntent::UpdateAppComponents {
-            group_id: group.clone(),
-            updates: vec![cgka_traits::app_components::AppComponentData {
-                component_id: DEVICE_ROSTER_COMPONENT_ID,
-                data: update,
-            }],
-        })
-        .await
-        .unwrap();
-    phone
-        .observe_drained_session_events(&effects)
-        .await
-        .unwrap();
-    deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
+    let operations = vec![
+        DeviceRosterOperationV1::SetRejectedSlot(
+            expired,
+            rejected(RejectedSlotReasonV1::Removed, 31, None),
+        ),
+        DeviceRosterOperationV1::SetRejectedSlot(
+            young,
+            rejected(RejectedSlotReasonV1::Removed, 29, None),
+        ),
+        DeviceRosterOperationV1::SetRejectedSlot(
+            not_me,
+            rejected(RejectedSlotReasonV1::NotMe, 31, None),
+        ),
+    ];
+    let mut laptop_cursor = published_count(&relay);
+    boxed(|| crate::tests::sign_ins::commit_roster(&mut phone, &group, operations)).await;
+    deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
 
-    let mut phone_cursor = relay.published_events.lock().unwrap().len();
+    let mut phone_cursor = published_count(&relay);
     // A held device group takes no roster commit from this device.
     laptop
         .runtime
@@ -2970,14 +2881,13 @@ async fn a_removed_device_record_is_dropped_after_30_days() {
         published_kinds(&relay, phone_cursor),
         vec![transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE]
     );
-    deliver_new(&mut phone, &relay, &mut phone_cursor).await;
-    phone.sync().await.unwrap();
+    deliver_and_sync(&mut phone, &relay, &mut phone_cursor).await;
     for client in [&phone, &laptop] {
         let kept: Vec<_> = roster(client, &group).rejected_slots.into_keys().collect();
         assert_eq!(kept, vec![young, not_me]);
     }
 
-    let before = relay.published_events.lock().unwrap().len();
+    let before = published_count(&relay);
     phone.run_due_maintenance().await.unwrap();
     laptop.run_due_maintenance().await.unwrap();
     assert!(published_kinds(&relay, before).is_empty());
@@ -2998,13 +2908,8 @@ async fn frozen_open_names_device_tag_group_without_hydrating_user_chats() {
         mut laptop,
         link,
     } = phone_and_laptop().await;
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let device_group = phone.dev_create_device_group(link).await.unwrap();
-    let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    let device_group = found_device_group(&mut phone, &mut laptop, link).await;
+    deliver_all(&mut laptop, &relay).await;
     assert_eq!(
         trust(&laptop_app, &device_group),
         Some(DeviceGroupTrust::Linked)
@@ -3015,12 +2920,7 @@ async fn frozen_open_names_device_tag_group_without_hydrating_user_chats() {
     let mut bob = phone_app.client("bob").await.unwrap();
     bob.publish_key_package().await.unwrap();
     drop(bob);
-    let chat_group = phone
-        .create_group("user chat", &[peer.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
+    let chat_group = create_chat(&mut phone, "user chat", &[peer.account_id_hex.as_str()]).await;
     let phone_root = phone_app.account_home().root().to_path_buf();
     let laptop_root = laptop_app.account_home().root().to_path_buf();
     let device_group_hex = hex::encode(device_group.as_slice());
@@ -3028,10 +2928,7 @@ async fn frozen_open_names_device_tag_group_without_hydrating_user_chats() {
     // Simulate a crash on laptop after joining the device group MLS state but
     // before its `AwaitingWelcome` trust row settled to `Linked`.
     assert!(
-        laptop_app
-            .account_storage("alice")
-            .unwrap()
-            .app_storage()
+        alice_storage(&laptop_app)
             .set_device_group_trust(
                 &device_group_hex,
                 DeviceGroupTrust::Linked,
@@ -3049,12 +2946,7 @@ async fn frozen_open_names_device_tag_group_without_hydrating_user_chats() {
     let frozen_phone_app = MarmotApp::with_relay_and_config(
         &phone_root,
         "wss://relay.example",
-        MarmotAppConfig::default()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_dev_scheduled_convergence_delay_ms(0)
-            .with_device_groups(true)
-            .with_allow_loopback_blob_endpoints(true)
-            .with_cursor_persistence(CursorPersistence::Frozen),
+        device_group_defaults().with_cursor_persistence(CursorPersistence::Frozen),
     )
     .with_test_relay_client(relay.clone());
     let frozen_client = frozen_phone_app.client("alice").await.unwrap();
@@ -3088,12 +2980,7 @@ async fn frozen_open_names_device_tag_group_without_hydrating_user_chats() {
     let frozen_laptop_app = MarmotApp::with_relay_and_config(
         &laptop_root,
         "wss://relay.example",
-        MarmotAppConfig::default()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_dev_scheduled_convergence_delay_ms(0)
-            .with_device_groups(true)
-            .with_allow_loopback_blob_endpoints(true)
-            .with_cursor_persistence(CursorPersistence::Frozen),
+        device_group_defaults().with_cursor_persistence(CursorPersistence::Frozen),
     )
     .with_test_relay_client(relay.clone());
     let frozen_laptop = frozen_laptop_app.client("alice").await.unwrap();
@@ -3403,30 +3290,13 @@ async fn create_device_group_refuses_unsupported_ciphersuite_without_creating_ro
 async fn pq_device_group_founds_under_canonical_primary_slot_and_admits_welcome() {
     const PQ_SUITE: u16 = 0x0020;
 
-    let dirs: [tempfile::TempDir; 2] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
-    let home = AccountHome::open(dirs[0].path());
-    let alice_id = home.create_account("alice").unwrap().account_id_hex;
-    let secret = home
-        .load_signing_keys("alice")
-        .unwrap()
-        .secret_key()
-        .to_secret_hex();
-    AccountHome::open(dirs[1].path())
-        .import_account("alice", &secret)
-        .unwrap();
+    let (dirs, alice_id) = separate_alice_homes();
 
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let cfg = MarmotAppConfig::default()
-        .with_dev_settlement_quiescence_ms(0)
-        .with_dev_scheduled_convergence_delay_ms(0)
-        .with_device_groups(true)
-        .with_allow_loopback_blob_endpoints(true)
+    let cfg = device_group_defaults()
         .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]);
-    let phone_app =
-        MarmotApp::with_relay_and_config(dirs[0].path(), "wss://relay.example", cfg.clone())
-            .with_test_relay_client(relay.clone());
-    let laptop_app = MarmotApp::with_relay_and_config(dirs[1].path(), "wss://relay.example", cfg)
-        .with_test_relay_client(relay.clone());
+    let phone_app = device_group_app_with(&dirs[0], relay.clone(), cfg.clone());
+    let laptop_app = device_group_app_with(&dirs[1], relay.clone(), cfg);
     for app in [&phone_app, &laptop_app] {
         remember_test_member_inbox(app, &alice_id, "wss://relay.example");
     }
@@ -3489,12 +3359,7 @@ async fn pq_device_group_founds_under_canonical_primary_slot_and_admits_welcome(
         device_group_id: GroupId::new([0x44; 16].to_vec()),
         welcome_sender_key,
     };
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group_id = boxed(|| phone.dev_create_device_group(link.clone()))
-        .await
-        .unwrap();
+    let group_id = found_device_group(&mut phone, &mut laptop, link.clone()).await;
     assert_eq!(group_id, link.device_group_id);
     assert_eq!(
         trust(&phone_app, &group_id),
@@ -3504,18 +3369,11 @@ async fn pq_device_group_founds_under_canonical_primary_slot_and_admits_welcome(
         phone.runtime.group_ciphersuite_id(&group_id).unwrap(),
         PQ_SUITE
     );
-    let roster_bytes = phone
-        .runtime
-        .app_component(&group_id, DEVICE_ROSTER_COMPONENT_ID)
-        .unwrap()
-        .unwrap();
-    let roster = decode_device_roster_v1(&roster_bytes).unwrap();
-    assert!(roster.devices.contains_key(&d_primary));
-    assert!(!roster.devices.contains_key(&d_s));
+    let founding_roster = roster(&phone, &group_id);
+    assert!(founding_roster.devices.contains_key(&d_primary));
+    assert!(!founding_roster.devices.contains_key(&d_s));
 
-    let mut laptop_cursor = 0;
-    boxed(|| deliver_new(&mut laptop, &relay, &mut laptop_cursor)).await;
-    boxed(|| laptop.sync()).await.unwrap();
+    deliver_all(&mut laptop, &relay).await;
     assert_eq!(
         trust(&laptop_app, &group_id),
         Some(DeviceGroupTrust::Linked)
@@ -3527,17 +3385,8 @@ async fn pq_device_group_founds_under_canonical_primary_slot_and_admits_welcome(
 
     boxed(|| laptop.drive_device_pairing_at(unix_now_seconds())).await;
     boxed(|| laptop.run_due_maintenance()).await.unwrap();
-    let mut phone_cursor = 0;
-    boxed(|| deliver_new(&mut phone, &relay, &mut phone_cursor)).await;
-    boxed(|| phone.sync()).await.unwrap();
-    let updated_roster = decode_device_roster_v1(
-        &phone
-            .runtime
-            .app_component(&group_id, DEVICE_ROSTER_COMPONENT_ID)
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
+    deliver_all(&mut phone, &relay).await;
+    let updated_roster = roster(&phone, &group_id);
     assert_eq!(
         updated_roster.devices[&d_primary]
             .tag_signature_key
@@ -3692,37 +3541,20 @@ pub(super) fn remember_test_member_relay_lists(app: &MarmotApp, account_id_hex: 
 async fn pq_create_device_group_handles_paged_and_incomplete_primary_discovery() {
     const PQ_SUITE: u16 = 0x0020;
 
-    let dirs: [tempfile::TempDir; 2] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
-    let home = AccountHome::open(dirs[0].path());
-    let alice_id = home.create_account("alice").unwrap().account_id_hex;
-    let secret = home
-        .load_signing_keys("alice")
-        .unwrap()
-        .secret_key()
-        .to_secret_hex();
-    AccountHome::open(dirs[1].path())
-        .import_account("alice", &secret)
-        .unwrap();
+    let (dirs, alice_id) = separate_alice_homes();
 
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let fetcher = Arc::new(LimitAndCompletionDirectoryFetcher::new(relay.clone()));
-    let cfg = MarmotAppConfig::default()
-        .with_dev_settlement_quiescence_ms(0)
-        .with_dev_scheduled_convergence_delay_ms(0)
-        .with_device_groups(true)
-        .with_allow_loopback_blob_endpoints(true)
+    let cfg = device_group_defaults()
         .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]);
-    let mut phone_app =
-        MarmotApp::with_relay_and_config(dirs[0].path(), "wss://relay.example", cfg.clone())
-            .with_test_relay_client(relay.clone());
+    let mut phone_app = device_group_app_with(&dirs[0], relay.clone(), cfg.clone());
     phone_app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         None,
         relay.clone(),
         fetcher.clone(),
         false,
     );
-    let laptop_app = MarmotApp::with_relay_and_config(dirs[1].path(), "wss://relay.example", cfg)
-        .with_test_relay_client(relay.clone());
+    let laptop_app = device_group_app_with(&dirs[1], relay.clone(), cfg);
     for app in [&phone_app, &laptop_app] {
         remember_test_member_relay_lists(app, &alice_id, "wss://relay.example");
     }
@@ -3846,29 +3678,17 @@ async fn pq_create_device_group_handles_paged_and_incomplete_primary_discovery()
 
     // 3. Once the primary becomes visible outside a 12-event page, founding succeeds under d_primary.
     fetcher.unhide_event(&aged_primary_event_id_hex);
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group_id = boxed(|| phone.dev_create_device_group(link.clone()))
-        .await
-        .unwrap();
+    let group_id = found_device_group(&mut phone, &mut laptop, link.clone()).await;
     assert_eq!(group_id, link.device_group_id);
     assert_eq!(
         phone.runtime.group_ciphersuite_id(&group_id).unwrap(),
         PQ_SUITE
     );
-    let roster_bytes = phone
-        .runtime
-        .app_component(&group_id, DEVICE_ROSTER_COMPONENT_ID)
-        .unwrap()
-        .unwrap();
-    let roster = decode_device_roster_v1(&roster_bytes).unwrap();
-    assert!(roster.devices.contains_key(&d_primary));
-    assert!(!roster.devices.contains_key(&d_s));
+    let founding_roster = roster(&phone, &group_id);
+    assert!(founding_roster.devices.contains_key(&d_primary));
+    assert!(!founding_roster.devices.contains_key(&d_s));
 
-    let mut laptop_cursor = 0;
-    boxed(|| deliver_new(&mut laptop, &relay, &mut laptop_cursor)).await;
-    boxed(|| laptop.sync()).await.unwrap();
+    deliver_all(&mut laptop, &relay).await;
     assert_eq!(
         trust(&laptop_app, &group_id),
         Some(DeviceGroupTrust::Linked)
