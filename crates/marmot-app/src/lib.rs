@@ -5224,6 +5224,7 @@ impl MarmotApp {
             .complete_push_registration_removal(&pending)?)
     }
 
+    #[cfg(test)]
     pub(crate) fn upsert_group_push_token(
         &self,
         account_ref: &str,
@@ -5231,6 +5232,16 @@ impl MarmotApp {
     ) -> Result<(), AppError> {
         self.app_storage_for(account_ref)?
             .upsert_group_push_token(&account_group_push_token_from_app(token))?;
+        Ok(())
+    }
+
+    pub(crate) fn apply_local_push_token(
+        &self,
+        account_ref: &str,
+        token: &GroupPushTokenRecord,
+    ) -> Result<(), AppError> {
+        self.app_storage_for(account_ref)?
+            .apply_group_push_token(&account_group_push_token_from_app(token))?;
         Ok(())
     }
 

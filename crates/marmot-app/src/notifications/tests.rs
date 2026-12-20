@@ -431,6 +431,7 @@ async fn local_token_gossip_normalizes_relay_hint_before_signing_and_storage() {
         owner.public_key().to_hex(),
         1,
         &registration,
+        unix_now_ms(),
         &owner,
     )
     .await

@@ -533,6 +533,44 @@ impl AppClient {
         })
     }
 
+    fn next_own_v1_owner_ts(
+        &self,
+        group_id_hex: &str,
+        member_id_hex: &str,
+        leaf_index: u32,
+        platform: notifications::PushPlatform,
+        server_pubkey_hex: &str,
+    ) -> Result<i64, AppError> {
+        let storage = self.app.account_storage(&self.state.label)?;
+        let app_storage = storage.app_storage();
+        let platform_byte = platform.platform_byte();
+        let prev_live = app_storage
+            .group_push_tokens(group_id_hex)?
+            .into_iter()
+            .filter(|t| {
+                t.member_id_hex == member_id_hex
+                    && t.leaf_index == leaf_index
+                    && t.platform == platform_byte
+                    && t.server_pubkey_hex == server_pubkey_hex
+            })
+            .map(|t| t.owner_ts);
+        let prev_tomb = app_storage
+            .group_push_token_tombstones(group_id_hex)?
+            .into_iter()
+            .filter(|t| {
+                t.member_id_hex == member_id_hex
+                    && t.leaf_index == leaf_index
+                    && t.platform == platform_byte
+                    && t.server_pubkey_hex == server_pubkey_hex
+            })
+            .map(|t| t.owner_ts);
+        let now_ms = notifications::unix_now_ms().max(0);
+        Ok(prev_live
+            .chain(prev_tomb)
+            .max()
+            .map_or(now_ms, |prev| now_ms.max(prev.saturating_add(1))))
+    }
+
     async fn publish_v1_push_removal(
         &mut self,
         group_id: &GroupId,
@@ -542,13 +580,24 @@ impl AppClient {
         target: PushRemovalTarget<'_>,
         nostr_signer: &Arc<dyn transport_nostr_peeler::MarmotNostrSigner>,
     ) -> Result<bool, AppError> {
-        let (payload, removal_record) = notifications::local_token_removal_payload(
+        let owner_ts = self.next_own_v1_owner_ts(
             group_id_hex,
-            member_id_hex.to_owned(),
+            member_id_hex,
             leaf_index,
             target.platform,
-            target.token_fingerprint.to_owned(),
-            target.server_pubkey_hex.to_owned(),
+            target.server_pubkey_hex,
+        )?;
+        let (payload, removal_record) = notifications::local_token_removal_payload(
+            group_id_hex,
+            notifications::PushTokenRemovalRecord {
+                member_id_hex: member_id_hex.to_owned(),
+                leaf_index,
+                platform: target.platform,
+                token_fingerprint: target.token_fingerprint.to_owned(),
+                server_pubkey_hex: target.server_pubkey_hex.to_owned(),
+                owner_ts,
+                owner_sig: String::new(),
+            },
             nostr_signer.as_ref(),
         )
         .await?;
@@ -960,11 +1009,24 @@ impl AppClient {
                     let nostr_signer = self
                         .resolve_nostr_signer(&account, &mut cached_nostr_signer)?
                         .clone();
+                    let owner_ts = self.next_own_v1_owner_ts(
+                        group_id_hex,
+                        &account.account_id_hex,
+                        ctx.own_leaf_index,
+                        registration.registration.platform,
+                        &registration.registration.server_pubkey_hex,
+                    );
+                    let Some(owner_ts) =
+                        share_result(owner_ts, "push token timestamp preparation failed")
+                    else {
+                        continue;
+                    };
                     let payload_and_record = notifications::local_token_gossip_payload(
                         group_id_hex.clone(),
                         account.account_id_hex.clone(),
                         ctx.own_leaf_index,
                         registration,
+                        owner_ts,
                         nostr_signer.as_ref(),
                     )
                     .await;
@@ -991,7 +1053,7 @@ impl AppClient {
                     let Some(None) = share_result(sent, "push token gossip publish failed") else {
                         continue;
                     };
-                    let applied = self.app.upsert_group_push_token(&account.label, &record);
+                    let applied = self.app.apply_local_push_token(&account.label, &record);
                     if share_result(applied, "push token local projection failed").is_none() {
                         continue;
                     }
@@ -2514,20 +2576,32 @@ impl AppClient {
                         &kem.server_key_id_hex,
                     )
                 });
-                let has_retirable_v1 = self.push_group_policy(ctx) == PushGroupPolicy::Coexistence
-                    && ctx.all_leaves_advertise_push_v2
-                    && has_current_v2
-                    && self
-                        .app
-                        .group_push_tokens(&account.label, group_id_hex)?
-                        .iter()
-                        .any(|t| {
-                            t.member_id_hex == account.account_id_hex
-                                && t.leaf_index == ctx.own_leaf_index
-                                && t.platform == reg.platform
-                                && t.server_pubkey_hex == reg.server_pubkey_hex
-                        });
-                !has_current_v2 || has_retirable_v1
+                let v1_needs_reconcile = has_current_v2
+                    && self.push_group_policy(ctx) == PushGroupPolicy::Coexistence
+                    && {
+                        let v1_tokens = self.app.group_push_tokens(&account.label, group_id_hex)?;
+                        if ctx.all_leaves_advertise_push_v2 {
+                            v1_tokens.iter().any(|t| {
+                                t.member_id_hex == account.account_id_hex
+                                    && t.leaf_index == ctx.own_leaf_index
+                                    && t.platform == reg.platform
+                                    && t.server_pubkey_hex == reg.server_pubkey_hex
+                            })
+                        } else {
+                            let normalized_reg_relay_hint =
+                                notifications::normalized_relay_hint(reg.relay_hint.as_deref());
+                            !v1_tokens.iter().any(|t| {
+                                t.member_id_hex == account.account_id_hex
+                                    && t.leaf_index == ctx.own_leaf_index
+                                    && t.platform == reg.platform
+                                    && t.server_pubkey_hex == reg.server_pubkey_hex
+                                    && t.token_fingerprint == group_token_fingerprint
+                                    && notifications::normalized_relay_hint(t.relay_hint.as_deref())
+                                        == normalized_reg_relay_hint
+                            })
+                        }
+                    };
+                !has_current_v2 || v1_needs_reconcile
             } else {
                 false
             };

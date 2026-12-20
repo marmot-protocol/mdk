@@ -45,7 +45,7 @@ fn default_cfg() -> MarmotAppConfig {
         .with_dev_scheduled_convergence_delay_ms(0)
 }
 
-fn derive_test_xwing_keypair(seed_byte: u8) -> (Vec<u8>, Vec<u8>) {
+pub(super) fn derive_test_xwing_keypair(seed_byte: u8) -> (Vec<u8>, Vec<u8>) {
     let hpke = Hpke::<HpkeRustCrypto>::try_new(
         Mode::Base,
         KemAlgorithm::XWingDraft06,
@@ -348,6 +348,7 @@ impl PushV2Device {
         let key = app
             .sqlcipher_key(&self.label, &keys, &path, SqlcipherDatabaseKind::Session)
             .unwrap();
+        storage_sqlite::expect_uncounted_writes_for_test(&path);
         let connection = rusqlite::Connection::open(path).unwrap();
         storage_sqlite::open_hardened_sqlcipher(
             &connection,
@@ -395,7 +396,7 @@ fn trigger_rumors_for_server(
         .collect()
 }
 
-fn decrypt_v2_trigger_tokens(
+pub(super) fn decrypt_v2_trigger_tokens(
     relay: &ScriptedPushRelayClient,
     from: usize,
     server: &Keys,
@@ -1622,6 +1623,258 @@ async fn push_v2_coexistence_trigger_preference_no_mixing_and_v1_retirement() {
             .unwrap()
             .is_empty(),
         "Bob retired his own v1 record once all leaves advertised 0xf2e3"
+    );
+}
+
+/// Regression (mdk#4667): in a coexistence group where every leaf previously
+/// advertised `0xf2e3` so peers retired their v1 records, adding a pre-0.24
+/// sibling leaf (without `0xf2e3`, and without firing `MemberAdded`) must make
+/// peers re-queue and re-share a fresh v1 token (overcoming the prior v1
+/// retirement tombstone and clearing their own local tombstone) without
+/// looping on subsequent epochs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_v2_coexistence_reshares_v1_when_non_v2_leaf_joins_after_v1_retirement_without_looping()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let classical_cfg =
+        || default_cfg().with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]);
+    let app = app_at_with_config(&dir, relay.clone(), classical_cfg());
+    let server = Keys::generate();
+    let server_hex = server.public_key().to_hex();
+    let (_sk, pk) = derive_test_xwing_keypair(0x73);
+
+    let mut alice = PushV2Device::create(&home, &app, "alice").await;
+    let mut bob = PushV2Device::create(&home, &app, "bob").await;
+
+    let build_legacy_kp =
+        |legacy_app: &MarmotApp, legacy_acc: &marmot_account::AccountSummary, event_byte: u8| {
+            let storage_path = legacy_app.account_storage_path(&legacy_acc.label);
+            let keys = legacy_app
+                .account_home()
+                .load_signing_keys(&legacy_acc.label)
+                .unwrap();
+            let sql_key = legacy_app
+                .sqlcipher_key(
+                    &legacy_acc.label,
+                    &keys,
+                    &storage_path,
+                    SqlcipherDatabaseKind::Session,
+                )
+                .unwrap();
+            let signer = legacy_app.account_signer_for_summary(legacy_acc).unwrap();
+            let cfg = SessionConfig::new(
+                storage_path,
+                sql_key,
+                hex::decode(&legacy_acc.account_id_hex).unwrap(),
+                Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
+                Arc::new(transport_nostr_peeler::NostrInboxSealer::new(
+                    signer.as_nostr_signer(),
+                    Arc::new(cgka_traits::SystemWallClock),
+                )),
+            )
+            .account_identity_proof_signer(signer.as_proof_signer())
+            .feature_registry(feature_registry_without_push_v2())
+            .supported_app_components(legacy_app.supported_app_component_ids());
+            async move {
+                let mut session = marmot_session::AccountDeviceSession::open(cfg).unwrap();
+                let mut kp = session.fresh_key_package().await.unwrap();
+                kp.source = Some(cgka_traits::engine::KeyPackageSource {
+                    event_id: MessageId::new(vec![event_byte; 32]),
+                });
+                kp
+            }
+        };
+
+    // Start with a non-0xf2e3 peer (Charlie) so Bob shares BOTH v2 and v1, then
+    // remove Charlie so Bob retires v1 (writing a v1 retirement tombstone).
+    let charlie_dir = tempfile::tempdir().unwrap();
+    let charlie_home = AccountHome::open(charlie_dir.path());
+    let charlie_app = app_at_with_config(&charlie_dir, relay.clone(), classical_cfg());
+    let charlie_acc = charlie_home.create_account("charlie").unwrap();
+    remember_test_member_inbox(&app, &charlie_acc.account_id_hex, RELAY);
+    remember_test_member_inbox(&charlie_app, &charlie_acc.account_id_hex, RELAY);
+    let charlie_kp = build_legacy_kp(&charlie_app, &charlie_acc, 0x78).await;
+
+    let (group, group_hex) = alice
+        .create_pair_group(&bob, "v1 reshare after retire")
+        .await;
+    bob.join_and_update(&relay, &group, &mut alice).await;
+    alice.client.refresh_routing().unwrap();
+    alice.invite(&group, charlie_kp).await;
+    bob.deliver(&relay).await;
+    alice.deliver(&relay).await;
+
+    app.set_native_push_enabled("bob", true).unwrap();
+    let bob_reg = bob
+        .share(PushPlatform::Fcm, "bob-mixed-token", &server_hex, Some(&pk))
+        .await
+        .registration;
+    alice.deliver(&relay).await;
+    assert_eq!(app.group_push_tokens("bob", &group_hex).unwrap().len(), 1);
+    assert_eq!(app.group_push_tokens("alice", &group_hex).unwrap().len(), 1);
+
+    // Removing Charlie makes all remaining leaves advertise 0xf2e3 -> Bob retires v1.
+    alice
+        .client
+        .remove_members(&group, &[&charlie_acc.account_id_hex])
+        .await
+        .unwrap();
+    bob.deliver(&relay).await;
+    assert!(bob.client.take_queued_push_registration_share());
+    bob.client.share_push_registration().await.unwrap();
+    alice.deliver(&relay).await;
+    assert!(app.group_push_tokens("bob", &group_hex).unwrap().is_empty());
+    assert!(
+        !app.group_push_token_tombstones("bob", &group_hex)
+            .unwrap()
+            .is_empty(),
+        "retiring v1 writes Bob's local v1 tombstone"
+    );
+    assert!(
+        app.group_push_tokens("alice", &group_hex)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(alice_tokens(&app, &group_hex).len(), 1);
+
+    // Now Alice adds a pre-0.24 sibling leaf of Alice's own account (without
+    // 0xf2e3). Because Alice is already a member, GroupStateChange::MemberAdded
+    // does NOT fire — only EpochChanged fires on Bob.
+    let alice2_dir = tempfile::tempdir().unwrap();
+    let alice2_home = AccountHome::open(alice2_dir.path());
+    let alice_secret = home
+        .load_signing_keys("alice")
+        .unwrap()
+        .secret_key()
+        .to_secret_hex();
+    let alice2_acc = alice2_home.import_account("alice", &alice_secret).unwrap();
+    let alice2_app = app_at_with_config(&alice2_dir, relay.clone(), classical_cfg());
+    remember_test_member_inbox(&alice2_app, &alice2_acc.account_id_hex, RELAY);
+    let alice2_cursor = relay.published_events.lock().unwrap().len();
+    let alice2_kp = build_legacy_kp(&alice2_app, &alice2_acc, 0x79).await;
+
+    let _ = bob.client.take_queued_push_registration_share();
+    alice.invite(&group, alice2_kp).await;
+    let bob_summary = bob.deliver(&relay).await;
+    assert!(
+        !bob_summary.messages.iter().any(|m| {
+            m.kind == cgka_traits::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM
+                && m.plaintext.contains("added")
+        }),
+        "adding a sibling leaf of an existing account must not emit MemberAdded"
+    );
+    assert!(
+        !bob.client
+            .runtime
+            .group_push_v2_context(&group)
+            .unwrap()
+            .all_leaves_advertise_push_v2,
+        "pre-0.24 sibling leaf drops all_leaves_advertise_push_v2 back to false"
+    );
+    assert!(
+        bob.client.take_queued_push_registration_share(),
+        "Bob must re-queue push share when a non-0xf2e3 leaf joins a coexistence group"
+    );
+    assert_eq!(
+        app.pending_push_registration_shares(
+            "bob",
+            &bob_reg.token_fingerprint,
+            bob_reg.updated_at_ms
+        )
+        .unwrap(),
+        vec![group_hex.clone()]
+    );
+
+    // Bob shares again -> publishes a fresh v1 token with owner_ts strictly
+    // above his prior retirement tombstone and clears his local v1 tombstone.
+    bob.client.share_push_registration().await.unwrap();
+    assert_eq!(app.group_push_tokens("bob", &group_hex).unwrap().len(), 1);
+    assert!(
+        app.group_push_token_tombstones("bob", &group_hex)
+            .unwrap()
+            .is_empty(),
+        "re-sharing v1 must clear Bob's stale local v1 retirement tombstone"
+    );
+
+    // Both Alice (who previously held Bob's v1 retirement tombstone) and the
+    // pre-0.24 sibling Alice2 accept Bob's re-shared v1 token, and Alice2 wakes Bob.
+    alice.deliver(&relay).await;
+    assert_eq!(
+        app.group_push_tokens("alice", &group_hex).unwrap().len(),
+        1,
+        "Alice must accept Bob's re-shared v1 token over his earlier retirement tombstone"
+    );
+    let mut alice2 = PushV2Device {
+        label: "alice".to_owned(),
+        account_id_hex: alice2_acc.account_id_hex.clone(),
+        client: alice2_app.client("alice").await.unwrap(),
+        cursor: alice2_cursor,
+    };
+    alice2.join(&relay, &group).await;
+    let alice2_v1_tokens = alice2_app.group_push_tokens("alice", &group_hex).unwrap();
+    assert_eq!(
+        alice2_v1_tokens.len(),
+        1,
+        "pre-0.24 sibling leaf must receive Bob's re-shared v1 token"
+    );
+    assert_eq!(alice2_v1_tokens[0].member_id_hex, bob.account_id_hex);
+    let server_secret =
+        secp256k1::SecretKey::from_str(&server.secret_key().to_secret_hex()).unwrap();
+    assert_eq!(
+        notifications::decrypt_push_token_for_test(
+            &alice2_v1_tokens[0].encrypted_token,
+            &server_secret
+        )
+        .unwrap(),
+        (PushPlatform::Fcm, b"bob-mixed-token".to_vec())
+    );
+    // Simulate a pre-0.24 client that ignores marmot-push-v2 gossip by clearing
+    // v2 records on alice2 so its outbound trigger exercises Bob's re-shared v1 token.
+    alice2
+        .raw_connection()
+        .execute("DELETE FROM group_push_tokens_v2", [])
+        .unwrap();
+    let from = relay.published_events.lock().unwrap().len();
+    alice2
+        .client
+        .send(&group, b"hello from pre-0.24 sibling")
+        .await
+        .unwrap();
+    assert_eq!(
+        decrypt_v1_trigger_tokens(&relay, from, &server),
+        vec![(PushPlatform::Fcm, b"bob-mixed-token".to_vec())]
+    );
+
+    // Subsequent epochs in the steady mixed coexistence group must NOT re-queue.
+    let _ = bob.client.take_queued_push_registration_share();
+    alice.self_update(&group).await;
+    bob.deliver(&relay).await;
+    assert!(
+        !bob.client.take_queued_push_registration_share(),
+        "steady coexistence group must not loop re-queuing v1 shares on subsequent epochs"
+    );
+    assert!(
+        app.pending_push_registration_shares(
+            "bob",
+            &bob_reg.token_fingerprint,
+            bob_reg.updated_at_ms
+        )
+        .unwrap()
+        .is_empty()
+    );
+
+    // A strict V2Only policy must never re-queue v1 even if all_leaves_advertise_push_v2 is false.
+    let mut strict_ctx = bob.client.runtime.group_push_v2_context(&group).unwrap();
+    strict_ctx.requires_account_identity_proof_v3 = true;
+    strict_ctx.all_leaves_advertise_push_v2 = false;
+    bob.client
+        .reconcile_push_v2_with_context(&group_hex, &strict_ctx)
+        .unwrap();
+    assert!(
+        !bob.client.take_queued_push_registration_share(),
+        "V2Only group must not re-queue a v1 share when has_current_v2 holds"
     );
 }
 
