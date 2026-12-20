@@ -63,11 +63,7 @@ async fn fixture(
     let now = crate::unix_now_seconds();
     allow_file_fetches(&storage, now);
     admit_demands(&storage.app_storage(), now, true).unwrap();
-    let asset = storage
-        .app_storage()
-        .due_attachment_acquisitions(now, 1)
-        .unwrap()
-        .remove(0);
+    let asset = first_due(&storage, now);
     if explicit {
         assert!(
             storage
@@ -107,9 +103,7 @@ async fn explicit_fixture(
 impl Fixture {
     /// One scheduler turn plus the global-permit wait it may queue.
     async fn tick(&mut self) {
-        schedule(&self.client, &self.shared, &self.http, &mut self.admission).unwrap();
-        self.admission.ready().await;
-        schedule(&self.client, &self.shared, &self.http, &mut self.admission).unwrap();
+        schedule_through_permit(&self.client, &self.shared, &self.http, &mut self.admission).await;
     }
     fn media(&self) -> crate::AccountMediaStore {
         self.client
@@ -155,12 +149,7 @@ impl Fixture {
     }
     /// The parked row's readmission due time, in the scheduler's clock.
     fn due(&self) -> Option<u64> {
-        self.storage
-            .app_storage()
-            .attachment_acquisition_status(&self.status().reference.unwrap())
-            .unwrap()
-            .unwrap()
-            .due
+        acquisition_status(&self.storage, &self.status().reference.unwrap()).due
     }
     /// Take the parked completion, then prove the row stays parked and silent
     /// across scheduler ticks. Returns the recorded headroom.
@@ -186,6 +175,34 @@ impl Fixture {
         );
         headroom
     }
+    fn receive_memory(&mut self, free: u64) -> impl Future<Output = MediaHttpDone> {
+        crate::client::boxed(move || async move {
+            self.set_free(free);
+            self.tick().await;
+            let done = self.completion().await;
+            assert!(matches!(
+                &done.completion,
+                MediaHttpCompletion::Attachment {
+                    result: Ok(crate::client::AcquiredMediaBody::Memory(_)),
+                    ..
+                }
+            ));
+            done
+        })
+    }
+
+    fn settle_memory(&mut self, done: MediaHttpDone) -> impl Future<Output = ()> {
+        crate::client::boxed(move || {
+            complete_and_settle(
+                &mut self.client,
+                done,
+                &self.shared,
+                &self.http,
+                &mut self.completions,
+            )
+        })
+    }
+
     /// Drive a file-sink completion through retention to `Ready`.
     async fn publish_file(&mut self, plain: &[u8]) {
         let done = self.completion().await;
@@ -239,12 +256,7 @@ impl Fixture {
         // Retained as a media file: counted in its row, not the database's
         // retained-byte usage.
         assert_eq!(
-            self.storage
-                .app_storage()
-                .attachment_acquisition_status(&reference)
-                .unwrap()
-                .unwrap()
-                .byte_count,
+            acquisition_status(&self.storage, &reference).byte_count,
             plain.len() as u64
         );
         assert_eq!(
@@ -938,26 +950,10 @@ async fn memory_publication_onto_a_full_disk_parks_until_room_returns() {
     let server = BodyServer::start(&plain, Framing::Fixed).await;
     let mut fixture = explicit_fixture(&server.reference, 4 * MIB).await;
     let free = 64 * MIB;
-    fixture.set_free(free);
-    fixture.tick().await;
-    let done = fixture.completion().await;
-    assert!(matches!(
-        &done.completion,
-        MediaHttpCompletion::Attachment {
-            result: Ok(crate::client::AcquiredMediaBody::Memory(_)),
-            ..
-        }
-    ));
+    let done = fixture.receive_memory(free).await;
     // The volume reports room, but writing the body hits a full disk.
     fixture.media().simulate_full_disk_for_test(true);
-    complete_and_settle(
-        &mut fixture.client,
-        done,
-        &fixture.shared,
-        &fixture.http,
-        &mut fixture.completions,
-    )
-    .await;
+    fixture.settle_memory(done).await;
     assert_eq!(fixture.state(), AttachmentTransferState::StorageBlocked);
     assert_eq!(
         fixture
@@ -997,16 +993,7 @@ async fn memory_publication_onto_a_full_disk_with_a_checkpoint_parks_for_the_sto
     let total = server.total;
     let mut fixture = explicit_fixture(&server.reference, total).await;
     let free = 2 * total + MIB;
-    fixture.set_free(free);
-    fixture.tick().await;
-    let done = fixture.completion().await;
-    assert!(matches!(
-        &done.completion,
-        MediaHttpCompletion::Attachment {
-            result: Ok(crate::client::AcquiredMediaBody::Memory(_)),
-            ..
-        }
-    ));
+    let done = fixture.receive_memory(free).await;
     let saved = fixture
         .storage
         .app_storage()
@@ -1014,14 +1001,7 @@ async fn memory_publication_onto_a_full_disk_with_a_checkpoint_parks_for_the_sto
         .unwrap();
     assert_eq!(saved, 3 * MIB, "every whole checkpoint unit is on disk");
     fixture.media().simulate_full_disk_for_test(true);
-    complete_and_settle(
-        &mut fixture.client,
-        done,
-        &fixture.shared,
-        &fixture.http,
-        &mut fixture.completions,
-    )
-    .await;
+    fixture.settle_memory(done).await;
     assert_eq!(fixture.state(), AttachmentTransferState::StorageBlocked);
     // The refusal measured the pinned space less the checkpoint.
     let target = free - saved + plain.len() as u64;
