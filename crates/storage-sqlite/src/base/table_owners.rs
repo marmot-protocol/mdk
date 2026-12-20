@@ -254,6 +254,8 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     // Groups scanned at least once, so an empty scan still sets the baseline.
     ("group_pq_key_scans", Side::App, TableClass::Ledger),
     ("group_push_gossip_state", Side::App, TableClass::Ledger),
+    ("group_push_repair_asks", Side::App, TableClass::Ledger),
+    ("group_push_repair_replies", Side::App, TableClass::Ledger),
     ("group_push_token_tombstones", Side::App, TableClass::Ledger),
     ("group_push_token_tombstones_v2", Side::App, TableClass::Ledger),
     ("group_push_tokens", Side::App, TableClass::Ledger),

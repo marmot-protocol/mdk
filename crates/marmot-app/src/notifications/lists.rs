@@ -28,8 +28,14 @@ pub(crate) const PUSH_GOSSIP_EVENT_MAX_BYTES: usize = 65_536;
 pub(crate) struct PushGossipLists {
     /// Kind 448 contents.
     pub token_lists: Vec<String>,
+    /// Input indices into `tokens` packed into each corresponding entry of
+    /// `token_lists`.
+    pub token_list_indices: Vec<Vec<usize>>,
     /// Kind 449 contents.
     pub removal_lists: Vec<String>,
+    /// Input indices into `tombstones` packed into each corresponding entry of
+    /// `removal_lists`.
+    pub removal_list_indices: Vec<Vec<usize>>,
     /// Records left out because their stored digest is not the one their fields
     /// produce.
     pub unverified_records: usize,
@@ -56,17 +62,17 @@ pub(crate) fn push_gossip_lists(
 ) -> Result<PushGossipLists, AppError> {
     let mut lists = PushGossipLists::default();
     let mut records = Vec::with_capacity(tokens.len());
-    for stored in tokens {
+    for (idx, stored) in tokens.iter().enumerate() {
         if stored.record_digest.is_some() {
-            records.push(PushTokenGossipEntry::from_record(&stored.record));
+            records.push((idx, PushTokenGossipEntry::from_record(&stored.record)));
         } else {
             lists.unverified_records += 1;
         }
     }
     let mut removals = Vec::with_capacity(tombstones.len());
-    for tombstone in tombstones {
+    for (idx, tombstone) in tombstones.iter().enumerate() {
         match &tombstone.removal {
-            Some(removal) => removals.push(PushTokenRemovalEntry::from_record(removal)),
+            Some(removal) => removals.push((idx, PushTokenRemovalEntry::from_record(removal))),
             None => lists.unsigned_tombstones += 1,
         }
     }
@@ -77,7 +83,7 @@ pub(crate) fn push_gossip_lists(
         ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
         group_id_len,
     };
-    lists.token_lists = lister.split(
+    (lists.token_lists, lists.token_list_indices) = lister.split(
         records,
         |tokens| PushTokenGossipPayload {
             v: PUSH_VERSION.to_owned(),
@@ -89,7 +95,7 @@ pub(crate) fn push_gossip_lists(
         },
         &mut lists.oversized_entries,
     )?;
-    lists.removal_lists = lister.split(
+    (lists.removal_lists, lists.removal_list_indices) = lister.split(
         removals,
         |removals| PushTokenRemovalPayload {
             v: PUSH_VERSION.to_owned(),
@@ -115,20 +121,22 @@ pub(crate) fn push_gossip_lists_v2(
     group_id_len: usize,
 ) -> Result<PushGossipLists, AppError> {
     let mut lists = PushGossipLists::default();
-    let records: Vec<push_v2::PushTokenGossipEntryV2> = tokens
+    let records: Vec<(usize, push_v2::PushTokenGossipEntryV2)> = tokens
         .iter()
-        .map(|stored| stored.record.to_entry())
+        .enumerate()
+        .map(|(idx, stored)| (idx, stored.record.to_entry()))
         .collect();
-    let removals: Vec<push_v2::PushTokenRemovalEntryV2> = tombstones
+    let removals: Vec<(usize, push_v2::PushTokenRemovalEntryV2)> = tombstones
         .iter()
-        .map(|tombstone| tombstone.removal.to_entry())
+        .enumerate()
+        .map(|(idx, tombstone)| (idx, tombstone.removal.to_entry()))
         .collect();
     let lister = Lister {
         sender_hex,
         ciphersuite,
         group_id_len,
     };
-    lists.token_lists = lister.split(
+    (lists.token_lists, lists.token_list_indices) = lister.split(
         records,
         |tokens| push_v2::PushTokenGossipPayloadV2 {
             v: push_v2::PUSH_VERSION_V2.to_owned(),
@@ -140,7 +148,7 @@ pub(crate) fn push_gossip_lists_v2(
         },
         &mut lists.oversized_entries,
     )?;
-    lists.removal_lists = lister.split(
+    (lists.removal_lists, lists.removal_list_indices) = lister.split(
         removals,
         |removals| push_v2::PushTokenRemovalPayloadV2 {
             v: push_v2::PUSH_VERSION_V2.to_owned(),
@@ -398,25 +406,26 @@ impl Lister<'_> {
     /// is returned.
     fn split<E, P>(
         &self,
-        entries: Vec<E>,
+        entries: Vec<(usize, E)>,
         payload: impl Fn(Vec<E>) -> P,
         intent: impl Fn(String) -> AppMessageIntent,
         oversized: &mut usize,
-    ) -> Result<Vec<String>, AppError>
+    ) -> Result<(Vec<String>, Vec<Vec<usize>>), AppError>
     where
         E: Serialize,
         P: Serialize,
     {
         if entries.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let fixed = self.inner_len(&intent, String::new())?
             + escaped_len(&serde_json::to_string(&payload(Vec::new()))?)?;
         let max_inner = self.max_inner_len();
-        let mut chunks: Vec<Vec<E>> = Vec::new();
+        let mut chunks: Vec<(Vec<E>, Vec<usize>)> = Vec::new();
         let mut chunk = Vec::new();
+        let mut chunk_indices = Vec::new();
         let mut chunk_len = fixed;
-        for entry in entries {
+        for (index, entry) in entries {
             let cost = escaped_len(&serde_json::to_string(&entry)?)?;
             if fixed + cost > max_inner {
                 *oversized += 1;
@@ -424,28 +433,33 @@ impl Lister<'_> {
             }
             let mut comma = usize::from(!chunk.is_empty());
             if chunk.len() == PUSH_MAX_GOSSIP_ENTRIES || chunk_len + comma + cost > max_inner {
-                chunks.push(std::mem::take(&mut chunk));
+                chunks.push((
+                    std::mem::take(&mut chunk),
+                    std::mem::take(&mut chunk_indices),
+                ));
                 chunk_len = fixed;
                 comma = 0;
             }
             chunk_len += comma + cost;
             chunk.push(entry);
+            chunk_indices.push(index);
         }
         if !chunk.is_empty() {
-            chunks.push(chunk);
+            chunks.push((chunk, chunk_indices));
         }
-        chunks
-            .into_iter()
-            .map(|chunk| {
-                let content = serde_json::to_string(&payload(chunk))?;
-                if self.inner_len(&intent, content.clone())? > max_inner {
-                    return Err(AppError::InvalidPushGossip(
-                        "push gossip list exceeds the group message size".into(),
-                    ));
-                }
-                Ok(content)
-            })
-            .collect()
+        let mut contents = Vec::with_capacity(chunks.len());
+        let mut indices = Vec::with_capacity(chunks.len());
+        for (chunk, chunk_indices) in chunks {
+            let content = serde_json::to_string(&payload(chunk))?;
+            if self.inner_len(&intent, content.clone())? > max_inner {
+                return Err(AppError::InvalidPushGossip(
+                    "push gossip list exceeds the group message size".into(),
+                ));
+            }
+            contents.push(content);
+            indices.push(chunk_indices);
+        }
+        Ok((contents, indices))
     }
 
     /// Length of the inner app event carrying `content`, with `created_at` as

@@ -6569,6 +6569,7 @@ impl AppClient {
                 };
                 self.app
                     .set_group_self_membership(&self.state.label, &group_id_hex, membership)?;
+                self.forget_push_gossip_memory_for_group(group_id);
                 if let Some(group) = self.state.groups.get_hex_mut(&group_id_hex) {
                     group.self_membership = membership;
                 }
@@ -6652,6 +6653,9 @@ impl AppClient {
         self.invalidate_terminal_pending_sends(event, summary, cleanup)?;
         if let Some(group_id) = self_arrival_group(event) {
             routes_dirty |= self.restore_joined_self_membership(event, group_id, summary)?;
+            if matches!(event, cgka_traits::engine::GroupEvent::GroupJoined { .. }) {
+                self.forget_push_gossip_memory_for_group(group_id);
+            }
             self.cleanup_stale_push_v2_tokens_best_effort(group_id);
         }
         Ok(routes_dirty)

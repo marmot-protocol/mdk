@@ -18,7 +18,7 @@ mod tests;
 use announce::PushShareTarget;
 pub(crate) use announce::{AcceptedPushAnnounce, PushAnnounceTiming, PushFetchClock};
 #[cfg(test)]
-pub(crate) use announce::{TestPushOverride, TestPushOverrideGuard};
+pub(crate) use announce::{TestPushNowGuard, TestPushOverride, TestPushOverrideGuard};
 pub(crate) use repair::PushRepairs;
 
 /// Per-group push negotiation posture derived from `GroupContext` (`0x8011`),
@@ -1426,6 +1426,9 @@ impl AppClient {
     /// Whether any owed push snapshot is ready to send once its jitter window
     /// finishes, so the worker's `Job::Push` timer stays armed until it comes due.
     pub(crate) fn has_pending_push_snapshot_jitter(&self) -> bool {
+        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+            return false;
+        }
         let now_ms = self.push_now_ms();
         match self.app.owed_group_push_snapshots(&self.state.label) {
             Ok(owed) => owed.into_iter().any(|(group_id_hex, after_epoch)| {
@@ -1444,6 +1447,9 @@ impl AppClient {
     /// fallback tick. Already-due work and held groups return `None` so
     /// `Job::Push` falls back to the retry timer instead of busy-looping.
     pub(crate) fn next_push_jitter_wait(&self) -> Option<std::time::Duration> {
+        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+            return None;
+        }
         let now_ms = self.push_now_ms();
         let mut earliest: Option<i64> = self.next_future_push_repair_due_at_ms(now_ms);
         if let Ok(owed) = self.app.owed_group_push_snapshots(&self.state.label) {
@@ -1469,6 +1475,9 @@ impl AppClient {
 
     /// Whether a snapshot this device owes can be sent now.
     pub(crate) fn has_due_push_snapshot(&self) -> bool {
+        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+            return false;
+        }
         let now_ms = self.push_now_ms();
         match self.app.owed_group_push_snapshots(&self.state.label) {
             Ok(owed) => owed.into_iter().any(|(group_id_hex, after_epoch)| {
@@ -1792,6 +1801,15 @@ impl AppClient {
                             message.source_epoch,
                             &action,
                         );
+                        let has_verified_entries = match &action {
+                            notifications::PushGossipAction::Upsert(records) => !records.is_empty(),
+                            notifications::PushGossipAction::Remove(removals) => {
+                                !removals.is_empty()
+                            }
+                        };
+                        if sender_leaf != Some(ctx.own_leaf_index) && has_verified_entries {
+                            self.clear_push_announce_retry_best_effort(&message.group_id);
+                        }
                     }
                     Err(err) => {
                         push_warning(
@@ -1973,6 +1991,11 @@ impl AppClient {
                         &verified_tokens,
                         &verified_removals,
                     );
+                    if sender_leaf != Some(ctx.own_leaf_index)
+                        && (!verified_tokens.is_empty() || !verified_removals.is_empty())
+                    {
+                        self.clear_push_announce_retry_best_effort(&message.group_id);
+                    }
                 }
             }
         }

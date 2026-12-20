@@ -115,7 +115,7 @@ async fn join_without_repair(fx: &mut Fixture) {
     fx.bob.can_fetch().await;
     // Bob owes a repair reply to Alice's first announce, which named only her
     // own record; this test is about announces.
-    *fx.bob.client.push_repairs = Default::default();
+    fx.bob.client.clear_push_repairs();
 }
 
 /// The creator has no join window and announces right after its first share;
@@ -268,18 +268,22 @@ async fn owed_join_window_announce_waits_for_the_catch_up_after_a_restart() {
     let joined_at_ms = gossip_state(&fx.carol, &group_hex).joined_at_ms;
     assert!(joined_at_ms.is_some());
 
+    // Hold EOSE on the scripted relay so the reopened client's catch-up has
+    // not run yet.
+    relay.hold_replies(Some(|_, _| true));
     let mut carol = fx.carol.reopen().await;
     assert_eq!(gossip_state(&carol, &group_hex).joined_at_ms, joined_at_ms);
     assert!(!carol.client.has_pending_push_registration_work());
 
-    // The window has ended, but the scripted relay serves the reopened
-    // client's subscriptions no stored history, so its catch-up has not run.
+    // The window has ended, but the scripted relay has not served the reopened
+    // client's subscriptions yet, so its catch-up has not run.
     end_join_windows(&mut carol);
     carol.client.push_announce_timing.catch_up_settle = Duration::ZERO;
     assert!(!retry(&mut carol).await);
     assert!(!carol.client.has_pending_push_registration_work());
     assert!(sent_updates(&carol, 0).is_empty());
 
+    relay.hold_replies(None);
     carol.can_fetch().await;
     assert!(carol.client.has_pending_push_registration_work());
     assert!(!retry(&mut carol).await);
@@ -702,6 +706,7 @@ async fn a_new_join_window_owes_its_own_announce() {
             joining_since_ms: Some(window.joining_since_ms.unwrap() - 1),
             app_event_ids: vec!["an announce from the old window".to_owned()],
             settles_owed: None,
+            retry_from: None,
         },
     );
     assert!(!fx.bob.client.has_pending_push_registration_work());
@@ -1024,5 +1029,511 @@ async fn small_group_join_window_applies_randomized_jitter_past_base_window() {
     assert!(
         fx.bob.client.has_due_push_announce(),
         "small-group joiner must become due once the 30 s jitter ceiling passes"
+    );
+}
+
+/// Regression for #4666 (failure modes 1 & 3): repeated short mobile foreground
+/// sessions (~8 s each) separated by runtime restarts must wake sooner than the
+/// 15 s fallback, durably accumulate `join_window_counted_ms`, keep the drawn
+/// join-window jitter stable across restarts, and converge on a kind 447
+/// announce rather than persisting 0 ms forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn short_mobile_sessions_across_restarts_accumulate_join_window_and_settle() {
+    let mut fx = Fixture::new().await;
+    let relay = fx.relay.clone();
+    let group = fx.group.clone();
+    let group_hex = fx.group_hex();
+    fx.alice
+        .invite(&group, &[fx.carol.account_id_hex.as_str()])
+        .await;
+    fx.carol.join(&relay, &group).await;
+    finish_post_join_fetch(&fx.carol, &group);
+
+    let mut carol = fx.carol;
+    let mut now_ms = notifications::unix_now_ms();
+    let mut announced = false;
+
+    for session in 0..20 {
+        let session_start = now_ms;
+        carol.client.test_push_device_can_fetch = Some(true);
+        carol.client.test_push_now_ms = Some(now_ms);
+        carol.client.advance_push_join_windows().await;
+
+        while now_ms - session_start < 8_000 {
+            let tick_now = tokio::time::Instant::now();
+            let fallback = tick_now + Duration::from_secs(15);
+            let Some(deadline) = carol
+                .client
+                .next_push_job_deadline(tick_now, Some(fallback))
+            else {
+                break;
+            };
+            let wait_ms = i64::try_from(deadline.saturating_duration_since(tick_now).as_millis())
+                .unwrap_or(i64::MAX);
+            if (now_ms - session_start) + wait_ms > 8_000 {
+                break;
+            }
+            now_ms += wait_ms;
+            carol.client.test_push_now_ms = Some(now_ms);
+            carol.client.advance_push_join_windows().await;
+            if carol.client.has_pending_push_registration_work() {
+                assert!(!retry(&mut carol).await);
+            }
+            if gossip_state(&carol, &group_hex)
+                .last_announced_at_ms
+                .is_some()
+            {
+                announced = true;
+                break;
+            }
+        }
+        if session == 0 {
+            let first_session_counted_ms = gossip_state(&carol, &group_hex).join_window_counted_ms;
+            assert!(
+                first_session_counted_ms > 0,
+                "an 8 s foreground session after EOSE must durably persist join_window_counted_ms"
+            );
+        }
+        if announced {
+            break;
+        }
+        // Simulate mobile backgrounding and runtime destruction between sessions.
+        now_ms = session_start + 60_000;
+        carol = carol.reopen().await;
+    }
+
+    assert!(
+        announced,
+        "repeated 8 s mobile sessions must complete the join window and publish kind 447 (counted={} ms)",
+        gossip_state(&carol, &group_hex).join_window_counted_ms
+    );
+    let state = gossip_state(&carol, &group_hex);
+    assert_eq!(state.joining_since_ms, None);
+    assert!(state.last_announced_at_ms.is_some());
+}
+
+/// Regression for #4666 (failure mode 2): a dead/unresponsive relay on an
+/// unrelated group must not delay push gossip for healthy groups, a dead relay
+/// alongside a healthy relay on the same group must fall back within a short
+/// mobile-friendly timeout (not 5 minutes), and a group whose only relay is
+/// dead must never falsely count offline time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dead_relay_on_unrelated_group_or_peer_relay_does_not_starve_push_gossip() {
+    const HEALTHY_RELAY: &str = "wss://healthy.example";
+    const DEAD_RELAY: &str = "wss://dead.example";
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let account = home.create_account("alice").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![HEALTHY_RELAY.to_owned()],
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
+    )
+    .with_test_relay_client(relay.clone());
+
+    let (healthy_group, mixed_group, dead_only_group) = {
+        let mut client = app.client(&account.label).await.unwrap();
+        let healthy = client
+            .create_group_with_options(
+                "healthy-only",
+                &[],
+                AppCreateGroupOptions {
+                    relays: Some(vec![HEALTHY_RELAY.to_owned()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        let mixed = client
+            .create_group_with_options(
+                "healthy-and-dead",
+                &[],
+                AppCreateGroupOptions {
+                    relays: Some(vec![HEALTHY_RELAY.to_owned(), DEAD_RELAY.to_owned()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        let dead_only = client
+            .create_group_with_options(
+                "dead-only",
+                &[],
+                AppCreateGroupOptions {
+                    relays: Some(vec![DEAD_RELAY.to_owned()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        (healthy, mixed, dead_only)
+    };
+
+    // Hold replies on DEAD_RELAY to simulate an unreachable/stalled relay.
+    relay.hold_replies(Some(|_, endpoint| endpoint.0 == DEAD_RELAY));
+    let mut client = app.client(&account.label).await.unwrap();
+    client.sync().await.unwrap();
+    relay.replies_handled().await;
+
+    // Account-wide EOSE is incomplete because DEAD_RELAY never answers.
+    let input = client.adapter.account_subscription_input().await;
+    assert!(!input.complete && input.any);
+
+    let healthy_hex = hex::encode(healthy_group.as_slice());
+    let mixed_hex = hex::encode(mixed_group.as_slice());
+    let dead_only_hex = hex::encode(dead_only_group.as_slice());
+    let start_ms = notifications::unix_now_ms();
+    for group_hex in [&healthy_hex, &mixed_hex, &dead_only_hex] {
+        app.record_group_push_announce_owed(&account.label, group_hex, start_ms)
+            .unwrap();
+    }
+
+    // t = 0 s: healthy group starts its fetch stretch immediately on EOSE.
+    client.test_push_now_ms = Some(start_ms);
+    client.advance_push_join_windows().await;
+
+    // t = 6 s: healthy group is settled and announces without waiting on DEAD_RELAY;
+    // mixed group has passed its short mobile catch-up timeout and started its stretch;
+    // dead-only group still has zero EOSE and does not announce.
+    client.test_push_now_ms = Some(start_ms + 6_000);
+    assert!(
+        !client
+            .retry_pending_push_registration_shares_best_effort()
+            .await
+    );
+    assert_eq!(
+        app.group_push_gossip_state(&account.label, &healthy_hex)
+            .unwrap()
+            .unwrap()
+            .announce_owed_at_ms,
+        None,
+        "healthy group must announce without being blocked by an unrelated dead relay"
+    );
+    assert!(
+        app.group_push_gossip_state(&account.label, &dead_only_hex)
+            .unwrap()
+            .unwrap()
+            .announce_owed_at_ms
+            .is_some(),
+        "dead-only group with zero EOSE must not announce"
+    );
+
+    // t = 12 s: well inside a short mobile session (far below old 5 min timeout),
+    // mixed group settles on its healthy relay and announces, while dead-only still waits.
+    client.test_push_now_ms = Some(start_ms + 12_000);
+    assert!(
+        !client
+            .retry_pending_push_registration_shares_best_effort()
+            .await
+    );
+    assert_eq!(
+        app.group_push_gossip_state(&account.label, &mixed_hex)
+            .unwrap()
+            .unwrap()
+            .announce_owed_at_ms,
+        None,
+        "mixed group with one healthy relay must fall back and announce within a short session"
+    );
+    assert!(
+        app.group_push_gossip_state(&account.label, &dead_only_hex)
+            .unwrap()
+            .unwrap()
+            .announce_owed_at_ms
+            .is_some(),
+        "dead-only group with zero EOSE must never announce while offline"
+    );
+}
+
+/// Regression for #4666 (failure mode 4): when a kind 447 announce receives no
+/// repair response and peer leaves are still missing push records, the announcer
+/// schedules bounded retries with backoff (surviving restart) and stops at the
+/// retry cap instead of waiting 7 days or spamming empty/no-push groups; when a
+/// peer kind 448/449 repair reply arrives, pending retries cancel immediately.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unresponded_announce_retries_with_bounded_backoff_and_cancels_on_repair() {
+    let mut fx = Fixture::new().await;
+    let relay = fx.relay.clone();
+    let group = fx.group.clone();
+    let group_hex = fx.group_hex();
+    // Alice invites Carol without sending her snapshot, and both Alice and Bob
+    // stay offline so Carol's kind 447 receives no repair reply.
+    fx.alice
+        .invite(&group, &[fx.carol.account_id_hex.as_str()])
+        .await;
+    fx.carol.join(&relay, &group).await;
+    finish_post_join_fetch(&fx.carol, &group);
+
+    let mut now_ms = notifications::unix_now_ms();
+    let mut carol = fx.carol;
+    carol.client.test_push_now_ms = Some(now_ms);
+    carol.can_fetch().await;
+    end_join_windows(&mut carol);
+
+    // Initial announce goes out; peers are offline so Carol still lacks Alice's
+    // and Bob's records.
+    let from = gossip_sent(&carol);
+    assert!(!retry(&mut carol).await);
+    assert_eq!(sent_updates(&carol, from).len(), 1, "initial announce");
+    // While waiting for the first retry backoff, active 15 s push timing is not
+    // owed (the worker rests on a future wall deadline instead of polling).
+    assert!(
+        !carol.client.push_timing_owed(),
+        "future retry backoff must not spin 15 s push timing"
+    );
+
+    // Reopen Carol and advance across three bounded retry windows (generous
+    // margins past each backoff + jitter tier), asserting one retry per tier
+    // and then silence at the cap (never spamming empty/no-push groups).
+    let mut retry_announces = 0usize;
+    for jump_ms in [5 * 60_000_i64, 20 * 60_000, 60 * 60_000, 120 * 60_000] {
+        carol = carol.reopen().await;
+        now_ms += jump_ms;
+        carol.client.test_push_now_ms = Some(now_ms);
+        carol.can_fetch().await;
+        let before = gossip_sent(&carol);
+        if carol.client.has_pending_push_registration_work() {
+            assert!(!retry(&mut carol).await);
+        }
+        retry_announces += sent_updates(&carol, before).len();
+    }
+    assert_eq!(
+        retry_announces, 3,
+        "unresponded announce must retry at most 3 bounded times and then stop"
+    );
+    assert!(!carol.client.push_timing_owed());
+    assert!(!carol.client.has_pending_push_registration_work());
+
+    // Now test early cancellation: Dave joins, misses snapshot, announces once,
+    // and Alice replies with kind 448 -> Dave's pending retry cancels immediately.
+    fx.alice
+        .invite(&group, &[fx.dave.account_id_hex.as_str()])
+        .await;
+    fx.dave.join(&relay, &group).await;
+    finish_post_join_fetch(&fx.dave, &group);
+    let mut dave_now_ms = notifications::unix_now_ms();
+    fx.dave.client.test_push_now_ms = Some(dave_now_ms);
+    fx.dave.can_fetch().await;
+    end_join_windows(&mut fx.dave);
+    let dave_from = gossip_sent(&fx.dave);
+    assert!(!retry(&mut fx.dave).await);
+    assert_eq!(sent_updates(&fx.dave, dave_from).len(), 1);
+
+    // Alice receives Dave's announce and sends a kind 448 repair reply.
+    fx.alice.can_fetch().await;
+    fx.alice.client.push_announce_timing.repair_slot = Duration::ZERO;
+    fx.alice.receive(&relay).await;
+    assert!(!fx.alice.client.send_due_push_repairs().await);
+
+    // Dave receives Alice's repair reply; advancing hours sends zero retries.
+    fx.dave.receive(&relay).await;
+    assert!(
+        !held(&fx.dave, &group_hex).is_empty(),
+        "Dave received peer push tokens from repair reply"
+    );
+    dave_now_ms += 4 * 60 * 60_000;
+    fx.dave.client.test_push_now_ms = Some(dave_now_ms);
+    fx.dave.client.advance_push_join_windows().await;
+    let dave_after_repair = gossip_sent(&fx.dave);
+    assert!(!fx.dave.client.has_pending_push_registration_work());
+    assert!(!retry(&mut fx.dave).await);
+    assert!(
+        sent_updates(&fx.dave, dave_after_repair).is_empty(),
+        "receiving a kind 448 repair reply must cancel any scheduled announce retry"
+    );
+}
+
+/// Regression for #4666: a group configured with one healthy relay and one
+/// dead/silent relay must still make durable join-window progress across
+/// repeated 8 s mobile foreground sessions using the production per-group
+/// fetch clock (without `test_push_device_can_fetch`), rather than resetting at
+/// 0 ms on every restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_relay_short_mobile_sessions_accumulate_join_window_across_restarts() {
+    const HEALTHY_RELAY: &str = "wss://healthy.example";
+    const DEAD_RELAY: &str = "wss://dead.example";
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relays(
+        dir.path(),
+        vec![HEALTHY_RELAY.to_owned(), DEAD_RELAY.to_owned()],
+    )
+    .with_test_relay_client(relay.clone());
+
+    let alice_acc = home.create_account("alice").unwrap();
+    let bob_acc = home.create_account("bob").unwrap();
+    remember_test_member_inbox(&app, &alice_acc.account_id_hex, HEALTHY_RELAY);
+    remember_test_member_inbox(&app, &bob_acc.account_id_hex, HEALTHY_RELAY);
+
+    let mut alice = Device::open(&app, "alice", &alice_acc.account_id_hex, 0).await;
+    let mut bob = Device::open(&app, "bob", &bob_acc.account_id_hex, 0).await;
+    let group = alice
+        .client
+        .create_group_with_options(
+            "mixed-relay-mobile",
+            &[bob.account_id_hex.as_str()],
+            AppCreateGroupOptions {
+                relays: Some(vec![HEALTHY_RELAY.to_owned(), DEAD_RELAY.to_owned()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    bob.join(&relay, &group).await;
+    finish_post_join_fetch(&bob, &group);
+    let group_hex = hex::encode(group.as_slice());
+
+    // Keep DEAD_RELAY silent forever so every session starts with partial EOSE.
+    relay.hold_replies(Some(|_, endpoint| endpoint.0 == DEAD_RELAY));
+
+    let mut now_ms = notifications::unix_now_ms();
+    let mut announced = false;
+    let mut prev_counted_ms = 0_i64;
+    for session in 0..30 {
+        bob = bob.reopen().await;
+        relay.replies_handled().await;
+        // Simulate an 8 s foreground session driving the real per-group fetch
+        // clock via next_push_job_deadline (no test_push_device_can_fetch override).
+        let session_end = now_ms + 8_000;
+        bob.client.test_push_now_ms = Some(now_ms);
+        bob.client.advance_push_join_windows().await;
+        let tick_now = tokio::time::Instant::now();
+        let fallback = tick_now + Duration::from_secs(15);
+        loop {
+            let next_wait = bob
+                .client
+                .next_push_job_deadline(tick_now, Some(fallback))
+                .expect("open join window keeps Job::Push armed")
+                .saturating_duration_since(tick_now);
+            let step_ms = i64::try_from(next_wait.as_millis()).unwrap();
+            if now_ms + step_ms > session_end {
+                break;
+            }
+            now_ms += step_ms;
+            bob.client.test_push_now_ms = Some(now_ms);
+            let from = gossip_sent(&bob);
+            assert!(!retry(&mut bob).await);
+            if !sent_updates(&bob, from).is_empty() {
+                announced = true;
+                break;
+            }
+            if gossip_state(&bob, &group_hex).joining_since_ms.is_none() {
+                announced = true;
+                break;
+            }
+        }
+        let counted_ms = gossip_state(&bob, &group_hex).join_window_counted_ms;
+        if session == 0 {
+            assert!(
+                counted_ms > 0,
+                "first 8 s session on a mixed healthy/dead relay group must persist >0 ms join-window progress"
+            );
+        }
+        if announced {
+            break;
+        }
+        assert!(
+            counted_ms >= prev_counted_ms,
+            "persisted join_window_counted_ms must grow monotonically across restarts (session {session}: {counted_ms} < {prev_counted_ms})"
+        );
+        prev_counted_ms = counted_ms;
+        // Backgrounded for 60 s before next short foreground session.
+        now_ms = session_end + 60_000;
+    }
+
+    assert!(
+        announced,
+        "mixed healthy/dead relay group must converge on a kind 447 announce across repeated 8 s sessions"
+    );
+    assert_eq!(gossip_state(&bob, &group_hex).joining_since_ms, None);
+}
+
+/// Regression for #4666 review feedback: peers without push registrations
+/// (desktop, CLI, or notifications denied) must not trigger bounded kind 447
+/// retry chains on steady-state token changes, periodic 7-day announces, or
+/// post-snapshot join-window announces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_push_peer_does_not_trigger_announce_retry_chains() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = super::push_token_reshare::app_at(&dir, relay.clone());
+    let server = nostr::prelude::Keys::generate();
+
+    let mut alice = Device::create(&home, &app, "alice").await;
+    let mut bob_no_push = Device::create(&home, &app, "bob-no-push").await;
+    let mut carol = Device::create(&home, &app, "carol").await;
+
+    let group = alice
+        .client
+        .create_group("mixed-push-and-cli", &[&bob_no_push.account_id_hex])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let group_hex = hex::encode(group.as_slice());
+    bob_no_push.join(&relay, &group).await;
+    alice.can_fetch().await;
+    alice.register("alice-token-1", &server);
+    assert_eq!(alice.share().await.succeeded_groups, 1);
+    bob_no_push.receive(&relay).await;
+    // Bob deliberately never registers a push token.
+
+    // 1. Alice's token change in a group with a non-push peer must not arm a
+    // bounded retry chain.
+    let mut now_ms = notifications::unix_now_ms();
+    alice.client.test_push_now_ms = Some(now_ms);
+    alice.register("alice-token-2", &server);
+    assert_eq!(alice.share().await.succeeded_groups, 1);
+    assert!(!retry(&mut alice).await);
+    assert_eq!(
+        gossip_state(&alice, &group_hex).announce_retry_after_ms,
+        None,
+        "token-change announce in a group with a non-push peer must not schedule retries"
+    );
+
+    // 2. Alice's 7-day periodic announce in a group with a non-push peer must
+    // not arm a bounded retry chain.
+    now_ms += 8 * 24 * 60 * 60 * 1_000;
+    alice.client.test_push_now_ms = Some(now_ms);
+    alice.can_fetch().await;
+    alice.client.note_push_announce_after_send(&group);
+    assert!(!retry(&mut alice).await);
+    assert_eq!(
+        gossip_state(&alice, &group_hex).announce_retry_after_ms,
+        None,
+        "periodic 7-day announce in a group with a non-push peer must not schedule retries"
+    );
+
+    // 3. Carol joins, receives Alice's post-add snapshot (so Carol has Alice's
+    // token while Bob has no push), and closes her join window -> zero retries.
+    alice.invite(&group, &[carol.account_id_hex.as_str()]).await;
+    assert!(!retry(&mut alice).await);
+    carol.join(&relay, &group).await;
+    carol.receive(&relay).await;
+    finish_post_join_fetch(&carol, &group);
+    carol.can_fetch().await;
+    end_join_windows(&mut carol);
+    let carol_from = gossip_sent(&carol);
+    assert!(!retry(&mut carol).await);
+    assert_eq!(sent_updates(&carol, carol_from).len(), 1);
+    assert_eq!(
+        gossip_state(&carol, &group_hex).announce_retry_after_ms,
+        None,
+        "join-window announce after receiving a peer snapshot must not schedule retries for a non-push peer"
     );
 }
