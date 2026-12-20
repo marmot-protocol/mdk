@@ -224,6 +224,18 @@ async fn a_staged_draft_file_survives_saves_and_restart_and_sends_with_the_draft
     forged[0].plaintext_sha256 = hex::encode(Sha256::digest(b"other bytes"));
     assert!(matches!(
         runtime
+            .send_message_draft("alice", &group, revision.clone(), forged.clone())
+            .await,
+        Err(AppError::InvalidMessageDraft(_))
+    ));
+    assert_eq!(
+        app.selected_message_draft("alice", &group_hex)
+            .unwrap()
+            .revision,
+        revision
+    );
+    assert!(matches!(
+        runtime
             .submit_prepared_media_snapshot(
                 "alice",
                 &group,
@@ -569,6 +581,24 @@ async fn draft_image_attachments_strip_exif_on_staging_upload_and_captured_admis
     );
     let mut forged = legacy_refs.clone();
     forged[0].plaintext_sha256 = hex::encode(Sha256::digest(b"forged"));
+    assert!(matches!(
+        runtime
+            .send_message_draft("alice", &group, legacy.revision.clone(), forged.clone())
+            .await,
+        Err(AppError::InvalidMessageDraft(_))
+    ));
+    assert!(matches!(
+        runtime
+            .submit_message_draft(
+                "alice",
+                &group,
+                legacy.revision.clone(),
+                forged.clone(),
+                "legacy-draft-forged".into(),
+            )
+            .await,
+        Err(AppError::InvalidMessageDraft(_))
+    ));
     assert!(matches!(
         runtime
             .submit_prepared_media_snapshot(

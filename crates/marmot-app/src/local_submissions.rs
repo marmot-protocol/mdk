@@ -8,7 +8,7 @@ use cgka_traits::app_event::MarmotAppEvent as MarmotInnerEvent;
 use cgka_traits::storage::{GroupStorage, StorageProvider};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use storage_sqlite::LocalSubmission;
+use storage_sqlite::{LocalSubmission, SelectedMessageDraftContent, SqliteAccountStorage};
 
 use crate::messages::{AppMessageIntent, build_inner_event_with_media_reply, encode_inner_event};
 use crate::{
@@ -492,7 +492,13 @@ impl MarmotApp {
                     let selected = selected
                         .draft
                         .ok_or_else(|| AppError::InvalidMessageDraft("draft is empty".into()))?;
-                    if !draft_media_describes_refs(&selected, &request.attachments) {
+                    if !self.draft_media_matches_refs(
+                        &account.label,
+                        storage,
+                        revision,
+                        &selected,
+                        &request.attachments,
+                    )? {
                         return Err(AppError::InvalidMessageDraft(
                             "prepared media must match the selected draft".into(),
                         ));
@@ -505,29 +511,15 @@ impl MarmotApp {
                     let selected = storage.app_storage().selected_message_draft(&group_hex)?;
                     match selected.draft.filter(|_| selected.revision == *revision) {
                         Some(selected) => {
-                            let plaintext_hashes = storage
-                                .app_storage()
-                                .message_draft_plaintext_hashes(revision)
-                                .map_err(|error| {
-                                    crate::drafts::revision_error(error, &group_hex)
-                                })?;
                             let hashes_match = selected.content.trim() == request.content.trim()
                                 && selected.reply_to_message_id_hex == request.reply_to
-                                && draft_media_describes_refs(&selected, &request.attachments)
-                                && plaintext_hashes.len() == request.attachments.len()
-                                && (plaintext_hashes.iter().zip(&request.attachments).all(
-                                    |(hash, reference)| {
-                                        hex::decode(&reference.plaintext_sha256)
-                                            .is_ok_and(|submitted| submitted.as_slice() == hash)
-                                    },
-                                ) || self.pre_upgrade_draft_attachments_match_sanitized(
+                                && self.draft_media_matches_refs(
                                     &account.label,
                                     storage,
                                     revision,
                                     &selected,
-                                    &plaintext_hashes,
                                     &request.attachments,
-                                )?);
+                                )?;
                             if !hashes_match {
                                 return Err(AppError::InvalidMessageDraft(
                                     "captured media must describe the draft selected for consumption".into(),
@@ -700,6 +692,44 @@ impl MarmotApp {
             self.notify_draft_changed(&account.label, &group_hex);
         }
         Ok((result.0, result.1))
+    }
+
+    pub(crate) fn draft_media_matches_refs(
+        &self,
+        account_label: &str,
+        storage: &SqliteAccountStorage,
+        revision: &MessageDraftRevision,
+        draft: &SelectedMessageDraftContent,
+        references: &[MediaAttachmentReference],
+    ) -> Result<bool, AppError> {
+        if !draft_media_describes_refs(draft, references) {
+            return Ok(false);
+        }
+        if references.is_empty() {
+            return Ok(true);
+        }
+        let hashes = storage
+            .app_storage()
+            .message_draft_plaintext_hashes(revision)
+            .map_err(|error| crate::drafts::revision_error(error, revision.group_id_hex()))?;
+        if hashes.len() != references.len() {
+            return Ok(false);
+        }
+        if hashes.iter().zip(references).all(|(hash, reference)| {
+            let mut submitted = [0; 32];
+            hex::decode_to_slice(&reference.plaintext_sha256, &mut submitted).is_ok()
+                && submitted == *hash
+        }) {
+            return Ok(true);
+        }
+        self.pre_upgrade_draft_attachments_match_sanitized(
+            account_label,
+            storage,
+            revision,
+            draft,
+            &hashes,
+            references,
+        )
     }
 
     /// Fallback for pre-upgrade drafts saved before outbound image metadata
