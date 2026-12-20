@@ -24,7 +24,6 @@ use cgka_traits::ratchet_tree_reference::{
 use cgka_traits::storage::AccountDeviceSignerStorage as _;
 use cgka_traits::{
     EngineError, InboxSealer as _, MemberId, RatchetTreeCustodyStorage as _, StorageProvider as _,
-    Timestamp,
 };
 use nostr_sdk::prelude::{Event as NostrSdkEvent, FinalizeEvent as _, Keys};
 use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension, Extension};
@@ -41,8 +40,10 @@ use storage_sqlite::SqliteAccountStorage;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use transport_nostr_peeler::{KIND_MARMOT_GROUP_MESSAGE, KIND_MARMOT_WELCOME_RUMOR};
 
+use super::invite_plans::{deliver_new, register_directory_member};
 use super::*;
 use crate::AppBlobEndpoint;
+use crate::client::boxed;
 use crate::messages::AppMessageIntent;
 
 #[expect(
@@ -179,6 +180,10 @@ impl SendBlossomServer {
 
     fn delete_records(&self) -> Vec<(String, String)> {
         self.state.lock().unwrap().deletes.clone()
+    }
+
+    fn blob_keys(&self) -> BTreeSet<String> {
+        self.state.lock().unwrap().blobs.keys().cloned().collect()
     }
 
     fn blob_count(&self) -> usize {
@@ -527,28 +532,11 @@ fn app_with_send_config(
     app
 }
 
-fn register_directory_member(
-    fetcher: &MemberResolutionDirectoryFetcher,
-    account: &AccountSummary,
-    kp: KeyPackage,
-    inbox_relay: &str,
-) {
-    let mut events = fetcher.events.lock().unwrap();
-    events.push(member_resolution_key_package_event(account, kp));
-    events.push(NostrTransportEvent::new_unsigned(
-        account.account_id_hex.clone(),
-        KIND_NIP65_RELAY_LIST,
-        vec![vec!["r".into(), inbox_relay.into()]],
-        String::new(),
-        &cgka_traits::SystemWallClock,
-    ));
-    events.push(NostrTransportEvent::new_unsigned(
-        account.account_id_hex.clone(),
-        KIND_MARMOT_INBOX_RELAY_LIST,
-        vec![vec!["relay".into(), inbox_relay.into()]],
-        String::new(),
-        &cgka_traits::SystemWallClock,
-    ));
+fn create_accounts(app: &MarmotApp, labels: &[&str]) {
+    let home = app.account_home();
+    for label in labels {
+        home.create_account(label).unwrap();
+    }
 }
 
 struct TestAccountIdentitySigner(Keys);
@@ -573,8 +561,7 @@ fn build_variant_key_package(
     provider: &impl OpenMlsProvider,
     sig_keys: &SignatureKeyPair,
     supported_components: &[u16],
-    with_0xf2e1: bool,
-    with_0x800d: bool,
+    leaf: TreeSupport,
 ) -> KeyPackage {
     let account_bytes = hex::decode(account_id_hex).unwrap();
     let proof = account_identity_proof_component(
@@ -592,7 +579,7 @@ fn build_variant_key_package(
     advertised.remove(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
     advertised.insert(APP_COMPONENTS_COMPONENT_ID);
     advertised.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
-    if with_0x800d {
+    if !matches!(leaf, TreeSupport::Legacy) {
         advertised.insert(ACCOUNT_DEVICES_COMPONENT_ID);
     } else {
         advertised.remove(&ACCOUNT_DEVICES_COMPONENT_ID);
@@ -616,7 +603,7 @@ fn build_variant_key_package(
         ExtensionType::AppDataDictionary,
         ExtensionType::Unknown(0xF2D1),
     ];
-    if with_0xf2e1 {
+    if matches!(leaf, TreeSupport::Reference) {
         supported_ext.push(ExtensionType::Unknown(
             RATCHET_TREE_REFERENCE_EXTENSION_TYPE,
         ));
@@ -655,8 +642,6 @@ fn build_variant_key_package(
 fn generate_synthetic_member(
     label: &str,
     supported_components: &[u16],
-    with_0xf2e1: bool,
-    with_0x800d: bool,
 ) -> (AccountSummary, KeyPackage) {
     let keys = Keys::generate();
     let acct_hex = keys.public_key().to_hex();
@@ -668,8 +653,7 @@ fn generate_synthetic_member(
         &provider,
         &sig_keys,
         supported_components,
-        with_0xf2e1,
-        with_0x800d,
+        TreeSupport::Reference,
     );
     let summary = AccountSummary {
         label: label.to_owned(),
@@ -683,6 +667,8 @@ fn generate_synthetic_member(
 }
 
 const RELAY: &str = "wss://relay.example";
+
+const CAP_TIGHT: &str = "wss://cap-tight.example";
 
 enum TreeSupport {
     Reference,
@@ -818,50 +804,22 @@ async fn publish_variant(
             &provider,
             &signer,
             &app.supported_app_component_ids(),
-            false,
-            matches!(variant, TreeSupport::Inline),
+            variant,
         );
         register_directory_member(fetcher, &account, kp, inbox_relay);
     }
     account
 }
 
-async fn deliver_to_client(client: &mut AppClient, relay: &ScriptedPushRelayClient) {
-    let events = relay.published_events.lock().unwrap().clone();
-    let account = client
-        .app
-        .account_home()
-        .account(&client.state.label)
-        .unwrap();
-    for event in &events {
-        let plane = match event.kind {
-            1059 if event.tags.iter().any(|tag| {
-                tag.first().is_some_and(|v| v == "p") && tag.get(1) == Some(&account.account_id_hex)
-            }) =>
-            {
-                cgka_traits::TransportDeliveryPlane::AccountInbox
-            }
-            KIND_MARMOT_GROUP_MESSAGE => cgka_traits::TransportDeliveryPlane::Group,
-            _ => continue,
-        };
-        client
-            .ingest_received_delivery(cgka_traits::TransportDelivery {
-                account_id: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
-                group_id_hint: None,
-                message: event.to_transport_message().unwrap(),
-                received_at: Timestamp(unix_now_seconds()),
-                source: cgka_traits::TransportDeliverySource {
-                    transport: cgka_traits::transport::TransportSource("nostr".into()),
-                    plane,
-                    endpoint: None,
-                    subscription_id: None,
-                    wire: None,
-                },
-            })
-            .await
-            .unwrap();
-    }
-    let _ = client.sync().await;
+fn deliver_to_client<'a>(
+    client: &'a mut AppClient,
+    relay: &'a ScriptedPushRelayClient,
+) -> impl Future<Output = ()> + 'a {
+    boxed(move || async move {
+        let mut cursor = 0;
+        boxed(|| deliver_new(client, relay, &mut cursor)).await;
+        let _ = boxed(|| client.sync()).await;
+    })
 }
 
 fn add_capable_members(
@@ -874,8 +832,7 @@ fn add_capable_members(
 ) {
     let supported_components = app.supported_app_component_ids();
     for i in 0..count {
-        let (acct, kp) =
-            generate_synthetic_member(&format!("{prefix}-{i}"), &supported_components, true, true);
+        let (acct, kp) = generate_synthetic_member(&format!("{prefix}-{i}"), &supported_components);
         register_directory_member(fetcher, &acct, kp, inbox);
         remember_test_member_inbox(app, &acct.account_id_hex, inbox);
         accounts.push(acct.account_id_hex);
@@ -913,6 +870,23 @@ fn group_message_count(relay: &ScriptedPushRelayClient) -> usize {
         .iter()
         .filter(|e| e.kind == KIND_MARMOT_GROUP_MESSAGE)
         .count()
+}
+
+fn largest_welcome(relay: &ScriptedPushRelayClient, recipient: &AccountSummary) -> Option<usize> {
+    relay
+        .published_events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            e.kind == 1059
+                && e.tags.iter().any(|t| {
+                    t.first().is_some_and(|k| k == "p")
+                        && t.get(1) == Some(&recipient.account_id_hex)
+                })
+        })
+        .map(|e| serde_json::to_vec(e).unwrap().len())
+        .max()
 }
 
 async fn setup_large_capable_group(
@@ -963,11 +937,7 @@ async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline()
         ],
         &[],
     );
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("bob").unwrap();
-    home.create_account("carol").unwrap();
-    home.create_account("dave").unwrap();
+    create_accounts(&app, &["alice", "bob", "carol", "dave"]);
 
     let peers = Members::new(&app, &relay, &fetcher);
     let (mut bob, bob_acc) = peers.open("bob", TreeSupport::Reference, RELAY).await;
@@ -1050,7 +1020,13 @@ async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline()
     assert_eq!(inner_padded, padded_len(inner_padded).unwrap());
     assert!(
         add_put.signer_pubkey.as_deref()
-            != Some(home.account("alice").unwrap().account_id_hex.as_str()),
+            != Some(
+                app.account_home()
+                    .account("alice")
+                    .unwrap()
+                    .account_id_hex
+                    .as_str()
+            ),
         "ephemeral key must not equal inviter identity"
     );
     if puts_a.len() >= 2 {
@@ -1197,10 +1173,7 @@ async fn a_later_invite_too_large_for_the_inbox_goes_by_reference_under_the_inli
     .with_ratchet_tree_inline_threshold_for_test(
         cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES,
     );
-    let home = app.account_home();
-    for name in ["alice", "bob", "carol", "dave", "erin"] {
-        home.create_account(name).unwrap();
-    }
+    create_accounts(&app, &["alice", "bob", "carol", "dave", "erin"]);
     let peers = Members::new(&app, &relay, &fetcher);
     let (mut bob, bob_acc) = peers.open("bob", TreeSupport::Reference, TIGHT_INBOX).await;
     let (mut carol, carol_acc) = peers.open("carol", TreeSupport::Reference, RELAY).await;
@@ -1265,9 +1238,7 @@ async fn pr5_app_r5_upload_failure_fallback_or_typed_refusal() {
         blossom: blossom1,
         app: app1,
     } = SendFixture::new(&[]);
-    let home1 = app1.account_home();
-    home1.create_account("alice").unwrap();
-    home1.create_account("bob").unwrap();
+    create_accounts(&app1, &["alice", "bob"]);
     let peers = Members::new(&app1, &relay1, &fetcher1);
     let (mut bob1, bob1_acc) = peers.open("bob", TreeSupport::Reference, RELAY).await;
     let mut alice1 = app1.client("alice").await.unwrap();
@@ -1294,9 +1265,7 @@ async fn pr5_app_r5_upload_failure_fallback_or_typed_refusal() {
         blossom: blossom2,
         app: app2,
     } = SendFixture::new(&[("wss://tight-inbox.example", 32_768)]);
-    let home2 = app2.account_home();
-    home2.create_account("alice").unwrap();
-    home2.create_account("bob").unwrap();
+    create_accounts(&app2, &["alice", "bob"]);
     let peers = Members::new(&app2, &relay2, &fetcher2);
     let (_bob2, bob2_acc) = peers
         .open("bob", TreeSupport::Reference, "wss://tight-inbox.example")
@@ -1325,7 +1294,7 @@ async fn pr5_app_r5_upload_failure_fallback_or_typed_refusal() {
 
     // 3. Multi-batch durable plan with inline legacy + external tight-inbox invitee:
     // inline legacy batch confirms while external batch records Failed(BlobUploadFailed).
-    home2.create_account("leg2").unwrap();
+    app2.account_home().create_account("leg2").unwrap();
     let peers = Members::new(&app2, &relay2, &fetcher2);
     let (_leg2, leg2_acc) = peers.open("leg2", TreeSupport::Inline, RELAY).await;
     let mixed_outcome = alice2
@@ -1374,12 +1343,7 @@ async fn pr5_app_mixed_capability_invite_splits_inline_first_reference_second_an
         blossom,
         app,
     } = SendFixture::new(&[]);
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("cap1").unwrap();
-    home.create_account("leg1").unwrap();
-    home.create_account("cap2").unwrap();
-    home.create_account("leg2").unwrap();
+    create_accounts(&app, &["alice", "cap1", "leg1", "cap2", "leg2"]);
 
     let peers = Members::new(&app, &relay, &fetcher);
     let (cap1, cap1_acc) = peers.open("cap1", TreeSupport::Reference, RELAY).await;
@@ -1488,11 +1452,24 @@ async fn pr5_app_mixed_capability_invite_splits_inline_first_reference_second_an
     assert!(cap1_r.state_group_record(&group_id).is_some());
 }
 
-fn enable_immediate_repair(alice: &mut AppClient) {
+fn founding_blob(
+    alice: &AppClient,
+    group: &GroupId,
+) -> cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob {
+    alice
+        .runtime
+        .list_outbound_ratchet_tree_blobs(Some(group), None)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("released blob exists")
+}
+
+fn probe_custody_immediately(alice: &mut AppClient, retention_secs: u64) {
     alice
         .runtime
         .set_ratchet_tree_custody_policy(RatchetTreeCustodyPolicy {
-            retention_secs: 30 * 24 * 60 * 60,
+            retention_secs,
             repair_check_interval_secs: 0,
         });
 }
@@ -1506,11 +1483,7 @@ async fn pr5_app_r8_custody_no_early_delete_repair_restart_abandon_deadline_and_
         blossom,
         app,
     } = SendFixture::new(&[]);
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("carol").unwrap();
-    home.create_account("dave").unwrap();
-    home.create_account("erin").unwrap();
+    create_accounts(&app, &["alice", "carol", "dave", "erin"]);
 
     let peers = Members::new(&app, &relay, &fetcher);
     let (mut carol, carol_acc) = peers.open("carol", TreeSupport::Reference, RELAY).await;
@@ -1518,7 +1491,7 @@ async fn pr5_app_r8_custody_no_early_delete_repair_restart_abandon_deadline_and_
     let (mut erin, erin_acc) = peers.open("erin", TreeSupport::Reference, RELAY).await;
 
     let mut alice = app.client("alice").await.unwrap();
-    enable_immediate_repair(&mut alice);
+    probe_custody_immediately(&mut alice, 30 * 24 * 60 * 60);
     let group_id = setup_large_capable_group(&mut alice, &fetcher, 57).await;
 
     alice
@@ -1585,7 +1558,7 @@ async fn pr5_app_r8_custody_no_early_delete_repair_restart_abandon_deadline_and_
         &[],
     );
     let mut alice2 = app2.client("alice").await.unwrap();
-    enable_immediate_repair(&mut alice2);
+    probe_custody_immediately(&mut alice2, 30 * 24 * 60 * 60);
     assert!(alice2.run_ratchet_tree_custody_pass_now().await.unwrap() >= 1);
     assert!(blossom.head_count() >= 1);
     assert!(
@@ -1706,23 +1679,14 @@ async fn pr5_app_decision9_mixed_founding_legacy_plan_admins_and_0x800d_refusal(
         fetcher: fetcher1,
         blossom: _blossom1,
         app: app1,
-    } = SendFixture::new(&[("wss://cap-tight.example", 49_152)]);
-    let home1 = app1.account_home();
-    home1.create_account("alice").unwrap();
-    home1.create_account("legacy_no_800d").unwrap();
+    } = SendFixture::new(&[(CAP_TIGHT, 49_152)]);
+    create_accounts(&app1, &["alice", "legacy_no_800d"]);
     let peers = Members::new(&app1, &relay1, &fetcher1);
     let (_legacy_no_800d, legacy_no_800d_acc) = peers
         .open("legacy_no_800d", TreeSupport::Legacy, RELAY)
         .await;
     let mut capable_refs1 = Vec::new();
-    add_capable_members(
-        &app1,
-        &fetcher1,
-        &mut capable_refs1,
-        "cap",
-        58,
-        "wss://cap-tight.example",
-    );
+    add_capable_members(&app1, &fetcher1, &mut capable_refs1, "cap", 58, CAP_TIGHT);
     capable_refs1.push(legacy_no_800d_acc.account_id_hex.clone());
     let refs1: Vec<&str> = capable_refs1.iter().map(String::as_str).collect();
     let mut alice1 = app1.client("alice").await.unwrap();
@@ -1761,32 +1725,18 @@ async fn pr5_app_decision9_mixed_founding_legacy_plan_admins_and_0x800d_refusal(
         fetcher: fetcher2,
         blossom: blossom2,
         app: app2,
-    } = SendFixture::new(&[("wss://cap-tight.example", 49_152)]);
-    let home2 = app2.account_home();
-    home2.create_account("alice").unwrap();
-    home2.create_account("cap_admin").unwrap();
-    home2.create_account("leg_admin").unwrap();
+    } = SendFixture::new(&[(CAP_TIGHT, 49_152)]);
+    create_accounts(&app2, &["alice", "cap_admin", "leg_admin"]);
     let peers = Members::new(&app2, &relay2, &fetcher2);
     let (mut cap_admin, cap_admin_acc) = peers
-        .open(
-            "cap_admin",
-            TreeSupport::Reference,
-            "wss://cap-tight.example",
-        )
+        .open("cap_admin", TreeSupport::Reference, CAP_TIGHT)
         .await;
     let (mut leg_admin, leg_admin_acc) = peers.open("leg_admin", TreeSupport::Inline, RELAY).await;
     let mut all_members = vec![
         cap_admin_acc.account_id_hex.clone(),
         leg_admin_acc.account_id_hex.clone(),
     ];
-    add_capable_members(
-        &app2,
-        &fetcher2,
-        &mut all_members,
-        "cap2",
-        57,
-        "wss://cap-tight.example",
-    );
+    add_capable_members(&app2, &fetcher2, &mut all_members, "cap2", 57, CAP_TIGHT);
     let refs2: Vec<&str> = all_members.iter().map(String::as_str).collect();
     let mut alice2 = app2.client("alice").await.unwrap();
     let created = alice2
@@ -1838,9 +1788,7 @@ async fn pr5_app_founding_mixed_over_64k_that_fits_relays_uses_single_inline_com
         blossom,
         app,
     } = SendFixture::new(&[]);
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("legacy_no_800d").unwrap();
+    create_accounts(&app, &["alice", "legacy_no_800d"]);
     let peers = Members::new(&app, &relay, &fetcher);
     let (mut legacy, legacy_acc) = peers
         .open("legacy_no_800d", TreeSupport::Legacy, RELAY)
@@ -1865,21 +1813,8 @@ async fn pr5_app_founding_mixed_over_64k_that_fits_relays_uses_single_inline_com
         alice.invite_plans(Some(&gid)).unwrap().is_empty(),
         "must not split into Decision 9 invite plan when full inline fits relays"
     );
-    let legacy_welcome_len = relay
-        .published_events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|e| {
-            e.kind == 1059
-                && e.tags.iter().any(|t| {
-                    t.first().is_some_and(|k| k == "p")
-                        && t.get(1) == Some(&legacy_acc.account_id_hex)
-                })
-        })
-        .map(|e| serde_json::to_vec(e).unwrap().len())
-        .max()
-        .expect("legacy Welcome published");
+    let legacy_welcome_len =
+        largest_welcome(&relay, &legacy_acc).expect("legacy Welcome published");
     assert!(
         legacy_welcome_len > 65_536,
         "fixture must genuinely exceed 64 KiB inline threshold (got {legacy_welcome_len})"
@@ -1900,9 +1835,7 @@ async fn pr5_app_r8_repair_failures_persist_backoff_and_reset_on_success() {
         blossom,
         app,
     } = SendFixture::new(&[]);
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("bob").unwrap();
+    create_accounts(&app, &["alice", "bob"]);
     let peers = Members::new(&app, &relay, &fetcher);
     let (_bob, bob_acc) = peers.open("bob", TreeSupport::Reference, RELAY).await;
     let mut alice = app.client("alice").await.unwrap();
@@ -1922,7 +1855,7 @@ async fn pr5_app_r8_repair_failures_persist_backoff_and_reset_on_success() {
         .expect("released Add blob exists")
         .blob_sha256;
 
-    enable_immediate_repair(&mut alice);
+    probe_custody_immediately(&mut alice, 30 * 24 * 60 * 60);
     blossom.set_fail_heads(true);
 
     let released_blob = |alice: &AppClient| {
@@ -1986,27 +1919,15 @@ async fn pr5_app_r8_malformed_descriptor_and_crash_before_attach_delete_uploaded
         blossom: blossom1,
         app: app1,
     } = SendFixture::new(&[("wss://tight-inbox.example", 32_768)]);
-    let home1 = app1.account_home();
-    home1.create_account("alice").unwrap();
-    home1.create_account("bob").unwrap();
+    create_accounts(&app1, &["alice", "bob"]);
     let peers = Members::new(&app1, &relay1, &fetcher1);
     let (_bob1, bob1_acc) = peers
         .open("bob", TreeSupport::Reference, "wss://tight-inbox.example")
         .await;
     let mut alice1 = app1.client("alice").await.unwrap();
     let gid1 = setup_large_capable_group(&mut alice1, &fetcher1, 57).await;
-    let blob_keys = || {
-        blossom1
-            .state
-            .lock()
-            .unwrap()
-            .blobs
-            .keys()
-            .cloned()
-            .collect::<BTreeSet<_>>()
-    };
 
-    let keys_before = blob_keys();
+    let keys_before = blossom1.blob_keys();
     blossom1.set_store_then_return_malformed_descriptor(true);
     let err = invite_one(&mut alice1, &gid1, &bob1_acc)
         .await
@@ -2016,7 +1937,7 @@ async fn pr5_app_r8_malformed_descriptor_and_crash_before_attach_delete_uploaded
         "got {err:?}"
     );
 
-    let keys_after = blob_keys();
+    let keys_after = blossom1.blob_keys();
     let orphan_hex = keys_after
         .difference(&keys_before)
         .next()
@@ -2183,9 +2104,7 @@ async fn setup_probe_case_without_group_endpoints(
     {
         let app_init =
             app_with_send_config(&dir, relay.clone(), Some(fetcher.clone()), Vec::new(), &[]);
-        let home = app_init.account_home();
-        home.create_account("alice").unwrap();
-        home.create_account("bob").unwrap();
+        create_accounts(&app_init, &["alice", "bob"]);
         let peers = Members::new(&app_init, &relay, &fetcher);
         (_, bob_acc) = peers.open("bob", TreeSupport::Reference, inbox_relay).await;
         let mut alice_init = app_init.client("alice").await.unwrap();
@@ -2224,21 +2143,7 @@ async fn pr5_app_reference_probe_uses_real_endpoints_and_revalidates_before_publ
         .await
         .unwrap();
     assert_eq!(short_blossom0.put_count(), 1);
-    let short_welcome_len = case0
-        .relay
-        .published_events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|e| {
-            e.kind == 1059
-                && e.tags.iter().any(|t| {
-                    t.first().is_some_and(|k| k == "p")
-                        && t.get(1) == Some(&case0.bob_acc.account_id_hex)
-                })
-        })
-        .map(|e| serde_json::to_vec(e).unwrap().len())
-        .max()
+    let short_welcome_len = largest_welcome(&case0.relay, &case0.bob_acc)
         .expect("measured short external Welcome length");
     let limit_between = (short_welcome_len + 1_200) as u64;
 
@@ -2254,14 +2159,7 @@ async fn pr5_app_reference_probe_uses_real_endpoints_and_revalidates_before_publ
     let mut alice_a = case_a.app.client("alice").await.unwrap();
     let puts_before_a = long_blossom.put_count();
     let blobs_before_a = long_blossom.blob_count();
-    let commits_before_a = case_a
-        .relay
-        .published_events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|e| e.kind == KIND_MARMOT_GROUP_MESSAGE)
-        .count();
+    let commits_before_a = group_message_count(&case_a.relay);
 
     let err = invite_one(&mut alice_a, &case_a.group_id, &case_a.bob_acc)
         .await
@@ -2282,14 +2180,7 @@ async fn pr5_app_reference_probe_uses_real_endpoints_and_revalidates_before_publ
         "oversized long-URL external invite must be refused BEFORE Blossom PUT"
     );
     assert_eq!(long_blossom.blob_count(), blobs_before_a);
-    let commits_after_a = case_a
-        .relay
-        .published_events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|e| e.kind == KIND_MARMOT_GROUP_MESSAGE)
-        .count();
+    let commits_after_a = group_message_count(&case_a.relay);
     assert_eq!(commits_after_a, commits_before_a);
 
     // Subcase (c): direct check of `validate_prepared_reference_invite_before_publish` when
@@ -2413,9 +2304,7 @@ async fn pr5_app_r12_dismiss_expired_invitation_rejects_active_and_invisible_gro
         blossom: _blossom,
         app,
     } = SendFixture::new(&[]);
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("dave").unwrap();
+    create_accounts(&app, &["alice", "dave"]);
     let peers = Members::new(&app, &relay, &fetcher);
     let (_dave, dave_acc) = peers.open("dave", TreeSupport::Reference, RELAY).await;
     let mut alice = app.client("alice").await.unwrap();
@@ -2494,32 +2383,18 @@ async fn setup_decision9_mixed_fixture() -> Decision9Fixture {
         fetcher,
         blossom,
         app,
-    } = SendFixture::new(&[("wss://cap-tight.example", 49_152)]);
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("cap_admin").unwrap();
-    home.create_account("leg_admin").unwrap();
+    } = SendFixture::new(&[(CAP_TIGHT, 49_152)]);
+    create_accounts(&app, &["alice", "cap_admin", "leg_admin"]);
     let peers = Members::new(&app, &relay, &fetcher);
     let (_cap_admin, cap_admin_acc) = peers
-        .open(
-            "cap_admin",
-            TreeSupport::Reference,
-            "wss://cap-tight.example",
-        )
+        .open("cap_admin", TreeSupport::Reference, CAP_TIGHT)
         .await;
     let (_leg_admin, leg_admin_acc) = peers.open("leg_admin", TreeSupport::Inline, RELAY).await;
     let mut member_refs = vec![
         cap_admin_acc.account_id_hex.clone(),
         leg_admin_acc.account_id_hex.clone(),
     ];
-    add_capable_members(
-        &app,
-        &fetcher,
-        &mut member_refs,
-        "dec9",
-        57,
-        "wss://cap-tight.example",
-    );
+    add_capable_members(&app, &fetcher, &mut member_refs, "dec9", 57, CAP_TIGHT);
     Decision9Fixture {
         dir,
         relay,
@@ -2634,9 +2509,9 @@ async fn pr5_app_decision9_founding_plan_survives_crash_and_handles_write_failur
         relay2.clone(),
         Some(fetcher2),
         vec![blossom2_url],
-        &[("wss://cap-tight.example", 49_152)],
+        &[(CAP_TIGHT, 49_152)],
     );
-    remember_test_member_inbox(&app2_reopened, &cap_admin_id, "wss://cap-tight.example");
+    remember_test_member_inbox(&app2_reopened, &cap_admin_id, CAP_TIGHT);
     remember_test_member_inbox(&app2_reopened, &leg_admin_id, RELAY);
     let mut alice2_reopened = app2_reopened.client("alice").await.unwrap();
     let plans_after_reopen = alice2_reopened.invite_plans(Some(&created_gid)).unwrap();
@@ -2746,9 +2621,7 @@ async fn pr5_app_external_founding_ref_lookup_failure_defers_to_maintenance_and_
         blossom,
         app,
     } = SendFixture::new(&[]);
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("bob").unwrap();
+    create_accounts(&app, &["alice", "bob"]);
 
     let peers = Members::new(&app, &relay, &fetcher);
     let (mut bob, bob_acc) = peers.open("bob", TreeSupport::Reference, RELAY).await;
@@ -3017,7 +2890,7 @@ mod sibling_v4_send {
         exchange_stock(&mut phone, &mut laptop, &relay).await;
         if let Ok(list) = laptop
             .runtime
-            .owed_sibling_welcomes(Timestamp(unix_now_seconds()))
+            .owed_sibling_welcomes(cgka_traits::Timestamp(unix_now_seconds()))
         {
             for item in list {
                 if let Ok(sw) = SiblingWelcome::decode(&item.content) {
@@ -3211,9 +3084,7 @@ async fn custody_probes_avoid_fixed_6h_beaconing_jitter_over_window_and_stop_onc
         blossom,
         app,
     } = SendFixture::new(&[("wss://tight-custody.example", 8_192)]);
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("bob").unwrap();
+    create_accounts(&app, &["alice", "bob"]);
 
     let peers = Members::new(&app, &relay, &fetcher);
     let (mut bob, bob_acc) = peers
@@ -3233,13 +3104,7 @@ async fn custody_probes_avoid_fixed_6h_beaconing_jitter_over_window_and_stop_onc
         "founding Welcome must use external blob"
     );
 
-    let blob = alice
-        .runtime
-        .list_outbound_ratchet_tree_blobs(Some(&group_id), None)
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("released blob exists");
+    let blob = founding_blob(&alice, &group_id);
     let uploaded_at = blob.uploaded_at.unwrap_or(blob.created_at);
     let available_until = blob.available_until.expect("released blob has deadline");
 
@@ -3350,12 +3215,7 @@ async fn custody_probes_avoid_fixed_6h_beaconing_jitter_over_window_and_stop_onc
     );
 
     // Even with interval overridden to 0, zero HEAD probes may fire when no invitee is Active.
-    alice
-        .runtime
-        .set_ratchet_tree_custody_policy(RatchetTreeCustodyPolicy {
-            retention_secs: policy.retention_secs,
-            repair_check_interval_secs: 0,
-        });
+    probe_custody_immediately(&mut alice, policy.retention_secs);
     assert_eq!(
         alice.ratchet_tree_custody_next_at(),
         Some(available_until),
@@ -3401,9 +3261,7 @@ async fn custody_persistent_head_failure_caps_probes_and_avoids_reprobing_health
         ],
         &[("wss://tight-custody-fail.example", 8_192)],
     );
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("bob").unwrap();
+    create_accounts(&app, &["alice", "bob"]);
 
     let peers = Members::new(&app, &relay, &fetcher);
     let (_bob, bob_acc) = peers
@@ -3427,13 +3285,7 @@ async fn custody_persistent_head_failure_caps_probes_and_avoids_reprobing_health
     assert_eq!(healthy_blossom.put_count(), 1);
     assert_eq!(failing_blossom.put_count(), 1);
 
-    let blob = alice
-        .runtime
-        .list_outbound_ratchet_tree_blobs(Some(&group_id), None)
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("released blob exists");
+    let blob = founding_blob(&alice, &group_id);
     let available_until = blob.available_until.expect("released blob has deadline");
     assert_eq!(blob.locators.len(), 2);
 
@@ -3540,13 +3392,7 @@ async fn custody_persistent_head_failure_caps_probes_and_avoids_reprobing_health
         .unwrap()
         .operation
         .expect("second group created");
-    let blob2 = alice
-        .runtime
-        .list_outbound_ratchet_tree_blobs(Some(&group_id2), None)
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("second released blob exists");
+    let blob2 = founding_blob(&alice, &group_id2);
     let due1 = alice
         .ratchet_tree_custody_next_at()
         .expect("first slot for blob2");
@@ -3603,9 +3449,7 @@ async fn custody_repair_and_receiver_retries_recover_early_and_mid_window_blob_l
         blossom,
         app,
     } = SendFixture::new(&[("wss://tight-custody-overlap.example", 8_192)]);
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("bob").unwrap();
+    create_accounts(&app, &["alice", "bob"]);
 
     let peers = Members::new(&app, &relay, &fetcher);
     let (mut bob, bob_acc) = peers
@@ -3625,13 +3469,7 @@ async fn custody_repair_and_receiver_retries_recover_early_and_mid_window_blob_l
         .unwrap()
         .operation
         .expect("group 1 created");
-    let blob1 = alice
-        .runtime
-        .list_outbound_ratchet_tree_blobs(Some(&g1), None)
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("released blob 1");
+    let blob1 = founding_blob(&alice, &g1);
     let sha1_hex = hex::encode(blob1.blob_sha256);
     let t1_upload = blob1.uploaded_at.unwrap_or(blob1.created_at);
     let t1_until = blob1.available_until.expect("blob 1 deadline");
@@ -3732,13 +3570,7 @@ async fn custody_repair_and_receiver_retries_recover_early_and_mid_window_blob_l
         .unwrap()
         .operation
         .expect("group 2 created");
-    let blob2 = alice
-        .runtime
-        .list_outbound_ratchet_tree_blobs(Some(&g2), None)
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("released blob 2");
+    let blob2 = founding_blob(&alice, &g2);
     let sha2_hex = hex::encode(blob2.blob_sha256);
     let t2_upload = blob2.uploaded_at.unwrap_or(blob2.created_at);
     let t2_until = blob2.available_until.expect("blob 2 deadline");
@@ -3834,9 +3666,7 @@ async fn custody_delayed_partial_retry_rechecks_all_locators_after_ttl() {
         ],
         &[("wss://tight-custody-ttl.example", 8_192)],
     );
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("bob").unwrap();
+    create_accounts(&app, &["alice", "bob"]);
 
     let peers = Members::new(&app, &relay, &fetcher);
     let (_bob, bob_acc) = peers
@@ -3853,13 +3683,7 @@ async fn custody_delayed_partial_retry_rechecks_all_locators_after_ttl() {
         .unwrap()
         .operation
         .expect("group created");
-    let blob = alice
-        .runtime
-        .list_outbound_ratchet_tree_blobs(Some(&group_id), None)
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("released blob");
+    let blob = founding_blob(&alice, &group_id);
     assert_eq!(blob.locators.len(), 2);
 
     // Attempt 0 at T0: healthy passes, failing fails.
