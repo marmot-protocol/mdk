@@ -20,10 +20,12 @@ use cgka_engine::{
 use cgka_traits::app_components::{AppComponentId, GROUP_ADMIN_POLICY_COMPONENT_ID};
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
+use cgka_traits::convergence_pass::DurableConvergencePass;
 use cgka_traits::engine::{
-    AppMessageInvalidationReason, CgkaEngine, CreateGroupRequest, GroupEvent, SendIntent,
-    SendResult, SupersededIntentKind, SupersededIntentOutcome,
+    AppMessageInvalidationReason, CgkaEngine, CreateGroupRequest, GroupEvent, KeyPackage,
+    OutboundWelcome, SendIntent, SendResult, SupersededIntentKind, SupersededIntentOutcome,
 };
+use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::error::PeelerError;
 use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::{DeferralLineage, IngestOutcome, PeeledContent, PeeledMessage};
@@ -180,32 +182,15 @@ impl TransportPeeler for EpochGatePeeler {
         {
             return Err(PeelerError::DecryptFailed);
         }
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
+        MockPeeler.peel_group_message(msg, ctx)
     }
 
     fn wrap_group_message(
         &self,
         payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
+        ctx: &GroupContextSnapshot,
     ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: hash_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
+        MockPeeler.wrap_group_message(payload, ctx)
     }
 }
 
@@ -222,7 +207,19 @@ fn selfremove_registry() -> FeatureRegistry {
     r
 }
 
-fn build_client(id: &[u8]) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
+fn client_builder(id: &[u8], storage: SqliteAccountStorage) -> EngineBuilder<SqliteAccountStorage> {
+    EngineBuilder::new(storage)
+        .legacy_compatibility_profile()
+        .identity(pad32(id))
+        .account_identity_proof_signer(proof_signer(id))
+        .feature_registry(selfremove_registry())
+}
+
+fn client(id: &[u8]) -> Engine<SqliteAccountStorage> {
+    build_client_with_storage(id, SqliteAccountStorage::in_memory_for_test().unwrap())
+}
+
+fn client_and_storage(id: &[u8]) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let engine = build_client_with_storage(id, storage.clone());
     (engine, storage)
@@ -233,12 +230,7 @@ fn build_epoch_gate_client(
     clock: Option<ManualConvergenceClock>,
 ) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut builder = EngineBuilder::new(storage.clone())
-        .legacy_compatibility_profile()
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
-        .feature_registry(selfremove_registry())
-        .peeler(Box::new(EpochGatePeeler));
+    let mut builder = client_builder(id, storage.clone()).peeler(Box::new(EpochGatePeeler));
     if let Some(clock) = clock {
         builder = builder.convergence_clock(Arc::new(clock));
     }
@@ -249,11 +241,7 @@ fn build_client_with_storage(
     id: &[u8],
     storage: SqliteAccountStorage,
 ) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
-        .legacy_compatibility_profile()
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
-        .feature_registry(selfremove_registry())
+    client_builder(id, storage)
         .peeler(Box::new(MockPeeler))
         .build()
         .unwrap()
@@ -264,11 +252,7 @@ fn build_client_with_storage_and_recorder(
     storage: SqliteAccountStorage,
     recorder: JsonlRecorder,
 ) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
-        .legacy_compatibility_profile()
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
-        .feature_registry(selfremove_registry())
+    client_builder(id, storage)
         .peeler(Box::new(MockPeeler))
         .recorder(Box::new(recorder))
         .build()
@@ -280,11 +264,7 @@ fn build_client_with_storage_and_clock(
     storage: SqliteAccountStorage,
     clock: ManualConvergenceClock,
 ) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
-        .legacy_compatibility_profile()
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
-        .feature_registry(selfremove_registry())
+    client_builder(id, storage)
         .peeler(Box::new(MockPeeler))
         .convergence_clock(Arc::new(clock))
         .build()
@@ -297,15 +277,173 @@ fn build_client_with_max_past_epochs(
     storage: SqliteAccountStorage,
     max_past_epochs: usize,
 ) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
-        .legacy_compatibility_profile()
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
-        .feature_registry(selfremove_registry())
+    client_builder(id, storage)
         .peeler(Box::new(MockPeeler))
         .max_past_epochs(max_past_epochs)
         .build()
         .unwrap()
+}
+
+fn stage_group(
+    creator: &mut Engine<SqliteAccountStorage>,
+    name: &str,
+    members: Vec<KeyPackage>,
+    initial_admins: Vec<MemberId>,
+) -> (GroupId, PendingStateRef, Vec<OutboundWelcome>) {
+    let (group_id, result) = creator
+        .create_group(CreateGroupRequest {
+            name: name.into(),
+            description: String::new(),
+            members,
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins,
+        })
+        .unwrap();
+    let SendResult::GroupCreated { pending, welcomes } = result else {
+        panic!("expected GroupCreated, got {result:?}");
+    };
+    (group_id, pending, welcomes)
+}
+
+fn solo_group(creator: &mut Engine<SqliteAccountStorage>, name: &str) -> GroupId {
+    let (group_id, pending, _) = stage_group(creator, name, vec![], vec![]);
+    creator.confirm_published(pending).unwrap();
+    group_id
+}
+
+fn publish_group(
+    creator: &mut Engine<SqliteAccountStorage>,
+    name: &str,
+    members: Vec<KeyPackage>,
+    initial_admins: Vec<MemberId>,
+) -> (GroupId, Vec<TransportMessage>) {
+    let (group_id, pending, welcomes) = stage_group(creator, name, members, initial_admins);
+    let welcomes = seal_and_bind(creator, &welcomes);
+    creator.confirm_published(pending).unwrap();
+    (group_id, welcomes)
+}
+
+fn joined_group(
+    name: &str,
+    initial_admins: Vec<MemberId>,
+    creator: &mut Engine<SqliteAccountStorage>,
+    members: &mut [&mut Engine<SqliteAccountStorage>],
+) -> GroupId {
+    let packages = members
+        .iter_mut()
+        .map(|member| member.fresh_key_package().unwrap())
+        .collect();
+    let (group_id, mut welcomes) = publish_group(creator, name, packages, initial_admins);
+    for member in members {
+        let index = welcome_index(&welcomes, &member.self_id());
+        join_raw(member, welcomes.swap_remove(index)).unwrap();
+    }
+    assert!(welcomes.is_empty());
+    group_id
+}
+
+fn coadmin_pair(
+    creator: &mut Engine<SqliteAccountStorage>,
+    peer: &mut Engine<SqliteAccountStorage>,
+    name: &str,
+) -> GroupId {
+    joined_group(name, vec![peer.self_id()], creator, &mut [peer])
+}
+
+fn fork_group(
+    alice: &mut Engine<SqliteAccountStorage>,
+    bob: &mut Engine<SqliteAccountStorage>,
+    carol: &mut Engine<SqliteAccountStorage>,
+    name: &str,
+) -> GroupId {
+    joined_group(name, vec![bob.self_id()], alice, &mut [bob, carol])
+}
+
+fn group_with_bob_offline(
+    alice: &mut Engine<SqliteAccountStorage>,
+    bob: &mut Engine<SqliteAccountStorage>,
+    carol: &mut Engine<SqliteAccountStorage>,
+    name: &str,
+) -> GroupId {
+    let members = vec![
+        bob.fresh_key_package().unwrap(),
+        carol.fresh_key_package().unwrap(),
+    ];
+    let (group_id, welcomes) = publish_group(alice, name, members, vec![bob.self_id()]);
+    join_raw(carol, welcome_for(&welcomes, b"carol")).unwrap();
+    group_id
+}
+
+fn invite(
+    sender: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    package: KeyPackage,
+) -> SendResult {
+    sender
+        .send(SendIntent::Invite {
+            group_id: group_id.clone(),
+            key_packages: vec![package],
+            initial_admins: vec![],
+        })
+        .unwrap()
+}
+
+fn stage_invite(
+    sender: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    package: KeyPackage,
+) -> (TransportMessage, PendingStateRef) {
+    let (commit, pending) = evolution(invite(sender, group_id, package));
+    (route(commit, group_id), pending)
+}
+
+fn confirmed_invite(
+    sender: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    invitee: &mut Engine<SqliteAccountStorage>,
+) -> TransportMessage {
+    let (commit, pending) = stage_invite(sender, group_id, invitee.fresh_key_package().unwrap());
+    sender.confirm_published(pending).unwrap();
+    commit
+}
+
+fn invite_and_bind(
+    sender: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    package: KeyPackage,
+) -> (TransportMessage, Vec<TransportMessage>) {
+    let result = invite(sender, group_id, package);
+    let SendResult::GroupEvolution {
+        msg,
+        pending,
+        welcomes,
+    } = result
+    else {
+        panic!("expected GroupEvolution, got {result:?}");
+    };
+    let welcomes = seal_and_bind(sender, &welcomes);
+    sender.confirm_published(pending).unwrap();
+    (msg, welcomes)
+}
+
+fn stage_self_update(
+    sender: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+) -> (TransportMessage, PendingStateRef) {
+    evolution(
+        sender
+            .send(SendIntent::SelfUpdate {
+                group_id: group_id.clone(),
+            })
+            .unwrap(),
+    )
+}
+
+fn self_update(sender: &mut Engine<SqliteAccountStorage>, group_id: &GroupId) -> TransportMessage {
+    let (commit, pending) = stage_self_update(sender, group_id);
+    sender.confirm_published(pending).unwrap();
+    route(commit, group_id)
 }
 
 fn raw_remove_members_commit(
@@ -651,55 +789,19 @@ fn assert_openmls_rejects_group_context_extensions_tamper(
 
 #[test]
 fn engine_converges_stored_openmls_messages_to_selected_branch() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-convergence".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(&mut alice, &mut bob, &mut carol, "engine-convergence");
 
     let david_kp = david.fresh_key_package().unwrap();
     let eve_kp = eve.fresh_key_package().unwrap();
-    let alice_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let bob_invite = bob
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (alice_commit, alice_pending) = evolution(alice_invite);
-    let (bob_commit, bob_pending) = evolution(bob_invite);
-    let commit_messages = [
-        route(alice_commit.clone(), &group_id),
-        route(bob_commit.clone(), &group_id),
-    ];
+    let (alice_commit, alice_pending) = stage_invite(&mut alice, &group_id, david_kp);
+    let (bob_commit, bob_pending) = stage_invite(&mut bob, &group_id, eve_kp);
+    let commit_messages = [alice_commit, bob_commit];
 
     // Give the app witness to the branch that would otherwise lose the
     // same-epoch authenticated committer tie-break, proving witnesses still
@@ -709,21 +811,17 @@ fn engine_converges_stored_openmls_messages_to_selected_branch() {
 
     let app_msg = if app_branch_index == 0 {
         alice.confirm_published(alice_pending).unwrap();
-        send_app(&mut alice, &group_id, b"engine witness from alice".to_vec())
+        send_app(&mut alice, &group_id, b"engine witness from alice")
     } else {
         bob.confirm_published(bob_pending).unwrap();
-        send_app(&mut bob, &group_id, b"engine witness from bob".to_vec())
+        send_app(&mut bob, &group_id, b"engine witness from bob")
     };
 
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_messages[0].clone(), 1_000)
-        .expect("first commit buffered");
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_messages[1].clone(), 1_000)
-        .expect("second commit buffered");
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, app_msg.clone(), 1_000)
-        .expect("app witness buffered");
+    for message in commit_messages.iter().chain([&app_msg]) {
+        carol
+            .buffer_openmls_convergence_message_at(&group_id, message.clone(), 1_000)
+            .unwrap();
+    }
 
     let result = carol
         .converge_stored_openmls_messages_at(&group_id, 1_000_000)
@@ -782,19 +880,12 @@ fn engine_converges_stored_openmls_messages_to_selected_branch() {
         completed_pass.phase,
         cgka_traits::ConvergencePassPhase::Completed
     );
-    let post_race_app = if app_branch_index == 0 {
-        send_app(
-            &mut alice,
-            &group_id,
-            b"ordinary app after settled race".to_vec(),
-        )
+    let sender = if app_branch_index == 0 {
+        &mut alice
     } else {
-        send_app(
-            &mut bob,
-            &group_id,
-            b"ordinary app after settled race".to_vec(),
-        )
+        &mut bob
     };
+    let post_race_app = send_app(sender, &group_id, b"ordinary app after settled race");
     assert!(matches!(
         carol.ingest(post_race_app.clone()).unwrap(),
         IngestOutcome::Processed
@@ -850,7 +941,7 @@ fn live_own_chain_recovers() {
     let mut alice = build_client_with_storage_and_clock(b"alice", alice_storage, clock.clone());
     let mut carol =
         build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock.clone());
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "live own chain");
+    let group_id = coadmin_pair(&mut alice, &mut carol, "live own chain");
 
     // Carol's historical chain is own A, remote B, own C. Both local commits
     // have real confirmation checkpoints; neither client is reopened below.
@@ -861,7 +952,7 @@ fn live_own_chain_recovers() {
         } else {
             (&mut carol, &mut alice)
         };
-        let commit = alice_rename_commit(sender, &group_id, name);
+        let commit = confirmed_rename(sender, &group_id, name);
         assert!(matches!(
             receiver.ingest(commit.clone()).unwrap(),
             IngestOutcome::Buffered { .. }
@@ -893,7 +984,7 @@ fn live_own_chain_recovers() {
 
     // A real new remote commit, not a restart or a direct projection apply,
     // gives the running host its next scheduled convergence cutoff.
-    let next = alice_rename_commit(&mut alice, &group_id, "recovered live");
+    let next = confirmed_rename(&mut alice, &group_id, "recovered live");
     assert!(matches!(
         carol.ingest(next.clone()).unwrap(),
         IngestOutcome::Buffered { .. }
@@ -927,7 +1018,7 @@ fn live_own_chain_recovers() {
             (&mut carol, &mut alice, b"send after recovery".as_slice())
         };
         receiver.drain_events();
-        let message = send_app(sender, &group_id, text.to_vec());
+        let message = send_app(sender, &group_id, text);
         assert!(matches!(
             receiver.ingest(message).unwrap(),
             IngestOutcome::Processed
@@ -947,54 +1038,26 @@ fn live_own_chain_recovers() {
 /// selection rather than being invalidated without a decryption attempt.
 #[test]
 fn contested_fork_delivers_late_pre_fork_application() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut common_invitee, _common_invitee_storage) = build_client(b"common-invitee");
-    let (mut alice_invitee, _alice_invitee_storage) = build_client(b"alice-invitee");
-    let (mut bob_invitee, _bob_invitee_storage) = build_client(b"bob-invitee");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut common_invitee = client(b"common-invitee");
+    let mut alice_invitee = client(b"alice-invitee");
+    let mut bob_invitee = client(b"bob-invitee");
 
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "late-pre-fork-application".into(),
-            description: "".into(),
-            members: vec![
-                bob.fresh_key_package().unwrap(),
-                carol.fresh_key_package().unwrap(),
-            ],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "late-pre-fork-application",
+    );
     carol.drain_events();
 
     // Hold this epoch-1 application until after the shared group has advanced
     // and epoch 2 has forked.
-    let late_app = send_app(
-        &mut alice,
-        &group_id,
-        b"late shared-history application".to_vec(),
-    );
+    let late_app = send_app(&mut alice, &group_id, b"late shared-history application");
 
-    let common_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![common_invitee.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (common_commit, common_pending) = evolution(common_invite);
-    alice.confirm_published(common_pending).unwrap();
-    let common_commit = route(common_commit, &group_id);
+    let common_commit = confirmed_invite(&mut alice, &group_id, &mut common_invitee);
     assert!(matches!(
         bob.ingest(common_commit.clone()).unwrap(),
         IngestOutcome::Buffered { .. }
@@ -1011,27 +1074,17 @@ fn contested_fork_delivers_late_pre_fork_application() {
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
     carol.drain_events();
 
-    let alice_fork = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![alice_invitee.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let bob_fork = bob
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![bob_invitee.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (alice_commit, _alice_pending) = evolution(alice_fork);
-    let (bob_commit, _bob_pending) = evolution(bob_fork);
-    for message in [
-        route(alice_commit, &group_id),
-        route(bob_commit, &group_id),
-        late_app.clone(),
-    ] {
+    let (alice_commit, _) = stage_invite(
+        &mut alice,
+        &group_id,
+        alice_invitee.fresh_key_package().unwrap(),
+    );
+    let (bob_commit, _) = stage_invite(
+        &mut bob,
+        &group_id,
+        bob_invitee.fresh_key_package().unwrap(),
+    );
+    for message in [alice_commit, bob_commit, late_app.clone()] {
         carol
             .buffer_openmls_convergence_message_at(&group_id, message, 1_000)
             .unwrap();
@@ -1082,35 +1135,19 @@ fn contested_fork_delivers_late_pre_fork_application() {
 fn rebuilt_sender_keeps_own_sent_app_valid_through_convergence() {
     let audit_dir = tempfile::TempDir::new().unwrap();
     let audit_path = audit_dir.path().join("own-sent-convergence.jsonl");
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "own-sent-app-convergence".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![alice.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "own-sent-app-convergence",
+        vec![alice.self_id()],
+        &mut alice,
+        &mut [&mut carol],
+    );
     carol.drain_events();
 
-    let own_app = send_app(
-        &mut carol,
-        &group_id,
-        b"must remain valid on the sender".to_vec(),
-    );
+    let own_app = send_app(&mut carol, &group_id, b"must remain valid on the sender");
     let stored_before_restart = carol_storage
         .get_message(&own_app.id)
         .expect("own sent row is durable");
@@ -1122,16 +1159,9 @@ fn rebuilt_sender_keeps_own_sent_app_valid_through_convergence() {
         "own application provenance must survive in the durable Sent row"
     );
 
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit, _pending) = evolution(invite);
+    let (commit, _) = stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
     carol
-        .buffer_openmls_convergence_message_at(&group_id, route(commit, &group_id), 1_000)
+        .buffer_openmls_convergence_message_at(&group_id, commit, 1_000)
         .expect("commit buffered alongside own Sent row");
 
     drop(carol);
@@ -1207,80 +1237,44 @@ fn rebuilt_sender_keeps_own_sent_app_valid_through_convergence() {
 /// and lets its real app witness win selection.
 #[test]
 fn own_sent_app_witnesses_only_its_matching_fork_branch() {
-    let (mut alice, alice_storage) = build_client(b"alice");
-    let (mut bob, bob_storage) = build_client(b"bob");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let (mut alice, alice_storage) = client_and_storage(b"alice");
+    let (mut bob, bob_storage) = client_and_storage(b"bob");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "own-app-fork-provenance".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
+    let group_id = coadmin_pair(&mut alice, &mut bob, "own-app-fork-provenance");
 
-    let alice_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let bob_invite = bob
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (alice_commit, alice_pending) = evolution(alice_invite);
-    let (bob_commit, bob_pending) = evolution(bob_invite);
-    let commits = [route(alice_commit, &group_id), route(bob_commit, &group_id)];
+    let (alice_commit, alice_pending) =
+        stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
+    let (bob_commit, bob_pending) =
+        stage_invite(&mut bob, &group_id, eve.fresh_key_package().unwrap());
+    let commits = [alice_commit, bob_commit];
     let own_branch = 1 - commit_tiebreak_winner_index(&alice.self_id(), &bob.self_id());
 
-    let (own_app, sender_storage, events) = if own_branch == 0 {
-        alice.confirm_published(alice_pending).unwrap();
-        let own_app = send_app(
+    let (sender, sender_storage, pending, payload) = if own_branch == 0 {
+        (
             &mut alice,
-            &group_id,
-            b"alice own app selects matching branch".to_vec(),
-        );
-        alice
-            .buffer_openmls_convergence_message_at(&group_id, commits[1].clone(), 1_000)
-            .expect("competing Bob commit buffered");
-        let result = alice
-            .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-            .expect("Alice converges the fork");
-        let events = alice.drain_events();
-        (own_app, alice_storage, (result, events))
+            alice_storage,
+            alice_pending,
+            b"alice own app selects matching branch".as_slice(),
+        )
     } else {
-        bob.confirm_published(bob_pending).unwrap();
-        let own_app = send_app(
+        (
             &mut bob,
-            &group_id,
-            b"bob own app selects matching branch".to_vec(),
-        );
-        bob.buffer_openmls_convergence_message_at(&group_id, commits[0].clone(), 1_000)
-            .expect("competing Alice commit buffered");
-        let result = bob
-            .converge_stored_openmls_messages_at(&group_id, u64::MAX)
-            .expect("Bob converges the fork");
-        let events = bob.drain_events();
-        (own_app, bob_storage, (result, events))
+            bob_storage,
+            bob_pending,
+            b"bob own app selects matching branch".as_slice(),
+        )
     };
-    let (result, events) = events;
+    sender.confirm_published(pending).unwrap();
+    let own_app = send_app(sender, &group_id, payload);
+    sender
+        .buffer_openmls_convergence_message_at(&group_id, commits[1 - own_branch].clone(), 1_000)
+        .expect("competing commit buffered");
+    let result = sender
+        .converge_stored_openmls_messages_at(&group_id, u64::MAX)
+        .expect("sender converges the fork");
+    let events = sender.drain_events();
     let own_app_id = hex::encode(own_app.id.as_slice());
 
     assert_eq!(result.convergence_status, ConvergenceStatus::Settled);
@@ -1321,33 +1315,18 @@ fn convergence_rejects_remove_that_leaves_orphan_admin_key() {
     // component as {Alice, Bob}. Direct ingest already rejects this shape before
     // merge. Stored convergence must classify the same commit as invalid rather
     // than materializing epoch 2 with an orphan admin key.
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
+    let mut alice = client(b"alice");
+    let (mut bob, bob_storage) = client_and_storage(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
     let bob_id = bob.self_id();
     let alice_id = alice.self_id();
     let carol_id = carol.self_id();
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "convergence-orphan-admin".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob_id.clone()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "convergence-orphan-admin",
+        vec![bob_id.clone()],
+        &mut alice,
+        &mut [&mut bob, &mut carol],
+    );
 
     let invalid_remove = route(
         raw_remove_members_commit(
@@ -1423,33 +1402,14 @@ struct UnselectedPass {
 const UNSELECTED_PASS_PEER_PAYLOAD: &[u8] = b"alice before the pass";
 
 fn unselected_pass(group_name: &str) -> UnselectedPass {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: group_name.into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let mut alice = client(b"alice");
+    let (mut bob, bob_storage) = client_and_storage(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let group_id = fork_group(&mut alice, &mut bob, &mut carol, group_name);
     carol.drain_events();
 
-    let own_app = send_app(&mut carol, &group_id, b"carol before the pass".to_vec());
-    let peer_app = send_app(&mut alice, &group_id, UNSELECTED_PASS_PEER_PAYLOAD.to_vec());
+    let own_app = send_app(&mut carol, &group_id, b"carol before the pass");
+    let peer_app = send_app(&mut alice, &group_id, UNSELECTED_PASS_PEER_PAYLOAD);
     carol
         .buffer_openmls_convergence_message_at(&group_id, peer_app.clone(), 1_000)
         .expect("peer application retained");
@@ -1529,7 +1489,7 @@ fn applications_outlive_a_pass_that_selects_no_branch() {
         "nothing is withdrawn by a pass that selected no branch"
     );
 
-    let rename = alice_rename_commit(&mut alice, &group_id, "renamed after the pass");
+    let rename = confirmed_rename(&mut alice, &group_id, "renamed after the pass");
     carol
         .buffer_openmls_convergence_message_at(&group_id, rename.clone(), 2_000_000)
         .expect("valid commit opens the next pass");
@@ -1582,29 +1542,16 @@ fn openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction() 
     // Pin the construction seam here: a malicious wire fixture can no longer
     // be produced through the public API, and the same validation method runs
     // before an inbound commit is staged.
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, bob_storage) = build_client(b"bob");
+    let mut alice = client(b"alice");
+    let (mut bob, bob_storage) = client_and_storage(b"bob");
     let bob_id = bob.self_id();
     let alice_id = alice.self_id();
-    let bob_kp = bob.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "openmls-rejects-dictionary-drop".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob_id.clone()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
+    let group_id = joined_group(
+        "openmls-rejects-dictionary-drop",
+        vec![bob_id],
+        &mut alice,
+        &mut [&mut bob],
+    );
 
     assert_openmls_rejects_remove_members_commit_dropping_app_data_dictionary(
         &bob_storage,
@@ -1620,33 +1567,18 @@ fn convergence_accepts_remove_when_admin_policy_drops_removed_admin() {
     // last member leaf if the same resulting epoch's signed admin-policy drops
     // that admin key. This proves the convergence check accepts the legal
     // Remove+AppDataUpdate shape instead of rejecting removals broadly.
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
+    let mut alice = client(b"alice");
+    let (mut bob, bob_storage) = client_and_storage(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
     let bob_id = bob.self_id();
     let alice_id = alice.self_id();
     let carol_id = carol.self_id();
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "convergence-valid-admin-removal".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob_id.clone()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "convergence-valid-admin-removal",
+        vec![bob_id.clone()],
+        &mut alice,
+        &mut [&mut bob, &mut carol],
+    );
 
     let valid_remove = route(
         raw_remove_members_commit_with_admin_policy(
@@ -1696,50 +1628,21 @@ fn convergence_accepts_remove_when_admin_policy_drops_removed_admin() {
     assert_message_state(&carol_storage, &valid_remove, MessageState::Processed);
 }
 
-/// Two-member bootstrap for the GCE tamper regressions: `creator` creates the
-/// group (sole admin), confirms, and `joiner` joins via welcome.
-fn bootstrap_gce_tamper_group(
-    creator: &mut Engine<SqliteAccountStorage>,
-    joiner: &mut Engine<SqliteAccountStorage>,
-    joiner_name: &[u8],
-    group_name: &str,
-) -> GroupId {
-    let joiner_kp = joiner.fresh_key_package().unwrap();
-    let (group_id, create) = creator
-        .create_group(CreateGroupRequest {
-            name: group_name.into(),
-            description: "".into(),
-            members: vec![joiner_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(creator, &welcomes);
-    creator.confirm_published(pending).unwrap();
-    join_raw(joiner, welcome_for(&welcomes, joiner_name)).unwrap();
-    group_id
-}
-
 #[test]
 fn openmls_rejects_bare_gce_dictionary_tampering_at_construction() {
     // OpenMLS upstream commit 34222ef6 closes the bare-GCE bypass before the
     // no-AppDataUpdate early return. The same validator is called by inbound
     // staged-commit processing, while this test pins all three mutations at
     // the public construction seam available to MDK integration tests.
-    let (mut alice, alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
+    let (mut alice, alice_storage) = client_and_storage(b"alice");
+    let mut bob = client(b"bob");
     let alice_id = alice.self_id();
     let bob_id = bob.self_id();
-    let group_id = bootstrap_gce_tamper_group(
-        &mut alice,
-        &mut bob,
-        b"bob",
+    let group_id = joined_group(
         "openmls-rejects-bare-gce-tamper",
+        vec![],
+        &mut alice,
+        &mut [&mut bob],
     );
 
     assert_openmls_rejects_group_context_extensions_tamper(
@@ -1777,57 +1680,26 @@ fn openmls_rejects_bare_gce_dictionary_tampering_at_construction() {
 /// contradictory history.
 #[test]
 fn convergence_rollback_emits_commit_rolled_back_for_losing_branch() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-convergence-rollback".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "engine-convergence-rollback",
+    );
 
     // Two same-epoch invite commits fork the epoch: Alice invites David, Bob
     // invites Eve. Only one wins branch selection on Carol's convergence pass.
     let david_kp = david.fresh_key_package().unwrap();
     let eve_kp = eve.fresh_key_package().unwrap();
-    let alice_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let bob_invite = bob
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (alice_commit, alice_pending) = evolution(alice_invite);
-    let (bob_commit, bob_pending) = evolution(bob_invite);
-    let commit_messages = [
-        route(alice_commit.clone(), &group_id),
-        route(bob_commit.clone(), &group_id),
-    ];
+    let (alice_commit, alice_pending) = stage_invite(&mut alice, &group_id, david_kp);
+    let (bob_commit, bob_pending) = stage_invite(&mut bob, &group_id, eve_kp);
+    let commit_messages = [alice_commit, bob_commit];
 
     // Use an app-message witness to deterministically pick which branch wins,
     // independent of the authenticated committer tie-break.
@@ -1836,25 +1708,17 @@ fn convergence_rollback_emits_commit_rolled_back_for_losing_branch() {
 
     let app_msg = if app_branch_index == 0 {
         alice.confirm_published(alice_pending).unwrap();
-        send_app(
-            &mut alice,
-            &group_id,
-            b"rollback witness from alice".to_vec(),
-        )
+        send_app(&mut alice, &group_id, b"rollback witness from alice")
     } else {
         bob.confirm_published(bob_pending).unwrap();
-        send_app(&mut bob, &group_id, b"rollback witness from bob".to_vec())
+        send_app(&mut bob, &group_id, b"rollback witness from bob")
     };
 
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_messages[0].clone(), 1_000)
-        .expect("first commit buffered");
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_messages[1].clone(), 1_000)
-        .expect("second commit buffered");
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, app_msg.clone(), 1_000)
-        .expect("app witness buffered");
+    for message in commit_messages.iter().chain([&app_msg]) {
+        carol
+            .buffer_openmls_convergence_message_at(&group_id, message.clone(), 1_000)
+            .unwrap();
+    }
 
     let result = carol
         .converge_stored_openmls_messages_at(&group_id, 1_000_000)
@@ -1961,30 +1825,16 @@ fn convergence_rollback_emits_commit_rolled_back_for_losing_branch() {
 /// presented), and the send gate reopens.
 #[test]
 fn superseded_self_removal_clears_removed_marker_and_restores_send() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-superseded-self-removal".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "engine-superseded-self-removal",
+    );
     carol.drain_events();
 
     // Same-epoch fork by the two admins: one removes Carol, the other renames
@@ -2005,18 +1855,9 @@ fn superseded_self_removal_clears_removed_marker_and_restores_send() {
         .unwrap();
     let (remove_commit, remove_pending) = evolution(remove_res);
     remover.confirm_published(remove_pending).unwrap();
-    let rename_res = renamer
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("name after reorg".into()),
-            description: None,
-        })
-        .unwrap();
-    let (rename_commit, rename_pending) = evolution(rename_res);
-    renamer.confirm_published(rename_pending).unwrap();
+    let rename_commit = confirmed_rename(&mut renamer, &group_id, "name after reorg");
     let author_target = rename_activity_target(&renamer.drain_events(), &group_id);
     let remove_commit = route(remove_commit, &group_id);
-    let rename_commit = route(rename_commit, &group_id);
 
     // Carol's copy applies the removal: the inbound commit is buffered for the
     // convergence quiescence window, then the convergence apply realizes the
@@ -2051,20 +1892,7 @@ fn superseded_self_removal_clears_removed_marker_and_restores_send() {
         "applying the removal marks the local copy removed"
     );
     // The removed-copy send gate quarantines outbound work.
-    let payload = app_payload_for(&carol, b"blocked while removed");
-    let gate = carol.send(SendIntent::AppMessage {
-        group_id: group_id.clone(),
-        payload,
-        expected_epoch: None,
-        only_to_members: None,
-    });
-    assert!(
-        matches!(
-            &gate,
-            Err(cgka_traits::error::EngineError::InvalidTransition(t)) if t.from == "Removed"
-        ),
-        "removed copy must reject sends, got {gate:?}"
-    );
+    assert_removed_send_rejected(&mut carol, &group_id, b"blocked while removed");
 
     // The winning same-epoch sibling arrives through stored convergence: the
     // direct seam classifies every further input `SelfEvicted` once the copy
@@ -2153,7 +1981,7 @@ fn superseded_self_removal_clears_removed_marker_and_restores_send() {
 
     // Send eligibility is restored: the intent the removed-copy gate rejected
     // above now succeeds.
-    send_app(&mut carol, &group_id, b"post-reorg send".to_vec());
+    send_app(&mut carol, &group_id, b"post-reorg send");
 }
 
 /// A host's advance never converges a removed copy again. Once the advance
@@ -2166,33 +1994,19 @@ fn superseded_self_removal_clears_removed_marker_and_restores_send() {
 /// treats its removal as final from here on (mdk#2628 3.6b-1b).
 #[test]
 fn a_host_advance_never_converges_a_removed_copy_again() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let mut carol =
         build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock.clone());
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-removed-copy-stays-removed".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "engine-removed-copy-stays-removed",
+    );
     carol.drain_events();
 
     // The rename goes to the committer the tie-break favours, so the removal
@@ -2211,17 +2025,8 @@ fn a_host_advance_never_converges_a_removed_copy_again() {
         .unwrap();
     let (remove_commit, remove_pending) = evolution(remove_res);
     remover.confirm_published(remove_pending).unwrap();
-    let rename_res = renamer
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("name after reorg".into()),
-            description: None,
-        })
-        .unwrap();
-    let (rename_commit, rename_pending) = evolution(rename_res);
-    renamer.confirm_published(rename_pending).unwrap();
+    let rename_commit = confirmed_rename(&mut renamer, &group_id, "name after reorg");
     let remove_commit = route(remove_commit, &group_id);
-    let rename_commit = route(rename_commit, &group_id);
 
     carol.ingest(remove_commit).unwrap();
     carol
@@ -2290,30 +2095,16 @@ fn a_host_advance_never_converges_a_removed_copy_again() {
 /// pins the explicit guard for a marker no anchor restore can see.
 #[test]
 fn convergence_apply_clears_removed_marker_without_canonical_evidence() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-heal-removed-marker".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "engine-heal-removed-marker",
+    );
     carol.drain_events();
 
     // Pathological copy: marker set while canonical state (active MLS group,
@@ -2321,34 +2112,12 @@ fn convergence_apply_clears_removed_marker_without_canonical_evidence() {
     let mut record = carol_storage.get_group(&group_id).unwrap();
     record.removed = true;
     carol_storage.put_group(&record).unwrap();
-    let payload = app_payload_for(&carol, b"blocked by pathological marker");
-    let gate = carol.send(SendIntent::AppMessage {
-        group_id: group_id.clone(),
-        payload,
-        expected_epoch: None,
-        only_to_members: None,
-    });
-    assert!(
-        matches!(
-            &gate,
-            Err(cgka_traits::error::EngineError::InvalidTransition(t)) if t.from == "Removed"
-        ),
-        "marked copy must reject sends, got {gate:?}"
-    );
+    assert_removed_send_rejected(&mut carol, &group_id, b"blocked by pathological marker");
 
     // An ordinary accepted commit converges (forward apply, no reorg): the
     // selected canonical branch still records our membership, so the apply
     // reconciles the marker.
-    let rename_res = alice
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("healed".into()),
-            description: None,
-        })
-        .unwrap();
-    let (rename_commit, rename_pending) = evolution(rename_res);
-    alice.confirm_published(rename_pending).unwrap();
-    let rename_commit = route(rename_commit, &group_id);
+    let rename_commit = confirmed_rename(&mut alice, &group_id, "healed");
     carol
         .buffer_openmls_convergence_message_at(&group_id, rename_commit.clone(), 1_000)
         .expect("rename commit buffered");
@@ -2365,7 +2134,7 @@ fn convergence_apply_clears_removed_marker_without_canonical_evidence() {
     );
     assert_eq!(group.name, "healed");
     assert!(group.members.iter().any(|m| m.id == carol.self_id()));
-    send_app(&mut carol, &group_id, b"send after healing".to_vec());
+    send_app(&mut carol, &group_id, b"send after healing");
     assert_eq!(
         carol
             .drain_events()
@@ -2380,19 +2149,8 @@ fn convergence_apply_clears_removed_marker_without_canonical_evidence() {
     // Her current source tree is already live, so selection must clear the
     // historical marker without announcing a second restoration.
     assert_eq!(bob.epoch(&group_id).unwrap(), EpochId(1));
-    let mut bob_commits = Vec::new();
-    for name in ["bob branch", "bob longer branch"] {
-        let (commit, pending) = evolution(
-            bob.send(SendIntent::UpdateGroupData {
-                group_id: group_id.clone(),
-                name: Some(name.into()),
-                description: None,
-            })
-            .unwrap(),
-        );
-        bob.confirm_published(pending).unwrap();
-        bob_commits.push(route(commit, &group_id));
-    }
+    let bob_commits =
+        ["bob branch", "bob longer branch"].map(|name| confirmed_rename(&mut bob, &group_id, name));
     for commit in &bob_commits {
         carol
             .buffer_openmls_convergence_message_at(&group_id, commit.clone(), 2_000_000)
@@ -2424,11 +2182,7 @@ fn convergence_apply_clears_removed_marker_without_canonical_evidence() {
             .iter()
             .any(|event| matches!(event, GroupEvent::LocalGroupCopyRestored { .. }))
     );
-    send_app(
-        &mut carol,
-        &group_id,
-        b"send after historical replay".to_vec(),
-    );
+    send_app(&mut carol, &group_id, b"send after historical replay");
 }
 
 /// Sibling of the test above with the FULL post-`realize_self_eviction`
@@ -2440,30 +2194,16 @@ fn convergence_apply_clears_removed_marker_without_canonical_evidence() {
 /// refreshed it.
 #[test]
 fn convergence_apply_heals_fully_evicted_shaped_record() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-heal-evicted-record".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "engine-heal-evicted-record",
+    );
     carol.drain_events();
 
     // Pathological copy mirroring the shape `realize_self_eviction` writes
@@ -2474,32 +2214,10 @@ fn convergence_apply_heals_fully_evicted_shaped_record() {
     let self_id = carol.self_id();
     record.members.retain(|member| member.id != self_id);
     carol_storage.put_group(&record).unwrap();
-    let payload = app_payload_for(&carol, b"blocked by evicted-shaped record");
-    let gate = carol.send(SendIntent::AppMessage {
-        group_id: group_id.clone(),
-        payload,
-        expected_epoch: None,
-        only_to_members: None,
-    });
-    assert!(
-        matches!(
-            &gate,
-            Err(cgka_traits::error::EngineError::InvalidTransition(t)) if t.from == "Removed"
-        ),
-        "marked copy must reject sends, got {gate:?}"
-    );
+    assert_removed_send_rejected(&mut carol, &group_id, b"blocked by evicted-shaped record");
 
-    let rename_res = alice
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("healed from evicted shape".into()),
-            description: None,
-        })
-        .unwrap();
-    let (rename_commit, rename_pending) = evolution(rename_res);
-    alice.confirm_published(rename_pending).unwrap();
+    let rename_commit = confirmed_rename(&mut alice, &group_id, "healed from evicted shape");
     let author_target = rename_activity_target(&alice.drain_events(), &group_id);
-    let rename_commit = route(rename_commit, &group_id);
     carol
         .buffer_openmls_convergence_message_at(&group_id, rename_commit.clone(), 1_000)
         .expect("rename commit buffered");
@@ -2534,50 +2252,24 @@ fn convergence_apply_heals_fully_evicted_shaped_record() {
         "healing a stale record must not invent an invitation: {events:?}"
     );
     assert_eq!(rename_activity_target(&events, &group_id), author_target);
-    send_app(
-        &mut carol,
-        &group_id,
-        b"send after evicted-shape heal".to_vec(),
-    );
+    send_app(&mut carol, &group_id, b"send after evicted-shape heal");
 }
 
 #[test]
 fn engine_does_not_apply_stored_branch_before_stability_gate() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-convergence-syncing".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = group_with_bob_offline(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "engine-convergence-syncing",
+    );
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit, _pending) = evolution(invite);
-    let commit = route(commit, &group_id);
+    let (commit, _) = stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
     carol
         .buffer_openmls_convergence_message_at(&group_id, commit.clone(), 1_000)
         .expect("commit buffered");
@@ -2600,41 +2292,19 @@ fn engine_does_not_apply_stored_branch_before_stability_gate() {
 
 #[test]
 fn engine_ingest_buffers_commit_for_convergence_before_quiescence() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-ingest-convergence-buffer".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = group_with_bob_offline(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "engine-ingest-convergence-buffer",
+    );
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit, _pending) = evolution(invite);
-    let commit = route(commit, &group_id);
+    let (commit, _) = stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
 
     let outcome = carol.ingest(commit.clone()).unwrap();
 
@@ -2656,59 +2326,23 @@ fn engine_ingest_buffers_commit_for_convergence_before_quiescence() {
 
 #[test]
 fn engine_materializes_multi_commit_path_from_stored_commits() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-convergence-chain".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
-
-    let david_kp = david.fresh_key_package().unwrap();
-    let invite_david = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit_david, pending_david) = evolution(invite_david);
-    alice.confirm_published(pending_david).unwrap();
-
-    let eve_kp = eve.fresh_key_package().unwrap();
-    let invite_eve = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit_eve, pending_eve) = evolution(invite_eve);
-    alice.confirm_published(pending_eve).unwrap();
-    let app_msg = send_app(
+    let group_id = joined_group(
+        "engine-convergence-chain",
+        vec![],
         &mut alice,
-        &group_id,
-        b"multi commit canonical payload".to_vec(),
+        &mut [&mut carol],
     );
 
-    let commit_eve = route(commit_eve, &group_id);
-    let commit_david = route(commit_david, &group_id);
+    let commit_david = confirmed_invite(&mut alice, &group_id, &mut david);
+
+    let commit_eve = confirmed_invite(&mut alice, &group_id, &mut eve);
+    let app_msg = send_app(&mut alice, &group_id, b"multi commit canonical payload");
+
     carol
         .buffer_openmls_convergence_message_at(&group_id, commit_eve.clone(), 1_000)
         .expect("child commit buffered first");
@@ -2763,67 +2397,35 @@ fn engine_materializes_multi_commit_path_from_stored_commits() {
 /// selected tip so every application replay bucket uses the same ordering.
 #[test]
 fn application_replay_is_invariant_to_opposite_arrival_order() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut forward, _forward_storage) = build_client(b"forward");
-    let (mut reverse, _reverse_storage) = build_client(b"reverse");
+    let mut alice = client(b"alice");
+    let mut forward = client(b"forward");
+    let mut reverse = client(b"reverse");
 
-    let forward_kp = forward.fresh_key_package().unwrap();
-    let reverse_kp = reverse.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "canonical-application-arrival-order".into(),
-            description: "".into(),
-            members: vec![forward_kp, reverse_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut forward, welcome_for(&welcomes, b"forward")).unwrap();
-    join_raw(&mut reverse, welcome_for(&welcomes, b"reverse")).unwrap();
+    let group_id = joined_group(
+        "canonical-application-arrival-order",
+        vec![],
+        &mut alice,
+        &mut [&mut forward, &mut reverse],
+    );
     forward.drain_events();
     reverse.drain_events();
 
     let base_apps = [
-        send_app(&mut alice, &group_id, b"base-a".to_vec()),
-        send_app(&mut alice, &group_id, b"base-b".to_vec()),
+        send_app(&mut alice, &group_id, b"base-a"),
+        send_app(&mut alice, &group_id, b"base-b"),
     ];
-    let (mut david, _david_storage) = build_client(b"arrival-order-david");
-    let invite_david = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit_david, pending) = evolution(invite_david);
-    alice.confirm_published(pending).unwrap();
+    let mut david = client(b"arrival-order-david");
+    let commit_david = confirmed_invite(&mut alice, &group_id, &mut david);
     let edge_apps = [
-        send_app(&mut alice, &group_id, b"edge-a".to_vec()),
-        send_app(&mut alice, &group_id, b"edge-b".to_vec()),
+        send_app(&mut alice, &group_id, b"edge-a"),
+        send_app(&mut alice, &group_id, b"edge-b"),
     ];
-    let (mut eve, _eve_storage) = build_client(b"arrival-order-eve");
-    let invite_eve = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit_eve, pending) = evolution(invite_eve);
-    alice.confirm_published(pending).unwrap();
+    let mut eve = client(b"arrival-order-eve");
+    let commit_eve = confirmed_invite(&mut alice, &group_id, &mut eve);
     let tip_apps = [
-        send_app(&mut alice, &group_id, b"tip-a".to_vec()),
-        send_app(&mut alice, &group_id, b"tip-b".to_vec()),
+        send_app(&mut alice, &group_id, b"tip-a"),
+        send_app(&mut alice, &group_id, b"tip-b"),
     ];
-    let commit_david = route(commit_david, &group_id);
-    let commit_eve = route(commit_eve, &group_id);
 
     for apps in [&base_apps, &edge_apps, &tip_apps] {
         for app in apps {
@@ -2901,38 +2503,20 @@ fn application_replay_is_invariant_to_opposite_arrival_order() {
 /// decide whether the application is delivered (mdk#1171).
 #[test]
 fn retained_application_delivery_is_invariant_to_convergence_pass_partition() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut one_pass, one_pass_storage) = build_client(b"one-pass");
-    let (mut split_pass, split_pass_storage) = build_client(b"split-pass");
+    let mut alice = client(b"alice");
+    let (mut one_pass, one_pass_storage) = client_and_storage(b"one-pass");
+    let (mut split_pass, split_pass_storage) = client_and_storage(b"split-pass");
 
-    let one_pass_kp = one_pass.fresh_key_package().unwrap();
-    let split_pass_kp = split_pass.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "retained-app-pass-partition".into(),
-            description: "".into(),
-            members: vec![one_pass_kp, split_pass_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut one_pass, welcome_for(&welcomes, b"one-pass")).unwrap();
-    join_raw(&mut split_pass, welcome_for(&welcomes, b"split-pass")).unwrap();
+    let group_id = joined_group(
+        "retained-app-pass-partition",
+        vec![],
+        &mut alice,
+        &mut [&mut one_pass, &mut split_pass],
+    );
     one_pass.drain_events();
     split_pass.drain_events();
 
-    let app = send_app(
-        &mut alice,
-        &group_id,
-        b"retained across active convergence".to_vec(),
-    );
+    let app = send_app(&mut alice, &group_id, b"retained across active convergence");
     let retention_limit =
         usize::try_from(CanonicalizationPolicy::default().app_message_past_epoch_limit)
             .expect("pinned application-retention limit fits usize");
@@ -2941,17 +2525,8 @@ fn retained_application_delivery_is_invariant_to_convergence_pass_partition() {
     let mut commits = Vec::new();
     for index in 0..commit_count {
         let identity = format!("partition-invitee-{index}");
-        let (mut invitee, _invitee_storage) = build_client(identity.as_bytes());
-        let invite = alice
-            .send(SendIntent::Invite {
-                group_id: group_id.clone(),
-                key_packages: vec![invitee.fresh_key_package().unwrap()],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let (commit, pending) = evolution(invite);
-        alice.confirm_published(pending).unwrap();
-        commits.push(route(commit, &group_id));
+        let mut invitee = client(identity.as_bytes());
+        commits.push(confirmed_invite(&mut alice, &group_id, &mut invitee));
     }
 
     for message in commits.iter().chain([&app]) {
@@ -3041,54 +2616,22 @@ fn retained_application_delivery_is_invariant_to_convergence_pass_partition() {
 /// canonical commits and resulting epoch must match the fresh path exactly.
 #[test]
 fn engine_reuses_bfs_materialized_candidates_when_no_pending_app_messages() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-convergence-chain-app-free".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "engine-convergence-chain-app-free",
+        vec![],
+        &mut alice,
+        &mut [&mut carol],
+    );
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let invite_david = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit_david, pending_david) = evolution(invite_david);
-    alice.confirm_published(pending_david).unwrap();
+    let commit_david = confirmed_invite(&mut alice, &group_id, &mut david);
 
-    let eve_kp = eve.fresh_key_package().unwrap();
-    let invite_eve = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit_eve, pending_eve) = evolution(invite_eve);
-    alice.confirm_published(pending_eve).unwrap();
+    let commit_eve = confirmed_invite(&mut alice, &group_id, &mut eve);
 
-    let commit_eve = route(commit_eve, &group_id);
-    let commit_david = route(commit_david, &group_id);
     // Buffer the child before the parent, and crucially NO app message — this keeps the
     // canonicalization pass free of pending application messages so the reuse branch fires.
     carol
@@ -3118,52 +2661,16 @@ fn engine_reuses_bfs_materialized_candidates_when_no_pending_app_messages() {
 
 #[test]
 fn engine_defers_child_commit_until_parent_arrives() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-convergence-missing-parent".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![carol.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = coadmin_pair(&mut alice, &mut carol, "engine-convergence-missing-parent");
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let invite_david = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit_david, pending_david) = evolution(invite_david);
-    alice.confirm_published(pending_david).unwrap();
-    let commit_david = route(commit_david, &group_id);
+    let commit_david = confirmed_invite(&mut alice, &group_id, &mut david);
 
-    let eve_kp = eve.fresh_key_package().unwrap();
-    let invite_eve = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit_eve, _pending_eve) = evolution(invite_eve);
-    let commit_eve = route(commit_eve, &group_id);
+    let (commit_eve, _) = stage_invite(&mut alice, &group_id, eve.fresh_key_package().unwrap());
 
     carol
         .buffer_openmls_convergence_message_at(&group_id, commit_eve.clone(), 1_000)
@@ -3273,64 +2780,40 @@ fn engine_defers_child_commit_until_parent_arrives() {
 }
 
 #[cfg(feature = "test-policy-overrides")]
+fn one_commit_rewind_policy() -> CanonicalizationPolicy {
+    CanonicalizationPolicy {
+        convergence: ConvergencePolicy {
+            max_rewind_commits: 1,
+            ..ConvergencePolicy::default()
+        },
+        ..CanonicalizationPolicy::default()
+    }
+}
+
+#[cfg(feature = "test-policy-overrides")]
 #[test]
 fn deferred_commit_ages_out_when_it_falls_below_retained_anchor() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-deferred-commit-retirement".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![carol.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = coadmin_pair(&mut alice, &mut carol, "engine-deferred-commit-retirement");
     carol
-        .set_convergence_policy(CanonicalizationPolicy {
-            convergence: ConvergencePolicy {
-                max_rewind_commits: 1,
-                ..ConvergencePolicy::default()
-            },
-            ..CanonicalizationPolicy::default()
-        })
+        .set_convergence_policy(one_commit_rewind_policy())
         .expect("convergence policy accepted");
 
     // Alice creates a competing source-epoch-1 commit while Carol advances her
     // canonical copy to epoch 3. At that point Carol's retained floor is epoch
     // 2, so Alice's previously deferred commit can never re-enter a pass.
-    let old_update = alice
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("old competing branch".into()),
-            description: None,
-        })
-        .unwrap();
-    let (old_commit, _old_pending) = evolution(old_update);
+    let (old_commit, _) = stage_rename(&mut alice, &group_id, "old competing branch");
     let old_commit = route(old_commit, &group_id);
 
     let mut active_commit = None;
     for index in 0..2 {
-        let update = carol
-            .send(SendIntent::UpdateGroupData {
-                group_id: group_id.clone(),
-                name: Some(format!("canonical advance {index}")),
-                description: None,
-            })
-            .unwrap();
-        let (message, pending) = evolution(update);
-        carol.confirm_published(pending).unwrap();
-        active_commit = Some(route(message, &group_id));
+        active_commit = Some(confirmed_rename(
+            &mut carol,
+            &group_id,
+            format!("canonical advance {index}"),
+        ));
     }
     let active_commit = active_commit.expect("second canonical commit exists");
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(3));
@@ -3381,53 +2864,57 @@ fn deferred_commit_ages_out_when_it_falls_below_retained_anchor() {
     );
 }
 
-/// Create a two-member group (alice creator/admin, carol member+admin) and
-/// return its id with carol joined. Shared setup for the scoped-reservation
-/// tests below.
-fn create_reservation_test_group(
-    alice: &mut Engine<SqliteAccountStorage>,
-    carol: &mut Engine<SqliteAccountStorage>,
-    name: &str,
-) -> GroupId {
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: name.into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![carol.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(carol, welcome_for(&welcomes, b"carol")).unwrap();
-    group_id
-}
-
-/// Produce one confirmed linear group-state commit from `alice` (a profile
-/// rename), routed for convergence delivery. Each call advances alice by one
-/// epoch, so repeated calls model continuous inbound commit traffic.
-fn alice_rename_commit(
-    alice: &mut Engine<SqliteAccountStorage>,
+fn stage_rename(
+    sender: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
-    name: &str,
-) -> TransportMessage {
-    let result = alice
+    name: impl Into<String>,
+) -> (TransportMessage, PendingStateRef) {
+    let result = sender
         .send(SendIntent::UpdateGroupData {
             group_id: group_id.clone(),
             name: Some(name.into()),
             description: None,
         })
         .unwrap();
-    let (commit, pending) = evolution(result);
-    alice.confirm_published(pending).unwrap();
+    evolution(result)
+}
+
+fn confirmed_rename(
+    sender: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    name: impl Into<String>,
+) -> TransportMessage {
+    let (commit, pending) = stage_rename(sender, group_id, name);
+    sender.confirm_published(pending).unwrap();
     route(commit, group_id)
+}
+
+fn apply_commit_at(
+    observer: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    commit: TransportMessage,
+    arrival_ms: u64,
+    advance_ms: u64,
+) -> ConvergenceStatus {
+    observer
+        .buffer_openmls_convergence_message_at(group_id, commit, arrival_ms)
+        .unwrap();
+    observer
+        .converge_stored_openmls_messages_at(group_id, advance_ms)
+        .unwrap()
+        .convergence_status
+}
+
+fn prepare_reservation(
+    alice: &mut Engine<SqliteAccountStorage>,
+    carol: &mut Engine<SqliteAccountStorage>,
+    name: &str,
+) -> (GroupId, TransportMessage, ConvergenceStatus) {
+    let group_id = coadmin_pair(alice, carol, name);
+    let first = confirmed_rename(alice, &group_id, "one");
+    let second = confirmed_rename(alice, &group_id, "two");
+    let status = apply_commit_at(carol, &group_id, first, 1_000, 1_000_000);
+    (group_id, second, status)
 }
 
 fn queue_intent(
@@ -3453,19 +2940,11 @@ fn queue_intent(
 /// generation immediately, with the dormant reservation consumed.
 #[test]
 fn pass_opens_while_app_message_intents_are_queued() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "app-queue-never-parks");
-    let commit_one = alice_rename_commit(&mut alice, &group_id, "one");
-    let commit_two = alice_rename_commit(&mut alice, &group_id, "two");
-
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_one.clone(), 1_000)
-        .unwrap();
-    let settled = carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
-    assert_eq!(settled.convergence_status, ConvergenceStatus::Settled);
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let (group_id, commit_two, status) =
+        prepare_reservation(&mut alice, &mut carol, "app-queue-never-parks");
+    assert_eq!(status, ConvergenceStatus::Settled);
     let completed = carol_storage
         .convergence_pass(&group_id)
         .unwrap()
@@ -3480,17 +2959,12 @@ fn pass_opens_while_app_message_intents_are_queued() {
         &carol_storage,
         &group_id,
         b"queued-app-message",
-        SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: b"queued-chat".to_vec(),
-            expected_epoch: None,
-            only_to_members: None,
-        },
+        app_message(group_id.clone(), b"queued-chat".to_vec()),
         1_000_001,
     );
 
     carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_two.clone(), 1_000_100)
+        .buffer_openmls_convergence_message_at(&group_id, commit_two, 1_000_100)
         .unwrap();
     let pass = carol_storage
         .convergence_pass(&group_id)
@@ -3513,19 +2987,11 @@ fn pass_opens_while_app_message_intents_are_queued() {
 /// the stale completed-pass epoch.
 #[test]
 fn queued_app_regeneration_converges_authenticated_input_before_fairness_slot() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "queue-converges-first");
-    let commit_one = alice_rename_commit(&mut alice, &group_id, "one");
-    let commit_two = alice_rename_commit(&mut alice, &group_id, "two");
-
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_one, 1_000)
-        .unwrap();
-    let settled = carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
-    assert_eq!(settled.convergence_status, ConvergenceStatus::Settled);
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let (group_id, commit_two, status) =
+        prepare_reservation(&mut alice, &mut carol, "queue-converges-first");
+    assert_eq!(status, ConvergenceStatus::Settled);
     assert!(
         carol_storage
             .convergence_pass(&group_id)
@@ -3538,12 +3004,10 @@ fn queued_app_regeneration_converges_authenticated_input_before_fairness_slot() 
         &carol_storage,
         &group_id,
         b"queued-app-converges-first",
-        SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&carol, "queued after authenticated input"),
-            expected_epoch: None,
-            only_to_members: None,
-        },
+        app_message(
+            group_id.clone(),
+            app_payload_for(&carol, "queued after authenticated input"),
+        ),
         1_000_001,
     );
     let commit_two_id = content_id(&commit_two);
@@ -3592,19 +3056,11 @@ fn queued_app_regeneration_converges_authenticated_input_before_fairness_slot() 
 /// gets exactly one preparation attempt before the next inbound-only pass.
 #[test]
 fn admin_group_state_intent_gets_one_attempt_before_next_inbound_generation() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "admin-one-attempt");
-    let commit_one = alice_rename_commit(&mut alice, &group_id, "one");
-    let commit_two = alice_rename_commit(&mut alice, &group_id, "two");
-
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_one.clone(), 1_000)
-        .unwrap();
-    let settled = carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
-    assert_eq!(settled.convergence_status, ConvergenceStatus::Settled);
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let (group_id, commit_two, status) =
+        prepare_reservation(&mut alice, &mut carol, "admin-one-attempt");
+    assert_eq!(status, ConvergenceStatus::Settled);
 
     queue_intent(
         &carol_storage,
@@ -3621,7 +3077,7 @@ fn admin_group_state_intent_gets_one_attempt_before_next_inbound_generation() {
     // Retained inbound arrives while the admin intent holds the boundary:
     // admission stays parked on the completed generation.
     carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_two.clone(), 1_000_100)
+        .buffer_openmls_convergence_message_at(&group_id, commit_two, 1_000_100)
         .unwrap();
     let parked = carol_storage
         .convergence_pass(&group_id)
@@ -3665,18 +3121,10 @@ fn admin_group_state_intent_gets_one_attempt_before_next_inbound_generation() {
 /// convergence continues.
 #[test]
 fn admin_attempt_failure_consumes_reservation_and_inbound_proceeds() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "admin-attempt-failure");
-    let commit_one = alice_rename_commit(&mut alice, &group_id, "one");
-    let commit_two = alice_rename_commit(&mut alice, &group_id, "two");
-
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_one.clone(), 1_000)
-        .unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let (group_id, commit_two, _) =
+        prepare_reservation(&mut alice, &mut carol, "admin-attempt-failure");
 
     // An Invite whose KeyPackage bytes cannot parse fails preparation
     // deterministically.
@@ -3692,7 +3140,7 @@ fn admin_attempt_failure_consumes_reservation_and_inbound_proceeds() {
         1_000_001,
     );
     carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_two.clone(), 1_000_100)
+        .buffer_openmls_convergence_message_at(&group_id, commit_two, 1_000_100)
         .unwrap();
 
     let drained = carol
@@ -3736,16 +3184,16 @@ fn admin_attempt_failure_consumes_reservation_and_inbound_proceeds() {
 /// boundary.
 #[test]
 fn continuous_inbound_cannot_starve_admin_attempt() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "no-admin-starvation");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let group_id = coadmin_pair(&mut alice, &mut carol, "no-admin-starvation");
 
     let mut commits = Vec::new();
     for index in 0..7 {
-        commits.push(alice_rename_commit(
+        commits.push(confirmed_rename(
             &mut alice,
             &group_id,
-            &format!("flood-{index}"),
+            format!("flood-{index}"),
         ));
     }
 
@@ -3823,19 +3271,10 @@ fn continuous_inbound_cannot_starve_admin_attempt() {
 /// admin intent still gets its boundary attempt on the rebuilt engine.
 #[test]
 fn restart_preserves_admin_reservation() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let group_id =
-        create_reservation_test_group(&mut alice, &mut carol, "restart-keeps-reservation");
-    let commit_one = alice_rename_commit(&mut alice, &group_id, "one");
-    let commit_two = alice_rename_commit(&mut alice, &group_id, "two");
-
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_one.clone(), 1_000)
-        .unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let (group_id, commit_two, _) =
+        prepare_reservation(&mut alice, &mut carol, "restart-keeps-reservation");
     queue_intent(
         &carol_storage,
         &group_id,
@@ -3848,7 +3287,7 @@ fn restart_preserves_admin_reservation() {
         1_000_001,
     );
     carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_two.clone(), 1_000_100)
+        .buffer_openmls_convergence_message_at(&group_id, commit_two, 1_000_100)
         .unwrap();
     drop(carol);
 
@@ -3879,29 +3318,15 @@ fn restart_preserves_admin_reservation() {
 /// hold: retained inbound opens the next generation without extra delay.
 #[test]
 fn restart_with_only_app_messages_opens_pass_without_delay() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let group_id =
-        create_reservation_test_group(&mut alice, &mut carol, "restart-app-queue-no-delay");
-    let commit_one = alice_rename_commit(&mut alice, &group_id, "one");
-    let commit_two = alice_rename_commit(&mut alice, &group_id, "two");
-
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_one.clone(), 1_000)
-        .unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let (group_id, commit_two, _) =
+        prepare_reservation(&mut alice, &mut carol, "restart-app-queue-no-delay");
     queue_intent(
         &carol_storage,
         &group_id,
         b"queued-app-survives-restart",
-        SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: b"queued-chat".to_vec(),
-            expected_epoch: None,
-            only_to_members: None,
-        },
+        app_message(group_id.clone(), b"queued-chat".to_vec()),
         1_000_001,
     );
     drop(carol);
@@ -3912,7 +3337,7 @@ fn restart_with_only_app_messages_opens_pass_without_delay() {
         .expect("session-open hydration succeeds");
 
     restarted
-        .buffer_openmls_convergence_message_at(&group_id, commit_two.clone(), 2_000_000)
+        .buffer_openmls_convergence_message_at(&group_id, commit_two, 2_000_000)
         .unwrap();
     let pass = carol_storage
         .convergence_pass(&group_id)
@@ -3933,18 +3358,10 @@ fn restart_with_only_app_messages_opens_pass_without_delay() {
 /// scheduler cycle late.
 #[test]
 fn reservation_consumption_schedules_next_generation_immediately() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "reservation-reschedules");
-    let commit_one = alice_rename_commit(&mut alice, &group_id, "one");
-    let commit_two = alice_rename_commit(&mut alice, &group_id, "two");
-
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_one.clone(), 1_000)
-        .unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let (group_id, commit_two, _) =
+        prepare_reservation(&mut alice, &mut carol, "reservation-reschedules");
     queue_intent(
         &carol_storage,
         &group_id,
@@ -3957,7 +3374,7 @@ fn reservation_consumption_schedules_next_generation_immediately() {
         1_000_001,
     );
     carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_two.clone(), 1_000_100)
+        .buffer_openmls_convergence_message_at(&group_id, commit_two, 1_000_100)
         .unwrap();
     // Clear scheduling noise from setup so the assertion isolates the
     // consumption edge.
@@ -3976,61 +3393,24 @@ fn reservation_consumption_schedules_next_generation_immediately() {
 
 #[test]
 fn engine_ingest_buffers_late_same_epoch_commit_within_rewind_horizon() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-inline-late-commit".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "engine-inline-late-commit",
+    );
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let alice_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (alice_commit, _alice_pending) = evolution(alice_invite);
-    let alice_commit = route(alice_commit, &group_id);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, alice_commit.clone(), 1_000)
-        .expect("alice commit buffered");
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .expect("alice branch applies via convergence");
+    let (alice_commit, _) = stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
+    apply_commit_at(&mut carol, &group_id, alice_commit, 1_000, 1_000_000);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
 
-    let eve_kp = eve.fresh_key_package().unwrap();
-    let bob_invite = bob
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (bob_commit, _bob_pending) = evolution(bob_invite);
-    let bob_commit = route(bob_commit, &group_id);
+    let (bob_commit, _) = stage_invite(&mut bob, &group_id, eve.fresh_key_package().unwrap());
     assert!(
         committer_wins(&bob.self_id(), &alice.self_id()),
         "fixed identities make Bob the winning committer"
@@ -4063,51 +3443,18 @@ fn engine_metrics_count_post_settle_reorg_from_late_same_epoch_commit() {
     // post-settle reorg rate") is wired to the convergence apply site: the
     // first settle is never a reorg, and a late same-epoch commit that flips
     // the selected branch below the applied tip is counted as one.
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, _carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let mut carol = client(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-reorg-metrics".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(&mut alice, &mut bob, &mut carol, "engine-reorg-metrics");
 
     // Carol settles on Alice's commit (epoch 1 -> 2) and retains the epoch-1
     // anchor. This is the first settle for the group: not a reorg.
-    let david_kp = david.fresh_key_package().unwrap();
-    let alice_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (alice_commit, _alice_pending) = evolution(alice_invite);
-    let alice_commit = route(alice_commit, &group_id);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, alice_commit.clone(), 1_000)
-        .expect("alice commit buffered");
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 3_000)
-        .expect("alice branch applies and retains epoch 1 anchor");
+    let (alice_commit, _) = stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
+    apply_commit_at(&mut carol, &group_id, alice_commit, 1_000, 3_000);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
 
     let after_first_settle = carol.engine_metrics();
@@ -4121,16 +3468,7 @@ fn engine_metrics_count_post_settle_reorg_from_late_same_epoch_commit() {
     // A competing same-epoch commit arrives after the settle. Convergence
     // rolls back to the retained anchor and re-selects; whether it reorgs
     // depends on the content-derived branch tiebreak.
-    let eve_kp = eve.fresh_key_package().unwrap();
-    let bob_invite = bob
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (bob_commit, _bob_pending) = evolution(bob_invite);
-    let bob_commit = route(bob_commit, &group_id);
+    let (bob_commit, _) = stage_invite(&mut bob, &group_id, eve.fresh_key_package().unwrap());
 
     assert!(
         committer_wins(&bob.self_id(), &alice.self_id()),
@@ -4177,65 +3515,28 @@ fn engine_metrics_count_post_settle_reorg_from_late_same_epoch_commit() {
 
 #[test]
 fn rebuilt_engine_replays_late_same_epoch_commit_from_retained_anchor() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-retained-anchor-restart".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "engine-retained-anchor-restart",
+    );
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let alice_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (alice_commit, _alice_pending) = evolution(alice_invite);
-    let alice_commit = route(alice_commit, &group_id);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, alice_commit.clone(), 1_000)
-        .expect("alice commit buffered");
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .expect("alice branch applies and retains epoch 1 anchor");
+    let (alice_commit, _) = stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
+    apply_commit_at(&mut carol, &group_id, alice_commit, 1_000, 1_000_000);
     assert_eq!(
         carol_storage.get_group(&group_id).unwrap().epoch,
         EpochId(2)
     );
     drop(carol);
 
-    let eve_kp = eve.fresh_key_package().unwrap();
-    let bob_invite = bob
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (bob_commit, _bob_pending) = evolution(bob_invite);
-    let bob_commit = route(bob_commit, &group_id);
+    let (bob_commit, _) = stage_invite(&mut bob, &group_id, eve.fresh_key_package().unwrap());
     assert!(
         committer_wins(&bob.self_id(), &alice.self_id()),
         "fixed identities make Bob the winning committer"
@@ -4277,64 +3578,22 @@ fn rebuilt_engine_replays_late_same_epoch_commit_from_retained_anchor() {
 /// winner first, then admit the loser within the rewind horizon.
 #[test]
 fn rewind_and_no_rewind_routes_agree_on_losing_commit_disposition() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "u6-probe".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(&mut alice, &mut bob, &mut carol, "u6-probe");
 
     // Bob is the deterministic tiebreak winner against Alice.
     assert!(committer_wins(&bob.self_id(), &alice.self_id()));
 
-    let eve_kp = eve.fresh_key_package().unwrap();
-    let bob_invite = bob
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (bob_commit, _bob_pending) = evolution(bob_invite);
-    let bob_commit = route(bob_commit, &group_id);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, bob_commit.clone(), 1_000)
-        .expect("bob commit buffered");
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .expect("bob branch applies and retains epoch 1 anchor");
+    let (bob_commit, _) = stage_invite(&mut bob, &group_id, eve.fresh_key_package().unwrap());
+    apply_commit_at(&mut carol, &group_id, bob_commit.clone(), 1_000, 1_000_000);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let alice_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (alice_commit, _alice_pending) = evolution(alice_invite);
-    let alice_commit = route(alice_commit, &group_id);
+    let (alice_commit, _) = stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
     carol
         .buffer_openmls_convergence_message_at(&group_id, alice_commit.clone(), 2_000)
         .expect("late alice commit buffered");
@@ -4370,63 +3629,21 @@ fn rewind_and_no_rewind_routes_agree_on_losing_commit_disposition() {
 
 #[test]
 fn engine_reports_missing_retained_anchor_without_mutating_late_commit() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-missing-anchor".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(&mut alice, &mut bob, &mut carol, "engine-missing-anchor");
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let alice_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (alice_commit, _alice_pending) = evolution(alice_invite);
-    let alice_commit = route(alice_commit, &group_id);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, alice_commit, 1_000)
-        .expect("alice commit buffered");
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .expect("alice branch applies and retains epoch 1 anchor");
+    let (alice_commit, _) = stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
+    apply_commit_at(&mut carol, &group_id, alice_commit, 1_000, 1_000_000);
     carol_storage
         .release_group_snapshot(&group_id, "openmls-retained-anchor-1")
         .expect("test removes retained anchor");
 
-    let eve_kp = eve.fresh_key_package().unwrap();
-    let bob_invite = bob
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (bob_commit, _bob_pending) = evolution(bob_invite);
-    let bob_commit = route(bob_commit, &group_id);
+    let (bob_commit, _) = stage_invite(&mut bob, &group_id, eve.fresh_key_package().unwrap());
     carol
         .buffer_openmls_convergence_message_at(&group_id, bob_commit.clone(), 2_000)
         .expect("late bob commit buffered");
@@ -4481,33 +3698,17 @@ fn engine_reports_missing_retained_anchor_without_mutating_late_commit() {
 
 #[test]
 fn durable_unrecoverable_halt_blocks_queued_drain_without_rehydration() {
-    let (mut alice, storage) = build_client(b"alice");
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "queued-unrecoverable".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    alice.confirm_published(pending).unwrap();
+    let (mut alice, storage) = client_and_storage(b"alice");
+    let group_id = solo_group(&mut alice, "queued-unrecoverable");
 
     storage
         .put_queued_outbound_intent(&QueuedOutboundIntent {
             id: MessageId::new(b"queued-before-durable-halt".to_vec()),
             group_id: group_id.clone(),
-            intent: SendIntent::AppMessage {
-                group_id: group_id.clone(),
-                payload: app_payload_for(&alice, b"must remain queued"),
-                expected_epoch: None,
-                only_to_members: None,
-            },
+            intent: app_message(
+                group_id.clone(),
+                app_payload_for(&alice, b"must remain queued"),
+            ),
             created_at_ms: 1,
             reissue_attempts: 0,
         })
@@ -4540,64 +3741,26 @@ fn durable_unrecoverable_halt_blocks_queued_drain_without_rehydration() {
 fn unrecoverable_halt_survives_engine_restart_until_verified_repair() {
     // mdk#971: Unrecoverable must persist across restart; hydration must not
     // silently set_stable over an unrepaired base.
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-unrecoverable-restart".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "engine-unrecoverable-restart",
+    );
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let alice_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (alice_commit, alice_pending) = evolution(alice_invite);
-    alice.confirm_published(alice_pending).unwrap();
-    let alice_commit = route(alice_commit, &group_id);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, alice_commit, 1_000)
-        .expect("alice commit buffered");
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .expect("alice branch applies and retains epoch 1 anchor");
+    let alice_commit = confirmed_invite(&mut alice, &group_id, &mut david);
+    apply_commit_at(&mut carol, &group_id, alice_commit, 1_000, 1_000_000);
     carol_storage
         .release_group_snapshot(&group_id, "openmls-retained-anchor-1")
         .expect("test removes retained anchor");
 
-    let eve_kp = eve.fresh_key_package().unwrap();
-    let bob_invite = bob
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (bob_commit, _bob_pending) = evolution(bob_invite);
-    let bob_commit = route(bob_commit, &group_id);
+    let (bob_commit, _) = stage_invite(&mut bob, &group_id, eve.fresh_key_package().unwrap());
     carol
         .buffer_openmls_convergence_message_at(&group_id, bob_commit.clone(), 2_000)
         .expect("late bob commit buffered");
@@ -4654,7 +3817,7 @@ fn unrecoverable_halt_survives_engine_restart_until_verified_repair() {
     // Bob's id is already durably admitted by the public buffer call, so its
     // duplicate outcome cannot exercise inbound halting. Use genuinely fresh
     // authenticated application data from the selected epoch instead.
-    let mut fresh = send_app(&mut alice, &group_id, b"fresh input while halted".to_vec());
+    let mut fresh = send_app(&mut alice, &group_id, b"fresh input while halted");
     fresh.id = MessageId::new(Sha256::digest(b"fresh unrecoverable wrapper").to_vec());
     let fresh_content_id = content_id(&fresh);
     assert_ne!(fresh.id, fresh_content_id);
@@ -4704,12 +3867,10 @@ fn unrecoverable_halt_survives_engine_restart_until_verified_repair() {
     );
 
     let send_err = restarted
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&restarted, b"must not send while halted"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(
+            group_id.clone(),
+            app_payload_for(&restarted, b"must not send while halted"),
+        ))
         .expect_err("send must refuse Unrecoverable after restart");
     assert!(
         matches!(
@@ -4759,29 +3920,7 @@ fn unrecoverable_halt_survives_engine_restart_until_verified_repair() {
     // record. Alice removes Carol from the live branch and re-adds her with a
     // fresh KeyPackage; Carol intentionally never ingests the removal, so her
     // frozen record still lists herself when the repair Welcome arrives.
-    let repair_kp = restarted.fresh_key_package().unwrap();
-    let remove = alice
-        .send(SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![restarted.self_id()],
-        })
-        .unwrap();
-    let (_remove_commit, remove_pending) = evolution(remove);
-    alice.confirm_published(remove_pending).unwrap();
-    let readd = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![repair_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (repair_pending, repair_welcome) = match readd {
-        SendResult::GroupEvolution {
-            pending, welcomes, ..
-        } => (pending, seal_and_bind(&mut alice, &welcomes).remove(0)),
-        other => panic!("expected repair GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(repair_pending).unwrap();
+    let repair_welcome = repair_welcome(&mut alice, &mut restarted, &group_id);
     join_raw(&mut restarted, repair_welcome)
         .expect("authenticated replacement Welcome repairs Unrecoverable");
     assert!(
@@ -4794,13 +3933,30 @@ fn unrecoverable_halt_survives_engine_restart_until_verified_repair() {
         "replacement Welcome must install the verified live state"
     );
     restarted
-        .send(SendIntent::AppMessage {
+        .send(app_message(
             group_id,
-            payload: app_payload_for(&restarted, b"send resumes after verified repair"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+            app_payload_for(&restarted, b"send resumes after verified repair"),
+        ))
         .expect("verified repair returns the group to Stable");
+}
+
+fn repair_welcome(
+    alice: &mut Engine<SqliteAccountStorage>,
+    carol: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+) -> TransportMessage {
+    let package = carol.fresh_key_package().unwrap();
+    let (_, pending) = evolution(
+        alice
+            .send(SendIntent::RemoveMembers {
+                group_id: group_id.clone(),
+                members: vec![carol.self_id()],
+            })
+            .unwrap(),
+    );
+    alice.confirm_published(pending).unwrap();
+    let (_, mut welcomes) = invite_and_bind(alice, group_id, package);
+    welcomes.remove(0)
 }
 
 /// A group that accepted an app message and then halted `Unrecoverable`, with
@@ -4821,27 +3977,15 @@ struct HaltedAwaitingRepair {
 }
 
 fn retain_intent_then_halt_awaiting_repair() -> HaltedAwaitingRepair {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "retained-across-repair".into(),
-            description: String::new(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "retained-across-repair",
+        vec![],
+        &mut alice,
+        &mut [&mut carol],
+    );
 
     // Carol's message is accepted and retained before anything goes wrong.
     let queue_time_epoch = carol.epoch(&group_id).unwrap();
@@ -4877,30 +4021,7 @@ fn retain_intent_then_halt_awaiting_repair() -> HaltedAwaitingRepair {
     // The one legal exit: Alice removes Carol from the live branch and re-adds
     // her with a fresh KeyPackage. Carol never ingests the removal, so her
     // frozen record still lists her when the repair Welcome arrives.
-    let repair_kp = carol.fresh_key_package().unwrap();
-    let (_remove_commit, remove_pending) = evolution(
-        alice
-            .send(SendIntent::RemoveMembers {
-                group_id: group_id.clone(),
-                members: vec![carol.self_id()],
-            })
-            .unwrap(),
-    );
-    alice.confirm_published(remove_pending).unwrap();
-    let (repair_pending, repair_welcome) = match alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![repair_kp],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution {
-            pending, welcomes, ..
-        } => (pending, seal_and_bind(&mut alice, &welcomes).remove(0)),
-        other => panic!("expected repair GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(repair_pending).unwrap();
+    let repair_welcome = repair_welcome(&mut alice, &mut carol, &group_id);
 
     HaltedAwaitingRepair {
         alice,
@@ -5129,43 +4250,23 @@ fn a_settled_convergence_pass_leaves_no_unscheduled_retained_intent() {
     // that consumes the edge without releasing the intent — because the pass
     // had not settled yet — must not leave the projection claiming the group is
     // idle while a user's message is still durable and unsent.
-    let (mut alice, _alice_storage) = build_client(b"alice");
+    let mut alice = client(b"alice");
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let mut carol =
         build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock.clone());
-    let mut david = build_client(b"david").0;
+    let mut david = client(b"david");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "queued-intent-scheduling".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "queued-intent-scheduling",
+        vec![],
+        &mut alice,
+        &mut [&mut carol],
+    );
 
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit, invite_pending) = evolution(invite);
-    alice.confirm_published(invite_pending).unwrap();
+    let commit = confirmed_invite(&mut alice, &group_id, &mut david);
     assert!(matches!(
-        carol.ingest(route(commit, &group_id)).unwrap(),
+        carol.ingest(commit).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     assert_eq!(
@@ -5183,12 +4284,10 @@ fn a_settled_convergence_pass_leaves_no_unscheduled_retained_intent() {
     let scheduled_before_send = carol.drain_pending_convergence_groups();
 
     let queued = carol
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&carol, b"typed inside the pass window"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(
+            group_id.clone(),
+            app_payload_for(&carol, b"typed inside the pass window"),
+        ))
         .unwrap();
     let intent_id = match queued {
         SendResult::Queued { intent_id, .. } => intent_id,
@@ -5307,51 +4406,15 @@ fn a_completed_pass_rearms_the_drain_for_intents_queued_inside_the_window() {
     let mut carol =
         build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock.clone());
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "drain-rearm".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(&mut alice, &mut bob, &mut carol, "drain-rearm");
 
     // Alice and Bob race privileged same-epoch commits; Carol ingests both
     // and opens one collecting pass over the fork.
-    let (alice_commit, alice_pending) = evolution(
-        alice
-            .send(SendIntent::UpdateGroupData {
-                group_id: group_id.clone(),
-                name: Some("alice-branch".into()),
-                description: None,
-            })
-            .unwrap(),
-    );
-    alice.confirm_published(alice_pending).unwrap();
-    let (bob_commit, bob_pending) = evolution(
-        bob.send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("bob-branch".into()),
-            description: None,
-        })
-        .unwrap(),
-    );
-    bob.confirm_published(bob_pending).unwrap();
+    let alice_commit = confirmed_rename(&mut alice, &group_id, "alice-branch");
+    let bob_commit = confirmed_rename(&mut bob, &group_id, "bob-branch");
     for commit in [&alice_commit, &bob_commit] {
         assert!(matches!(
-            carol.ingest(route(commit.clone(), &group_id)).unwrap(),
+            carol.ingest(commit.clone()).unwrap(),
             IngestOutcome::Buffered { .. }
         ));
     }
@@ -5370,12 +4433,10 @@ fn a_completed_pass_rearms_the_drain_for_intents_queued_inside_the_window() {
     carol.drain_pending_convergence_groups();
 
     let queued = carol
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&carol, b"typed inside the fork window"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(
+            group_id.clone(),
+            app_payload_for(&carol, b"typed inside the fork window"),
+        ))
         .unwrap();
     let intent_id = match queued {
         SendResult::Queued { intent_id, .. } => intent_id,
@@ -5420,8 +4481,8 @@ fn a_completed_pass_rearms_the_drain_for_intents_queued_inside_the_window() {
     // The committers resolve the same fork: each ingests the rival root and
     // settles its own pass, so every client lands on carol's selected branch
     // before the decrypt check below.
-    alice.ingest(route(bob_commit.clone(), &group_id)).unwrap();
-    bob.ingest(route(alice_commit.clone(), &group_id)).unwrap();
+    alice.ingest(bob_commit).unwrap();
+    bob.ingest(alice_commit).unwrap();
     assert!(
         alice
             .advance_convergence_inputs_until_settled(&group_id, 10_000)
@@ -5483,74 +4544,27 @@ fn a_completed_pass_rearms_the_drain_for_intents_queued_inside_the_window() {
 #[cfg(feature = "test-policy-overrides")]
 #[test]
 fn engine_prunes_retained_anchor_snapshots_to_rewind_horizon() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-retained-anchor-prune".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "engine-retained-anchor-prune",
+        vec![],
+        &mut alice,
+        &mut [&mut carol],
+    );
     carol
-        .set_convergence_policy(CanonicalizationPolicy {
-            convergence: ConvergencePolicy {
-                max_rewind_commits: 1,
-                ..ConvergencePolicy::default()
-            },
-            ..CanonicalizationPolicy::default()
-        })
+        .set_convergence_policy(one_commit_rewind_policy())
         .expect("convergence policy accepted");
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let invite_david = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit_david, pending_david) = evolution(invite_david);
-    alice.confirm_published(pending_david).unwrap();
-    let commit_david = route(commit_david, &group_id);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_david, 1_000)
-        .expect("david commit buffered");
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .expect("david branch applies");
+    let commit_david = confirmed_invite(&mut alice, &group_id, &mut david);
+    apply_commit_at(&mut carol, &group_id, commit_david, 1_000, 1_000_000);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
 
-    let eve_kp = eve.fresh_key_package().unwrap();
-    let invite_eve = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit_eve, _pending_eve) = evolution(invite_eve);
-    let commit_eve = route(commit_eve, &group_id);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_eve, 2_000)
-        .expect("eve commit buffered");
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 3_000_000)
-        .expect("eve branch applies");
+    let (commit_eve, _) = stage_invite(&mut alice, &group_id, eve.fresh_key_package().unwrap());
+    apply_commit_at(&mut carol, &group_id, commit_eve, 2_000, 3_000_000);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(3));
 
     let snapshots = carol_storage
@@ -5567,88 +4581,31 @@ fn engine_prunes_retained_anchor_snapshots_to_rewind_horizon() {
 #[cfg(feature = "test-policy-overrides")]
 #[test]
 fn engine_does_not_reseed_commit_older_than_retained_anchor() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
-    let (mut frank, _frank_storage) = build_client(b"frank");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
+    let mut frank = client(b"frank");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-old-commit-invalidated".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "engine-old-commit-invalidated",
+    );
     carol
-        .set_convergence_policy(CanonicalizationPolicy {
-            convergence: ConvergencePolicy {
-                max_rewind_commits: 1,
-                ..ConvergencePolicy::default()
-            },
-            ..CanonicalizationPolicy::default()
-        })
+        .set_convergence_policy(one_commit_rewind_policy())
         .expect("convergence policy accepted");
 
-    let frank_kp = frank.fresh_key_package().unwrap();
-    let bob_invite = bob
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![frank_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (stale_bob_commit, _bob_pending) = evolution(bob_invite);
-    let stale_bob_commit = route(stale_bob_commit, &group_id);
+    let (stale_bob_commit, _) =
+        stage_invite(&mut bob, &group_id, frank.fresh_key_package().unwrap());
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let invite_david = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit_david, pending_david) = evolution(invite_david);
-    alice.confirm_published(pending_david).unwrap();
-    let commit_david = route(commit_david, &group_id);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_david, 1_000)
-        .expect("david commit buffered");
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .expect("david branch applies");
+    let commit_david = confirmed_invite(&mut alice, &group_id, &mut david);
+    apply_commit_at(&mut carol, &group_id, commit_david, 1_000, 1_000_000);
 
-    let eve_kp = eve.fresh_key_package().unwrap();
-    let invite_eve = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit_eve, _pending_eve) = evolution(invite_eve);
-    let commit_eve = route(commit_eve, &group_id);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_eve, 2_000)
-        .expect("eve commit buffered");
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 3_000_000)
-        .expect("eve branch applies");
+    let (commit_eve, _) = stage_invite(&mut alice, &group_id, eve.fresh_key_package().unwrap());
+    apply_commit_at(&mut carol, &group_id, commit_eve, 2_000, 3_000_000);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(3));
 
     carol
@@ -5684,89 +4641,32 @@ fn engine_does_not_reseed_commit_older_than_retained_anchor() {
 #[cfg(feature = "test-policy-overrides")]
 #[test]
 fn rebuilt_engine_does_not_reseed_commit_older_than_retained_anchor() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
-    let (mut frank, _frank_storage) = build_client(b"frank");
-    let policy = CanonicalizationPolicy {
-        convergence: ConvergencePolicy {
-            max_rewind_commits: 1,
-            ..ConvergencePolicy::default()
-        },
-        ..CanonicalizationPolicy::default()
-    };
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
+    let mut frank = client(b"frank");
+    let policy = one_commit_rewind_policy();
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-old-commit-invalidated-restart".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "engine-old-commit-invalidated-restart",
+    );
     carol
         .set_group_convergence_policy(&group_id, policy.clone())
         .expect("group convergence policy persisted");
 
-    let frank_kp = frank.fresh_key_package().unwrap();
-    let bob_invite = bob
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![frank_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (stale_bob_commit, _bob_pending) = evolution(bob_invite);
-    let stale_bob_commit = route(stale_bob_commit, &group_id);
+    let (stale_bob_commit, _) =
+        stage_invite(&mut bob, &group_id, frank.fresh_key_package().unwrap());
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let invite_david = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit_david, pending_david) = evolution(invite_david);
-    alice.confirm_published(pending_david).unwrap();
-    let commit_david = route(commit_david, &group_id);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_david, 1_000)
-        .expect("david commit buffered");
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .expect("david branch applies");
+    let commit_david = confirmed_invite(&mut alice, &group_id, &mut david);
+    apply_commit_at(&mut carol, &group_id, commit_david, 1_000, 1_000_000);
 
-    let eve_kp = eve.fresh_key_package().unwrap();
-    let invite_eve = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit_eve, _pending_eve) = evolution(invite_eve);
-    let commit_eve = route(commit_eve, &group_id);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_eve, 2_000)
-        .expect("eve commit buffered");
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 3_000_000)
-        .expect("eve branch applies");
+    let (commit_eve, _) = stage_invite(&mut alice, &group_id, eve.fresh_key_package().unwrap());
+    apply_commit_at(&mut carol, &group_id, commit_eve, 2_000, 3_000_000);
     assert_eq!(
         carol_storage.get_group(&group_id).unwrap().epoch,
         EpochId(3)
@@ -5798,42 +4698,20 @@ fn rebuilt_engine_does_not_reseed_commit_older_than_retained_anchor() {
 
 #[test]
 fn engine_ingest_buffers_future_epoch_app_message_as_convergence_witness() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-ingest-app-witness".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = group_with_bob_offline(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "engine-ingest-app-witness",
+    );
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit, pending) = evolution(invite);
-    alice.confirm_published(pending).unwrap();
-    let app_msg = send_app(&mut alice, &group_id, b"future epoch witness".to_vec());
+    let commit = confirmed_invite(&mut alice, &group_id, &mut david);
+    let app_msg = send_app(&mut alice, &group_id, b"future epoch witness");
 
     let outcome = carol.ingest(app_msg.clone()).unwrap();
 
@@ -5844,9 +4722,7 @@ fn engine_ingest_buffers_future_epoch_app_message_as_convergence_witness() {
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(1));
     assert_message_state(&carol_storage, &app_msg, MessageState::Created);
 
-    carol
-        .ingest(route(commit, &group_id))
-        .expect("commit is buffered by ingest");
+    carol.ingest(commit).expect("commit is buffered by ingest");
     // `carol` buffered these messages through `ingest`, which stamps the
     // convergence input time with the engine's real monotonic clock
     // (`convergence_now_ms`). Pass a logical `now_ms` far past the quiescence
@@ -5876,39 +4752,24 @@ fn engine_ingest_buffers_future_epoch_app_message_as_convergence_witness() {
 
 #[test]
 fn future_app_without_reachable_commit_is_retained_without_gating_sends() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "future-app-no-candidate".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "future-app-no-candidate",
+        vec![],
+        &mut alice,
+        &mut [&mut carol],
+    );
 
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (_withheld_commit, pending) = evolution(invite);
+    let (_withheld_commit, pending) = evolution(invite(
+        &mut alice,
+        &group_id,
+        david.fresh_key_package().unwrap(),
+    ));
     alice.confirm_published(pending).unwrap();
-    let future_app = send_app(&mut alice, &group_id, b"waiting for parent".to_vec());
+    let future_app = send_app(&mut alice, &group_id, b"waiting for parent");
 
     assert!(matches!(
         carol.ingest(future_app.clone()).unwrap(),
@@ -5925,12 +4786,10 @@ fn future_app_without_reachable_commit_is_retained_without_gating_sends() {
     );
 
     let sent = carol
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&carol, b"current branch remains usable"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(
+            group_id.clone(),
+            app_payload_for(&carol, b"current branch remains usable"),
+        ))
         .unwrap();
     assert!(
         matches!(sent, SendResult::ApplicationMessage { .. }),
@@ -5959,44 +4818,18 @@ fn future_app_without_reachable_commit_is_retained_without_gating_sends() {
 /// emit-side backstop in `emit_application_replay_events`.
 #[test]
 fn terminal_undecryptable_app_emits_invalidation_without_message_received() {
-    let (mut alice, alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
+    let (mut alice, alice_storage) = client_and_storage(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-forged-sender-app".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id =
+        group_with_bob_offline(&mut alice, &mut bob, &mut carol, "engine-forged-sender-app");
     carol.drain_events();
 
     // Alice advances the group epoch 1 -> 2, then authors an application
     // message at epoch 2 whose inner event claims an empty author.
-    let david_kp = david.fresh_key_package().unwrap();
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit, pending) = evolution(invite);
-    alice.confirm_published(pending).unwrap();
+    let commit = confirmed_invite(&mut alice, &group_id, &mut david);
     let forged_payload = MarmotAppEvent::new(
         "",
         1_700_000_000,
@@ -6014,9 +4847,7 @@ fn terminal_undecryptable_app_emits_invalidation_without_message_received() {
     // stored-convergence seam at epoch 2.
     let outcome = carol.ingest(forged_msg.clone()).unwrap();
     assert!(matches!(outcome, IngestOutcome::Buffered { .. }));
-    carol
-        .ingest(route(commit, &group_id))
-        .expect("commit is buffered by ingest");
+    carol.ingest(commit).expect("commit is buffered by ingest");
     let result = carol
         .converge_stored_openmls_messages_at(&group_id, 1_000_000)
         .expect("convergence settles despite forged app message");
@@ -6085,65 +4916,34 @@ fn terminal_undecryptable_app_emits_invalidation_without_message_received() {
 /// `three_user_message_lifecycle_covers_invite_remove_and_later_delivery`.
 #[test]
 fn future_epoch_app_message_stays_deferred_until_commit_arrives() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-future-epoch-retryable".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = group_with_bob_offline(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "engine-future-epoch-retryable",
+    );
     carol.drain_events();
 
     // Alice advances the group epoch 1 -> 2 (invite david).
-    let david_kp = david.fresh_key_package().unwrap();
-    let invite_david = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit_to_epoch2, pending) = evolution(invite_david);
-    alice.confirm_published(pending).unwrap();
+    let commit_to_epoch2 = confirmed_invite(&mut alice, &group_id, &mut david);
 
     // Alice advances the group epoch 2 -> 3 (invite eve), then sends an app
     // message at epoch 3.
-    let eve_kp = eve.fresh_key_package().unwrap();
-    let invite_eve = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit_to_epoch3, pending) = evolution(invite_eve);
-    alice.confirm_published(pending).unwrap();
-    let app_msg = send_app(&mut alice, &group_id, b"future epoch payload".to_vec());
+    let commit_to_epoch3 = confirmed_invite(&mut alice, &group_id, &mut eve);
+    let app_msg = send_app(&mut alice, &group_id, b"future epoch payload");
 
     // Carol buffers the epoch-2 commit and the epoch-3 app message, but NOT
     // the epoch-3 commit. Convergence settles on epoch 2; the app message has
     // no candidate branch that decrypts it (it targets epoch 3), so it is
     // explicitly deferred as future-epoch input.
     carol
-        .buffer_openmls_convergence_message_at(&group_id, route(commit_to_epoch2, &group_id), 1_000)
+        .buffer_openmls_convergence_message_at(&group_id, commit_to_epoch2, 1_000)
         .expect("epoch-2 commit buffered");
     carol
         .buffer_openmls_convergence_message_at(&group_id, app_msg.clone(), 1_000)
@@ -6180,7 +4980,7 @@ fn future_epoch_app_message_stays_deferred_until_commit_arrives() {
     // buffered app message (it was kept Retryable and not marked seen) and
     // apply it on the canonical branch.
     carol
-        .buffer_openmls_convergence_message_at(&group_id, route(commit_to_epoch3, &group_id), 2_000)
+        .buffer_openmls_convergence_message_at(&group_id, commit_to_epoch3, 2_000)
         .expect("epoch-3 commit buffered");
     let result = carol
         .converge_stored_openmls_messages_at(&group_id, 2_000_000)
@@ -6221,56 +5021,30 @@ struct ForkedBranchApplications {
 const FORKED_BRANCH_PAYLOADS: [&[u8]; 2] = [b"alice branch payload", b"bob branch payload"];
 
 fn forked_branch_applications(group_name: &str) -> ForkedBranchApplications {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: group_name.into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![alice.self_id(), bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        group_name,
+        vec![alice.self_id(), bob.self_id()],
+        &mut alice,
+        &mut [&mut bob, &mut carol],
+    );
     carol.drain_events();
 
-    let alice_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let bob_invite = bob
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (alice_commit, alice_pending) = evolution(alice_invite);
-    let (bob_commit, bob_pending) = evolution(bob_invite);
+    let (alice_commit, alice_pending) =
+        stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
+    let (bob_commit, bob_pending) =
+        stage_invite(&mut bob, &group_id, eve.fresh_key_package().unwrap());
     alice.confirm_published(alice_pending).unwrap();
     bob.confirm_published(bob_pending).unwrap();
-    let commits = [route(alice_commit, &group_id), route(bob_commit, &group_id)];
+    let commits = [alice_commit, bob_commit];
     let apps = [
-        send_app(&mut alice, &group_id, FORKED_BRANCH_PAYLOADS[0].to_vec()),
-        send_app(&mut bob, &group_id, FORKED_BRANCH_PAYLOADS[1].to_vec()),
+        send_app(&mut alice, &group_id, FORKED_BRANCH_PAYLOADS[0]),
+        send_app(&mut bob, &group_id, FORKED_BRANCH_PAYLOADS[1]),
     ];
 
     // Neither branch is deeper, so the tiebreak decides the first pass.
@@ -6371,21 +5145,9 @@ fn a_parked_application_whose_branch_never_wins_is_terminalized_undelivered() {
     };
     let mut events = Vec::new();
     for round in 0..6u64 {
-        let result = extend
-            .send(SendIntent::UpdateGroupData {
-                group_id: group_id.clone(),
-                name: Some(format!("round {round}")),
-                description: None,
-            })
-            .unwrap();
-        let (commit, pending) = evolution(result);
-        extend.confirm_published(pending).unwrap();
+        let commit = confirmed_rename(extend, &group_id, format!("round {round}"));
         carol
-            .buffer_openmls_convergence_message_at(
-                &group_id,
-                route(commit, &group_id),
-                2_000 + round * 1_000,
-            )
+            .buffer_openmls_convergence_message_at(&group_id, commit, 2_000 + round * 1_000)
             .expect("adopted-branch commit buffered");
         carol
             .converge_stored_openmls_messages_at(&group_id, 2_000_000 + round * 1_000_000)
@@ -6461,16 +5223,7 @@ fn a_reorg_delivers_the_application_that_rode_the_revived_branch() {
     // Deeper evidence for the rejected branch: its committer extends it by one
     // epoch, so it now outscores the branch the first pass adopted.
     let deepen = if revived == 0 { &mut alice } else { &mut bob };
-    let deepening = deepen
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("revived branch".into()),
-            description: None,
-        })
-        .unwrap();
-    let (deep_commit, deep_pending) = evolution(deepening);
-    deepen.confirm_published(deep_pending).unwrap();
-    let deep_commit = route(deep_commit, &group_id);
+    let deep_commit = confirmed_rename(deepen, &group_id, "revived branch");
     carol
         .buffer_openmls_convergence_message_at(&group_id, deep_commit.clone(), 2_000)
         .expect("deepening commit buffered");
@@ -6609,7 +5362,7 @@ fn an_application_parked_ahead_of_its_commit_is_delivered_beside_a_parked_rival(
     } else {
         &mut bob
     };
-    let matured = send_app(canonical_sender, &group_id, b"ordinary traffic".to_vec());
+    let matured = send_app(canonical_sender, &group_id, b"ordinary traffic");
     carol
         .buffer_openmls_convergence_message_at(&group_id, matured.clone(), 1_500)
         .expect("ordinary application buffered");
@@ -6652,56 +5405,25 @@ fn an_application_parked_ahead_of_its_commit_is_delivered_beside_a_parked_rival(
 /// be withdrawn if a later-arriving competing commit wins a reorg.
 #[test]
 fn late_reorg_invalidates_an_already_delivered_losing_branch_message() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "already-delivered-reorg".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(&mut alice, &mut bob, &mut carol, "already-delivered-reorg");
     carol.drain_events();
 
-    let alice_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let bob_invite = bob
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (alice_commit, alice_pending) = evolution(alice_invite);
-    let (bob_commit, bob_pending) = evolution(bob_invite);
-    let commits = [route(alice_commit, &group_id), route(bob_commit, &group_id)];
+    let (alice_commit, alice_pending) =
+        stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
+    let (bob_commit, bob_pending) =
+        stage_invite(&mut bob, &group_id, eve.fresh_key_package().unwrap());
+    let commits = [alice_commit, bob_commit];
     alice.confirm_published(alice_pending).unwrap();
     bob.confirm_published(bob_pending).unwrap();
     let apps = [
-        send_app(&mut alice, &group_id, b"late reorg alice".to_vec()),
-        send_app(&mut bob, &group_id, b"late reorg bob".to_vec()),
+        send_app(&mut alice, &group_id, b"late reorg alice"),
+        send_app(&mut bob, &group_id, b"late reorg bob"),
     ];
     let winning_index = commit_tiebreak_winner_index(&alice.self_id(), &bob.self_id());
     let losing_index = 1 - winning_index;
@@ -6768,47 +5490,24 @@ fn late_reorg_invalidates_an_already_delivered_losing_branch_message() {
 
 #[test]
 fn rebuilt_engine_emits_canonical_app_message_after_convergence() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-restart-app-output".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "engine-restart-app-output",
+        vec![],
+        &mut alice,
+        &mut [&mut carol],
+    );
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit, pending) = evolution(invite);
-    alice.confirm_published(pending).unwrap();
-    let app_msg = send_app(&mut alice, &group_id, b"restart canonical payload".to_vec());
+    let commit = confirmed_invite(&mut alice, &group_id, &mut david);
+    let app_msg = send_app(&mut alice, &group_id, b"restart canonical payload");
 
     carol
         .ingest(app_msg.clone())
         .expect("future app message is stored");
-    carol
-        .ingest(route(commit, &group_id))
-        .expect("commit is stored");
+    carol.ingest(commit).expect("commit is stored");
     let mut frozen_pass = carol_storage
         .convergence_pass(&group_id)
         .unwrap()
@@ -6818,14 +5517,7 @@ fn rebuilt_engine_emits_canonical_app_message_after_convergence() {
     frozen_pass.cutoff_cause = Some(cgka_traits::ConvergenceCutoffCause::Quiescence);
     carol_storage.put_convergence_pass(&frozen_pass).unwrap();
 
-    let mut restarted = EngineBuilder::new(carol_storage.clone())
-        .legacy_compatibility_profile()
-        .identity(pad32(b"carol"))
-        .account_identity_proof_signer(proof_signer(b"carol"))
-        .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let mut restarted = build_client_with_storage(b"carol", carol_storage.clone());
 
     let result = restarted
         .converge_stored_openmls_messages_at(&group_id, 2_000)
@@ -6850,42 +5542,23 @@ fn rebuilt_engine_emits_canonical_app_message_after_convergence() {
 
 #[test]
 fn collecting_pass_restart_preserves_remaining_window_and_backward_clock_fails_closed() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
+    let mut alice = client(b"alice");
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let mut carol =
         build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock.clone());
-    let mut david = build_client(b"david").0;
+    let mut david = client(b"david");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-collecting-restart".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "engine-collecting-restart",
+        vec![],
+        &mut alice,
+        &mut [&mut carol],
+    );
 
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit, _) = evolution(invite);
+    let (commit, _) = stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
     carol
-        .buffer_openmls_convergence_message(&group_id, route(commit, &group_id))
+        .buffer_openmls_convergence_message(&group_id, commit)
         .unwrap();
 
     clock.set_wall_ms(10_400);
@@ -6928,43 +5601,24 @@ fn collecting_pass_restart_preserves_remaining_window_and_backward_clock_fails_c
 ))]
 #[test]
 fn conformance_progress_uses_the_schedulers_effective_policy_deadline() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
+    let mut alice = client(b"alice");
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let mut carol =
         build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock.clone());
-    let mut david = build_client(b"david").0;
+    let mut david = client(b"david");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "conformance-effective-deadline".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "conformance-effective-deadline",
+        vec![],
+        &mut alice,
+        &mut [&mut carol],
+    );
     carol.drain_events();
 
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit, _) = evolution(invite);
+    let (commit, _) = stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
     carol
-        .buffer_openmls_convergence_message(&group_id, route(commit, &group_id))
+        .buffer_openmls_convergence_message(&group_id, commit)
         .unwrap();
 
     let persisted = carol_storage
@@ -7026,64 +5680,33 @@ fn conformance_progress_uses_the_schedulers_effective_policy_deadline() {
 
 #[test]
 fn rebuilt_engine_parks_losing_branch_app_for_revival_after_convergence() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let mut carol =
         build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock.clone());
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-restart-app-invalidation".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "engine-restart-app-invalidation",
+    );
 
     let david_kp = david.fresh_key_package().unwrap();
     let eve_kp = eve.fresh_key_package().unwrap();
-    let alice_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let bob_invite = bob
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (alice_commit, alice_pending) = evolution(alice_invite);
-    let (bob_commit, bob_pending) = evolution(bob_invite);
-    let commit_messages = [
-        route(alice_commit.clone(), &group_id),
-        route(bob_commit.clone(), &group_id),
-    ];
+    let (alice_commit, alice_pending) = stage_invite(&mut alice, &group_id, david_kp);
+    let (bob_commit, bob_pending) = stage_invite(&mut bob, &group_id, eve_kp);
+    let commit_messages = [alice_commit, bob_commit];
 
     alice.confirm_published(alice_pending).unwrap();
     bob.confirm_published(bob_pending).unwrap();
     let app_messages = [
-        send_app(&mut alice, &group_id, b"restart alice branch".to_vec()),
-        send_app(&mut bob, &group_id, b"restart bob branch".to_vec()),
+        send_app(&mut alice, &group_id, b"restart alice branch"),
+        send_app(&mut bob, &group_id, b"restart bob branch"),
     ];
 
     let selected_index = commit_tiebreak_winner_index(&alice.self_id(), &bob.self_id());
@@ -7147,31 +5770,17 @@ fn engine_ingest_retains_proposal_until_canonical_commit_consumes_it() {
     let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut alice =
         build_client_with_storage_and_clock(b"alice", alice_storage.clone(), clock.clone());
-    let (mut bob, _bob_storage) = build_client(b"bob");
+    let mut bob = client(b"bob");
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut carol =
         build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock.clone());
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-ingest-proposal-convergence".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "engine-ingest-proposal-convergence",
+        vec![],
+        &mut alice,
+        &mut [&mut bob, &mut carol],
+    );
 
     let proposal = proposal(
         bob.send(SendIntent::Leave {
@@ -7266,32 +5875,18 @@ fn engine_ingest_retains_proposal_until_canonical_commit_consumes_it() {
 /// WrongEpoch and prunes every candidate path.
 #[test]
 fn stale_unconsumed_proposal_does_not_poison_later_candidate_paths() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "stale-proposal-replay".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![alice.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "stale-proposal-replay",
+        vec![alice.self_id()],
+        &mut alice,
+        &mut [&mut bob, &mut carol],
+    );
 
     let stale_proposal = route(
         proposal(
@@ -7305,16 +5900,7 @@ fn stale_unconsumed_proposal_does_not_poison_later_candidate_paths() {
 
     // Alice never sees Bob's proposal, so this epoch-1 commit cannot consume
     // it. Carol observes both through stored convergence.
-    let first_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (first_commit, first_pending) = evolution(first_invite);
-    alice.confirm_published(first_pending).unwrap();
-    let first_commit = route(first_commit, &group_id);
+    let first_commit = confirmed_invite(&mut alice, &group_id, &mut david);
 
     carol
         .buffer_openmls_convergence_message_at(&group_id, stale_proposal.clone(), 1_000)
@@ -7340,16 +5926,7 @@ fn stale_unconsumed_proposal_does_not_poison_later_candidate_paths() {
 
     // A later epoch-2 commit must materialize normally. Before the fix the
     // stale epoch-1 proposal was prepended and every replay failed WrongEpoch.
-    let second_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (second_commit, second_pending) = evolution(second_invite);
-    alice.confirm_published(second_pending).unwrap();
-    let second_commit = route(second_commit, &group_id);
+    let second_commit = confirmed_invite(&mut alice, &group_id, &mut eve);
     carol
         .buffer_openmls_convergence_message_at(&group_id, second_commit.clone(), 2_000)
         .unwrap();
@@ -7364,44 +5941,22 @@ fn stale_unconsumed_proposal_does_not_poison_later_candidate_paths() {
 
 #[test]
 fn engine_duplicate_convergence_input_does_not_reset_quiescence() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let mut carol =
         build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock.clone());
-    let (mut david, _david_storage) = build_client(b"david");
+    let mut david = client(b"david");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-convergence-duplicate".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = group_with_bob_offline(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "engine-convergence-duplicate",
+    );
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit, _pending) = evolution(invite);
-    let commit = route(commit, &group_id);
+    let (commit, _) = stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
 
     carol
         .buffer_openmls_convergence_message(&group_id, commit.clone())
@@ -7437,41 +5992,21 @@ fn engine_duplicate_convergence_input_does_not_reset_quiescence() {
 
 #[test]
 fn application_input_does_not_reset_convergence_quiescence() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-convergence-app-quiescence".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "engine-convergence-app-quiescence",
+        vec![],
+        &mut alice,
+        &mut [&mut carol],
+    );
 
-    let rename = alice
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("selection-relevant commit".into()),
-            description: None,
-        })
-        .unwrap();
-    let (commit, pending) = evolution(rename);
-    alice.confirm_published(pending).unwrap();
+    let commit = confirmed_rename(&mut alice, &group_id, "selection-relevant commit");
     carol
-        .buffer_openmls_convergence_message_at(&group_id, route(commit, &group_id), 1_000)
+        .buffer_openmls_convergence_message_at(&group_id, commit, 1_000)
         .unwrap();
-    let app = send_app(&mut alice, &group_id, b"ordinary application".to_vec());
+    let app = send_app(&mut alice, &group_id, b"ordinary application");
     carol
         .buffer_openmls_convergence_message_at(&group_id, app, 1_900)
         .unwrap();
@@ -7489,57 +6024,30 @@ fn application_input_does_not_reset_convergence_quiescence() {
 
 #[test]
 fn app_witness_beside_competing_commits_resets_convergence_quiescence() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "selection-relevant-app-quiescence".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "selection-relevant-app-quiescence",
+    );
 
-    let alice_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let bob_invite = bob
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (alice_commit, alice_pending) = evolution(alice_invite);
-    let (bob_commit, _bob_pending) = evolution(bob_invite);
+    let (alice_commit, alice_pending) =
+        stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
+    let (bob_commit, _) = stage_invite(&mut bob, &group_id, eve.fresh_key_package().unwrap());
     alice.confirm_published(alice_pending).unwrap();
-    let app = send_app(&mut alice, &group_id, b"branch witness".to_vec());
+    let app = send_app(&mut alice, &group_id, b"branch witness");
 
     carol
-        .buffer_openmls_convergence_message_at(&group_id, route(alice_commit, &group_id), 1_000)
+        .buffer_openmls_convergence_message_at(&group_id, alice_commit, 1_000)
         .unwrap();
     carol
-        .buffer_openmls_convergence_message_at(&group_id, route(bob_commit, &group_id), 1_000)
+        .buffer_openmls_convergence_message_at(&group_id, bob_commit, 1_000)
         .unwrap();
     carol
         .buffer_openmls_convergence_message_at(&group_id, app, 1_900)
@@ -7562,29 +6070,17 @@ fn app_witness_beside_competing_commits_resets_convergence_quiescence() {
 #[cfg(feature = "test-policy-overrides")]
 #[test]
 fn far_future_app_is_not_admitted_to_an_active_pass() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "active-pass-future-horizon".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "active-pass-future-horizon",
+        vec![],
+        &mut alice,
+        &mut [&mut carol],
+    );
     carol
         .set_convergence_policy(CanonicalizationPolicy {
             convergence: ConvergencePolicy {
@@ -7595,28 +6091,17 @@ fn far_future_app_is_not_admitted_to_an_active_pass() {
         })
         .unwrap();
 
-    let first_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (first_commit, pending) = evolution(first_invite);
+    let first_commit = confirmed_invite(&mut alice, &group_id, &mut david);
+    let (_withheld_second_commit, pending) = evolution(invite(
+        &mut alice,
+        &group_id,
+        eve.fresh_key_package().unwrap(),
+    ));
     alice.confirm_published(pending).unwrap();
-    let second_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (_withheld_second_commit, pending) = evolution(second_invite);
-    alice.confirm_published(pending).unwrap();
-    let far_future_app = send_app(&mut alice, &group_id, b"outside active horizon".to_vec());
+    let far_future_app = send_app(&mut alice, &group_id, b"outside active horizon");
 
     carol
-        .buffer_openmls_convergence_message_at(&group_id, route(first_commit, &group_id), 1_000)
+        .buffer_openmls_convergence_message_at(&group_id, first_commit, 1_000)
         .unwrap();
     carol
         .buffer_openmls_convergence_message_at(&group_id, far_future_app.clone(), 1_900)
@@ -7639,43 +6124,27 @@ fn far_future_app_is_not_admitted_to_an_active_pass() {
 
 #[test]
 fn convergence_pass_freezes_at_absolute_cap_under_continuous_selection_input() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
+    let mut alice = client(b"alice");
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let mut carol =
         build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock.clone());
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-convergence-absolute-cap".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "engine-convergence-absolute-cap",
+        vec![],
+        &mut alice,
+        &mut [&mut carol],
+    );
 
     for index in 0..6 {
-        let update = alice
-            .send(SendIntent::UpdateGroupData {
-                group_id: group_id.clone(),
-                name: Some(format!("continuous selection {index}")),
-                description: None,
-            })
-            .unwrap();
-        let (message, pending) = evolution(update);
-        alice.confirm_published(pending).unwrap();
+        let message = confirmed_rename(
+            &mut alice,
+            &group_id,
+            format!("continuous selection {index}"),
+        );
         carol
-            .buffer_openmls_convergence_message(&group_id, route(message, &group_id))
+            .buffer_openmls_convergence_message(&group_id, message)
             .unwrap();
         if index < 5 {
             clock.advance_ms(900);
@@ -7716,48 +6185,18 @@ fn convergence_pass_freezes_at_absolute_cap_under_continuous_selection_input() {
 
 #[test]
 fn input_at_effective_cutoff_is_retained_for_the_next_generation() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-convergence-exact-cutoff".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "engine-convergence-exact-cutoff",
+        vec![],
+        &mut alice,
+        &mut [&mut carol],
+    );
 
-    let first_update = alice
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("before cutoff".into()),
-            description: None,
-        })
-        .unwrap();
-    let (first, pending) = evolution(first_update);
-    alice.confirm_published(pending).unwrap();
-    let first = route(first, &group_id);
-    let cutoff_update = alice
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("at cutoff".into()),
-            description: None,
-        })
-        .unwrap();
-    let (at_cutoff, pending) = evolution(cutoff_update);
-    alice.confirm_published(pending).unwrap();
-    let at_cutoff = route(at_cutoff, &group_id);
+    let first = confirmed_rename(&mut alice, &group_id, "before cutoff");
+    let at_cutoff = confirmed_rename(&mut alice, &group_id, "at cutoff");
     carol
         .buffer_openmls_convergence_message_at(&group_id, first.clone(), 1_000)
         .unwrap();
@@ -7818,42 +6257,76 @@ fn input_at_effective_cutoff_is_retained_for_the_next_generation() {
     );
 }
 
-/// One buffered inbound commit on `carol`, so she holds an active convergence
-/// pass opened at her current tip, with a forensic recorder attached.
-///
-/// The base-epoch discard tests differ only in the shape they then stamp onto
-/// that durable pass, so they share the arrival path.
+/// One buffered inbound commit opens a pass at Carol's current tip.
 struct BufferedPassFixture {
     carol: Engine<SqliteAccountStorage>,
     storage: SqliteAccountStorage,
     group_id: GroupId,
     commit: TransportMessage,
     tip: EpochId,
-    audit_path: std::path::PathBuf,
-    /// Owns the audit file for the lifetime of the fixture.
-    _audit_dir: tempfile::TempDir,
 }
 
 impl BufferedPassFixture {
     /// The durable pass as convergence last persisted it.
-    fn pass(&self) -> cgka_traits::convergence_pass::DurableConvergencePass {
+    fn pass(&self) -> DurableConvergencePass {
         self.storage
             .convergence_pass(&self.group_id)
             .unwrap()
             .expect("a buffered commit leaves a durable pass")
     }
 
-    fn put_pass(&self, pass: &cgka_traits::convergence_pass::DurableConvergencePass) {
+    fn put_pass(&self, pass: &DurableConvergencePass) {
         self.storage.put_convergence_pass(pass).unwrap();
     }
 
-    /// Every `convergence_pass_discarded` row the recorder wrote. Consumes the
-    /// engine so the recorder flushes first.
-    fn discard_audit_rows(self) -> Vec<(u64, u64, u64)> {
+    fn reopen(&mut self, stale: &DurableConvergencePass) -> DurableConvergencePass {
+        self.put_pass(stale);
+        let compensated = self
+            .carol
+            .converge_stored_openmls_messages_at(&self.group_id, 2_000)
+            .expect("a stale pass base is compensated, not fatal");
+        assert_ne!(compensated.convergence_status, ConvergenceStatus::Blocked);
+        assert!(
+            !self
+                .storage
+                .get_group(&self.group_id)
+                .unwrap()
+                .unrecoverable
+        );
+        assert!(
+            !self
+                .carol
+                .drain_events()
+                .iter()
+                .any(|event| matches!(event, GroupEvent::GroupUnrecoverable { .. })),
+            "discarding a pass must not trigger the integrity halt"
+        );
+        let reopened = self.pass();
+        assert_eq!(reopened.base_epoch, self.tip);
+        assert_eq!(reopened.generation, stale.generation + 1);
+        reopened
+    }
+
+    fn assert_settles_after_one_discard(
+        mut self,
+        stale: &DurableConvergencePass,
+        audit: &std::path::Path,
+    ) {
         use marmot_forensics::AuditEventKind;
 
+        let settled = self
+            .carol
+            .converge_stored_openmls_messages_at(&self.group_id, 3_000)
+            .expect("the reopened pass converges at the current tip");
+        assert_eq!(settled.convergence_status, ConvergenceStatus::Settled);
+        assert_eq!(
+            self.carol.epoch(&self.group_id).unwrap(),
+            EpochId(self.tip.0 + 1)
+        );
+        assert_message_state(&self.storage, &self.commit, MessageState::Processed);
+
         drop(self.carol);
-        crate::support::read_operational_audit_rows(&self.audit_path)
+        let discards: Vec<_> = crate::support::read_operational_audit_rows(audit)
             .into_iter()
             .filter_map(|event| match event.kind {
                 AuditEventKind::ConvergencePassDiscarded {
@@ -7863,57 +6336,30 @@ impl BufferedPassFixture {
                 } => Some((stale_base_epoch, current_tip_epoch, generation)),
                 _ => None,
             })
-            .collect()
+            .collect();
+        assert_eq!(
+            discards,
+            vec![(stale.base_epoch.0, self.tip.0, stale.generation)],
+            "the forensic export must identify the discarded pass exactly once"
+        );
     }
 }
 
-fn buffered_convergence_pass_fixture(group_name: &str) -> BufferedPassFixture {
-    let audit_dir = tempfile::tempdir().unwrap();
-    let audit_path = audit_dir.path().join("audit.jsonl");
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut david, _david_storage) = build_client(b"david");
+fn audited_buffered_pass(group_name: &str, audit: &std::path::Path) -> BufferedPassFixture {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut carol = EngineBuilder::new(storage.clone())
-        .legacy_compatibility_profile()
-        .identity(pad32(b"carol"))
-        .account_identity_proof_signer(proof_signer(b"carol"))
-        .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
-        .recorder(Box::new(crate::support::open_test_audit_recorder(
-            &audit_path,
-            "carol-engine",
-        )))
-        .build()
-        .unwrap();
+    let recorder = crate::support::open_test_audit_recorder(audit, "carol-engine");
+    let carol = build_client_with_storage_and_recorder(b"carol", storage.clone(), recorder);
+    buffered_convergence_pass_fixture(group_name, (carol, storage))
+}
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: group_name.into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
-
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit, _) = evolution(invite);
-    let commit = route(commit, &group_id);
+fn buffered_convergence_pass_fixture(
+    group_name: &str,
+    (mut carol, storage): (Engine<SqliteAccountStorage>, SqliteAccountStorage),
+) -> BufferedPassFixture {
+    let mut alice = client(b"alice");
+    let mut david = client(b"david");
+    let group_id = joined_group(group_name, vec![], &mut alice, &mut [&mut carol]);
+    let (commit, _) = stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
     carol
         .buffer_openmls_convergence_message_at(&group_id, commit.clone(), 1_000)
         .unwrap();
@@ -7925,8 +6371,6 @@ fn buffered_convergence_pass_fixture(group_name: &str) -> BufferedPassFixture {
         group_id,
         commit,
         tip,
-        audit_path,
-        _audit_dir: audit_dir,
     };
     assert_eq!(
         fixture.pass().base_epoch,
@@ -7948,60 +6392,17 @@ fn stale_pass_base_epoch_reopens_at_the_current_tip_instead_of_halting() {
     // re-routes inbound commits back through convergence. Halting on it durably
     // wedged a field device six epochs behind, and every later send failed
     // against the halt.
-    let mut fixture = buffered_convergence_pass_fixture("engine-convergence-stale-pass-base");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    let mut fixture = audited_buffered_pass("engine-convergence-stale-pass-base", &path);
     let tip = fixture.tip;
     let stale_base = EpochId(tip.0.checked_sub(1).expect("the tip is past epoch zero"));
     let mut stale = fixture.pass();
     // Install the inherited shape: a durable pass whose base epoch trails the
     // tip the rest of convergence reads.
     stale.base_epoch = stale_base;
-    fixture.put_pass(&stale);
-
-    let compensated = fixture
-        .carol
-        .converge_stored_openmls_messages_at(&fixture.group_id, 2_000)
-        .expect("a stale pass base is compensated, not fatal");
-    assert_ne!(
-        compensated.convergence_status,
-        ConvergenceStatus::Blocked,
-        "a stale pass base must not block the run"
-    );
-    assert!(
-        !fixture
-            .storage
-            .get_group(&fixture.group_id)
-            .unwrap()
-            .unrecoverable,
-        "a stale pass base must not durably wedge the group"
-    );
-    assert!(
-        !fixture
-            .carol
-            .drain_events()
-            .iter()
-            .any(|event| matches!(event, GroupEvent::GroupUnrecoverable { .. }))
-    );
-
-    let reopened = fixture.pass();
-    assert_eq!(reopened.base_epoch, tip);
-    assert_eq!(reopened.generation, stale.generation + 1);
-
-    let settled = fixture
-        .carol
-        .converge_stored_openmls_messages_at(&fixture.group_id, 3_000)
-        .expect("the reopened pass converges at the current tip");
-    assert_eq!(settled.convergence_status, ConvergenceStatus::Settled);
-    assert_eq!(
-        fixture.carol.epoch(&fixture.group_id).unwrap(),
-        EpochId(tip.0 + 1)
-    );
-    assert_message_state(&fixture.storage, &fixture.commit, MessageState::Processed);
-
-    assert_eq!(
-        fixture.discard_audit_rows(),
-        vec![(stale_base.0, tip.0, stale.generation)],
-        "the compensation is diagnosable from a forensic export, exactly once"
-    );
+    fixture.reopen(&stale);
+    fixture.assert_settles_after_one_discard(&stale, &path);
 }
 
 #[test]
@@ -8012,8 +6413,9 @@ fn frozen_stale_pass_base_epoch_reopens_at_the_current_tip_instead_of_halting() 
     // than collecting. The frozen-member integrity check remains the only thing
     // that halts, and it only ever runs against a pass convergence keeps — never
     // against one it is about to drop.
-    let mut fixture =
-        buffered_convergence_pass_fixture("engine-convergence-frozen-stale-pass-base");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    let mut fixture = audited_buffered_pass("engine-convergence-frozen-stale-pass-base", &path);
     let tip = fixture.tip;
     let stale_base = EpochId(tip.0.checked_sub(1).expect("the tip is past epoch zero"));
     let mut stale = fixture.pass();
@@ -8022,59 +6424,14 @@ fn frozen_stale_pass_base_epoch_reopens_at_the_current_tip_instead_of_halting() 
     stale.frozen_at_wall_ms = Some(1_500);
     stale.cutoff_cause = Some(cgka_traits::ConvergenceCutoffCause::Quiescence);
     assert!(stale.is_active(), "a frozen pass is still an active pass");
-    fixture.put_pass(&stale);
-
-    let compensated = fixture
-        .carol
-        .converge_stored_openmls_messages_at(&fixture.group_id, 2_000)
-        .expect("a frozen stale pass base is compensated, not fatal");
-    assert_ne!(
-        compensated.convergence_status,
-        ConvergenceStatus::Blocked,
-        "a frozen stale pass base must not block the run"
-    );
-    assert!(
-        !fixture
-            .storage
-            .get_group(&fixture.group_id)
-            .unwrap()
-            .unrecoverable,
-        "a frozen stale pass base must not durably wedge the group"
-    );
-    assert!(
-        !fixture
-            .carol
-            .drain_events()
-            .iter()
-            .any(|event| matches!(event, GroupEvent::GroupUnrecoverable { .. })),
-        "the frozen phase must not route the discard into the integrity halt"
-    );
-
-    let reopened = fixture.pass();
-    assert_eq!(reopened.base_epoch, tip);
-    assert_eq!(reopened.generation, stale.generation + 1);
+    let reopened = fixture.reopen(&stale);
     assert_eq!(
         reopened.phase,
         cgka_traits::ConvergencePassPhase::Collecting,
         "the replacement pass collects afresh rather than inheriting the frozen batch"
     );
 
-    let settled = fixture
-        .carol
-        .converge_stored_openmls_messages_at(&fixture.group_id, 3_000)
-        .expect("the reopened pass converges at the current tip");
-    assert_eq!(settled.convergence_status, ConvergenceStatus::Settled);
-    assert_eq!(
-        fixture.carol.epoch(&fixture.group_id).unwrap(),
-        EpochId(tip.0 + 1)
-    );
-    assert_message_state(&fixture.storage, &fixture.commit, MessageState::Processed);
-
-    assert_eq!(
-        fixture.discard_audit_rows(),
-        vec![(stale_base.0, tip.0, stale.generation)],
-        "one discard row, reporting the frozen pass that was dropped"
-    );
+    fixture.assert_settles_after_one_discard(&stale, &path);
 }
 
 #[test]
@@ -8086,101 +6443,29 @@ fn future_pass_base_epoch_reopens_at_the_current_tip_instead_of_halting() {
     // benign as a trailing base — the pass still holds no canonical state — so
     // discarding on `!=` rather than `<` is load-bearing. A directional guard
     // would leave this direction halting the group.
-    let mut fixture = buffered_convergence_pass_fixture("engine-convergence-future-pass-base");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    let mut fixture = audited_buffered_pass("engine-convergence-future-pass-base", &path);
     let tip = fixture.tip;
     let future_base = EpochId(tip.0 + 1);
     let mut stale = fixture.pass();
     stale.base_epoch = future_base;
-    fixture.put_pass(&stale);
-
-    let compensated = fixture
-        .carol
-        .converge_stored_openmls_messages_at(&fixture.group_id, 2_000)
-        .expect("a future pass base is compensated, not fatal");
-    assert_ne!(
-        compensated.convergence_status,
-        ConvergenceStatus::Blocked,
-        "a future pass base must not block the run"
-    );
-    assert!(
-        !fixture
-            .storage
-            .get_group(&fixture.group_id)
-            .unwrap()
-            .unrecoverable,
-        "a future pass base must not durably wedge the group"
-    );
-    assert!(
-        !fixture
-            .carol
-            .drain_events()
-            .iter()
-            .any(|event| matches!(event, GroupEvent::GroupUnrecoverable { .. }))
-    );
-
-    let reopened = fixture.pass();
-    assert_eq!(
-        reopened.base_epoch, tip,
-        "the replacement pass is scheduled at the tip, not at the base it inherited"
-    );
-    assert_eq!(reopened.generation, stale.generation + 1);
-
-    let settled = fixture
-        .carol
-        .converge_stored_openmls_messages_at(&fixture.group_id, 3_000)
-        .expect("the reopened pass converges at the current tip");
-    assert_eq!(settled.convergence_status, ConvergenceStatus::Settled);
-    assert_eq!(
-        fixture.carol.epoch(&fixture.group_id).unwrap(),
-        EpochId(tip.0 + 1)
-    );
-    assert_message_state(&fixture.storage, &fixture.commit, MessageState::Processed);
-
-    assert_eq!(
-        fixture.discard_audit_rows(),
-        vec![(future_base.0, tip.0, stale.generation)],
-        "one discard row, reporting a base epoch ahead of the tip"
-    );
+    fixture.reopen(&stale);
+    fixture.assert_settles_after_one_discard(&stale, &path);
 }
 
 #[test]
 fn frozen_pass_member_tampering_fails_closed_to_unrecoverable() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-convergence-member-integrity".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
-
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit, _) = evolution(invite);
-    let commit = route(commit, &group_id);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit.clone(), 1_000)
-        .unwrap();
-
+    let BufferedPassFixture {
+        mut carol,
+        storage: carol_storage,
+        group_id,
+        commit,
+        ..
+    } = buffered_convergence_pass_fixture(
+        "engine-convergence-member-integrity",
+        client_and_storage(b"carol"),
+    );
     let id = content_id(&commit);
     let mut record = carol_storage.get_message(&id).unwrap();
     record.payload = vec![0xff];
@@ -8199,96 +6484,50 @@ fn frozen_pass_member_tampering_fails_closed_to_unrecoverable() {
 
 #[test]
 fn missing_frozen_pass_member_fails_closed_to_unrecoverable() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-convergence-missing-member".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
-
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit, _) = evolution(invite);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, route(commit, &group_id), 1_000)
-        .unwrap();
-
-    let mut pass = carol_storage.convergence_pass(&group_id).unwrap().unwrap();
+    let mut fixture = buffered_convergence_pass_fixture(
+        "engine-convergence-missing-member",
+        client_and_storage(b"carol"),
+    );
+    let mut pass = fixture.pass();
     pass.phase = cgka_traits::ConvergencePassPhase::Frozen;
     pass.frozen_at_wall_ms = Some(pass.cutoff_wall_ms());
     pass.cutoff_cause = Some(cgka_traits::ConvergenceCutoffCause::Quiescence);
     pass.members[0].message_id = MessageId::new(b"missing-frozen-member".to_vec());
-    carol_storage.put_convergence_pass(&pass).unwrap();
+    fixture.put_pass(&pass);
 
-    let drained = carol
-        .advance_convergence(&group_id)
+    let drained = fixture
+        .carol
+        .advance_convergence(&fixture.group_id)
         .expect("production advance classifies the missing member as a fail-closed halt");
     assert!(drained.is_empty());
-    assert!(carol_storage.get_group(&group_id).unwrap().unrecoverable);
-    assert!(carol.drain_events().iter().any(|event| matches!(
+    assert!(
+        fixture
+            .storage
+            .get_group(&fixture.group_id)
+            .unwrap()
+            .unrecoverable
+    );
+    assert!(fixture.carol.drain_events().iter().any(|event| matches!(
         event,
-        GroupEvent::GroupUnrecoverable { group_id: halted } if halted == &group_id
+        GroupEvent::GroupUnrecoverable { group_id: halted } if halted == &fixture.group_id
     )));
 }
 
 #[test]
 fn malformed_convergence_input_does_not_reset_quiescence() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
 
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-convergence-malformed".into(),
-            description: "".into(),
-            members: vec![
-                bob.fresh_key_package().unwrap(),
-                carol.fresh_key_package().unwrap(),
-            ],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = group_with_bob_offline(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "engine-convergence-malformed",
+    );
 
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit, _pending) = evolution(invite);
-    let commit = route(commit, &group_id);
+    let (commit, _) = stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
     carol
         .buffer_openmls_convergence_message_at(&group_id, commit.clone(), 1_000)
         .expect("valid commit buffered");
@@ -8316,53 +6555,24 @@ fn malformed_convergence_input_does_not_reset_quiescence() {
 
 #[test]
 fn engine_queues_app_send_until_convergence_is_settled() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-queued-send".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = group_with_bob_offline(&mut alice, &mut bob, &mut carol, "engine-queued-send");
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit, _pending) = evolution(invite);
-    let commit = route(commit, &group_id);
+    let (commit, _) = stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
     assert!(matches!(
         carol.ingest(commit.clone()).unwrap(),
         cgka_traits::ingest::IngestOutcome::Buffered { .. }
     ));
 
     let queued = carol
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&carol, b"queued until stable"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(
+            group_id.clone(),
+            app_payload_for(&carol, b"queued until stable"),
+        ))
         .unwrap();
 
     let intent_id = match queued {
@@ -8436,29 +6646,17 @@ fn engine_queues_app_send_until_convergence_is_settled() {
 #[cfg(feature = "test-policy-overrides")]
 #[test]
 fn far_future_convergence_input_beyond_ceiling_does_not_gate_sends() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-future-horizon-gate".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![alice.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "engine-future-horizon-gate",
+        vec![alice.self_id()],
+        &mut alice,
+        &mut [&mut carol],
+    );
     // Tight horizon so a small real epoch is already "far future": with the tip
     // at epoch 1 and `max_rewind_commits = 1`, the ceiling is epoch 2.
     carol
@@ -8477,18 +6675,14 @@ fn far_future_convergence_input_beyond_ceiling_does_not_gate_sends() {
     // frames an application message at epoch 3 — source_epoch 3, beyond Carol's
     // ceiling of 2.
     for invitee in [&mut david, &mut eve] {
-        let invitee_kp = invitee.fresh_key_package().unwrap();
-        let invite = alice
-            .send(SendIntent::Invite {
-                group_id: group_id.clone(),
-                key_packages: vec![invitee_kp],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let (_commit, pending) = evolution(invite);
+        let (_commit, pending) = evolution(invite(
+            &mut alice,
+            &group_id,
+            invitee.fresh_key_package().unwrap(),
+        ));
         alice.confirm_published(pending).unwrap();
     }
-    let far_future_msg = send_app(&mut alice, &group_id, b"far future payload".to_vec());
+    let far_future_msg = send_app(&mut alice, &group_id, b"far future payload");
     assert_eq!(
         project_mls_message(&far_future_msg.payload)
             .expect("far-future app projects")
@@ -8513,12 +6707,10 @@ fn far_future_convergence_input_beyond_ceiling_does_not_gate_sends() {
     // The fix: the beyond-ceiling row does not gate, so Carol can still send.
     // Pre-fix this returned `SendResult::Queued` forever.
     let sent = carol
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&carol, b"still able to send"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(
+            group_id.clone(),
+            app_payload_for(&carol, b"still able to send"),
+        ))
         .unwrap();
     assert!(
         matches!(sent, SendResult::ApplicationMessage { .. }),
@@ -8542,39 +6734,19 @@ fn far_future_convergence_input_beyond_ceiling_does_not_gate_sends() {
 /// stored row `Created` and permanently gating every subsequent send.
 #[test]
 fn never_validating_commit_is_terminal_and_does_not_gate_sends() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, bob_storage) = build_client(b"bob");
-    let (mut carol, _carol_storage) = build_client(b"carol");
+    let mut alice = client(b"alice");
+    let (mut bob, bob_storage) = client_and_storage(b"bob");
+    let mut carol = client(b"carol");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "never-validating-commit".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![alice.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
+    let group_id = joined_group(
+        "never-validating-commit",
+        vec![alice.self_id()],
+        &mut alice,
+        &mut [&mut bob],
+    );
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![carol_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (mut invalid_commit, _pending) = evolution(invite);
-    invalid_commit = route(invalid_commit, &group_id);
+    let (mut invalid_commit, _) =
+        stage_invite(&mut alice, &group_id, carol.fresh_key_package().unwrap());
     let last = invalid_commit
         .payload
         .last_mut()
@@ -8606,12 +6778,10 @@ fn never_validating_commit_is_terminal_and_does_not_gate_sends() {
     assert!(!bob.has_pending_convergence_inputs(&group_id).unwrap());
 
     let sent = bob
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&bob, b"send after invalid commit"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(
+            group_id.clone(),
+            app_payload_for(&bob, b"send after invalid commit"),
+        ))
         .unwrap();
     assert!(matches!(sent, SendResult::ApplicationMessage { .. }));
 }
@@ -8623,27 +6793,15 @@ fn never_validating_commit_is_terminal_and_does_not_gate_sends() {
 /// permanently gating sends with no recovery path.
 #[test]
 fn undecodable_convergence_row_does_not_gate_sends() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-fail-open-gate".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![alice.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "engine-fail-open-gate",
+        vec![alice.self_id()],
+        &mut alice,
+        &mut [&mut carol],
+    );
     carol.drain_events();
 
     // Inject a garbage convergence row within the gate's scan window (epoch 1)
@@ -8667,12 +6825,10 @@ fn undecodable_convergence_row_does_not_gate_sends() {
 
     // The fix: an undecodable row does not gate. Pre-fix this returned Queued.
     let sent = carol
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&carol, b"send despite garbage row"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(
+            group_id.clone(),
+            app_payload_for(&carol, b"send despite garbage row"),
+        ))
         .unwrap();
     assert!(
         matches!(sent, SendResult::ApplicationMessage { .. }),
@@ -8699,27 +6855,15 @@ fn undecodable_convergence_row_does_not_gate_sends() {
 /// pin them too.
 #[test]
 fn non_wire_and_unprojectable_convergence_rows_do_not_gate_sends() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-fail-open-branches".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![alice.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "engine-fail-open-branches",
+        vec![alice.self_id()],
+        &mut alice,
+        &mut [&mut carol],
+    );
     carol.drain_events();
 
     let tm = |payload: Vec<u8>| TransportMessage {
@@ -8762,12 +6906,10 @@ fn non_wire_and_unprojectable_convergence_rows_do_not_gate_sends() {
         .unwrap();
 
     let sent = carol
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&carol, b"send despite fail-open rows"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(
+            group_id.clone(),
+            app_payload_for(&carol, b"send despite fail-open rows"),
+        ))
         .unwrap();
     assert!(
         matches!(sent, SendResult::ApplicationMessage { .. }),
@@ -8784,52 +6926,22 @@ fn non_wire_and_unprojectable_convergence_rows_do_not_gate_sends() {
 #[cfg(feature = "test-policy-overrides")]
 #[test]
 fn send_preflight_retries_deferred_peels_after_convergence_apply() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
+    let mut alice = client(b"alice");
     let (mut carol, carol_storage) = build_epoch_gate_client(b"carol", None);
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "send-preflight-retries-deferred".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![alice.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "send-preflight-retries-deferred",
+        vec![alice.self_id()],
+        &mut alice,
+        &mut [&mut carol],
+    );
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let invite_david = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit_to_epoch2, pending_david) = evolution(invite_david);
-    let commit_to_epoch2 = route(commit_to_epoch2, &group_id);
-    alice.confirm_published(pending_david).unwrap();
+    let commit_to_epoch2 = confirmed_invite(&mut alice, &group_id, &mut david);
 
-    let eve_kp = eve.fresh_key_package().unwrap();
-    let invite_eve = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit_to_epoch3, _pending_eve) = evolution(invite_eve);
-    let commit_to_epoch3 = route(commit_to_epoch3, &group_id);
+    let (commit_to_epoch3, _) =
+        stage_invite(&mut alice, &group_id, eve.fresh_key_package().unwrap());
 
     assert!(matches!(
         carol.ingest(commit_to_epoch2.clone()).unwrap(),
@@ -8855,12 +6967,10 @@ fn send_preflight_retries_deferred_peels_after_convergence_apply() {
         })
         .expect("convergence policy accepted");
     let sent = carol
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&carol, b"send after full catch-up"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(
+            group_id.clone(),
+            app_payload_for(&carol, b"send after full catch-up"),
+        ))
         .unwrap();
 
     let sent_app = match sent {
@@ -8893,43 +7003,21 @@ fn send_preflight_retries_deferred_peels_after_convergence_apply() {
 /// like "still cannot peel" and leaves the raw row deferred forever.
 #[test]
 fn deferred_row_terminally_rejected_after_peel_leaves_the_deferred_queue() {
-    let (mut alice, alice_storage) = build_client(b"alice");
+    let (mut alice, alice_storage) = client_and_storage(b"alice");
     let (mut carol, carol_storage) = build_epoch_gate_client(b"carol", None);
-    let (mut david, _david_storage) = build_client(b"david");
+    let mut david = client(b"david");
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "deferred-terminal-after-peel".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![alice.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_group(
+        "deferred-terminal-after-peel",
+        vec![alice.self_id()],
+        &mut alice,
+        &mut [&mut carol],
+    );
     carol.drain_events();
 
     // Alice advances to epoch 2 and forges an unattributable app message
     // there (inner `pubkey: ""`), which validation must reject.
-    let david_kp = david.fresh_key_package().unwrap();
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit_to_epoch2, pending) = evolution(invite);
-    let commit_to_epoch2 = route(commit_to_epoch2, &group_id);
-    alice.confirm_published(pending).unwrap();
+    let commit_to_epoch2 = confirmed_invite(&mut alice, &group_id, &mut david);
     let forged_payload = MarmotAppEvent::new(
         "",
         1_700_000_000,
@@ -8981,28 +7069,16 @@ fn deferred_row_terminally_rejected_after_peel_leaves_the_deferred_queue() {
 #[cfg(feature = "test-policy-overrides")]
 #[test]
 fn send_preflight_terminally_retires_deferred_app_message_outside_past_epoch_window() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
+    let mut alice = client(b"alice");
     let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut bob = build_client_with_max_past_epochs(b"bob", bob_storage.clone(), 1);
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "send-preflight-terminal-past-decrypt".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![alice.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
+    let group_id = joined_group(
+        "send-preflight-terminal-past-decrypt",
+        vec![alice.self_id()],
+        &mut alice,
+        &mut [&mut bob],
+    );
     bob.set_convergence_policy(CanonicalizationPolicy {
         settlement_quiescence_ms: 0,
         // Keep the app window aligned with bob's MLS `max_past_epochs = 1`.
@@ -9011,21 +7087,12 @@ fn send_preflight_terminally_retires_deferred_app_message_outside_past_epoch_win
     })
     .expect("convergence policy accepted");
 
-    let old_app = send_app(&mut alice, &group_id, b"outside past window".to_vec());
+    let old_app = send_app(&mut alice, &group_id, b"outside past window");
 
     for invitee_name in [b"carol".as_slice(), b"david".as_slice(), b"eve".as_slice()] {
-        let (mut invitee, _invitee_storage) = build_client(invitee_name);
-        let invitee_kp = invitee.fresh_key_package().unwrap();
-        let invite = alice
-            .send(SendIntent::Invite {
-                group_id: group_id.clone(),
-                key_packages: vec![invitee_kp],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let (commit, pending) = evolution(invite);
-        alice.confirm_published(pending).unwrap();
-        bob.ingest(route(commit, &group_id)).unwrap();
+        let mut invitee = client(invitee_name);
+        let commit = confirmed_invite(&mut alice, &group_id, &mut invitee);
+        bob.ingest(commit).unwrap();
         assert!(
             bob.advance_convergence_inputs_until_settled(&group_id, 1_000_000)
                 .unwrap()
@@ -9047,12 +7114,10 @@ fn send_preflight_terminally_retires_deferred_app_message_outside_past_epoch_win
         .unwrap();
 
     let sent = bob
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&bob, b"send after terminal stale"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(
+            group_id.clone(),
+            app_payload_for(&bob, b"send after terminal stale"),
+        ))
         .unwrap();
 
     assert!(
@@ -9068,55 +7133,31 @@ fn send_preflight_terminally_retires_deferred_app_message_outside_past_epoch_win
 
 #[test]
 fn engine_queues_group_evolution_until_convergence_is_settled() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-queued-commit".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![carol.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
+    let members = vec![
+        bob.fresh_key_package().unwrap(),
+        carol.fresh_key_package().unwrap(),
+    ];
+    let (group_id, welcomes) = publish_group(
+        &mut alice,
+        "engine-queued-commit",
+        members,
+        vec![carol.self_id()],
+    );
     join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let alice_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (alice_commit, _pending) = evolution(alice_invite);
-    let alice_commit = route(alice_commit, &group_id);
+    let (alice_commit, _) = stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
     assert!(matches!(
         carol.ingest(alice_commit.clone()).unwrap(),
         cgka_traits::ingest::IngestOutcome::Buffered { .. }
     ));
 
-    let eve_kp = eve.fresh_key_package().unwrap();
-    let queued = carol
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
+    let queued = invite(&mut carol, &group_id, eve.fresh_key_package().unwrap());
 
     assert!(matches!(queued, SendResult::Queued { .. }));
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(1));
@@ -9172,53 +7213,29 @@ fn engine_queues_group_evolution_until_convergence_is_settled() {
 #[cfg(feature = "test-policy-overrides")]
 #[test]
 fn trait_advance_convergence_drains_queued_outbound_intent() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "trait-advance-convergence".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = group_with_bob_offline(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "trait-advance-convergence",
+    );
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit, _pending) = evolution(invite);
-    let commit = route(commit, &group_id);
+    let (commit, _) = stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
     assert!(matches!(
         carol.ingest(commit.clone()).unwrap(),
         cgka_traits::ingest::IngestOutcome::Buffered { .. }
     ));
 
     let queued = carol
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&carol, b"queued through trait lifecycle"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(
+            group_id.clone(),
+            app_payload_for(&carol, b"queued through trait lifecycle"),
+        ))
         .unwrap();
     let intent_id = match queued {
         SendResult::Queued { intent_id, .. } => intent_id,
@@ -9273,23 +7290,9 @@ fn trait_advance_convergence_drains_queued_outbound_intent() {
 /// (`record_write_atomicity.rs::a_queued_intent_held_by_a_storage_failure_stays_queued`).
 #[test]
 fn advance_convergence_retires_a_queued_intent_the_settled_state_refuses() {
-    let (mut alice, alice_storage) = build_client(b"alice");
+    let (mut alice, alice_storage) = client_and_storage(b"alice");
 
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "failed-regeneration".into(),
-            description: "".into(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    alice.confirm_published(pending).unwrap();
+    let group_id = solo_group(&mut alice, "failed-regeneration");
 
     let intent_id = MessageId::new(b"invalid-update".to_vec());
     alice_storage
@@ -9336,33 +7339,17 @@ fn advance_convergence_retires_a_queued_intent_the_settled_state_refuses() {
 
 #[test]
 fn restart_schedules_groups_with_durable_queued_intents() {
-    let (mut alice, alice_storage) = build_client(b"alice-restart-queued");
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "restart queued".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    alice.confirm_published(pending).unwrap();
+    let (mut alice, alice_storage) = client_and_storage(b"alice-restart-queued");
+    let group_id = solo_group(&mut alice, "restart queued");
 
     alice_storage
         .put_queued_outbound_intent(&QueuedOutboundIntent {
             id: MessageId::new(b"durable-restart-intent".to_vec()),
             group_id: group_id.clone(),
-            intent: SendIntent::AppMessage {
-                group_id: group_id.clone(),
-                payload: app_payload_for(&alice, b"send after restart"),
-                expected_epoch: None,
-                only_to_members: None,
-            },
+            intent: app_message(
+                group_id.clone(),
+                app_payload_for(&alice, b"send after restart"),
+            ),
             created_at_ms: 1,
             reissue_attempts: 0,
         })
@@ -9382,25 +7369,17 @@ fn restart_schedules_groups_with_durable_queued_intents() {
 
 #[test]
 fn queued_group_evolution_pauses_later_queued_intents_until_publish_resolves() {
-    let (mut alice, alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, _carol_storage) = build_client(b"carol");
+    let (mut alice, alice_storage) = client_and_storage(b"alice");
+    let mut bob = client(b"bob");
+    let mut carol = client(b"carol");
 
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "queued-evolution-pause".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
+    let (group_id, pending, _) = stage_group(
+        &mut alice,
+        "queued-evolution-pause",
+        vec![bob_kp],
+        vec![bob.self_id()],
+    );
     alice.confirm_published(pending).unwrap();
 
     let carol_kp = carol.fresh_key_package().unwrap();
@@ -9423,12 +7402,10 @@ fn queued_group_evolution_pauses_later_queued_intents_until_publish_resolves() {
         .put_queued_outbound_intent(&QueuedOutboundIntent {
             id: app_intent_id.clone(),
             group_id: group_id.clone(),
-            intent: SendIntent::AppMessage {
-                group_id: group_id.clone(),
-                payload: app_payload_for(&alice, b"after invite publish resolves"),
-                expected_epoch: None,
-                only_to_members: None,
-            },
+            intent: app_message(
+                group_id.clone(),
+                app_payload_for(&alice, b"after invite publish resolves"),
+            ),
             created_at_ms: 1,
             reissue_attempts: 0,
         })
@@ -9504,56 +7481,28 @@ fn queued_group_evolution_pauses_later_queued_intents_until_publish_resolves() {
 
 #[test]
 fn queued_outbound_intent_survives_engine_rebuild() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let mut carol =
         build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock.clone());
-    let (mut david, _david_storage) = build_client(b"david");
+    let mut david = client(b"david");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "engine-queued-restart".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id =
+        group_with_bob_offline(&mut alice, &mut bob, &mut carol, "engine-queued-restart");
 
-    let david_kp = david.fresh_key_package().unwrap();
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit, _pending) = evolution(invite);
-    let commit = route(commit, &group_id);
+    let (commit, _) = stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
     assert!(matches!(
         carol.ingest(commit.clone()).unwrap(),
         cgka_traits::ingest::IngestOutcome::Buffered { .. }
     ));
 
     let queued = carol
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&carol, b"queued across restart"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(
+            group_id.clone(),
+            app_payload_for(&carol, b"queued across restart"),
+        ))
         .unwrap();
     let intent_id = match queued {
         SendResult::Queued { intent_id, .. } => intent_id,
@@ -9605,7 +7554,7 @@ fn queued_outbound_intent_survives_engine_rebuild() {
     );
 }
 
-fn evolution(result: SendResult) -> (TransportMessage, cgka_traits::engine_state::PendingStateRef) {
+fn evolution(result: SendResult) -> (TransportMessage, PendingStateRef) {
     match result {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
@@ -9619,32 +7568,59 @@ fn proposal(result: SendResult) -> TransportMessage {
     }
 }
 
-fn welcome_for(welcomes: &[TransportMessage], name: &[u8]) -> TransportMessage {
-    let recipient = MemberId::new(pad32(name));
+fn welcome_index(welcomes: &[TransportMessage], recipient: &MemberId) -> usize {
     welcomes
         .iter()
-        .find(|message| {
+        .position(|message| {
             matches!(
                 &message.envelope,
-                TransportEnvelope::Welcome { recipient: actual } if *actual == recipient
+                TransportEnvelope::Welcome { recipient: actual } if actual == recipient
             )
         })
         .expect("welcome exists")
-        .clone()
+}
+
+fn welcome_for(welcomes: &[TransportMessage], name: &[u8]) -> TransportMessage {
+    welcomes[welcome_index(welcomes, &MemberId::new(pad32(name)))].clone()
+}
+
+fn app_message(group_id: GroupId, payload: Vec<u8>) -> SendIntent {
+    SendIntent::AppMessage {
+        group_id,
+        payload,
+        expected_epoch: None,
+        only_to_members: None,
+    }
+}
+
+fn assert_removed_send_rejected(
+    sender: &mut Engine<SqliteAccountStorage>,
+    group: &GroupId,
+    text: &[u8],
+) {
+    let intent = app_message(group.clone(), app_payload_for(sender, text));
+    let gate = sender.send(intent);
+    assert!(
+        matches!(&gate, Err(cgka_traits::error::EngineError::InvalidTransition(t)) if t.from == "Removed"),
+        "removed copy must reject sends, got {gate:?}"
+    );
 }
 
 fn send_app(
     engine: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
+    payload: impl Into<Vec<u8>>,
+) -> TransportMessage {
+    send_payload(engine, group_id, app_payload_for(engine, payload))
+}
+
+fn send_payload(
+    engine: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
     payload: Vec<u8>,
 ) -> TransportMessage {
     let result = engine
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(engine, payload),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(group_id.clone(), payload))
         .expect("send app");
     match result {
         SendResult::ApplicationMessage { msg, .. } => route(msg, group_id),
@@ -9652,8 +7628,8 @@ fn send_app(
     }
 }
 
-fn app_payload_for(engine: &Engine<SqliteAccountStorage>, payload: impl AsRef<[u8]>) -> Vec<u8> {
-    let content = String::from_utf8(payload.as_ref().to_vec()).expect("test app payload is utf8");
+fn app_payload_for(engine: &Engine<SqliteAccountStorage>, payload: impl Into<Vec<u8>>) -> Vec<u8> {
+    let content = String::from_utf8(payload.into()).expect("test app payload is utf8");
     MarmotAppEvent::new(
         hex::encode(engine.self_id().as_slice()),
         1_700_000_000,
@@ -9780,21 +7756,8 @@ fn convergence_policy_rejects_witness_override_exceeding_rewind_horizon() {
 
 #[test]
 fn set_group_convergence_policy_rejects_witness_override_exceeding_rewind() {
-    let (mut alice, storage) = build_client(b"alice");
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "policy".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, .. } = created else {
-        panic!("creation")
-    };
-    alice.confirm_published(pending).unwrap();
+    let (mut alice, storage) = client_and_storage(b"alice");
+    let group_id = solo_group(&mut alice, "policy");
     alice
         .set_group_convergence_policy(&group_id, CanonicalizationPolicy::default())
         .unwrap();
@@ -9838,21 +7801,8 @@ fn set_group_convergence_policy_rejects_witness_override_exceeding_rewind() {
 
 #[test]
 fn set_convergence_policy_rejects_app_window_mismatch() {
-    let (mut alice, _storage) = build_client(b"alice");
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "default policy".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, .. } = created else {
-        panic!("creation")
-    };
-    alice.confirm_published(pending).unwrap();
+    let mut alice = client(b"alice");
+    let group_id = solo_group(&mut alice, "default policy");
     let before = alice
         .prepare_convergence_cutoff_delay_ms(&group_id)
         .unwrap();
@@ -9891,29 +7841,9 @@ fn convergence_emits_run_state_and_decision_with_run_id_context() {
     let path = dir.path().join("audit.jsonl");
     let recorder = crate::support::open_test_audit_recorder(&path, "test-engine-conv");
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut alice = EngineBuilder::new(storage)
-        .legacy_compatibility_profile()
-        .identity(pad32(b"alice"))
-        .account_identity_proof_signer(proof_signer(b"alice"))
-        .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
-        .recorder(Box::new(recorder))
-        .build()
-        .unwrap();
+    let mut alice = build_client_with_storage_and_recorder(b"alice", storage, recorder);
 
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "conv".into(),
-            description: "".into(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    if let SendResult::GroupCreated { pending, .. } = create {
-        alice.confirm_published(pending).unwrap();
-    }
+    let group_id = solo_group(&mut alice, "conv");
 
     alice
         .converge_stored_openmls_messages_at(&group_id, 2_000)
@@ -9959,37 +7889,12 @@ fn ingest_app_and_read_audit(path: &std::path::Path) -> Vec<crate::support::Oper
     // Receiver (bob) records; sender (alice) does not need a recorder.
     let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let bob_recorder = crate::support::open_test_audit_recorder(path, "bob-engine");
-    let mut bob = EngineBuilder::new(bob_storage)
-        .legacy_compatibility_profile()
-        .identity(pad32(b"bob"))
-        .account_identity_proof_signer(proof_signer(b"bob"))
-        .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
-        .recorder(Box::new(bob_recorder))
-        .build()
-        .unwrap();
-    let (mut alice, _alice_storage) = build_client(b"alice");
+    let mut bob = build_client_with_storage_and_recorder(b"bob", bob_storage, bob_recorder);
+    let mut alice = client(b"alice");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "decode".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
+    let group_id = joined_group("decode", vec![], &mut alice, &mut [&mut bob]);
 
-    let app_msg = send_app(&mut alice, &group_id, b"secret hello".to_vec());
+    let app_msg = send_app(&mut alice, &group_id, b"secret hello");
     let outcome = bob.ingest(app_msg).expect("bob ingests app message");
     assert!(matches!(outcome, IngestOutcome::Processed));
     drop(bob);
@@ -10031,62 +7936,29 @@ fn forked_epoch_with_an_unreadable_witness(
     [TransportMessage; 2],
     TransportMessage,
 ) {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
     // These lineage probes admit commits at 1_000 and must keep that
     // generation collecting while they retry opaque input. Real elapsed time
     // can cross the cutoff during fixture setup on a busy test runner.
     let (mut carol, _carol_storage) =
         build_epoch_gate_client(b"carol", Some(ManualConvergenceClock::new(1_000, 1_000)));
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: tag.into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = fork_group(&mut alice, &mut bob, &mut carol, tag);
     carol.drain_events();
 
     let david_kp = david.fresh_key_package().unwrap();
     let eve_kp = eve.fresh_key_package().unwrap();
-    let alice_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![david_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let bob_invite = bob
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (alice_commit, alice_pending) = evolution(alice_invite);
-    let (bob_commit, _bob_pending) = evolution(bob_invite);
-    let commits = [route(alice_commit, &group_id), route(bob_commit, &group_id)];
+    let (alice_commit, alice_pending) = stage_invite(&mut alice, &group_id, david_kp);
+    let (bob_commit, _) = stage_invite(&mut bob, &group_id, eve_kp);
+    let commits = [alice_commit, bob_commit];
 
     // Alice adopts her own branch and speaks on it. The result is sealed under
     // an epoch Carol has not reached, so Carol's peeler defers it.
     alice.confirm_published(alice_pending).unwrap();
-    let witness = send_app(&mut alice, &group_id, b"unreadable on carol".to_vec());
+    let witness = send_app(&mut alice, &group_id, b"unreadable on carol");
     assert_eq!(
         project_mls_message(&witness.payload)
             .expect("witness projects")
@@ -10163,50 +8035,17 @@ fn a_deferral_with_only_one_retained_branch_reports_uncontested_lineage() {
 /// leans on: a rewind base exists at every epoch a device stopped at.
 #[test]
 fn join_epoch_is_anchored_so_a_rival_forking_there_adjudicates() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut bob, _bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut david, _david_storage) = build_client(b"david");
-    let (mut eve, _eve_storage) = build_client(b"eve");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "late-joiner-rival".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
+    let group_id = coadmin_pair(&mut alice, &mut bob, "late-joiner-rival");
 
     // Carol joins late, at epoch 2.
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (carol_invite, carol_welcomes, carol_pending) = match alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![carol_kp],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution {
-            msg,
-            welcomes,
-            pending,
-        } => (msg, welcomes, pending),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    let carol_welcomes = seal_and_bind(&mut alice, &carol_welcomes);
-    alice.confirm_published(carol_pending).unwrap();
+    let (carol_invite, carol_welcomes) =
+        invite_and_bind(&mut alice, &group_id, carol.fresh_key_package().unwrap());
     let carol_invite = route(carol_invite, &group_id);
     join_raw(&mut carol, welcome_for(&carol_welcomes, b"carol")).unwrap();
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
@@ -10219,41 +8058,14 @@ fn join_epoch_is_anchored_so_a_rival_forking_there_adjudicates() {
     );
 
     // Bob follows to epoch 2 and forks there.
-    bob.buffer_openmls_convergence_message_at(&group_id, carol_invite, 1_000)
-        .unwrap();
-    bob.converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
-    let eve_kp = eve.fresh_key_package().unwrap();
-    let (bob_rival, _bob_pending) = evolution(
-        bob.send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap(),
-    );
-    let bob_rival = route(bob_rival, &group_id);
+    apply_commit_at(&mut bob, &group_id, carol_invite, 1_000, 1_000_000);
+    let (bob_rival, _) = stage_invite(&mut bob, &group_id, eve.fresh_key_package().unwrap());
 
     // Carol's first advance past the join epoch keeps it anchored: the advance
     // snapshots the pre-advance epoch, so the anchor holds even independently
     // of the join-time retain above.
-    let david_kp = david.fresh_key_package().unwrap();
-    let (alice_commit, alice_pending) = evolution(
-        alice
-            .send(SendIntent::Invite {
-                group_id: group_id.clone(),
-                key_packages: vec![david_kp],
-                initial_admins: vec![],
-            })
-            .unwrap(),
-    );
-    alice.confirm_published(alice_pending).unwrap();
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, route(alice_commit, &group_id), 2_000)
-        .unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 2_000_000)
-        .unwrap();
+    let alice_commit = confirmed_invite(&mut alice, &group_id, &mut david);
+    apply_commit_at(&mut carol, &group_id, alice_commit, 2_000, 2_000_000);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(3));
     assert!(
         carol_storage
@@ -10306,31 +8118,15 @@ fn assert_by_reference_rival_adjudicates(first_label: &[u8], second_label: &[u8]
     let mut first = build_client_with_storage_and_clock(first_label, first_storage, clock.clone());
     let mut second =
         build_client_with_storage_and_clock(second_label, second_storage, clock.clone());
-    let (mut leaver, _leaver_storage) = build_client(b"bob");
-    let (mut observer, observer_storage) = build_client(b"dave");
+    let mut leaver = client(b"bob");
+    let (mut observer, observer_storage) = client_and_storage(b"dave");
 
-    let leaver_kp = leaver.fresh_key_package().unwrap();
-    let second_kp = second.fresh_key_package().unwrap();
-    let observer_kp = observer.fresh_key_package().unwrap();
-    let (group_id, create) = first
-        .create_group(CreateGroupRequest {
-            name: "by-reference-rival".into(),
-            description: String::new(),
-            members: vec![leaver_kp, second_kp, observer_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut first, &welcomes);
-    first.confirm_published(pending).unwrap();
-    join_raw(&mut leaver, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut second, welcome_for(&welcomes, second_label)).unwrap();
-    join_raw(&mut observer, welcome_for(&welcomes, b"dave")).unwrap();
+    let group_id = joined_group(
+        "by-reference-rival",
+        vec![],
+        &mut first,
+        &mut [&mut leaver, &mut second, &mut observer],
+    );
 
     // One SelfRemove proposal, auto-committed by reference on both peers.
     let leave = route(
@@ -10516,8 +8312,8 @@ fn race_profile_edits(
     MessageId,
     MessageId,
 ) {
-    let (mut alice, alice_storage) = build_client(b"alice");
-    let (mut bob, bob_storage) = build_client(b"bob");
+    let (mut alice, alice_storage) = client_and_storage(b"alice");
+    let (mut bob, bob_storage) = client_and_storage(b"bob");
     let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
@@ -10710,17 +8506,9 @@ fn superseded_profile_edit_is_reissued_when_the_winner_left_the_field_alone() {
         .unwrap();
     let mut newest = None;
     for index in 0..2 {
-        let (commit, pending) = evolution(
-            loser
-                .send(SendIntent::UpdateGroupData {
-                    group_id: group_id.clone(),
-                    name: Some(format!("later edit {index}")),
-                    description: None,
-                })
-                .unwrap(),
-        );
+        let (commit, pending) = stage_rename(loser, &group_id, format!("later edit {index}"));
         loser.confirm_published(pending).unwrap();
-        newest = Some(commit.id.clone());
+        newest = Some(commit.id);
     }
     loser.reissue_superseded_own_commits_from_state().unwrap();
     let remaining = loser_storage
@@ -10771,9 +8559,9 @@ fn superseded_profile_edit_on_the_same_field_is_reported_as_a_conflict() {
 
 #[test]
 fn superseded_invite_retains_recovery_material_after_reporting() {
-    let (mut alice, alice_storage) = build_client(b"alice");
-    let (mut bob, bob_storage) = build_client(b"bob");
-    let (mut carol, carol_storage) = build_client(b"carol");
+    let (mut alice, alice_storage) = client_and_storage(b"alice");
+    let (mut bob, bob_storage) = client_and_storage(b"bob");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
     let mut offer_authors: Vec<_> = [
         "offer-author-a",
         "offer-author-b",
@@ -10781,7 +8569,7 @@ fn superseded_invite_retains_recovery_material_after_reporting() {
         "offer-author-d",
     ]
     .into_iter()
-    .map(|label| (label, build_client(label.as_bytes()).0))
+    .map(|label| (label, client(label.as_bytes())))
     .collect();
     let mut founding_members = vec![bob.fresh_key_package().unwrap()];
     let mut founding_admins = vec![bob.self_id()];
@@ -10789,21 +8577,8 @@ fn superseded_invite_retains_recovery_material_after_reporting() {
         founding_members.push(author.fresh_key_package().unwrap());
         founding_admins.push(author.self_id());
     }
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "before".into(),
-            description: String::new(),
-            members: founding_members,
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: founding_admins,
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = created else {
-        panic!("creation")
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
+    let (group_id, welcomes) =
+        publish_group(&mut alice, "before", founding_members, founding_admins);
     join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
     for (label, author) in &mut offer_authors {
         join_raw(author, welcome_for(&welcomes, label.as_bytes())).unwrap();
@@ -10831,25 +8606,13 @@ fn superseded_invite_retains_recovery_material_after_reporting() {
     let welcomes = seal_and_bind(inviter, &welcomes);
     inviter.confirm_published(pending).unwrap();
     join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
-    let (rename, pending) = evolution(
-        winner
-            .send(SendIntent::UpdateGroupData {
-                group_id: group_id.clone(),
-                name: Some("canonical".into()),
-                description: None,
-            })
-            .unwrap(),
-    );
-    winner.confirm_published(pending).unwrap();
-    for (engine, rival) in [(&mut *inviter, &rename), (&mut *winner, &invite_commit)] {
-        engine
-            .buffer_openmls_convergence_message_at(&group_id, route(rival.clone(), &group_id), 500)
-            .unwrap();
+    let rename = confirmed_rename(winner, &group_id, "canonical");
+    for (engine, rival) in [
+        (&mut *inviter, rename.clone()),
+        (&mut *winner, route(invite_commit.clone(), &group_id)),
+    ] {
         assert_eq!(
-            engine
-                .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-                .unwrap()
-                .convergence_status,
+            apply_commit_at(engine, &group_id, rival, 500, 1_000_000),
             ConvergenceStatus::Settled
         );
     }
@@ -10916,12 +8679,7 @@ fn superseded_invite_retains_recovery_material_after_reporting() {
     let SendResult::ApplicationMessage {
         msg: old_message, ..
     } = carol
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: old_payload,
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(app_message(group_id.clone(), old_payload))
         .unwrap()
     else {
         panic!("old-branch application message");
@@ -10950,12 +8708,13 @@ fn superseded_invite_retains_recovery_material_after_reporting() {
     };
     let welcomes = seal_and_bind(inviter, &welcomes);
     inviter.confirm_published(pending).unwrap();
-    winner
-        .buffer_openmls_convergence_message_at(&group_id, route(fresh_commit, &group_id), 3_000_000)
-        .unwrap();
-    winner
-        .converge_stored_openmls_messages_at(&group_id, 4_000_000)
-        .unwrap();
+    apply_commit_at(
+        winner,
+        &group_id,
+        route(fresh_commit, &group_id),
+        3_000_000,
+        4_000_000,
+    );
     let replacement = welcome_for(&welcomes, b"carol");
     let stale_record = carol_storage.get_group(&group_id).unwrap();
     // Independent admins publish real sibling invitations from the same
@@ -10965,28 +8724,12 @@ fn superseded_invite_retains_recovery_material_after_reporting() {
     let mut filler_ids = Vec::new();
     let mut filler_content_ids = Vec::new();
     for (_, author) in &mut offer_authors {
-        author
-            .buffer_openmls_convergence_message_at(&group_id, route(rename.clone(), &group_id), 500)
-            .unwrap();
-        let selected = author
-            .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-            .unwrap();
-        assert_eq!(selected.convergence_status, ConvergenceStatus::Settled);
+        assert_eq!(
+            apply_commit_at(author, &group_id, rename.clone(), 500, 1_000_000),
+            ConvergenceStatus::Settled
+        );
         assert_eq!(author.epoch(&group_id).unwrap(), EpochId(2));
-        let SendResult::GroupEvolution {
-            pending, welcomes, ..
-        } = author
-            .send(SendIntent::Invite {
-                group_id: group_id.clone(),
-                key_packages: vec![carol.fresh_key_package().unwrap()],
-                initial_admins: vec![],
-            })
-            .unwrap()
-        else {
-            panic!("real sibling invite")
-        };
-        let welcomes = seal_and_bind(author, &welcomes);
-        author.confirm_published(pending).unwrap();
+        let (_, welcomes) = invite_and_bind(author, &group_id, carol.fresh_key_package().unwrap());
         let offer = welcome_for(&welcomes, b"carol");
         assert!(matches!(
             ingest_raw(&mut carol, offer.clone()).unwrap(),
@@ -11068,13 +8811,7 @@ fn superseded_invite_retains_recovery_material_after_reporting() {
     assert_eq!(carol_storage.get_group(&group_id).unwrap(), stale_record);
     // A consent screen must be refreshed if the local branch changes, even
     // when that fork advances to the same epoch as the incoming Welcome.
-    let (_, pending) = evolution(
-        carol
-            .send(SendIntent::SelfUpdate {
-                group_id: group_id.clone(),
-            })
-            .unwrap(),
-    );
+    let (_, pending) = stage_self_update(&mut carol, &group_id);
     carol.confirm_published(pending).unwrap();
     // The stale token is refused before the offer reaches the signer.
     assert!(matches!(
@@ -11150,20 +8887,9 @@ fn superseded_invite_retains_recovery_material_after_reporting() {
         } else {
             (&mut carol, &mut *winner, b"after rejoin".as_slice())
         };
-        let payload = app_payload_for(sender, text);
-        let sent = sender
-            .send(SendIntent::AppMessage {
-                group_id: group_id.clone(),
-                payload,
-                expected_epoch: None,
-                only_to_members: None,
-            })
-            .unwrap();
-        let SendResult::ApplicationMessage { msg, .. } = sent else {
-            panic!("application")
-        };
+        let msg = send_app(sender, &group_id, text);
         assert!(matches!(
-            receiver.ingest(route(msg, &group_id)).unwrap(),
+            receiver.ingest(msg).unwrap(),
             IngestOutcome::Processed
         ));
     }
@@ -11173,65 +8899,20 @@ fn superseded_invite_retains_recovery_material_after_reporting() {
 /// named, never with one package twice.
 #[test]
 fn superseded_invite_reissues_with_every_device_of_the_invited_account() {
-    let (mut alice, alice_storage) = build_client(b"alice");
-    let (mut bob, bob_storage) = build_client(b"bob");
-    let (mut carol, _) = build_client(b"carol");
-    let (mut carol_laptop, _) = build_client(b"carol");
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "before".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = created else {
-        panic!("creation")
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
+    let (mut alice, alice_storage) = client_and_storage(b"alice");
+    let (mut bob, bob_storage) = client_and_storage(b"bob");
+    let mut carol = client(b"carol");
+    let mut carol_laptop = client(b"carol");
+    let group_id = coadmin_pair(&mut alice, &mut bob, "before");
     let (inviter, storage, winner) = if committer_wins(&alice.self_id(), &bob.self_id()) {
         (&mut bob, &bob_storage, &mut alice)
     } else {
         (&mut alice, &alice_storage, &mut bob)
     };
-    let SendResult::GroupEvolution {
-        msg: invite_commit,
-        pending,
-        ..
-    } = inviter
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![carol.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    else {
-        panic!("invite")
-    };
-    inviter.confirm_published(pending).unwrap();
-    let (rename, pending) = evolution(
-        winner
-            .send(SendIntent::UpdateGroupData {
-                group_id: group_id.clone(),
-                name: Some("canonical".into()),
-                description: None,
-            })
-            .unwrap(),
-    );
-    winner.confirm_published(pending).unwrap();
-    for (engine, rival) in [(&mut *inviter, &rename), (&mut *winner, &invite_commit)] {
-        engine
-            .buffer_openmls_convergence_message_at(&group_id, route(rival.clone(), &group_id), 500)
-            .unwrap();
-        engine
-            .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-            .unwrap();
-    }
+    let invite_commit = confirmed_invite(inviter, &group_id, &mut carol);
+    let rename = confirmed_rename(winner, &group_id, "canonical");
+    apply_commit_at(inviter, &group_id, rename, 500, 1_000_000);
+    apply_commit_at(winner, &group_id, invite_commit.clone(), 500, 1_000_000);
     let reports = inviter.reissue_superseded_own_commits_from_state().unwrap();
     assert_eq!(
         reports[0].outcome,
@@ -11325,24 +9006,15 @@ fn lose_invite(
     carol_phone: &mut Engine<SqliteAccountStorage>,
     invitees: Vec<cgka_traits::engine::KeyPackage>,
 ) -> (Engine<SqliteAccountStorage>, GroupId, MessageId) {
-    let (mut alice, _) = build_client(b"alice");
-    let (mut bob, _) = build_client(b"bob");
+    let mut alice = client(b"alice");
+    let mut bob = client(b"bob");
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "before".into(),
-            description: String::new(),
-            members: vec![bob_kp, carol_phone.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = created else {
-        panic!("creation")
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
+    let (group_id, welcomes) = publish_group(
+        &mut alice,
+        "before",
+        vec![bob_kp, carol_phone.fresh_key_package().unwrap()],
+        vec![bob.self_id()],
+    );
     join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
     let (mut inviter, mut winner) = if committer_wins(&alice.self_id(), &bob.self_id()) {
         (bob, alice)
@@ -11359,24 +9031,15 @@ fn lose_invite(
             .unwrap(),
     );
     inviter.confirm_published(pending).unwrap();
-    let (rename, pending) = evolution(
-        winner
-            .send(SendIntent::UpdateGroupData {
-                group_id: group_id.clone(),
-                name: Some("canonical".into()),
-                description: None,
-            })
-            .unwrap(),
+    let rename = confirmed_rename(&mut winner, &group_id, "canonical");
+    apply_commit_at(&mut inviter, &group_id, rename, 500, 1_000_000);
+    apply_commit_at(
+        &mut winner,
+        &group_id,
+        route(invite_commit.clone(), &group_id),
+        500,
+        1_000_000,
     );
-    winner.confirm_published(pending).unwrap();
-    for (engine, rival) in [(&mut inviter, &rename), (&mut winner, &invite_commit)] {
-        engine
-            .buffer_openmls_convergence_message_at(&group_id, route(rival.clone(), &group_id), 500)
-            .unwrap();
-        engine
-            .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-            .unwrap();
-    }
     let reports = inviter.reissue_superseded_own_commits_from_state().unwrap();
     assert_eq!(
         reports[0].outcome,
@@ -11389,8 +9052,8 @@ fn lose_invite(
 /// is a conflict needing a new invite, never already applied (mdk#2628, D13).
 #[test]
 fn lost_device_of_a_member_is_reported_as_needing_a_new_invite() {
-    let (mut carol_phone, _) = build_client(b"carol");
-    let (mut carol_laptop, _) = build_client(b"carol");
+    let mut carol_phone = client(b"carol");
+    let mut carol_laptop = client(b"carol");
     // The selection offers the phone's refreshed package too; the send skipped it.
     let invitees = vec![
         carol_phone.fresh_key_package().unwrap(),
@@ -11422,9 +9085,9 @@ fn lost_device_of_a_member_is_reported_as_needing_a_new_invite() {
 /// the rest, and reports a conflict rather than success (mdk#2628, D13).
 #[test]
 fn reissue_without_every_lost_device_is_reported_as_a_conflict() {
-    let (mut carol_phone, _) = build_client(b"carol");
-    let (mut dave_phone, _) = build_client(b"dave");
-    let (mut dave_laptop, _) = build_client(b"dave");
+    let mut carol_phone = client(b"carol");
+    let mut dave_phone = client(b"dave");
+    let mut dave_laptop = client(b"dave");
     let invitees = vec![
         dave_phone.fresh_key_package().unwrap(),
         dave_laptop.fresh_key_package().unwrap(),
@@ -11466,26 +9129,11 @@ fn lost_invite_recovery(
     winner_adds_target: bool,
     already_admin: bool,
 ) -> LostInviteRecovery {
-    let (mut alice, alice_storage) = build_client(b"alice");
-    let (mut peer, peer_storage) = build_client(b"recovery-admin");
-    let (mut bob, _) = build_client(b"bob");
-    let mut carol = mixed.then(|| build_client(b"carol").0);
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "before".into(),
-            description: String::new(),
-            members: vec![peer.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![peer.self_id()],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = created else {
-        panic!("creation")
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut peer, welcome_for(&welcomes, b"recovery-admin")).unwrap();
+    let (mut alice, alice_storage) = client_and_storage(b"alice");
+    let (mut peer, peer_storage) = client_and_storage(b"recovery-admin");
+    let mut bob = client(b"bob");
+    let mut carol = mixed.then(|| client(b"carol"));
+    let group_id = coadmin_pair(&mut alice, &mut peer, "before");
     let alice_loses = !committer_wins(&alice.self_id(), &peer.self_id());
     let (inviter, storage, winner) = if alice_loses {
         (&mut alice, &alice_storage, &mut peer)
@@ -11545,14 +9193,14 @@ fn lost_invite_recovery(
     let (winning, pending) = evolution(winner.send(winning_intent).unwrap());
     winner.confirm_published(pending).unwrap();
     for (engine, rival) in [(&mut *inviter, &winning), (&mut *winner, &lost)] {
-        engine
-            .buffer_openmls_convergence_message_at(&group_id, route(rival.clone(), &group_id), 500)
-            .unwrap();
         assert_eq!(
-            engine
-                .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-                .unwrap()
-                .convergence_status,
+            apply_commit_at(
+                engine,
+                &group_id,
+                route(rival.clone(), &group_id),
+                500,
+                1_000_000
+            ),
             ConvergenceStatus::Settled
         );
     }
@@ -11725,19 +9373,19 @@ fn reinvite_reports_unapplied_admin_grants_without_losing_missing_recipients() {
 #[test]
 fn buffered_app_at_catchup_horizon_drains_without_another_commit() {
     for (commit_count, early) in [(5, true), (6, false), (6, true)] {
-        let (mut alice, _) = build_client(b"alice");
-        let (mut carol, storage) = build_client(b"carol");
-        let group = create_reservation_test_group(&mut alice, &mut carol, "horizon diagnostic");
+        let mut alice = client(b"alice");
+        let (mut carol, storage) = client_and_storage(b"carol");
+        let group = coadmin_pair(&mut alice, &mut carol, "horizon diagnostic");
         carol.drain_events();
         let mut commits = Vec::new();
         for index in 0..commit_count {
-            commits.push(alice_rename_commit(
+            commits.push(confirmed_rename(
                 &mut alice,
                 &group,
-                &format!("step-{index}"),
+                format!("step-{index}"),
             ));
         }
-        let app = send_app(&mut alice, &group, b"horizon application".to_vec());
+        let app = send_app(&mut alice, &group, b"horizon application");
         for commit in commits {
             carol
                 .buffer_openmls_convergence_message_at(&group, commit, 1_000)
@@ -11802,11 +9450,11 @@ fn buffered_app_at_catchup_horizon_drains_without_another_commit() {
 
 #[test]
 fn canonical_application_backlog_resumes_after_restart_in_bounded_turns_without_gating_send() {
-    let (mut alice, _) = build_client(b"alice");
-    let (mut carol, storage) = build_client(b"carol");
-    let group = create_reservation_test_group(&mut alice, &mut carol, "application backlog");
+    let mut alice = client(b"alice");
+    let (mut carol, storage) = client_and_storage(b"carol");
+    let group = coadmin_pair(&mut alice, &mut carol, "application backlog");
     for index in 0..67 {
-        let app = send_app(&mut alice, &group, format!("backlog-{index}").into_bytes());
+        let app = send_app(&mut alice, &group, format!("backlog-{index}"));
         carol
             .buffer_openmls_convergence_message_at(&group, app.clone(), 1_000)
             .unwrap();
@@ -11835,7 +9483,7 @@ fn canonical_application_backlog_resumes_after_restart_in_bounded_turns_without_
     );
     carol.drain_events();
     // Background app work does not create branch ambiguity or delay this send.
-    let own = send_app(&mut carol, &group, b"send with backlog".to_vec());
+    let own = send_app(&mut carol, &group, b"send with backlog");
     let own_record = storage.get_message(&own.id).unwrap();
     assert!(
         StoredMessagePayload::decode(&own_record.payload)
@@ -11850,12 +9498,10 @@ fn canonical_application_backlog_resumes_after_restart_in_bounded_turns_without_
         &storage,
         &group,
         b"send-during-application-drain",
-        SendIntent::AppMessage {
-            expected_epoch: None,
-            only_to_members: None,
-            group_id: group.clone(),
-            payload: app_payload_for(&carol, b"queued with backlog"),
-        },
+        app_message(
+            group.clone(),
+            app_payload_for(&carol, b"queued with backlog"),
+        ),
         1_000,
     );
     let prepared = carol
@@ -11906,11 +9552,11 @@ fn canonical_application_backlog_resumes_after_restart_in_bounded_turns_without_
 
 #[test]
 fn canonical_application_drain_waits_for_future_epoch_and_rejects_unreadable_branch() {
-    let (mut alice, _) = build_client(b"alice");
-    let (mut carol, storage) = build_client(b"carol");
-    let group = create_reservation_test_group(&mut alice, &mut carol, "canonical only");
-    let _ = alice_rename_commit(&mut alice, &group, "alice branch");
-    let app = send_app(&mut alice, &group, b"other branch".to_vec());
+    let mut alice = client(b"alice");
+    let (mut carol, storage) = client_and_storage(b"carol");
+    let group = coadmin_pair(&mut alice, &mut carol, "canonical only");
+    let _ = confirmed_rename(&mut alice, &group, "alice branch");
+    let app = send_app(&mut alice, &group, b"other branch");
     carol
         .buffer_openmls_convergence_message_at(&group, app.clone(), 1_000)
         .unwrap();
@@ -11930,7 +9576,7 @@ fn canonical_application_drain_waits_for_future_epoch_and_rejects_unreadable_bra
     );
     // Move to the same epoch number on a different branch. No competing commit
     // is known here; the app must authenticate under the actual canonical keys.
-    let _ = alice_rename_commit(&mut carol, &group, "carol branch");
+    let _ = confirmed_rename(&mut carol, &group, "carol branch");
     carol.drain_events();
     assert!(!carol.has_pending_convergence_inputs(&group).unwrap());
     assert_eq!(
@@ -11964,9 +9610,9 @@ fn canonical_application_drain_waits_for_future_epoch_and_rejects_unreadable_bra
 
 #[test]
 fn canonical_application_drain_preserves_sender_validation_and_retained_horizon() {
-    let (mut alice, alice_storage) = build_client(b"alice");
-    let (mut carol, storage) = build_client(b"carol");
-    let group = create_reservation_test_group(&mut alice, &mut carol, "application validation");
+    let (mut alice, alice_storage) = client_and_storage(b"alice");
+    let (mut carol, storage) = client_and_storage(b"carol");
+    let group = coadmin_pair(&mut alice, &mut carol, "application validation");
     let forged_payload = MarmotAppEvent::new(
         "",
         1_700_000_000,
@@ -11995,9 +9641,9 @@ fn canonical_application_drain_preserves_sender_validation_and_retained_horizon(
             .iter()
             .any(|event| matches!(event, GroupEvent::MessageReceived { .. }))
     );
-    let old_app = send_app(&mut alice, &group, b"too old at delivery".to_vec());
+    let old_app = send_app(&mut alice, &group, b"too old at delivery");
     for index in 0..6 {
-        let commit = alice_rename_commit(&mut alice, &group, &format!("step-{index}"));
+        let commit = confirmed_rename(&mut alice, &group, format!("step-{index}"));
         carol
             .buffer_openmls_convergence_message_at(&group, commit, 3_000_000)
             .unwrap();
@@ -12030,7 +9676,7 @@ fn canonical_application_drain_preserves_sender_validation_and_retained_horizon(
             .iter()
             .any(|event| matches!(event, GroupEvent::MessageReceived { .. }))
     );
-    let current = send_app(&mut alice, &group, b"valid after drain".to_vec());
+    let current = send_app(&mut alice, &group, b"valid after drain");
     carol.ingest(current).unwrap();
     assert_eq!(
         carol
@@ -12044,10 +9690,10 @@ fn canonical_application_drain_preserves_sender_validation_and_retained_horizon(
 
 #[test]
 fn canonical_application_work_excludes_terminal_and_unknown_groups() {
-    let (mut alice, _) = build_client(b"alice");
-    let (mut carol, storage) = build_client(b"carol");
-    let group = create_reservation_test_group(&mut alice, &mut carol, "terminal application work");
-    let app = send_app(&mut alice, &group, b"retained".to_vec());
+    let mut alice = client(b"alice");
+    let (mut carol, storage) = client_and_storage(b"carol");
+    let group = coadmin_pair(&mut alice, &mut carol, "terminal application work");
+    let app = send_app(&mut alice, &group, b"retained");
     carol
         .buffer_openmls_convergence_message_at(&group, app, 1_000)
         .unwrap();
@@ -12081,10 +9727,10 @@ fn canonical_application_work_excludes_terminal_and_unknown_groups() {
 
 #[test]
 fn canonical_application_backlog_survives_an_epoch_advancing_send() {
-    let (mut alice, _) = build_client(b"alice");
-    let (mut carol, storage) = build_client(b"carol");
-    let group = create_reservation_test_group(&mut alice, &mut carol, "backlog and self update");
-    let app = send_app(&mut alice, &group, b"before self update".to_vec());
+    let mut alice = client(b"alice");
+    let (mut carol, storage) = client_and_storage(b"carol");
+    let group = coadmin_pair(&mut alice, &mut carol, "backlog and self update");
+    let app = send_app(&mut alice, &group, b"before self update");
     carol
         .buffer_openmls_convergence_message_at(&group, app.clone(), 1_000)
         .unwrap();
@@ -12095,13 +9741,7 @@ fn canonical_application_backlog_survives_an_epoch_advancing_send() {
         Some(0)
     );
     let before = carol.epoch(&group).unwrap();
-    let (_, pending) = evolution(
-        carol
-            .send(SendIntent::SelfUpdate {
-                group_id: group.clone(),
-            })
-            .unwrap(),
-    );
+    let (_, pending) = stage_self_update(&mut carol, &group);
     carol.confirm_published(pending).unwrap();
     assert_eq!(carol.epoch(&group).unwrap(), EpochId(before.0 + 1));
     assert!(
@@ -12127,36 +9767,16 @@ fn canonical_application_backlog_survives_an_epoch_advancing_send() {
 #[test]
 fn superseded_removal_reissues_only_members_left_by_the_winner() {
     for all_satisfied in [false, true] {
-        let (mut alice, alice_storage) = build_client(b"alice");
-        let (mut bob, bob_storage) = build_client(b"bob");
-        let (mut carol, _) = build_client(b"carol");
-        let (mut dave, _) = build_client(b"dave");
-        let (group_id, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "removal race".into(),
-                description: String::new(),
-                members: vec![
-                    bob.fresh_key_package().unwrap(),
-                    carol.fresh_key_package().unwrap(),
-                    dave.fresh_key_package().unwrap(),
-                ],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![bob.self_id()],
-            })
-            .unwrap();
-        let SendResult::GroupCreated { pending, welcomes } = created else {
-            panic!("creation")
-        };
-        let welcomes = seal_and_bind(&mut alice, &welcomes);
-        alice.confirm_published(pending).unwrap();
-        for (member, label) in [
-            (&mut bob, b"bob".as_slice()),
-            (&mut carol, b"carol".as_slice()),
-            (&mut dave, b"dave".as_slice()),
-        ] {
-            join_raw(member, welcome_for(&welcomes, label)).unwrap();
-        }
+        let (mut alice, alice_storage) = client_and_storage(b"alice");
+        let (mut bob, bob_storage) = client_and_storage(b"bob");
+        let mut carol = client(b"carol");
+        let mut dave = client(b"dave");
+        let group_id = joined_group(
+            "removal race",
+            vec![bob.self_id()],
+            &mut alice,
+            &mut [&mut bob, &mut carol, &mut dave],
+        );
         let (loser, loser_storage, winner) = if committer_wins(&alice.self_id(), &bob.self_id()) {
             (&mut bob, &bob_storage, &mut alice)
         } else {
@@ -12190,17 +9810,16 @@ fn superseded_removal_reissues_only_members_left_by_the_winner() {
         );
         winner.confirm_published(pending).unwrap();
         for (engine, rival) in [(&mut *loser, &winning), (&mut *winner, &lost)] {
-            engine
-                .buffer_openmls_convergence_message_at(
+            assert_eq!(
+                apply_commit_at(
+                    engine,
                     &group_id,
                     route(rival.clone(), &group_id),
                     500,
-                )
-                .unwrap();
-            let result = engine
-                .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-                .unwrap();
-            assert_eq!(result.convergence_status, ConvergenceStatus::Settled);
+                    1_000_000
+                ),
+                ConvergenceStatus::Settled
+            );
         }
         assert_eq!(
             loser.members(&group_id).unwrap(),
@@ -12288,40 +9907,15 @@ fn superseded_removal_reissues_only_members_left_by_the_winner() {
 fn frozen_pass_metadata_mismatch_fails_closed_without_applying() {
     use cgka_traits::convergence_pass::{ConvergencePassMemberRole, ConvergencePassPhase};
     for wrong_role in [true, false] {
-        let (mut alice, _) = build_client(b"alice");
+        let mut alice = client(b"alice");
         let clock = ManualConvergenceClock::new(1_000, 10_000);
         let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
         let mut carol =
             build_client_with_storage_and_clock(b"carol", storage.clone(), clock.clone());
-        let (mut dave, _) = build_client(b"dave");
-        let (group_id, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "authentic metadata".into(),
-                description: String::new(),
-                members: vec![carol.fresh_key_package().unwrap()],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::GroupCreated { pending, welcomes } = created else {
-            panic!("creation")
-        };
-        let welcomes = seal_and_bind(&mut alice, &welcomes);
-        alice.confirm_published(pending).unwrap();
-        join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+        let mut dave = client(b"dave");
+        let group_id = joined_group("authentic metadata", vec![], &mut alice, &mut [&mut carol]);
         carol.drain_events();
-        let (commit, pending) = evolution(
-            alice
-                .send(SendIntent::Invite {
-                    group_id: group_id.clone(),
-                    key_packages: vec![dave.fresh_key_package().unwrap()],
-                    initial_admins: vec![],
-                })
-                .unwrap(),
-        );
-        alice.confirm_published(pending).unwrap();
-        let commit = route(commit, &group_id);
+        let commit = confirmed_invite(&mut alice, &group_id, &mut dave);
         carol
             .buffer_openmls_convergence_message_at(&group_id, commit.clone(), 1_000)
             .unwrap();
