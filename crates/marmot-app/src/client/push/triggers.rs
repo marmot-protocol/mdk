@@ -447,11 +447,23 @@ pub(crate) enum TriggerRetryMode {
     /// discovery is in flight; wait for discovery to finish (bounded by the
     /// freshness deadline) before running Attempt 1 and any subsequent retries.
     AwaitingServerDiscovery,
+    /// Attempt 1 acknowledged only on a non-10050 token `relay_hint`; perform
+    /// one bounded off-lane confirmation send (`SERVER_INBOX_CONFIRM_TIMEOUT`,
+    /// capped by freshness deadline and cancellation) to `remaining_inboxes`
+    /// without blocking the serialized account worker lane.
+    ConfirmServerInbox {
+        remaining_inboxes: Vec<TransportEndpoint>,
+    },
+}
+
+enum PreparedTriggerSchedule {
+    AfterTransientFailure,
+    AwaitingServerDiscovery,
+    ConfirmServerInbox(Vec<TransportEndpoint>),
 }
 
 /// One pre-signed `kind 1059` (`kind 446`) gift-wrap chunk awaiting bounded
-/// background retry after a transient Attempt-1 failure (or while an initial
-/// server `kind 10050` lookup is in flight for a hintless token).
+/// background retry or server-inbox confirmation off the worker lane.
 pub(crate) struct PreparedTriggerRetry {
     app: MarmotApp,
     adapter: MarmotRelayPlaneAccountAdapter,
@@ -461,7 +473,7 @@ pub(crate) struct PreparedTriggerRetry {
     record_relay_hints: Arc<[String]>,
     event: NostrTransportEvent,
     permanently_failed_endpoints: HashSet<TransportEndpoint>,
-    await_discovery_first: bool,
+    schedule: PreparedTriggerSchedule,
     deadline: TokioInstant,
 }
 
@@ -665,13 +677,63 @@ impl PreparedTriggerRetry {
     }
 
     pub(crate) async fn run(mut self, cancel: CancellationToken) -> TriggerRetryOutcome {
-        if self.await_discovery_first {
-            if let Some(outcome) = self.wait_for_in_flight_discovery(&cancel).await {
-                return outcome;
+        match std::mem::replace(
+            &mut self.schedule,
+            PreparedTriggerSchedule::AfterTransientFailure,
+        ) {
+            PreparedTriggerSchedule::ConfirmServerInbox(inboxes) => {
+                if cancel.is_cancelled()
+                    || self.app.account_publishing_stopped(&self.account_id_hex)
+                {
+                    return TriggerRetryOutcome::Cancelled;
+                }
+                let remaining = self.deadline.saturating_duration_since(TokioInstant::now());
+                if remaining.is_zero() {
+                    return TriggerRetryOutcome::Expired;
+                }
+                let timeout = remaining.min(super::SERVER_INBOX_CONFIRM_TIMEOUT);
+                let publish_fut = super::publish_anonymous_gift_wrap_on_adapter(
+                    &self.adapter,
+                    &inboxes,
+                    &self.event,
+                );
+                let timed = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return TriggerRetryOutcome::Cancelled,
+                    timed = tokio::time::timeout(timeout, publish_fut) => timed,
+                };
+                return match timed {
+                    Ok(Ok(_)) => TriggerRetryOutcome::Succeeded,
+                    Ok(Err(err)) => {
+                        if self.app.account_publishing_stopped(&self.account_id_hex) {
+                            return TriggerRetryOutcome::Cancelled;
+                        }
+                        push_warning(
+                            "confirm_notification_trigger_server_inbox",
+                            &err,
+                            "notification trigger hint acknowledged but server inbox follow-up failed",
+                        );
+                        TriggerRetryOutcome::PermanentFailure
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            target: "marmot_app::notifications",
+                            method = "confirm_notification_trigger_server_inbox",
+                            "notification trigger hint acknowledged but server inbox follow-up timed out",
+                        );
+                        TriggerRetryOutcome::Expired
+                    }
+                };
             }
-            if let Some(outcome) = self.attempt_once(&cancel).await {
-                return outcome;
+            PreparedTriggerSchedule::AwaitingServerDiscovery => {
+                if let Some(outcome) = self.wait_for_in_flight_discovery(&cancel).await {
+                    return outcome;
+                }
+                if let Some(outcome) = self.attempt_once(&cancel).await {
+                    return outcome;
+                }
             }
+            PreparedTriggerSchedule::AfterTransientFailure => {}
         }
         for (index, delay) in TRIGGER_RETRY_BACKOFFS.into_iter().enumerate() {
             let is_final = index + 1 == TRIGGER_RETRY_BACKOFFS.len();
@@ -849,11 +911,21 @@ impl super::AppClient {
         mode: TriggerRetryMode,
         started_at: TokioInstant,
     ) -> PreparedTriggerRetry {
-        let (permanently_failed_endpoints, await_discovery_first) = match mode {
+        let (permanently_failed_endpoints, schedule) = match mode {
             TriggerRetryMode::AfterTransientFailure {
                 permanently_failed_endpoints,
-            } => (permanently_failed_endpoints.into_iter().collect(), false),
-            TriggerRetryMode::AwaitingServerDiscovery => (HashSet::new(), true),
+            } => (
+                permanently_failed_endpoints.into_iter().collect(),
+                PreparedTriggerSchedule::AfterTransientFailure,
+            ),
+            TriggerRetryMode::AwaitingServerDiscovery => (
+                HashSet::new(),
+                PreparedTriggerSchedule::AwaitingServerDiscovery,
+            ),
+            TriggerRetryMode::ConfirmServerInbox { remaining_inboxes } => (
+                HashSet::new(),
+                PreparedTriggerSchedule::ConfirmServerInbox(remaining_inboxes),
+            ),
         };
         PreparedTriggerRetry {
             app: self.app.clone(),
@@ -864,7 +936,7 @@ impl super::AppClient {
             record_relay_hints,
             event,
             permanently_failed_endpoints,
-            await_discovery_first,
+            schedule,
             deadline: started_at + TRIGGER_RETRY_FRESHNESS_TTL,
         }
     }

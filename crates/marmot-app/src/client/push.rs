@@ -272,10 +272,40 @@ fn push_warning(method: &'static str, error: &AppError, message: &'static str) {
 /// Upper bound on the follow-up send to a push server's `kind 10050` inbox
 /// relays when only a non-10050 token `relay_hint` acknowledged the initial
 /// one-ACK quorum race.
-const SERVER_INBOX_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const SERVER_INBOX_CONFIRM_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5);
 
 fn same_trigger_endpoint(a: &TransportEndpoint, b: &TransportEndpoint) -> bool {
     a.as_str().trim_end_matches('/') == b.as_str().trim_end_matches('/')
+}
+
+/// Return the server-listed `kind 10050` inbox endpoints that still need one
+/// bounded follow-up confirmation send because only a non-10050 token
+/// `relay_hint` acknowledged `outcome` (skipping any inbox relay that already
+/// failed permanently in `outcome`).
+fn remaining_server_inbox_endpoints_to_confirm(
+    outcome: &transport_nostr_adapter::NostrPublishOutcome,
+    server_inbox_endpoints: &[TransportEndpoint],
+) -> Vec<TransportEndpoint> {
+    if server_inbox_endpoints.is_empty()
+        || outcome.accepted.iter().any(|receipt| {
+            server_inbox_endpoints
+                .iter()
+                .any(|inbox| same_trigger_endpoint(&receipt.endpoint, inbox))
+        })
+    {
+        return Vec::new();
+    }
+    server_inbox_endpoints
+        .iter()
+        .filter(|inbox| {
+            !outcome.failed.iter().any(|failure| {
+                triggers::is_permanent_trigger_endpoint_failure(failure)
+                    && same_trigger_endpoint(&failure.endpoint, inbox)
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 /// Single chokepoint for publishing an already-signed ephemeral `kind:1059`
@@ -306,26 +336,8 @@ pub(super) async fn publish_trigger_gift_wrap_on_adapter(
     event: &transport_nostr_peeler::NostrTransportEvent,
 ) -> Result<transport_nostr_adapter::NostrPublishOutcome, AppError> {
     let mut outcome = publish_anonymous_gift_wrap_on_adapter(adapter, endpoints, event).await?;
-    if server_inbox_endpoints.is_empty()
-        || outcome.accepted.iter().any(|receipt| {
-            server_inbox_endpoints
-                .iter()
-                .any(|inbox| same_trigger_endpoint(&receipt.endpoint, inbox))
-        })
-    {
-        return Ok(outcome);
-    }
-
-    let remaining_inboxes = server_inbox_endpoints
-        .iter()
-        .filter(|inbox| {
-            !outcome.failed.iter().any(|failure| {
-                triggers::is_permanent_trigger_endpoint_failure(failure)
-                    && same_trigger_endpoint(&failure.endpoint, inbox)
-            })
-        })
-        .cloned()
-        .collect::<Vec<_>>();
+    let remaining_inboxes =
+        remaining_server_inbox_endpoints_to_confirm(&outcome, server_inbox_endpoints);
     if remaining_inboxes.is_empty() {
         return Ok(outcome);
     }
@@ -2610,6 +2622,10 @@ impl AppClient {
         mut follow_up: Option<&mut TriggerFollowUp>,
     ) -> Option<AppError> {
         let mut first_error = None;
+        // On managed workers, hand any hint-only server-inbox confirmation off
+        // to `PushTriggerRuns` so a stalled/unreachable cached inbox relay
+        // never blocks sends or holds the serialized account worker lane.
+        let detach_inbox_confirm = self.push_triggers.detached && follow_up.is_some();
         // Keep each event's relay race independent; SDK batch pre-connect
         // waits for every endpoint, including unreachable relay hints.
         let mut publishes = FuturesUnordered::new();
@@ -2650,6 +2666,9 @@ impl AppClient {
                                 self.state.label.clone(),
                             ),
                         ))
+                    } else if detach_inbox_confirm {
+                        publish_anonymous_gift_wrap_on_adapter(&self.adapter, endpoints, &event)
+                            .await
                     } else {
                         publish_trigger_gift_wrap_on_adapter(
                             &self.adapter,
@@ -2666,32 +2685,59 @@ impl AppClient {
                             "failure"
                         });
                     }
-                    result.map(|_| ()).map_err(|err| (err, Some(event)))
+                    match result {
+                        Ok(outcome) => Ok((outcome, event)),
+                        Err(err) => Err((err, Some(event))),
+                    }
                 });
             }
             let Some(result) = publishes.next().await else {
                 break;
             };
-            if let Err((err, event)) = result {
-                if let (Some(follow_up), Some(event)) = (follow_up.as_deref_mut(), event)
-                    && !self.device_unlinked
-                    && !self.app.account_publishing_stopped(account_id_hex)
-                    && let TriggerPublishFailureClass::Transient {
-                        permanent_endpoints,
-                    } = classify_trigger_publish_error(&err)
-                {
-                    follow_up.push_retry(self.prepare_trigger_retry(
-                        account_id_hex,
-                        server_pubkey_hex,
-                        Arc::clone(record_relay_hints),
-                        event,
-                        TriggerRetryMode::AfterTransientFailure {
-                            permanently_failed_endpoints: permanent_endpoints,
-                        },
-                        started_at,
-                    ));
+            match result {
+                Ok((outcome, event)) => {
+                    if detach_inbox_confirm
+                        && let Some(follow_up) = follow_up.as_deref_mut()
+                        && !self.device_unlinked
+                        && !self.app.account_publishing_stopped(account_id_hex)
+                    {
+                        let remaining_inboxes = remaining_server_inbox_endpoints_to_confirm(
+                            &outcome,
+                            server_inbox_endpoints,
+                        );
+                        if !remaining_inboxes.is_empty() {
+                            follow_up.push_retry(self.prepare_trigger_retry(
+                                account_id_hex,
+                                server_pubkey_hex,
+                                Arc::clone(record_relay_hints),
+                                event,
+                                TriggerRetryMode::ConfirmServerInbox { remaining_inboxes },
+                                started_at,
+                            ));
+                        }
+                    }
                 }
-                first_error.get_or_insert(err);
+                Err((err, event)) => {
+                    if let (Some(follow_up), Some(event)) = (follow_up.as_deref_mut(), event)
+                        && !self.device_unlinked
+                        && !self.app.account_publishing_stopped(account_id_hex)
+                        && let TriggerPublishFailureClass::Transient {
+                            permanent_endpoints,
+                        } = classify_trigger_publish_error(&err)
+                    {
+                        follow_up.push_retry(self.prepare_trigger_retry(
+                            account_id_hex,
+                            server_pubkey_hex,
+                            Arc::clone(record_relay_hints),
+                            event,
+                            TriggerRetryMode::AfterTransientFailure {
+                                permanently_failed_endpoints: permanent_endpoints,
+                            },
+                            started_at,
+                        ));
+                    }
+                    first_error.get_or_insert(err);
+                }
             }
         }
         first_error

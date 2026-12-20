@@ -2172,3 +2172,118 @@ async fn push_trigger_retry_cancelled_before_welcome_shutdown_grace_period() {
 
     welcome_release.notify_one();
 }
+
+/// Regression for #4668 (off-lane server-inbox confirmation on managed worker):
+/// when a fast non-10050 token `relay_hint` acknowledges while the server's
+/// cached `kind 10050` inbox relay is held/unresponsive, the managed worker
+/// hands server-inbox confirmation off to `PushTriggerRuns` so neither the
+/// send nor subsequent serialized worker commands stall waiting on the inbox,
+/// and releasing the inbox still delivers the exact signed gift wrap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_trigger_worker_confirms_server_10050_off_lane_without_blocking_send() {
+    let group_relay = crate::tests::limited_relay::app_relay().await;
+    let group_url = group_relay.url().await.to_string();
+    let (release_inbox_tx, release_inbox_rx) = tokio::sync::watch::channel(false);
+    let (inbox_acked_tx, mut inbox_acked_rx) = tokio::sync::watch::channel(false);
+    let (fast_hint_url, fast_hint_events, fast_hint_server) =
+        spawn_gated_accept_push_relay(None, None).await;
+    let (held_inbox_url, held_inbox_events, held_inbox_server) =
+        spawn_gated_accept_push_relay(Some(release_inbox_rx), Some(inbox_acked_tx)).await;
+    let server_hex = Keys::generate().public_key().to_hex();
+
+    let (_alice_home, _bob_home, alice_app, group) =
+        two_member_runtime_push_fixture(&group_url, &server_hex, Some(fast_hint_url)).await;
+    let mut server_lists = AccountRelayListStatus::empty();
+    server_lists.inbox.created_at = 1_700_000_000;
+    server_lists.inbox.relays = vec![held_inbox_url];
+    alice_app
+        .directory()
+        .remember_directory_relay_lists(&server_hex, &server_lists)
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(alice_app);
+    runtime.reconcile_accounts().await.unwrap();
+    runtime.catch_up_accounts().await.unwrap();
+
+    // Both sends must complete promptly BEFORE `held_inbox_relay` is released,
+    // proving the 5s server-inbox confirmation runs off-lane in PushTriggerRuns.
+    let send_1_started = std::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        runtime.send_tagged_text(
+            "alice",
+            &group,
+            "send 1 while server inbox is held".to_owned(),
+            Vec::new(),
+        ),
+    )
+    .await
+    .expect("send 1 must not stall on held server inbox confirmation")
+    .unwrap();
+    assert!(
+        send_1_started.elapsed() < Duration::from_secs(3),
+        "send 1 took too long: {:?}",
+        send_1_started.elapsed()
+    );
+
+    let send_2_started = std::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        runtime.send_tagged_text(
+            "alice",
+            &group,
+            "send 2 while send 1 inbox confirmation runs off-lane".to_owned(),
+            Vec::new(),
+        ),
+    )
+    .await
+    .expect("subsequent worker command must not stall on held server inbox confirmation")
+    .unwrap();
+    assert!(
+        send_2_started.elapsed() < Duration::from_secs(3),
+        "send 2 took too long: {:?}",
+        send_2_started.elapsed()
+    );
+
+    assert!(
+        held_inbox_events.lock().await.is_empty(),
+        "server inbox must still be held when both sends complete"
+    );
+    let hint_ids = fast_hint_events
+        .lock()
+        .await
+        .iter()
+        .map(|(_, id)| id.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        hint_ids.len(),
+        2,
+        "fast hint relay should have acknowledged both sends"
+    );
+
+    // Release the held server inbox relay and confirm the off-lane task
+    // delivers the identical signed gift wrap event id.
+    release_inbox_tx.send_replace(true);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        inbox_acked_rx.wait_for(|&acked| acked),
+    )
+    .await
+    .expect("off-lane server inbox confirmation must deliver once inbox unblocks")
+    .unwrap();
+    let inbox_events = held_inbox_events.lock().await.clone();
+    assert!(
+        !inbox_events.is_empty(),
+        "released server inbox must receive at least one off-lane confirmation"
+    );
+    assert!(
+        inbox_events
+            .iter()
+            .all(|(kind, id)| *kind == 1059 && hint_ids.contains(id)),
+        "off-lane confirmation must deliver the exact signed gift wraps from the sends: {inbox_events:?}"
+    );
+
+    runtime.shutdown_and_close().await.unwrap();
+    fast_hint_server.abort();
+    held_inbox_server.abort();
+}

@@ -371,7 +371,6 @@ mod tests {
         );
     }
 
-    /// Regression for #4668: a hintless trigger whose push-server `kind 10050`
     /// Regression for #4668: when push-server `kind 10050` discovery is queued
     /// behind `MAX_IN_FLIGHT_SERVER_LOOKUPS` slow lookups in `PushTriggerRuns`
     /// past the 11s retry backoff window:
