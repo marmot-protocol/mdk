@@ -8,10 +8,33 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::support::raw_inbox::{join_raw, seal_and_bind};
 use cgka_engine::account_identity_proof::{
     AccountIdentityProofRequest, AccountIdentityProofSigner,
 };
-use cgka_engine::{Ciphersuite, DEFAULT_CIPHERSUITE, EngineBuilder};
+use cgka_engine::canonicalization::ConvergenceStatus;
+use cgka_engine::provider::new_crypto;
+use cgka_engine::{Ciphersuite, DEFAULT_CIPHERSUITE, Engine, EngineBuilder};
+use cgka_traits::app_components::{
+    AppComponentData, DEVICE_ROSTER_COMPONENT_ID, DeviceEntryV1, DeviceRosterOperationV1,
+    DeviceRosterUpdateV1, DeviceRosterV1, DeviceSlotId, GROUP_REINIT_COMPONENT_ID,
+    NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, default_group_components,
+    encode_device_roster_update_v1, encode_device_roster_v1, encode_nostr_routing_v1,
+};
+use cgka_traits::engine::{
+    CgkaEngine as _, CreateGroupRequest, KeyPackage, SendIntent, SendResult,
+};
+use cgka_traits::ingest::IngestOutcome;
+use cgka_traits::maintenance::{GroupMaintenanceState, ReInitCandidate, WallClock};
+use cgka_traits::storage::{DeviceGroupWelcomeExpectation, StorageProvider as _};
+use cgka_traits::types::{EpochId, GroupId};
+use openmls::group::MlsGroup;
+use openmls::prelude::{
+    KeyPackage as MlsKeyPackage, MlsMessageBodyIn, MlsMessageIn, ProtocolVersion,
+    hash_ref::KeyPackageRef,
+};
+use tls_codec::Deserialize as _;
+
 use cgka_traits::error::{EngineError, PeelerError};
 use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::{PeeledContent, PeeledMessage};
@@ -27,11 +50,12 @@ use storage_sqlite::SqliteAccountStorage;
 
 use crate::support;
 
-const PQ_SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+pub(super) const PQ_SUITE: Ciphersuite =
+    Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 const UNSUPPORTED_CLASSICAL_SUITE: Ciphersuite =
     Ciphersuite::MLS_256_DHKEMX448_AES256GCM_SHA512_Ed448;
 
-fn valid_identity(seed: &[u8]) -> Vec<u8> {
+pub(super) fn valid_identity(seed: &[u8]) -> Vec<u8> {
     use k256::schnorr::SigningKey;
 
     let mut counter = 0u64;
@@ -49,7 +73,7 @@ fn valid_identity(seed: &[u8]) -> Vec<u8> {
     }
 }
 
-fn sha256_id(bytes: &[u8]) -> MessageId {
+pub(super) fn sha256_id(bytes: &[u8]) -> MessageId {
     MessageId::new(Sha256::digest(bytes).to_vec())
 }
 
@@ -82,7 +106,7 @@ impl AccountIdentityProofSigner for RecordingProofSigner {
     }
 }
 
-struct MockPeeler;
+struct MockPeeler(&'static str);
 
 impl TransportPeeler for MockPeeler {
     fn peel_group_message(
@@ -111,12 +135,316 @@ impl TransportPeeler for MockPeeler {
             payload: payload.ciphertext.clone(),
             timestamp: Timestamp(0),
             causal_deps: Vec::new(),
-            source: TransportSource("multi-suite-mock".into()),
+            source: TransportSource(self.0.into()),
             envelope: TransportEnvelope::GroupMessage {
                 transport_group_id: ctx.transport_group_id().unwrap_or_default().to_vec(),
             },
         })
     }
+}
+
+#[derive(Clone)]
+struct FixedWallClock(Arc<std::sync::atomic::AtomicU64>);
+
+impl FixedWallClock {
+    fn at(ts: u64) -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicU64::new(ts)))
+    }
+
+    fn set(&self, ts: u64) {
+        self.0.store(ts, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl WallClock for FixedWallClock {
+    fn now(&self) -> Timestamp {
+        Timestamp(self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.0
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .saturating_mul(1_000)
+    }
+}
+
+fn deliver_and_settle_commit(
+    peer: &mut Engine<SqliteAccountStorage>,
+    gid: &GroupId,
+    commit_msg: TransportMessage,
+) {
+    let outcome = peer.ingest(commit_msg).unwrap();
+    assert!(
+        matches!(outcome, IngestOutcome::Buffered { .. }),
+        "expected Buffered commit on ingest, got {outcome:?}"
+    );
+    let convergence = peer
+        .converge_stored_openmls_messages_at(gid, u64::MAX)
+        .expect("buffered commit converges");
+    assert_eq!(convergence.convergence_status, ConvergenceStatus::Settled);
+}
+
+pub(super) fn parse_mls_key_package(kp: &KeyPackage) -> MlsKeyPackage {
+    let msg = MlsMessageIn::tls_deserialize_exact(kp.bytes()).unwrap();
+    let MlsMessageBodyIn::KeyPackage(kp_in) = msg.extract() else {
+        panic!("expected MLS KeyPackage");
+    };
+    kp_in
+        .validate(&new_crypto(), ProtocolVersion::Mls10)
+        .unwrap()
+}
+
+fn key_package_ref_of(kp: &KeyPackage) -> KeyPackageRef {
+    let parsed = parse_mls_key_package(kp);
+    parsed.hash_ref(&new_crypto()).unwrap()
+}
+
+pub(super) fn load_mls_group(storage: &SqliteAccountStorage, gid: &GroupId) -> MlsGroup {
+    let mls_gid = openmls::group::GroupId::from_slice(gid.as_slice());
+    MlsGroup::load(storage.mls_storage(), &mls_gid)
+        .unwrap()
+        .expect("OpenMLS group exists")
+}
+
+fn stored_private_packages(
+    storage: &SqliteAccountStorage,
+) -> Vec<cgka_traits::storage::IssuedPrivateKeyPackage> {
+    storage
+        .private_key_package_storage()
+        .unwrap()
+        .list_issued_private_key_packages()
+        .unwrap()
+}
+
+fn signed_builder(seed: &[u8]) -> EngineBuilder<SqliteAccountStorage> {
+    EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
+        .identity(valid_identity(seed))
+        .account_identity_proof_signer(support::proof_signer(seed))
+        .peeler(Box::new(MockPeeler("multi-suite-mock")))
+}
+
+pub(super) fn group_request(
+    name: impl Into<String>,
+    members: Vec<KeyPackage>,
+) -> CreateGroupRequest {
+    CreateGroupRequest {
+        name: name.into(),
+        description: String::new(),
+        members,
+        required_features: vec![],
+        app_components: vec![],
+        initial_admins: vec![],
+    }
+}
+
+pub(super) fn routed_group(
+    name: impl Into<String>,
+    members: Vec<KeyPackage>,
+    route: [u8; 32],
+    relay: &str,
+) -> CreateGroupRequest {
+    let routing = NostrRoutingV1::new(route, vec![relay.to_owned()]).unwrap();
+    CreateGroupRequest {
+        app_components: vec![AppComponentData {
+            component_id: NOSTR_ROUTING_COMPONENT_ID,
+            data: encode_nostr_routing_v1(&routing).unwrap(),
+        }],
+        ..group_request(name, members)
+    }
+}
+
+pub(super) fn reinit_components() -> std::collections::BTreeSet<u16> {
+    let mut ids = default_group_components();
+    ids.insert(NOSTR_ROUTING_COMPONENT_ID);
+    ids.insert(GROUP_REINIT_COMPONENT_ID);
+    ids
+}
+
+pub(super) fn found_and_join<'a>(
+    creator: &mut Engine<SqliteAccountStorage>,
+    request: CreateGroupRequest,
+    peers: impl IntoIterator<Item = &'a mut Engine<SqliteAccountStorage>>,
+) -> GroupId {
+    let (gid, created) = creator.create_group(request).unwrap();
+    let SendResult::FoundingGroupCreated { welcomes } = created else {
+        panic!("expected FoundingGroupCreated, got {created:?}");
+    };
+    let mut wires = seal_and_bind(creator, &welcomes).into_iter();
+    for peer in peers {
+        let wire = wires.next().expect("founding Welcome for each peer");
+        assert_eq!(join_raw(peer, wire).unwrap(), gid);
+    }
+    gid
+}
+
+pub(super) fn publish_self_update(
+    sender: &mut Engine<SqliteAccountStorage>,
+    gid: &GroupId,
+) -> TransportMessage {
+    let update = sender
+        .send(SendIntent::SelfUpdate {
+            group_id: gid.clone(),
+        })
+        .unwrap();
+    let SendResult::GroupEvolution { msg, pending, .. } = update else {
+        panic!("expected GroupEvolution on SelfUpdate, got {update:?}");
+    };
+    sender.confirm_published(pending).unwrap();
+    msg
+}
+
+fn roster_component(roster: &DeviceRosterV1) -> AppComponentData {
+    AppComponentData {
+        component_id: DEVICE_ROSTER_COMPONENT_ID,
+        data: encode_device_roster_v1(roster).unwrap(),
+    }
+}
+
+fn device_group(
+    name: &str,
+    members: Vec<KeyPackage>,
+    roster: &DeviceRosterV1,
+) -> CreateGroupRequest {
+    CreateGroupRequest {
+        app_components: vec![roster_component(roster)],
+        ..group_request(name, members)
+    }
+}
+
+fn set_device(slot: DeviceSlotId, entry: DeviceEntryV1) -> Vec<u8> {
+    encode_device_roster_update_v1(
+        &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(slot, entry)]).unwrap(),
+    )
+    .unwrap()
+}
+
+fn single_device_roster(
+    leaf_tag_key: [u8; 32],
+    slot: DeviceSlotId,
+    entry: DeviceEntryV1,
+) -> DeviceRosterV1 {
+    DeviceRosterV1 {
+        leaf_tag_key: leaf_tag_key.into(),
+        devices: [(slot, entry)].into(),
+        ..DeviceRosterV1::default()
+    }
+}
+
+fn link_sibling(
+    primary: &mut Engine<SqliteAccountStorage>,
+    sibling: &mut Engine<SqliteAccountStorage>,
+    gid: &GroupId,
+    roster: &mut DeviceRosterV1,
+    slot: DeviceSlotId,
+    tag_key: impl FnOnce(&Engine<SqliteAccountStorage>) -> Vec<u8>,
+) {
+    let key_package = sibling.fresh_key_package().unwrap();
+    let kp_ref = hex::decode(
+        cgka_engine::key_package_metadata(&key_package)
+            .unwrap()
+            .key_package_ref_hex,
+    )
+    .unwrap();
+    sibling
+        .expect_device_group_welcome(&DeviceGroupWelcomeExpectation {
+            group_id: gid.clone(),
+            sender_signature_key: primary.own_signature_key(),
+            key_package_ref: kp_ref.clone(),
+            expires_at: u64::MAX,
+        })
+        .unwrap();
+    let entry = DeviceEntryV1 {
+        label: "Sibling".into(),
+        announced_key_package: Some(kp_ref),
+        tag_signature_key: Some(tag_key(sibling)),
+        ..DeviceEntryV1::default()
+    };
+    roster.devices.insert(slot, entry.clone());
+    let SendResult::GroupEvolution {
+        welcomes, pending, ..
+    } = primary
+        .send(SendIntent::LinkDevice {
+            group_id: gid.clone(),
+            key_package,
+            roster_update: set_device(slot, entry),
+            deliver_until: Timestamp(u64::MAX),
+        })
+        .unwrap()
+    else {
+        panic!("expected GroupEvolution from LinkDevice")
+    };
+    primary.confirm_published(pending).unwrap();
+    let wire = seal_and_bind(primary, &welcomes).remove(0);
+    assert_eq!(join_raw(sibling, wire).unwrap(), *gid);
+    sibling.set_device_tag_group(Some(gid.clone())).unwrap();
+}
+
+fn external_welcome(
+    creator: &mut Engine<SqliteAccountStorage>,
+    request: CreateGroupRequest,
+    new_gid: &GroupId,
+    now_secs: u64,
+) -> TransportMessage {
+    let (_, created) = creator
+        .create_group_with_chosen_id_and_audit_context(
+            request,
+            new_gid.clone(),
+            None,
+            Timestamp(u64::MAX),
+            None,
+        )
+        .unwrap();
+    let SendResult::FoundingGroupCreated { welcomes } = created else {
+        panic!("expected FoundingGroupCreated")
+    };
+    let mut wire = seal_and_bind(creator, &welcomes).remove(0);
+    wire.timestamp = Timestamp(now_secs);
+    wire
+}
+
+fn store_reinit_candidate(
+    storage: &SqliteAccountStorage,
+    old_gid: &GroupId,
+    new_group_id: GroupId,
+    actor: cgka_traits::types::MemberId,
+    commit_id: MessageId,
+) {
+    let maintenance = storage.maintenance_storage().unwrap();
+    let mut state = maintenance
+        .group_maintenance(old_gid)
+        .unwrap()
+        .unwrap_or_else(|| GroupMaintenanceState {
+            group_id: old_gid.clone(),
+            enrolled_at: None,
+            periodic_enrolled: false,
+            last_own_leaf_rotation_at: None,
+            next_periodic_rotation_at: None,
+            leaf_refresh_due_at: None,
+            post_join_history: None,
+            reinit_request: None,
+            reinit_candidates: Vec::new(),
+            reinit_auto_upgrade: None,
+        });
+    state.reinit_candidates.push(ReInitCandidate {
+        group_id: old_gid.clone(),
+        source_epoch: EpochId(1),
+        old_ciphersuite: u16::from(DEFAULT_CIPHERSUITE),
+        commit_id: commit_id.clone(),
+        content_commit_id: commit_id,
+        commit_digest: [0u8; 32],
+        actor,
+        old_creator_leaf_index: 0,
+        local_was_committer_leaf: false,
+        proposal_tls: Vec::new(),
+        new_group_id,
+        new_version: 1,
+        new_ciphersuite: u16::from(PQ_SUITE),
+        new_extensions_tls: Vec::new(),
+        primary_creator_signature_key: vec![0x77; 1952],
+        old_leaf_keys: Vec::new(),
+        former_members: Vec::new(),
+    });
+    maintenance.put_group_maintenance(&state).unwrap();
 }
 
 #[test]
@@ -126,7 +454,7 @@ fn default_engine_stays_strictly_lazy_on_0x0001() {
     let engine = EngineBuilder::new(storage.clone())
         .identity(valid_identity(b"lazy-default-suite"))
         .account_identity_proof_signer(proof_signer)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler("multi-suite-mock")))
         .build()
         .unwrap();
 
@@ -170,10 +498,7 @@ fn default_engine_stays_strictly_lazy_on_0x0001() {
 
 #[test]
 fn builder_deduplicates_supported_ciphersuites_preserving_order() {
-    let engine = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(valid_identity(b"dedup-suites"))
-        .account_identity_proof_signer(support::proof_signer(b"dedup-suites"))
-        .peeler(Box::new(MockPeeler))
+    let engine = signed_builder(b"dedup-suites")
         .ciphersuite(DEFAULT_CIPHERSUITE)
         .supported_ciphersuites([DEFAULT_CIPHERSUITE, DEFAULT_CIPHERSUITE])
         .build()
@@ -183,10 +508,7 @@ fn builder_deduplicates_supported_ciphersuites_preserving_order() {
     assert_eq!(engine.supported_ciphersuites(), &[DEFAULT_CIPHERSUITE]);
 
     // Primary suite is inserted when omitted from `supported_ciphersuites`.
-    let primary_inserted = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(valid_identity(b"primary-inserted"))
-        .account_identity_proof_signer(support::proof_signer(b"primary-inserted"))
-        .peeler(Box::new(MockPeeler))
+    let primary_inserted = signed_builder(b"primary-inserted")
         .ciphersuite(DEFAULT_CIPHERSUITE)
         .supported_ciphersuites([])
         .build()
@@ -198,10 +520,7 @@ fn builder_deduplicates_supported_ciphersuites_preserving_order() {
 
     // Off-spec classical suites (e.g. 0x0003, 0x0004) are rejected even alongside 0x0001.
     let non_mandatory = Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519;
-    let err = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(valid_identity(b"reject-0x0003"))
-        .account_identity_proof_signer(support::proof_signer(b"reject-0x0003"))
-        .peeler(Box::new(MockPeeler))
+    let err = signed_builder(b"reject-0x0003")
         .supported_ciphersuites([DEFAULT_CIPHERSUITE, non_mandatory])
         .build();
     assert!(matches!(
@@ -210,10 +529,7 @@ fn builder_deduplicates_supported_ciphersuites_preserving_order() {
             if got == u16::from(non_mandatory)
     ));
 
-    let err = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(valid_identity(b"reject-ed448"))
-        .account_identity_proof_signer(support::proof_signer(b"reject-ed448"))
-        .peeler(Box::new(MockPeeler))
+    let err = signed_builder(b"reject-ed448")
         .supported_ciphersuites([DEFAULT_CIPHERSUITE, UNSUPPORTED_CLASSICAL_SUITE])
         .build();
     assert!(matches!(
@@ -227,23 +543,9 @@ fn builder_deduplicates_supported_ciphersuites_preserving_order() {
 fn multi_suite_hooks_list_lifecycles_retire_with_known_ref_and_read_leaf_ciphersuites() {
     use cgka_engine::device_tag::{DeviceTagClaim, device_tag_claim};
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
-    use cgka_traits::app_components::{
-        ACCOUNT_DEVICES_COMPONENT_ID, AppComponentData, DEVICE_ROSTER_COMPONENT_ID, DeviceEntryV1,
-        DeviceRosterOperationV1, DeviceRosterUpdateV1, DeviceRosterV1, DeviceSlotId,
-        default_group_components, encode_device_roster_update_v1, encode_device_roster_v1,
-    };
-    use cgka_traits::engine::{
-        CgkaEngine as _, CreateGroupRequest, KeyPackage, SendIntent, SendResult,
-    };
-    use cgka_traits::ingest::IngestOutcome;
-    use cgka_traits::maintenance::{
-        KeyPackageLifecycleState, MaintenancePhase, SystemWallClock, WallClock as _,
-    };
-    use cgka_traits::storage::{
-        DeviceGroupWelcomeExpectation, MaintenanceStorage as _, StorageProvider as _,
-    };
-
-    use crate::support::raw_inbox::{join_raw, seal_and_bind};
+    use cgka_traits::app_components::ACCOUNT_DEVICES_COMPONENT_ID;
+    use cgka_traits::maintenance::{KeyPackageLifecycleState, MaintenancePhase, SystemWallClock};
+    use cgka_traits::storage::MaintenanceStorage as _;
 
     let dir = tempfile::tempdir().unwrap();
     let db_key = storage_sqlite::SqlCipherKey::raw([0x4d; 32]);
@@ -261,7 +563,7 @@ fn multi_suite_hooks_list_lifecycles_retire_with_known_ref_and_read_leaf_ciphers
             .identity(valid_identity(b"shared-default-hooks"))
             .account_identity_proof_signer(support::proof_signer(b"shared-default-hooks"))
             .supported_app_components(supported_app_components.clone())
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(MockPeeler("multi-suite-mock")))
             .build()
             .unwrap();
         (engine, storage)
@@ -284,24 +586,27 @@ fn multi_suite_hooks_list_lifecycles_retire_with_known_ref_and_read_leaf_ciphers
     );
 
     let primary_slot: DeviceSlotId = [0x11; 32];
-    let mut primary_lifecycle = KeyPackageLifecycleState::slot_only(hex::encode(primary_slot));
-    let _ = primary
-        .stage_key_package_replacement_for_ciphersuite_id(
-            &mut primary_lifecycle,
-            SystemWallClock.now(),
-            3600,
-            Vec::new(),
-            DEFAULT_CIPHERSUITE_ID,
-        )
-        .unwrap();
-    primary_lifecycle.phase = MaintenancePhase::Complete;
-    primary
-        .promote_key_package_lifecycle_for_ciphersuite_id(
-            &[],
-            &primary_lifecycle,
-            DEFAULT_CIPHERSUITE_ID,
-        )
-        .unwrap();
+    let promote_slot = |engine: &mut Engine<SqliteAccountStorage>, slot: DeviceSlotId| {
+        let mut lifecycle = KeyPackageLifecycleState::slot_only(hex::encode(slot));
+        let _ = engine
+            .stage_key_package_replacement_for_ciphersuite_id(
+                &mut lifecycle,
+                SystemWallClock.now(),
+                3600,
+                Vec::new(),
+                DEFAULT_CIPHERSUITE_ID,
+            )
+            .unwrap();
+        lifecycle.phase = MaintenancePhase::Complete;
+        engine
+            .promote_key_package_lifecycle_for_ciphersuite_id(
+                &[],
+                &lifecycle,
+                DEFAULT_CIPHERSUITE_ID,
+            )
+            .unwrap();
+    };
+    promote_slot(&mut primary, primary_slot);
 
     // A persisted disabled PQ lifecycle (`0x0020`) stays inspectable and its
     // known-ref material can be retired even when 0x0020 is not enabled.
@@ -325,26 +630,9 @@ fn multi_suite_hooks_list_lifecycles_retire_with_known_ref_and_read_leaf_ciphers
     // carrying `tag_signature_key` and after the sibling's tagged SelfUpdate.
     let (mut sibling, sibling_storage) = open_engine("sibling");
     let sibling_slot: DeviceSlotId = [0x22; 32];
-    let mut sibling_lifecycle = KeyPackageLifecycleState::slot_only(hex::encode(sibling_slot));
-    let _ = sibling
-        .stage_key_package_replacement_for_ciphersuite_id(
-            &mut sibling_lifecycle,
-            SystemWallClock.now(),
-            3600,
-            Vec::new(),
-            DEFAULT_CIPHERSUITE_ID,
-        )
-        .unwrap();
-    sibling_lifecycle.phase = MaintenancePhase::Complete;
-    sibling
-        .promote_key_package_lifecycle_for_ciphersuite_id(
-            &[],
-            &sibling_lifecycle,
-            DEFAULT_CIPHERSUITE_ID,
-        )
-        .unwrap();
-    let mut devices = std::collections::BTreeMap::new();
-    devices.insert(
+    promote_slot(&mut sibling, sibling_slot);
+    let mut roster = single_device_roster(
+        [0x51; 32],
         primary_slot,
         DeviceEntryV1 {
             label: "Primary".into(),
@@ -352,76 +640,22 @@ fn multi_suite_hooks_list_lifecycles_retire_with_known_ref_and_read_leaf_ciphers
             ..DeviceEntryV1::default()
         },
     );
-    let mut roster = DeviceRosterV1 {
-        leaf_tag_key: [0x51; 32].into(),
-        devices,
-        ..DeviceRosterV1::default()
-    };
     let (gid, _) = primary
         .create_group_with_ciphersuite(
-            CreateGroupRequest {
-                name: "Device Group".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![AppComponentData {
-                    component_id: DEVICE_ROSTER_COMPONENT_ID,
-                    data: encode_device_roster_v1(&roster).unwrap(),
-                }],
-                initial_admins: vec![],
-            },
+            device_group("Device Group", vec![], &roster),
             DEFAULT_CIPHERSUITE,
         )
         .unwrap();
     primary.set_device_tag_group(Some(gid.clone())).unwrap();
 
-    let sibling_kp = sibling.fresh_key_package().unwrap();
-    let sibling_kp_ref = hex::decode(
-        cgka_engine::key_package_metadata(&sibling_kp)
-            .unwrap()
-            .key_package_ref_hex,
-    )
-    .unwrap();
-    sibling
-        .expect_device_group_welcome(&DeviceGroupWelcomeExpectation {
-            group_id: gid.clone(),
-            sender_signature_key: primary.own_signature_key(),
-            key_package_ref: sibling_kp_ref.clone(),
-            expires_at: u64::MAX,
-        })
-        .unwrap();
-    let sibling_entry = DeviceEntryV1 {
-        label: "Sibling".into(),
-        announced_key_package: Some(sibling_kp_ref),
-        tag_signature_key: Some(sibling.own_signature_key()),
-        ..DeviceEntryV1::default()
-    };
-    roster.devices.insert(sibling_slot, sibling_entry.clone());
-    let update = encode_device_roster_update_v1(
-        &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
-            sibling_slot,
-            sibling_entry,
-        )])
-        .unwrap(),
-    )
-    .unwrap();
-    let SendResult::GroupEvolution {
-        welcomes, pending, ..
-    } = primary
-        .send(SendIntent::LinkDevice {
-            group_id: gid.clone(),
-            key_package: sibling_kp,
-            roster_update: update,
-            deliver_until: Timestamp(u64::MAX),
-        })
-        .unwrap()
-    else {
-        panic!("expected GroupEvolution");
-    };
-    primary.confirm_published(pending).unwrap();
-    let welcomes = seal_and_bind(&mut primary, &welcomes);
-    join_raw(&mut sibling, welcomes[0].clone()).unwrap();
-    sibling.set_device_tag_group(Some(gid.clone())).unwrap();
+    link_sibling(
+        &mut primary,
+        &mut sibling,
+        &gid,
+        &mut roster,
+        sibling_slot,
+        |sibling| sibling.own_signature_key(),
+    );
 
     assert_eq!(
         primary
@@ -431,25 +665,12 @@ fn multi_suite_hooks_list_lifecycles_retire_with_known_ref_and_read_leaf_ciphers
         "unclaimed leaf matching tag_signature_key must still report advertised ciphersuites"
     );
 
-    let SendResult::GroupEvolution { msg, pending, .. } = sibling
-        .send(SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("expected SelfUpdate");
-    };
-    sibling.confirm_published(pending).unwrap();
+    let msg = publish_self_update(&mut sibling, &gid);
     assert_eq!(
         device_tag_claim(
-            openmls::group::MlsGroup::load(
-                sibling_storage.mls_storage(),
-                &openmls::group::GroupId::from_slice(gid.as_slice()),
-            )
-            .unwrap()
-            .unwrap()
-            .own_leaf_node()
-            .unwrap(),
+            load_mls_group(&sibling_storage, &gid)
+                .own_leaf_node()
+                .unwrap(),
             &roster,
         ),
         DeviceTagClaim::Device(sibling_slot)
@@ -473,8 +694,6 @@ mod pq {
     use super::*;
     use std::path::Path;
 
-    use cgka_engine::Engine;
-    use cgka_engine::canonicalization::ConvergenceStatus;
     use cgka_engine::device_tag::{
         DeviceTagClaim, device_tag_claim, device_tag_claim_for_ciphersuite,
     };
@@ -482,44 +701,29 @@ mod pq {
         validate_received_private_key_package,
         validate_received_private_key_package_for_ciphersuite,
     };
-    use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
+    use cgka_engine::provider::EngineOpenMlsProvider;
     use cgka_traits::app_components::{
-        ACCOUNT_DEVICES_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID, AppComponentData,
-        DEVICE_ROSTER_COMPONENT_ID, DEVICE_TAG_COMPONENT_ID, DeviceEntryV1,
-        DeviceRosterOperationV1, DeviceRosterUpdateV1, DeviceRosterV1, DeviceSlotId,
-        NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, REINIT_MAX_OFFER_LIFETIME_SECS,
-        REINIT_MIN_OFFER_REMAINING_LIFETIME_SECS, decode_components_list, default_group_components,
-        encode_device_roster_update_v1, encode_device_roster_v1, encode_nostr_routing_v1,
+        ACCOUNT_DEVICES_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID, DEVICE_TAG_COMPONENT_ID,
+        REINIT_MAX_OFFER_LIFETIME_SECS, REINIT_MIN_OFFER_REMAINING_LIFETIME_SECS,
+        decode_components_list,
     };
     use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
-    use cgka_traits::engine::{
-        CgkaEngine as _, CreateGroupRequest, GroupEvent, GroupHydrationQuarantineReason,
-        KeyPackage, SendIntent, SendResult, SiblingKeyPackage,
-    };
+    use cgka_traits::engine::{GroupEvent, GroupHydrationQuarantineReason, SiblingKeyPackage};
+
     use cgka_traits::ingest::{InboundResourceLimit, IngestOutcome, InputRejectionCategory};
     use cgka_traits::maintenance::{
-        GroupMaintenanceState, KeyPackageLifecycleState, MaintenancePhase, ReInitCandidate,
-        SystemWallClock, WallClock,
+        KeyPackageLifecycleState, MaintenancePhase, SystemWallClock, WallClock,
     };
-    use cgka_traits::storage::{
-        DeviceGroupWelcomeExpectation, PrivateKeyPackageKind, RosterTagKey, StorageProvider as _,
-        WelcomeStorage as _,
-    };
+    use cgka_traits::storage::{PrivateKeyPackageKind, RosterTagKey, WelcomeStorage as _};
     use cgka_traits::types::{EpochId, GroupId};
-    use openmls::group::MlsGroup;
-    use openmls::prelude::{
-        KeyPackage as MlsKeyPackage, KeyPackageBundle, MlsMessageBodyIn, MlsMessageIn,
-        ProtocolVersion, RatchetTreeIn, VerifiableCiphersuite, hash_ref::KeyPackageRef,
-    };
+    use openmls::prelude::{KeyPackageBundle, RatchetTreeIn, VerifiableCiphersuite};
     use openmls_basic_credential::SignatureKeyPair;
     use openmls_traits::OpenMlsProvider as _;
     use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
     use storage_sqlite::SqlCipherKey;
-    use tls_codec::{Deserialize as _, Serialize as _};
+    use tls_codec::Serialize as _;
 
-    use crate::support::raw_inbox::{
-        ingest_raw, join_raw, raw_seal, raw_unseal, raw_welcome_message, seal_and_bind,
-    };
+    use crate::support::raw_inbox::{ingest_raw, raw_seal, raw_unseal, raw_welcome_message};
 
     fn db_key() -> SqlCipherKey {
         SqlCipherKey::raw([0x5a; 32])
@@ -545,7 +749,7 @@ mod pq {
             .identity(valid_identity(seed))
             .account_identity_proof_signer(proof_signer)
             .supported_app_components(supported_app_components)
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(MockPeeler("multi-suite-mock")))
             .supported_ciphersuites(suites.iter().copied())
             .build()
             .unwrap();
@@ -589,7 +793,7 @@ mod pq {
                     .into_iter()
                     .chain(extra_app_components.iter().copied()),
             )
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(MockPeeler("multi-suite-mock")))
             .supported_ciphersuites(suites.iter().copied())
             .build()
             .unwrap()
@@ -607,23 +811,46 @@ mod pq {
         open_multi_suite_on_path_with_components(path, seed, suites, &[])
     }
 
-    fn deliver_and_settle_commit(
-        peer: &mut Engine<SqliteAccountStorage>,
-        gid: &GroupId,
-        commit_msg: TransportMessage,
-    ) {
-        let outcome = peer.ingest(commit_msg).unwrap();
-        assert!(
-            matches!(outcome, IngestOutcome::Buffered { .. }),
-            "expected Buffered commit on ingest, got {outcome:?}"
-        );
-        let convergence = peer
-            .converge_stored_openmls_messages_at(gid, u64::MAX)
-            .expect("buffered commit converges");
-        assert_eq!(convergence.convergence_status, ConvergenceStatus::Settled);
+    fn found_with_suite(
+        creator: &mut Engine<SqliteAccountStorage>,
+        request: CreateGroupRequest,
+        suite: Ciphersuite,
+    ) -> (GroupId, Vec<TransportMessage>) {
+        match creator
+            .create_group_with_ciphersuite(request, suite)
+            .unwrap()
+        {
+            (gid, SendResult::FoundingGroupCreated { welcomes }) => {
+                (gid, seal_and_bind(creator, &welcomes))
+            }
+            other => panic!("expected FoundingGroupCreated, got {other:?}"),
+        }
     }
 
-    fn chat_payload(sender_id: &cgka_traits::MemberId, body: &str, ts: u64) -> Vec<u8> {
+    fn promote_slot(
+        engine: &mut Engine<SqliteAccountStorage>,
+        slot: DeviceSlotId,
+        now: Timestamp,
+        suite: Ciphersuite,
+    ) -> KeyPackage {
+        let mut lifecycle = KeyPackageLifecycleState::slot_only(hex::encode(slot));
+        let kp = engine
+            .stage_key_package_replacement_for_ciphersuite(
+                &mut lifecycle,
+                now,
+                3600,
+                Vec::new(),
+                suite,
+            )
+            .unwrap();
+        lifecycle.phase = MaintenancePhase::Complete;
+        engine
+            .promote_key_package_lifecycle_for_ciphersuite(&[], &lifecycle, suite)
+            .unwrap();
+        kp
+    }
+
+    fn chat_payload(sender_id: &cgka_traits::types::MemberId, body: &str, ts: u64) -> Vec<u8> {
         MarmotAppEvent::new(
             hex::encode(sender_id.as_slice()),
             ts,
@@ -649,28 +876,6 @@ mod pq {
                 _ => None,
             })
             .collect()
-    }
-
-    fn parse_mls_key_package(kp: &KeyPackage) -> MlsKeyPackage {
-        let msg = MlsMessageIn::tls_deserialize_exact(kp.bytes()).unwrap();
-        let MlsMessageBodyIn::KeyPackage(kp_in) = msg.extract() else {
-            panic!("expected MLS KeyPackage");
-        };
-        kp_in
-            .validate(&new_crypto(), ProtocolVersion::Mls10)
-            .unwrap()
-    }
-
-    fn key_package_ref_of(kp: &KeyPackage) -> KeyPackageRef {
-        let parsed = parse_mls_key_package(kp);
-        parsed.hash_ref(&new_crypto()).unwrap()
-    }
-
-    fn load_mls_group(storage: &SqliteAccountStorage, gid: &GroupId) -> MlsGroup {
-        let mls_gid = openmls::group::GroupId::from_slice(gid.as_slice());
-        MlsGroup::load(storage.mls_storage(), &mls_gid)
-            .unwrap()
-            .expect("OpenMLS group exists")
     }
 
     fn exchange_message_and_self_update(
@@ -703,16 +908,7 @@ mod pq {
             let _ = received_texts(peer, gid);
         }
 
-        let (update_msg, pending) = match sender
-            .send(SendIntent::SelfUpdate {
-                group_id: gid.clone(),
-            })
-            .unwrap()
-        {
-            SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
-            other => panic!("expected GroupEvolution on SelfUpdate, got {other:?}"),
-        };
-        sender.confirm_published(pending).unwrap();
+        let update_msg = publish_self_update(sender, gid);
         deliver_and_settle_commit(receiver, gid, update_msg.clone());
         for peer in other_peers.iter_mut() {
             deliver_and_settle_commit(peer, gid, update_msg.clone());
@@ -861,37 +1057,8 @@ mod pq {
         );
 
         // Stage and promote per-suite KeyPackage lifecycles simultaneously in SQLite.
-        let mut bob_lifecycle_c = KeyPackageLifecycleState::slot_only("01".repeat(32));
-        let bob_kp_c = bob
-            .stage_key_package_replacement_for_ciphersuite(
-                &mut bob_lifecycle_c,
-                now,
-                3600,
-                Vec::new(),
-                DEFAULT_CIPHERSUITE,
-            )
-            .unwrap();
-        bob_lifecycle_c.phase = MaintenancePhase::Complete;
-        bob.promote_key_package_lifecycle_for_ciphersuite(
-            &[],
-            &bob_lifecycle_c,
-            DEFAULT_CIPHERSUITE,
-        )
-        .unwrap();
-
-        let mut bob_lifecycle_pq = KeyPackageLifecycleState::slot_only("01".repeat(32));
-        let bob_kp_pq = bob
-            .stage_key_package_replacement_for_ciphersuite(
-                &mut bob_lifecycle_pq,
-                now,
-                3600,
-                Vec::new(),
-                PQ_SUITE,
-            )
-            .unwrap();
-        bob_lifecycle_pq.phase = MaintenancePhase::Complete;
-        bob.promote_key_package_lifecycle_for_ciphersuite(&[], &bob_lifecycle_pq, PQ_SUITE)
-            .unwrap();
+        let bob_kp_c = promote_slot(&mut bob, [0x01; 32], now, DEFAULT_CIPHERSUITE);
+        let bob_kp_pq = promote_slot(&mut bob, [0x01; 32], now, PQ_SUITE);
 
         let bob_maint = bob_storage.maintenance_storage().unwrap();
         assert!(
@@ -962,44 +1129,16 @@ mod pq {
         );
 
         // Create both 0x0001 and PQ groups from the SAME Alice engine, adding Bob inline.
-        let (classical_gid, classical_welcomes) = match alice
-            .create_group_with_ciphersuite(
-                CreateGroupRequest {
-                    name: "Classical Group".into(),
-                    description: String::new(),
-                    members: vec![bob_kp_c.clone()],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                },
-                DEFAULT_CIPHERSUITE,
-            )
-            .unwrap()
-        {
-            (gid, SendResult::FoundingGroupCreated { welcomes }) => {
-                (gid, seal_and_bind(&mut alice, &welcomes))
-            }
-            other => panic!("expected FoundingGroupCreated, got {other:?}"),
-        };
-        let (pq_gid, pq_welcomes) = match alice
-            .create_group_with_ciphersuite(
-                CreateGroupRequest {
-                    name: "PQ Group".into(),
-                    description: String::new(),
-                    members: vec![bob_kp_pq.clone()],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                },
-                PQ_SUITE,
-            )
-            .unwrap()
-        {
-            (gid, SendResult::FoundingGroupCreated { welcomes }) => {
-                (gid, seal_and_bind(&mut alice, &welcomes))
-            }
-            other => panic!("expected FoundingGroupCreated, got {other:?}"),
-        };
+        let (classical_gid, classical_welcomes) = found_with_suite(
+            &mut alice,
+            group_request("Classical Group", vec![bob_kp_c.clone()]),
+            DEFAULT_CIPHERSUITE,
+        );
+        let (pq_gid, pq_welcomes) = found_with_suite(
+            &mut alice,
+            group_request("PQ Group", vec![bob_kp_pq.clone()]),
+            PQ_SUITE,
+        );
 
         assert_eq!(
             alice.group_ciphersuite(&classical_gid).unwrap(),
@@ -1054,14 +1193,7 @@ mod pq {
         );
         let create_pq_req = alice
             .create_key_package_requirements_for_ciphersuite(
-                &CreateGroupRequest {
-                    name: "req".into(),
-                    description: String::new(),
-                    members: vec![],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                },
+                &group_request("req", vec![]),
                 PQ_SUITE,
             )
             .unwrap();
@@ -1120,25 +1252,11 @@ mod pq {
         // Supplied-ratchet-tree PQ join: Carol creates a PQ group adding Alice inline,
         // then stages a tree-less Add for Bob; Bob joins via `join_welcome_with_ratchet_tree`.
         let alice_pq_kp_2 = alice.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
-        let (pq_treeless_gid, tl_alice_welcomes) = match carol
-            .create_group_with_ciphersuite(
-                CreateGroupRequest {
-                    name: "PQ Treeless".into(),
-                    description: String::new(),
-                    members: vec![alice_pq_kp_2],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                },
-                PQ_SUITE,
-            )
-            .unwrap()
-        {
-            (gid, SendResult::FoundingGroupCreated { welcomes }) => {
-                (gid, seal_and_bind(&mut carol, &welcomes))
-            }
-            other => panic!("expected FoundingGroupCreated, got {other:?}"),
-        };
+        let (pq_treeless_gid, tl_alice_welcomes) = found_with_suite(
+            &mut carol,
+            group_request("PQ Treeless", vec![alice_pq_kp_2]),
+            PQ_SUITE,
+        );
         assert_eq!(
             join_raw(&mut alice, tl_alice_welcomes[0].clone()).unwrap(),
             pq_treeless_gid
@@ -1261,25 +1379,11 @@ mod pq {
         let bob_pq_kp_ref = key_package_ref_of(&bob_pq_kp);
         drop(bob_pq);
 
-        let (pq_gid, pq_welcomes) = match alice
-            .create_group_with_ciphersuite(
-                CreateGroupRequest {
-                    name: "PQ Only".into(),
-                    description: String::new(),
-                    members: vec![bob_pq_kp],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                },
-                PQ_SUITE,
-            )
-            .unwrap()
-        {
-            (gid, SendResult::FoundingGroupCreated { welcomes }) => {
-                (gid, seal_and_bind(&mut alice, &welcomes))
-            }
-            other => panic!("expected FoundingGroupCreated, got {other:?}"),
-        };
+        let (pq_gid, pq_welcomes) = found_with_suite(
+            &mut alice,
+            group_request("PQ Only", vec![bob_pq_kp]),
+            PQ_SUITE,
+        );
         let welcome_delivery_1 = pq_welcomes[0].clone();
         let content_dedup_marker = sha256_id(&welcome_delivery_1.payload);
 
@@ -1295,28 +1399,14 @@ mod pq {
         assert!(matches!(
             bob_classical_only
                 .create_group_with_ciphersuite(
-                    CreateGroupRequest {
-                        name: "Disallowed PQ".into(),
-                        description: String::new(),
-                        members: vec![],
-                        required_features: vec![],
-                        app_components: vec![],
-                        initial_admins: vec![],
-                    },
+                    group_request("Disallowed PQ", vec![]),
                     PQ_SUITE,
                 ),
             Err(EngineError::UnsupportedCiphersuite { got, .. }) if got == u16::from(PQ_SUITE)
         ));
         assert!(matches!(
             bob_classical_only.create_key_package_requirements_for_ciphersuite(
-                &CreateGroupRequest {
-                    name: "Disallowed Req".into(),
-                    description: String::new(),
-                    members: vec![],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                },
+                &group_request("Disallowed Req", vec![]),
                 PQ_SUITE,
             ),
             Err(EngineError::UnsupportedCiphersuite { got, .. }) if got == u16::from(PQ_SUITE)
@@ -1396,14 +1486,7 @@ mod pq {
         let dave_kp_pq = dave.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
         let (alice_classical_gid, _) = alice
             .create_group_with_ciphersuite(
-                CreateGroupRequest {
-                    name: "Classical Match Check".into(),
-                    description: String::new(),
-                    members: vec![],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                },
+                group_request("Classical Match Check", vec![]),
                 DEFAULT_CIPHERSUITE,
             )
             .unwrap();
@@ -1415,14 +1498,7 @@ mod pq {
         assert!(matches!(
             alice
                 .create_group_with_ciphersuite(
-                    CreateGroupRequest {
-                        name: "Mismatched PQ Create".into(),
-                        description: String::new(),
-                        members: vec![dave_kp_c.clone()],
-                        required_features: vec![],
-                        app_components: vec![],
-                        initial_admins: vec![],
-                    },
+                    group_request("Mismatched PQ Create", vec![dave_kp_c.clone()]),
                     PQ_SUITE,
                 ),
             Err(EngineError::UnsupportedCiphersuite { got, required })
@@ -1431,14 +1507,7 @@ mod pq {
         assert!(matches!(
             alice
                 .create_group_with_ciphersuite(
-                    CreateGroupRequest {
-                        name: "Mismatched Classical Create".into(),
-                        description: String::new(),
-                        members: vec![dave_kp_pq.clone()],
-                        required_features: vec![],
-                        app_components: vec![],
-                        initial_admins: vec![],
-                    },
+                    group_request("Mismatched Classical Create", vec![dave_kp_pq.clone()]),
                     DEFAULT_CIPHERSUITE,
                 ),
             Err(EngineError::UnsupportedCiphersuite { got, required })
@@ -1507,24 +1576,10 @@ mod pq {
         );
 
         let slot: DeviceSlotId = [0x11; 32];
-        let mut lifecycle_c = KeyPackageLifecycleState::slot_only(hex::encode(slot));
-        let kp_c = alice
-            .stage_key_package_replacement_for_ciphersuite(
-                &mut lifecycle_c,
-                SystemWallClock.now(),
-                3600,
-                Vec::new(),
-                DEFAULT_CIPHERSUITE,
-            )
-            .unwrap();
-        lifecycle_c.phase = MaintenancePhase::Complete;
-        alice
-            .promote_key_package_lifecycle_for_ciphersuite(&[], &lifecycle_c, DEFAULT_CIPHERSUITE)
-            .unwrap();
-        drop(kp_c);
+        promote_slot(&mut alice, slot, SystemWallClock.now(), DEFAULT_CIPHERSUITE);
 
-        let mut devices = std::collections::BTreeMap::new();
-        devices.insert(
+        let roster = single_device_roster(
+            [0x77; 32],
             slot,
             DeviceEntryV1 {
                 label: "Alice Primary".into(),
@@ -1536,24 +1591,9 @@ mod pq {
                 ..DeviceEntryV1::default()
             },
         );
-        let roster = DeviceRosterV1 {
-            leaf_tag_key: [0x77; 32].into(),
-            devices,
-            ..DeviceRosterV1::default()
-        };
         let (device_gid, _) = alice
             .create_group_with_ciphersuite(
-                CreateGroupRequest {
-                    name: "Device Group".into(),
-                    description: String::new(),
-                    members: vec![],
-                    required_features: vec![],
-                    app_components: vec![AppComponentData {
-                        component_id: DEVICE_ROSTER_COMPONENT_ID,
-                        data: encode_device_roster_v1(&roster).unwrap(),
-                    }],
-                    initial_admins: vec![],
-                },
+                device_group("Device Group", vec![], &roster),
                 DEFAULT_CIPHERSUITE,
             )
             .unwrap();
@@ -1586,17 +1626,7 @@ mod pq {
 
         // Creating and self-updating a PQ chat group tags the PQ leaf cleanly.
         let (pq_chat_gid, _) = alice
-            .create_group_with_ciphersuite(
-                CreateGroupRequest {
-                    name: "PQ Tagged Chat".into(),
-                    description: String::new(),
-                    members: vec![],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                },
-                PQ_SUITE,
-            )
+            .create_group_with_ciphersuite(group_request("PQ Tagged Chat", vec![]), PQ_SUITE)
             .unwrap();
         assert_eq!(
             alice
@@ -1609,15 +1639,7 @@ mod pq {
                 .unwrap(),
             Some(DeviceTagClaim::Device(slot))
         );
-        let SendResult::GroupEvolution { pending, .. } = alice
-            .send(SendIntent::SelfUpdate {
-                group_id: pq_chat_gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution");
-        };
-        alice.confirm_published(pending).unwrap();
+        publish_self_update(&mut alice, &pq_chat_gid);
         assert_eq!(
             alice
                 .member_device_tag_claim(
@@ -1632,22 +1654,9 @@ mod pq {
 
         // A PQ device group whose roster entry carries `tag_signature_key: None`
         // stays cleanly untagged rather than failing signing or claiming a slot.
-        let mut lifecycle_pq = KeyPackageLifecycleState::slot_only(hex::encode(slot));
-        let _ = alice
-            .stage_key_package_replacement_for_ciphersuite(
-                &mut lifecycle_pq,
-                SystemWallClock.now(),
-                3600,
-                Vec::new(),
-                PQ_SUITE,
-            )
-            .unwrap();
-        lifecycle_pq.phase = MaintenancePhase::Complete;
-        alice
-            .promote_key_package_lifecycle_for_ciphersuite(&[], &lifecycle_pq, PQ_SUITE)
-            .unwrap();
-        let mut pq_devices = std::collections::BTreeMap::new();
-        pq_devices.insert(
+        promote_slot(&mut alice, slot, SystemWallClock.now(), PQ_SUITE);
+        let pq_roster = single_device_roster(
+            [0x88; 32],
             slot,
             DeviceEntryV1 {
                 label: "Alice PQ Device".into(),
@@ -1655,24 +1664,9 @@ mod pq {
                 ..DeviceEntryV1::default()
             },
         );
-        let pq_roster = DeviceRosterV1 {
-            leaf_tag_key: [0x88; 32].into(),
-            devices: pq_devices,
-            ..DeviceRosterV1::default()
-        };
         let (pq_device_gid, _) = alice
             .create_group_with_ciphersuite(
-                CreateGroupRequest {
-                    name: "PQ Device Group".into(),
-                    description: String::new(),
-                    members: vec![],
-                    required_features: vec![],
-                    app_components: vec![AppComponentData {
-                        component_id: DEVICE_ROSTER_COMPONENT_ID,
-                        data: encode_device_roster_v1(&pq_roster).unwrap(),
-                    }],
-                    initial_admins: vec![],
-                },
+                device_group("PQ Device Group", vec![], &pq_roster),
                 PQ_SUITE,
             )
             .unwrap();
@@ -1686,10 +1680,7 @@ mod pq {
 
     #[test]
     fn pq_builder_deduplicates_supported_ciphersuites_preserving_order() {
-        let engine = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-            .identity(valid_identity(b"pq-dedup-suites"))
-            .account_identity_proof_signer(support::proof_signer(b"pq-dedup-suites"))
-            .peeler(Box::new(MockPeeler))
+        let engine = signed_builder(b"pq-dedup-suites")
             .ciphersuite(DEFAULT_CIPHERSUITE)
             .supported_ciphersuites([PQ_SUITE, DEFAULT_CIPHERSUITE, PQ_SUITE])
             .build()
@@ -1700,15 +1691,11 @@ mod pq {
             &[PQ_SUITE, DEFAULT_CIPHERSUITE]
         );
 
-        let primary_inserted =
-            EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-                .identity(valid_identity(b"pq-primary-inserted"))
-                .account_identity_proof_signer(support::proof_signer(b"pq-primary-inserted"))
-                .peeler(Box::new(MockPeeler))
-                .ciphersuite(DEFAULT_CIPHERSUITE)
-                .supported_ciphersuites([PQ_SUITE])
-                .build()
-                .unwrap();
+        let primary_inserted = signed_builder(b"pq-primary-inserted")
+            .ciphersuite(DEFAULT_CIPHERSUITE)
+            .supported_ciphersuites([PQ_SUITE])
+            .build()
+            .unwrap();
         assert_eq!(
             primary_inserted.supported_ciphersuites(),
             &[DEFAULT_CIPHERSUITE, PQ_SUITE]
@@ -1717,10 +1704,7 @@ mod pq {
         // Even with post-quantum 0x0020 compiled in, off-spec non-0x0001 classical
         // suites like 0x0003 remain rejected.
         let off_spec_classical = Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519;
-        let err = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-            .identity(valid_identity(b"pq-reject-0x0003"))
-            .account_identity_proof_signer(support::proof_signer(b"pq-reject-0x0003"))
-            .peeler(Box::new(MockPeeler))
+        let err = signed_builder(b"pq-reject-0x0003")
             .supported_ciphersuites([DEFAULT_CIPHERSUITE, off_spec_classical, PQ_SUITE])
             .build();
         assert!(matches!(
@@ -1949,93 +1933,30 @@ mod pq {
         let bob_kp_c = bob
             .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE)
             .unwrap();
-        let (classical_gid, classical_welcomes) = match alice
-            .create_group_with_ciphersuite(
-                CreateGroupRequest {
-                    name: "Classical Recovery Signature Check".into(),
-                    description: String::new(),
-                    members: vec![bob_kp_c],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                },
-                DEFAULT_CIPHERSUITE,
-            )
-            .unwrap()
-        {
-            (gid, SendResult::FoundingGroupCreated { welcomes }) => {
-                (gid, seal_and_bind(&mut alice, &welcomes))
-            }
-            other => panic!("expected FoundingGroupCreated, got {other:?}"),
-        };
+        let (classical_gid, classical_welcomes) = found_with_suite(
+            &mut alice,
+            group_request("Classical Recovery Signature Check", vec![bob_kp_c]),
+            DEFAULT_CIPHERSUITE,
+        );
         join_raw(&mut bob, classical_welcomes[0].clone()).unwrap();
 
         let bob_kp_pq = bob.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
-        let (pq_gid, pq_welcomes) = match alice
-            .create_group_with_ciphersuite(
-                CreateGroupRequest {
-                    name: "PQ Recovery Group".into(),
-                    description: String::new(),
-                    members: vec![bob_kp_pq],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                },
-                PQ_SUITE,
-            )
-            .unwrap()
-        {
-            (gid, SendResult::FoundingGroupCreated { welcomes }) => {
-                (gid, seal_and_bind(&mut alice, &welcomes))
-            }
-            other => panic!("expected FoundingGroupCreated, got {other:?}"),
-        };
+        let (pq_gid, pq_welcomes) = found_with_suite(
+            &mut alice,
+            group_request("PQ Recovery Group", vec![bob_kp_pq]),
+            PQ_SUITE,
+        );
         join_raw(&mut bob, pq_welcomes[0].clone()).unwrap();
 
         // Advance both to EpochId(1) so epoch 1 has an anchor before creating an epoch-1 fork.
-        let SendResult::GroupEvolution {
-            msg: setup_commit,
-            pending: setup_pending,
-            ..
-        } = alice
-            .send(SendIntent::SelfUpdate {
-                group_id: pq_gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected SelfUpdate");
-        };
-        alice.confirm_published(setup_pending).unwrap();
+        let setup_commit = publish_self_update(&mut alice, &pq_gid);
         deliver_and_settle_commit(&mut bob, &pq_gid, setup_commit);
         assert_eq!(bob.epoch(&pq_gid).unwrap(), EpochId(2));
 
         // Both sides fork at EpochId(2): Alice commits `competing_commit`; Bob commits locally.
-        let SendResult::GroupEvolution {
-            msg: competing_commit,
-            pending: alice_fork_pending,
-            ..
-        } = alice
-            .send(SendIntent::SelfUpdate {
-                group_id: pq_gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected Alice SelfUpdate");
-        };
-        alice.confirm_published(alice_fork_pending).unwrap();
+        let competing_commit = publish_self_update(&mut alice, &pq_gid);
 
-        let SendResult::GroupEvolution {
-            pending: bob_fork_pending,
-            ..
-        } = bob
-            .send(SendIntent::SelfUpdate {
-                group_id: pq_gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected Bob SelfUpdate");
-        };
-        bob.confirm_published(bob_fork_pending).unwrap();
+        publish_self_update(&mut bob, &pq_gid);
 
         // Drop Bob's retained epoch-2 anchor, reopen, and feed Alice's competing epoch-2 commit
         // through convergence so Bob enters `Unrecoverable` natively.
@@ -2220,23 +2141,11 @@ mod pq {
         );
         let bob_kp = bob.fresh_key_package().unwrap();
 
-        let (gid, welcomes) = match alice
-            .create_group(CreateGroupRequest {
-                name: "Upgradeable Classical".into(),
-                description: String::new(),
-                members: vec![bob_kp],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap()
-        {
-            (gid, SendResult::FoundingGroupCreated { welcomes }) => {
-                (gid, seal_and_bind(&mut alice, &welcomes))
-            }
-            other => panic!("expected FoundingGroupCreated, got {other:?}"),
-        };
-        assert_eq!(join_raw(&mut bob, welcomes[0].clone()).unwrap(), gid);
+        let gid = found_and_join(
+            &mut alice,
+            group_request("Upgradeable Classical", vec![bob_kp]),
+            [&mut bob],
+        );
         assert!(!alice.own_leaf_ciphersuites_stale(&gid).unwrap());
         assert!(
             alice
@@ -2295,19 +2204,7 @@ mod pq {
 
         // SelfUpdate refreshes Alice's active leaf ciphersuites, preserving extensions,
         // and classical-only Bob ingests + communicates seamlessly.
-        let SendResult::GroupEvolution {
-            msg: refresh_commit,
-            pending,
-            ..
-        } = alice
-            .send(SendIntent::SelfUpdate {
-                group_id: gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution from SelfUpdate");
-        };
-        alice.confirm_published(pending).unwrap();
+        let refresh_commit = publish_self_update(&mut alice, &gid);
         assert!(!alice.own_leaf_ciphersuites_stale(&gid).unwrap());
         assert!(
             alice
@@ -2346,19 +2243,7 @@ mod pq {
                 .own_leaf_advertises_ciphersuite(&gid, PQ_SUITE)
                 .unwrap()
         );
-        let SendResult::GroupEvolution {
-            msg: downgrade_commit,
-            pending,
-            ..
-        } = alice
-            .send(SendIntent::SelfUpdate {
-                group_id: gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution from SelfUpdate");
-        };
-        alice.confirm_published(pending).unwrap();
+        let downgrade_commit = publish_self_update(&mut alice, &gid);
         assert!(!alice.own_leaf_ciphersuites_stale(&gid).unwrap());
         assert!(
             !alice
@@ -2398,23 +2283,10 @@ mod pq {
         let primary_slot: DeviceSlotId = [0x11; 32];
         let sibling_slot: DeviceSlotId = [0x22; 32];
         for (engine, slot) in [(&mut primary, primary_slot), (&mut sibling, sibling_slot)] {
-            let mut lifecycle = KeyPackageLifecycleState::slot_only(hex::encode(slot));
-            let _ = engine
-                .stage_key_package_replacement_for_ciphersuite(
-                    &mut lifecycle,
-                    SystemWallClock.now(),
-                    3600,
-                    Vec::new(),
-                    DEFAULT_CIPHERSUITE,
-                )
-                .unwrap();
-            lifecycle.phase = MaintenancePhase::Complete;
-            engine
-                .promote_key_package_lifecycle_for_ciphersuite(&[], &lifecycle, DEFAULT_CIPHERSUITE)
-                .unwrap();
+            promote_slot(engine, slot, SystemWallClock.now(), DEFAULT_CIPHERSUITE);
         }
-        let mut devices = std::collections::BTreeMap::new();
-        devices.insert(
+        let mut roster = single_device_roster(
+            [0x79; 32],
             primary_slot,
             DeviceEntryV1 {
                 label: "Primary".into(),
@@ -2426,25 +2298,10 @@ mod pq {
                 ..DeviceEntryV1::default()
             },
         );
-        let mut roster = DeviceRosterV1 {
-            leaf_tag_key: [0x79; 32].into(),
-            devices,
-            ..DeviceRosterV1::default()
-        };
 
         let (device_gid, _) = primary
             .create_group_with_ciphersuite(
-                CreateGroupRequest {
-                    name: "Device Group".into(),
-                    description: String::new(),
-                    members: vec![],
-                    required_features: vec![],
-                    app_components: vec![AppComponentData {
-                        component_id: DEVICE_ROSTER_COMPONENT_ID,
-                        data: encode_device_roster_v1(&roster).unwrap(),
-                    }],
-                    initial_admins: vec![],
-                },
+                device_group("Device Group", vec![], &roster),
                 DEFAULT_CIPHERSUITE,
             )
             .unwrap();
@@ -2452,81 +2309,22 @@ mod pq {
             .set_device_tag_group(Some(device_gid.clone()))
             .unwrap();
 
-        let sibling_kp = sibling.fresh_key_package().unwrap();
-        let sibling_kp_ref = hex::decode(
-            cgka_engine::key_package_metadata(&sibling_kp)
-                .unwrap()
-                .key_package_ref_hex,
-        )
-        .unwrap();
-        sibling
-            .expect_device_group_welcome(&DeviceGroupWelcomeExpectation {
-                group_id: device_gid.clone(),
-                sender_signature_key: primary.own_signature_key(),
-                key_package_ref: sibling_kp_ref.clone(),
-                expires_at: u64::MAX,
-            })
-            .unwrap();
-        let sibling_entry = DeviceEntryV1 {
-            label: "Sibling".into(),
-            announced_key_package: Some(sibling_kp_ref),
-            tag_signature_key: Some(
+        link_sibling(
+            &mut primary,
+            &mut sibling,
+            &device_gid,
+            &mut roster,
+            sibling_slot,
+            |sibling| {
                 sibling
                     .own_signature_key_for_ciphersuite(DEFAULT_CIPHERSUITE)
-                    .unwrap(),
-            ),
-            ..DeviceEntryV1::default()
-        };
-        roster.devices.insert(sibling_slot, sibling_entry.clone());
-        let roster_update = encode_device_roster_update_v1(
-            &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
-                sibling_slot,
-                sibling_entry,
-            )])
-            .unwrap(),
-        )
-        .unwrap();
-
-        let SendResult::GroupEvolution {
-            msg: _,
-            welcomes,
-            pending,
-        } = primary
-            .send(SendIntent::LinkDevice {
-                group_id: device_gid.clone(),
-                key_package: sibling_kp,
-                roster_update,
-                deliver_until: Timestamp(u64::MAX),
-            })
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution from LinkDevice");
-        };
-        primary.confirm_published(pending).unwrap();
-        let welcomes = seal_and_bind(&mut primary, &welcomes);
-        assert_eq!(
-            join_raw(&mut sibling, welcomes[0].clone()).unwrap(),
-            device_gid
+                    .unwrap()
+            },
         );
-        sibling
-            .set_device_tag_group(Some(device_gid.clone()))
-            .unwrap();
 
         // Sibling self-updates while classical-only so its device-group leaf carries
         // a valid device tag for `sibling_slot` advertising only `0x0001`.
-        let SendResult::GroupEvolution {
-            msg: classical_tag_update,
-            pending,
-            ..
-        } = sibling
-            .send(SendIntent::SelfUpdate {
-                group_id: device_gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution from sibling classical SelfUpdate");
-        };
-        sibling.confirm_published(pending).unwrap();
+        let classical_tag_update = publish_self_update(&mut sibling, &device_gid);
         deliver_and_settle_commit(&mut primary, &device_gid, classical_tag_update);
         assert!(
             primary
@@ -2556,19 +2354,7 @@ mod pq {
             .set_device_tag_group(Some(device_gid.clone()))
             .unwrap();
         assert!(sibling.own_leaf_ciphersuites_stale(&device_gid).unwrap());
-        let SendResult::GroupEvolution {
-            msg: sibling_refresh,
-            pending,
-            ..
-        } = sibling
-            .send(SendIntent::SelfUpdate {
-                group_id: device_gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution from sibling SelfUpdate");
-        };
-        sibling.confirm_published(pending).unwrap();
+        let sibling_refresh = publish_self_update(&mut sibling, &device_gid);
         assert!(!sibling.own_leaf_ciphersuites_stale(&device_gid).unwrap());
         assert_eq!(
             device_tag_claim(
@@ -2599,14 +2385,7 @@ mod pq {
 
         let pq_chat_reqs = primary
             .create_key_package_requirements_for_ciphersuite(
-                &CreateGroupRequest {
-                    name: "PQ Chat".into(),
-                    description: String::new(),
-                    members: vec![],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                },
+                &group_request("PQ Chat", vec![]),
                 PQ_SUITE,
             )
             .unwrap();
@@ -2636,14 +2415,7 @@ mod pq {
         );
         let (gid, _) = alice
             .create_group_with_ciphersuite(
-                CreateGroupRequest {
-                    name: "Own Leaf Stale".into(),
-                    description: String::new(),
-                    members: vec![],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                },
+                group_request("Own Leaf Stale", vec![]),
                 DEFAULT_CIPHERSUITE,
             )
             .unwrap();
@@ -2677,15 +2449,7 @@ mod pq {
                 .own_leaf_advertises_ciphersuite_id(&gid, pq_id)
                 .unwrap()
         );
-        let SendResult::GroupEvolution { pending, .. } = alice
-            .send(SendIntent::SelfUpdate {
-                group_id: gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected SelfUpdate");
-        };
-        alice.confirm_published(pending).unwrap();
+        publish_self_update(&mut alice, &gid);
         assert!(!alice.own_leaf_ciphersuites_stale(&gid).unwrap());
         assert!(
             alice
@@ -2694,41 +2458,28 @@ mod pq {
         );
 
         // Stage & promote independent lifecycles for `0x0001` and `0x0020`.
-        let mut primary = KeyPackageLifecycleState::slot_only("11".repeat(32));
-        let kp_primary = alice
-            .stage_key_package_replacement_for_ciphersuite_id(
-                &mut primary,
-                SystemWallClock.now(),
-                3600,
-                Vec::new(),
-                DEFAULT_CIPHERSUITE_ID,
-            )
-            .unwrap();
-        let pending_primary = primary.pending_replacement.take().unwrap();
-        primary.current_key_package = Some(pending_primary.key_package);
-        primary.current_key_package_ref = Some(pending_primary.key_package_ref);
-        primary.phase = MaintenancePhase::Complete;
-        alice
-            .promote_key_package_lifecycle_for_ciphersuite_id(&[], &primary, DEFAULT_CIPHERSUITE_ID)
-            .unwrap();
-
-        let mut secondary = KeyPackageLifecycleState::slot_only("22".repeat(32));
-        let kp_pq = alice
-            .stage_key_package_replacement_for_ciphersuite_id(
-                &mut secondary,
-                SystemWallClock.now(),
-                3600,
-                Vec::new(),
-                pq_id,
-            )
-            .unwrap();
-        let pending_pq = secondary.pending_replacement.take().unwrap();
-        secondary.current_key_package = Some(pending_pq.key_package);
-        secondary.current_key_package_ref = Some(pending_pq.key_package_ref);
-        secondary.phase = MaintenancePhase::Complete;
-        alice
-            .promote_key_package_lifecycle_for_ciphersuite_id(&[], &secondary, pq_id)
-            .unwrap();
+        let mut promote = |slot: DeviceSlotId, suite_id| {
+            let mut state = KeyPackageLifecycleState::slot_only(hex::encode(slot));
+            let kp = alice
+                .stage_key_package_replacement_for_ciphersuite_id(
+                    &mut state,
+                    SystemWallClock.now(),
+                    3600,
+                    Vec::new(),
+                    suite_id,
+                )
+                .unwrap();
+            let pending = state.pending_replacement.take().unwrap();
+            state.current_key_package = Some(pending.key_package);
+            state.current_key_package_ref = Some(pending.key_package_ref);
+            state.phase = MaintenancePhase::Complete;
+            alice
+                .promote_key_package_lifecycle_for_ciphersuite_id(&[], &state, suite_id)
+                .unwrap();
+            (kp, state)
+        };
+        let (kp_primary, _) = promote([0x11; 32], DEFAULT_CIPHERSUITE_ID);
+        let (kp_pq, secondary) = promote([0x22; 32], pq_id);
 
         assert!(
             alice
@@ -2785,6 +2536,29 @@ mod pq {
         );
     }
 
+    fn phone_routing(route_byte: u8) -> AppComponentData {
+        AppComponentData {
+            component_id: NOSTR_ROUTING_COMPONENT_ID,
+            data: encode_nostr_routing_v1(&NostrRoutingV1 {
+                nostr_group_id: [route_byte; 32],
+                relays: vec!["wss://relay.example".into()],
+            })
+            .unwrap(),
+        }
+    }
+
+    fn pq_device_group_request(
+        kp: KeyPackage,
+        roster: &DeviceRosterV1,
+        required_features: Vec<cgka_traits::capabilities::Feature>,
+    ) -> CreateGroupRequest {
+        CreateGroupRequest {
+            required_features,
+            app_components: vec![phone_routing(0x77), roster_component(roster)],
+            ..group_request("", vec![kp])
+        }
+    }
+
     #[test]
     fn pq_device_group_tags_classical_and_pq_chat_groups_and_private_kps() {
         let dir = tempfile::tempdir().unwrap();
@@ -2807,20 +2581,7 @@ mod pq {
         let phone_slot: DeviceSlotId = [0x11; 32];
         let laptop_slot: DeviceSlotId = [0x22; 32];
         for (engine, slot) in [(&mut phone, phone_slot), (&mut laptop, laptop_slot)] {
-            let mut lifecycle = KeyPackageLifecycleState::slot_only(hex::encode(slot));
-            let _ = engine
-                .stage_key_package_replacement_for_ciphersuite(
-                    &mut lifecycle,
-                    SystemWallClock.now(),
-                    3600,
-                    Vec::new(),
-                    DEFAULT_CIPHERSUITE,
-                )
-                .unwrap();
-            lifecycle.phase = MaintenancePhase::Complete;
-            engine
-                .promote_key_package_lifecycle_for_ciphersuite(&[], &lifecycle, DEFAULT_CIPHERSUITE)
-                .unwrap();
+            promote_slot(engine, slot, SystemWallClock.now(), DEFAULT_CIPHERSUITE);
         }
 
         let phone_pq_sig_key = phone.own_signature_key_for_ciphersuite(PQ_SUITE).unwrap();
@@ -2831,8 +2592,8 @@ mod pq {
         let laptop_dg_kp = laptop.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
         let laptop_dg_kp_ref = key_package_ref_of(&laptop_dg_kp).as_slice().to_vec();
 
-        let mut devices = std::collections::BTreeMap::new();
-        devices.insert(
+        let mut roster = single_device_roster(
+            [0x91; 32],
             phone_slot,
             DeviceEntryV1 {
                 label: "Phone PQ".into(),
@@ -2841,11 +2602,6 @@ mod pq {
                 ..DeviceEntryV1::default()
             },
         );
-        let mut roster = DeviceRosterV1 {
-            leaf_tag_key: [0x91; 32].into(),
-            devices,
-            ..DeviceRosterV1::default()
-        };
         let laptop_entry = DeviceEntryV1 {
             label: "Laptop PQ".into(),
             linked_at: 1,
@@ -2854,39 +2610,12 @@ mod pq {
             tag_signature_key: Some(laptop_pq_sig_key.clone()),
             ..DeviceEntryV1::default()
         };
-        let add_laptop_update = encode_device_roster_update_v1(
-            &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
-                laptop_slot,
-                laptop_entry.clone(),
-            )])
-            .unwrap(),
-        )
-        .unwrap();
+        let add_laptop_update = set_device(laptop_slot, laptop_entry.clone());
 
         let chosen_dg_id = GroupId::new(vec![0xd9; 16]);
         let (device_gid, create_result) = phone
             .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-                CreateGroupRequest {
-                    name: String::new(),
-                    description: String::new(),
-                    members: vec![laptop_dg_kp],
-                    required_features: vec![],
-                    app_components: vec![
-                        AppComponentData {
-                            component_id: NOSTR_ROUTING_COMPONENT_ID,
-                            data: encode_nostr_routing_v1(&NostrRoutingV1 {
-                                nostr_group_id: [0x77; 32],
-                                relays: vec!["wss://relay.example".into()],
-                            })
-                            .unwrap(),
-                        },
-                        AppComponentData {
-                            component_id: DEVICE_ROSTER_COMPONENT_ID,
-                            data: encode_device_roster_v1(&roster).unwrap(),
-                        },
-                    ],
-                    initial_admins: vec![],
-                },
+                pq_device_group_request(laptop_dg_kp, &roster, vec![]),
                 chosen_dg_id.clone(),
                 PQ_SUITE,
                 Some(add_laptop_update),
@@ -2929,19 +2658,7 @@ mod pq {
 
         // Laptop's first SelfUpdate in the PQ device group tags its ML-DSA-44
         // leaf and completes its link.
-        let SendResult::GroupEvolution {
-            msg: laptop_dg_update,
-            pending,
-            ..
-        } = laptop
-            .send(SendIntent::SelfUpdate {
-                group_id: device_gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution from laptop SelfUpdate");
-        };
-        laptop.confirm_published(pending).unwrap();
+        let laptop_dg_update = publish_self_update(&mut laptop, &device_gid);
         deliver_and_settle_commit(&mut phone, &device_gid, laptop_dg_update);
 
         let both_made = phone.made_device_links(&device_gid, &roster).unwrap();
@@ -2989,14 +2706,6 @@ mod pq {
         ];
         let now = SystemWallClock.now().0;
         let phone_account = phone.self_id();
-        let phone_routing = |route_byte: u8| AppComponentData {
-            component_id: NOSTR_ROUTING_COMPONENT_ID,
-            data: encode_nostr_routing_v1(&NostrRoutingV1 {
-                nostr_group_id: [route_byte; 32],
-                relays: vec!["wss://relay.example".into()],
-            })
-            .unwrap(),
-        };
 
         // Under the PQ (0x0020) device group, both a classical (0x0001) chat
         // and a PQ (0x0020) chat carry verifiable ML-DSA-44-signed device tags.
@@ -3046,12 +2755,8 @@ mod pq {
             let (chat_gid, _) = phone
                 .create_group_with_ciphersuite(
                     CreateGroupRequest {
-                        name: format!("Chat {chat_idx}"),
-                        description: String::new(),
-                        members: vec![],
-                        required_features: vec![],
                         app_components: vec![phone_routing(0x50 + chat_idx as u8)],
-                        initial_admins: vec![],
+                        ..group_request(format!("Chat {chat_idx}"), vec![])
                     },
                     chat_suite,
                 )
@@ -3099,19 +2804,7 @@ mod pq {
             );
 
             // Advance epoch via laptop SelfUpdate so historical anchor rewind is exercised.
-            let SendResult::GroupEvolution {
-                msg: chat_update,
-                pending,
-                ..
-            } = laptop
-                .send(SendIntent::SelfUpdate {
-                    group_id: chat_gid.clone(),
-                })
-                .unwrap()
-            else {
-                panic!("expected GroupEvolution from laptop chat SelfUpdate");
-            };
-            laptop.confirm_published(pending).unwrap();
+            let chat_update = publish_self_update(&mut laptop, &chat_gid);
             deliver_and_settle_commit(&mut phone, &chat_gid, chat_update);
 
             let chat_epoch_after = phone.epoch(&chat_gid).unwrap();
@@ -3169,14 +2862,7 @@ mod pq {
         for target_suite in [DEFAULT_CIPHERSUITE, PQ_SUITE] {
             let reqs = phone
                 .create_key_package_requirements_for_ciphersuite(
-                    &CreateGroupRequest {
-                        name: "Cross-suite".into(),
-                        description: String::new(),
-                        members: vec![],
-                        required_features: vec![],
-                        app_components: vec![],
-                        initial_admins: vec![],
-                    },
+                    &group_request("Cross-suite", vec![]),
                     target_suite,
                 )
                 .unwrap();
@@ -3237,68 +2923,40 @@ mod pq {
                      laptop_key_package: &KeyPackage,
                      required_features: Vec<Feature>| {
             let laptop_slot: DeviceSlotId = [0x22; 32];
-            let roster = DeviceRosterV1 {
-                leaf_tag_key: [0x91; 32].into(),
-                devices: [(
-                    [0x11; 32],
-                    DeviceEntryV1 {
-                        label: "Phone".into(),
-                        linked_at: 1,
-                        tag_signature_key: Some(
-                            phone.own_signature_key_for_ciphersuite(PQ_SUITE).unwrap(),
-                        ),
-                        ..DeviceEntryV1::default()
-                    },
-                )]
-                .into(),
-                ..DeviceRosterV1::default()
-            };
-            let add_laptop = encode_device_roster_update_v1(
-                &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
-                    laptop_slot,
-                    DeviceEntryV1 {
-                        label: "Laptop".into(),
-                        linked_at: 1,
-                        linked_by: Some([0x11; 32]),
-                        announced_key_package: Some(
-                            key_package_ref_of(laptop_key_package).as_slice().to_vec(),
-                        ),
-                        tag_signature_key: Some(
-                            parse_mls_key_package(laptop_key_package)
-                                .leaf_node()
-                                .signature_key()
-                                .as_slice()
-                                .to_vec(),
-                        ),
-                        ..DeviceEntryV1::default()
-                    },
-                )])
-                .unwrap(),
-            )
-            .unwrap();
+            let roster = single_device_roster(
+                [0x91; 32],
+                [0x11; 32],
+                DeviceEntryV1 {
+                    label: "Phone".into(),
+                    linked_at: 1,
+                    tag_signature_key: Some(
+                        phone.own_signature_key_for_ciphersuite(PQ_SUITE).unwrap(),
+                    ),
+                    ..DeviceEntryV1::default()
+                },
+            );
+            let add_laptop = set_device(
+                laptop_slot,
+                DeviceEntryV1 {
+                    label: "Laptop".into(),
+                    linked_at: 1,
+                    linked_by: Some([0x11; 32]),
+                    announced_key_package: Some(
+                        key_package_ref_of(laptop_key_package).as_slice().to_vec(),
+                    ),
+                    tag_signature_key: Some(
+                        parse_mls_key_package(laptop_key_package)
+                            .leaf_node()
+                            .signature_key()
+                            .as_slice()
+                            .to_vec(),
+                    ),
+                    ..DeviceEntryV1::default()
+                },
+            );
             let (gid, created) = phone
                 .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-                    CreateGroupRequest {
-                        name: String::new(),
-                        description: String::new(),
-                        members: vec![laptop_key_package.clone()],
-                        required_features,
-                        app_components: vec![
-                            AppComponentData {
-                                component_id: NOSTR_ROUTING_COMPONENT_ID,
-                                data: encode_nostr_routing_v1(&NostrRoutingV1 {
-                                    nostr_group_id: [0x77; 32],
-                                    relays: vec!["wss://relay.example".into()],
-                                })
-                                .unwrap(),
-                            },
-                            AppComponentData {
-                                component_id: DEVICE_ROSTER_COMPONENT_ID,
-                                data: encode_device_roster_v1(&roster).unwrap(),
-                            },
-                        ],
-                        initial_admins: vec![],
-                    },
+                    pq_device_group_request(laptop_key_package.clone(), &roster, required_features),
                     GroupId::new(vec![0xd9; 16]),
                     PQ_SUITE,
                     Some(add_laptop),
@@ -3473,79 +3131,112 @@ mod pq {
         );
     }
 
-    #[derive(Clone)]
-    struct FixedWallClock(Arc<std::sync::atomic::AtomicU64>);
-
-    impl FixedWallClock {
-        fn at(ts: u64) -> Self {
-            Self(Arc::new(std::sync::atomic::AtomicU64::new(ts)))
-        }
-
-        fn set(&self, ts: u64) {
-            self.0.store(ts, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    impl WallClock for FixedWallClock {
-        fn now(&self) -> Timestamp {
-            Timestamp(self.0.load(std::sync::atomic::Ordering::SeqCst))
-        }
-
-        fn now_ms(&self) -> u64 {
-            self.0
-                .load(std::sync::atomic::Ordering::SeqCst)
-                .saturating_mul(1_000)
-        }
-    }
-
     fn open_reinit_client(
         path: Option<&Path>,
         seed: &[u8],
-        suites: &[Ciphersuite],
-        extra_app_components: &[u16],
-        clock: FixedWallClock,
+        clock: &FixedWallClock,
     ) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
-        open_reinit_client_with_block_checker(path, seed, suites, extra_app_components, clock, None)
+        open_reinit_client_with_components(path, seed, clock, &[])
     }
 
-    fn open_reinit_client_with_block_checker(
+    fn open_reinit_client_with_components(
         path: Option<&Path>,
         seed: &[u8],
-        suites: &[Ciphersuite],
-        extra_app_components: &[u16],
-        clock: FixedWallClock,
-        block_checker: Option<Arc<dyn cgka_traits::peeler::WelcomeAuthorBlockChecker>>,
+        clock: &FixedWallClock,
+        extra: &[u16],
     ) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
+        let (builder, storage) = reinit_builder(path, seed, clock, extra);
+        (
+            builder
+                .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
+                .build()
+                .unwrap(),
+            storage,
+        )
+    }
+
+    fn reinit_builder(
+        path: Option<&Path>,
+        seed: &[u8],
+        clock: &FixedWallClock,
+        extra: &[u16],
+    ) -> (EngineBuilder<SqliteAccountStorage>, SqliteAccountStorage) {
         let storage = match path {
             Some(db_path) => SqliteAccountStorage::open_encrypted(db_path, &db_key()).unwrap(),
             None => SqliteAccountStorage::in_memory_for_test().unwrap(),
         };
+        let mut components = reinit_components();
+        components.extend(extra.iter().copied());
         let (proof_signer, _) = RecordingProofSigner::new(seed);
-        let mut components: std::collections::BTreeSet<u16> = default_group_components();
-        components.insert(cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID);
-        components.insert(cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID);
-        components.extend(extra_app_components.iter().copied());
-        let mut builder = EngineBuilder::new(storage.clone())
+        let builder = EngineBuilder::new(storage.clone())
             .identity(valid_identity(seed))
             .account_identity_proof_signer(proof_signer)
             .protocol_profile(cgka_traits::group::ProtocolProfile::Current)
-            .supported_app_components(components.into_iter().collect::<Vec<_>>())
+            .supported_app_components(components)
             .maintenance_sources(
-                Arc::new(clock),
+                Arc::new(clock.clone()),
                 Arc::new(cgka_traits::maintenance::OsEntropy),
             )
-            .peeler(Box::new(MockPeeler))
-            .supported_ciphersuites(suites.iter().copied());
-        if let Some(checker) = block_checker {
-            builder = builder.welcome_author_block_checker(checker);
-        }
-        (builder.build().unwrap(), storage)
+            .peeler(Box::new(MockPeeler("multi-suite-mock")));
+        (builder, storage)
+    }
+
+    fn prepare_phase1(
+        creator: &mut Engine<SqliteAccountStorage>,
+        gid: &GroupId,
+        target: Option<GroupId>,
+    ) -> (TransportMessage, cgka_traits::engine_state::PendingStateRef) {
+        let prepared = creator
+            .prepare_reinit_commit(gid, PQ_SUITE, target)
+            .unwrap();
+        let SendResult::GroupEvolution { msg, pending, .. } = prepared else {
+            panic!("expected GroupEvolution from prepare_reinit_commit, got {prepared:?}");
+        };
+        (msg, pending)
+    }
+
+    fn settle_phase1(
+        creator: &mut Engine<SqliteAccountStorage>,
+        gid: &GroupId,
+        target: Option<GroupId>,
+    ) -> TransportMessage {
+        let (msg, pending) = prepare_phase1(creator, gid, target);
+        creator.confirm_published(pending).unwrap();
+        let pass = creator
+            .converge_stored_openmls_messages_at(gid, u64::MAX)
+            .unwrap();
+        assert_eq!(pass.convergence_status, ConvergenceStatus::Settled);
+        msg
+    }
+
+    fn wrap_key_count(storage: &SqliteAccountStorage, delivery_kind: u8) -> usize {
+        use cgka_traits::storage::KeyPackageBundleStorage as _;
+        storage
+            .list_welcome_wrap_keys()
+            .unwrap()
+            .into_iter()
+            .filter(|w| w.delivery_kind == delivery_kind)
+            .count()
+    }
+
+    fn send_kind_462(
+        requester: &mut Engine<SqliteAccountStorage>,
+        gid: &GroupId,
+        request_id: Option<String>,
+    ) -> TransportMessage {
+        let SendResult::ApplicationMessage { msg, .. } = requester
+            .send_reinit_key_package_request(gid, PQ_SUITE, request_id)
+            .unwrap()
+        else {
+            panic!("expected ApplicationMessage for kind 462");
+        };
+        msg
     }
 
     fn extract_latest_reinit_request(
         engine: &mut Engine<SqliteAccountStorage>,
         gid: &GroupId,
-    ) -> (cgka_traits::MemberId, u32, MarmotAppEvent) {
+    ) -> (cgka_traits::types::MemberId, u32, MarmotAppEvent) {
         engine
             .drain_events()
             .into_iter()
@@ -3623,46 +3314,33 @@ mod pq {
             .metadata
             .as_ref()
             .expect("reinit OutboundWelcome carries metadata");
-        let peeled = if let Some(pq_wrap) = meta.pq_wrap.as_ref() {
-            sealed.timestamp = created_at;
-            cgka_traits::ingest::PeeledMessage {
-                id: sealed.id.clone(),
-                group_id: None,
-                sender: None,
-                content: cgka_traits::ingest::PeeledContent::Welcome {
-                    created_at: None,
-                    bytes: sealed.payload.clone(),
-                    key_package_event_id: None,
-                    key_package_ref: None,
-                    ratchet_tree_reference: None,
-                    pq_welcome: Some(cgka_traits::ingest::PqWelcomeProvenance {
-                        delivery_kind: pq_wrap.delivery_kind,
-                        key_package_ref: pq_wrap.key_package_ref.clone(),
-                    }),
-                },
-                origin: sealed.clone(),
-            }
-        } else {
-            sealed.timestamp = created_at;
-            let kp_ref = meta
-                .key_package_ref
-                .clone()
-                .expect("legacy reinit OutboundWelcome carries i-tag key_package_ref");
-            cgka_traits::ingest::PeeledMessage {
-                id: sealed.id.clone(),
-                group_id: None,
-                sender: Some(creator.self_id()),
-                content: cgka_traits::ingest::PeeledContent::Welcome {
-                    created_at: Some(created_at),
-                    bytes: sealed.payload.clone(),
-                    key_package_event_id: None,
-                    key_package_ref: Some(kp_ref),
-                    ratchet_tree_reference: None,
-                    pq_welcome: None,
-                },
-                origin: sealed.clone(),
-            }
+        sealed.timestamp = created_at;
+        let mut peeled = raw_unseal(&sealed);
+        let PeeledContent::Welcome {
+            created_at: timestamp,
+            key_package_ref,
+            pq_welcome,
+            ..
+        } = &mut peeled.content
+        else {
+            unreachable!()
         };
+        if let Some(pq_wrap) = &meta.pq_wrap {
+            *timestamp = None;
+            *pq_welcome = Some(cgka_traits::ingest::PqWelcomeProvenance {
+                delivery_kind: pq_wrap.delivery_kind,
+                key_package_ref: pq_wrap.key_package_ref.clone(),
+            });
+        } else {
+            peeled.sender = Some(creator.self_id());
+            *timestamp = Some(created_at);
+            *key_package_ref = Some(
+                meta.key_package_ref
+                    .clone()
+                    .expect("legacy reinit OutboundWelcome carries i-tag key_package_ref"),
+            );
+        }
+
         (sealed, peeled)
     }
 
@@ -3686,12 +3364,7 @@ mod pq {
         request_id: Option<String>,
         peers: &mut [&mut Engine<SqliteAccountStorage>],
     ) {
-        let SendResult::ApplicationMessage { msg: req_msg, .. } = requester
-            .send_reinit_key_package_request(gid, PQ_SUITE, request_id)
-            .unwrap()
-        else {
-            panic!("expected ApplicationMessage for kind 462");
-        };
+        let req_msg = send_kind_462(requester, gid, request_id);
         let mut offer_msgs = Vec::with_capacity(peers.len());
         for peer in peers.iter_mut() {
             assert!(matches!(
@@ -3722,43 +3395,16 @@ mod pq {
 
         let now_secs = SystemWallClock.now().0;
         let clock = FixedWallClock::at(now_secs);
-        let (mut alice, _) = open_reinit_client(
-            None,
-            b"reinit-reuse-alice",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut bob, _) = open_reinit_client(
-            None,
-            b"reinit-reuse-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut alice, _) = open_reinit_client(None, b"reinit-reuse-alice", &clock);
+        let (mut bob, _) = open_reinit_client(None, b"reinit-reuse-bob", &clock);
         let bob_kp = bob.fresh_key_package().unwrap();
-        let (gid, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "Reuse Group".into(),
-                description: String::new(),
-                members: vec![bob_kp],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes } = created else {
-            panic!("expected FoundingGroupCreated");
-        };
-        let wires = seal_and_bind(&mut alice, &welcomes);
-        join_raw(&mut bob, wires.into_iter().next().unwrap()).unwrap();
+        let gid = found_and_join(
+            &mut alice,
+            group_request("Reuse Group", vec![bob_kp]),
+            [&mut bob],
+        );
 
-        let SendResult::ApplicationMessage { msg: req1_msg, .. } = alice
-            .send_reinit_key_package_request(&gid, PQ_SUITE, Some("1".repeat(64)))
-            .unwrap()
-        else {
-            panic!("expected ApplicationMessage");
-        };
+        let req1_msg = send_kind_462(&mut alice, &gid, Some("1".repeat(64)));
         bob.ingest(req1_msg).unwrap();
         let (sender, sender_leaf, ev1) = extract_latest_reinit_request(&mut bob, &gid);
         let plan1 = bob
@@ -3824,11 +3470,7 @@ mod pq {
 
     fn run_3_member_reinit_0x0001_to_0x0020(inline_ratchet_tree: bool) {
         use cgka_traits::StorageProvider as _;
-        use cgka_traits::app_components::{
-            AppComponentData, GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID,
-            NostrRoutingV1, decode_group_reinit_origin_v1, decode_nostr_routing_v1,
-            encode_nostr_routing_v1,
-        };
+        use cgka_traits::app_components::{decode_group_reinit_origin_v1, decode_nostr_routing_v1};
         use cgka_traits::engine::GroupStateChange;
 
         let now_secs = SystemWallClock.now().0;
@@ -3840,27 +3482,9 @@ mod pq {
 
         use cgka_traits::storage::GroupStorage as _;
 
-        let (mut alice, alice_storage) = open_reinit_client(
-            Some(&alice_db),
-            b"e2e-alice",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut bob, bob_storage) = open_reinit_client(
-            Some(&bob_db),
-            b"e2e-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut carol, carol_storage) = open_reinit_client(
-            Some(&carol_db),
-            b"e2e-carol",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut alice, alice_storage) = open_reinit_client(Some(&alice_db), b"e2e-alice", &clock);
+        let (mut bob, bob_storage) = open_reinit_client(Some(&bob_db), b"e2e-bob", &clock);
+        let (mut carol, carol_storage) = open_reinit_client(Some(&carol_db), b"e2e-carol", &clock);
 
         let bob_kp = bob.fresh_key_package().unwrap();
         let carol_kp = carol.fresh_key_package().unwrap();
@@ -3871,25 +3495,18 @@ mod pq {
         )
         .unwrap();
 
-        let (old_gid, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "Classical PQ Upgrade".into(),
+        let old_gid = found_and_join(
+            &mut alice,
+            CreateGroupRequest {
                 description: "3 members".into(),
-                members: vec![bob_kp, carol_kp],
-                required_features: vec![],
                 app_components: vec![AppComponentData {
                     component_id: NOSTR_ROUTING_COMPONENT_ID,
                     data: routing_data,
                 }],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes } = created else {
-            panic!("expected FoundingGroupCreated");
-        };
-        let wires = seal_and_bind(&mut alice, &welcomes);
-        assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), old_gid);
-        assert_eq!(join_raw(&mut carol, wires[1].clone()).unwrap(), old_gid);
+                ..group_request("Classical PQ Upgrade", vec![bob_kp, carol_kp])
+            },
+            [&mut bob, &mut carol],
+        );
 
         let r0 = alice.reinit_readiness(&old_gid, PQ_SUITE).unwrap();
         assert!(r0.all_capabilities_ready);
@@ -3903,16 +3520,7 @@ mod pq {
 
         // Phase 1: Alice prepares, confirms, and settles `ReInit` Commit.
         alice.drain_events();
-        let SendResult::GroupEvolution {
-            msg: phase1_commit_msg,
-            pending: phase1_pending,
-            ..
-        } = alice
-            .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution from prepare_reinit_commit");
-        };
+        let (phase1_commit_msg, phase1_pending) = prepare_phase1(&mut alice, &old_gid, None);
         assert!(alice.reinitializing_in_progress(&old_gid).unwrap());
         alice.confirm_published(phase1_pending).unwrap();
         let phase1_pass = alice
@@ -3940,14 +3548,7 @@ mod pq {
         let alice_tomb = alice.reinit_tombstone(&old_gid).unwrap().unwrap();
         assert!(alice_tomb.resumption_psk_erased);
         assert!(alice_tomb.openmls_reinit_info.is_none());
-        assert!(
-            alice_storage
-                .private_key_package_storage()
-                .unwrap()
-                .list_issued_private_key_packages()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(stored_private_packages(&alice_storage).is_empty());
 
         let alice_crypto = new_crypto();
         let alice_provider: EngineOpenMlsProvider<'_, SqliteAccountStorage> =
@@ -4021,12 +3622,7 @@ mod pq {
                 .resumption_psk_erased
         );
         assert!(
-            bob_storage
-                .private_key_package_storage()
-                .unwrap()
-                .list_issued_private_key_packages()
-                .unwrap()
-                .is_empty(),
+            stored_private_packages(&bob_storage).is_empty(),
             "Bob's local G_old ReInitOffer must be atomically erased on Epoch-1 join"
         );
         // Replaying the same Epoch-1 Welcome even under a new transport id returns `Duplicate` (not MissingKeyPackage)!
@@ -4090,19 +3686,7 @@ mod pq {
             );
         }
 
-        let SendResult::GroupEvolution {
-            msg: self_upd_msg,
-            pending: upd_pending,
-            ..
-        } = bob
-            .send(SendIntent::SelfUpdate {
-                group_id: new_gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution for Epoch-2 SelfUpdate");
-        };
-        bob.confirm_published(upd_pending).unwrap();
+        let self_upd_msg = publish_self_update(&mut bob, &new_gid);
         deliver_and_settle_commit(&mut alice, &new_gid, self_upd_msg.clone());
         deliver_and_settle_commit(&mut carol, &new_gid, self_upd_msg);
 
@@ -4268,20 +3852,10 @@ mod pq {
         drop(alice_storage);
         drop(bob);
         drop(bob_storage);
-        let (mut alice_reopened, alice_reopened_storage) = open_reinit_client(
-            Some(&alice_db),
-            b"e2e-alice",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut bob_reopened, bob_reopened_storage) = open_reinit_client(
-            Some(&bob_db),
-            b"e2e-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock,
-        );
+        let (mut alice_reopened, alice_reopened_storage) =
+            open_reinit_client(Some(&alice_db), b"e2e-alice", &clock);
+        let (mut bob_reopened, bob_reopened_storage) =
+            open_reinit_client(Some(&bob_db), b"e2e-bob", &clock);
         alice_reopened.hydrate_all_stored_groups().unwrap();
         bob_reopened.hydrate_all_stored_groups().unwrap();
         assert!(alice_reopened.reinit_tombstone(&old_gid).unwrap().is_some());
@@ -4336,13 +3910,8 @@ mod pq {
         // External non-ReInit Epoch >= 2 invitee (Dave) receives 0x8010 in GroupContext,
         // but Epoch >= 2 WelcomeRoute::Delivery must NOT forge local lineage edges.
         if inline_ratchet_tree {
-            let (mut dave, dave_storage) = open_reinit_client(
-                None,
-                b"e2e-dave-ext",
-                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-                &[],
-                FixedWallClock::at(now_secs + 10),
-            );
+            let (mut dave, dave_storage) =
+                open_reinit_client(None, b"e2e-dave-ext", &FixedWallClock::at(now_secs + 10));
             let dave_kp = dave.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
             let SendResult::GroupEvolution {
                 msg: add_dave,
@@ -4384,57 +3953,24 @@ mod pq {
     fn reinit_concurrent_co_admin_race_and_remove_unblock() {
         let now_secs = SystemWallClock.now().0;
         let clock = FixedWallClock::at(now_secs);
-        let (mut alice, _) = open_reinit_client(
-            None,
-            b"race-alice",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut bob, _) = open_reinit_client(
-            None,
-            b"race-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut carol, _) = open_reinit_client(
-            None,
-            b"race-carol",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut dave, _) = open_reinit_client(
-            None,
-            b"race-dave",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut alice, _) = open_reinit_client(None, b"race-alice", &clock);
+        let (mut bob, _) = open_reinit_client(None, b"race-bob", &clock);
+        let (mut carol, _) = open_reinit_client(None, b"race-carol", &clock);
+        let (mut dave, _) = open_reinit_client(None, b"race-dave", &clock);
 
         let bob_kp = bob.fresh_key_package().unwrap();
         let carol_kp = carol.fresh_key_package().unwrap();
         let dave_kp = dave.fresh_key_package().unwrap();
 
         // Group starts with 4 members (Alice + Bob admins, Carol + Dave members).
-        let (old_gid, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "CoAdmin Race".into(),
-                description: String::new(),
-                members: vec![bob_kp, carol_kp, dave_kp],
-                required_features: vec![],
-                app_components: vec![],
+        let old_gid = found_and_join(
+            &mut alice,
+            CreateGroupRequest {
                 initial_admins: vec![bob.self_id()],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes } = created else {
-            panic!("expected FoundingGroupCreated");
-        };
-        let wires = seal_and_bind(&mut alice, &welcomes);
-        join_raw(&mut bob, wires[0].clone()).unwrap();
-        join_raw(&mut carol, wires[1].clone()).unwrap();
-        join_raw(&mut dave, wires[2].clone()).unwrap();
+                ..group_request("CoAdmin Race", vec![bob_kp, carol_kp, dave_kp])
+            },
+            [&mut bob, &mut carol, &mut dave],
+        );
 
         // Collect offers from Bob & Carol, leaving Dave blocking (`reinit_missing_valid_leaf_offer`).
         exchange_kind_462_463(&mut alice, &old_gid, None, &mut [&mut bob, &mut carol]);
@@ -4465,24 +4001,9 @@ mod pq {
         deliver_and_settle_commit(&mut carol, &old_gid, rem_msg);
 
         // Concurrent co-admin `ReInit` Commit race at the exact same epoch!
-        let SendResult::GroupEvolution {
-            msg: alice_reinit_msg,
-            pending: alice_pending,
-            ..
-        } = alice
-            .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
-            .unwrap()
-        else {
-            panic!("expected Alice ReInit Commit");
-        };
-        let SendResult::GroupEvolution {
-            msg: bob_reinit_msg,
-            pending: bob_pending,
-            ..
-        } = bob.prepare_reinit_commit(&old_gid, PQ_SUITE, None).unwrap()
-        else {
-            panic!("expected Bob ReInit Commit");
-        };
+        let (alice_reinit_msg, alice_pending) = prepare_phase1(&mut alice, &old_gid, None);
+        let (bob_reinit_msg, bob_pending) = prepare_phase1(&mut bob, &old_gid, None);
+
         alice.confirm_published(alice_pending).unwrap();
         bob.confirm_published(bob_pending).unwrap();
 
@@ -4577,61 +4098,20 @@ mod pq {
     #[test]
     fn reinit_phase2_lapse_forged_signer_external_guard_and_sibling_welcome_settlement() {
         use cgka_traits::GroupStorage as _;
-        use cgka_traits::app_components::{
-            ACCOUNT_DEVICES_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID, DeviceEntryV1,
-            DeviceRosterOperationV1, DeviceRosterUpdateV1, DeviceRosterV1,
-            NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, REINIT_MAX_OFFER_LIFETIME_SECS,
-            encode_device_roster_update_v1, encode_device_roster_v1, encode_nostr_routing_v1,
-        };
 
         let now_secs = SystemWallClock.now().0;
         let clock = FixedWallClock::at(now_secs);
-        let (mut alice, _) = open_reinit_client(
-            None,
-            b"neg-alice",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut bob, bob_storage) = open_reinit_client(
-            None,
-            b"neg-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut alice, _) = open_reinit_client(None, b"neg-alice", &clock);
+        let (mut bob, bob_storage) = open_reinit_client(None, b"neg-bob", &clock);
         let bob_kp = bob.fresh_key_package().unwrap();
-        let (old_gid, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "Negative ReInit".into(),
-                description: String::new(),
-                members: vec![bob_kp],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes } = created else {
-            panic!("expected FoundingGroupCreated");
-        };
-        let wires = seal_and_bind(&mut alice, &welcomes);
-        join_raw(&mut bob, wires.into_iter().next().unwrap()).unwrap();
+        let old_gid = found_and_join(
+            &mut alice,
+            group_request("Negative ReInit", vec![bob_kp]),
+            [&mut bob],
+        );
 
         exchange_kind_462_463(&mut alice, &old_gid, None, &mut [&mut bob]);
-        let SendResult::GroupEvolution {
-            msg: p1_msg,
-            pending: p1_pending,
-            ..
-        } = alice
-            .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution");
-        };
-        alice.confirm_published(p1_pending).unwrap();
-        alice
-            .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
-            .unwrap();
+        let p1_msg = settle_phase1(&mut alice, &old_gid, None);
         deliver_and_settle_commit(&mut bob, &old_gid, p1_msg);
 
         let expected_new_gid = alice
@@ -4644,23 +4124,10 @@ mod pq {
         //    is live: direct external Welcome reusing `expected_new_gid` is rejected; once Bob
         //    explicitly calls `dismiss_reinit_predecessor`, an ordinary Welcome with that id joins.
         let ordinary_kp_bob = bob.fresh_key_package().unwrap();
-        let (mut mallory, _) = open_reinit_client(
-            None,
-            b"neg-mallory",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut mallory, _) = open_reinit_client(None, b"neg-mallory", &clock);
         let (_, forged_created) = mallory
             .create_group_with_chosen_id_and_audit_context(
-                CreateGroupRequest {
-                    name: "Spoof".into(),
-                    description: String::new(),
-                    members: vec![ordinary_kp_bob],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                },
+                group_request("Spoof", vec![ordinary_kp_bob]),
                 expected_new_gid.clone(),
                 None,
                 Timestamp(u64::MAX),
@@ -4752,23 +4219,10 @@ mod pq {
         clock.set(now_secs);
         bob.dismiss_reinit_predecessor(&old_gid).unwrap();
         let ordinary_kp_bob2 = bob.fresh_key_package().unwrap();
-        let (mut mallory2, _) = open_reinit_client(
-            None,
-            b"neg-mallory-2",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut mallory2, _) = open_reinit_client(None, b"neg-mallory-2", &clock);
         let (_, clean_created) = mallory2
             .create_group_with_chosen_id_and_audit_context(
-                CreateGroupRequest {
-                    name: "Unblocked".into(),
-                    description: String::new(),
-                    members: vec![ordinary_kp_bob2],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                },
+                group_request("Unblocked", vec![ordinary_kp_bob2]),
                 expected_new_gid.clone(),
                 None,
                 Timestamp(u64::MAX),
@@ -4790,52 +4244,18 @@ mod pq {
         //    `reinit_request`/`reinit_candidates`, an early `ReInit` Welcome rejects rather than
         //    deferring.
         {
-            let (mut ph_alice, _) = open_reinit_client(
-                None,
-                b"ph-alice",
-                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-                &[],
-                clock.clone(),
-            );
-            let (mut ph_bob, ph_bob_storage) = open_reinit_client(
-                None,
-                b"ph-bob",
-                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-                &[],
-                clock.clone(),
-            );
+            let (mut ph_alice, _) = open_reinit_client(None, b"ph-alice", &clock);
+            let (mut ph_bob, ph_bob_storage) = open_reinit_client(None, b"ph-bob", &clock);
             let ph_kp = ph_bob.fresh_key_package().unwrap();
-            let (ph_gid, ph_created) = ph_alice
-                .create_group(CreateGroupRequest {
-                    name: "PastHorizon".into(),
-                    description: String::new(),
-                    members: vec![ph_kp],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                })
-                .unwrap();
-            let SendResult::FoundingGroupCreated { welcomes: ph_w } = ph_created else {
-                panic!("expected FoundingGroupCreated");
-            };
-            let ph_wires = seal_and_bind(&mut ph_alice, &ph_w);
-            join_raw(&mut ph_bob, ph_wires.into_iter().next().unwrap()).unwrap();
+            let ph_gid = found_and_join(
+                &mut ph_alice,
+                group_request("PastHorizon", vec![ph_kp]),
+                [&mut ph_bob],
+            );
             exchange_kind_462_463(&mut ph_alice, &ph_gid, None, &mut [&mut ph_bob]);
 
             // Alice settles Phase-1 and builds Phase-2 BEFORE Bob sees Phase-1.
-            let SendResult::GroupEvolution {
-                pending: ph_p1_pending,
-                ..
-            } = ph_alice
-                .prepare_reinit_commit(&ph_gid, PQ_SUITE, None)
-                .unwrap()
-            else {
-                panic!("expected GroupEvolution");
-            };
-            ph_alice.confirm_published(ph_p1_pending).unwrap();
-            ph_alice
-                .converge_stored_openmls_messages_at(&ph_gid, u64::MAX)
-                .unwrap();
+            settle_phase1(&mut ph_alice, &ph_gid, None);
             let ph_p2 = ph_alice.complete_reinit_phase2(&ph_gid).unwrap();
             let (ph_w_wire, ph_w_peeled) =
                 seal_reinit_welcome_bundle(&mut ph_alice, &ph_p2.welcomes[0], Timestamp(now_secs));
@@ -4844,15 +4264,7 @@ mod pq {
             // with NO pending `ReInit` request/candidates. (Founding Add starts at epoch 1.)
             let bob_base_epoch = ph_bob.epoch(&ph_gid).unwrap().0;
             for _ in 0..7 {
-                let SendResult::GroupEvolution { pending: upd_p, .. } = ph_bob
-                    .send(SendIntent::SelfUpdate {
-                        group_id: ph_gid.clone(),
-                    })
-                    .unwrap()
-                else {
-                    panic!("expected SelfUpdate");
-                };
-                ph_bob.confirm_published(upd_p).unwrap();
+                publish_self_update(&mut ph_bob, &ph_gid);
                 ph_bob
                     .converge_stored_openmls_messages_at(&ph_gid, u64::MAX)
                     .unwrap();
@@ -4873,44 +4285,28 @@ mod pq {
 
         // 4. Forged `GroupInfo.signer` check + `ReInitLeafMismatch` + trusted `kind 461` sibling
         //    Welcome settlement + atomic `resumption_psk_erased`:
-        let (mut bob_dev1, bob_dev1_storage) = open_reinit_client(
+        let (mut bob_dev1, bob_dev1_storage) = open_reinit_client_with_components(
             None,
             b"sib-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &clock,
             &[ACCOUNT_DEVICES_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID],
-            clock.clone(),
         );
-        let (mut bob_dev2, bob_dev2_storage) = open_reinit_client(
+        let (mut bob_dev2, bob_dev2_storage) = open_reinit_client_with_components(
             None,
             b"sib-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &clock,
             &[ACCOUNT_DEVICES_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID],
-            clock.clone(),
         );
-        let (mut owner, _) = open_reinit_client(
+        let (mut owner, _) = open_reinit_client_with_components(
             None,
             b"sib-owner",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &clock,
             &[ACCOUNT_DEVICES_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID],
-            clock.clone(),
         );
 
         // Assign each sibling its durable `stable_slot_id` before building `0x800e` device group.
         for (engine, slot) in [(&mut bob_dev1, [0x01; 32]), (&mut bob_dev2, [0x02; 32])] {
-            let mut lifecycle = KeyPackageLifecycleState::slot_only(hex::encode(slot));
-            let _ = engine
-                .stage_key_package_replacement_for_ciphersuite(
-                    &mut lifecycle,
-                    Timestamp(now_secs),
-                    3600,
-                    Vec::new(),
-                    DEFAULT_CIPHERSUITE,
-                )
-                .unwrap();
-            lifecycle.phase = MaintenancePhase::Complete;
-            engine
-                .promote_key_package_lifecycle_for_ciphersuite(&[], &lifecycle, DEFAULT_CIPHERSUITE)
-                .unwrap();
+            promote_slot(engine, slot, Timestamp(now_secs), DEFAULT_CIPHERSUITE);
         }
 
         // Build `bob` account's trusted `0x800e` device group with `bob_dev1` (slot 1) + `bob_dev2` (slot 2).
@@ -4926,15 +4322,16 @@ mod pq {
                 expires_at: u64::MAX,
             })
             .unwrap();
-        let mut dev_roster = DeviceRosterV1::default();
-        let mut e1 = DeviceEntryV1 {
-            label: "dev1".into(),
-            client: "test".into(),
-            ..DeviceEntryV1::default()
-        };
-        e1.tag_signature_key = Some(bob_dev1.own_signature_key());
-        dev_roster.devices.insert([0x01; 32], e1);
-        dev_roster.leaf_tag_key = [0x44; 32].into();
+        let dev_roster = single_device_roster(
+            [0x44; 32],
+            [0x01; 32],
+            DeviceEntryV1 {
+                label: "dev1".into(),
+                client: "test".into(),
+                tag_signature_key: Some(bob_dev1.own_signature_key()),
+                ..DeviceEntryV1::default()
+            },
+        );
         let e2 = DeviceEntryV1 {
             label: "dev2".into(),
             client: "test".into(),
@@ -4942,24 +4339,10 @@ mod pq {
             tag_signature_key: Some(dev2_meta.leaf_signature_key),
             ..DeviceEntryV1::default()
         };
-        let set_dev2 = encode_device_roster_update_v1(
-            &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice([0x02; 32], e2)])
-                .unwrap(),
-        )
-        .unwrap();
+        let set_dev2 = set_device([0x02; 32], e2);
         let (_, dev_created) = bob_dev1
             .create_group_with_chosen_id_and_audit_context(
-                CreateGroupRequest {
-                    name: String::new(),
-                    description: String::new(),
-                    members: vec![dev2_kp],
-                    required_features: vec![],
-                    app_components: vec![AppComponentData {
-                        component_id: DEVICE_ROSTER_COMPONENT_ID,
-                        data: encode_device_roster_v1(&dev_roster).unwrap(),
-                    }],
-                    initial_admins: vec![],
-                },
+                device_group("", vec![dev2_kp], &dev_roster),
                 dev_gid.clone(),
                 Some(set_dev2),
                 Timestamp(u64::MAX),
@@ -4980,75 +4363,26 @@ mod pq {
         bob_dev2
             .set_device_tag_group(Some(dev_gid.clone()))
             .unwrap();
-        let SendResult::GroupEvolution {
-            msg: dev1_upd_msg,
-            pending: dev1_upd_pending,
-            ..
-        } = bob_dev1
-            .send(SendIntent::SelfUpdate {
-                group_id: dev_gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected dev_gid SelfUpdate on bob_dev1");
-        };
-        bob_dev1.confirm_published(dev1_upd_pending).unwrap();
+        let dev1_upd_msg = publish_self_update(&mut bob_dev1, &dev_gid);
         deliver_and_settle_commit(&mut bob_dev2, &dev_gid, dev1_upd_msg);
-        let SendResult::GroupEvolution {
-            msg: dev2_upd_msg,
-            pending: dev2_upd_pending,
-            ..
-        } = bob_dev2
-            .send(SendIntent::SelfUpdate {
-                group_id: dev_gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected dev_gid SelfUpdate");
-        };
-        bob_dev2.confirm_published(dev2_upd_pending).unwrap();
+        let dev2_upd_msg = publish_self_update(&mut bob_dev2, &dev_gid);
         deliver_and_settle_commit(&mut bob_dev1, &dev_gid, dev2_upd_msg);
 
         // Owner + `bob_dev1` found a non-device chat (`account-devices` + `nostr-routing`), then ReInit `0x0001 -> 0x0020`.
         let dev1_kp = bob_dev1.fresh_key_package().unwrap();
-        let chat_routing = encode_nostr_routing_v1(
-            &NostrRoutingV1::new([0x5e; 32], vec!["wss://relay.sib.example".to_owned()]).unwrap(),
-        )
-        .unwrap();
-        let (chat_old_gid, chat_created) = owner
-            .create_group(CreateGroupRequest {
-                name: "Sibling ReInit".into(),
-                description: String::new(),
-                members: vec![dev1_kp],
-                required_features: vec![],
-                app_components: vec![AppComponentData {
-                    component_id: NOSTR_ROUTING_COMPONENT_ID,
-                    data: chat_routing,
-                }],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes: cw2 } = chat_created else {
-            panic!("expected FoundingGroupCreated");
-        };
-        let cw2_wires = seal_and_bind(&mut owner, &cw2);
-        join_raw(&mut bob_dev1, cw2_wires[0].clone()).unwrap();
+        let chat_old_gid = found_and_join(
+            &mut owner,
+            routed_group(
+                "Sibling ReInit",
+                vec![dev1_kp],
+                [0x5e; 32],
+                "wss://relay.sib.example",
+            ),
+            [&mut bob_dev1],
+        );
 
         exchange_kind_462_463(&mut owner, &chat_old_gid, None, &mut [&mut bob_dev1]);
-        let SendResult::GroupEvolution {
-            msg: p1_chat,
-            pending: p1_chat_pending,
-            ..
-        } = owner
-            .prepare_reinit_commit(&chat_old_gid, PQ_SUITE, None)
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution");
-        };
-        owner.confirm_published(p1_chat_pending).unwrap();
-        owner
-            .converge_stored_openmls_messages_at(&chat_old_gid, u64::MAX)
-            .unwrap();
+        let p1_chat = settle_phase1(&mut owner, &chat_old_gid, None);
         deliver_and_settle_commit(&mut bob_dev1, &chat_old_gid, p1_chat);
         let chat_p2 = owner.complete_reinit_phase2(&chat_old_gid).unwrap();
         let chat_new_gid = chat_p2.new_group_id.clone();
@@ -5238,86 +4572,35 @@ mod pq {
         let bob_db = dir.path().join("bob.sqlite");
         let carol_db = dir.path().join("carol.sqlite");
 
-        let (mut alice, _alice_storage) = open_reinit_client(
-            None,
-            b"p2-alice",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut bob, bob_storage) = open_reinit_client(
-            Some(&bob_db),
-            b"p2-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut carol, carol_storage) = open_reinit_client(
-            Some(&carol_db),
-            b"p2-carol",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut alice, _alice_storage) = open_reinit_client(None, b"p2-alice", &clock);
+        let (mut bob, bob_storage) = open_reinit_client(Some(&bob_db), b"p2-bob", &clock);
+        let (mut carol, carol_storage) = open_reinit_client(Some(&carol_db), b"p2-carol", &clock);
         alice.hydrate_stable_groups_from_storage().unwrap();
         bob.hydrate_stable_groups_from_storage().unwrap();
         carol.hydrate_stable_groups_from_storage().unwrap();
 
         let bob_kp = bob.fresh_key_package().unwrap();
         let carol_kp = carol.fresh_key_package().unwrap();
-        let routing = encode_nostr_routing_v1(
-            &NostrRoutingV1::new([0x71; 32], vec!["wss://relay.p2.example".to_owned()]).unwrap(),
-        )
-        .unwrap();
-        let (old_gid, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "ReInit Round1 Coverage".into(),
-                description: String::new(),
-                members: vec![bob_kp, carol_kp],
-                required_features: vec![],
-                app_components: vec![AppComponentData {
-                    component_id: NOSTR_ROUTING_COMPONENT_ID,
-                    data: routing.clone(),
-                }],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes } = created else {
-            panic!("expected FoundingGroupCreated");
-        };
-        let wires = seal_and_bind(&mut alice, &welcomes);
-        assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), old_gid);
-        assert_eq!(join_raw(&mut carol, wires[1].clone()).unwrap(), old_gid);
+        let old_gid = found_and_join(
+            &mut alice,
+            routed_group(
+                "ReInit Round1 Coverage",
+                vec![bob_kp, carol_kp],
+                [0x71; 32],
+                "wss://relay.p2.example",
+            ),
+            [&mut bob, &mut carol],
+        );
 
         exchange_kind_462_463(&mut alice, &old_gid, None, &mut [&mut bob, &mut carol]);
 
         // `ReInitOffer` key packages must never leak via `issued_private_key_packages()`.
-        assert_eq!(
-            bob_storage
-                .private_key_package_storage()
-                .unwrap()
-                .list_issued_private_key_packages()
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(stored_private_packages(&bob_storage).len(), 1);
         assert!(bob.issued_private_key_packages().unwrap().is_empty());
 
         // `codex #1`: pending convergence inputs (`Collecting`) block `prepare_reinit_commit`
         // rather than staging underneath an unresolved commit.
-        let SendResult::GroupEvolution {
-            msg: carol_upd_msg,
-            pending: carol_upd_pending,
-            ..
-        } = carol
-            .send(SendIntent::SelfUpdate {
-                group_id: old_gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution SelfUpdate on carol");
-        };
-        carol.confirm_published(carol_upd_pending).unwrap();
+        let carol_upd_msg = publish_self_update(&mut carol, &old_gid);
         carol
             .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
             .unwrap();
@@ -5349,11 +4632,7 @@ mod pq {
         // `claude minor #8`: `answered_request_ids` on the retained `ReInitOffer` record is capped
         // FIFO at `MAX_ANSWERED_REINIT_REQUEST_IDS` (64).
         let alice_sender_id = alice.self_id();
-        let initial_ref = bob_storage
-            .private_key_package_storage()
-            .unwrap()
-            .list_issued_private_key_packages()
-            .unwrap()[0]
+        let initial_ref = stored_private_packages(&bob_storage)[0]
             .key_package_ref
             .clone();
         let alice_leaf_on_bob = 0u32;
@@ -5377,11 +4656,7 @@ mod pq {
             assert!(plan.reused_retained_key_package);
             assert_eq!(plan.key_package_ref, initial_ref);
         }
-        let bob_records = bob_storage
-            .private_key_package_storage()
-            .unwrap()
-            .list_issued_private_key_packages()
-            .unwrap();
+        let bob_records = stored_private_packages(&bob_storage);
         assert_eq!(bob_records.len(), 1);
         let PrivateKeyPackageKind::ReInitOffer {
             ref answered_request_ids,
@@ -5446,24 +4721,10 @@ mod pq {
         // `codex #2`: explicit successor `new_group_id` must reject active, Disbanded,
         // Reinitialized, and forgotten groups in Phase 1 AND check again inside Phase 2 tx.
         let (active_gid, _) = alice
-            .create_group(CreateGroupRequest {
-                name: "Active Collision".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
+            .create_group(group_request("Active Collision", vec![]))
             .unwrap();
         let (disbanded_gid, _) = alice
-            .create_group(CreateGroupRequest {
-                name: "Disband Collision".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
+            .create_group(group_request("Disband Collision", vec![]))
             .unwrap();
         match alice
             .send(SendIntent::EnableDisbanding {
@@ -5506,53 +4767,18 @@ mod pq {
             .unwrap();
 
         let (forgotten_gid, _) = alice
-            .create_group(CreateGroupRequest {
-                name: "Forgotten Collision".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
+            .create_group(group_request("Forgotten Collision", vec![]))
             .unwrap();
         assert!(alice.forget_group_local(&forgotten_gid).unwrap());
 
         let bob_kp_src = bob.fresh_key_package().unwrap();
-        let (reinit_src_gid, src_created) = alice
-            .create_group(CreateGroupRequest {
-                name: "Reinit Tomb Collision".into(),
-                description: String::new(),
-                members: vec![bob_kp_src],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes: src_w } = src_created else {
-            panic!("expected FoundingGroupCreated");
-        };
-        join_raw(
-            &mut bob,
-            seal_and_bind(&mut alice, &src_w)
-                .into_iter()
-                .next()
-                .unwrap(),
-        )
-        .unwrap();
+        let reinit_src_gid = found_and_join(
+            &mut alice,
+            group_request("Reinit Tomb Collision", vec![bob_kp_src]),
+            [&mut bob],
+        );
         exchange_kind_462_463(&mut alice, &reinit_src_gid, None, &mut [&mut bob]);
-        let SendResult::GroupEvolution {
-            pending: src_p1_pending,
-            ..
-        } = alice
-            .prepare_reinit_commit(&reinit_src_gid, PQ_SUITE, None)
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution");
-        };
-        alice.confirm_published(src_p1_pending).unwrap();
-        alice
-            .converge_stored_openmls_messages_at(&reinit_src_gid, u64::MAX)
-            .unwrap();
+        settle_phase1(&mut alice, &reinit_src_gid, None);
 
         for (bad_gid, expected_substr) in [
             (active_gid.clone(), "already exists"),
@@ -5572,48 +4798,16 @@ mod pq {
         // Phase-2 transaction collision: occupy `coll_new_gid` after Phase-1 settles.
         let coll_new_gid = GroupId::new(vec![0xc2; 16]);
         let bob_kp_c = bob.fresh_key_package().unwrap();
-        let (phase2_coll_gid, c_created) = alice
-            .create_group(CreateGroupRequest {
-                name: "Phase2 Coll".into(),
-                description: String::new(),
-                members: vec![bob_kp_c],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes: c_w } = c_created else {
-            panic!("expected FoundingGroupCreated");
-        };
-        join_raw(
-            &mut bob,
-            seal_and_bind(&mut alice, &c_w).into_iter().next().unwrap(),
-        )
-        .unwrap();
+        let phase2_coll_gid = found_and_join(
+            &mut alice,
+            group_request("Phase2 Coll", vec![bob_kp_c]),
+            [&mut bob],
+        );
         exchange_kind_462_463(&mut alice, &phase2_coll_gid, None, &mut [&mut bob]);
-        let SendResult::GroupEvolution {
-            pending: c_p1_pending,
-            ..
-        } = alice
-            .prepare_reinit_commit(&phase2_coll_gid, PQ_SUITE, Some(coll_new_gid.clone()))
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution");
-        };
-        alice.confirm_published(c_p1_pending).unwrap();
-        alice
-            .converge_stored_openmls_messages_at(&phase2_coll_gid, u64::MAX)
-            .unwrap();
+        settle_phase1(&mut alice, &phase2_coll_gid, Some(coll_new_gid.clone()));
         alice
             .create_group_with_chosen_id_and_audit_context(
-                CreateGroupRequest {
-                    name: "Existing Target".into(),
-                    description: String::new(),
-                    members: vec![],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                },
+                group_request("Existing Target", vec![]),
                 coll_new_gid.clone(),
                 None,
                 Timestamp(u64::MAX),
@@ -5637,20 +4831,7 @@ mod pq {
         // - explicit `bob.reevaluate_pending_reinit_welcomes()` joins cleanly, AND
         // - reopen + `carol_reopened.hydrate_all_stored_groups()` recovers automatically
         //   after `hydrate_stable_groups_from_storage()` stays MLS-free.
-        let SendResult::GroupEvolution {
-            msg: p1_msg,
-            pending: p1_pending,
-            ..
-        } = alice
-            .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution for old_gid Phase 1");
-        };
-        alice.confirm_published(p1_pending).unwrap();
-        alice
-            .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
-            .unwrap();
+        let p1_msg = settle_phase1(&mut alice, &old_gid, None);
         let p2_out = alice.complete_reinit_phase2(&old_gid).unwrap();
         let new_gid = p2_out.new_group_id.clone();
 
@@ -5719,13 +4900,8 @@ mod pq {
 
         drop(carol);
         drop(carol_storage);
-        let (mut carol_reopened, carol_reopened_storage) = open_reinit_client(
-            Some(&carol_db),
-            b"p2-carol",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock,
-        );
+        let (mut carol_reopened, carol_reopened_storage) =
+            open_reinit_client(Some(&carol_db), b"p2-carol", &clock);
         carol_reopened.hydrate_stable_groups_from_storage().unwrap();
         assert!(matches!(
             carol_reopened.group_context(&new_gid),
@@ -5754,53 +4930,23 @@ mod pq {
         let real_now = SystemWallClock.now().0;
         let clock = FixedWallClock::at(real_now);
 
-        let (mut alice, _) = open_reinit_client(
-            Some(&alice_db),
-            b"renew-alice",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut bob, bob_storage) = open_reinit_client(
-            Some(&bob_db),
-            b"renew-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut carol, carol_storage) = open_reinit_client(
-            Some(&carol_db),
-            b"renew-carol",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut alice, _) = open_reinit_client(Some(&alice_db), b"renew-alice", &clock);
+        let (mut bob, bob_storage) = open_reinit_client(Some(&bob_db), b"renew-bob", &clock);
+        let (mut carol, carol_storage) =
+            open_reinit_client(Some(&carol_db), b"renew-carol", &clock);
 
         let bob_kp = bob.fresh_key_package().unwrap();
         let carol_kp = carol.fresh_key_package().unwrap();
-        let routing = encode_nostr_routing_v1(
-            &NostrRoutingV1::new([0x61; 32], vec!["wss://relay.renew".to_owned()]).unwrap(),
-        )
-        .unwrap();
-        let (old_gid, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "Offer Renewal".into(),
-                description: String::new(),
-                members: vec![bob_kp, carol_kp],
-                required_features: vec![],
-                app_components: vec![AppComponentData {
-                    component_id: NOSTR_ROUTING_COMPONENT_ID,
-                    data: routing,
-                }],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes } = created else {
-            panic!("expected FoundingGroupCreated");
-        };
-        let wires = seal_and_bind(&mut alice, &welcomes);
-        assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), old_gid);
-        assert_eq!(join_raw(&mut carol, wires[1].clone()).unwrap(), old_gid);
+        let old_gid = found_and_join(
+            &mut alice,
+            routed_group(
+                "Offer Renewal",
+                vec![bob_kp, carol_kp],
+                [0x61; 32],
+                "wss://relay.renew",
+            ),
+            [&mut bob, &mut carol],
+        );
 
         // Offer 1 issued ~77 days in the past so its `not_after` (`T1`) sits just below
         // the 7-day remaining-lifetime floor when `clock` returns to `real_now` (where OpenMLS
@@ -5810,11 +4956,7 @@ mod pq {
                 + 100);
         clock.set(offer1_ts);
         exchange_kind_462_463(&mut alice, &old_gid, None, &mut [&mut bob, &mut carol]);
-        let bob_offer1 = bob_storage
-            .private_key_package_storage()
-            .unwrap()
-            .list_issued_private_key_packages()
-            .unwrap();
+        let bob_offer1 = stored_private_packages(&bob_storage);
         assert_eq!(bob_offer1.len(), 1);
         let t1 = bob_offer1[0].not_after;
 
@@ -5823,11 +4965,7 @@ mod pq {
         clock.set(renew_ts);
         exchange_kind_462_463(&mut alice, &old_gid, None, &mut [&mut bob, &mut carol]);
 
-        let bob_offers = bob_storage
-            .private_key_package_storage()
-            .unwrap()
-            .list_issued_private_key_packages()
-            .unwrap();
+        let bob_offers = stored_private_packages(&bob_storage);
         assert_eq!(bob_offers.len(), 2, "old + renewed offer both retained");
         assert!(
             bob_offers
@@ -5842,20 +4980,7 @@ mod pq {
         assert!(t2 > t1);
 
         // Alice commits Phase 1 using the latest valid offer (offer 2) and builds G_new.
-        let SendResult::GroupEvolution {
-            msg: p1_msg,
-            pending: p1_pending,
-            ..
-        } = alice
-            .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution");
-        };
-        alice.confirm_published(p1_pending).unwrap();
-        alice
-            .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
-            .unwrap();
+        let p1_msg = settle_phase1(&mut alice, &old_gid, None);
         let p2_out = alice.complete_reinit_phase2(&old_gid).unwrap();
         let new_gid = p2_out.new_group_id.clone();
 
@@ -5878,26 +5003,13 @@ mod pq {
 
         drop(bob);
         drop(bob_storage);
-        let (mut bob_reopened, bob_reopened_storage) = open_reinit_client(
-            Some(&bob_db),
-            b"renew-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut bob_reopened, bob_reopened_storage) =
+            open_reinit_client(Some(&bob_db), b"renew-bob", &clock);
         bob_reopened.hydrate_stable_groups_from_storage().unwrap();
         bob_reopened.hydrate_all_stored_groups().unwrap();
         let bob_after_reopen = bob_reopened.reinit_tombstone(&old_gid).unwrap().unwrap();
         assert!(!bob_after_reopen.resumption_psk_erased);
-        assert_eq!(
-            bob_reopened_storage
-                .private_key_package_storage()
-                .unwrap()
-                .list_issued_private_key_packages()
-                .unwrap()
-                .len(),
-            2
-        );
+        assert_eq!(stored_private_packages(&bob_reopened_storage).len(), 2);
 
         let w_bob = p2_out
             .welcomes
@@ -5932,24 +5044,12 @@ mod pq {
         drop(carol);
         drop(carol_storage);
         clock.set(t2);
-        let (mut carol_expired, carol_expired_storage) = open_reinit_client(
-            Some(&carol_db),
-            b"renew-carol",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock,
-        );
+        let (mut carol_expired, carol_expired_storage) =
+            open_reinit_client(Some(&carol_db), b"renew-carol", &clock);
         carol_expired.hydrate_stable_groups_from_storage().unwrap();
         let carol_erased = carol_expired.reinit_tombstone(&old_gid).unwrap().unwrap();
         assert!(carol_erased.resumption_psk_erased);
-        assert!(
-            carol_expired_storage
-                .private_key_package_storage()
-                .unwrap()
-                .list_issued_private_key_packages()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(stored_private_packages(&carol_expired_storage).is_empty());
     }
 
     #[test]
@@ -5960,61 +5060,24 @@ mod pq {
         let now_secs = SystemWallClock.now().0;
         let clock = FixedWallClock::at(now_secs);
 
-        let (mut alice, _) = open_reinit_client(
-            Some(&alice_db),
-            b"tree-rec-alice",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut bob, bob_storage) = open_reinit_client(
-            Some(&bob_db),
-            b"tree-rec-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut alice, _) = open_reinit_client(Some(&alice_db), b"tree-rec-alice", &clock);
+        let (mut bob, bob_storage) = open_reinit_client(Some(&bob_db), b"tree-rec-bob", &clock);
 
         let bob_kp = bob.fresh_key_package().unwrap();
-        let routing = encode_nostr_routing_v1(
-            &NostrRoutingV1::new([0x62; 32], vec!["wss://relay.treerec".to_owned()]).unwrap(),
-        )
-        .unwrap();
-        let (old_gid, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "Tree Crash Recovery".into(),
-                description: String::new(),
-                members: vec![bob_kp],
-                required_features: vec![],
-                app_components: vec![AppComponentData {
-                    component_id: NOSTR_ROUTING_COMPONENT_ID,
-                    data: routing,
-                }],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes } = created else {
-            panic!("expected FoundingGroupCreated");
-        };
-        let wires = seal_and_bind(&mut alice, &welcomes);
-        assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), old_gid);
+        let old_gid = found_and_join(
+            &mut alice,
+            routed_group(
+                "Tree Crash Recovery",
+                vec![bob_kp],
+                [0x62; 32],
+                "wss://relay.treerec",
+            ),
+            [&mut bob],
+        );
 
         exchange_kind_462_463(&mut alice, &old_gid, None, &mut [&mut bob]);
 
-        let SendResult::GroupEvolution {
-            msg: p1_msg,
-            pending: p1_pending,
-            ..
-        } = alice
-            .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution");
-        };
-        alice.confirm_published(p1_pending).unwrap();
-        alice
-            .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
-            .unwrap();
+        let p1_msg = settle_phase1(&mut alice, &old_gid, None);
 
         // A crash after the external Phase 2 is prepared, before it commits,
         // leaves staged OpenMLS state under `G_new`'s id and a blob nobody
@@ -6033,13 +5096,7 @@ mod pq {
         ));
         std::mem::forget(crashed);
         drop(alice);
-        let (mut alice, _) = open_reinit_client(
-            Some(&alice_db),
-            b"tree-rec-alice",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut alice, _) = open_reinit_client(Some(&alice_db), b"tree-rec-alice", &clock);
         alice.hydrate_all_stored_groups().unwrap();
         assert!(
             !alice
@@ -6067,13 +5124,8 @@ mod pq {
         drop(p2_initial);
         drop(alice);
 
-        let (mut alice_reopened, _) = open_reinit_client(
-            Some(&alice_db),
-            b"tree-rec-alice",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut alice_reopened, _) =
+            open_reinit_client(Some(&alice_db), b"tree-rec-alice", &clock);
         alice_reopened.hydrate_all_stored_groups().unwrap();
         assert_eq!(
             alice_reopened
@@ -6096,93 +5148,38 @@ mod pq {
         // for `expected_new_gid`, verify the 9th refuses cleanly with `ResourceRefused`, and
         // verify Alice's genuine Epoch-1 `ReInit` Welcome STILL defers into the dedicated ReInit
         // bucket without being starved, then joins automatically using `expected_tree` on settle.
-        {
-            let maintenance = bob_storage.maintenance_storage().unwrap();
-            let mut state = maintenance
-                .group_maintenance(&old_gid)
-                .unwrap()
-                .unwrap_or_else(|| GroupMaintenanceState {
-                    group_id: old_gid.clone(),
-                    enrolled_at: None,
-                    periodic_enrolled: false,
-                    last_own_leaf_rotation_at: None,
-                    next_periodic_rotation_at: None,
-                    leaf_refresh_due_at: None,
-                    post_join_history: None,
-                    reinit_request: None,
-                    reinit_candidates: Vec::new(),
-                    reinit_auto_upgrade: None,
-                });
-            state.reinit_candidates.push(ReInitCandidate {
-                group_id: old_gid.clone(),
-                source_epoch: EpochId(1),
-                old_ciphersuite: u16::from(DEFAULT_CIPHERSUITE),
-                commit_id: sha256_id(b"cand-bucket-iso"),
-                content_commit_id: sha256_id(b"cand-bucket-iso"),
-                commit_digest: [0u8; 32],
-                actor: alice_reopened.self_id(),
-                old_creator_leaf_index: 0,
-                local_was_committer_leaf: false,
-                proposal_tls: Vec::new(),
-                new_group_id: expected_new_gid.clone(),
-                new_version: 1,
-                new_ciphersuite: u16::from(PQ_SUITE),
-                new_extensions_tls: Vec::new(),
-                primary_creator_signature_key: vec![0x77; 1952],
-                old_leaf_keys: Vec::new(),
-                former_members: Vec::new(),
-            });
-            maintenance.put_group_maintenance(&state).unwrap();
-        }
+        store_reinit_candidate(
+            &bob_storage,
+            &old_gid,
+            expected_new_gid.clone(),
+            alice_reopened.self_id(),
+            sha256_id(b"cand-bucket-iso"),
+        );
         drop(bob);
         drop(bob_storage);
-        let (mut bob, bob_storage) = open_reinit_client(
-            Some(&bob_db),
-            b"tree-rec-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut bob, bob_storage) = open_reinit_client(Some(&bob_db), b"tree-rec-bob", &clock);
         bob.hydrate_all_stored_groups().unwrap();
 
         for i in 0u8..9u8 {
             let seed = format!("bucket-ext-{i}");
-            let (mut ext, _) = open_reinit_client(
-                None,
-                seed.as_bytes(),
-                &[DEFAULT_CIPHERSUITE],
-                &[],
-                clock.clone(),
-            );
-            let kp = bob.fresh_key_package().unwrap();
-            let ext_routing = encode_nostr_routing_v1(
-                &NostrRoutingV1::new([0x90 + i; 32], vec!["wss://relay.ext".to_owned()]).unwrap(),
-            )
-            .unwrap();
-            let (_, created_ext) = ext
-                .create_group_with_chosen_id_and_audit_context(
-                    CreateGroupRequest {
-                        name: format!("Bucket Ext {i}"),
-                        description: String::new(),
-                        members: vec![kp],
-                        required_features: vec![],
-                        app_components: vec![AppComponentData {
-                            component_id: NOSTR_ROUTING_COMPONENT_ID,
-                            data: ext_routing,
-                        }],
-                        initial_admins: vec![],
-                    },
-                    expected_new_gid.clone(),
-                    None,
-                    Timestamp(u64::MAX),
-                    None,
-                )
+            let (builder, _) = reinit_builder(None, seed.as_bytes(), &clock, &[]);
+            let mut ext = builder
+                .supported_ciphersuites([DEFAULT_CIPHERSUITE])
+                .build()
                 .unwrap();
-            let SendResult::FoundingGroupCreated { welcomes: ext_w } = created_ext else {
-                panic!("expected FoundingGroupCreated");
-            };
-            let mut ext_msg = seal_and_bind(&mut ext, &ext_w).into_iter().next().unwrap();
-            ext_msg.timestamp = Timestamp(now_secs);
+
+            let kp = bob.fresh_key_package().unwrap();
+            let ext_msg = external_welcome(
+                &mut ext,
+                routed_group(
+                    format!("Bucket Ext {i}"),
+                    vec![kp],
+                    [0x90 + i; 32],
+                    "wss://relay.ext",
+                ),
+                &expected_new_gid,
+                now_secs,
+            );
             let outcome = ingest_raw(&mut bob, ext_msg).unwrap();
             if i < 8 {
                 assert!(
@@ -6262,56 +5259,23 @@ mod pq {
             let now_secs = SystemWallClock.now().0;
             let clock = FixedWallClock::at(now_secs);
             let open_alice = |clock: &FixedWallClock| {
-                open_reinit_client(
-                    Some(&alice_db),
-                    b"abandon-alice",
-                    &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-                    &[],
-                    clock.clone(),
-                )
+                open_reinit_client(Some(&alice_db), b"abandon-alice", clock)
             };
             let (mut alice, _) = open_alice(&clock);
-            let (mut bob, _) = open_reinit_client(
-                None,
-                b"abandon-bob",
-                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-                &[],
-                clock.clone(),
-            );
+            let (mut bob, _) = open_reinit_client(None, b"abandon-bob", &clock);
             let bob_kp = bob.fresh_key_package().unwrap();
-            let routing = encode_nostr_routing_v1(
-                &NostrRoutingV1::new([0x63; 32], vec!["wss://relay.abandon".to_owned()]).unwrap(),
-            )
-            .unwrap();
-            let (old_gid, created) = alice
-                .create_group(CreateGroupRequest {
-                    name: "Abandoned Phase 2".into(),
-                    description: String::new(),
-                    members: vec![bob_kp],
-                    required_features: vec![],
-                    app_components: vec![AppComponentData {
-                        component_id: NOSTR_ROUTING_COMPONENT_ID,
-                        data: routing,
-                    }],
-                    initial_admins: vec![],
-                })
-                .unwrap();
-            let SendResult::FoundingGroupCreated { welcomes } = created else {
-                panic!("expected FoundingGroupCreated");
-            };
-            let wires = seal_and_bind(&mut alice, &welcomes);
-            assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), old_gid);
+            let old_gid = found_and_join(
+                &mut alice,
+                routed_group(
+                    "Abandoned Phase 2",
+                    vec![bob_kp],
+                    [0x63; 32],
+                    "wss://relay.abandon",
+                ),
+                [&mut bob],
+            );
             exchange_kind_462_463(&mut alice, &old_gid, None, &mut [&mut bob]);
-            let SendResult::GroupEvolution { pending, .. } = alice
-                .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
-                .unwrap()
-            else {
-                panic!("expected GroupEvolution");
-            };
-            alice.confirm_published(pending).unwrap();
-            alice
-                .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
-                .unwrap();
+            settle_phase1(&mut alice, &old_gid, None);
 
             // The crash: the prepared Phase 2's cleanup never runs.
             let crashed = alice.prepare_reinit_phase2_reference(&old_gid).unwrap();
@@ -6396,43 +5360,14 @@ mod pq {
     fn pq_reinit_measurement_writes_nothing_inside_a_committed_transaction() {
         use cgka_traits::storage::StorageProvider as _;
         let clock = FixedWallClock::at(SystemWallClock.now().0);
-        let (mut alice, alice_storage) = open_reinit_client(
-            None,
-            b"measure-alice",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut bob, _) = open_reinit_client(
-            None,
-            b"measure-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock,
-        );
+        let (mut alice, alice_storage) = open_reinit_client(None, b"measure-alice", &clock);
+        let (mut bob, _) = open_reinit_client(None, b"measure-bob", &clock);
         let bob_kp = bob.fresh_key_package().unwrap();
-        let routing = encode_nostr_routing_v1(
-            &NostrRoutingV1::new([0x64; 32], vec!["wss://relay.measure".to_owned()]).unwrap(),
-        )
-        .unwrap();
-        let (old_gid, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "Measured".into(),
-                description: String::new(),
-                members: vec![bob_kp],
-                required_features: vec![],
-                app_components: vec![AppComponentData {
-                    component_id: NOSTR_ROUTING_COMPONENT_ID,
-                    data: routing,
-                }],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes } = created else {
-            panic!("expected FoundingGroupCreated");
-        };
-        let wires = seal_and_bind(&mut alice, &welcomes);
-        assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), old_gid);
+        let old_gid = found_and_join(
+            &mut alice,
+            routed_group("Measured", vec![bob_kp], [0x64; 32], "wss://relay.measure"),
+            [&mut bob],
+        );
         exchange_kind_462_463(&mut alice, &old_gid, None, &mut [&mut bob]);
         let mls_epoch = |group_id: &[u8]| {
             MlsGroup::load(
@@ -6479,53 +5414,22 @@ mod pq {
         let real_now = SystemWallClock.now().0;
         let clock = FixedWallClock::at(real_now);
 
-        let (mut alice, alice_storage) = open_reinit_client(
-            Some(&alice_db),
-            b"ckpt-alice",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut bob, _) = open_reinit_client(
-            Some(&bob_db),
-            b"ckpt-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut carol, _) = open_reinit_client(
-            None,
-            b"ckpt-carol",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut alice, alice_storage) = open_reinit_client(Some(&alice_db), b"ckpt-alice", &clock);
+        let (mut bob, _) = open_reinit_client(Some(&bob_db), b"ckpt-bob", &clock);
+        let (mut carol, _) = open_reinit_client(None, b"ckpt-carol", &clock);
 
         let bob_kp = bob.fresh_key_package().unwrap();
         let carol_kp = carol.fresh_key_package().unwrap();
-        let routing = encode_nostr_routing_v1(
-            &NostrRoutingV1::new([0x66; 32], vec!["wss://relay.ckpt".to_owned()]).unwrap(),
-        )
-        .unwrap();
-        let (gid, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "Checkpoint Same-Key Recover".into(),
-                description: String::new(),
-                members: vec![bob_kp, carol_kp],
-                required_features: vec![],
-                app_components: vec![AppComponentData {
-                    component_id: NOSTR_ROUTING_COMPONENT_ID,
-                    data: routing,
-                }],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes } = created else {
-            panic!("expected FoundingGroupCreated");
-        };
-        let wires = seal_and_bind(&mut alice, &welcomes);
-        assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), gid);
-        assert_eq!(join_raw(&mut carol, wires[1].clone()).unwrap(), gid);
+        let gid = found_and_join(
+            &mut alice,
+            routed_group(
+                "Checkpoint Same-Key Recover",
+                vec![bob_kp, carol_kp],
+                [0x66; 32],
+                "wss://relay.ckpt",
+            ),
+            [&mut bob, &mut carol],
+        );
 
         // Exchange kind 462/463 offers at epoch 1 so Alice caches Bob's PQ offer.
         exchange_kind_462_463(&mut alice, &gid, None, &mut [&mut bob, &mut carol]);
@@ -6548,50 +5452,15 @@ mod pq {
 
         // Advance all 3 peers to epoch 2 so Bob retains an epoch-2 anchor, then fork at epoch 2
         // and drop Bob's anchor so Bob naturally enters `Unrecoverable` (which `sign_group_recovery` requires).
-        let SendResult::GroupEvolution {
-            msg: setup_commit,
-            pending: setup_pending,
-            ..
-        } = alice
-            .send(SendIntent::SelfUpdate {
-                group_id: gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected setup SelfUpdate");
-        };
-        alice.confirm_published(setup_pending).unwrap();
+        let setup_commit = publish_self_update(&mut alice, &gid);
         deliver_and_settle_commit(&mut bob, &gid, setup_commit.clone());
         deliver_and_settle_commit(&mut carol, &gid, setup_commit);
         assert_eq!(bob.epoch(&gid).unwrap(), EpochId(2));
 
-        let SendResult::GroupEvolution {
-            msg: e2_alice_commit,
-            pending: e2_alice_pending,
-            ..
-        } = alice
-            .send(SendIntent::SelfUpdate {
-                group_id: gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected Alice e2 SelfUpdate");
-        };
-        alice.confirm_published(e2_alice_pending).unwrap();
+        let e2_alice_commit = publish_self_update(&mut alice, &gid);
         deliver_and_settle_commit(&mut carol, &gid, e2_alice_commit.clone());
 
-        let SendResult::GroupEvolution {
-            pending: bob_fork_pending,
-            ..
-        } = bob
-            .send(SendIntent::SelfUpdate {
-                group_id: gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected Bob fork SelfUpdate");
-        };
-        bob.confirm_published(bob_fork_pending).unwrap();
+        publish_self_update(&mut bob, &gid);
         drop(bob);
         let bob_storage_reopen = SqliteAccountStorage::open_encrypted(&bob_db, &db_key()).unwrap();
         bob_storage_reopen
@@ -6599,13 +5468,7 @@ mod pq {
             .expect("release Bob epoch-2 anchor");
         drop(bob_storage_reopen);
 
-        let (mut bob, bob_storage) = open_reinit_client(
-            Some(&bob_db),
-            b"ckpt-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut bob, bob_storage) = open_reinit_client(Some(&bob_db), b"ckpt-bob", &clock);
         bob.hydrate_all_stored_groups().unwrap();
         assert!(matches!(
             ingest_raw(&mut bob, e2_alice_commit).unwrap(),
@@ -6636,19 +5499,7 @@ mod pq {
 
         // Carol concurrently commits an Ordinary SelfUpdate at epoch 3 (`e0`), held aside
         // to trigger convergence rewind on Alice.
-        let SendResult::GroupEvolution {
-            msg: carol_self_update,
-            pending: carol_pending,
-            ..
-        } = carol
-            .send(SendIntent::SelfUpdate {
-                group_id: gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected Carol SelfUpdate");
-        };
-        carol.confirm_published(carol_pending).unwrap();
+        let carol_self_update = publish_self_update(&mut carol, &gid);
 
         // Bob (now Unrecoverable) mints a fresh KeyPackage under the SAME signature key and signs a recovery Grant;
         // Alice commits inline Remove+Add (`RecoverMembers`, Priority::Privileged) at 3 -> 4.
@@ -6785,13 +5636,7 @@ mod pq {
         );
         drop(alice_storage);
 
-        let (mut alice, alice_storage) = open_reinit_client(
-            Some(&alice_db),
-            b"ckpt-alice",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut alice, alice_storage) = open_reinit_client(Some(&alice_db), b"ckpt-alice", &clock);
         alice.hydrate_all_stored_groups().unwrap();
         alice
             .converge_stored_openmls_messages_at(&gid, u64::MAX)
@@ -6826,19 +5671,7 @@ mod pq {
         // Complete Alice's required post-replay SelfUpdate (`4 -> 5`), bring Carol onto the winning
         // `RecoverMembers` branch and Bob back via his recovery Welcome, then verify fresh kind
         // 462/463 offer exchange unblocks Phase-1 ReInit.
-        let SendResult::GroupEvolution {
-            msg: post_replay_update,
-            pending: post_replay_pending,
-            ..
-        } = alice
-            .send(SendIntent::SelfUpdate {
-                group_id: gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected Alice post-replay SelfUpdate");
-        };
-        alice.confirm_published(post_replay_pending).unwrap();
+        let post_replay_update = publish_self_update(&mut alice, &gid);
 
         deliver_and_settle_commit(&mut carol, &gid, rec_msg);
         deliver_and_settle_commit(&mut carol, &gid, post_replay_update.clone());
@@ -6874,70 +5707,27 @@ mod pq {
         let real_now = SystemWallClock.now().0;
         let clock = FixedWallClock::at(real_now);
 
-        let (mut alice, _) = open_reinit_client(
-            None,
-            b"defer-open-alice",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut bob, _) = open_reinit_client(
-            None,
-            b"defer-open-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut carol, carol_storage) = open_reinit_client(
-            Some(&carol_db),
-            b"defer-open-carol",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut alice, _) = open_reinit_client(None, b"defer-open-alice", &clock);
+        let (mut bob, _) = open_reinit_client(None, b"defer-open-bob", &clock);
+        let (mut carol, carol_storage) =
+            open_reinit_client(Some(&carol_db), b"defer-open-carol", &clock);
 
         let bob_kp = bob.fresh_key_package().unwrap();
         let carol_kp = carol.fresh_key_package().unwrap();
-        let routing = encode_nostr_routing_v1(
-            &NostrRoutingV1::new([0x64; 32], vec!["wss://relay.defer.open".to_owned()]).unwrap(),
-        )
-        .unwrap();
-        let (old_gid, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "Deferred Open ReInit".into(),
-                description: String::new(),
-                members: vec![bob_kp, carol_kp],
-                required_features: vec![],
-                app_components: vec![AppComponentData {
-                    component_id: NOSTR_ROUTING_COMPONENT_ID,
-                    data: routing,
-                }],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes } = created else {
-            panic!("expected FoundingGroupCreated");
-        };
-        let wires = seal_and_bind(&mut alice, &welcomes);
-        assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), old_gid);
-        assert_eq!(join_raw(&mut carol, wires[1].clone()).unwrap(), old_gid);
+        let old_gid = found_and_join(
+            &mut alice,
+            routed_group(
+                "Deferred Open ReInit",
+                vec![bob_kp, carol_kp],
+                [0x64; 32],
+                "wss://relay.defer.open",
+            ),
+            [&mut bob, &mut carol],
+        );
 
         exchange_kind_462_463(&mut alice, &old_gid, None, &mut [&mut bob, &mut carol]);
 
-        let SendResult::GroupEvolution {
-            msg: p1_msg,
-            pending: p1_pending,
-            ..
-        } = alice
-            .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
-            .unwrap()
-        else {
-            panic!("expected Phase-1 GroupEvolution");
-        };
-        alice.confirm_published(p1_pending).unwrap();
-        alice
-            .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
-            .unwrap();
+        let p1_msg = settle_phase1(&mut alice, &old_gid, None);
         let p2_out = alice.complete_reinit_phase2(&old_gid).unwrap();
         let new_gid = p2_out.new_group_id.clone();
 
@@ -6976,13 +5766,8 @@ mod pq {
 
         // Reopen with deferred hydration ONLY: startup restores the settled tombstone directly
         // without populating `unhydrated_groups` or eagerly joining `new_gid`.
-        let (mut carol_reopened, carol_reopened_storage) = open_reinit_client(
-            Some(&carol_db),
-            b"defer-open-carol",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock,
-        );
+        let (mut carol_reopened, carol_reopened_storage) =
+            open_reinit_client(Some(&carol_db), b"defer-open-carol", &clock);
         carol_reopened.hydrate_stable_groups_from_storage().unwrap();
         assert!(carol_reopened.unhydrated_group_ids().is_empty());
         assert!(carol_reopened.has_pending_deferred_reinit_welcomes());
@@ -7033,49 +5818,20 @@ mod pq {
         let real_now = SystemWallClock.now().0;
         let clock = FixedWallClock::at(real_now);
 
-        let (mut alice, _) = open_reinit_client(
-            None,
-            b"respond-retry-alice",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut bob, bob_storage) = open_reinit_client(
-            Some(&bob_db),
-            b"respond-retry-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut alice, _) = open_reinit_client(None, b"respond-retry-alice", &clock);
+        let (mut bob, bob_storage) =
+            open_reinit_client(Some(&bob_db), b"respond-retry-bob", &clock);
 
         let bob_kp = bob.fresh_key_package().unwrap();
-        let (gid, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "Retry Offer Group".into(),
-                description: String::new(),
-                members: vec![bob_kp],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes } = created else {
-            panic!("expected FoundingGroupCreated");
-        };
-        let wires = seal_and_bind(&mut alice, &welcomes);
-        assert_eq!(
-            join_raw(&mut bob, wires.into_iter().next().unwrap()).unwrap(),
-            gid
+        let gid = found_and_join(
+            &mut alice,
+            group_request("Retry Offer Group", vec![bob_kp]),
+            [&mut bob],
         );
 
         // Part A: `PendingPublish` refusal must NOT mark `request_id` answered in storage.
         let req1_id = "a".repeat(64);
-        let SendResult::ApplicationMessage { msg: req1_msg, .. } = alice
-            .send_reinit_key_package_request(&gid, PQ_SUITE, Some(req1_id.clone()))
-            .unwrap()
-        else {
-            panic!("expected ApplicationMessage for req1");
-        };
+        let req1_msg = send_kind_462(&mut alice, &gid, Some(req1_id.clone()));
         assert_eq!(bob.ingest(req1_msg).unwrap(), IngestOutcome::Processed);
         let (sender1, sender_leaf1, ev1) = extract_latest_reinit_request(&mut bob, &gid);
 
@@ -7101,11 +5857,7 @@ mod pq {
             ),
             "expected Stable-send transition refusal, got {refused:?}"
         );
-        let answered_before_retry = bob_storage
-            .private_key_package_storage()
-            .unwrap()
-            .list_issued_private_key_packages()
-            .unwrap()
+        let answered_before_retry = stored_private_packages(&bob_storage)
             .into_iter()
             .any(|pkg| {
                 matches!(
@@ -7146,12 +5898,7 @@ mod pq {
         // Part B: storage fault while persisting outbound `kind 463` must NOT mark `request_id`
         // answered across retry or restart.
         let req2_id = "b".repeat(64);
-        let SendResult::ApplicationMessage { msg: req2_msg, .. } = alice
-            .send_reinit_key_package_request(&gid, PQ_SUITE, Some(req2_id.clone()))
-            .unwrap()
-        else {
-            panic!("expected ApplicationMessage for req2");
-        };
+        let req2_msg = send_kind_462(&mut alice, &gid, Some(req2_id.clone()));
         assert_eq!(bob.ingest(req2_msg).unwrap(), IngestOutcome::Processed);
         let (sender2, sender_leaf2, ev2) = extract_latest_reinit_request(&mut bob, &gid);
 
@@ -7174,11 +5921,7 @@ mod pq {
         bob_storage
             .execute_batch_for_test("DROP TRIGGER test_fail_reinit_offer_msg_insert;")
             .unwrap();
-        let answered_after_fault = bob_storage
-            .private_key_package_storage()
-            .unwrap()
-            .list_issued_private_key_packages()
-            .unwrap()
+        let answered_after_fault = stored_private_packages(&bob_storage)
             .into_iter()
             .any(|pkg| {
                 matches!(
@@ -7191,13 +5934,7 @@ mod pq {
         drop(bob);
         drop(bob_storage);
 
-        let (mut bob_reopened, _) = open_reinit_client(
-            Some(&bob_db),
-            b"respond-retry-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock,
-        );
+        let (mut bob_reopened, _) = open_reinit_client(Some(&bob_db), b"respond-retry-bob", &clock);
         bob_reopened.hydrate_all_stored_groups().unwrap();
 
         let SendResult::ApplicationMessage {
@@ -7226,9 +5963,6 @@ mod pq {
 
     #[test]
     fn reinit_terminal_wipe_retains_lineage_guard_and_rejects_old_branch_welcome() {
-        use cgka_traits::app_components::{
-            AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, encode_nostr_routing_v1,
-        };
         use cgka_traits::storage::{GroupStorage as _, StorageError};
 
         let now_secs = SystemWallClock.now().0;
@@ -7236,74 +5970,29 @@ mod pq {
         let dir = tempfile::tempdir().unwrap();
         let bob_db = dir.path().join("bob-wipe.sqlite3");
 
-        let (mut alice, _alice_storage) = open_reinit_client(
-            None,
-            b"wipe-alice",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut bob, bob_storage) = open_reinit_client(
-            Some(&bob_db),
-            b"wipe-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut carol, _carol_storage) = open_reinit_client(
-            None,
-            b"wipe-carol",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut alice, _alice_storage) = open_reinit_client(None, b"wipe-alice", &clock);
+        let (mut bob, bob_storage) = open_reinit_client(Some(&bob_db), b"wipe-bob", &clock);
+        let (mut carol, _carol_storage) = open_reinit_client(None, b"wipe-carol", &clock);
 
         let bob_kp = bob.fresh_key_package().unwrap();
         let carol_kp = carol.fresh_key_package().unwrap();
-        let routing = encode_nostr_routing_v1(
-            &NostrRoutingV1::new([0x66; 32], vec!["wss://relay.wipe.example".to_owned()]).unwrap(),
-        )
-        .unwrap();
-        let (old_gid, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "ReInit Wipe Anti-Rollback".into(),
-                description: String::new(),
-                members: vec![bob_kp, carol_kp],
-                required_features: vec![],
-                app_components: vec![AppComponentData {
-                    component_id: NOSTR_ROUTING_COMPONENT_ID,
-                    data: routing,
-                }],
+        let old_gid = found_and_join(
+            &mut alice,
+            CreateGroupRequest {
                 initial_admins: vec![carol.self_id()],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes } = created else {
-            panic!("expected FoundingGroupCreated");
-        };
-        let wires = seal_and_bind(&mut alice, &welcomes);
-        assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), old_gid);
-        assert_eq!(join_raw(&mut carol, wires[1].clone()).unwrap(), old_gid);
+                ..routed_group(
+                    "ReInit Wipe Anti-Rollback",
+                    vec![bob_kp, carol_kp],
+                    [0x66; 32],
+                    "wss://relay.wipe.example",
+                )
+            },
+            [&mut bob, &mut carol],
+        );
 
         exchange_kind_462_463(&mut alice, &old_gid, None, &mut [&mut bob, &mut carol]);
 
-        let SendResult::GroupEvolution {
-            msg: phase1_commit_msg,
-            pending: phase1_pending,
-            ..
-        } = alice
-            .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution from prepare_reinit_commit");
-        };
-        alice.confirm_published(phase1_pending).unwrap();
-        assert_eq!(
-            alice
-                .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
-                .unwrap()
-                .convergence_status,
-            ConvergenceStatus::Settled
-        );
+        let phase1_commit_msg = settle_phase1(&mut alice, &old_gid, None);
         let phase2 = alice.complete_reinit_phase2(&old_gid).unwrap();
         let new_gid = phase2.new_group_id.clone();
 
@@ -7337,13 +6026,8 @@ mod pq {
         assert!(bob_storage.reinit_successor(&old_gid).unwrap().is_some());
         drop(bob_storage);
 
-        let (mut bob_reopened, bob_reopened_storage) = open_reinit_client(
-            Some(&bob_db),
-            b"wipe-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
+        let (mut bob_reopened, bob_reopened_storage) =
+            open_reinit_client(Some(&bob_db), b"wipe-bob", &clock);
         bob_reopened.hydrate_all_stored_groups().unwrap();
         assert!(matches!(
             bob_reopened.group_record(&old_gid),
@@ -7454,13 +6138,8 @@ mod pq {
         drop(bob_reopened);
         drop(bob_reopened_storage);
 
-        let (mut bob_after_forget_new, bob_after_forget_new_storage) = open_reinit_client(
-            Some(&bob_db),
-            b"wipe-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock,
-        );
+        let (mut bob_after_forget_new, bob_after_forget_new_storage) =
+            open_reinit_client(Some(&bob_db), b"wipe-bob", &clock);
         bob_after_forget_new.hydrate_all_stored_groups().unwrap();
         assert!(matches!(
             bob_after_forget_new.epoch_state(&old_gid),
@@ -7489,19 +6168,51 @@ mod pq {
         );
     }
 
+    fn register_push(reg: &mut cgka_engine::feature_registry::FeatureRegistry) {
+        use cgka_traits::capabilities::{CapabilityRequirement, RequirementLevel};
+        use cgka_traits::push_notifications::{
+            PUSH_NOTIFICATIONS_V2_CAPABILITY, PUSH_NOTIFICATIONS_V2_FEATURE,
+        };
+        reg.register(
+            PUSH_NOTIFICATIONS_V2_FEATURE,
+            CapabilityRequirement {
+                requires: PUSH_NOTIFICATIONS_V2_CAPABILITY,
+                level: RequirementLevel::Optional,
+                description: "marmot-push-v2",
+            },
+        );
+    }
+
+    fn push_reinit_builder(
+        path: &Path,
+        seed: &[u8],
+        clock: &FixedWallClock,
+    ) -> (EngineBuilder<SqliteAccountStorage>, SqliteAccountStorage) {
+        let mut reg = cgka_engine::feature_registry::FeatureRegistry::new();
+        register_push(&mut reg);
+        let (builder, storage) = reinit_builder(
+            Some(path),
+            seed,
+            clock,
+            &[cgka_traits::app_components::LEAF_INSTANCE_COMPONENT_ID],
+        );
+        (
+            builder
+                .feature_registry(reg)
+                .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE]),
+            storage,
+        )
+    }
+
     #[test]
     fn pq_0x0020_push_v2_leaf_instance_and_mldsa44_sign_verify() {
         use cgka_engine::{PushRecordV2VerificationInput, leaf_instance_id_of_leaf};
-        use cgka_traits::app_components::{
-            AppComponentData, LEAF_INSTANCE_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID,
-            NostrRoutingV1, encode_nostr_routing_v1,
-        };
+        use cgka_traits::app_components::LEAF_INSTANCE_COMPONENT_ID;
         use cgka_traits::capabilities::{
             Capability, CapabilityRequirement, Feature, RequirementLevel,
         };
         use cgka_traits::push_notifications::{
-            PUSH_ENCRYPTED_TOKEN_V2_LEN, PUSH_NOTIFICATIONS_V2_FEATURE, PUSH_PLATFORM_APNS_BYTE,
-            PushSignedRecordV2Payload,
+            PUSH_ENCRYPTED_TOKEN_V2_LEN, PUSH_PLATFORM_APNS_BYTE, PushSignedRecordV2Payload,
         };
 
         let dir = tempfile::tempdir().unwrap();
@@ -7514,14 +6225,7 @@ mod pq {
                 description: "MIP-03 SelfRemove",
             },
         );
-        reg.register(
-            PUSH_NOTIFICATIONS_V2_FEATURE,
-            CapabilityRequirement {
-                requires: cgka_traits::push_notifications::PUSH_NOTIFICATIONS_V2_CAPABILITY,
-                level: RequirementLevel::Optional,
-                description: "marmot-push-v2",
-            },
-        );
+        register_push(&mut reg);
 
         let open_pq_push_client = |path: &Path, seed: &[u8]| {
             let storage = SqliteAccountStorage::open_encrypted(path, &db_key()).unwrap();
@@ -7535,7 +6239,7 @@ mod pq {
                 .protocol_profile(cgka_traits::group::ProtocolProfile::Current)
                 .feature_registry(reg.clone())
                 .supported_app_components(comps)
-                .peeler(Box::new(MockPeeler))
+                .peeler(Box::new(MockPeeler("multi-suite-mock")))
                 .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
                 .build()
                 .unwrap();
@@ -7554,24 +6258,12 @@ mod pq {
 
         let (gid, created) = alice
             .create_group_with_ciphersuite(
-                CreateGroupRequest {
-                    name: "pq push v2".into(),
-                    description: String::new(),
-                    members: vec![bob_pq_kp],
-                    required_features: vec![],
-                    app_components: vec![AppComponentData {
-                        component_id: NOSTR_ROUTING_COMPONENT_ID,
-                        data: encode_nostr_routing_v1(
-                            &NostrRoutingV1::new(
-                                [0x91_u8; 32],
-                                vec!["wss://pq-relay.example".to_owned()],
-                            )
-                            .unwrap(),
-                        )
-                        .unwrap(),
-                    }],
-                    initial_admins: vec![],
-                },
+                routed_group(
+                    "pq push v2",
+                    vec![bob_pq_kp],
+                    [0x91; 32],
+                    "wss://pq-relay.example",
+                ),
                 PQ_SUITE,
             )
             .unwrap();
@@ -7587,15 +6279,7 @@ mod pq {
         join_raw(&mut bob, sealed[0].clone()).unwrap();
         assert_eq!(bob.own_leaf_instance_id(&gid).unwrap(), None);
 
-        let SendResult::GroupEvolution { msg, pending, .. } = bob
-            .send(SendIntent::SelfUpdate {
-                group_id: gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected SelfUpdate");
-        };
-        bob.confirm_published(pending).unwrap();
+        let msg = publish_self_update(&mut bob, &gid);
         deliver_and_settle_commit(&mut alice, &gid, msg);
 
         let bob_inst = bob
@@ -7703,14 +6387,9 @@ mod pq {
             KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST, ReInitKeyPackageOfferV1,
         };
         use cgka_engine::{PushRecordV2VerificationInput, leaf_instance_id_of_leaf};
-        use cgka_traits::app_components::{
-            AppComponentData, GROUP_REINIT_COMPONENT_ID, LEAF_INSTANCE_COMPONENT_ID,
-            NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, encode_nostr_routing_v1,
-        };
-        use cgka_traits::capabilities::{CapabilityRequirement, RequirementLevel};
+        use cgka_traits::app_components::LEAF_INSTANCE_COMPONENT_ID;
         use cgka_traits::push_notifications::{
-            PUSH_ENCRYPTED_TOKEN_V2_LEN, PUSH_NOTIFICATIONS_V2_CAPABILITY,
-            PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE, PUSH_NOTIFICATIONS_V2_FEATURE,
+            PUSH_ENCRYPTED_TOKEN_V2_LEN, PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE,
             PUSH_PLATFORM_APNS_BYTE, PushSignedRecordV2Payload,
         };
 
@@ -7718,37 +6397,8 @@ mod pq {
         let clock = FixedWallClock::at(now_secs);
         let dir = tempfile::tempdir().unwrap();
 
-        let mut reg = cgka_engine::feature_registry::FeatureRegistry::new();
-        reg.register(
-            PUSH_NOTIFICATIONS_V2_FEATURE,
-            CapabilityRequirement {
-                requires: PUSH_NOTIFICATIONS_V2_CAPABILITY,
-                level: RequirementLevel::Optional,
-                description: "marmot-push-v2",
-            },
-        );
-        let open_push_reinit_client = |path: &Path, seed: &[u8]| {
-            let storage = SqliteAccountStorage::open_encrypted(path, &db_key()).unwrap();
-            let (proof_signer, _) = RecordingProofSigner::new(seed);
-            let mut comps: std::collections::BTreeSet<u16> = default_group_components();
-            comps.insert(NOSTR_ROUTING_COMPONENT_ID);
-            comps.insert(GROUP_REINIT_COMPONENT_ID);
-            comps.insert(LEAF_INSTANCE_COMPONENT_ID);
-            EngineBuilder::new(storage.clone())
-                .identity(valid_identity(seed))
-                .account_identity_proof_signer(proof_signer)
-                .protocol_profile(cgka_traits::group::ProtocolProfile::Current)
-                .feature_registry(reg.clone())
-                .supported_app_components(comps.into_iter().collect::<Vec<_>>())
-                .maintenance_sources(
-                    Arc::new(clock.clone()),
-                    Arc::new(cgka_traits::maintenance::OsEntropy),
-                )
-                .peeler(Box::new(MockPeeler))
-                .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
-                .build()
-                .unwrap()
-        };
+        let open_push_reinit_client =
+            |path: &Path, seed: &[u8]| push_reinit_builder(path, seed, &clock).0.build().unwrap();
 
         let mut alice =
             open_push_reinit_client(&dir.path().join("alice.sqlite3"), b"pq-reinit-push-alice");
@@ -7756,43 +6406,19 @@ mod pq {
             open_push_reinit_client(&dir.path().join("bob.sqlite3"), b"pq-reinit-push-bob");
 
         let bob_kp = bob.fresh_key_package().unwrap();
-        let routing_data = encode_nostr_routing_v1(
-            &NostrRoutingV1::new([0x24; 32], vec!["wss://relay.old.example".to_owned()]).unwrap(),
-        )
-        .unwrap();
-        let (old_gid, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "ReInit Push v2".into(),
-                description: String::new(),
-                members: vec![bob_kp],
-                required_features: vec![],
-                app_components: vec![AppComponentData {
-                    component_id: NOSTR_ROUTING_COMPONENT_ID,
-                    data: routing_data,
-                }],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes } = created else {
-            panic!("expected FoundingGroupCreated");
-        };
-        let wires = seal_and_bind(&mut alice, &welcomes);
-        assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), old_gid);
+        let old_gid = found_and_join(
+            &mut alice,
+            routed_group(
+                "ReInit Push v2",
+                vec![bob_kp],
+                [0x24; 32],
+                "wss://relay.old.example",
+            ),
+            [&mut bob],
+        );
 
         // Bob installs 0x8013 in G_old and signs an Ed25519 PushSignedRecordV2 on G_old.
-        let SendResult::GroupEvolution {
-            msg: bob_up,
-            pending: bob_pending,
-            ..
-        } = bob
-            .send(SendIntent::SelfUpdate {
-                group_id: old_gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected SelfUpdate");
-        };
-        bob.confirm_published(bob_pending).unwrap();
+        let bob_up = publish_self_update(&mut bob, &old_gid);
         deliver_and_settle_commit(&mut alice, &old_gid, bob_up);
 
         let alice_old_inst = alice.own_leaf_instance_id(&old_gid).unwrap().unwrap();
@@ -7816,12 +6442,7 @@ mod pq {
         assert_eq!(bob_old_sig.owner_sig.len(), 64);
 
         // Exchange kind 462/463 manually so we can inspect the kind 463 offer's KeyPackage leaf.
-        let SendResult::ApplicationMessage { msg: req_msg, .. } = alice
-            .send_reinit_key_package_request(&old_gid, PQ_SUITE, None)
-            .unwrap()
-        else {
-            panic!("expected kind 462 request");
-        };
+        let req_msg = send_kind_462(&mut alice, &old_gid, None);
         assert_eq!(bob.ingest(req_msg).unwrap(), IngestOutcome::Processed);
         let (req_sender, req_leaf, req_app) = extract_latest_reinit_request(&mut bob, &old_gid);
         assert_eq!(req_app.kind, KIND_REINIT_KEY_PACKAGE_REQUEST);
@@ -7879,21 +6500,7 @@ mod pq {
         );
 
         // Phase 1 ReInit Commit (`0x0001 -> 0x0020`).
-        let SendResult::GroupEvolution {
-            msg: phase1_commit_msg,
-            pending: phase1_pending,
-            ..
-        } = alice
-            .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
-            .unwrap()
-        else {
-            panic!("expected ReInit commit");
-        };
-        alice.confirm_published(phase1_pending).unwrap();
-        let pass = alice
-            .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
-            .unwrap();
-        assert_eq!(pass.convergence_status, ConvergenceStatus::Settled);
+        let phase1_commit_msg = settle_phase1(&mut alice, &old_gid, None);
 
         // Phase 2: Alice founds Epoch-1 G_new (0x0020) with fresh non-zero 0x8013 != alice_old_inst.
         let phase2 = alice.complete_reinit_phase2(&old_gid).unwrap();
@@ -7919,19 +6526,7 @@ mod pq {
         // Joining surviving member receives its G_new leaf from the 463 KeyPackage without 0x8013 yet.
         assert_eq!(bob.own_leaf_instance_id(&new_gid).unwrap(), None);
 
-        let SendResult::GroupEvolution {
-            msg: bob_new_up,
-            pending: bob_new_pending,
-            ..
-        } = bob
-            .send(SendIntent::SelfUpdate {
-                group_id: new_gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected SelfUpdate on G_new");
-        };
-        bob.confirm_published(bob_new_pending).unwrap();
+        let bob_new_up = publish_self_update(&mut bob, &new_gid);
         deliver_and_settle_commit(&mut alice, &new_gid, bob_new_up);
 
         let bob_new_inst = bob
@@ -8004,15 +6599,11 @@ mod pq {
         use cgka_traits::MaintenanceStorage as _;
         use cgka_traits::app_components::{
             APP_COMPONENTS_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID, GroupReInitOriginV1,
-            LEAF_INSTANCE_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1,
-            encode_components_list, encode_group_reinit_origin_v1, encode_nostr_routing_v1,
+            NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, encode_components_list,
+            encode_group_reinit_origin_v1, encode_nostr_routing_v1,
         };
-        use cgka_traits::capabilities::{CapabilityRequirement, RequirementLevel};
         use cgka_traits::ingest::ProposalRejectionCategory;
-        use cgka_traits::push_notifications::{
-            PUSH_NOTIFICATIONS_V2_CAPABILITY, PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE,
-            PUSH_NOTIFICATIONS_V2_FEATURE,
-        };
+        use cgka_traits::push_notifications::PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE;
         use cgka_traits::transport::{
             Timestamp, TransportEnvelope, TransportMessage, TransportSource,
         };
@@ -8026,37 +6617,12 @@ mod pq {
 
         let clock = FixedWallClock::at(SystemWallClock.now().0);
         let dir = tempfile::tempdir().unwrap();
-        let mut reg = cgka_engine::feature_registry::FeatureRegistry::new();
-        reg.register(
-            PUSH_NOTIFICATIONS_V2_FEATURE,
-            CapabilityRequirement {
-                requires: PUSH_NOTIFICATIONS_V2_CAPABILITY,
-                level: RequirementLevel::Optional,
-                description: "marmot-push-v2",
-            },
-        );
         let open_client = |path: &Path, seed: &[u8]| {
-            let storage = SqliteAccountStorage::open_encrypted(path, &db_key()).unwrap();
-            let (proof_signer, _) = RecordingProofSigner::new(seed);
-            let mut comps: std::collections::BTreeSet<u16> = default_group_components();
-            comps.insert(NOSTR_ROUTING_COMPONENT_ID);
-            comps.insert(GROUP_REINIT_COMPONENT_ID);
-            comps.insert(LEAF_INSTANCE_COMPONENT_ID);
-            let engine = EngineBuilder::new(storage.clone())
-                .identity(valid_identity(seed))
-                .account_identity_proof_signer(proof_signer)
-                .peeler(Box::new(MockPeeler))
-                .feature_registry(reg.clone())
-                .ciphersuite(DEFAULT_CIPHERSUITE)
-                .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
-                .supported_app_components(comps)
-                .maintenance_sources(
-                    Arc::new(clock.clone()),
-                    Arc::new(cgka_traits::maintenance::OsEntropy),
-                )
-                .build()
-                .unwrap();
-            (engine, storage)
+            let (builder, storage) = push_reinit_builder(path, seed, &clock);
+            (
+                builder.ciphersuite(DEFAULT_CIPHERSUITE).build().unwrap(),
+                storage,
+            )
         };
 
         let run_case = |suffix: &str, require_f2e3: bool| {
@@ -8076,29 +6642,16 @@ mod pq {
                 .to_vec();
             let bob_kp = bob.fresh_key_package().unwrap();
 
-            let initial_routing = encode_nostr_routing_v1(
-                &NostrRoutingV1::new([0x44; 32], vec!["wss://relay.example".into()]).unwrap(),
-            )
-            .unwrap();
-            let (gid, created) = alice
-                .create_group(CreateGroupRequest {
-                    name: "reinit f2e3 test".into(),
-                    description: String::new(),
-                    members: vec![bob_kp],
-                    required_features: vec![],
-                    app_components: vec![cgka_traits::app_components::AppComponentData {
-                        component_id: NOSTR_ROUTING_COMPONENT_ID,
-                        data: initial_routing,
-                    }],
-                    initial_admins: vec![],
-                })
-                .unwrap();
-            let welcomes = match created {
-                SendResult::FoundingGroupCreated { welcomes } => welcomes,
-                other => panic!("expected FoundingGroupCreated, got {other:?}"),
-            };
-            let sealed = seal_and_bind(&mut alice, &welcomes);
-            join_raw(&mut bob, sealed[0].clone()).unwrap();
+            let gid = found_and_join(
+                &mut alice,
+                routed_group(
+                    "reinit f2e3 test",
+                    vec![bob_kp],
+                    [0x44; 32],
+                    "wss://relay.example",
+                ),
+                [&mut bob],
+            );
             assert!(alice.group_all_leaves_advertise_push_v2(&gid).unwrap());
             assert!(bob.group_all_leaves_advertise_push_v2(&gid).unwrap());
 
@@ -8331,27 +6884,19 @@ mod pq {
         let dir = tempfile::tempdir().unwrap();
         let bob_db = dir.path().join("bob-upgrade.sqlite3");
 
-        let (mut alice, _alice_storage) = open_reinit_client(
+        let (mut alice, _alice_storage) = open_reinit_client_with_components(
             None,
             b"463-0x8014-alice",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &clock,
             &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
-            clock.clone(),
         );
         // Bob starts WITHOUT 0x8014 support; Carol starts WITH 0x8014 support.
-        let (mut bob, bob_storage) = open_reinit_client(
-            Some(&bob_db),
-            b"463-0x8014-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-            &[],
-            clock.clone(),
-        );
-        let (mut carol, carol_storage) = open_reinit_client(
+        let (mut bob, bob_storage) = open_reinit_client(Some(&bob_db), b"463-0x8014-bob", &clock);
+        let (mut carol, carol_storage) = open_reinit_client_with_components(
             None,
             b"463-0x8014-carol",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &clock,
             &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
-            clock.clone(),
         );
 
         let bob_kp = bob.fresh_key_package().unwrap();
@@ -8361,22 +6906,11 @@ mod pq {
             .welcome_wrap_key
             .expect("Carol published KP carries 0x8014");
 
-        let (gid, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "0x8014 Offers".into(),
-                description: String::new(),
-                members: vec![bob_kp, carol_published_kp],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes } = created else {
-            panic!("expected FoundingGroupCreated");
-        };
-        let wires = seal_and_bind(&mut alice, &welcomes);
-        assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), gid);
-        assert_eq!(join_raw(&mut carol, wires[1].clone()).unwrap(), gid);
+        let gid = found_and_join(
+            &mut alice,
+            group_request("0x8014 Offers", vec![bob_kp, carol_published_kp]),
+            [&mut bob, &mut carol],
+        );
 
         // 1. Exchange kind 462 -> 463: Carol emits 0x8014 + delivery_kind=2 wrap_sk; Bob omits 0x8014.
         let req1_id = "1".repeat(64);
@@ -8387,11 +6921,7 @@ mod pq {
             &mut [&mut bob, &mut carol],
         );
 
-        let carol_offers = carol_storage
-            .private_key_package_storage()
-            .unwrap()
-            .list_issued_private_key_packages()
-            .unwrap();
+        let carol_offers = stored_private_packages(&carol_storage);
         assert_eq!(carol_offers.len(), 1);
         let carol_wrap = carol_storage
             .welcome_wrap_key(&carol_offers[0].key_package_ref)
@@ -8458,11 +6988,7 @@ mod pq {
                     .contains(&NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID))
         );
 
-        let bob_offers_before = bob_storage
-            .private_key_package_storage()
-            .unwrap()
-            .list_issued_private_key_packages()
-            .unwrap();
+        let bob_offers_before = stored_private_packages(&bob_storage);
         assert_eq!(bob_offers_before.len(), 1);
         let bob_old_offer_ref = bob_offers_before[0].key_package_ref.clone();
         assert!(
@@ -8479,23 +7005,17 @@ mod pq {
         drop(bob);
         drop(bob_storage);
         clock.set(now_secs + 5);
-        let (mut bob_upgraded, bob_up_storage) = open_reinit_client(
+        let (mut bob_upgraded, bob_up_storage) = open_reinit_client_with_components(
             Some(&bob_db),
             b"463-0x8014-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &clock,
             &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
-            clock.clone(),
         );
         bob_upgraded.hydrate_all_stored_groups().unwrap();
 
-        let SendResult::ApplicationMessage { msg: req2_msg, .. } = alice
-            .send_reinit_key_package_request(&gid, PQ_SUITE, Some("2".repeat(64)))
-            .unwrap()
-        else {
-            panic!("expected ApplicationMessage");
-        };
+        let req2_msg = send_kind_462(&mut alice, &gid, Some("2".repeat(64)));
         assert_eq!(
-            bob_upgraded.ingest(req2_msg.clone()).unwrap(),
+            bob_upgraded.ingest(req2_msg).unwrap(),
             IngestOutcome::Processed
         );
         let (sender2, sender_leaf2, ev2) = extract_latest_reinit_request(&mut bob_upgraded, &gid);
@@ -8505,11 +7025,7 @@ mod pq {
             .expect("upgrade to 0x8014 must mint fresh offer");
         assert!(!plan2.reused_retained_key_package);
         assert_ne!(plan2.key_package_ref, bob_old_offer_ref);
-        let bob_up_offers = bob_up_storage
-            .private_key_package_storage()
-            .unwrap()
-            .list_issued_private_key_packages()
-            .unwrap();
+        let bob_up_offers = stored_private_packages(&bob_up_storage);
         assert_eq!(
             bob_up_offers.len(),
             2,
@@ -8845,11 +7361,7 @@ mod pq {
 
     #[test]
     fn reinit_pq_welcome_kind_442_mixed_fallback_early_defer_reset_cutoff_and_atomic_cleanup() {
-        use cgka_traits::StorageProvider as _;
-        use cgka_traits::app_components::{
-            AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
-            NostrRoutingV1, encode_nostr_routing_v1,
-        };
+        use cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID;
         use cgka_traits::ingest::PqWelcomeProvenance;
         use cgka_traits::peeler::{
             PQ_WELCOME_DELIVERY_KIND_PUBLISHED, PQ_WELCOME_DELIVERY_KIND_REINIT,
@@ -8864,55 +7376,30 @@ mod pq {
             let bob_db = dir.path().join("mixed-bob.sqlite3");
             let carol_db = dir.path().join("mixed-carol.sqlite3");
 
-            let (mut alice, _alice_storage) = open_reinit_client(
+            let (mut alice, _alice_storage) = open_reinit_client_with_components(
                 Some(&alice_db),
                 b"mixed-alice",
-                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &clock,
                 &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
-                clock.clone(),
             );
             // Bob starts without 0x8014, mints a pre-upgrade offer, then upgrades to 0x8014.
             // Carol stays without 0x8014 to test per-recipient fallback without group downgrade!
-            let (mut bob, _) = open_reinit_client(
-                Some(&bob_db),
-                b"mixed-bob",
-                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-                &[],
-                clock.clone(),
-            );
-            let (mut carol, carol_storage) = open_reinit_client(
-                Some(&carol_db),
-                b"mixed-carol",
-                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
-                &[],
-                clock.clone(),
-            );
+            let (mut bob, _) = open_reinit_client(Some(&bob_db), b"mixed-bob", &clock);
+            let (mut carol, carol_storage) =
+                open_reinit_client(Some(&carol_db), b"mixed-carol", &clock);
 
             let bob_kp = bob.fresh_key_package().unwrap();
             let carol_kp = carol.fresh_key_package().unwrap();
-            let routing_data = encode_nostr_routing_v1(
-                &NostrRoutingV1::new([0x71; 32], vec!["wss://relay.mixed.example".into()]).unwrap(),
-            )
-            .unwrap();
-            let (old_gid, created) = alice
-                .create_group(CreateGroupRequest {
-                    name: "Mixed 0x8014 ReInit".into(),
-                    description: String::new(),
-                    members: vec![bob_kp, carol_kp],
-                    required_features: vec![],
-                    app_components: vec![AppComponentData {
-                        component_id: NOSTR_ROUTING_COMPONENT_ID,
-                        data: routing_data,
-                    }],
-                    initial_admins: vec![],
-                })
-                .unwrap();
-            let SendResult::FoundingGroupCreated { welcomes } = created else {
-                panic!("expected FoundingGroupCreated");
-            };
-            let wires = seal_and_bind(&mut alice, &welcomes);
-            assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), old_gid);
-            assert_eq!(join_raw(&mut carol, wires[1].clone()).unwrap(), old_gid);
+            let old_gid = found_and_join(
+                &mut alice,
+                routed_group(
+                    "Mixed 0x8014 ReInit",
+                    vec![bob_kp, carol_kp],
+                    [0x71; 32],
+                    "wss://relay.mixed.example",
+                ),
+                [&mut bob, &mut carol],
+            );
 
             // Round 1: Bob emits pre-upgrade non-0x8014 offer.
             exchange_kind_462_463(
@@ -8923,12 +7410,11 @@ mod pq {
             );
             drop(bob);
             clock.set(now_secs + 5);
-            let (mut bob, bob_storage) = open_reinit_client(
+            let (mut bob, bob_storage) = open_reinit_client_with_components(
                 Some(&bob_db),
                 b"mixed-bob",
-                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &clock,
                 &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
-                clock.clone(),
             );
             bob.hydrate_all_stored_groups().unwrap();
 
@@ -8939,15 +7425,7 @@ mod pq {
                 Some("b".repeat(64)),
                 &mut [&mut bob, &mut carol],
             );
-            assert_eq!(
-                bob_storage
-                    .private_key_package_storage()
-                    .unwrap()
-                    .list_issued_private_key_packages()
-                    .unwrap()
-                    .len(),
-                2
-            );
+            assert_eq!(stored_private_packages(&bob_storage).len(), 2);
             assert_eq!(bob_storage.list_welcome_wrap_keys().unwrap().len(), 1);
             assert_eq!(
                 bob_storage.list_welcome_wrap_keys().unwrap()[0].delivery_kind,
@@ -8955,24 +7433,7 @@ mod pq {
             );
 
             // Phase 1 & Phase 2 on Alice.
-            let SendResult::GroupEvolution {
-                msg: p1_msg,
-                pending: p1_pending,
-                ..
-            } = alice
-                .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
-                .unwrap()
-            else {
-                panic!("expected GroupEvolution");
-            };
-            alice.confirm_published(p1_pending).unwrap();
-            assert_eq!(
-                alice
-                    .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
-                    .unwrap()
-                    .convergence_status,
-                ConvergenceStatus::Settled
-            );
+            let p1_msg = settle_phase1(&mut alice, &old_gid, None);
             let phase2 = complete_reinit_phase2(&mut alice, &old_gid, inline_ratchet_tree);
             let new_gid = phase2.new_group_id.clone();
 
@@ -9004,12 +7465,11 @@ mod pq {
 
             // Idempotent Phase-2 recovery across restart must preserve pq_wrap on Bob's Welcome.
             drop(alice);
-            let (mut alice, _) = open_reinit_client(
+            let (mut alice, _) = open_reinit_client_with_components(
                 Some(&alice_db),
                 b"mixed-alice",
-                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &clock,
                 &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
-                clock.clone(),
             );
             alice.hydrate_all_stored_groups().unwrap();
             let phase2_rec = alice.complete_reinit_phase2(&old_gid).unwrap();
@@ -9048,15 +7508,7 @@ mod pq {
                 "early kind 442 ReInit Welcome must defer: {bob_deferred:?}"
             );
             assert_eq!(bob_storage.list_welcome_wrap_keys().unwrap().len(), 1);
-            assert_eq!(
-                bob_storage
-                    .private_key_package_storage()
-                    .unwrap()
-                    .list_issued_private_key_packages()
-                    .unwrap()
-                    .len(),
-                2
-            );
+            assert_eq!(stored_private_packages(&bob_storage).len(), 2);
 
             // Settle Phase-1 on Bob -> deferred kind 442 auto-joins G_new AND atomically deletes
             // BOTH retained ReInit offers + wrap_sk!
@@ -9067,12 +7519,7 @@ mod pq {
                 "joining G_new must atomically delete delivery_kind=2 wrap_sk"
             );
             assert!(
-                bob_storage
-                    .private_key_package_storage()
-                    .unwrap()
-                    .list_issued_private_key_packages()
-                    .unwrap()
-                    .is_empty(),
+                stored_private_packages(&bob_storage).is_empty(),
                 "joining G_new must delete ALL retained G_old ReInit offers (pre-upgrade + upgraded)"
             );
             assert!(
@@ -9088,14 +7535,7 @@ mod pq {
                 deliver_reinit_welcome(&mut carol, carol_wire, carol_peeled, ext_tree),
                 IngestOutcome::Processed
             );
-            assert!(
-                carol_storage
-                    .private_key_package_storage()
-                    .unwrap()
-                    .list_issued_private_key_packages()
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(stored_private_packages(&carol_storage).is_empty());
 
             // Message exchange on 0x0020 G_new confirms full convergence.
             let SendResult::ApplicationMessage { msg: chat_msg, .. } = alice
@@ -9121,18 +7561,14 @@ mod pq {
     fn reinit_kind_442_welcome_from_blocked_creator_is_refused_preserving_offer_and_wrap_key() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        use cgka_traits::app_components::{
-            AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
-            NostrRoutingV1, encode_nostr_routing_v1,
-        };
+        use cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID;
         use cgka_traits::peeler::{PQ_WELCOME_DELIVERY_KIND_REINIT, WelcomeAuthorBlockChecker};
-        use cgka_traits::storage::KeyPackageBundleStorage as _;
 
         struct ToggleBlock(AtomicBool);
         impl WelcomeAuthorBlockChecker for ToggleBlock {
             fn is_welcome_author_blocked(
                 &self,
-                _author: &cgka_traits::MemberId,
+                _author: &cgka_traits::types::MemberId,
             ) -> cgka_traits::storage::StorageResult<bool> {
                 Ok(self.0.load(Ordering::Relaxed))
             }
@@ -9140,70 +7576,39 @@ mod pq {
 
         let now_secs = SystemWallClock.now().0;
         let clock = FixedWallClock::at(now_secs);
-        let (mut alice, _) = open_reinit_client(
+        let (mut alice, _) = open_reinit_client_with_components(
             None,
             b"blocked-reinit-alice",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &clock,
             &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
-            clock.clone(),
         );
         let block = Arc::new(ToggleBlock(AtomicBool::new(false)));
-        let (mut bob, bob_storage) = open_reinit_client_with_block_checker(
+        let (builder, bob_storage) = reinit_builder(
             None,
             b"blocked-reinit-bob",
-            &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+            &clock,
             &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
-            clock.clone(),
-            Some(block.clone()),
+        );
+        let mut bob = builder
+            .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
+            .welcome_author_block_checker(block.clone())
+            .build()
+            .unwrap();
+
+        let bob_kp = bob.fresh_key_package().unwrap();
+        let old_gid = found_and_join(
+            &mut alice,
+            routed_group(
+                "Blocked ReInit",
+                vec![bob_kp],
+                [0x72; 32],
+                "wss://relay.blocked.example",
+            ),
+            [&mut bob],
         );
 
-        let reinit_wrap_keys = |storage: &SqliteAccountStorage| {
-            storage
-                .list_welcome_wrap_keys()
-                .unwrap()
-                .into_iter()
-                .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT)
-                .count()
-        };
-        let bob_kp = bob.fresh_key_package().unwrap();
-        let routing_data = encode_nostr_routing_v1(
-            &NostrRoutingV1::new([0x72; 32], vec!["wss://relay.blocked.example".into()]).unwrap(),
-        )
-        .unwrap();
-        let (old_gid, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "Blocked ReInit".into(),
-                description: String::new(),
-                members: vec![bob_kp],
-                required_features: vec![],
-                app_components: vec![AppComponentData {
-                    component_id: NOSTR_ROUTING_COMPONENT_ID,
-                    data: routing_data,
-                }],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes } = created else {
-            panic!("expected FoundingGroupCreated");
-        };
-        let wires = seal_and_bind(&mut alice, &welcomes);
-        assert_eq!(join_raw(&mut bob, wires[0].clone()).unwrap(), old_gid);
-
         exchange_kind_462_463(&mut alice, &old_gid, None, &mut [&mut bob]);
-        let SendResult::GroupEvolution {
-            msg: p1_msg,
-            pending: p1_pending,
-            ..
-        } = alice
-            .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution");
-        };
-        alice.confirm_published(p1_pending).unwrap();
-        alice
-            .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
-            .unwrap();
+        let p1_msg = settle_phase1(&mut alice, &old_gid, None);
         let phase2 = complete_reinit_phase2(&mut alice, &old_gid, true);
         let new_gid = phase2.new_group_id.clone();
         let w_bob = phase2
@@ -9236,16 +7641,11 @@ mod pq {
             Err(EngineError::WelcomeAuthorBlocked)
         ));
         assert!(bob.group_context(&new_gid).is_err());
-        assert_eq!(reinit_wrap_keys(&bob_storage), 1);
         assert_eq!(
-            bob_storage
-                .private_key_package_storage()
-                .unwrap()
-                .list_issued_private_key_packages()
-                .unwrap()
-                .len(),
+            wrap_key_count(&bob_storage, PQ_WELCOME_DELIVERY_KIND_REINIT),
             1
         );
+        assert_eq!(stored_private_packages(&bob_storage).len(), 1);
 
         // Unblocking proves the refusal consumed nothing: another delivery of
         // the same Welcome joins.
@@ -9253,68 +7653,47 @@ mod pq {
         bob.join_welcome_with_ratchet_tree(bob_wire, bob_peeled, None)
             .unwrap();
         assert_eq!(bob.group_context(&new_gid).unwrap().epoch().0, 1);
-        assert_eq!(reinit_wrap_keys(&bob_storage), 0);
+        assert_eq!(
+            wrap_key_count(&bob_storage, PQ_WELCOME_DELIVERY_KIND_REINIT),
+            0
+        );
     }
 
     #[test]
     fn reinit_wrap_sk_atomic_cleanup_across_removal_lapse_sweep_dismiss_and_forget() {
-        use cgka_traits::StorageProvider as _;
         use cgka_traits::app_components::{
             NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, REINIT_MAX_OFFER_LIFETIME_SECS,
         };
         use cgka_traits::peeler::{
             PQ_WELCOME_DELIVERY_KIND_PUBLISHED, PQ_WELCOME_DELIVERY_KIND_REINIT,
         };
-        use cgka_traits::storage::KeyPackageBundleStorage as _;
 
         let now_secs = SystemWallClock.now().0;
         let clock = FixedWallClock::at(now_secs);
 
         // Path A: Local removal from G_old deletes local 0x8014 ReInit offer + wrap_sk atomically.
         {
-            let (mut alice, _) = open_reinit_client(
+            let (mut alice, _) = open_reinit_client_with_components(
                 None,
                 b"rm-alice",
-                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &clock,
                 &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
-                clock.clone(),
             );
-            let (mut bob, bob_storage) = open_reinit_client(
+            let (mut bob, bob_storage) = open_reinit_client_with_components(
                 None,
                 b"rm-bob",
-                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &clock,
                 &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
-                clock.clone(),
             );
             let bob_kp = bob.fresh_key_package().unwrap();
-            let (gid, created) = alice
-                .create_group(CreateGroupRequest {
-                    name: "Removal Cleanup".into(),
-                    description: String::new(),
-                    members: vec![bob_kp],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                })
-                .unwrap();
-            let SendResult::FoundingGroupCreated { welcomes } = created else {
-                panic!("expected FoundingGroupCreated");
-            };
-            let wires = seal_and_bind(&mut alice, &welcomes);
-            join_raw(&mut bob, wires[0].clone()).unwrap();
+            let gid = found_and_join(
+                &mut alice,
+                group_request("Removal Cleanup", vec![bob_kp]),
+                [&mut bob],
+            );
             exchange_kind_462_463(&mut alice, &gid, None, &mut [&mut bob]);
-            let reinit_wrap_keys = bob_storage
-                .list_welcome_wrap_keys()
-                .unwrap()
-                .into_iter()
-                .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT)
-                .count();
-            let pub_wrap_keys = bob_storage
-                .list_welcome_wrap_keys()
-                .unwrap()
-                .into_iter()
-                .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_PUBLISHED)
-                .count();
+            let reinit_wrap_keys = wrap_key_count(&bob_storage, PQ_WELCOME_DELIVERY_KIND_REINIT);
+            let pub_wrap_keys = wrap_key_count(&bob_storage, PQ_WELCOME_DELIVERY_KIND_PUBLISHED);
             assert_eq!(reinit_wrap_keys, 1);
             assert_eq!(pub_wrap_keys, 1);
 
@@ -9335,112 +7714,58 @@ mod pq {
             alice.confirm_published(rm_pending).unwrap();
             deliver_and_settle_commit(&mut bob, &gid, rm_msg);
             assert_eq!(
-                bob_storage
-                    .list_welcome_wrap_keys()
-                    .unwrap()
-                    .into_iter()
-                    .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT)
-                    .count(),
+                wrap_key_count(&bob_storage, PQ_WELCOME_DELIVERY_KIND_REINIT),
                 0,
                 "local removal from G_old must delete ReInit offer wrap_sk"
             );
             assert_eq!(
-                bob_storage
-                    .list_welcome_wrap_keys()
-                    .unwrap()
-                    .into_iter()
-                    .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_PUBLISHED)
-                    .count(),
+                wrap_key_count(&bob_storage, PQ_WELCOME_DELIVERY_KIND_PUBLISHED),
                 1,
                 "local removal from G_old must preserve published delivery_kind=1 wrap_sk"
             );
-            assert!(
-                bob_storage
-                    .private_key_package_storage()
-                    .unwrap()
-                    .list_issued_private_key_packages()
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(stored_private_packages(&bob_storage).is_empty());
         }
 
         // Paths B & C: Phase-2 lapse, sweep, explicit dismiss, and forget_group_local all clean wrap_sk.
         for cleanup_mode in ["sweep_lapse", "dismiss", "forget_local"] {
             let clock_case = FixedWallClock::at(now_secs);
-            let (mut alice, _) = open_reinit_client(
+            let (mut alice, _) = open_reinit_client_with_components(
                 None,
                 b"clean-alice",
-                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &clock_case,
                 &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
-                clock_case.clone(),
             );
-            let (mut bob, bob_storage) = open_reinit_client(
+            let (mut bob, bob_storage) = open_reinit_client_with_components(
                 None,
                 b"clean-bob",
-                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &clock_case,
                 &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
-                clock_case.clone(),
             );
-            let (mut carol, carol_storage) = open_reinit_client(
+            let (mut carol, carol_storage) = open_reinit_client_with_components(
                 None,
                 b"clean-carol",
-                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                &clock_case,
                 &[NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID],
-                clock_case.clone(),
             );
             let bob_kp = bob.fresh_key_package().unwrap();
             let bob_pub_ref = key_package_ref_of(&bob_kp);
             let carol_kp = carol.fresh_key_package().unwrap();
-            let (old_gid, created) = alice
-                .create_group(CreateGroupRequest {
-                    name: format!("Cleanup {cleanup_mode}"),
-                    description: String::new(),
-                    members: vec![bob_kp, carol_kp],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                })
-                .unwrap();
-            let SendResult::FoundingGroupCreated { welcomes } = created else {
-                panic!("expected FoundingGroupCreated");
-            };
-            let wires = seal_and_bind(&mut alice, &welcomes);
-            join_raw(&mut bob, wires[0].clone()).unwrap();
-            join_raw(&mut carol, wires[1].clone()).unwrap();
+            let old_gid = found_and_join(
+                &mut alice,
+                group_request(format!("Cleanup {cleanup_mode}"), vec![bob_kp, carol_kp]),
+                [&mut bob, &mut carol],
+            );
             exchange_kind_462_463(&mut alice, &old_gid, None, &mut [&mut bob, &mut carol]);
             assert_eq!(
-                bob_storage
-                    .list_welcome_wrap_keys()
-                    .unwrap()
-                    .into_iter()
-                    .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT)
-                    .count(),
+                wrap_key_count(&bob_storage, PQ_WELCOME_DELIVERY_KIND_REINIT),
                 1
             );
             assert_eq!(
-                carol_storage
-                    .list_welcome_wrap_keys()
-                    .unwrap()
-                    .into_iter()
-                    .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT)
-                    .count(),
+                wrap_key_count(&carol_storage, PQ_WELCOME_DELIVERY_KIND_REINIT),
                 1
             );
 
-            let SendResult::GroupEvolution {
-                msg: p1_msg,
-                pending: p1_pending,
-                ..
-            } = alice
-                .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
-                .unwrap()
-            else {
-                panic!("expected GroupEvolution");
-            };
-            alice.confirm_published(p1_pending).unwrap();
-            alice
-                .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
-                .unwrap();
+            let p1_msg = settle_phase1(&mut alice, &old_gid, None);
             deliver_and_settle_commit(&mut bob, &old_gid, p1_msg.clone());
             deliver_and_settle_commit(&mut carol, &old_gid, p1_msg);
 
@@ -9462,32 +7787,17 @@ mod pq {
                 _ => unreachable!(),
             }
             assert_eq!(
-                bob_storage
-                    .list_welcome_wrap_keys()
-                    .unwrap()
-                    .into_iter()
-                    .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_REINIT)
-                    .count(),
+                wrap_key_count(&bob_storage, PQ_WELCOME_DELIVERY_KIND_REINIT),
                 0,
                 "{cleanup_mode}: bob's delivery_kind=2 wrap_sk must be deleted"
             );
             assert_eq!(
-                bob_storage
-                    .list_welcome_wrap_keys()
-                    .unwrap()
-                    .into_iter()
-                    .filter(|w| w.delivery_kind == PQ_WELCOME_DELIVERY_KIND_PUBLISHED)
-                    .count(),
+                wrap_key_count(&bob_storage, PQ_WELCOME_DELIVERY_KIND_PUBLISHED),
                 1,
                 "{cleanup_mode}: bob's published delivery_kind=1 wrap_sk must remain intact"
             );
             assert!(
-                bob_storage
-                    .private_key_package_storage()
-                    .unwrap()
-                    .list_issued_private_key_packages()
-                    .unwrap()
-                    .is_empty(),
+                stored_private_packages(&bob_storage).is_empty(),
                 "{cleanup_mode}: bob's ReInit offer record must be deleted"
             );
             let _ = bob_pub_ref;
