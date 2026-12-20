@@ -350,18 +350,7 @@ async fn file_attachment_resume_survives_irregular_chunks_and_publishes_authenti
             "{request}"
         );
         assert!(request.contains("if-range: \"v1\""));
-        respond(
-            &mut socket,
-            "206 Partial Content",
-            &format!(
-                "ETag: \"v1\"\r\nContent-Range: bytes {prefix}-{}/{}\r\n",
-                cipher.len() - 1,
-                cipher.len()
-            ),
-            &cipher[prefix..],
-            cipher.len() - prefix,
-        )
-        .await;
+        send_remaining_bytes(&mut socket, &cipher, prefix).await;
     });
     let (dir, client, store, job) = claimed_download(&reference).await;
     let mut context = resume_context(&store, &job, dir.path(), &reference);
@@ -845,6 +834,22 @@ async fn respond(
         .unwrap();
     socket.write_all(body).await.unwrap();
 }
+
+async fn send_remaining_bytes(socket: &mut tokio::net::TcpStream, cipher: &[u8], prefix: usize) {
+    respond(
+        socket,
+        "206 Partial Content",
+        &format!(
+            "ETag: \"v1\"\r\nContent-Range: bytes {prefix}-{}/{}\r\n",
+            cipher.len() - 1,
+            cipher.len()
+        ),
+        &cipher[prefix..],
+        cipher.len() - prefix,
+    )
+    .await;
+}
+
 async fn listener_fixture(
     body: &[u8],
 ) -> (
@@ -886,18 +891,7 @@ async fn attachment_resume_interrupted_transfer_reopens_and_publishes_verified_b
             "{request}"
         );
         assert!(request.contains("if-range: \"v1\"\r\n"));
-        respond(
-            &mut socket,
-            "206 Partial Content",
-            &format!(
-                "ETag: \"v1\"\r\nContent-Range: bytes {prefix}-{}/{}\r\n",
-                cipher.len() - 1,
-                cipher.len()
-            ),
-            &cipher[prefix..],
-            cipher.len() - prefix,
-        )
-        .await;
+        send_remaining_bytes(&mut socket, &cipher, prefix).await;
     });
     let (dir, client, store, old) = claimed_download(&reference).await;
     let prepared = prepare(&client, reference.clone());

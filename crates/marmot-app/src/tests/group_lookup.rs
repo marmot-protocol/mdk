@@ -43,23 +43,6 @@ async fn group_fixture() -> (tempfile::TempDir, MarmotApp, GroupId, GroupId) {
     (dir, app, group_id, other_id)
 }
 
-fn group_connection(app: &MarmotApp) -> rusqlite::Connection {
-    let path = app.account_storage_path("alice");
-    let keys = app.account_home().load_signing_keys("alice").unwrap();
-    let key = app
-        .sqlcipher_key("alice", &keys, &path, SqlcipherDatabaseKind::Session)
-        .unwrap();
-    storage_sqlite::expect_uncounted_writes_for_test(&path);
-    let connection = rusqlite::Connection::open(path).unwrap();
-    storage_sqlite::open_hardened_sqlcipher(
-        &connection,
-        &key,
-        storage_sqlite::SqlCipherHardening::cipher_only(),
-    )
-    .unwrap();
-    connection
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyed_group_matches_list() {
     let (_dir, app, group_id, _) = group_fixture().await;
@@ -113,7 +96,7 @@ async fn keyed_group_matches_list() {
         assert!(!group.disbanded);
     }
 
-    let connection = group_connection(&app);
+    let connection = fault_connection(&app);
     // Candidate existence gates the composer without decoding the unused blob.
     connection.execute(
         "INSERT INTO cgka_disband_candidates(group_id,commit_id,record) VALUES (?1,X'01',X'00')",
@@ -153,7 +136,7 @@ async fn group_reads_skip_seen_events() {
     app.save_state(&state).unwrap();
     let listed = app.groups("alice").unwrap();
     let keyed = app.group("alice", &id_hex).unwrap();
-    let connection = group_connection(&app);
+    let connection = fault_connection(&app);
     connection.execute_batch("DROP TABLE seen_events").unwrap();
     assert!(app.load_state("alice").is_err());
     assert!(app.groups("alice").unwrap() == listed);
@@ -166,7 +149,7 @@ async fn keyed_read_ignores_other_rows() {
     let (_dir, app, group_id, other_id) = group_fixture().await;
     let id_hex = hex::encode(group_id.as_slice());
     let keyed = app.group("alice", &id_hex).unwrap();
-    let connection = group_connection(&app);
+    let connection = fault_connection(&app);
     // Corrupt unrelated rows must not be read by the keyed path.
     connection
         .execute(

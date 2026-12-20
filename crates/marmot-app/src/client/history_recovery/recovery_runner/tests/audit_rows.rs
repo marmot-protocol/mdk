@@ -55,6 +55,15 @@ fn suspended_host(
     host
 }
 
+fn stalling_host(account: &Account, clock: &Clock, route: &Route, t0: u64) -> Arc<TestHost> {
+    let floor = t0 - HOUR;
+    let relay = stalling_relay([1; 32], floor).build();
+    let host = grouped_host(account, clock, route, &relay);
+    account.goal(route, floor);
+    host.tails.stand(route, RELAY, t0);
+    host
+}
+
 /// The fetch rows recorded so far, each with its group, taken with every
 /// other row.
 fn fetched(host: &TestHost) -> Vec<(Option<Vec<u8>>, AuditEventKind)> {
@@ -178,11 +187,7 @@ async fn recovery_runner_audits_a_fetch_its_relay_never_answered() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_audits_a_unit_breaking_and_parking() {
     let (account, clock, t0, route) = group_account();
-    let floor = t0 - HOUR;
-    let relay = stalling_relay([1; 32], floor).build();
-    let host = grouped_host(&account, &clock, &route, &relay);
-    account.goal(&route, floor);
-    host.tails.stand(&route, RELAY, t0);
+    let host = stalling_host(&account, &clock, &route, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
     let broken = RecoveryUnitState::Broken(RecoveryUnitBreak::NoProgress);
     while account
@@ -473,11 +478,7 @@ fn recovery_runner_audits_a_remainder_the_retention_floor_parked_and_widened() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_never_marks_a_best_effort_fetch_as_a_probe() {
     let (account, clock, t0, route) = group_account();
-    let floor = t0 - HOUR;
-    let relay = stalling_relay([1; 32], floor).build();
-    let host = grouped_host(&account, &clock, &route, &relay);
-    account.goal(&route, floor);
-    host.tails.stand(&route, RELAY, t0);
+    let host = stalling_host(&account, &clock, &route, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
     let broken = RecoveryUnitState::Broken(RecoveryUnitBreak::NoProgress);
     while account

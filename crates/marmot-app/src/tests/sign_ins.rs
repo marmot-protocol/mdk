@@ -688,6 +688,28 @@ async fn a_rejection_before_any_device_group_founds_the_roster() {
     assert_eq!(report.slots[&laptop_slot], SlotOutcome::KnownDevice);
 }
 
+fn linked_pair(account: &Account) -> impl Future<Output = (AppClient, AppClient, GroupId, usize)> {
+    crate::client::boxed(move || async move {
+        let relay = &account.relay;
+        let mut phone = account.open(0).await;
+        published_primary_key_package(&mut phone, relay).await;
+        let mut laptop = account.open(1).await;
+        published_primary_key_package(&mut laptop, relay).await;
+        phone.check_sign_ins().await.unwrap();
+        laptop.check_sign_ins().await.unwrap();
+        let link = link_for(&founding_suite_key_package(&laptop), 0x5a, &phone);
+        laptop
+            .dev_record_confirmed_device_link(link.clone())
+            .unwrap();
+        let group = phone.dev_create_device_group(link).await.unwrap();
+        let mut cursor = 0;
+        deliver_new(&mut laptop, relay, &mut cursor).await;
+        laptop.sync().await.unwrap();
+        assert_eq!(laptop.trusted_device_group().unwrap(), Some(group.clone()));
+        (phone, laptop, group, cursor)
+    })
+}
+
 /// Rejecting a sign-in in a device group is one roster commit. A sibling
 /// whose prompt waited for it says it was rejected elsewhere until
 /// dismissed, and prompts about it again only while the roster has lost it.
@@ -695,21 +717,7 @@ async fn a_rejection_before_any_device_group_founds_the_roster() {
 async fn a_rejection_in_the_device_group_reaches_every_sibling() {
     let account = Account::new(3, true);
     let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
-    phone.check_sign_ins().await.unwrap();
-    laptop.check_sign_ins().await.unwrap();
-    let link = link_for(&founding_suite_key_package(&laptop), 0x5a, &phone);
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link).await.unwrap();
-    let mut cursor = 0;
-    deliver_new(&mut laptop, relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
-    assert_eq!(laptop.trusted_device_group().unwrap(), Some(group.clone()));
+    let (mut phone, mut laptop, group, mut cursor) = linked_pair(&account).await;
     // Each knows the other from the roster now.
     assert!(phone.unrecognized_sign_ins().unwrap().is_empty());
     assert!(laptop.unrecognized_sign_ins().unwrap().is_empty());
@@ -819,21 +827,8 @@ async fn a_rejection_in_the_device_group_reaches_every_sibling() {
 async fn a_rejection_the_roster_loses_is_committed_again() {
     let account = Account::new(3, true);
     let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
-    phone.check_sign_ins().await.unwrap();
-    laptop.check_sign_ins().await.unwrap();
-    let link = link_for(&founding_suite_key_package(&laptop), 0x5a, &phone);
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link).await.unwrap();
-    let (mut phone_cursor, mut laptop_cursor) = (0, 0);
-    deliver_new(&mut laptop, relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
-    assert_eq!(laptop.trusted_device_group().unwrap(), Some(group.clone()));
+    let (mut phone, mut laptop, group, mut laptop_cursor) = linked_pair(&account).await;
+    let mut phone_cursor = 0;
 
     let mut tablet = account.open(2).await;
     published_primary_key_package(&mut tablet, relay).await;
@@ -890,21 +885,8 @@ async fn a_rejection_the_roster_loses_is_committed_again() {
 async fn a_link_dropped_before_the_next_pass_asks_again() {
     let account = Account::new(3, true);
     let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
-    phone.check_sign_ins().await.unwrap();
-    laptop.check_sign_ins().await.unwrap();
-    let link = link_for(&founding_suite_key_package(&laptop), 0x5a, &phone);
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link).await.unwrap();
-    let (mut phone_cursor, mut laptop_cursor) = (0, 0);
-    deliver_new(&mut laptop, relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
-    assert_eq!(laptop.trusted_device_group().unwrap(), Some(group.clone()));
+    let (mut phone, mut laptop, group, mut laptop_cursor) = linked_pair(&account).await;
+    let mut phone_cursor = 0;
 
     let mut tablet = account.open(2).await;
     published_primary_key_package(&mut tablet, relay).await;
@@ -994,21 +976,8 @@ async fn a_link_dropped_before_the_next_pass_asks_again() {
 async fn rejections_made_at_once_both_reach_the_roster() {
     let account = Account::new(4, true);
     let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
-    phone.check_sign_ins().await.unwrap();
-    laptop.check_sign_ins().await.unwrap();
-    let link = link_for(&founding_suite_key_package(&laptop), 0x5a, &phone);
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link).await.unwrap();
-    let (mut phone_cursor, mut laptop_cursor) = (0, 0);
-    deliver_new(&mut laptop, relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
-    assert_eq!(laptop.trusted_device_group().unwrap(), Some(group.clone()));
+    let (mut phone, mut laptop, group, mut laptop_cursor) = linked_pair(&account).await;
+    let mut phone_cursor = 0;
 
     let mut tablet = account.open(2).await;
     published_primary_key_package(&mut tablet, relay).await;
@@ -2568,133 +2537,26 @@ mod pq_sign_ins {
         slot_hex: &str,
         created_at: u64,
     ) -> String {
-        use cgka_engine::account_identity_proof::{
-            AccountIdentityProofRequest, AccountIdentityProofSigner,
-            account_identity_proof_component,
-        };
-        use cgka_traits::app_components::{
-            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID,
-            SAFE_AAD_COMPONENT_ID, default_group_components, encode_components_list,
-        };
-        use cgka_traits::group::ProtocolProfile;
-        use cgka_traits::types::MemberId;
-        use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension, Extension};
-        use openmls::prelude::{
-            BasicCredential, Capabilities, CredentialType, CredentialWithKey, ExtensionType,
-            Extensions, KeyPackage as MlsKeyPackage, Lifetime, MlsMessageOut, OpenMlsProvider as _,
-            ProposalType,
-        };
-        use openmls_basic_credential::SignatureKeyPair;
-        use openmls_rust_crypto::OpenMlsRustCrypto;
-        use tls_codec::Serialize as _;
-        use transport_nostr_adapter::NostrKeyPackagePublication;
-
-        struct AccountSigner(Keys);
-        impl AccountIdentityProofSigner for AccountSigner {
-            fn sign_account_identity_proof(
-                &self,
-                request: &AccountIdentityProofRequest,
-            ) -> Result<[u8; 64], String> {
-                Ok(request
-                    .proof_event()?
-                    .finalize(&self.0)
-                    .map_err(|e| e.to_string())?
-                    .sig
-                    .to_bytes())
-            }
-        }
-
         let account_bytes = hex::decode(&account.alice_id).unwrap();
-        let crypto = OpenMlsRustCrypto::default();
-        let kp_signer =
-            SignatureKeyPair::generate(crypto.crypto(), suite.signature_algorithm()).unwrap();
-        let proof = account_identity_proof_component(
+        let kp = package_for_suite(
+            &account.keys,
             &account_bytes,
-            kp_signer.public(),
             suite,
-            suite.signature_algorithm(),
+            advertised_ciphersuites,
             created_at,
-            &AccountSigner(account.keys.clone()),
-        )
-        .unwrap();
-
-        let mut advertised: BTreeSet<u16> = default_group_components().into_iter().collect();
-        advertised.insert(APP_COMPONENTS_COMPONENT_ID);
-        advertised.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
-        let mut dict = AppDataDictionary::new();
-        dict.insert(
-            APP_COMPONENTS_COMPONENT_ID,
-            encode_components_list(&advertised),
+            true,
+            &[],
         );
-        dict.insert(
-            SAFE_AAD_COMPONENT_ID,
-            encode_components_list(&BTreeSet::new()),
+        let mut publication = package_publication(
+            account_bytes,
+            kp,
+            slot_hex.to_owned(),
+            "wss://relay.example",
         );
-        dict.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, proof);
-        let leaf_extensions = Extensions::from_vec(vec![Extension::AppDataDictionary(
-            AppDataDictionaryExtension::new(dict),
-        )])
-        .unwrap();
-
-        let caps = Capabilities::new(
-            None,
-            Some(advertised_ciphersuites),
-            Some(&[ExtensionType::AppDataDictionary, ExtensionType::LastResort]),
-            Some(&[ProposalType::AppDataUpdate, ProposalType::from(10)]),
-            Some(&[CredentialType::Basic]),
-        );
-        let bundle = MlsKeyPackage::builder()
-            .key_package_lifetime(Lifetime::new(30 * 24 * 60 * 60))
-            .leaf_node_capabilities(caps)
-            .leaf_node_extensions(leaf_extensions)
-            .mark_as_last_resort()
-            .build(
-                suite,
-                &crypto,
-                &kp_signer.signer(crypto.crypto()),
-                CredentialWithKey {
-                    credential: BasicCredential::new(account_bytes.clone()).into(),
-                    signature_key: kp_signer.public().into(),
-                },
-            )
-            .unwrap();
-        let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
-            .tls_serialize_detached()
-            .unwrap();
-        let kp =
-            cgka_traits::KeyPackage::new(kp_bytes).with_protocol_profile(ProtocolProfile::Current);
-        let meta = cgka_engine::key_package::key_package_metadata(&kp).unwrap();
-        let event = NostrKeyPackagePublication {
-            client_name: Some("custom-device".into()),
-            account_id: MemberId::new(account_bytes),
-            key_package: kp,
-            key_package_slot_id: slot_hex.to_owned(),
-            key_package_ref: meta.key_package_ref_hex.clone(),
-            mls_ciphersuite: format!("0x{:04x}", meta.ciphersuite),
-            mls_extensions: meta
-                .mls_extensions
-                .iter()
-                .map(|id| format!("0x{id:04x}"))
-                .collect(),
-            mls_proposals: meta
-                .mls_proposals
-                .iter()
-                .map(|id| format!("0x{id:04x}"))
-                .collect(),
-            app_components: meta
-                .app_components
-                .iter()
-                .filter(|id| {
-                    **id >= cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START
-                })
-                .map(|id| format!("0x{id:04x}"))
-                .collect(),
-            publish_endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-        }
-        .to_event_at(created_at)
-        .unwrap();
+        publication.client_name = Some("custom-device".into());
+        let event = publication.to_event_at(created_at).unwrap();
         account.relay.published_events.lock().unwrap().push(event);
-        meta.key_package_ref_hex
+        publication.key_package_ref
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

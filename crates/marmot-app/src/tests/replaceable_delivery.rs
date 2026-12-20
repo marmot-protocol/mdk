@@ -46,25 +46,7 @@ fn quorum_app() -> (
 /// Wait until `SLOW` accepted every `kind` record on its own, then require
 /// that the retry carried the identical signed event.
 async fn assert_completed_to_slow_relay(relay: &ScriptedPushRelayClient, kinds: &[u64]) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let routes = relay.accepted_routes();
-            if kinds
-                .iter()
-                .all(|kind| routes.contains(&(*kind, vec![endpoint(SLOW)])))
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "quorum-cancelled relay never accepted kinds {kinds:?}; routes: {:?}",
-            relay.accepted_routes()
-        )
-    });
+    wait_for_slow_acceptance(relay, kinds).await;
     let events = relay.attempted_events();
     for kind in kinds {
         let ids = events

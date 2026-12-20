@@ -1436,6 +1436,21 @@ fn join_until_welcome<'a>(
     })
 }
 
+fn assert_welcome_refused<'a>(
+    relay: &'a ScriptedPushRelayClient,
+    phone: &'a mut Device,
+    laptop: &'a mut Device,
+) -> impl Future<Output = ()> + 'a {
+    boxed(move || async move {
+        phone.step(relay).await;
+        let group = phone.trusted_group().unwrap();
+        laptop.step(relay).await;
+        assert_eq!(laptop.trust(&group), None);
+        assert!(!laptop.holds(&group));
+        assert_eq!(laptop.trusted_group(), None);
+    })
+}
+
 /// A new device that cancels while waiting for its Welcome withdraws the
 /// engine's expectation first, so the Welcome that comes after is refused
 /// and the device never holds the group.
@@ -1446,12 +1461,7 @@ async fn cancelling_while_joining_refuses_the_welcome() {
     let cancelled = laptop.op(DeviceLinkOp::Cancel).await;
     assert_ended(&cancelled, DeviceLinkEndReason::Cancelled);
     // The phone took the confirmation before the cancel and added the laptop.
-    phone.step(&relay).await;
-    let group = phone.trusted_group().unwrap();
-    laptop.step(&relay).await;
-    assert_eq!(laptop.trust(&group), None);
-    assert!(!laptop.holds(&group));
-    assert_eq!(laptop.trusted_group(), None);
+    assert_welcome_refused(&relay, &mut phone, &mut laptop).await;
 }
 
 /// A new device whose expectation withdrawal fails on Cancel persists the
@@ -1621,12 +1631,7 @@ async fn cancelling_after_restart_while_awaiting_welcome_refuses_late_welcome() 
     );
 
     // Phone adds laptop after laptop restarted and cancelled; laptop refuses it.
-    phone.step(&relay).await;
-    let group = phone.trusted_group().unwrap();
-    laptop.step(&relay).await;
-    assert_eq!(laptop.trust(&group), None);
-    assert!(!laptop.holds(&group));
-    assert_eq!(laptop.trusted_group(), None);
+    assert_welcome_refused(&relay, &mut phone, &mut laptop).await;
 }
 
 /// Even without a reopen or a pairing drive first, a pending durable cancel
@@ -3911,6 +3916,33 @@ async fn incoming_link_activity_is_published_while_its_answer_waits_for_the_sign
     ));
 }
 
+fn reopen_pairing_phone(
+    phone: Device,
+) -> impl Future<
+    Output = (
+        tempfile::TempDir,
+        MarmotApp,
+        String,
+        String,
+        MarmotAppRuntime,
+    ),
+> {
+    boxed(move || async move {
+        let Device {
+            _dir, app, client, ..
+        } = phone;
+        let account_label = client.state.label.clone();
+        drop(client);
+        let account_id_hex = app
+            .account_home()
+            .account(&account_label)
+            .unwrap()
+            .account_id_hex;
+        let runtime = pairing_runtime(&app, &account_label).await;
+        (_dir, app, account_label, account_id_hex, runtime)
+    })
+}
+
 /// A validated incoming request must publish `DeviceLinkActivityChanged` before
 /// `decide_device_links` awaits removal of an unrelated failed link on the
 /// relay, while `DeviceLinkChanged` waits for the drive to finish.
@@ -3925,17 +3957,7 @@ async fn incoming_link_activity_is_published_before_failed_link_removal_publish(
     let failed_record = link_record(&phone, &group_id, &laptop_slot);
     assert_eq!(failed_record.outcome, DeviceLinkOutcome::Pending);
 
-    let Device {
-        _dir, app, client, ..
-    } = phone;
-    let account_label = client.state.label.clone();
-    drop(client);
-    let account_id_hex = app
-        .account_home()
-        .account(&account_label)
-        .unwrap()
-        .account_id_hex;
-    let runtime = pairing_runtime(&app, &account_label).await;
+    let (_dir, app, account_label, account_id_hex, runtime) = reopen_pairing_phone(phone).await;
     let initial = boxed(|| runtime.device_link_snapshot(&account_label))
         .await
         .unwrap();
@@ -4028,17 +4050,7 @@ async fn incoming_link_activity_is_published_before_failed_link_removal_publish(
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn an_unanswered_request_expiring_on_the_timer_emits_device_link_activity_changed() {
     let (relay, [phone, mut laptop]) = alice_devices::<2>().await;
-    let Device {
-        _dir, app, client, ..
-    } = phone;
-    let account_label = client.state.label.clone();
-    drop(client);
-    let account_id_hex = app
-        .account_home()
-        .account(&account_label)
-        .unwrap()
-        .account_id_hex;
-    let runtime = pairing_runtime(&app, &account_label).await;
+    let (_dir, app, account_label, account_id_hex, runtime) = reopen_pairing_phone(phone).await;
 
     // Stamp the request ~2 seconds before REQUEST_TTL_SECS and remove all
     // KeyPackages from the relay so phone cannot answer it (keeping the outbox
@@ -5040,54 +5052,13 @@ async fn pq_device_pairing_resolves_primary_outside_initial_12_event_page() {
     let d_primary: [u8; 32] = hex::decode(&d_primary_hex).unwrap().try_into().unwrap();
     let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
 
-    let now = unix_now_seconds();
-    let old_primary_event = {
-        let mut events = relay.published_events.lock().unwrap();
-        let pos = events
-            .iter()
-            .position(|event| {
-                event.kind == KIND_MARMOT_KEY_PACKAGE
-                    && event.pubkey == alice_id
-                    && event.tag_value("d") == Some(d_primary_hex.as_str())
-            })
-            .expect("laptop primary KeyPackage event");
-        events.remove(pos)
-    };
-    let primary_kp =
-        nostr_directory::key_package_from_record(transport_nostr::DirectoryRelayEventRecord {
-            endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-            event: old_primary_event,
-        })
-        .unwrap()
-        .key_package;
-    let (_kp, aged_primary_event_id, _ref) =
-        super::device_group::sign_and_publish_key_package_event(
-            &laptop.app,
-            "alice",
-            &relay,
-            primary_kp,
-            d_primary,
-            now - 120,
-        );
-    let aged_primary_event_id_hex = hex::encode(aged_primary_event_id);
-
-    for idx in 0..15u8 {
-        let filler_kp = super::device_group::build_test_key_package(
-            &phone.app,
-            "alice",
-            cgka_traits::DEFAULT_CIPHERSUITE_ID,
-            &[cgka_traits::DEFAULT_CIPHERSUITE_ID],
-            now - 60 + u64::from(idx),
-        );
-        let _ = super::device_group::sign_and_publish_key_package_event(
-            &phone.app,
-            "alice",
-            &relay,
-            filler_kp,
-            [0x70 + idx; 32],
-            now - 60 + u64::from(idx),
-        );
-    }
+    let aged_primary_event_id_hex = super::device_group::age_primary_beyond_first_page(
+        &relay,
+        &phone.app,
+        &laptop.app,
+        &alice_id,
+        d_primary,
+    );
 
     // Confirm d_primary sits past the top 12 newest publications.
     let top_12_ids: Vec<String> = {

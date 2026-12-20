@@ -148,7 +148,7 @@ fn staging_a_host_file_reports_progress_and_a_cancelled_one_keeps_nothing() {
     control.cancel();
     assert!(stage_host_source(&media, &catalog.stage_target(1), source).is_err());
     assert_eq!(
-        walk(&media_root(&_store_dir)),
+        crate::tests::files_under(&media_root(&_store_dir)),
         1,
         "only the first staged file is on disk"
     );
@@ -156,23 +156,6 @@ fn staging_a_host_file_reports_progress_and_a_cancelled_one_keeps_nothing() {
 
 fn media_root(directory: &tempfile::TempDir) -> PathBuf {
     directory.path().join("media")
-}
-
-fn walk(path: &Path) -> usize {
-    std::fs::read_dir(path)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| {
-                    if entry.file_type().unwrap().is_dir() {
-                        walk(&entry.path())
-                    } else {
-                        1
-                    }
-                })
-                .sum()
-        })
-        .unwrap_or(0)
 }
 
 /// Scripted Blossom PUT outcomes for fallback tests.
@@ -329,7 +312,7 @@ async fn staged_upload_fails_over_413_then_500_then_succeeds_with_identical_ciph
         "the staged body stays for promotion"
     );
     assert_eq!(
-        walk(&media_root(&_store_dir)),
+        crate::tests::files_under(&media_root(&_store_dir)),
         1,
         "no ciphertext is written"
     );

@@ -88,7 +88,7 @@ impl Fixture {
     }
 
     fn count(&self, query: &str) -> i64 {
-        raw_connection(&self.app)
+        crate::tests::fault_connection(&self.app)
             .query_row(query, [], |r| r.get(0))
             .unwrap()
     }
@@ -129,24 +129,6 @@ impl Fixture {
         .unwrap();
         read
     }
-}
-
-/// A second connection to the account database, for faults and checks.
-fn raw_connection(app: &MarmotApp) -> rusqlite::Connection {
-    let path = app.account_storage_path("alice");
-    let keys = app.account_home().load_signing_keys("alice").unwrap();
-    let key = app
-        .sqlcipher_key("alice", &keys, &path, crate::SqlcipherDatabaseKind::Session)
-        .unwrap();
-    storage_sqlite::expect_uncounted_writes_for_test(&path);
-    let connection = rusqlite::Connection::open(path).unwrap();
-    storage_sqlite::open_hardened_sqlcipher(
-        &connection,
-        &key,
-        storage_sqlite::SqlCipherHardening::cipher_only(),
-    )
-    .unwrap();
-    connection
 }
 
 fn image(seed: u8, len: usize) -> AvatarImage {
@@ -260,7 +242,7 @@ fn database_avatars_move_into_cache_files() {
         let reference = f.publish(owner, &held);
         images.push((reference, held));
     }
-    raw_connection(&f.app)
+    crate::tests::fault_connection(&f.app)
         .execute(
             "UPDATE avatar_assets SET bytes = zeroblob(10) WHERE owner_key = 'chat:cc'",
             [],
