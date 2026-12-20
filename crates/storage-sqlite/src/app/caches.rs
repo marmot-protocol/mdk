@@ -5,10 +5,15 @@
 //! A cache changes shape by a version bump in [`CACHES`], never by a numbered
 //! migration. At account open, [`SqliteAppStorage::install_caches`] compares
 //! each cache's version in `cache_schema_versions` with its registered one.
-//! Where they differ it empties the cache's tables through their own triggers,
-//! drops them, runs the cache's DDL, rebuilds the rows and records the
-//! version, all in one transaction: a failed rebuild leaves the old tables and
-//! version in place and fails the open, as a failed migration does.
+//! Where they differ it either runs the cache's registered
+//! [`InPlaceCacheUpgrade`] — allowed only for schema-only changes (such as
+//! triggers or indexes) where persisted cache rows remain unchanged and only
+//! when the stored version equals `from_version` and `cache.version` equals
+//! `to_version` — or empties the cache's tables through their own triggers,
+//! drops them, runs the cache's DDL, and rebuilds the rows, then records the
+//! version, all in one transaction: a failed upgrade or rebuild leaves the old
+//! tables, triggers and version in place and fails the open, as a failed
+//! migration does.
 //!
 //! The DDL carries every index and trigger on the cache's tables, since
 //! SQLite drops those with the table. Views that name a cache table survive
@@ -23,7 +28,7 @@ use crate::app::reinit_lineage::{has_any_continuity_tx, resolve_reinit_head_hex_
 use crate::app::timeline::{
     rebuild_message_timeline_for_group_tx, rebuild_message_timeline_preserving_recovered_tags_tx,
 };
-use cgka_traits::storage::StorageResult;
+use cgka_traits::storage::{StorageError, StorageResult};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::BTreeSet;
 
@@ -32,13 +37,26 @@ const REINIT_TIMELINE_CONTINUITY_VERSION: i64 = 1;
 const REINIT_UNSTITCHED_DIVIDER_CLEANUP_CACHE: &str = "reinit_unstitched_divider_cleanup";
 const REINIT_UNSTITCHED_DIVIDER_CLEANUP_VERSION: i64 = 1;
 
-/// One cache: its tables, the DDL that creates them and the function that
-/// fills them.
+/// A schema-only cache upgrade from `from_version` to `to_version` (such as
+/// replacing a trigger or index) that leaves every persisted cache row intact.
+/// `install` takes this path only when `installed == Some(from_version)` and
+/// `cache.version == to_version`.
+#[derive(Clone, Copy)]
+pub(crate) struct InPlaceCacheUpgrade {
+    pub(crate) from_version: i64,
+    pub(crate) to_version: i64,
+    pub(crate) apply: fn(&Connection) -> StorageResult<()>,
+}
+
+/// One cache: its tables, the DDL that creates them, an optional in-place
+/// schema-only upgrade from one prior version, and the function that fills
+/// them.
 pub(crate) struct CacheSchema {
     pub(crate) name: &'static str,
     pub(crate) version: i64,
     pub(crate) tables: &'static [&'static str],
     pub(crate) ddl: &'static str,
+    pub(crate) in_place_upgrade: Option<InPlaceCacheUpgrade>,
     pub(crate) rebuild: fn(&Connection, &CacheRebuildContext<'_>) -> StorageResult<()>,
 }
 
@@ -52,8 +70,24 @@ pub struct CacheRebuildContext<'a> {
 /// The chat timeline, rebuilt from `app_events` one group at a time.
 ///
 /// Version 1 is the shape migrations left `message_timeline` in, adopted
-/// without a rebuild by migration 0242. Settle these before the first bump,
-/// since a bump rebuilds every group:
+/// without a rebuild by migration 0242. Version 2 replaces
+/// `attachment_acquisition_source_INSERT` and
+/// `attachment_acquisition_source_UPDATE` in place so each trigger splits its
+/// correlated `NOT EXISTS` across `chat_attachment_history_source` and
+/// `reaction_attachment_history_source` instead of scanning through the
+/// `UNION ALL` view `attachment_history_source` (mdk#4623). Because version 2
+/// advances the cache without adding a numbered schema migration, downgrading
+/// to an older build at the same numbered schema causes that older build to
+/// rebuild `message_timeline` at open (re-running the slow v1 triggers and, for
+/// messages whose `app_events.tags_json` no longer decodes under
+/// `DamagedTagRecovery::TreatAsEmpty`, losing materialized media, reply links,
+/// and modifier-edge targets while also deleting already-downloaded attachment
+/// files via `attachment_acquisition` -> `retained_attachment_bytes` /
+/// `media_file_refs` `ON DELETE CASCADE` -> `media_files` last-ref trigger);
+/// older stable releases at an earlier numbered schema still refuse the
+/// database with `UnsupportedSchemaVersion`.
+///
+/// Settle these before any future bump that drops and rebuilds every group:
 ///
 /// - Damaged tags: the rebuild reads an event's tags as empty once they no
 ///   longer decode, losing the media only `message_timeline` holds and the
@@ -65,9 +99,14 @@ pub struct CacheRebuildContext<'a> {
 ///   'unknown'` get their source back.
 pub(crate) const TIMELINE: CacheSchema = CacheSchema {
     name: "timeline",
-    version: 1,
+    version: 2,
     tables: &["message_timeline"],
-    ddl: include_str!("caches/timeline_v1.sql"),
+    ddl: include_str!("caches/timeline_v2.sql"),
+    in_place_upgrade: Some(InPlaceCacheUpgrade {
+        from_version: 1,
+        to_version: 2,
+        apply: upgrade_timeline_v1_to_v2,
+    }),
     rebuild: rebuild_timeline,
 };
 
@@ -102,6 +141,7 @@ pub(crate) const CHAT_LIST: CacheSchema = CacheSchema {
         "chat_list_unread_ready_groups",
     ],
     ddl: include_str!("caches/chat_list_v5.sql"),
+    in_place_upgrade: None,
     rebuild: rebuild_chat_list,
 };
 
@@ -147,8 +187,16 @@ pub(crate) fn install(
     for cache in caches {
         storage.with_transaction(|| {
             let conn = storage.lock()?;
-            if installed_version_tx(&conn, cache.name)? == Some(cache.version) {
+            let installed = installed_version_tx(&conn, cache.name)?;
+            if installed == Some(cache.version) {
                 return Ok(());
+            }
+            if let Some(upgrade) = cache.in_place_upgrade
+                && installed == Some(upgrade.from_version)
+                && cache.version == upgrade.to_version
+            {
+                (upgrade.apply)(&conn)?;
+                return record_version_tx(&conn, cache.name, cache.version);
             }
             if cache.name == TIMELINE.name {
                 timeline_rebuilt = true;
@@ -166,6 +214,39 @@ pub(crate) fn install(
         })?;
     }
     Ok(timeline_rebuilt)
+}
+
+fn extract_trigger_ddl<'a>(ddl: &'a str, trigger_name: &str) -> StorageResult<&'a str> {
+    let header = format!("CREATE TRIGGER {trigger_name} ");
+    let start = if ddl.starts_with(&header) {
+        0
+    } else {
+        let needle = format!("\n{header}");
+        ddl.find(&needle).map(|idx| idx + 1).ok_or_else(|| {
+            StorageError::Backend(format!("cache DDL missing trigger {trigger_name}"))
+        })?
+    };
+    let rest = &ddl[start..];
+    let end = rest.find("\nEND;").ok_or_else(|| {
+        StorageError::Backend(format!("cache DDL trigger {trigger_name} missing END;"))
+    })?;
+    Ok(&rest[..end + "\nEND;".len()])
+}
+
+/// Upgrade `timeline` from version 1 to version 2 without dropping or
+/// rebuilding `message_timeline` rows: only the two
+/// `attachment_acquisition_source_*` triggers change, and their SQL is taken
+/// verbatim from `timeline_v2.sql` so there is a single source of truth.
+fn upgrade_timeline_v1_to_v2(conn: &Connection) -> StorageResult<()> {
+    let insert_trigger = extract_trigger_ddl(TIMELINE.ddl, "attachment_acquisition_source_INSERT")?;
+    let update_trigger = extract_trigger_ddl(TIMELINE.ddl, "attachment_acquisition_source_UPDATE")?;
+    conn.execute_batch(&format!(
+        "DROP TRIGGER IF EXISTS attachment_acquisition_source_INSERT;\n\
+         DROP TRIGGER IF EXISTS attachment_acquisition_source_UPDATE;\n\
+         {insert_trigger}\n\
+         {update_trigger}"
+    ))
+    .storage()
 }
 
 /// Databases stitched by PR #4170 (including Canary/RC builds from `master`)
