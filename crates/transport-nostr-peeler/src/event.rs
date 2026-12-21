@@ -173,6 +173,14 @@ impl NostrTransportEvent {
         if decode_hex_exact("event signature", signature, 64).is_err() {
             return Err(NostrPeelerError::InvalidSignature);
         }
+        // The SDK can discard extra hex digits when decoding into a 32-byte field.
+        for (name, value) in [("id", &self.id), ("pubkey", &self.pubkey)] {
+            if value.len() != 64 {
+                return Err(NostrPeelerError::Malformed(format!(
+                    "event {name} must be 64 hex digits"
+                )));
+            }
+        }
         let event = Event::from_json(
             serde_json::to_vec(self)
                 .map_err(|e| NostrPeelerError::Malformed(format!("event JSON: {e}")))?,
@@ -648,9 +656,24 @@ mod tests {
             .expect("sign kind-30443");
         let kp_dto = NostrTransportEvent::from_nostr_event(&signed).unwrap();
         assert_eq!(kp_dto.single_tag_value("i").unwrap(), sha384_ref_hex);
-        assert!(kp_dto.to_verified_nostr_event().is_ok());
+        assert_eq!(kp_dto.to_verified_nostr_event().unwrap(), signed);
+        assert_eq!(kp_dto.pubkey.len(), 64);
+        assert_eq!(kp_dto.id.len(), 64);
+        for bytes in [48, 31, 33] {
+            let mut bad_key = kp_dto.clone();
+            bad_key.pubkey = "44".repeat(bytes);
+            let mut bad_id = kp_dto.clone();
+            bad_id.id = "11".repeat(bytes);
+            let errors = [bad_key, bad_id].map(|dto| dto.to_verified_nostr_event().unwrap_err());
+            assert!(
+                matches!(&errors,
+                    [NostrPeelerError::Malformed(key), NostrPeelerError::Malformed(id)]
+                    if key == "event pubkey must be 64 hex digits" && id == "event id must be 64 hex digits"
+                ),
+                "{bytes}-byte fields: {errors:?}"
+            );
+        }
 
-        // Event IDs, pubkeys, NIP-59 `p` tags, and kind-445 `h` tags remain exact 32-byte values.
         let group = group_event(1_700_000_002, vec![vec!["h".into(), "aa".repeat(32)]]);
         assert!(group.to_transport_message().is_ok());
 
@@ -675,13 +698,13 @@ mod tests {
         bad_p.id = bad_p.computed_id();
         assert!(matches!(
             bad_p.to_transport_message(),
-            Err(NostrPeelerError::Malformed(_))
+            Err(NostrPeelerError::Malformed(reason)) if reason == "recipient p tag must be 32 bytes, got 48"
         ));
 
         let bad_h = group_event(1_700_000_002, vec![vec!["h".into(), "aa".repeat(48)]]);
         assert!(matches!(
             bad_h.to_transport_message(),
-            Err(NostrPeelerError::Malformed(_))
+            Err(NostrPeelerError::Malformed(reason)) if reason == "kind-445 h tag must be 32 bytes of lowercase hex"
         ));
     }
 }

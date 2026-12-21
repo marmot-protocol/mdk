@@ -661,10 +661,12 @@ mod tests {
             .unwrap_or_default()
             .as_secs();
 
-        for (label, created_at, retention_seconds) in
-            [("already expired", 1, 1), ("not yet expired", now, 3_600)]
-        {
-            let wrapped = NostrMlsPeeler::default()
+        let peeler = NostrMlsPeeler::default();
+        for (label, created_at, retention_seconds, expired) in [
+            ("already expired", 1, 1, true),
+            ("not yet expired", now, 3_600, false),
+        ] {
+            let wrapped = peeler
                 .wrap_group_message_with_metadata(
                     &payload,
                     &ctx,
@@ -672,14 +674,26 @@ mod tests {
                 )
                 .expect("wrap succeeds");
 
-            NostrMlsPeeler::default()
-                .peel_group_message(
-                    &NostrMlsPeeler::default()
-                        .prepare_group_message(&wrapped)
-                        .unwrap(),
-                    &ctx,
-                )
+            let event = NostrTransportEvent::from_transport_message(&wrapped).unwrap();
+            assert_eq!(event.created_at, created_at);
+            let expiration = event
+                .single_tag_value(EXPIRATION_TAG)
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            assert_eq!(expiration, created_at + retention_seconds);
+            assert_eq!(expiration < now, expired, "{label}");
+            let prepared = peeler.prepare_group_message(&wrapped).unwrap();
+            let peeled = peeler
+                .peel_group_message(&prepared, &ctx)
                 .unwrap_or_else(|err| panic!("{label} event should peel: {err}"));
+            assert_eq!(peeled.group_id, Some(GroupId::new(vec![0x99; 32])));
+            assert_eq!(
+                peeled.content,
+                PeeledContent::MlsMessage {
+                    bytes: b"inner mls bytes".to_vec()
+                }
+            );
         }
     }
 
