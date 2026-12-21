@@ -44,10 +44,8 @@ fn build_carol(
     audit_path: &Path,
 ) -> cgka_engine::Engine<FaultStorage> {
     let id = format!("carol-{label}");
-    EngineBuilder::new(retry_storage(inner, fault, preparation))
+    signed_builder(retry_storage(inner, fault, preparation), id.as_bytes())
         .legacy_compatibility_profile()
-        .identity(pad32(id.as_bytes()))
-        .account_identity_proof_signer(proof_signer(id.as_bytes()))
         .feature_registry(selfremove_registry())
         .peeler(Box::new(RECORD_PEELER))
         .convergence_clock(Arc::new(clock))
@@ -62,9 +60,8 @@ fn build_carol(
 /// direct path, where a wrapper and its content share one id, leaves them.
 fn deferred_row_under_content_id(msg: &TransportMessage, group_id: &GroupId) -> MessageRecord {
     use cgka_traits::message::{DeferredPeelLifecycle, StoredMessagePayload};
-    use sha2::{Digest, Sha256};
     MessageRecord {
-        id: MessageId::new(Sha256::digest(&msg.payload).to_vec()),
+        id: sha256_id(&msg.payload),
         group_id: group_id.clone(),
         epoch: EpochId(1),
         state: MessageState::PeelDeferred,
@@ -97,15 +94,6 @@ fn peeled_in_place(deferred: &MessageRecord, msg: &TransportMessage) -> MessageR
             .unwrap(),
         deferred_peel: None,
         ..deferred.clone()
-    }
-}
-
-fn routed(msg: TransportMessage, group_id: &GroupId) -> TransportMessage {
-    TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..msg
     }
 }
 
@@ -188,16 +176,7 @@ fn failing_catch_up_on_storage(
     if let Some(frank) = frank.as_mut() {
         members.push(frank.fresh_key_package().unwrap());
     }
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: label.into(),
-            description: String::new(),
-            members,
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
+    let (group_id, create) = alice.create_group(group_request(label, members)).unwrap();
     let (welcome, frank_welcome) = match create {
         SendResult::GroupCreated { pending, welcomes } => {
             let mut welcomes = seal_and_bind(&mut alice, &welcomes);
@@ -217,7 +196,7 @@ fn failing_catch_up_on_storage(
             })
             .unwrap()
         {
-            SendResult::Proposal { msg } => Some(routed(msg, &group_id)),
+            SendResult::Proposal { msg } => Some(route_group_message(msg, &group_id)),
             other => panic!("expected Proposal, got {other:?}"),
         };
     }
@@ -244,10 +223,12 @@ fn failing_catch_up_on_storage(
     }
 
     let david_kp = david.fresh_key_package().unwrap();
-    let invite_david = routed(published_invite(&mut alice, &group_id, david_kp), &group_id);
+    let invite_david =
+        route_group_message(published_invite(&mut alice, &group_id, david_kp), &group_id);
     let app_at_two = send_chat(&mut alice, &group_id, "after david");
     let eve_kp = eve.fresh_key_package().unwrap();
-    let invite_eve = routed(published_invite(&mut alice, &group_id, eve_kp), &group_id);
+    let invite_eve =
+        route_group_message(published_invite(&mut alice, &group_id, eve_kp), &group_id);
 
     let ingested = carol.ingest(invite_david.clone()).unwrap();
     assert!(
@@ -274,6 +255,26 @@ fn failing_catch_up_on_storage(
 }
 
 impl FailingCatchUp {
+    fn queue_chat(&mut self) -> SendResult {
+        let payload = cgka_traits::app_event::MarmotAppEvent::new(
+            hex::encode(self.carol.self_id().as_slice()),
+            1_700_000_000,
+            cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
+            vec![],
+            "queued behind the batch",
+        )
+        .encode()
+        .unwrap();
+        self.carol
+            .send(SendIntent::AppMessage {
+                group_id: self.group_id.clone(),
+                payload,
+                expected_epoch: None,
+                only_to_members: None,
+            })
+            .expect("a send during backoff queues")
+    }
+
     /// One scheduler-shaped attempt at the installed clock's time.
     fn attempt(&mut self) -> Result<CanonicalizationResult, OpenMlsProjectionError> {
         let now = self.clock.now().monotonic_ms;
@@ -307,6 +308,17 @@ impl FailingCatchUp {
             .unwrap()
             .expect("a pass is stored")
             .generation
+    }
+
+    fn assert_reopened(&self, parked_generation: u64) {
+        let reopened = self
+            .handle
+            .convergence_pass(&self.group_id)
+            .unwrap()
+            .expect("the reopened pass is stored");
+        assert_eq!(reopened.phase, ConvergencePassPhase::Collecting);
+        assert_eq!(reopened.generation, parked_generation + 1);
+        assert_eq!(reopened.retry, None);
     }
 
     /// Delay the host is told to wait before its next advance.
@@ -417,24 +429,7 @@ fn a_failing_convergence_pass_backs_off_then_parks_after_its_budget() {
         );
         assert_eq!(case.scheduled_delay_ms(), Some(1));
         if failed_attempts == 1 {
-            let payload = cgka_traits::app_event::MarmotAppEvent::new(
-                hex::encode(case.carol.self_id().as_slice()),
-                1_700_000_000,
-                cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
-                vec![],
-                "queued behind the batch",
-            )
-            .encode()
-            .unwrap();
-            let sent = case
-                .carol
-                .send(SendIntent::AppMessage {
-                    group_id: case.group_id.clone(),
-                    payload,
-                    expected_epoch: None,
-                    only_to_members: None,
-                })
-                .expect("a send during backoff queues");
+            let sent = case.queue_chat();
             assert!(
                 matches!(sent, SendResult::Queued { .. }),
                 "the batch still gates sends, got {sent:?}"
@@ -524,14 +519,7 @@ fn new_commit_input_reopens_a_parked_pass_and_an_application_does_not() {
     // A commit the batch does not hold reopens it with a fresh budget.
     case.carol.ingest(case.invite_eve.clone()).unwrap();
     assert!(!case.carol.convergence_pass_parked(&case.group_id).unwrap());
-    let reopened = case
-        .handle
-        .convergence_pass(&case.group_id)
-        .unwrap()
-        .expect("the reopened pass is stored");
-    assert_eq!(reopened.phase, ConvergencePassPhase::Collecting);
-    assert_eq!(reopened.generation, parked_generation + 1);
-    assert_eq!(reopened.retry, None);
+    case.assert_reopened(parked_generation);
     assert!(case.scheduled_delay_ms().is_some_and(|delay| delay > 0));
 
     case.clock.advance_ms(PAST_CUTOFF_MS);
@@ -625,14 +613,7 @@ fn current_epoch_proposal_reopens_a_parked_pass(label: &str, frank_leaves: Frank
         "the proposal paid for one reseed"
     );
     assert!(case.graph_listings() > listings);
-    let reopened = case
-        .handle
-        .convergence_pass(&case.group_id)
-        .unwrap()
-        .expect("the reopened pass is stored");
-    assert_eq!(reopened.phase, ConvergencePassPhase::Collecting);
-    assert_eq!(reopened.generation, parked_generation + 1);
-    assert_eq!(reopened.retry, None);
+    case.assert_reopened(parked_generation);
     assert!(!case.carol.convergence_pass_parked(&case.group_id).unwrap());
 }
 
@@ -672,14 +653,7 @@ fn a_proposal_rewritten_into_an_older_row_reopens_a_parked_pass() {
         .unwrap();
 
     assert!(case.scheduled_delay_ms().is_some_and(|delay| delay > 0));
-    let reopened = case
-        .handle
-        .convergence_pass(&case.group_id)
-        .unwrap()
-        .expect("the reopened pass is stored");
-    assert_eq!(reopened.phase, ConvergencePassPhase::Collecting);
-    assert_eq!(reopened.generation, parked_generation + 1);
-    assert_eq!(reopened.retry, None);
+    case.assert_reopened(parked_generation);
 }
 
 /// The park and the explicit retry pass the engine's liveness gate. A group
@@ -850,24 +824,7 @@ fn structural_progress_waits_out_a_failed_pass_and_idles_a_parked_one() {
     case.carol.drain_pending_convergence_groups();
     case.fault.arm(ALWAYS);
     assert!(case.attempt().is_err());
-    let payload = cgka_traits::app_event::MarmotAppEvent::new(
-        hex::encode(case.carol.self_id().as_slice()),
-        1_700_000_000,
-        cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
-        vec![],
-        "queued behind the batch",
-    )
-    .encode()
-    .unwrap();
-    let sent = case
-        .carol
-        .send(SendIntent::AppMessage {
-            group_id: case.group_id.clone(),
-            payload,
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .expect("a send during backoff queues");
+    let sent = case.queue_chat();
     assert!(matches!(sent, SendResult::Queued { .. }), "got {sent:?}");
     case.carol.drain_events();
 

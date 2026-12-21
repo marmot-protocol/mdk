@@ -13,7 +13,8 @@
 //!   and a peer accepts the refreshed leaf.
 //! - A leaf is reported stale only while a self-update would change it.
 
-use super::fixtures::{builder, found_group, group_request, publish};
+use super::fixtures::{builder, found_group, publish};
+use crate::support::group_request;
 use crate::support::raw_inbox::join_raw;
 use crate::support::{MockPeeler, pad32, selfremove_registry, sha256_id};
 use cgka_engine::Engine;

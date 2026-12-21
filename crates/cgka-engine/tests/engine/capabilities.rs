@@ -6,6 +6,7 @@
 )]
 
 use crate::support::selfremove_registry;
+use crate::support::{group_request, route_group_message};
 use cgka_engine::Engine;
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_traits::EngineError;
@@ -26,8 +27,8 @@ use storage_sqlite::SqliteAccountStorage;
 mod leaf_advertisement;
 use crate::support::raw_inbox::join_raw;
 use fixtures::{
-    apply, builder, confirm_legacy_group, create_legacy_group, group_request, memory, mock_peeler,
-    publish, publish_invite, routed,
+    apply, builder, confirm_legacy_group, create_legacy_group, memory, mock_peeler, publish,
+    publish_invite,
 };
 
 pub(super) mod fixtures {
@@ -63,15 +64,6 @@ pub(super) mod fixtures {
             envelope: TransportEnvelope::GroupMessage {
                 transport_group_id: group_id.as_slice().to_vec(),
             },
-        }
-    }
-
-    pub fn routed(msg: TransportMessage, group_id: &GroupId) -> TransportMessage {
-        TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
         }
     }
 
@@ -129,17 +121,6 @@ pub(super) mod fixtures {
             current_builder(id, storage.clone()).build().unwrap(),
             storage,
         )
-    }
-
-    pub fn group_request(name: &str, members: Vec<KeyPackage>) -> CreateGroupRequest {
-        CreateGroupRequest {
-            name: name.into(),
-            description: String::new(),
-            members,
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        }
     }
 
     pub fn create_legacy_group(
@@ -1016,7 +997,7 @@ fn convergence_refreshes_recipient_required_capabilities_on_upgrade() {
     alice.confirm_published(alice_pending).unwrap();
 
     // Bob ingests via convergence — NOT via confirm.
-    bob.ingest(routed(commit, &gid)).unwrap();
+    bob.ingest(route_group_message(commit, &gid)).unwrap();
     apply(&mut bob, &gid);
 
     // Bob's Marmot record now reflects the upgraded RequiredCapabilities.
@@ -1341,7 +1322,9 @@ fn mixed_device_group() -> MixedDeviceGroup {
             publish_invite(&mut alice, &group_id, device.fresh_key_package().unwrap());
         join_raw(device, welcomes.remove(0)).unwrap();
         for member in &mut joined {
-            member.ingest(routed(msg.clone(), &group_id)).unwrap();
+            member
+                .ingest(route_group_message(msg.clone(), &group_id))
+                .unwrap();
             apply(member, &group_id);
         }
         joined.push(device);
@@ -1405,7 +1388,9 @@ fn a_device_that_lacks_a_capability_withholds_it_until_its_leaf_advertises_it() 
         },
     );
     for member in [&mut alice, &mut carol, &mut bob] {
-        member.ingest(routed(msg.clone(), &group_id)).unwrap();
+        member
+            .ingest(route_group_message(msg.clone(), &group_id))
+            .unwrap();
         apply(member, &group_id);
     }
     assert_test_component(&[&alice, &carol, &bob, &bob_sibling], &group_id, true);

@@ -19,9 +19,9 @@
 use crate::support;
 use cgka_engine::account_identity_proof::account_identity_proof_component;
 use cgka_engine::wire_format::PURE_PLAINTEXT_WIRE_FORMAT_POLICY;
-use cgka_engine::{DEFAULT_CIPHERSUITE, Engine, EngineBuilder};
+use cgka_engine::{DEFAULT_CIPHERSUITE, Engine};
 use cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID;
-use cgka_traits::engine::{CgkaEngine, CreateGroupRequest};
+use cgka_traits::engine::CgkaEngine;
 use cgka_traits::error::EngineError;
 use cgka_traits::storage::{GroupStorage as _, StorageProvider as _};
 use cgka_traits::types::MessageId;
@@ -40,7 +40,7 @@ use openmls_traits::crypto::OpenMlsCrypto as _;
 use openmls_traits::types::{Ciphersuite, HpkeKemType, SignatureScheme, VerifiableCiphersuite};
 use sha2::{Digest, Sha256};
 use storage_sqlite::SqliteAccountStorage;
-use support::pad32;
+use support::{group_request, pad32, signed_builder};
 use tls_codec::{Deserialize as _, Serialize as _};
 
 const PQ_CIPHERSUITES: [Ciphersuite; 3] = [
@@ -298,6 +298,21 @@ fn pq_ml_dsa_interoperates_across_libcrux_and_rust_crypto() {
     }
 }
 
+fn receive_message(
+    group: &mut MlsGroup,
+    provider: &impl OpenMlsProvider,
+    wire: &[u8],
+) -> ProcessedMessageContent {
+    let message = MlsMessageIn::tls_deserialize_exact(wire)
+        .unwrap()
+        .try_into_protocol_message()
+        .unwrap();
+    group
+        .process_message(provider, message)
+        .unwrap()
+        .into_content()
+}
+
 fn round_trip_mls_group<P1: OpenMlsProvider, P2: OpenMlsProvider>(
     suite: Ciphersuite,
     alice_provider: &P1,
@@ -382,14 +397,8 @@ fn round_trip_mls_group<P1: OpenMlsProvider, P2: OpenMlsProvider>(
         .unwrap()
         .tls_serialize_detached()
         .unwrap();
-    let app_in_1 = MlsMessageIn::tls_deserialize_exact(&app_msg_1)
-        .unwrap()
-        .try_into_protocol_message()
-        .unwrap();
-    let ProcessedMessageContent::ApplicationMessage(app_pt_1) = bob_group
-        .process_message(bob_provider, app_in_1)
-        .unwrap()
-        .into_content()
+    let ProcessedMessageContent::ApplicationMessage(app_pt_1) =
+        receive_message(&mut bob_group, bob_provider, &app_msg_1)
     else {
         panic!("expected ApplicationMessage");
     };
@@ -402,14 +411,8 @@ fn round_trip_mls_group<P1: OpenMlsProvider, P2: OpenMlsProvider>(
     bob_group.merge_pending_commit(bob_provider).unwrap();
     let (commit_out, _welcome_opt, _gi_opt) = commit_bundle.into_contents();
     let commit_wire = commit_out.tls_serialize_detached().unwrap();
-    let commit_in = MlsMessageIn::tls_deserialize_exact(&commit_wire)
-        .unwrap()
-        .try_into_protocol_message()
-        .unwrap();
-    let ProcessedMessageContent::StagedCommitMessage(staged) = alice_group
-        .process_message(alice_provider, commit_in)
-        .unwrap()
-        .into_content()
+    let ProcessedMessageContent::StagedCommitMessage(staged) =
+        receive_message(&mut alice_group, alice_provider, &commit_wire)
     else {
         panic!("expected StagedCommitMessage");
     };
@@ -428,14 +431,8 @@ fn round_trip_mls_group<P1: OpenMlsProvider, P2: OpenMlsProvider>(
         .unwrap()
         .tls_serialize_detached()
         .unwrap();
-    let app_in_2 = MlsMessageIn::tls_deserialize_exact(&app_msg_2)
-        .unwrap()
-        .try_into_protocol_message()
-        .unwrap();
-    let ProcessedMessageContent::ApplicationMessage(app_pt_2) = alice_group
-        .process_message(alice_provider, app_in_2)
-        .unwrap()
-        .into_content()
+    let ProcessedMessageContent::ApplicationMessage(app_pt_2) =
+        receive_message(&mut alice_group, alice_provider, &app_msg_2)
     else {
         panic!("expected post-commit ApplicationMessage");
     };
@@ -463,12 +460,11 @@ fn classical_only_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
     );
 
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut engine: Engine<SqliteAccountStorage> = EngineBuilder::new(storage.clone())
-        .identity(pad32(b"pq-gate-check"))
-        .account_identity_proof_signer(support::proof_signer(b"pq-gate-check"))
-        .peeler(Box::new(support::epoch_sealed_peeler::EpochSealedPeeler))
-        .build()
-        .unwrap();
+    let mut engine: Engine<SqliteAccountStorage> =
+        signed_builder(storage.clone(), b"pq-gate-check")
+            .peeler(Box::new(support::epoch_sealed_peeler::EpochSealedPeeler))
+            .build()
+            .unwrap();
 
     // KeyPackage advertisement must be strictly 0x0001 and must not advertise PQ suites.
     let kp = engine.fresh_key_package().unwrap();
@@ -500,14 +496,7 @@ fn classical_only_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
 
     // Group creation must also stay strictly 0x0001.
     let (group_id, _send_result) = engine
-        .create_group(CreateGroupRequest {
-            name: "Strict 0x0001 Group".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("Strict 0x0001 Group", vec![]))
         .unwrap();
 
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
@@ -532,12 +521,11 @@ fn classical_only_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
     // AppDataDictionary, last-resort flag, and valid AccountIdentityProof) except
     // the ciphersuite and corresponding ML-DSA signature scheme.
     let peer_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut peer_engine: Engine<SqliteAccountStorage> = EngineBuilder::new(peer_storage)
-        .identity(pad32(b"pq-gate-peer-0x0001"))
-        .account_identity_proof_signer(support::proof_signer(b"pq-gate-peer-0x0001"))
-        .peeler(Box::new(support::epoch_sealed_peeler::EpochSealedPeeler))
-        .build()
-        .unwrap();
+    let mut peer_engine: Engine<SqliteAccountStorage> =
+        signed_builder(peer_storage, b"pq-gate-peer-0x0001")
+            .peeler(Box::new(support::epoch_sealed_peeler::EpochSealedPeeler))
+            .build()
+            .unwrap();
     let control_0x0001_kp = peer_engine.fresh_key_package().unwrap();
     let control_meta = cgka_engine::key_package_metadata(&control_0x0001_kp).unwrap();
     let MlsMessageBodyIn::KeyPackage(control_kp_in) =
@@ -551,14 +539,7 @@ fn classical_only_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
         .validate(&cgka_engine::provider::new_crypto(), ProtocolVersion::Mls10)
         .unwrap();
 
-    let mut create_req = CreateGroupRequest {
-        name: "Reject PQ Metadata".into(),
-        description: String::new(),
-        members: vec![],
-        required_features: vec![],
-        app_components: vec![],
-        initial_admins: vec![],
-    };
+    let mut create_req = group_request("Reject PQ Metadata", vec![]);
     let requirements = engine.create_key_package_requirements(&create_req).unwrap();
     assert!(
         requirements.supports_metadata(&control_meta),

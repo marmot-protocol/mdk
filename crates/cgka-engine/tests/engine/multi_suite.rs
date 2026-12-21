@@ -7,6 +7,7 @@
 )]
 
 use crate::support;
+use crate::support::group_request;
 use crate::support::raw_inbox::{join_raw, seal_and_bind};
 use crate::support::{FixedClock, MockPeeler, pad32, sha256_id};
 use cgka_engine::account_identity_proof::{
@@ -129,25 +130,9 @@ fn stored_private_packages(
         .unwrap()
 }
 
-fn signed_builder(seed: &[u8]) -> EngineBuilder<SqliteAccountStorage> {
-    EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(pad32(seed))
-        .account_identity_proof_signer(support::proof_signer(seed))
+fn suite_builder(seed: &[u8]) -> EngineBuilder<SqliteAccountStorage> {
+    support::signed_builder(SqliteAccountStorage::in_memory_for_test().unwrap(), seed)
         .peeler(Box::new(PEELER))
-}
-
-pub(super) fn group_request(
-    name: impl Into<String>,
-    members: Vec<KeyPackage>,
-) -> CreateGroupRequest {
-    CreateGroupRequest {
-        name: name.into(),
-        description: String::new(),
-        members,
-        required_features: vec![],
-        app_components: vec![],
-        initial_admins: vec![],
-    }
 }
 
 pub(super) fn routed_group(
@@ -411,7 +396,7 @@ fn default_engine_stays_strictly_lazy_on_0x0001() {
 
 #[test]
 fn builder_deduplicates_supported_ciphersuites_preserving_order() {
-    let engine = signed_builder(b"dedup-suites")
+    let engine = suite_builder(b"dedup-suites")
         .ciphersuite(DEFAULT_CIPHERSUITE)
         .supported_ciphersuites([DEFAULT_CIPHERSUITE, DEFAULT_CIPHERSUITE])
         .build()
@@ -421,7 +406,7 @@ fn builder_deduplicates_supported_ciphersuites_preserving_order() {
     assert_eq!(engine.supported_ciphersuites(), &[DEFAULT_CIPHERSUITE]);
 
     // Primary suite is inserted when omitted from `supported_ciphersuites`.
-    let primary_inserted = signed_builder(b"primary-inserted")
+    let primary_inserted = suite_builder(b"primary-inserted")
         .ciphersuite(DEFAULT_CIPHERSUITE)
         .supported_ciphersuites([])
         .build()
@@ -433,7 +418,7 @@ fn builder_deduplicates_supported_ciphersuites_preserving_order() {
 
     // Off-spec classical suites (e.g. 0x0003, 0x0004) are rejected even alongside 0x0001.
     let non_mandatory = Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519;
-    let err = signed_builder(b"reject-0x0003")
+    let err = suite_builder(b"reject-0x0003")
         .supported_ciphersuites([DEFAULT_CIPHERSUITE, non_mandatory])
         .build();
     assert!(matches!(
@@ -442,7 +427,7 @@ fn builder_deduplicates_supported_ciphersuites_preserving_order() {
             if got == u16::from(non_mandatory)
     ));
 
-    let err = signed_builder(b"reject-ed448")
+    let err = suite_builder(b"reject-ed448")
         .supported_ciphersuites([DEFAULT_CIPHERSUITE, UNSUPPORTED_CLASSICAL_SUITE])
         .build();
     assert!(matches!(
@@ -472,9 +457,7 @@ fn multi_suite_hooks_list_lifecycles_retire_with_known_ref_and_read_leaf_ciphers
             &db_key,
         )
         .unwrap();
-        let engine = EngineBuilder::new(storage.clone())
-            .identity(pad32(b"shared-default-hooks"))
-            .account_identity_proof_signer(support::proof_signer(b"shared-default-hooks"))
+        let engine = support::signed_builder(storage.clone(), b"shared-default-hooks")
             .supported_app_components(supported_app_components.clone())
             .peeler(Box::new(PEELER))
             .build()
@@ -693,9 +676,7 @@ mod pq {
         extra_app_components: &[u16],
         registry: cgka_engine::feature_registry::FeatureRegistry,
     ) -> Engine<SqliteAccountStorage> {
-        EngineBuilder::new(storage)
-            .identity(pad32(seed))
-            .account_identity_proof_signer(support::proof_signer(seed))
+        support::signed_builder(storage, seed)
             .account_identity_proof_v3_signer(support::v3_proof_signer(seed))
             .feature_registry(registry)
             .supported_app_components(
@@ -1590,7 +1571,7 @@ mod pq {
 
     #[test]
     fn pq_builder_deduplicates_supported_ciphersuites_preserving_order() {
-        let engine = signed_builder(b"pq-dedup-suites")
+        let engine = suite_builder(b"pq-dedup-suites")
             .ciphersuite(DEFAULT_CIPHERSUITE)
             .supported_ciphersuites([PQ_SUITE, DEFAULT_CIPHERSUITE, PQ_SUITE])
             .build()
@@ -1601,7 +1582,7 @@ mod pq {
             &[PQ_SUITE, DEFAULT_CIPHERSUITE]
         );
 
-        let primary_inserted = signed_builder(b"pq-primary-inserted")
+        let primary_inserted = suite_builder(b"pq-primary-inserted")
             .ciphersuite(DEFAULT_CIPHERSUITE)
             .supported_ciphersuites([PQ_SUITE])
             .build()
@@ -1614,7 +1595,7 @@ mod pq {
         // Even with post-quantum 0x0020 compiled in, off-spec non-0x0001 classical
         // suites like 0x0003 remain rejected.
         let off_spec_classical = Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519;
-        let err = signed_builder(b"pq-reject-0x0003")
+        let err = suite_builder(b"pq-reject-0x0003")
             .supported_ciphersuites([DEFAULT_CIPHERSUITE, off_spec_classical, PQ_SUITE])
             .build();
         assert!(matches!(
@@ -5743,18 +5724,12 @@ mod pq {
         assert_eq!(bob.ingest(req1_msg).unwrap(), IngestOutcome::Processed);
         let (sender1, sender_leaf1, ev1) = extract_latest_reinit_request(&mut bob, &gid);
 
-        let SendResult::GroupEvolution {
-            msg: bob_upd,
-            pending: bob_upd_pending,
-            ..
-        } = bob
-            .send(SendIntent::SelfUpdate {
+        let (bob_upd, bob_upd_pending) = support::evolution(
+            bob.send(SendIntent::SelfUpdate {
                 group_id: gid.clone(),
             })
-            .unwrap()
-        else {
-            panic!("expected Bob SelfUpdate");
-        };
+            .unwrap(),
+        );
         let refused = bob
             .respond_to_reinit_request(&gid, sender_leaf1, &sender1, &ev1)
             .unwrap_err();
@@ -6218,24 +6193,21 @@ mod pq {
 
         let bob_member_id: [u8; 32] = bob.self_id().as_slice().try_into().unwrap();
         let bob_leaf = load_mls_group(&bob_storage, &gid).own_leaf_index().u32();
+        let token = PushRecordV2VerificationInput {
+            member_id: bob_member_id,
+            leaf_index: bob_leaf,
+            leaf_instance_id: bob_inst,
+            platform: PUSH_PLATFORM_APNS_BYTE,
+            server_pubkey: server_pk,
+            token_fingerprint: fp,
+            owner_ts: 1_700_000_010_000,
+            payload: PushSignedRecordV2Payload::Token {
+                relay_hint: Some("wss://pq-relay.example"),
+                encrypted_token: &enc_token,
+            },
+        };
         let verified = alice
-            .verify_push_record_v2(
-                &gid,
-                &PushRecordV2VerificationInput {
-                    member_id: bob_member_id,
-                    leaf_index: bob_leaf,
-                    leaf_instance_id: bob_inst,
-                    platform: PUSH_PLATFORM_APNS_BYTE,
-                    server_pubkey: server_pk,
-                    token_fingerprint: fp,
-                    owner_ts: 1_700_000_010_000,
-                    payload: PushSignedRecordV2Payload::Token {
-                        relay_hint: Some("wss://pq-relay.example"),
-                        encrypted_token: &enc_token,
-                    },
-                },
-                &signed.owner_sig,
-            )
+            .verify_push_record_v2(&gid, &token, &signed.owner_sig)
             .unwrap()
             .expect("ML-DSA-44 PushSignedRecordV2 verifies in canonical ratchet tree");
         assert_eq!(verified.record_digest_v2, signed.record_digest_v2);
@@ -6245,23 +6217,7 @@ mod pq {
         tampered_sig[10] ^= 0x01;
         assert!(
             alice
-                .verify_push_record_v2(
-                    &gid,
-                    &PushRecordV2VerificationInput {
-                        member_id: bob_member_id,
-                        leaf_index: bob_leaf,
-                        leaf_instance_id: bob_inst,
-                        platform: PUSH_PLATFORM_APNS_BYTE,
-                        server_pubkey: server_pk,
-                        token_fingerprint: fp,
-                        owner_ts: 1_700_000_010_000,
-                        payload: PushSignedRecordV2Payload::Token {
-                            relay_hint: Some("wss://pq-relay.example"),
-                            encrypted_token: &enc_token,
-                        },
-                    },
-                    &tampered_sig,
-                )
+                .verify_push_record_v2(&gid, &token, &tampered_sig)
                 .unwrap()
                 .is_none()
         );
@@ -6270,17 +6226,8 @@ mod pq {
                 .verify_push_record_v2(
                     &gid,
                     &PushRecordV2VerificationInput {
-                        member_id: bob_member_id,
-                        leaf_index: bob_leaf,
                         leaf_instance_id: alice_inst,
-                        platform: PUSH_PLATFORM_APNS_BYTE,
-                        server_pubkey: server_pk,
-                        token_fingerprint: fp,
-                        owner_ts: 1_700_000_010_000,
-                        payload: PushSignedRecordV2Payload::Token {
-                            relay_hint: Some("wss://pq-relay.example"),
-                            encrypted_token: &enc_token,
-                        },
+                        ..token
                     },
                     &signed.owner_sig,
                 )

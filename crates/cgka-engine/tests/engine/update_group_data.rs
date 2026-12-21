@@ -15,6 +15,7 @@
 )]
 
 use crate::support::{MockPeeler, hash_id, pad32, selfremove_registry};
+use crate::support::{group_request, route_group_message};
 
 use cgka_engine::DEFAULT_CIPHERSUITE;
 use cgka_engine::Engine;
@@ -54,9 +55,9 @@ use tls_codec::Serialize as _;
 
 use crate::capabilities::fixtures::{
     account_signer, apply, builder, confirm_legacy_group, create_legacy_group, current,
-    current_builder, current_with_storage, found_group, group_request, legacy, legacy_builder,
+    current_builder, current_with_storage, found_group, legacy, legacy_builder,
     legacy_with_storage, load_group_and_signer, memory, mock_peeler, publish, publish_invite,
-    raw_message, routed, stage,
+    raw_message, stage,
 };
 use crate::support::{
     proof_signer,
@@ -67,7 +68,7 @@ use crate::support::{
 /// are stored and reported under SHA-256 of the recovered MLS bytes, which the
 /// pass-through `MockPeeler` makes equal to `msg.payload`.
 fn content_id(msg: &TransportMessage) -> MessageId {
-    MessageId::new(Sha256::digest(&msg.payload).to_vec())
+    crate::support::sha256_id(&msg.payload)
 }
 
 fn encode_admin_policy_for_test<const N: usize>(mut admins: [&[u8]; N]) -> Vec<u8> {
@@ -143,6 +144,29 @@ fn with_component(component_id: u16) -> Vec<u16> {
     let mut components: Vec<_> = default_group_components().into_iter().collect();
     components.push(component_id);
     components
+}
+
+#[track_caller]
+fn assert_pending_profile(
+    alice: &Engine<SqliteAccountStorage>,
+    gid: &GroupId,
+    name: &str,
+    description: &str,
+) {
+    let projected = alice.group_record(gid).unwrap();
+    assert_eq!(
+        (projected.name.as_str(), projected.description.as_str()),
+        (name, description)
+    );
+    assert_eq!(
+        alice
+            .app_component(gid, GROUP_PROFILE_COMPONENT_ID)
+            .unwrap(),
+        Some(encode_component_vectors(&[
+            b"original",
+            b"orig description"
+        ]))
+    );
 }
 
 fn assert_profile(
@@ -495,20 +519,7 @@ fn update_group_data_renames_group_and_advances_epoch() {
         },
     );
 
-    let projected = alice.group_record(&gid).unwrap();
-    assert_eq!(
-        (projected.name.as_str(), projected.description.as_str()),
-        ("new name", "new desc")
-    );
-    assert_eq!(
-        alice
-            .app_component(&gid, GROUP_PROFILE_COMPONENT_ID)
-            .unwrap(),
-        Some(encode_component_vectors(&[
-            b"original",
-            b"orig description"
-        ]))
-    );
+    assert_pending_profile(&alice, &gid, "new name", "new desc");
     // Alice's projected epoch is 2 already (PendingPublish).
     assert_eq!(alice.epoch(&gid).unwrap().0, 2);
 
@@ -517,7 +528,7 @@ fn update_group_data_renames_group_and_advances_epoch() {
 
     assert_profile(&alice, &gid, "new name", "new desc");
     // Bob ingests the commit and his epoch + name follow.
-    let outcome = bob.ingest(routed(commit, &gid)).unwrap();
+    let outcome = bob.ingest(route_group_message(commit, &gid)).unwrap();
     assert!(matches!(
         outcome,
         cgka_traits::ingest::IngestOutcome::Buffered { .. }
@@ -547,7 +558,7 @@ fn admin_policy_update_promotes_member_who_can_update_group_data() {
         &mut alice,
         component_update(&gid, GROUP_ADMIN_POLICY_COMPONENT_ID, policy),
     );
-    bob.ingest(routed(commit, &gid)).unwrap();
+    bob.ingest(route_group_message(commit, &gid)).unwrap();
     apply(&mut bob, &gid);
 
     assert_eq!(bob.admin_pubkeys(&gid).unwrap().len(), 2);
@@ -577,11 +588,12 @@ fn promoted_member_group_data_update_converges_for_original_admin() {
         &mut alice,
         component_update(&gid, GROUP_ADMIN_POLICY_COMPONENT_ID, policy),
     );
-    bob.ingest(routed(promote_commit, &gid)).unwrap();
+    bob.ingest(route_group_message(promote_commit, &gid))
+        .unwrap();
     apply(&mut bob, &gid);
 
     let bob_commit = publish(&mut bob, rename(&gid, "bob rename"));
-    alice.ingest(routed(bob_commit, &gid)).unwrap();
+    alice.ingest(route_group_message(bob_commit, &gid)).unwrap();
     apply(&mut alice, &gid);
 
     let alice_group = alice_storage.get_group(&gid).unwrap();
@@ -979,11 +991,11 @@ fn unrelated_update_and_invite_preserve_opaque_app_component_for_all_members() {
         &mut alice,
         component_update(&gid, OPAQUE_COMPONENT_ID, OPAQUE_BYTES.to_vec()),
     );
-    bob.ingest(routed(commit, &gid)).unwrap();
+    bob.ingest(route_group_message(commit, &gid)).unwrap();
     apply(&mut bob, &gid);
 
     let commit = publish(&mut alice, rename(&gid, "renamed"));
-    bob.ingest(routed(commit, &gid)).unwrap();
+    bob.ingest(route_group_message(commit, &gid)).unwrap();
     apply(&mut bob, &gid);
 
     assert_eq!(
@@ -1001,7 +1013,7 @@ fn unrelated_update_and_invite_preserve_opaque_app_component_for_all_members() {
     let mut carol = build_with_opaque_component(b"carol", OPAQUE_COMPONENT_ID);
     let carol_kp = carol.fresh_key_package().unwrap();
     let (commit, mut welcomes) = publish_invite(&mut alice, &gid, carol_kp);
-    bob.ingest(routed(commit, &gid)).unwrap();
+    bob.ingest(route_group_message(commit, &gid)).unwrap();
     apply(&mut bob, &gid);
     join_raw(&mut carol, welcomes.remove(0)).expect("new member joins from the invite Welcome");
 
@@ -1155,20 +1167,7 @@ fn update_group_data_publish_failed_rolls_back() {
         },
     );
 
-    let projected = alice.group_record(&gid).unwrap();
-    assert_eq!(
-        (projected.name.as_str(), projected.description.as_str()),
-        ("doomed", "never published")
-    );
-    assert_eq!(
-        alice
-            .app_component(&gid, GROUP_PROFILE_COMPONENT_ID)
-            .unwrap(),
-        Some(encode_component_vectors(&[
-            b"original",
-            b"orig description"
-        ]))
-    );
+    assert_pending_profile(&alice, &gid, "doomed", "never published");
     alice.publish_failed(pending).unwrap();
     assert_eq!(
         alice.prepare_convergence_cutoff_delay_ms(&gid).unwrap(),
@@ -1210,7 +1209,7 @@ fn confirmed_step_down_survives_convergence_after_a_refused_copy() {
     assert_ne!(accepted.msg.id, refused.msg.id);
     alice.confirm_published(accepted.pending).unwrap();
     let accepted_id = accepted.msg.id.clone();
-    bob.ingest(routed(accepted.msg, &gid)).unwrap();
+    bob.ingest(route_group_message(accepted.msg, &gid)).unwrap();
     apply(&mut bob, &gid);
 
     alice.prepare_convergence_cutoff_delay_ms(&gid).unwrap();
@@ -1290,7 +1289,7 @@ fn convergence_refreshes_recipient_marmot_record_name_and_description() {
     );
 
     // Bob ingests via convergence — NOT via `confirm_published`.
-    bob.ingest(routed(commit, &gid)).unwrap();
+    bob.ingest(route_group_message(commit, &gid)).unwrap();
     apply(&mut bob, &gid);
 
     // Bob's epoch advanced (this already worked).
@@ -1323,7 +1322,7 @@ fn convergence_emits_attributed_profile_change_events() {
     let commit = publish(&mut alice, rename(&gid, "new-renamed"));
 
     // Bob applies the rename via the convergence path, not the direct seam.
-    bob.ingest(routed(commit, &gid)).unwrap();
+    bob.ingest(route_group_message(commit, &gid)).unwrap();
     bob.drain_events();
     apply(&mut bob, &gid);
 
@@ -1353,7 +1352,7 @@ fn convergence_emits_attributed_message_retention_change_events() {
 
     let commit = publish(&mut alice, retention(&gid, 60));
 
-    bob.ingest(routed(commit, &gid)).unwrap();
+    bob.ingest(route_group_message(commit, &gid)).unwrap();
     bob.drain_events();
     apply(&mut bob, &gid);
 
@@ -1413,13 +1412,14 @@ fn delayed_app_messages_pin_retention_from_their_source_epoch() {
                 retention,
                 AppMessageRetentionDecision::new(1_700_000_000, 0)
             );
-            routed(msg, &gid)
+            route_group_message(msg, &gid)
         }
         other => panic!("expected ApplicationMessage, got {other:?}"),
     };
 
     let enable_commit = publish(&mut alice, retention(&gid, 60));
-    bob.ingest(routed(enable_commit, &gid)).unwrap();
+    bob.ingest(route_group_message(enable_commit, &gid))
+        .unwrap();
     apply(&mut bob, &gid);
     bob.drain_events();
 
@@ -1466,13 +1466,14 @@ fn delayed_app_messages_pin_retention_from_their_source_epoch() {
                 retention,
                 AppMessageRetentionDecision::new(1_700_000_100, 60)
             );
-            routed(msg, &gid)
+            route_group_message(msg, &gid)
         }
         other => panic!("expected ApplicationMessage, got {other:?}"),
     };
 
     let disable_commit = publish(&mut alice, retention(&gid, 0));
-    bob.ingest(routed(disable_commit, &gid)).unwrap();
+    bob.ingest(route_group_message(disable_commit, &gid))
+        .unwrap();
     apply(&mut bob, &gid);
     bob.drain_events();
 
@@ -1578,8 +1579,12 @@ fn assert_concurrent_rename_withdrawal(
 
     // Deliver both commits to both members. Each rival enters the receiving
     // committer's convergence pass; drive both passes to their settled state.
-    let alice_outcome = alice.ingest(routed(bob_commit.clone(), &gid)).unwrap();
-    let bob_outcome = bob.ingest(routed(alice_commit.clone(), &gid)).unwrap();
+    let alice_outcome = alice
+        .ingest(route_group_message(bob_commit.clone(), &gid))
+        .unwrap();
+    let bob_outcome = bob
+        .ingest(route_group_message(alice_commit.clone(), &gid))
+        .unwrap();
     assert!(
         matches!(alice_outcome, IngestOutcome::Buffered { .. }),
         "the rival rename must enter convergence on alice, got {alice_outcome:?}"
@@ -1671,24 +1676,39 @@ fn assert_concurrent_rename_withdrawal(
     // effect on the losing device are exactly those derivable from accepted
     // commits on the selected branch — one rename, the winner's, attributed to
     // the winner's commit. The loser's own rename is withdrawn.
-    let mut loser_notifications = loser_own;
-    loser_notifications.extend(attributed_state_changes(&loser_after));
-    let surviving = surviving_state_changes(&loser_notifications, &loser_invalidations);
+    assert_surviving_rename(
+        "loser must see exactly the winning rename",
+        loser_own,
+        &loser_after,
+        &loser_invalidations,
+        &canonical_name,
+        &winner_commit_id_on_loser,
+    );
+}
+
+#[track_caller]
+fn assert_surviving_rename(
+    expected: &str,
+    mut own: Vec<(cgka_traits::engine::GroupStateChange, MessageId)>,
+    events: &[cgka_traits::engine::GroupEvent],
+    invalidations: &[(MessageId, cgka_traits::EpochId)],
+    winner_name: &str,
+    winner_origin: &MessageId,
+) {
+    own.extend(attributed_state_changes(events));
+    let surviving = surviving_state_changes(&own, invalidations);
     match surviving.as_slice() {
-        [(GroupStateChange::GroupRenamed { name, .. }, origin)] => {
+        [(cgka_traits::engine::GroupStateChange::GroupRenamed { name, .. }, origin)] => {
             assert_eq!(
-                name, &canonical_name,
+                name, winner_name,
                 "surviving rename must match canonical state"
             );
             assert_eq!(
-                origin, &winner_commit_id_on_loser,
+                origin, winner_origin,
                 "surviving rename must be attributed to the winning commit"
             );
         }
-        other => panic!(
-            "resulting view must hold exactly the winner's rename, got {other:?} \
-             (invalidations {loser_invalidations:?})"
-        ),
+        other => panic!("{expected}, got {other:?} (invalidations {invalidations:?})"),
     }
 }
 
@@ -1791,7 +1811,7 @@ fn rebuilt_engine_convergence_withdraws_own_confirmed_rename_by_stamped_origin()
     // selected and withdraws nothing.
     let winner_outcome = winner
         .engine
-        .ingest(routed(loser.commit.clone(), &gid))
+        .ingest(route_group_message(loser.commit.clone(), &gid))
         .unwrap();
     assert!(
         matches!(winner_outcome, IngestOutcome::Buffered { .. }),
@@ -1815,7 +1835,11 @@ fn rebuilt_engine_convergence_withdraws_own_confirmed_rename_by_stamped_origin()
     let winning_id = content_id(&winner.commit);
     loser
         .engine
-        .buffer_openmls_convergence_message_at(&gid, routed(winner.commit, &gid), 1_000)
+        .buffer_openmls_convergence_message_at(
+            &gid,
+            route_group_message(winner.commit, &gid),
+            1_000,
+        )
         .expect("winning sibling commit buffered on the restarted loser");
     let result = loser
         .engine
@@ -1848,19 +1872,14 @@ fn rebuilt_engine_convergence_withdraws_own_confirmed_rename_by_stamped_origin()
     // Resulting view on the losing device: exactly the winner's rename,
     // attributed to the id the winner's commit carries on THIS device (its
     // content dedup id).
-    let mut loser_notifications = loser.own;
-    loser_notifications.extend(attributed_state_changes(&loser_after));
-    let surviving = surviving_state_changes(&loser_notifications, &loser_invalidations);
-    match surviving.as_slice() {
-        [(GroupStateChange::GroupRenamed { name, .. }, origin)] => {
-            assert_eq!(name, winner.name);
-            assert_eq!(origin, &winning_id);
-        }
-        other => panic!(
-            "resulting view must hold exactly the winner's rename, got {other:?} \
-             (invalidations {loser_invalidations:?})"
-        ),
-    }
+    assert_surviving_rename(
+        "loser must see exactly the winning rename",
+        loser.own,
+        &loser_after,
+        &loser_invalidations,
+        winner.name,
+        &winning_id,
+    );
 }
 
 /// Restart-WINNER variant of the stored-convergence fork: the committer whose
@@ -1893,7 +1912,7 @@ fn rebuilt_engine_convergence_keeps_own_confirmed_rename_when_it_wins_selection(
     let losing_id = hex::encode(content_id(&loser.commit).as_slice());
     winner
         .engine
-        .buffer_openmls_convergence_message_at(&gid, routed(loser.commit, &gid), 1_000)
+        .buffer_openmls_convergence_message_at(&gid, route_group_message(loser.commit, &gid), 1_000)
         .expect("losing sibling commit buffered on the restarted winner");
     let result = winner
         .engine
@@ -1937,24 +1956,22 @@ fn rebuilt_engine_convergence_keeps_own_confirmed_rename_when_it_wins_selection(
 
     // Resulting view on the winner: exactly its own rename, still attributed
     // to the confirm-time stamped origin.
-    let mut winner_notifications = winner.own;
-    winner_notifications.extend(attributed_state_changes(&winner_after));
-    let surviving = surviving_state_changes(&winner_notifications, &winner_invalidations);
-    match surviving.as_slice() {
-        [(GroupStateChange::GroupRenamed { name, .. }, origin)] => {
-            assert_eq!(name, winner.name);
-            assert_eq!(origin, &winner_origin);
-        }
-        other => panic!(
-            "resulting view must hold exactly the winner's own rename, got {other:?} \
-             (invalidations {winner_invalidations:?})"
-        ),
-    }
+    assert_surviving_rename(
+        "winner must see exactly the winning rename",
+        winner.own,
+        &winner_after,
+        &winner_invalidations,
+        winner.name,
+        &winner_origin,
+    );
 
     // The never-restarted loser resolves the same fork through its own
     // convergence pass and lands on the same canonical branch — no
     // group-level fork.
-    let loser_outcome = loser.engine.ingest(routed(winner.commit, &gid)).unwrap();
+    let loser_outcome = loser
+        .engine
+        .ingest(route_group_message(winner.commit, &gid))
+        .unwrap();
     assert!(
         matches!(loser_outcome, IngestOutcome::Buffered { .. }),
         "the winning commit must enter the loser's convergence pass, got {loser_outcome:?}"
@@ -2023,9 +2040,9 @@ fn mutually_rebuilt_engines_converge_on_same_branch_after_concurrent_renames() {
     alice.drain_events();
     bob.drain_events();
     alice
-        .buffer_openmls_convergence_message_at(&gid, routed(bob_commit, &gid), 1_000)
+        .buffer_openmls_convergence_message_at(&gid, route_group_message(bob_commit, &gid), 1_000)
         .expect("bob's sibling commit buffered on restarted alice");
-    bob.buffer_openmls_convergence_message_at(&gid, routed(alice_commit, &gid), 1_000)
+    bob.buffer_openmls_convergence_message_at(&gid, route_group_message(alice_commit, &gid), 1_000)
         .expect("alice's sibling commit buffered on restarted bob");
     let alice_result = alice
         .converge_stored_openmls_messages_at(&gid, 1_000_000)
@@ -2099,32 +2116,22 @@ fn mutually_rebuilt_engines_converge_on_same_branch_after_concurrent_renames() {
     // Resulting views: the winner keeps exactly its own rename; the loser
     // ends with exactly the winner's rename (attributed to the winning
     // commit's content id on the losing device).
-    let mut winner_notifications = winner_own_notifications;
-    winner_notifications.extend(attributed_state_changes(&winner_after));
-    let winner_surviving = surviving_state_changes(&winner_notifications, &winner_invalidations);
-    match winner_surviving.as_slice() {
-        [(GroupStateChange::GroupRenamed { name, .. }, origin)] => {
-            assert_eq!(name, winner_name);
-            assert_eq!(origin, &winner_origin);
-        }
-        other => panic!(
-            "winner's resulting view must hold exactly its own rename, got {other:?} \
-             (invalidations {winner_invalidations:?})"
-        ),
-    }
-    let mut loser_notifications = loser_own_notifications;
-    loser_notifications.extend(attributed_state_changes(&loser_after));
-    let loser_surviving = surviving_state_changes(&loser_notifications, &loser_invalidations);
-    match loser_surviving.as_slice() {
-        [(GroupStateChange::GroupRenamed { name, .. }, origin)] => {
-            assert_eq!(name, winner_name);
-            assert_eq!(origin, &winning_commit_content_id);
-        }
-        other => panic!(
-            "loser's resulting view must hold exactly the winner's rename, got {other:?} \
-             (invalidations {loser_invalidations:?})"
-        ),
-    }
+    assert_surviving_rename(
+        "winner must see exactly the winning rename",
+        winner_own_notifications,
+        &winner_after,
+        &winner_invalidations,
+        winner_name,
+        &winner_origin,
+    );
+    assert_surviving_rename(
+        "loser must see exactly the winning rename",
+        loser_own_notifications,
+        &loser_after,
+        &loser_invalidations,
+        winner_name,
+        &winning_commit_content_id,
+    );
 }
 
 /// Restart-winner variant where the winning own commit CONSUMED a by-reference
@@ -2183,7 +2190,7 @@ fn rebuilt_winner_applies_own_selfremove_commit_without_replaying_consumed_propo
     // member whose only own commit is the auto-commit would otherwise hold no
     // anchor at the fork epoch — the auto-commit send path projects the group
     // record to the post-merge epoch before confirm's retention reads it.)
-    let rename_commit = routed(
+    let rename_commit = route_group_message(
         publish(&mut alice, rename(&gid, "settled before fork")),
         &gid,
     );
@@ -2206,7 +2213,7 @@ fn rebuilt_winner_applies_own_selfremove_commit_without_replaying_consumed_propo
         SendResult::Proposal { msg } => msg,
         other => panic!("expected Proposal, got {other:?}"),
     };
-    let proposal = routed(proposal, &gid);
+    let proposal = route_group_message(proposal, &gid);
     alice.ingest(proposal.clone()).unwrap();
     let proposal_record_id = content_id(&proposal);
     bob.ingest(proposal).unwrap();
@@ -2279,7 +2286,11 @@ fn rebuilt_winner_applies_own_selfremove_commit_without_replaying_consumed_propo
 
     // The losing sibling commit arrives through stored convergence.
     winner
-        .buffer_openmls_convergence_message_at(&gid, routed(loser_commit.clone(), &gid), 1_000)
+        .buffer_openmls_convergence_message_at(
+            &gid,
+            route_group_message(loser_commit.clone(), &gid),
+            1_000,
+        )
         .expect("losing sibling auto-commit buffered on the restarted winner");
     let result = winner
         .converge_stored_openmls_messages_at(&gid, 1_000_000)
@@ -2333,12 +2344,12 @@ fn sequential_renames_emit_two_notifications_without_invalidation() {
 
     // A renames; the commit converges everywhere before B renames.
     let alice_commit = publish(&mut alice, rename(&gid, "first rename"));
-    bob.ingest(routed(alice_commit, &gid)).unwrap();
+    bob.ingest(route_group_message(alice_commit, &gid)).unwrap();
     apply(&mut bob, &gid);
 
     // Now B renames on top of A's accepted commit.
     let bob_commit = publish(&mut bob, rename(&gid, "second rename"));
-    alice.ingest(routed(bob_commit, &gid)).unwrap();
+    alice.ingest(route_group_message(bob_commit, &gid)).unwrap();
     apply(&mut alice, &gid);
 
     assert_eq!(alice_storage.get_group(&gid).unwrap().name, "second rename");
@@ -2397,8 +2408,12 @@ fn concurrent_rename_and_retention_change_withdraw_only_superseded_commit() {
         other => panic!("expected bob's attributed retention change, got {other:?}"),
     };
 
-    let alice_outcome = alice.ingest(routed(bob_commit.clone(), &gid)).unwrap();
-    let bob_outcome = bob.ingest(routed(alice_commit.clone(), &gid)).unwrap();
+    let alice_outcome = alice
+        .ingest(route_group_message(bob_commit.clone(), &gid))
+        .unwrap();
+    let bob_outcome = bob
+        .ingest(route_group_message(alice_commit.clone(), &gid))
+        .unwrap();
     assert!(
         matches!(alice_outcome, IngestOutcome::Buffered { .. }),
         "the rival commit must enter convergence on alice, got {alice_outcome:?}"
@@ -2627,6 +2642,19 @@ fn invalid_group_avatar_url_component_is_rejected() {
     );
 }
 
+#[track_caller]
+fn received_authority(
+    engine: &mut Engine<SqliteAccountStorage>,
+) -> Option<cgka_traits::app_event::AppMessageAuthority> {
+    engine
+        .drain_events()
+        .into_iter()
+        .find_map(|event| match event {
+            cgka_traits::engine::GroupEvent::MessageReceived { authority, .. } => authority,
+            _ => None,
+        })
+}
+
 fn moderation_removal(bob: &Engine<SqliteAccountStorage>) -> Vec<u8> {
     MarmotAppEvent::new(
         hex::encode(bob.self_id().as_slice()),
@@ -2657,7 +2685,7 @@ fn send_moderation_removal(
         .unwrap()
     {
         SendResult::ApplicationMessage { msg, authority, .. } => {
-            (routed(msg, gid), authority.unwrap())
+            (route_group_message(msg, gid), authority.unwrap())
         }
         _ => unreachable!(),
     }
@@ -2673,7 +2701,7 @@ fn demote_bob(
         alice,
         component_update(gid, GROUP_ADMIN_POLICY_COMPONENT_ID, policy),
     );
-    bob.ingest(routed(commit, gid)).unwrap();
+    bob.ingest(route_group_message(commit, gid)).unwrap();
     bob.converge_stored_openmls_messages_at(gid, 1_000_000)
         .unwrap();
 }
@@ -2687,14 +2715,7 @@ fn moderation_uses_authenticated_source_policy_after_admin_demotion() {
     assert!(sent_authority.moderation_grant);
     demote_bob(&mut alice, &mut bob, &gid);
     alice.ingest(message).unwrap();
-    let received = alice
-        .drain_events()
-        .into_iter()
-        .find_map(|event| match event {
-            cgka_traits::engine::GroupEvent::MessageReceived { authority, .. } => authority,
-            _ => None,
-        })
-        .expect("delayed authority is recovered");
+    let received = received_authority(&mut alice).expect("delayed authority is recovered");
     assert_eq!(received, sent_authority);
     // Restart the demoted sender and reject a new review at encryption time.
     drop(bob);
@@ -2796,14 +2817,7 @@ fn unavailable_moderation_authority_survives_restart_and_resolves_later() {
     assert!(alice.drain_events().is_empty());
     alice.recover_pending_application_authority().unwrap();
     alice.recover_pending_application_authority().unwrap();
-    let received = alice
-        .drain_events()
-        .into_iter()
-        .find_map(|event| match event {
-            cgka_traits::engine::GroupEvent::MessageReceived { authority, .. } => authority,
-            _ => None,
-        })
-        .expect("delayed authority is recovered");
+    let received = received_authority(&mut alice).expect("delayed authority is recovered");
     assert_eq!(received, sent_authority);
 }
 
@@ -2812,7 +2826,7 @@ fn unresolved_moderation_proof_preserves_source_epoch_retention() {
     use tls_codec::Deserialize as _;
     let (mut alice, storage, mut bob, _, gid) = create_admin_pair_with_storage();
     let commit = publish(&mut alice, retention(&gid, 60));
-    bob.ingest(routed(commit, &gid)).unwrap();
+    bob.ingest(route_group_message(commit, &gid)).unwrap();
     apply(&mut bob, &gid);
     let payload = MarmotAppEvent::new(
         hex::encode(bob.self_id().as_slice()),
@@ -2842,7 +2856,7 @@ fn unresolved_moderation_proof_preserves_source_epoch_retention() {
     {
         SendResult::ApplicationMessage {
             msg, source_epoch, ..
-        } => (routed(msg, &gid), source_epoch),
+        } => (route_group_message(msg, &gid), source_epoch),
         _ => unreachable!(),
     };
     // An otherwise correct source snapshot can no longer authenticate a
@@ -2955,13 +2969,7 @@ fn later_admin_promotion_does_not_authorize_an_earlier_removal() {
         component_update(&gid, GROUP_ADMIN_POLICY_COMPONENT_ID, policy),
     );
     alice.ingest(message).unwrap();
-    let authority = alice
-        .drain_events()
-        .into_iter()
-        .find_map(|event| match event {
-            cgka_traits::engine::GroupEvent::MessageReceived { authority, .. } => authority,
-            _ => None,
-        })
+    let authority = received_authority(&mut alice)
         .expect("source authority is authenticated even when it denies the removal");
 
     assert!(!authority.moderation_grant);
@@ -2995,7 +3003,7 @@ fn ordinary_messages_and_author_deletion_omit_moderation_authority() {
                     authority.is_none(),
                     "only moderation controls get policy evidence"
                 );
-                routed(msg, &gid)
+                route_group_message(msg, &gid)
             }
             _ => unreachable!(),
         };
@@ -3107,7 +3115,7 @@ fn batched_group_changes_preserve_each_members_reaction_targets() {
     ];
     let commits: Vec<_> = intents
         .into_iter()
-        .map(|intent| routed(publish(&mut alice, intent), &gid))
+        .map(|intent| route_group_message(publish(&mut alice, intent), &gid))
         .collect();
     let target_ids = |events: Vec<GroupEvent>| {
         let mut targets = events

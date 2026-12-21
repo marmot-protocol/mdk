@@ -5,7 +5,7 @@ use cgka_traits::{CgkaEngine, EngineError};
 use storage_sqlite::SqliteAccountStorage;
 
 use crate::support;
-use support::{StubPeeler, pad32, proof_signer};
+use support::{StubPeeler, proof_signer};
 
 #[test]
 fn builder_rejects_missing_identity() {
@@ -20,10 +20,8 @@ fn builder_rejects_missing_identity() {
 
 #[test]
 fn builder_rejects_missing_peeler() {
-    let res = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(pad32(b"id"))
-        .account_identity_proof_signer(proof_signer(b"id"))
-        .build();
+    let res =
+        support::signed_builder(SqliteAccountStorage::in_memory_for_test().unwrap(), b"id").build();
     assert!(
         matches!(res, Err(EngineError::Other(reason)) if reason == "TransportPeeler is required")
     );
@@ -35,13 +33,14 @@ fn builder_rejects_non_mandatory_ciphersuite() {
     // configured as the primary suite or inside `supported_ciphersuites`.
     let non_mandatory =
         cgka_engine::Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519;
-    let res = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .legacy_compatibility_profile()
-        .identity(pad32(b"self-identity"))
-        .account_identity_proof_signer(proof_signer(b"self-identity"))
-        .peeler(Box::new(StubPeeler))
-        .ciphersuite(non_mandatory)
-        .build();
+    let res = support::signed_builder(
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+        b"self-identity",
+    )
+    .legacy_compatibility_profile()
+    .peeler(Box::new(StubPeeler))
+    .ciphersuite(non_mandatory)
+    .build();
     assert!(matches!(
         res,
         Err(EngineError::UnsupportedCiphersuite {
@@ -50,12 +49,13 @@ fn builder_rejects_non_mandatory_ciphersuite() {
         })
     ));
 
-    let res = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(pad32(b"self-identity"))
-        .account_identity_proof_signer(proof_signer(b"self-identity"))
-        .peeler(Box::new(StubPeeler))
-        .supported_ciphersuites([cgka_engine::DEFAULT_CIPHERSUITE, non_mandatory])
-        .build();
+    let res = support::signed_builder(
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+        b"self-identity",
+    )
+    .peeler(Box::new(StubPeeler))
+    .supported_ciphersuites([cgka_engine::DEFAULT_CIPHERSUITE, non_mandatory])
+    .build();
     assert!(matches!(
         res,
         Err(EngineError::UnsupportedCiphersuite {
@@ -67,13 +67,12 @@ fn builder_rejects_non_mandatory_ciphersuite() {
 
 #[test]
 fn empty_engine_methods_return_typed_results() {
-    let mut engine = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .legacy_compatibility_profile()
-        .identity(pad32(b"id"))
-        .account_identity_proof_signer(proof_signer(b"id"))
-        .peeler(Box::new(StubPeeler))
-        .build()
-        .unwrap();
+    let mut engine =
+        support::signed_builder(SqliteAccountStorage::in_memory_for_test().unwrap(), b"id")
+            .legacy_compatibility_profile()
+            .peeler(Box::new(StubPeeler))
+            .build()
+            .unwrap();
 
     // Drain methods return empty before any events are emitted.
     assert!(engine.drain_events().is_empty());

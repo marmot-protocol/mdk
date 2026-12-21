@@ -6,6 +6,7 @@
 //! - `(leaf_index, incarnation_start_epoch)` tracking, offer eviction, removal erasure,
 //!   `WelcomeRoute` isolation, and abandonment deadline / explicit dismissal cleanup.
 
+use crate::support::group_request;
 use crate::support::{FixedClock, MockPeeler, pad32, sha256_id};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -68,23 +69,33 @@ use support::raw_inbox::{join_raw, seal_and_bind};
 
 use super::{
     PQ_SUITE, deliver_and_settle_commit, device_group, external_welcome, found_and_join,
-    group_request, key_package_ref_of, load_mls_group, publish_self_update, reinit_components,
-    routed_group, set_device, single_device_roster, store_reinit_candidate,
-    stored_private_packages,
+    key_package_ref_of, load_mls_group, publish_self_update, reinit_components, routed_group,
+    set_device, single_device_roster, store_reinit_candidate, stored_private_packages,
 };
 
 const PEELER: MockPeeler = MockPeeler::with_source("reinit-mock")
     .routed()
     .with_id(sha256_id);
 
+#[track_caller]
+fn assert_device_reinit_denied<T: std::fmt::Debug>(result: Result<T, EngineError>) {
+    assert!(
+        matches!(
+            result,
+            Err(EngineError::ReInitAuthorizationFailed(
+                "reinit_disallowed_on_device_group"
+            ))
+        ),
+        "expected reinit_disallowed_on_device_group, got {result:?}"
+    );
+}
+
 fn reinit_client_builder(
     seed: &[u8],
     storage: &SqliteAccountStorage,
     clock: FixedClock,
 ) -> EngineBuilder<SqliteAccountStorage> {
-    EngineBuilder::new(storage.clone())
-        .identity(pad32(seed))
-        .account_identity_proof_signer(support::proof_signer(seed))
+    support::signed_builder(storage.clone(), seed)
         .protocol_profile(ProtocolProfile::Current)
         .maintenance_sources(Arc::new(clock), Arc::new(OsEntropy))
         .peeler(Box::new(PEELER))
@@ -326,30 +337,10 @@ fn device_group_rejects_all_reinit_surfaces_with_authorization_failed() {
         .create_group(device_group("", vec![], &roster))
         .unwrap();
 
-    assert!(matches!(
-        alice.reinit_readiness(&gid, DEFAULT_CIPHERSUITE),
-        Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_disallowed_on_device_group"
-        ))
-    ));
-    assert!(matches!(
-        alice.reinit_readiness(&gid, PQ_SUITE),
-        Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_disallowed_on_device_group"
-        ))
-    ));
-    assert!(matches!(
-        alice.send_reinit_key_package_request(&gid, PQ_SUITE, None),
-        Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_disallowed_on_device_group"
-        ))
-    ));
-    assert!(matches!(
-        alice.prepare_reinit_commit(&gid, PQ_SUITE, None),
-        Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_disallowed_on_device_group"
-        ))
-    ));
+    assert_device_reinit_denied(alice.reinit_readiness(&gid, DEFAULT_CIPHERSUITE));
+    assert_device_reinit_denied(alice.reinit_readiness(&gid, PQ_SUITE));
+    assert_device_reinit_denied(alice.send_reinit_key_package_request(&gid, PQ_SUITE, None));
+    assert_device_reinit_denied(alice.prepare_reinit_commit(&gid, PQ_SUITE, None));
 
     let req_event = MarmotAppEvent::new(
         hex::encode(alice.self_id().as_slice()),
@@ -361,11 +352,11 @@ fn device_group_rejects_all_reinit_surfaces_with_authorization_failed() {
             .encode()
             .unwrap(),
     );
-    assert!(matches!(
-        alice.handle_inbound_reinit_request(&gid, 0, &alice.self_id(), &req_event),
-        Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_disallowed_on_device_group"
-        ))
+    assert_device_reinit_denied(alice.handle_inbound_reinit_request(
+        &gid,
+        0,
+        &alice.self_id(),
+        &req_event,
     ));
 
     // Craft an offer pointing at slot 0 in `0x800e` to test `send_reinit_key_package_offer`.
@@ -379,12 +370,7 @@ fn device_group_rejects_all_reinit_surfaces_with_authorization_failed() {
     }
     .encode_base64()
     .unwrap();
-    assert!(matches!(
-        alice.send_reinit_key_package_offer(&gid, bad_offer_b64),
-        Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_disallowed_on_device_group"
-        ))
-    ));
+    assert_device_reinit_denied(alice.send_reinit_key_package_offer(&gid, bad_offer_b64));
 
     // Build a 2-device `0x800e` group to test inbound kind 462, kind 463, ReInit Commit/Proposal,
     // AppDataUpdate[0x8010], AppEphemeral[0x8010], and SafeAAD[0x8010] over the wire ingest seam.
