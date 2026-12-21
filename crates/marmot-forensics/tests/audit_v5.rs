@@ -431,6 +431,21 @@ fn added_leaves_are_sorted_unique_and_group_scoped() {
     assert!(decode(&empty).is_ok(), "an empty list means no such leaf");
 
     let member = body["event"]["members"][0].clone();
+    let mut ordered = body.clone();
+    let mut second = member.clone();
+    second["member_ref"] = json!("f".repeat(64));
+    ordered["event"]["members"] = json!([member, second]);
+    assert_accepted(&ordered);
+    ordered["event"]["members"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    assert!(validator().is_valid(&ordered));
+    assert_eq!(
+        decode(&ordered).unwrap_err().to_string(),
+        "members must be bounded, sorted and unique"
+    );
+
     let mut repeated = body.clone();
     repeated["event"]["members"] = json!([member.clone(), member]);
     assert!(
@@ -445,20 +460,21 @@ fn added_leaves_are_sorted_unique_and_group_scoped() {
 
 #[test]
 fn unwrap_result_reason_sets_are_closed_in_rust_and_schema() {
-    for (fixture_name, reasons) in [
-        (
-            "unwrap_rejected",
-            ["wrong_recipient", "invalid_signature", "invalid_encoding"].as_slice(),
-        ),
-        (
-            "unwrap_failed",
-            ["unwrap_failed", "internal_failed", "unclassified"].as_slice(),
-        ),
-    ] {
-        for reason in reasons {
-            let mut body = fixture(fixture_name);
+    let rejected = ["wrong_recipient", "invalid_signature", "invalid_encoding"];
+    let failed = ["unwrap_failed", "internal_failed", "unclassified"];
+    for (name, allowed) in [("unwrap_rejected", rejected), ("unwrap_failed", failed)] {
+        let mut body = fixture(name);
+        for reason in rejected.into_iter().chain(failed) {
             body["event"]["reason"] = json!(reason);
-            assert_accepted(&body);
+            if allowed.contains(&reason) {
+                assert_accepted(&body);
+            } else {
+                assert_rejected(&body);
+            }
+        }
+        for invalid in [Value::Null, json!("unknown")] {
+            body["event"]["reason"] = invalid;
+            assert_rejected(&body);
         }
     }
 }
@@ -637,8 +653,14 @@ fn maximum_shapes_fit_and_overflow_is_not_silently_trimmed() {
     v["event"]["accepted_total_count"] = json!(u32::MAX);
     assert!(schema.is_valid(&v));
     assert!(decode(&v).unwrap().to_json().unwrap().len() < MAX_BODY_BYTES);
-    v["event"]["results"].as_array_mut().unwrap().push(json!({"endpoint_ref":"f".repeat(64),"status":"acknowledged","failure_kind":null,"rejection_category":null}));
-    assert_rejected(&v);
+    let mut extra = v["event"]["results"][0].clone();
+    extra["endpoint_ref"] = json!(format!("{MAX_ENDPOINTS:064x}"));
+    v["event"]["results"].as_array_mut().unwrap().push(extra);
+    assert!(!schema.is_valid(&v));
+    assert_eq!(
+        decode(&v).unwrap_err().to_string(),
+        "results must be bounded, sorted and endpoint-unique"
+    );
 }
 
 #[test]

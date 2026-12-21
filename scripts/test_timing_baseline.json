@@ -353,7 +353,7 @@
       "sleep": 1
     },
     "crates/marmot-forensics/src/local_delivery.rs": {
-      "sleep": 3
+      "sleep": 2
     },
     "crates/marmot-observability/src/audit_otlp_sender/tests.rs": {
       "short_timeout": 1
