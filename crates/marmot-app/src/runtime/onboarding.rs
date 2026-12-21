@@ -1521,6 +1521,33 @@ pub(crate) fn onboarding_defers_key_package_maintenance(
     try_onboarding_defers_key_package_maintenance(app, account_ref).unwrap_or(true)
 }
 
+impl MarmotApp {
+    /// Relays an earlier setup call saved for this account, which a resumed
+    /// setup uses whatever its caller passes: those its lists will name, and
+    /// those chosen for lookup or first publication.
+    pub(crate) fn saved_setup_relays(
+        &self,
+        account_ref: &str,
+    ) -> Result<(Vec<String>, Vec<String>), AppError> {
+        let records = SetupRecords::new(self);
+        let account = records.resolve(account_ref)?;
+        let mut declared = Vec::new();
+        let mut selected = Vec::new();
+        if let Some(bytes) = self.account_home().account_setup_context(&account.label)? {
+            let saved = serde_json::from_slice::<super::GeneratedAccountSetupContext>(&bytes)?;
+            declared.extend(saved.default_relays);
+            declared.extend(saved.inbox_relays);
+            selected.extend(saved.bootstrap_relays);
+        }
+        if let Some(checkpoint) = records.read_onboarding_checkpoint_for(&account)? {
+            declared.extend(checkpoint.options.default_relays);
+            declared.extend(checkpoint.options.inbox_relays);
+            selected.extend(checkpoint.options.discovery_relays);
+        }
+        Ok((declared, selected))
+    }
+}
+
 impl<'a> SetupRecords<'a> {
     pub(super) fn new(app: &'a MarmotApp) -> Self {
         Self { app }
@@ -2728,6 +2755,22 @@ impl AccountSetup<'_> {
                 self.finish_live_onboarding_setup_cleanup(c)?;
             }
             return Ok(());
+        }
+        // An automatic list no relay received needs approval once the account is
+        // restricted. One that may be out is finished with its exact bytes.
+        if c.auto_inbox
+            .as_ref()
+            .is_some_and(|pending| pending.may_have_published == Some(false))
+            && !self
+                .app()
+                .account_allows_public_indexers(&c.snapshot.account_id_hex)
+        {
+            c.auto_inbox = None;
+            c.set(
+                OnboardingStep::InboxRelays,
+                OnboardingStatus::Pending,
+                Vec::new(),
+            );
         }
         if !c.approved && c.snapshot.proposal.is_none() && c.auto_inbox.is_none() {
             self.refresh_stale_prerequisites(c, true)?;

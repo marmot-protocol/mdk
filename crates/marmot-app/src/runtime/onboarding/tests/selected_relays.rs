@@ -337,6 +337,86 @@ async fn restricting_an_account_stops_the_copy_of_a_publication_in_flight() {
     runtime.shutdown_and_close().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restricting_an_account_retires_an_automatic_inbox_list_no_relay_received() {
+    let dir = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let runtime = runtime(dir.path(), network.clone());
+    let keys = nostr::prelude::Keys::generate();
+    let id = keys.public_key().to_hex();
+    *network.events.lock() = auto_inbox_base_events(&keys, unix_now_seconds());
+    block_all_publications(&network, "wss://default.example", "blocked: policy");
+    let setup = runtime.account_setup();
+    setup
+        .begin_with_keys(&keys, auto_inbox_options())
+        .await
+        .unwrap();
+    setup.run_onboarding(&id).await.unwrap();
+    let refused = network.attempts.lock().len();
+    assert!(refused > 0, "the automatic list was tried and refused");
+
+    let app = &runtime.accounts().app;
+    app.set_account_selected_relays_only(&id, true).unwrap();
+    network.publish_failures.lock().clear();
+    let snapshot = setup
+        .retry_onboarding_step(&id, OnboardingStep::InboxRelays)
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot.steps[OnboardingStep::InboxRelays.index()].status,
+        OnboardingStatus::NeedsInput
+    );
+    assert_eq!(network.attempts.lock().len(), refused);
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_destinations_include_the_choices_an_unfinished_setup_saved() {
+    let (_dir, runtime, _network, _secrets) = generated_setup_fixture();
+    let generated = runtime
+        .create_generated_account_local_ready(
+            request(true),
+            false,
+            None,
+            GeneratedIdentity::ResumeOrCreate,
+        )
+        .await
+        .unwrap()
+        .account
+        .account_id_hex;
+    let keys = nostr::prelude::Keys::generate();
+    let imported = keys.public_key().to_hex();
+    runtime
+        .account_setup()
+        .begin_with_keys(
+            &keys,
+            OnboardingOptions {
+                selected_relays_only: true,
+                ..auto_inbox_options()
+            },
+        )
+        .await
+        .unwrap();
+    let app = &runtime.accounts().app;
+    let new = TransportEndpoint("wss://new.example".into());
+    for (id, saved) in [
+        (&generated, vec!["wss://default.example"]),
+        (
+            &imported,
+            vec!["wss://default.example", "wss://index.example"],
+        ),
+    ] {
+        let destinations = app
+            .account_setup_destinations(Some(id), vec![new.clone()], vec![], false)
+            .unwrap()
+            .into_iter()
+            .map(|destination| destination.endpoint)
+            .collect::<Vec<_>>();
+        assert_eq!(destinations, [vec!["wss://new.example"], saved].concat());
+    }
+    runtime.shutdown_and_close().await.unwrap();
+}
+
 #[test]
 fn setup_destinations_name_every_reason_to_contact_a_relay() {
     let dir = tempfile::tempdir().unwrap();
@@ -345,6 +425,7 @@ fn setup_destinations_name_every_reason_to_contact_a_relay() {
     let endpoint = |url: &str| TransportEndpoint(url.into());
     let destinations = |selected_relays_only| {
         app.account_setup_destinations(
+            None,
             vec![endpoint("wss://own.example"), indexers[0].clone()],
             vec![
                 endpoint("wss://OWN.example/"),
@@ -353,6 +434,7 @@ fn setup_destinations_name_every_reason_to_contact_a_relay() {
             ],
             selected_relays_only,
         )
+        .unwrap()
         .into_iter()
         .map(|d| (d.endpoint, d.declared, d.selected, d.public_indexer))
         .collect::<Vec<_>>()

@@ -209,24 +209,29 @@ impl Marmot {
     /// `default_relays` and `inbox_relays` setup will use as `declared_relays`,
     /// and its bootstrap or onboarding discovery relays as `selected_relays`.
     ///
-    /// Relays the safety policy refuses are left out. An imported account's own
-    /// published relay lists can add relays once setup has found them. For an
-    /// existing account, pass `account_selected_relays_only || your choice`.
+    /// For an account that already exists, pass `account_ref`: a resumed setup
+    /// uses the relays and restriction its earlier call saved, so they are
+    /// added. Relays the safety policy refuses are left out. An imported
+    /// account's own published relay lists can add relays once setup has found
+    /// them.
     pub fn account_setup_destinations(
         &self,
+        account_ref: Option<String>,
         declared_relays: Vec<String>,
         selected_relays: Vec<String>,
         selected_relays_only: bool,
-    ) -> Vec<conversions::AccountSetupDestinationFfi> {
-        self.app
+    ) -> Result<Vec<conversions::AccountSetupDestinationFfi>, MarmotKitError> {
+        Ok(self
+            .app
             .account_setup_destinations(
+                account_ref.as_deref(),
                 endpoints(&declared_relays),
                 endpoints(&selected_relays),
                 selected_relays_only,
-            )
+            )?
             .into_iter()
             .map(Into::into)
-            .collect()
+            .collect())
     }
 
     /// Whether the account's setup and public records stay off the
@@ -275,8 +280,8 @@ impl Marmot {
     /// deployment's public indexers during setup and until
     /// [`set_account_selected_relays_only`](Self::set_account_selected_relays_only)
     /// changes it. `false` does not lift a saved restriction.
-    /// Relay lists the named relays do not serve then fail the call with
-    /// `MissingRelayLists` instead of being published from the defaults.
+    /// Setup that must publish relay lists then fails when the named relays do
+    /// not serve them, instead of publishing the defaults.
     #[uniffi::method(default(inbox_relays = [], selected_relays_only = false))]
     #[marmot_uniffi_macros::survives_cancellation]
     pub async fn login(
@@ -337,8 +342,8 @@ impl Marmot {
     /// deployment's public indexers during setup and until
     /// [`set_account_selected_relays_only`](Self::set_account_selected_relays_only)
     /// changes it. `false` does not lift a saved restriction.
-    /// Relay lists the named relays do not serve then fail the call with
-    /// `MissingRelayLists` instead of being published from the defaults.
+    /// Setup that must publish relay lists then fails when the named relays do
+    /// not serve them, instead of publishing the defaults.
     #[uniffi::method(default(inbox_relays = [], selected_relays_only = false))]
     #[marmot_uniffi_macros::survives_cancellation]
     pub async fn login_recovering_incomplete_setup(
@@ -391,8 +396,8 @@ impl Marmot {
     /// deployment's public indexers during setup and until
     /// [`set_account_selected_relays_only`](Self::set_account_selected_relays_only)
     /// changes it. `false` does not lift a saved restriction.
-    /// Relay lists the named relays do not serve then fail the call with
-    /// `MissingRelayLists` instead of being published from the defaults.
+    /// Setup that must publish relay lists then fails when the named relays do
+    /// not serve them, instead of publishing the defaults.
     #[uniffi::method(default(inbox_relays = [], selected_relays_only = false))]
     #[marmot_uniffi_macros::survives_cancellation]
     pub async fn login_external_signer(
@@ -902,11 +907,14 @@ mod tests {
             .unwrap();
         assert!(!kit.account_selected_relays_only(account).unwrap());
 
-        let preview = kit.account_setup_destinations(
-            vec!["wss://own.example".into()],
-            vec!["wss://lookup.example".into()],
-            true,
-        );
+        let preview = kit
+            .account_setup_destinations(
+                None,
+                vec!["wss://own.example".into()],
+                vec!["wss://lookup.example".into()],
+                true,
+            )
+            .unwrap();
         let destination = |endpoint: &str, declared| AccountSetupDestinationFfi {
             endpoint: endpoint.into(),
             declared,

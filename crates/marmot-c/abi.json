@@ -33,7 +33,7 @@
     "marmot_account_relay_liveness": "MarmotStatus marmot_account_relay_liveness(const struct MarmotClient *client, const char *account_ref, struct MarmotRelayLivenessList **out);",
     "marmot_account_selected_relays_only": "MarmotStatus marmot_account_selected_relays_only(const struct MarmotClient *client, const char *account_ref, bool *out);",
     "marmot_account_setup_destination_list_free": "void marmot_account_setup_destination_list_free(struct MarmotAccountSetupDestinationList *list);",
-    "marmot_account_setup_destinations": "MarmotStatus marmot_account_setup_destinations(const struct MarmotClient *client, const char *const *declared_relays, uintptr_t declared_relays_len, const char *const *selected_relays, uintptr_t selected_relays_len, uint8_t selected_relays_only, struct MarmotAccountSetupDestinationList **out);",
+    "marmot_account_setup_destinations": "MarmotStatus marmot_account_setup_destinations(const struct MarmotClient *client, const char *account_ref, const char *const *declared_relays, uintptr_t declared_relays_len, const char *const *selected_relays, uintptr_t selected_relays_len, uint8_t selected_relays_only, struct MarmotAccountSetupDestinationList **out);",
     "marmot_account_setup_readiness": "MarmotStatus marmot_account_setup_readiness(const struct MarmotClient *client, const char *account_ref, enum MarmotAccountSetupReadiness *out);",
     "marmot_account_summary_free": "void marmot_account_summary_free(struct MarmotAccountSummary *ptr);",
     "marmot_account_summary_list_free": "void marmot_account_summary_list_free(struct MarmotAccountSummaryList *list);",

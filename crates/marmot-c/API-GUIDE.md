@@ -198,7 +198,7 @@ Acknowledge a failed disband request so the UI can stop surfacing it. Writes whe
 
 ### `marmot_account_setup_destinations`
 
-Every relay account setup may contact for these choices, without network I/O. Free with `marmot_account_setup_destination_list_free`.
+Every relay account setup may contact for these choices, without network I/O. Pass NULL `account_ref` for a new account. Free with `marmot_account_setup_destination_list_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotaccount_setup_destinations)
 

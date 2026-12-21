@@ -1031,11 +1031,13 @@ By default, setup asks the deployment's public indexers for an existing
 identity's relay lists and profile, and copies new ones to them. To let a user
 avoid that before the first request leaves the device:
 
-1. Call `account_setup_destinations(declared_relays, selected_relays,
-   selected_relays_only)`. It contacts nothing and returns each relay setup may
-   contact, marked `declared` (its relay lists will name it), `selected` (you
-   chose it for lookup or first publication) and `public_indexer`. One relay can
-   have several roles. A relay that is only `public_indexer` disappears when you
+1. Call `account_setup_destinations(account_ref, declared_relays,
+   selected_relays, selected_relays_only)`. Pass no `account_ref` for a new
+   account. For one that exists, pass it: a resumed setup uses the relays its
+   first call saved, so the preview adds them. The call contacts nothing. It
+   returns each relay setup may contact, marked `declared` (the account's relay
+   lists will name it), `selected` (you chose it for lookup or first
+   publication) and `public_indexer`. One relay can have several roles. A relay that is only `public_indexer` disappears when you
    pass `true`; one the user also declared or selected stays, because it is still
    contacted.
 2. Pass the user's choice as `selected_relays_only` to `create_identity`,
@@ -1047,14 +1049,16 @@ MDK saves the choice with the account before setup contacts a relay. It holds
 through retries, restarts, resumed setup, later relay-list and profile edits, and
 relay repair. A later call that leaves the argument at `false` does not lift it:
 only `set_account_selected_relays_only(account_ref, false)` does, and
-`account_selected_relays_only` reads it. Removing the account, or a failed setup
+`account_selected_relays_only` reads it. An existing account keeps the choice even
+when the call that made it fails. Removing the account, or a failed setup
 that rolls a new account back, removes the choice too, so pass it again on the
 next attempt.
 
 A restricted lookup asks fewer places, so it never replaces a list it did not
-find. `login` and the signer logins fail with `MissingRelayLists` when the named
-relays answered without the lists, or with a lookup error when they did not
-answer. Interactive onboarding shows its normal repair proposal and waits for
+find. A signing `login` and the signer logins fail when the named relays do not
+serve the lists: with `DirectoryLookupIncomplete` when a relay did not finish
+answering, or a `Runtime` error naming the missing lists when all did. An `npub` login that only tracks an
+identity publishes nothing and succeeds. Interactive onboarding shows its normal repair proposal and waits for
 approval, even with `create_missing_inbox_list`. Offer the user another discovery
 relay, or `set_account_selected_relays_only(account_ref, false)` and a retry,
 before they approve a new list.

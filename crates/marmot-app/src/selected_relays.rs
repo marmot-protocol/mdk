@@ -97,15 +97,24 @@ impl MarmotApp {
     }
 
     /// Every relay setup may contact for these choices, without contacting
-    /// any. Relays the dial policy refuses are left out. Setup can add only
-    /// relays named by the account's own published relay lists, which nobody
-    /// knows before the first lookup.
+    /// any. Relays the dial policy refuses are left out. For an account that
+    /// already exists, `account_ref` adds what an earlier setup call saved,
+    /// because a resumed setup uses those relays and that restriction. Setup
+    /// can add only relays named by the account's own published relay lists,
+    /// which nobody knows before the first lookup.
     pub fn account_setup_destinations(
         &self,
-        declared_relays: Vec<TransportEndpoint>,
-        selected_relays: Vec<TransportEndpoint>,
-        selected_relays_only: bool,
-    ) -> Vec<AccountSetupDestination> {
+        account_ref: Option<&str>,
+        mut declared_relays: Vec<TransportEndpoint>,
+        mut selected_relays: Vec<TransportEndpoint>,
+        mut selected_relays_only: bool,
+    ) -> Result<Vec<AccountSetupDestination>, AppError> {
+        if let Some(account_ref) = account_ref {
+            let (declared, selected) = self.saved_setup_relays(account_ref)?;
+            declared_relays.extend(declared.into_iter().map(TransportEndpoint));
+            selected_relays.extend(selected.into_iter().map(TransportEndpoint));
+            selected_relays_only |= self.account_selected_relays_only(account_ref)?;
+        }
         let indexers = self.dialable_endpoints(self.discovery_indexer_relays());
         let mut destinations: Vec<AccountSetupDestination> = Vec::new();
         let mut add = |endpoint: String, declared: bool, selected: bool| {
@@ -132,7 +141,7 @@ impl MarmotApp {
                 add(endpoint, false, false);
             }
         }
-        destinations
+        Ok(destinations)
     }
 
     /// Endpoints the dial policy allows, spelled the way relay URLs compare.

@@ -136,7 +136,7 @@ Create a generated identity whose first public kind-0 is the caller's `profile`,
 
 **Current.**
 
-List every relay account setup may contact for these choices, with every reason it may do so, without any network I/O. Show it before the first setup request. Pass the `default_relays` and `inbox_relays` setup will use as `declared_relays`, and its bootstrap or onboarding discovery relays as `selected_relays`. Relays the safety policy refuses are left out. An imported account's own published relay lists can add relays once setup has found them. For an existing account, pass its saved `account_selected_relays_only` or the user's new choice. See [keeping an account off public indexers](README.md#keeping-an-account-off-public-indexers).
+List every relay account setup may contact for these choices, with every reason it may do so, without any network I/O. Show it before the first setup request. Pass the `default_relays` and `inbox_relays` setup will use as `declared_relays`, and its bootstrap or onboarding discovery relays as `selected_relays`. Relays the safety policy refuses are left out. An imported account's own published relay lists can add relays once setup has found them. For an account that already exists, pass `account_ref`: a resumed setup uses the relays and restriction its earlier call saved, so they are added. See [keeping an account off public indexers](README.md#keeping-an-account-off-public-indexers).
 
 ### `Marmot::account_selected_relays_only`
 
