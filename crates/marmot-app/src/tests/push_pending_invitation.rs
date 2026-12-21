@@ -384,6 +384,40 @@ async fn declining_discloses_nothing(config: MarmotAppConfig) {
     );
 }
 
+/// While Bob's device cannot tell whether it ever shared a token with the
+/// group, a decline publishes neither a withdrawal nor the departure. It
+/// works once the lookup does.
+async fn declining_waits_for_a_failed_token_lookup() {
+    let mut fx = Fixture::new(coexistence()).await;
+    fx.bob_turn().await;
+    let before = fx.wire_messages(&fx.invited);
+    let storage = fx.bob.client.app.account_storage(&fx.bob.label).unwrap();
+    storage
+        .execute_batch_for_test("ALTER TABLE group_push_tokens RENAME TO held_aside")
+        .unwrap();
+    fx.bob
+        .client
+        .decline_group_invite(&fx.invited)
+        .await
+        .unwrap_err();
+    assert_eq!(gossip_kinds(&fx.bob, &fx.invited), Vec::<u64>::new());
+    assert_eq!(fx.wire_messages(&fx.invited), before);
+    assert!(is_pending(&fx.bob, &fx.invited));
+    assert!(fx.bob.client.has_pending_push_registration_work());
+
+    storage
+        .execute_batch_for_test("ALTER TABLE held_aside RENAME TO group_push_tokens")
+        .unwrap();
+    fx.bob
+        .client
+        .decline_group_invite(&fx.invited)
+        .await
+        .unwrap();
+    assert_eq!(gossip_kinds(&fx.bob, &fx.invited), Vec::<u64>::new());
+    assert_eq!(fx.wire_messages(&fx.invited), before + 1);
+    assert!(!fx.bob.client.has_pending_push_registration_work());
+}
+
 /// A version before mdk#4672 could share a token before the user answered.
 /// Declining then withdraws it, as leaving any other chat does. The live
 /// group decides, not the saved row, which a re-invite updates later.
@@ -450,5 +484,13 @@ fn declining_withdraws_a_token_an_earlier_version_shared() {
     run_composed_app_runtime_test(
         "pending-invite-decline-withdraws",
         declining_withdraws_a_token_shared_before_the_hold,
+    );
+}
+
+#[test]
+fn declining_waits_until_the_token_lookup_works() {
+    run_composed_app_runtime_test(
+        "pending-invite-decline-lookup",
+        declining_waits_for_a_failed_token_lookup,
     );
 }

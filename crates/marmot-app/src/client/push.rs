@@ -836,19 +836,30 @@ impl AppClient {
             } else {
                 Ok(None)
             };
-            // This registration never went to a group whose invitation is
-            // unanswered, so its removal would be the first the group hears of
-            // it. A record an earlier version shared there is still withdrawn,
-            // as is one that cannot be ruled out because the read failed.
-            if matches!((&own_v2_token, &own_v1_token), (Ok(None), Ok(None)))
-                && self.invitation_unanswered(&group_id_hex)
-            {
-                let _ = self.app.complete_push_registration_removal(
-                    &account.label,
-                    &group_id_hex,
-                    &retired_registration,
-                )?;
-                continue;
+            if self.invitation_unanswered(&group_id_hex) {
+                match (&own_v2_token, &own_v1_token) {
+                    // This registration never went to the group, so its
+                    // removal would be the first the group hears of it.
+                    (Ok(None), Ok(None)) => {
+                        let _ = self.app.complete_push_registration_removal(
+                            &account.label,
+                            &group_id_hex,
+                            &retired_registration,
+                        )?;
+                        continue;
+                    }
+                    // Unknown: publish nothing, and look again on the retry.
+                    (Err(error), _) | (_, Err(error)) => {
+                        push_warning(
+                            "share_push_registration",
+                            error,
+                            "push token removal held because its token lookup failed",
+                        );
+                        continue;
+                    }
+                    // An earlier version shared it here: withdraw it.
+                    (Ok(Some(_)), _) | (_, Ok(Some(_))) => {}
+                }
             }
             let own_v2_token_fingerprint = own_v2_token.ok().flatten();
             let has_own_v2_token = own_v2_token_fingerprint.is_some();
