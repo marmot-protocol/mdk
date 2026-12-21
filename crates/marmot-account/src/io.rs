@@ -61,27 +61,13 @@ fn read_private_file_bounded(
     max_bytes: u64,
     after_open: impl FnOnce(),
 ) -> io::Result<Vec<u8>> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options.open(path)?;
+    let file = fs_private::open_existing_regular_nofollow(path, OpenOptions::new().read(true))?;
     after_open();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
 
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "private record must be a regular file",
-            ));
-        }
-        if metadata.permissions().mode() & 0o077 != 0 {
+        if file.metadata()?.permissions().mode() & 0o077 != 0 {
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
     }
@@ -102,6 +88,13 @@ pub(crate) fn read_secret_json<T: for<'de> Deserialize<'de>>(
 ) -> AccountHomeResult<T> {
     let bytes = read_linked_secret(path.as_ref(), || {})?;
     Ok(serde_json::from_slice(bytes.as_slice())?)
+}
+
+pub(crate) fn read_secret_text(path: &Path) -> io::Result<Zeroizing<String>> {
+    let bytes = read_linked_secret(path, || {})?;
+    let text = std::str::from_utf8(bytes.as_slice())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(Zeroizing::new(text.to_owned()))
 }
 
 /// Read key material that a concurrent [`FileMode::Secret`] replacement or
@@ -828,6 +821,40 @@ mod tests {
             matches!(error, AccountHomeError::Io(error) if error.kind() == io::ErrorKind::InvalidInput)
         );
         assert_eq!(mode(&path), 0o755);
+    }
+
+    #[test]
+    fn private_record_read_rejects_a_fifo_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let regular = root.path().join("regular.json");
+        write_private_json(&regular, &serde_json::json!({ "ok": true })).unwrap();
+        let read_back: serde_json::Value = read_private_json(&regular).unwrap();
+        assert_eq!(read_back["ok"], true);
+
+        let fifo = root.path().join("account.json");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let (tx, rx) = mpsc::channel();
+        let fifo_for_thread = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let result = read_private_json::<serde_json::Value>(&fifo_for_thread);
+            let _ = tx.send(result);
+        });
+
+        let error = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reading a FIFO private record must not block")
+            .unwrap_err();
+        handle.join().unwrap();
+        assert!(
+            matches!(error, AccountHomeError::Io(ref err) if err.kind() == io::ErrorKind::InvalidInput),
+            "expected InvalidInput on FIFO private record, got {error:?}"
+        );
     }
 
     #[test]
