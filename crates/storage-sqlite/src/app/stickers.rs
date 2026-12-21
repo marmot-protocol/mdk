@@ -278,7 +278,7 @@ impl SqliteAppStorage {
                         .replace('_', "!_");
                     let pattern = format!("%{escaped}%");
                     let mut stmt = conn
-                        .prepare(
+                        .prepare_cached(
                             "SELECT coordinate FROM app_sticker_packs
                              WHERE lower(title) LIKE ?1 ESCAPE '!'
                                 OR lower(COALESCE(description, '')) LIKE ?1 ESCAPE '!'
@@ -293,7 +293,7 @@ impl SqliteAppStorage {
                 }
                 None => {
                     let mut stmt = conn
-                        .prepare(
+                        .prepare_cached(
                             "SELECT coordinate FROM app_sticker_packs
                              ORDER BY created_at DESC, event_id_hex ASC
                              LIMIT ?1",
@@ -489,7 +489,7 @@ impl SqliteAppStorage {
     pub fn sticker_outbox_events(&self) -> StorageResult<Vec<StoredStickerOutboxEvent>> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT event_id_hex, kind, event_json, created_at
                  FROM app_sticker_outbox_events
                  ORDER BY created_at ASC, event_id_hex ASC",
@@ -889,7 +889,7 @@ fn sticker_pack_tx(
         .transpose()
         .map_err(|err| StorageError::Serialization(err.to_string()))?;
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT shortcode, url, sha256, mime, width, height, alt, emoji
              FROM app_stickers WHERE pack_coordinate = ?1
              ORDER BY position ASC, shortcode ASC",
@@ -945,7 +945,7 @@ fn installed_sticker_state_tx(conn: &Connection) -> StorageResult<StoredInstalle
         .optional()
         .storage()?;
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT pack_coordinate FROM app_installed_sticker_packs
              ORDER BY position ASC, pack_coordinate ASC",
         )
@@ -1006,7 +1006,7 @@ fn sticker_install_operations_tx(
     conn: &Connection,
 ) -> StorageResult<Vec<StoredStickerInstallOperation>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT pack_coordinate, installed, requested_at
              FROM app_sticker_install_operations
              ORDER BY requested_at ASC, pack_coordinate ASC",

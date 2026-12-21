@@ -57,7 +57,11 @@ impl SqliteAppStorage {
         let revision: i64 = conn
             .query_row("SELECT revision FROM user_block_list", [], |r| r.get(0))
             .storage()?;
-        let mut stmt = conn.prepare("SELECT public_key, is_private, created_at_ms FROM user_blocks ORDER BY created_at_ms DESC, public_key").storage()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT public_key, is_private, created_at_ms FROM user_blocks ORDER BY created_at_ms DESC, public_key",
+            )
+            .storage()?;
         let users = stmt
             .query_map([], |r| {
                 Ok(BlockedUser {

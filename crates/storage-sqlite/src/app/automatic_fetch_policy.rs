@@ -233,7 +233,7 @@ impl SqliteAppStorage {
     pub fn trusted_fetch_senders(&self) -> StorageResult<Vec<String>> {
         self.connection.with_read_only(|conn| {
             let mut stmt = conn
-                .prepare("SELECT public_key FROM trusted_fetch_senders ORDER BY public_key")
+                .prepare_cached("SELECT public_key FROM trusted_fetch_senders ORDER BY public_key")
                 .storage()?;
             let rows = stmt
                 .query_map([], |r| r.get::<_, String>(0))
