@@ -1397,8 +1397,14 @@ mod tests {
         }
         s.lock()
             .unwrap()
-            .execute("INSERT INTO user_blocks VALUES(?1,0,0)", params![id(11)])
+            .execute(
+                "INSERT INTO user_blocks VALUES(?1,0,0),(?2,0,0)",
+                params![id(11), id(20)],
+            )
             .unwrap();
+        let dismissals = s_app.report_dismissals(&id(99), &id(2), None, 10).unwrap();
+        assert_eq!(dismissals.labels.len(), 1);
+        assert_eq!(dismissals.labels[0].event_id_hex, id(3));
         assert!(page(&s_app).reports[0].dismissed);
         assert_eq!(page(&s_app).reports[0].reporter, id(11));
         s.lock()

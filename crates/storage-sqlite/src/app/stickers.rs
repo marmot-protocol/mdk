@@ -1606,20 +1606,21 @@ mod tests {
     #[test]
     fn cross_device_capacity_race_drops_oldest_excess_local_install() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        let initial = (0..99)
+        let initial = (0..98)
             .map(|index| format!("pack-{index}"))
             .collect::<Vec<_>>();
         store
             .replace_installed_sticker_packs_if_newer(&version("cc", 5), &initial)
             .unwrap();
         enqueue(&store, "local-pack", true, 6);
+        enqueue(&store, "another-pack", true, 7);
         assert_eq!(store.desired_installed_sticker_packs().unwrap().len(), 100);
 
-        let remote = (0..100)
+        let mut remote = (0..99)
             .map(|index| format!("remote-pack-{index}"))
             .collect::<Vec<_>>();
         store
-            .replace_installed_sticker_packs_if_newer(&version("dd", 7), &remote)
+            .replace_installed_sticker_packs_if_newer(&version("dd", 8), &remote)
             .unwrap();
         assert_eq!(store.desired_installed_sticker_packs().unwrap().len(), 101);
 
@@ -1629,8 +1630,17 @@ mod tests {
                 .unwrap(),
             vec!["local-pack".to_owned()]
         );
+        assert_eq!(store.installed_sticker_state().unwrap().packs, remote);
+        assert_eq!(
+            store.sticker_install_operations().unwrap(),
+            [StoredStickerInstallOperation {
+                pack_coordinate: "another-pack".to_owned(),
+                installed: true,
+                requested_at: 7,
+            }]
+        );
+        remote.push("another-pack".to_owned());
         assert_eq!(store.desired_installed_sticker_packs().unwrap(), remote);
-        assert!(store.sticker_install_operations().unwrap().is_empty());
     }
 
     #[test]

@@ -254,6 +254,24 @@ fn secure_prune_of_a_damaged_edit_leaves_no_copy_on_its_target() {
     assert_eq!(in_place_scrubs(&app), ["preview", "timeline"]);
 }
 
+fn assert_pruned_control(app: &SqliteAppStorage, id: &str, target: &str, plaintext: &str) {
+    assert_eq!(stored_ids(app, "content_pruned_controls"), [id]);
+    let control = app.app_message(&group(), id).unwrap().unwrap();
+    assert_eq!(control.tags, [["e", target]]);
+    assert_eq!(control.plaintext, plaintext);
+    assert!(
+        app.lock()
+            .unwrap()
+            .query_row(
+                "SELECT retention_seconds IS NULL AND retention_expires_at IS NULL
+         FROM app_events WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+                params![group(), id],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+    );
+}
+
 // An expired delete stays as a control with its content erased. The target's
 // row reads the delete's recorded edge, not its tags, so it stays deleted.
 #[test]
@@ -262,7 +280,13 @@ fn secure_prune_of_a_damaged_delete_keeps_its_target_deleted() {
     app.record_app_event(&chat("target", 10, "original"))
         .unwrap();
     app.record_app_event_with_retention(
-        &targeting("delete", MARMOT_APP_EVENT_KIND_DELETE, "target", 11, ""),
+        &targeting(
+            "delete",
+            MARMOT_APP_EVENT_KIND_DELETE,
+            "target",
+            11,
+            "private reason",
+        ),
         Some(AppMessageRetentionDecision::new(11, 10)),
     )
     .unwrap();
@@ -273,6 +297,7 @@ fn secure_prune_of_a_damaged_delete_keeps_its_target_deleted() {
         .unwrap();
 
     assert_eq!(stored_ids(&app, "app_events"), ["delete", "target"]);
+    assert_pruned_control(&app, "delete", "target", "");
     let target = timeline_row(&app, "target");
     assert!(target.deleted);
     assert_eq!(target.deleted_by_message_id_hex.as_deref(), Some("delete"));
@@ -496,12 +521,15 @@ fn secure_prune_of_a_damaged_removal_keeps_its_target_hidden() {
         .unwrap();
     assert_eq!(
         stored_ids(&app, "app_events"),
-        [target_id.clone(), removal_id]
+        [target_id.as_str(), removal_id.as_str()]
     );
     assert!(hidden(&app));
 
+    assert_pruned_control(&app, &removal_id, target_id, r#"{"v":1,"action":"remove"}"#);
     app.secure_prune_app_events_before(&group(), 11, "local", &no_mentions)
         .unwrap();
+    assert_eq!(stored_ids(&app, "app_events"), [removal_id]);
+    assert!(app.timeline_message(&group(), target_id).unwrap().is_none());
     app.record_app_event(&target).unwrap();
     assert!(hidden(&app));
 }
@@ -522,6 +550,9 @@ fn secure_prune_of_a_damaged_duplicate_reference_removal_keeps_its_target_visibl
     app.secure_prune_expired_app_events(&group(), 25, "local", &no_mentions)
         .expect("a damaged tag blob must not block expiration pruning");
 
+    assert_eq!(stored_ids(&app, "app_events"), [target_id.as_str()]);
+    assert!(stored_ids(&app, "content_pruned_controls").is_empty());
+    assert!(stored_ids(&app, "content_removal_legacy_holds").is_empty());
     let after = app
         .timeline_message(&group(), &target_id)
         .unwrap()

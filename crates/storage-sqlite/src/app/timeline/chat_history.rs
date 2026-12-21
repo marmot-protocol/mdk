@@ -893,7 +893,8 @@ mod tests {
             Some(&removed.message_id_hex),
             r#"{"v":1,"action":"remove"}"#,
         );
-        let scrubbed = chat(2, 3, 2, "scrubbed");
+        let mismatched = chat(2, 3, 2, "mismatched");
+        let scrubbed = chat(2, 3, 3, "");
         let mut no_epoch = chat(2, 0, 3, "no epoch");
         no_epoch.source_epoch = None;
 
@@ -910,7 +911,15 @@ mod tests {
         )
         .unwrap();
         for event in [
-            &removed, &deleted, &reaction, &deletion, &withdrawn, &unsent, &system, &scrubbed,
+            &removed,
+            &deleted,
+            &reaction,
+            &deletion,
+            &withdrawn,
+            &unsent,
+            &system,
+            &mismatched,
+            &scrubbed,
             &no_epoch,
         ] {
             s.record_app_event(event).unwrap();
@@ -933,6 +942,13 @@ mod tests {
             .unwrap()
             .execute(
                 "UPDATE app_events SET plaintext = '' WHERE message_id_hex = ?1",
+                params![mismatched.message_id_hex],
+            )
+            .unwrap();
+        s.lock()
+            .unwrap()
+            .execute(
+                "UPDATE app_events SET content_scrubbed = 1 WHERE message_id_hex = ?1",
                 params![scrubbed.message_id_hex],
             )
             .unwrap();
@@ -951,6 +967,7 @@ mod tests {
                 (&unsent, false),
                 (&system, false),
                 (&removal, true),
+                (&mismatched, false),
                 (&scrubbed, false),
             ]
             .map(|(event, carried)| (event.message_id_hex.clone(), carried))
@@ -964,6 +981,7 @@ mod tests {
 
         // Paging resumes after the last row it returned.
         let first = s.history_export_page(GROUP, None, NOW, 4).unwrap();
+        assert_eq!(first, rows[..4]);
         let last = first.last().unwrap();
         let rest = s
             .history_export_page(
@@ -973,7 +991,7 @@ mod tests {
                 100,
             )
             .unwrap();
-        assert_eq!([first, rest].concat(), rows);
+        assert_eq!(rest, rows[4..]);
     }
 
     #[test]
