@@ -105,6 +105,22 @@ pub(crate) enum OwnLeafRemoval {
 }
 
 impl AppClient {
+    pub(super) async fn sync_linked_device(
+        &mut self,
+        slot_id_hex: &str,
+        method: &'static str,
+    ) -> Result<DeviceSlotId, AppError> {
+        if !self.app.device_groups_enabled() {
+            return Err(AppError::DeviceGroupRefused("roster_unsupported"));
+        }
+        let slot =
+            device_slot(slot_id_hex).map_err(|_| AppError::DeviceGroupRefused("unknown_device"))?;
+        let device_group = self.trusted_device_group().ok().flatten();
+        self.sync_runtime_groups_for_send(method, device_group.as_ref())
+            .await?;
+        Ok(slot)
+    }
+
     /// Remove the linked device in `slot_id_hex` (from `linked_devices`) from
     /// this account: from the device group and every chat, and delete its
     /// KeyPackage slot. The decision is recorded at once and carried out as
@@ -117,13 +133,8 @@ impl AppClient {
     /// (`unknown_device`), for this device (`this_device`: sign out instead),
     /// and for a device whose link is not made yet (`device_link_pending`).
     pub(crate) async fn remove_linked_device(&mut self, slot_id_hex: &str) -> Result<(), AppError> {
-        if !self.app.device_groups_enabled() {
-            return Err(AppError::DeviceGroupRefused("roster_unsupported"));
-        }
-        let slot =
-            device_slot(slot_id_hex).map_err(|_| AppError::DeviceGroupRefused("unknown_device"))?;
-        let device_group = self.trusted_device_group().ok().flatten();
-        self.sync_runtime_groups_for_send("remove_linked_device", device_group.as_ref())
+        let slot = self
+            .sync_linked_device(slot_id_hex, "remove_linked_device")
             .await?;
         let Some((group_id, roster)) = self.trusted_device_roster()? else {
             return Err(AppError::DeviceGroupRefused("no_device_group"));
@@ -196,6 +207,20 @@ impl AppClient {
         }
     }
 
+    fn recorded_removals_for(&self, group_id: &GroupId) -> Result<HashSet<String>, AppError> {
+        let group = hex::encode(group_id.as_slice());
+        let removals = self
+            .app
+            .account_storage(&self.state.label)?
+            .app_storage()
+            .device_removals()?;
+        Ok(removals
+            .into_iter()
+            .filter(|removal| removal.group_id_hex == group)
+            .map(|removal| removal.slot_hex)
+            .collect())
+    }
+
     /// A selected Moved status ends only the old DG membership. It never
     /// creates a rejected slot, public-slot deletion or chat-removal decision.
     async fn remove_moved_siblings(&mut self) -> Result<(), AppError> {
@@ -206,18 +231,11 @@ impl AppClient {
             return self.retry_when_quiet(&group_id);
         }
         let own = self.own_slot()?;
-        let removals = self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
-            .device_removals()?;
+        let removed = self.recorded_removals_for(&group_id)?;
         let Some((slot, entry)) = roster.devices.iter().find(|(slot, entry)| {
             **slot != own
                 && entry.status == cgka_traits::app_components::DeviceStatusV1::Moved
-                && !removals.iter().any(|removal| {
-                    removal.group_id_hex == hex::encode(group_id.as_slice())
-                        && removal.slot_hex == hex::encode(slot)
-                })
+                && !removed.contains(&hex::encode(slot))
         }) else {
             return Ok(());
         };
@@ -241,20 +259,20 @@ impl AppClient {
         if removals.is_empty() {
             return Ok(());
         }
-        let trusted = self.trusted_device_roster()?;
+        let Some((group_id, roster)) = self.trusted_device_roster()? else {
+            return Ok(());
+        };
+        let group_hex = hex::encode(group_id.as_slice());
         let mut first_error = None;
         for removal in removals {
             // A removal for a group whose roster this device cannot read now
             // (its copy is terminal, or it is not the trusted group) waits.
             // Only forgetting the group deletes it, with the trust row.
-            let Some((group_id, roster)) = trusted
-                .as_ref()
-                .filter(|(group_id, _)| hex::encode(group_id.as_slice()) == removal.group_id_hex)
-            else {
+            if removal.group_id_hex != group_hex {
                 continue;
-            };
+            }
             if let Err(error) = self
-                .drive_recorded_removal(&storage, &removal, group_id, roster)
+                .drive_recorded_removal(&storage, &removal, &group_id, &roster)
                 .await
             {
                 first_error.get_or_insert(error);
@@ -759,16 +777,9 @@ impl AppClient {
             let selected = self
                 .stored_group(group_id)?
                 .ok_or(AppError::DeviceGroupRefused("roster_unavailable"))?;
-            let removals = self
-                .app
-                .account_storage(&self.state.label)?
-                .app_storage()
-                .device_removals()?;
+            let removed = self.recorded_removals_for(group_id)?;
             for key in self.remembered_tag_keys_at(group_id, now)? {
-                let explicitly_removed = removals.iter().any(|removal| {
-                    removal.group_id_hex == hex::encode(group_id.as_slice())
-                        && removal.slot_hex == hex::encode(key.slot)
-                });
+                let explicitly_removed = removed.contains(&hex::encode(key.slot));
                 // A device that moved to another device group is not gone,
                 // whichever key a roster state listed for its slot: its
                 // leaves elsewhere still carry this group's tags (mdk#3679).
@@ -911,16 +922,7 @@ impl AppClient {
         group_id: &GroupId,
         gone: &GoneDevices,
     ) -> Result<BTreeSet<DeviceSlotId>, AppError> {
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let chosen = self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
-            .device_removals()?
-            .into_iter()
-            .filter(|removal| removal.group_id_hex == group_id_hex)
-            .map(|removal| removal.slot_hex)
-            .collect::<HashSet<_>>();
+        let chosen = self.recorded_removals_for(group_id)?;
         Ok(gone
             .slots
             .iter()
@@ -984,23 +986,22 @@ impl AppClient {
         Ok(OwnLeafRemoval::Sent)
     }
 
-    /// Whether this device may commit in `group_id` now, the device group or
-    /// a chat: it is stable and readable, this device is not leaving or
-    /// disbanding it, and nothing of this device's is queued or unconfirmed
-    /// there. A later pass retries.
+    fn removal_waits_for_event(&self, group_id: &GroupId) -> Result<bool, AppError> {
+        Ok(self.skips_quarantined_group_reads(group_id)
+            || self
+                .runtime
+                .leave_in_progress(group_id)
+                .map_err(marmot_session::SessionError::from)?
+            || self.runtime.disbanding_in_progress(group_id)?)
+    }
+
     /// When a device-group pass that found `group_id` not quiet should look
     /// again (mdk#3265): `None` while it waits for an event (quarantined, or
     /// a Leave or disband under way), the second an epoch-gap hold ends, or
     /// `Some(0)` for what passes on its own (a commit, send or convergence
     /// in flight), retried 15 s after the last maintenance run.
     pub(crate) fn quiet_retry_at(&self, group_id: &GroupId) -> Result<Option<u64>, AppError> {
-        if self.skips_quarantined_group_reads(group_id)
-            || self
-                .runtime
-                .leave_in_progress(group_id)
-                .map_err(marmot_session::SessionError::from)?
-            || self.runtime.disbanding_in_progress(group_id)?
-        {
+        if self.removal_waits_for_event(group_id)? {
             return Ok(None);
         }
         let epoch = self.runtime.group_record(group_id)?.epoch;
@@ -1027,16 +1028,15 @@ impl AppClient {
         Ok(())
     }
 
+    /// Whether this device may commit in `group_id` now, the device group or
+    /// a chat: it is stable and readable, this device is not leaving or
+    /// disbanding it, and nothing of this device's is queued or unconfirmed
+    /// there. A later pass retries.
     pub(crate) fn group_quiet(&self, group_id: &GroupId) -> Result<bool, AppError> {
         if !matches!(
             self.runtime.epoch_state(group_id),
             Some(EpochState::Stable { .. })
-        ) || self.skips_quarantined_group_reads(group_id)
-            || self
-                .runtime
-                .leave_in_progress(group_id)
-                .map_err(marmot_session::SessionError::from)?
-            || self.runtime.disbanding_in_progress(group_id)?
+        ) || self.removal_waits_for_event(group_id)?
             || self.epoch_gap_holds_group(group_id, super::recovery::wall_now_ms()?)?
             || self.runtime.has_pending_convergence_inputs(group_id)?
             || self.runtime.has_queued_outbound_intents(group_id)?

@@ -542,15 +542,14 @@ impl AppClient {
     }
 
     pub(crate) fn cancel_backup_restore(&mut self, id: BackupRestoreId) -> bool {
-        if !self
+        if self
             .backup_restore
             .job
-            .as_ref()
-            .is_some_and(|job| job.id == id)
+            .take_if(|job| job.id == id)
+            .is_none()
         {
             return false;
         }
-        self.backup_restore.job = None;
         self.backup_restore.status.phase = BackupRestorePhase::Cancelled;
         self.publish_backup_restore();
         true
@@ -744,27 +743,15 @@ impl AppClient {
     }
 
     pub(crate) fn finish_backup_restore(&mut self, outcome: BackupRestoreOutcome) {
-        if !self
-            .backup_restore
-            .job
-            .as_ref()
-            .is_some_and(|job| job.id == outcome.id)
-        {
+        let Some(mut job) = self.backup_restore.job.take_if(|job| job.id == outcome.id) else {
             return;
-        }
-        let mut job = self
-            .backup_restore
-            .job
-            .take()
-            .expect("matching restore job");
+        };
         match outcome.kind {
             RestoreDone::Discover(Ok(discovery)) => {
                 // A partial empty view cannot prove absence. Keep the private
                 // catalog and release the ephemeral secrets for manual retry.
                 if !discovery.complete && discovery.created_at.is_none() {
-                    self.backup_restore.status.phase = BackupRestorePhase::Unavailable;
-                    self.publish_backup_restore();
-                    return;
+                    return self.restore_unavailable(None);
                 }
                 job.discovery_complete = discovery.complete;
                 let entries = discovery.entries;
@@ -789,20 +776,12 @@ impl AppClient {
                             .map_err(AppError::from)
                     });
                 if let Err(error) = result {
-                    self.restore_failure(&error);
-                    self.backup_restore.status.phase = BackupRestorePhase::Unavailable;
-                    self.publish_backup_restore();
-                    return;
+                    return self.restore_unavailable(Some(&error));
                 }
                 job.pending = entries.into();
                 self.backup_restore.status.phase = BackupRestorePhase::Restoring;
             }
-            RestoreDone::Discover(Err(error)) => {
-                self.restore_failure(&error);
-                self.backup_restore.status.phase = BackupRestorePhase::Unavailable;
-                self.publish_backup_restore();
-                return;
-            }
+            RestoreDone::Discover(Err(error)) => return self.restore_unavailable(Some(&error)),
             RestoreDone::Head { entry, result } => {
                 let result = result.and_then(|head| self.accept_restore_head(&job, &entry, head));
                 match result {
@@ -841,16 +820,10 @@ impl AppClient {
                 };
                 match result {
                     Ok((count, update)) => {
-                        self.backup_restore.status.imported_bundles = self
-                            .backup_restore
-                            .status
-                            .imported_bundles
-                            .saturating_add(1);
-                        self.backup_restore.status.imported_events = self
-                            .backup_restore
-                            .status
-                            .imported_events
-                            .saturating_add(count as u64);
+                        let status = &mut self.backup_restore.status;
+                        status.imported_bundles = status.imported_bundles.saturating_add(1);
+                        status.imported_events =
+                            status.imported_events.saturating_add(count as u64);
                         if let Some(update) = update {
                             self.pending_projection_updates.push(update);
                         }
@@ -872,6 +845,14 @@ impl AppClient {
             RestoreDone::Cancelled => return,
         }
         self.resume_or_finish_backup_restore(job);
+    }
+
+    fn restore_unavailable(&mut self, error: Option<&AppError>) {
+        if let Some(error) = error {
+            self.restore_failure(error);
+        }
+        self.backup_restore.status.phase = BackupRestorePhase::Unavailable;
+        self.publish_backup_restore();
     }
 
     fn resume_or_finish_backup_restore(&mut self, job: RestoreJob) {
@@ -1083,43 +1064,21 @@ mod tests {
         }
 
         // Valid BIP-39 15-, 18-, and 21-word phrases must be rejected alongside malformed 12/24-word inputs.
-        let words_15 = Mnemonic::from_entropy(&[0x11_u8; 20])
-            .unwrap()
-            .words()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let words_18 = Mnemonic::from_entropy(&[0x22_u8; 24])
-            .unwrap()
-            .words()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let words_21 = Mnemonic::from_entropy(&[0x33_u8; 28])
-            .unwrap()
-            .words()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let words = |entropy: &[u8]| Mnemonic::from_entropy(entropy).unwrap().to_string();
 
         for bad in [
             "abandon".repeat(12),
             v1_words.replace("about", "abandon"),
-            v1_words
-                .split_whitespace()
-                .take(11)
-                .collect::<Vec<_>>()
-                .join(" "),
+            v1_words.strip_suffix(" about").unwrap().to_owned(),
             v1_words.replace("about", "notaword"),
             v1_words.replace("about", "ábout"),
             format!("{v1_words} about"),
             v2_zero_words.replace("art", "abandon"),
-            v2_zero_words
-                .split_whitespace()
-                .take(23)
-                .collect::<Vec<_>>()
-                .join(" "),
+            v2_zero_words.strip_suffix(" art").unwrap().to_owned(),
             format!("{v2_zero_words} art"),
-            words_15,
-            words_18,
-            words_21,
+            words(&[0x11; 20]),
+            words(&[0x22; 24]),
+            words(&[0x33; 28]),
         ] {
             assert!(matches!(
                 recovery_entropy(BackupRestoreWords::new(bad)),

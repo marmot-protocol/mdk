@@ -74,6 +74,15 @@ pub(crate) struct Fact {
     pub(crate) settled: bool,
 }
 
+impl Fact {
+    fn from_read<E>(read: Result<bool, E>) -> Self {
+        Self {
+            settled: read.is_ok(),
+            value: read.unwrap_or(false),
+        }
+    }
+}
+
 /// [`GroupFacts`] read from the client when asked, at no stamp.
 pub(crate) struct LiveFacts<'a>(pub(crate) &'a AppClient);
 
@@ -81,16 +90,11 @@ impl GroupFacts for LiveFacts<'_> {
     /// [`AppClient::host_may_see_group`], which hides the group when the
     /// check fails.
     fn host_may_see(&self, group_id: &[u8]) -> Fact {
-        match self.0.is_device_group(&GroupId::new(group_id.to_vec())) {
-            Ok(device_group) => Fact {
-                value: !device_group,
-                settled: true,
-            },
-            Err(_) => Fact {
-                value: false,
-                settled: false,
-            },
-        }
+        Fact::from_read(
+            self.0
+                .is_device_group(&GroupId::new(group_id.to_vec()))
+                .map(|device_group| !device_group),
+        )
     }
 
     /// [`AppClient::group_unrecoverable`], which reads a group it cannot
@@ -273,18 +277,10 @@ impl AppClient {
                 value: group.unrecoverable,
                 settled: true,
             },
-            Err(error) if not_hydrated(error) => {
-                match cgka_traits::GroupStorage::get_group(&self.engine_storage, group_id) {
-                    Ok(group) => Fact {
-                        value: group.unrecoverable,
-                        settled: true,
-                    },
-                    Err(_) => Fact {
-                        value: false,
-                        settled: false,
-                    },
-                }
-            }
+            Err(error) if not_hydrated(error) => Fact::from_read(
+                cgka_traits::GroupStorage::get_group(&self.engine_storage, group_id)
+                    .map(|group| group.unrecoverable),
+            ),
             Err(error) => Fact {
                 value: false,
                 settled: settled_failure(error),
@@ -491,12 +487,12 @@ impl AppClient {
             Ok((parked, rejoins)) => parked
                 .into_iter()
                 .map(|parked| {
-                    let cause = crate::client::audit_recovery::obligation_cause(parked.cause);
-                    (parked.ticket, parked.group_id, cause)
-                })
-                .map(|(ticket, group, cause)| {
-                    causes.push((ticket.id, cause));
-                    (ticket.id, ticket.revision, group)
+                    let ticket = parked.ticket;
+                    causes.push((
+                        ticket.id,
+                        crate::client::audit_recovery::obligation_cause(parked.cause),
+                    ));
+                    (ticket.id, ticket.revision, parked.group_id)
                 })
                 // A rejoin has no forensic cause, so it shows unaudited.
                 .chain(rejoins.into_iter().map(|notice| {
@@ -529,12 +525,7 @@ impl AppClient {
         if previous == *current {
             return None;
         }
-        self.record_history_notice_changes(&previous, &causes);
-        let current = self
-            .history_recovery
-            .state
-            .history_notice_baseline
-            .as_ref()?;
+        self.record_history_notice_changes(&previous, current, &causes);
         let mut groups = previous
             .iter()
             .filter(|entry| !current.contains(entry))
@@ -551,9 +542,7 @@ impl AppClient {
                 .collect(),
         )
     }
-}
 
-impl AppClient {
     /// Audit the notice set's transitions: each newly parked obligation is a
     /// shown notice. Withdrawals are
     /// recorded where they happen: a dismissal, or new evidence resuming the
@@ -561,14 +550,12 @@ impl AppClient {
     fn record_history_notice_changes(
         &self,
         previous: &HistoryNoticeBaseline,
+        current: &HistoryNoticeBaseline,
         causes: &[([u8; 16], marmot_forensics::RecoveryObligationCause)],
     ) {
         if !self.audit_v5_enabled() {
             return;
         }
-        let Some(current) = self.history_recovery.state.history_notice_baseline.as_ref() else {
-            return;
-        };
         for (id, revision, group) in current.iter().filter(|entry| !previous.contains(entry)) {
             let Some((_, cause)) = causes.iter().find(|(parked, _)| parked == id) else {
                 continue;
@@ -606,21 +593,22 @@ pub(crate) fn park_recovery_for_test(storage: &storage_sqlite::SqliteAccountStor
     let group = demand.group_id.expect("an epoch gap names its group");
     let now = crate::unix_now_seconds();
     let floor = now.saturating_sub(storage_sqlite::TRANSPORT_RECONCILIATION_RETENTION_SECS);
-    let floors = storage
+    let routes = storage
         .list_transport_group_routes()
         .unwrap()
         .into_iter()
         .filter(|route| route.group_id.as_slice() == group.as_slice())
         .map(|route| {
-            let id = route.transport_group_id.as_slice().try_into().unwrap();
-            (TransportReconciliationRoute::Group(id), floor)
+            TransportReconciliationRoute::Group(
+                route.transport_group_id.as_slice().try_into().unwrap(),
+            )
         })
         .collect::<Vec<_>>();
-    let scopes = floors
+    let scopes = routes
         .iter()
-        .map(|(route, since)| storage_sqlite::RecoveryEpochGapScope {
+        .map(|route| storage_sqlite::RecoveryEpochGapScope {
             route,
-            since_seconds: *since,
+            since_seconds: floor,
             relays: &[],
         })
         .collect::<Vec<_>>();
@@ -642,32 +630,53 @@ pub(crate) fn park_recovery_for_test(storage: &storage_sqlite::SqliteAccountStor
 pub(crate) mod reuse;
 
 #[cfg(test)]
+fn notice_app(dir: &tempfile::TempDir) -> crate::MarmotApp {
+    crate::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    crate::MarmotApp::with_relay(dir.path(), "wss://relay.example")
+        .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()))
+}
+
+#[cfg(test)]
+fn arm_gaps<const N: usize>(client: &AppClient, app: &SqliteAppStorage, groups: [&GroupId; N]) {
+    let intents = groups.map(|id| storage_sqlite::StoredEpochBackfillIntent {
+        group_id_hex: hex::encode(id.as_slice()),
+        stalled_epoch: client.group_mls_state(id).unwrap().epoch,
+    });
+    app.arm_epoch_backfill_intents(&intents).unwrap();
+}
+
+#[cfg(test)]
+fn hide_group(app: &SqliteAppStorage, group: &GroupId) {
+    assert!(
+        app.insert_device_group(&storage_sqlite::DeviceGroupRecord {
+            group_id_hex: hex::encode(group.as_slice()),
+            trust: storage_sqlite::DeviceGroupTrust::Untrusted,
+            key_package_ref_hex: None,
+            recorded_at: crate::unix_now_seconds(),
+        })
+        .unwrap()
+    );
+}
+
+#[cfg(test)]
 mod ledger_tests;
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use super::{arm_gaps, notice_app, park_recovery_for_test};
+    use crate::tests::client_on_app_relay_plane;
+    use crate::{AppError, HistoryNoticeCause, MarmotAppRuntime};
+    use storage_sqlite::RecoveryCause;
 
-    use storage_sqlite::{RecoveryCause, StoredEpochBackfillIntent};
-
-    use super::park_recovery_for_test;
-    use crate::tests::{ScriptedPushRelayClient, client_on_app_relay_plane};
-    use crate::{AppError, HistoryNoticeCause, MarmotApp, MarmotAppRuntime};
-
-    fn app(dir: &tempfile::TempDir) -> MarmotApp {
-        crate::AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        // These tests own the legacy obligation-based notices; ledger notices
-        // and runner status have their own real-boundary module below.
-        MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()))
-    }
+    // These tests own the legacy obligation-based notices; ledger notices
+    // and runner status have their own real-boundary module below.
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn parked_history_surfaces_and_dismissal_retires_exactly_one_occurrence() {
         let dir = tempfile::tempdir().unwrap();
-        let app = app(&dir);
+        let app = notice_app(&dir);
         let mut client = client_on_app_relay_plane(&app, "alice").await;
         let group = client
             .create_group("history notices", &[])
@@ -682,20 +691,10 @@ mod tests {
             .operation
             .expect("eligible fixture members");
         let storage = app.account_storage("alice").unwrap();
-        let intents = [&group, &other]
-            .into_iter()
-            .map(|id| StoredEpochBackfillIntent {
-                group_id_hex: hex::encode(id.as_slice()),
-                stalled_epoch: client.group_mls_state(id).unwrap().epoch,
-            })
-            .collect::<Vec<_>>();
-        storage
-            .app_storage()
-            .arm_epoch_backfill_intents(&intents)
-            .unwrap();
+        let ledger = storage.app_storage();
+        arm_gaps(&client, &ledger, [&group, &other]);
         assert!(client.history_notices().unwrap().is_empty());
-        let gaps = storage
-            .app_storage()
+        let gaps = ledger
             .pending_recovery_demands()
             .unwrap()
             .into_iter()
@@ -715,16 +714,15 @@ mod tests {
                 .all(|notice| notice.cause == HistoryNoticeCause::EpochGap
                     && notice.parked_at_ms.is_some())
         );
-        let gap_notice = notices
-            .iter()
-            .find(|notice| notice.group_id_hex == Some(hex::encode(group.as_slice())))
-            .unwrap()
-            .clone();
-        let other_notice = notices
-            .iter()
-            .find(|notice| notice.group_id_hex == Some(hex::encode(other.as_slice())))
-            .unwrap()
-            .clone();
+        let notice_for = |group: &cgka_traits::GroupId| {
+            let id = hex::encode(group.as_slice());
+            notices
+                .iter()
+                .find(|notice| notice.group_id_hex.as_ref() == Some(&id))
+                .unwrap()
+        };
+        let gap_notice = notice_for(&group);
+        let other_notice = notice_for(&other);
         let status = client.group_recovery_status(&group).unwrap();
         assert!(status.history_may_be_incomplete);
         assert_eq!(
@@ -746,7 +744,10 @@ mod tests {
                 .dismiss_history_notice(&gap_notice.notice_id)
                 .unwrap()
         );
-        assert_eq!(client.history_notices().unwrap(), vec![other_notice]);
+        assert_eq!(
+            client.history_notices().unwrap().as_slice(),
+            std::slice::from_ref(other_notice)
+        );
         let status = client.group_recovery_status(&group).unwrap();
         assert!(!status.history_may_be_incomplete && status.history_notice_ids.is_empty());
         assert_eq!(
@@ -758,19 +759,14 @@ mod tests {
             .find(|(id, _)| id.as_slice() == group.as_slice())
             .unwrap();
         assert!(
-            storage
-                .app_storage()
+            ledger
                 .pending_recovery_demands()
                 .unwrap()
                 .iter()
                 .all(|demand| demand.ticket.id != *gap)
         );
         assert_eq!(
-            storage
-                .app_storage()
-                .pending_epoch_backfill_intents()
-                .unwrap()
-                .len(),
+            ledger.pending_epoch_backfill_intents().unwrap().len(),
             1,
             "only the other group's gap stays owed"
         );
@@ -796,7 +792,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn runtime_serves_notices_from_the_read_state_and_dismissals_on_the_worker() {
         let dir = tempfile::tempdir().unwrap();
-        let app = app(&dir);
+        let app = notice_app(&dir);
         let mut client = client_on_app_relay_plane(&app, "alice").await;
         let group = client
             .create_group("runtime notice", &[])
@@ -807,7 +803,7 @@ mod tests {
         let storage = app.account_storage("alice").unwrap();
         storage
             .app_storage()
-            .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
                 group_id_hex: hex::encode(group.as_slice()),
                 stalled_epoch: client.group_mls_state(&group).unwrap().epoch,
             }])

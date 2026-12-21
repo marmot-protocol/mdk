@@ -94,71 +94,54 @@ mod tests {
             catch_up.sync_error_class(),
             SyncErrorClass::StorageCorruption
         );
-        let rows: Vec<Row> = vec![
+        use AppError::{AccountWorkerBusy, AccountWorkerResponseTimedOut, TransportClosed};
+        use Outcome::{Failure, NotReady, Timeout};
+        use StorageFailureKind::{Busy, Capacity, Corruption};
+
+        let failed = |label, error, outcome, storage| -> Row {
+            (label, Err(error), outcome, "failure", storage)
+        };
+        let storage = |label, error, kind| failed(label, AppError::Storage(error), Failure, kind);
+        let rows = [
             ("ok", Ok(()), Outcome::Success, "success", None),
-            (
+            failed(
                 "worker response timed out",
-                Err(AppError::AccountWorkerResponseTimedOut),
-                Outcome::Timeout,
-                "failure",
+                AccountWorkerResponseTimedOut,
+                Timeout,
                 None,
             ),
-            (
-                "worker busy",
-                Err(AppError::AccountWorkerBusy),
-                Outcome::NotReady,
-                "failure",
-                None,
-            ),
-            (
-                "generic failure",
-                Err(AppError::TransportClosed),
-                Outcome::Failure,
-                "failure",
-                None,
-            ),
-            (
+            failed("worker busy", AccountWorkerBusy, NotReady, None),
+            failed("generic failure", TransportClosed, Failure, None),
+            storage(
                 "storage, unclassified",
-                Err(AppError::Storage(StorageError::Backend("private".into()))),
-                Outcome::Failure,
-                "failure",
+                StorageError::Backend("private".into()),
                 None,
             ),
-            (
+            storage(
                 "storage busy",
-                Err(AppError::Storage(StorageError::Busy("private".into()))),
-                Outcome::Failure,
-                "failure",
-                Some(StorageFailureKind::Busy),
+                StorageError::Busy("private".into()),
+                Some(Busy),
             ),
-            (
+            failed(
                 "sqlite busy",
-                Err(sqlite(rusqlite::ffi::SQLITE_BUSY)),
-                Outcome::Failure,
-                "failure",
-                Some(StorageFailureKind::Busy),
+                sqlite(rusqlite::ffi::SQLITE_BUSY),
+                Failure,
+                Some(Busy),
             ),
-            (
+            storage(
                 "storage corruption",
-                Err(AppError::Storage(StorageError::Corruption(
-                    "private".into(),
-                ))),
-                Outcome::Failure,
-                "failure",
-                Some(StorageFailureKind::Corruption),
+                StorageError::Corruption("private".into()),
+                Some(Corruption),
             ),
-            (
+            storage(
                 "storage capacity",
-                Err(AppError::Storage(StorageError::Capacity("private".into()))),
-                Outcome::Failure,
-                "failure",
-                Some(StorageFailureKind::Capacity),
+                StorageError::Capacity("private".into()),
+                Some(Capacity),
             ),
-            (
+            failed(
                 "forwarded catch-up failure over corruption",
-                Err(catch_up),
-                Outcome::Failure,
-                "failure",
+                catch_up,
+                Failure,
                 None,
             ),
         ];

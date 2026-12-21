@@ -26,24 +26,54 @@ fn seed(account: &SqliteAppStorage, id: &str, name: &str) {
         groups: vec![crate::conversions::stored_group_from_app_group(&group)],
         ..Default::default()
     };
-    account.save_account_projection_delta_clearing_local_group_deletion_frontiers_and_acking_application_events(&state,100,120,&[],&[]).unwrap();
+    save_projection(account, &state, 100, 120);
     account
         .refresh_chat_list_row(&"aa".repeat(32), id, &|_, _| false)
         .unwrap();
 }
+
+fn save_projection(
+    account: &SqliteAppStorage,
+    state: &StoredAccountState,
+    max_seen: usize,
+    skew: u64,
+) {
+    account.save_account_projection_delta_clearing_local_group_deletion_frontiers_and_acking_application_events(
+        state, max_seen, skew, &[], &[],
+    ).unwrap();
+}
+
+fn fixture(
+    profile_name: &str,
+    group_name: &str,
+) -> (SqliteAccountStorage, SqliteAppStorage, SqliteSharedStorage) {
+    let account = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let app = account.app_storage();
+    let shared = SqliteSharedStorage::in_memory().unwrap();
+    profile(&shared, Some(profile_name));
+    seed(&app, "11", group_name);
+    drain(&account, &shared);
+    (account, app, shared)
+}
+
 fn profile(shared: &SqliteSharedStorage, name: Option<&str>) {
+    let json = name.map(|name| {
+        serde_json::to_string(&UserProfileMetadata {
+            display_name: Some(name.into()),
+            picture: Some("https://example.com/avatar".into()),
+            ..Default::default()
+        })
+        .unwrap()
+    });
+    put_profile(shared, "bb".repeat(32), json);
+}
+
+fn put_profile(shared: &SqliteSharedStorage, account_id_hex: String, profile_json: Option<String>) {
     shared
         .put_public_directory_user(&PublicDirectoryUserRecord {
-            account_id_hex: "bb".repeat(32),
+            account_id_hex,
             npub: "fixture".into(),
-            profile_json: name.map(|name| {
-                serde_json::to_string(&UserProfileMetadata {
-                    display_name: Some(name.into()),
-                    picture: Some("https://example.com/avatar".into()),
-                    ..Default::default()
-                })
-                .unwrap()
-            }),
+            profile_json,
             relay_lists_json: "{}".into(),
             key_package_json: None,
             event_id_hex: None,
@@ -62,20 +92,35 @@ fn drain(account: &SqliteAccountStorage, shared: &SqliteSharedStorage) {
     }
     panic!("presentation maintenance did not quiesce");
 }
-fn title(account: &SqliteAppStorage, id: &str) -> PresentationText {
+
+fn ready(account: &SqliteAppStorage, id: &str) -> Box<storage_sqlite::StoredChatPresentation> {
     match account.chat_presentation(id).unwrap() {
-        ChatPresentationRead::Ready(value) => value.presentation.title,
+        ChatPresentationRead::Ready(value) => value,
         _ => panic!("presentation was not prepared"),
     }
 }
+
+fn title(account: &SqliteAppStorage, id: &str) -> PresentationText {
+    ready(account, id).presentation.title
+}
+
+fn generation(account: &SqliteAppStorage) -> u64 {
+    account.chat_presentation_checkpoint().unwrap().generation
+}
+
+fn dependents(account: &SqliteAppStorage) -> Vec<String> {
+    account
+        .chat_presentation_dependents(&"bb".repeat(32), None)
+        .unwrap()
+}
+
+fn pending(account: &SqliteAppStorage) -> Vec<storage_sqlite::ChatPresentationInput> {
+    account.pending_chat_presentation_inputs().unwrap()
+}
+
 #[test]
 fn cached_before_creation_and_later_profile_changes_apply_without_a_subscriber() {
-    let account = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let account_app = account.app_storage();
-    let shared = SqliteSharedStorage::in_memory().unwrap();
-    profile(&shared, Some("First"));
-    seed(&account_app, "11", "");
-    drain(&account, &shared);
+    let (account, account_app, shared) = fixture("First", "");
     assert!(title(&account_app, "11") == PresentationText::Literal("First".into()));
     profile(&shared, Some("Second"));
     drain(&account, &shared);
@@ -84,23 +129,14 @@ fn cached_before_creation_and_later_profile_changes_apply_without_a_subscriber()
 
 #[test]
 fn dirty_same_subject_display_survives_until_maintenance_and_new_titles_notify_once() {
-    let account = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let account_app = account.app_storage();
-    let shared = SqliteSharedStorage::in_memory().unwrap();
-    profile(&shared, Some("Peer"));
-    seed(&account_app, "11", "");
-    drain(&account, &shared);
+    let (account, account_app, shared) = fixture("Peer", "");
     let before = account_app.chat_presentation_version().unwrap();
     let mut state = account_app
         .load_account_projection_state("fixture", 100)
         .unwrap();
     state.groups[0].image_media_type = Some("image/jpeg".into());
-    account_app.save_account_projection_delta_clearing_local_group_deletion_frontiers_and_acking_application_events(
-        &state, 101, 121, &[], &[],
-    ).unwrap();
-    let ChatPresentationRead::Ready(value) = account_app.chat_presentation("11").unwrap() else {
-        panic!("same-subject display was erased");
-    };
+    save_projection(&account_app, &state, 101, 121);
+    let value = ready(&account_app, "11");
     assert_eq!(
         value.presentation.resolution,
         storage_sqlite::PresentationResolution::LastKnown
@@ -109,9 +145,7 @@ fn dirty_same_subject_display_survives_until_maintenance_and_new_titles_notify_o
     drain(&account, &shared);
     assert_eq!(account_app.chat_presentation_version().unwrap(), before);
     state.groups[0].profile_name = "Custom".into();
-    account_app.save_account_projection_delta_clearing_local_group_deletion_frontiers_and_acking_application_events(
-        &state, 102, 122, &[], &[],
-    ).unwrap();
+    save_projection(&account_app, &state, 102, 122);
     drain(&account, &shared);
     assert!(title(&account_app, "11") == PresentationText::Literal("Custom".into()));
     assert_eq!(
@@ -119,21 +153,14 @@ fn dirty_same_subject_display_survives_until_maintenance_and_new_titles_notify_o
         before.revision + 1
     );
     state.groups[0].profile_name.clear();
-    account_app.save_account_projection_delta_clearing_local_group_deletion_frontiers_and_acking_application_events(
-        &state, 103, 123, &[], &[],
-    ).unwrap();
+    save_projection(&account_app, &state, 103, 123);
     assert_eq!(
         account_app.chat_presentation("11").unwrap(),
         ChatPresentationRead::Pending
     );
     drain(&account, &shared);
     assert!(title(&account_app, "11") == PresentationText::Literal("Peer".into()));
-    assert!(
-        account_app
-            .pending_chat_presentation_inputs()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(pending(&account_app).is_empty());
 }
 
 #[test]
@@ -174,26 +201,17 @@ fn restart_mid_fanout_and_coalesced_newer_profiles_do_not_skip_other_identities(
     );
     drop(account);
     // Another identity lands between this peer's old and new coalesced revisions.
-    shared
-        .put_public_directory_user(&PublicDirectoryUserRecord {
-            account_id_hex: "cc".repeat(32),
-            npub: "fixture".into(),
-            profile_json: Some(
-                serde_json::to_string(&UserProfileMetadata {
-                    name: Some("Other peer".into()),
-                    ..Default::default()
-                })
-                .unwrap(),
-            ),
-            relay_lists_json: "{}".into(),
-            key_package_json: None,
-            event_id_hex: None,
-            event_kind: None,
-            event_created_at: None,
-            follows: vec![],
-            follows_created_at: 0,
-        })
-        .unwrap();
+    put_profile(
+        &shared,
+        "cc".repeat(32),
+        Some(
+            serde_json::to_string(&UserProfileMetadata {
+                name: Some("Other peer".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+    );
     profile(&shared, Some("Latest update"));
     let account = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     drain(&account, &shared);
@@ -208,12 +226,7 @@ fn restart_mid_fanout_and_coalesced_newer_profiles_do_not_skip_other_identities(
 
 #[test]
 fn removal_store_replacement_and_new_dependency_after_watermark_clear_stale_data() {
-    let account = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let account_app = account.app_storage();
-    let shared = SqliteSharedStorage::in_memory().unwrap();
-    profile(&shared, Some("Cached"));
-    seed(&account_app, "11", "");
-    drain(&account, &shared);
+    let (account, account_app, shared) = fixture("Cached", "");
     let before = account_app.chat_list_row("11").unwrap();
     seed(&account_app, "22", "");
     drain(&account, &shared);
@@ -233,36 +246,17 @@ fn removal_store_replacement_and_new_dependency_after_watermark_clear_stale_data
         title(&account_app, "11")
             == PresentationText::Literal(crate::default_profile_pseudonym(&"bb".repeat(32)))
     );
-    let generation = account_app
-        .chat_presentation_checkpoint()
-        .unwrap()
-        .generation;
+    let before_generation = generation(&account_app);
     let version = account_app.chat_presentation_version().unwrap();
     assert!(!maintain(&account, &replacement, &"aa".repeat(32)).unwrap());
-    assert_eq!(
-        account_app
-            .chat_presentation_checkpoint()
-            .unwrap()
-            .generation,
-        generation
-    );
+    assert_eq!(generation(&account_app), before_generation);
     assert_eq!(account_app.chat_presentation_version().unwrap(), version);
 }
 
 #[test]
 fn named_pair_depends_on_peer_avatar_and_membership_changes_clear_old_peer_immediately() {
-    let account = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let account_app = account.app_storage();
-    let shared = SqliteSharedStorage::in_memory().unwrap();
-    profile(&shared, Some("Peer"));
-    seed(&account_app, "11", "Custom");
-    drain(&account, &shared);
-    assert_eq!(
-        account_app
-            .chat_presentation_dependents(&"bb".repeat(32), None)
-            .unwrap(),
-        ["11"]
-    );
+    let (account, account_app, shared) = fixture("Peer", "Custom");
+    assert_eq!(dependents(&account_app), ["11"]);
     assert!(title(&account_app, "11") == PresentationText::Literal("Custom".into()));
     account_app
         .set_chat_presentation_members("11", &["aa".repeat(32), "cc".repeat(32)])
@@ -271,16 +265,9 @@ fn named_pair_depends_on_peer_avatar_and_membership_changes_clear_old_peer_immed
         account_app.chat_presentation("11").unwrap(),
         ChatPresentationRead::Pending
     ));
-    assert!(
-        account_app
-            .chat_presentation_dependents(&"bb".repeat(32), None)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(dependents(&account_app).is_empty());
     drain(&account, &shared);
-    let ChatPresentationRead::Ready(selected) = account_app.chat_presentation("11").unwrap() else {
-        panic!("not ready")
-    };
+    let selected = ready(&account_app, "11");
     assert_eq!(selected.presentation.peer_id, Some("cc".repeat(32)));
     assert!(matches!(
         selected.presentation.avatar,
@@ -290,9 +277,7 @@ fn named_pair_depends_on_peer_avatar_and_membership_changes_clear_old_peer_immed
         .set_group_self_membership("11", storage_sqlite::SelfMembership::Left)
         .unwrap();
     drain(&account, &shared);
-    let ChatPresentationRead::Ready(selected) = account_app.chat_presentation("11").unwrap() else {
-        panic!("not ready")
-    };
+    let selected = ready(&account_app, "11");
     assert!(selected.presentation.peer_id.is_none());
 }
 
@@ -302,20 +287,11 @@ fn unrelated_directory_history_is_skipped_and_new_unrelated_changes_are_batched(
     let account_app = account.app_storage();
     let shared = SqliteSharedStorage::in_memory().unwrap();
     for i in 0..250 {
-        shared
-            .put_public_directory_user(&PublicDirectoryUserRecord {
-                account_id_hex: format!("{i:064x}"),
-                npub: "fixture".into(),
-                profile_json: Some("{\"name\":\"Unrelated\"}".into()),
-                relay_lists_json: "{}".into(),
-                key_package_json: None,
-                event_id_hex: None,
-                event_kind: None,
-                event_created_at: None,
-                follows: vec![],
-                follows_created_at: 0,
-            })
-            .unwrap();
+        put_profile(
+            &shared,
+            format!("{i:064x}"),
+            Some(r#"{"name":"Unrelated"}"#.into()),
+        );
     }
     profile(&shared, Some("Relevant"));
     seed(&account_app, "11", "");
@@ -345,17 +321,9 @@ fn unrelated_directory_history_is_skipped_and_new_unrelated_changes_are_batched(
 
 #[test]
 fn rejected_pending_presentation_yields_until_new_evidence_allows_progress() {
-    let account = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let account_app = account.app_storage();
-    let shared = SqliteSharedStorage::in_memory().unwrap();
-    profile(&shared, Some("First"));
-    seed(&account_app, "11", "");
-    drain(&account, &shared);
+    let (account, account_app, shared) = fixture("First", "");
     let input = account_app.chat_presentation_input("11").unwrap().unwrap();
-    let ChatPresentationRead::Ready(mut future) = account_app.chat_presentation("11").unwrap()
-    else {
-        panic!("initial presentation");
-    };
+    let mut future = ready(&account_app, "11");
     future.profile_version.as_mut().unwrap().revision += 1;
     account_app
         .store_chat_presentation(&input, &future)
@@ -364,40 +332,18 @@ fn rejected_pending_presentation_yields_until_new_evidence_allows_progress() {
         .load_account_projection_state("fixture", 100)
         .unwrap();
     state.groups[0].image_media_type = Some("image/png".into());
-    account_app.save_account_projection_delta_clearing_local_group_deletion_frontiers_and_acking_application_events(
-        &state, 101, 121, &[], &[],
-    ).unwrap();
-    let generation = account_app
-        .chat_presentation_checkpoint()
-        .unwrap()
-        .generation;
+    save_projection(&account_app, &state, 101, 121);
+    let before_generation = generation(&account_app);
     assert!(
         !maintain(&account, &shared, &"aa".repeat(32)).unwrap(),
         "an entirely rejected pending batch must wait instead of scheduling a hot loop"
     );
-    assert_eq!(
-        account_app
-            .chat_presentation_checkpoint()
-            .unwrap()
-            .generation,
-        generation
-    );
-    assert_eq!(
-        account_app
-            .pending_chat_presentation_inputs()
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(generation(&account_app), before_generation);
+    assert_eq!(pending(&account_app).len(), 1);
     profile(&shared, Some("Second"));
     drain(&account, &shared);
     assert!(title(&account_app, "11") == PresentationText::Literal("Second".into()));
-    assert!(
-        account_app
-            .pending_chat_presentation_inputs()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(pending(&account_app).is_empty());
 }
 
 #[test]
@@ -421,10 +367,7 @@ fn account_catchup_and_replacement_cannot_restore_another_accounts_deleted_chat(
     }
     assert!(title(&second_app, "11") == PresentationText::Literal("Initial".into()));
     let delayed_input = first_app.chat_presentation_input("11").unwrap().unwrap();
-    let ChatPresentationRead::Ready(delayed_value) = first_app.chat_presentation("11").unwrap()
-    else {
-        panic!("first presentation");
-    };
+    let delayed_value = ready(&first_app, "11");
     assert_eq!(
         second_app
             .store_chat_presentation(&delayed_input, &delayed_value)
@@ -437,13 +380,7 @@ fn account_catchup_and_replacement_cannot_restore_another_accounts_deleted_chat(
     profile(&shared, Some("Updated"));
     drain(&first, &shared);
     assert!(title(&first_app, "11") == PresentationText::Literal("Updated".into()));
-    assert_eq!(
-        second_app
-            .chat_presentation_checkpoint()
-            .unwrap()
-            .generation,
-        second_checkpoint.generation
-    );
+    assert_eq!(generation(&second_app), second_checkpoint.generation);
     assert_eq!(
         second_app.chat_presentation_version().unwrap(),
         second_version
@@ -463,12 +400,7 @@ fn account_catchup_and_replacement_cannot_restore_another_accounts_deleted_chat(
         second_app.chat_presentation("11").unwrap(),
         ChatPresentationRead::Missing
     );
-    assert!(
-        second_app
-            .chat_presentation_dependents(&"bb".repeat(32), None)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(dependents(&second_app).is_empty());
     let replacement_account = SqliteAccountStorage::in_memory_for_test().unwrap();
     seed(&replacement_account.app_storage(), "11", "");
     drain(&replacement_account, &replacement);
@@ -507,9 +439,7 @@ fn named_pair_roster_matches_durable_order_and_unchanged_hydration_stays_clean()
     let version = account_app.chat_presentation_version().unwrap();
     let input = account_app.chat_presentation_input("11").unwrap().unwrap();
     state.groups[0] = crate::conversions::stored_group_from_app_group(&group);
-    account_app.save_account_projection_delta_clearing_local_group_deletion_frontiers_and_acking_application_events(
-        &state, 101, 121, &[], &[],
-    ).unwrap();
+    save_projection(&account_app, &state, 101, 121);
     assert_eq!(
         account_app
             .chat_presentation_input("11")
@@ -530,12 +460,7 @@ fn named_pair_roster_matches_durable_order_and_unchanged_hydration_stays_clean()
 
 #[test]
 fn avatar_maintenance_tracks_profile_removal_without_a_screen_subscription() {
-    let account = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let account_app = account.app_storage();
-    let shared = SqliteSharedStorage::in_memory().unwrap();
-    profile(&shared, Some("Avatar"));
-    seed(&account_app, "11", "");
-    drain(&account, &shared);
+    let (account, account_app, shared) = fixture("Avatar", "");
     let reference = account_app.chat_avatar_reference("11").unwrap().unwrap();
     let job = account_app.claim_avatar_acquisition(0).unwrap().unwrap();
     assert_eq!(job.reference, reference);

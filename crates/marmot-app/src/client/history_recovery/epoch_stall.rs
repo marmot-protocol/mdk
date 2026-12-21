@@ -795,18 +795,30 @@ impl EpochStallDetector {
         epoch: EpochId,
         now_ms: u64,
     ) -> BackfillDecision {
+        self.observe_stall(group, epoch, now_ms, Some(message))
+    }
+
+    fn observe_stall(
+        &mut self,
+        group: GroupId,
+        epoch: EpochId,
+        now_ms: u64,
+        message: Option<String>,
+    ) -> BackfillDecision {
         let stall = self
             .groups
             .entry(group)
             .or_insert_with(|| GroupStall::new(epoch));
         stall.observe_epoch(epoch);
-        // The message identity is attacker-mintable (a fresh envelope is a fresh
-        // id), so the set never needs to grow past the point where it decides.
-        if stall.undecryptable.len() < self.threshold {
-            stall.undecryptable.insert(message);
-        }
-        if stall.undecryptable.len() < self.threshold {
-            return BackfillDecision::Skip;
+        if let Some(message) = message {
+            // The message identity is attacker-mintable (a fresh envelope is a fresh
+            // id), so the set never needs to grow past the point where it decides.
+            if stall.undecryptable.len() < self.threshold {
+                stall.undecryptable.insert(message);
+            }
+            if stall.undecryptable.len() < self.threshold {
+                return BackfillDecision::Skip;
+            }
         }
         if stall.fired_at_epoch != Some(epoch) {
             return stall.arm(now_ms, self.escalation_arm_threshold);
@@ -846,18 +858,7 @@ impl EpochStallDetector {
         epoch: EpochId,
         now_ms: u64,
     ) -> BackfillDecision {
-        let stall = self
-            .groups
-            .entry(group)
-            .or_insert_with(|| GroupStall::new(epoch));
-        stall.observe_epoch(epoch);
-        if stall.fired_at_epoch != Some(epoch) {
-            return stall.arm(now_ms, self.escalation_arm_threshold);
-        }
-        if stall.may_rearm_wedged(now_ms, self.wedge_rearm_interval_ms) {
-            return stall.rearm_wedged(now_ms);
-        }
-        BackfillDecision::Skip
+        self.observe_stall(group, epoch, now_ms, None)
     }
 
     /// Authenticated current-epoch peer traffic, a join, or a terminal marker
@@ -888,6 +889,22 @@ impl Default for EpochStallDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use BackfillDecision::{Arm, ArmAndEscalate, Reassess, Skip};
+
+    impl EpochStallDetector {
+        fn message(&mut self, id: &str, epoch: u64) -> BackfillDecision {
+            self.message_at(id, epoch, T0)
+        }
+
+        fn message_at(&mut self, id: &str, epoch: u64, now: u64) -> BackfillDecision {
+            self.observe_undecryptable(group(0x01), id.into(), EpochId(epoch), now)
+        }
+
+        fn refusal(&mut self, epoch: u64, now: u64) -> BackfillDecision {
+            self.observe_resource_refusal(group(0x01), EpochId(epoch), now)
+        }
+    }
 
     #[test]
     fn has_signalled_at_reports_live_arms_at_their_epoch_only() {
@@ -929,21 +946,14 @@ mod tests {
     fn escalates_when_arms_repeat_without_passing_cleanly_through_an_epoch() {
         // One undecryptable arms, so each stalled epoch below is one arm.
         let mut detector = EpochStallDetector::new(1, 3);
-        let g = group(0x01);
 
         // The field shape: the replay recovers some backlog, the device advances
         // an epoch, and it stalls again — three times over, never reaching tip.
+        assert_eq!(detector.message("m1", 10), Arm);
+        assert_eq!(detector.message("m2", 11), Arm);
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0),
-            BackfillDecision::Arm
-        );
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m2".into(), EpochId(11), T0),
-            BackfillDecision::Arm
-        );
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m3".into(), EpochId(12), T0),
-            BackfillDecision::ArmAndEscalate { arms: 3 },
+            detector.message("m3", 12),
+            ArmAndEscalate { arms: 3 },
             "the threshold-th arm in an unrecovered run must escalate"
         );
     }
@@ -951,25 +961,15 @@ mod tests {
     #[test]
     fn an_escalated_run_reports_once_however_long_it_keeps_arming() {
         let mut detector = EpochStallDetector::new(1, 3);
-        let g = group(0x01);
 
-        let _ = detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0);
-        let _ = detector.observe_undecryptable(g.clone(), "m2".into(), EpochId(11), T0);
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m3".into(), EpochId(12), T0),
-            BackfillDecision::ArmAndEscalate { arms: 3 }
-        );
+        let _ = detector.message("m1", 10);
+        let _ = detector.message("m2", 11);
+        assert_eq!(detector.message("m3", 12), ArmAndEscalate { arms: 3 });
         // The device keeps arming and keeps falling behind. It is already
         // reported; re-reporting every further arm would be the noise the app
         // cannot act on.
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m4".into(), EpochId(13), T0),
-            BackfillDecision::Arm
-        );
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m5".into(), EpochId(14), T0),
-            BackfillDecision::Arm
-        );
+        assert_eq!(detector.message("m4", 13), Arm);
+        assert_eq!(detector.message("m5", 14), Arm);
     }
 
     #[test]
@@ -978,8 +978,8 @@ mod tests {
         let g = group(0x01);
 
         // Two arms into an unrecovered run.
-        let _ = detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0);
-        let _ = detector.observe_undecryptable(g.clone(), "m2".into(), EpochId(11), T0);
+        let _ = detector.message("m1", 10);
+        let _ = detector.message("m2", 11);
 
         // The device then processes this group's traffic at 12 and moves on to 13
         // without ever stalling at 12 — it kept up with an epoch, which is as
@@ -988,13 +988,10 @@ mod tests {
         detector.observe_group_epoch(&g, EpochId(13));
 
         // So a fresh stall opens a new run instead of completing the old one.
+        assert_eq!(detector.message("m3", 13), Arm);
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m3".into(), EpochId(13), T0),
-            BackfillDecision::Arm
-        );
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m4".into(), EpochId(14), T0),
-            BackfillDecision::Arm,
+            detector.message("m4", 14),
+            Arm,
             "the arm count must have restarted, so this is the run's second arm"
         );
     }
@@ -1013,27 +1010,23 @@ mod tests {
     #[test]
     fn an_epoch_advance_the_detector_never_observed_does_not_end_the_arm_run() {
         let mut detector = EpochStallDetector::new(1, 3);
-        let g = group(0x01);
 
         // One arm at 10, then the device is carried to 13 by advances the
         // detector is never told about — the convergence fold reaches no
         // `observe_*` call, so nothing between the arm and the next stall records
         // 11, 12 or 13.
-        let _ = detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0);
+        let _ = detector.message("m1", 10);
 
         // The next stall is therefore the first observation since the arm, and it
         // finds the detector still sitting at the epoch it armed at. The run
         // continues even though the device passed through three epochs in between,
         // and reaches its escalation threshold.
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m2".into(), EpochId(13), T0),
-            BackfillDecision::Arm,
+            detector.message("m2", 13),
+            Arm,
             "an unobserved advance leaves the run open, so this is arm two"
         );
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m3".into(), EpochId(14), T0),
-            BackfillDecision::ArmAndEscalate { arms: 3 },
-        );
+        assert_eq!(detector.message("m3", 14), ArmAndEscalate { arms: 3 });
     }
 
     /// A passage that leaves the armed epoch behind ends the run, and clears the
@@ -1045,12 +1038,9 @@ mod tests {
         let g = group(0x01);
 
         // A full unrecovered run, reported.
-        let _ = detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0);
-        let _ = detector.observe_undecryptable(g.clone(), "m2".into(), EpochId(11), T0);
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m3".into(), EpochId(12), T0),
-            BackfillDecision::ArmAndEscalate { arms: 3 }
-        );
+        let _ = detector.message("m1", 10);
+        let _ = detector.message("m2", 11);
+        assert_eq!(detector.message("m3", 12), ArmAndEscalate { arms: 3 });
 
         // One convergence fold then carries the device from 12 to 15. It passed
         // through 13 and 14 without arming at either, which is as close to
@@ -1059,17 +1049,11 @@ mod tests {
 
         // So the stalls that follow are a new run, counted from one, and able to
         // report again on their own third arm rather than staying latched shut.
+        assert_eq!(detector.message("m4", 15), Arm);
+        assert_eq!(detector.message("m5", 16), Arm);
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m4".into(), EpochId(15), T0),
-            BackfillDecision::Arm
-        );
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m5".into(), EpochId(16), T0),
-            BackfillDecision::Arm
-        );
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m6".into(), EpochId(17), T0),
-            BackfillDecision::ArmAndEscalate { arms: 3 },
+            detector.message("m6", 17),
+            ArmAndEscalate { arms: 3 },
             "the passage must have cleared the escalation latch too"
         );
     }
@@ -1083,16 +1067,13 @@ mod tests {
 
         // Arm, limp forward exactly one epoch, stall again at it: the field
         // shape, now with the advance actually reported.
-        let _ = detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0);
+        let _ = detector.message("m1", 10);
         detector.observe_epoch_passage(&g, EpochId(10), EpochId(11));
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m2".into(), EpochId(11), T0),
-            BackfillDecision::Arm
-        );
+        assert_eq!(detector.message("m2", 11), Arm);
         detector.observe_epoch_passage(&g, EpochId(11), EpochId(12));
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m3".into(), EpochId(12), T0),
-            BackfillDecision::ArmAndEscalate { arms: 3 },
+            detector.message("m3", 12),
+            ArmAndEscalate { arms: 3 },
             "a device that arms at every epoch it reaches is still failing to catch up"
         );
     }
@@ -1105,9 +1086,9 @@ mod tests {
         let g = group(0x01);
 
         // Two arms into a run, one epoch apart.
-        let _ = detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0);
+        let _ = detector.message("m1", 10);
         detector.observe_epoch_passage(&g, EpochId(10), EpochId(11));
-        let _ = detector.observe_undecryptable(g.clone(), "m2".into(), EpochId(11), T0);
+        let _ = detector.message("m2", 11);
 
         // The device then keeps moving: it reaches 12, arms nothing there, and
         // moves on to 13. Leaving 12 is the clean pass that ends the run.
@@ -1115,8 +1096,8 @@ mod tests {
         detector.observe_epoch_passage(&g, EpochId(12), EpochId(13));
 
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m3".into(), EpochId(13), T0),
-            BackfillDecision::Arm,
+            detector.message("m3", 13),
+            Arm,
             "sustained movement must restart the run, so this is its first arm"
         );
     }
@@ -1133,8 +1114,8 @@ mod tests {
         // surviving it proves the passage created no entry to suppress.
         detector.seed_suppression_for_test();
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(14), T0),
-            BackfillDecision::Arm,
+            detector.message("m1", 14),
+            Arm,
             "a passage must not enroll a group with no stall history"
         );
     }
@@ -1144,20 +1125,17 @@ mod tests {
         let mut detector = EpochStallDetector::new(1, 3);
         let g = group(0x01);
 
-        let _ = detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0);
+        let _ = detector.message("m1", 10);
 
         // A reorg that rolls the tip back moves the device away from the group's
         // history, not toward it. Synthesizing an intermediate epoch here would
         // end an unrecovered run on a rollback.
         detector.observe_epoch_passage(&g, EpochId(10), EpochId(9));
 
+        assert_eq!(detector.message("m2", 11), Arm);
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m2".into(), EpochId(11), T0),
-            BackfillDecision::Arm
-        );
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m3".into(), EpochId(12), T0),
-            BackfillDecision::ArmAndEscalate { arms: 3 },
+            detector.message("m3", 12),
+            ArmAndEscalate { arms: 3 },
             "the rollback must not have ended the run"
         );
     }
@@ -1172,9 +1150,9 @@ mod tests {
         let g = group(0x01);
 
         // Two arms into a run, one epoch apart, so the detector sits at 15.
-        let _ = detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(14), T0);
+        let _ = detector.message("m1", 14);
         detector.observe_epoch_passage(&g, EpochId(14), EpochId(15));
-        let _ = detector.observe_undecryptable(g.clone(), "m2".into(), EpochId(15), T0);
+        let _ = detector.message("m2", 15);
 
         // A reorg rolls the tip back to 12. The passage is dropped, so the
         // detector keeps believing 15 while the engine restarts from 12.
@@ -1184,16 +1162,16 @@ mod tests {
         detector.observe_epoch_passage(&g, EpochId(14), EpochId(15));
 
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m3".into(), EpochId(15), T0),
-            BackfillDecision::Skip,
+            detector.message("m3", 15),
+            Skip,
             "re-climbing to 15 must not reopen the backfill already fired there"
         );
 
         // And the run is intact: the next genuine advance is still arm three.
         detector.observe_epoch_passage(&g, EpochId(15), EpochId(16));
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m4".into(), EpochId(16), T0),
-            BackfillDecision::ArmAndEscalate { arms: 3 },
+            detector.message("m4", 16),
+            ArmAndEscalate { arms: 3 },
             "the re-climb must not have reset the run"
         );
     }
@@ -1208,25 +1186,25 @@ mod tests {
         let g = group(0x01);
 
         // A spanning passage ends the first run, then two arms open a new one.
-        let _ = detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(12), T0);
+        let _ = detector.message("m1", 12);
         detector.observe_epoch_passage(&g, EpochId(12), EpochId(15));
-        let _ = detector.observe_undecryptable(g.clone(), "m2".into(), EpochId(15), T0);
+        let _ = detector.message("m2", 15);
         detector.observe_epoch_passage(&g, EpochId(15), EpochId(16));
-        let _ = detector.observe_undecryptable(g.clone(), "m3".into(), EpochId(16), T0);
+        let _ = detector.message("m3", 16);
 
         // The very same passage observed a second time, now far behind the tip.
         detector.observe_epoch_passage(&g, EpochId(12), EpochId(15));
 
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m4".into(), EpochId(16), T0),
-            BackfillDecision::Skip,
+            detector.message("m4", 16),
+            Skip,
             "a re-observed passage must not reopen the backfill fired at 16"
         );
 
         detector.observe_epoch_passage(&g, EpochId(16), EpochId(17));
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m5".into(), EpochId(17), T0),
-            BackfillDecision::ArmAndEscalate { arms: 3 },
+            detector.message("m5", 17),
+            ArmAndEscalate { arms: 3 },
             "a re-observed passage must not reset the run either"
         );
     }
@@ -1240,19 +1218,16 @@ mod tests {
         let g = group(0x01);
 
         // Tracked but never armed, then suppressed by someone else's replay.
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0),
-            BackfillDecision::Skip
-        );
+        assert_eq!(detector.message("m1", 10), Skip);
         detector.seed_suppression_for_test();
 
         // A passage the device already made, re-reported: no movement at all.
         detector.observe_epoch_passage(&g, EpochId(8), EpochId(10));
 
-        let _ = detector.observe_undecryptable(g.clone(), "m2".into(), EpochId(10), T0);
+        let _ = detector.message("m2", 10);
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m3".into(), EpochId(10), T0),
-            BackfillDecision::Skip,
+            detector.message("m3", 10),
+            Skip,
             "the replay suppression at 10 must survive a stale passage"
         );
     }
@@ -1260,22 +1235,12 @@ mod tests {
     #[test]
     fn resource_refusal_arms_count_toward_the_same_run() {
         let mut detector = EpochStallDetector::new(1, 3);
-        let g = group(0x01);
 
         // A refused object and a stalled epoch are both "a full-history replay
         // was armed and did not get this device to the tip".
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0),
-            BackfillDecision::Arm
-        );
-        assert_eq!(
-            detector.observe_resource_refusal(g.clone(), EpochId(11), T0),
-            BackfillDecision::Arm
-        );
-        assert_eq!(
-            detector.observe_resource_refusal(g.clone(), EpochId(12), T0),
-            BackfillDecision::ArmAndEscalate { arms: 3 }
-        );
+        assert_eq!(detector.message("m1", 10), Arm);
+        assert_eq!(detector.refusal(11, T0), Arm);
+        assert_eq!(detector.refusal(12, T0), ArmAndEscalate { arms: 3 });
     }
 
     #[test]
@@ -1289,10 +1254,7 @@ mod tests {
         // every tracked group at its current epoch — including B, which was
         // accumulating undecryptables but never armed.
         let _ = detector.observe_undecryptable(a.clone(), "a1".into(), e, T0);
-        assert_eq!(
-            detector.observe_undecryptable(a, "a2".into(), e, T0),
-            BackfillDecision::Arm
-        );
+        assert_eq!(detector.observe_undecryptable(a, "a2".into(), e, T0), Arm);
         let _ = detector.observe_undecryptable(b.clone(), "b1".into(), e, T0);
         detector.seed_suppression_for_test();
 
@@ -1302,12 +1264,12 @@ mod tests {
         let _ = detector.observe_undecryptable(b.clone(), "b2".into(), EpochId(6), T0);
         assert_eq!(
             detector.observe_undecryptable(b.clone(), "b3".into(), EpochId(6), T0),
-            BackfillDecision::Arm
+            Arm
         );
         let _ = detector.observe_undecryptable(b.clone(), "b4".into(), EpochId(7), T0);
         assert_eq!(
             detector.observe_undecryptable(b, "b5".into(), EpochId(7), T0),
-            BackfillDecision::ArmAndEscalate { arms: 2 }
+            ArmAndEscalate { arms: 2 }
         );
     }
 
@@ -1331,76 +1293,38 @@ mod tests {
     #[test]
     fn signals_at_most_once_per_stalled_epoch() {
         let mut detector = stall_detector(3);
-        let g = group(0x01);
-        let e = EpochId(19);
 
-        let _ = detector.observe_undecryptable(g.clone(), "m1".into(), e, T0);
-        let _ = detector.observe_undecryptable(g.clone(), "m2".into(), e, T0);
-        assert!(
-            detector
-                .observe_undecryptable(g.clone(), "m3".into(), e, T0)
-                .arms_backfill()
-        );
+        let _ = detector.message("m1", 19);
+        let _ = detector.message("m2", 19);
+        assert!(detector.message("m3", 19).arms_backfill());
         // Further undecryptable traffic at the same stalled epoch must not
         // re-signal: one replay per stalled epoch is enough, and re-signalling
         // would let a burst (or a spray of attacker-minted ids) trigger a storm.
-        assert!(
-            !detector
-                .observe_undecryptable(g.clone(), "m4".into(), e, T0)
-                .arms_backfill()
-        );
-        assert!(
-            !detector
-                .observe_undecryptable(g.clone(), "m5".into(), e, T0)
-                .arms_backfill()
-        );
+        assert!(!detector.message("m4", 19).arms_backfill());
+        assert!(!detector.message("m5", 19).arms_backfill());
     }
 
     #[test]
     fn resource_refusal_signals_immediately_once_per_epoch() {
         let mut detector = stall_detector(8);
-        let g = group(0x01);
 
-        assert!(
-            detector
-                .observe_resource_refusal(g.clone(), EpochId(19), T0)
-                .arms_backfill()
-        );
-        assert!(
-            !detector
-                .observe_resource_refusal(g.clone(), EpochId(19), T0)
-                .arms_backfill()
-        );
-        assert!(
-            detector
-                .observe_resource_refusal(g, EpochId(20), T0)
-                .arms_backfill()
-        );
+        assert!(detector.refusal(19, T0).arms_backfill());
+        assert!(!detector.refusal(19, T0).arms_backfill());
+        assert!(detector.refusal(20, T0).arms_backfill());
     }
 
     #[test]
     fn an_epoch_advance_resets_the_count() {
         let mut detector = stall_detector(3);
-        let g = group(0x01);
 
-        let _ = detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(19), T0);
-        let _ = detector.observe_undecryptable(g.clone(), "m2".into(), EpochId(19), T0);
+        let _ = detector.message("m1", 19);
+        let _ = detector.message("m2", 19);
         // The group advanced to epoch 20 — its commits are reaching us again, so
         // the earlier undecryptables must not count toward a stall at epoch 20.
+        assert!(!detector.message("m3", 20).arms_backfill());
+        assert!(!detector.message("m4", 20).arms_backfill());
         assert!(
-            !detector
-                .observe_undecryptable(g.clone(), "m3".into(), EpochId(20), T0)
-                .arms_backfill()
-        );
-        assert!(
-            !detector
-                .observe_undecryptable(g.clone(), "m4".into(), EpochId(20), T0)
-                .arms_backfill()
-        );
-        assert!(
-            detector
-                .observe_undecryptable(g.clone(), "m5".into(), EpochId(20), T0)
-                .arms_backfill(),
+            detector.message("m5", 20).arms_backfill(),
             "the count should restart at the new epoch, not carry over"
         );
     }
@@ -1418,20 +1342,17 @@ mod tests {
         let mut detector = EpochStallDetector::new(1, 3).with_wedge_rearm_interval_ms(HOUR_MS);
         let g = group(0x01);
 
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0),
-            BackfillDecision::Arm
-        );
+        assert_eq!(detector.message("m1", 10), Arm);
         detector.observe_convergence_reorg(&g);
 
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m2".into(), EpochId(10), T0 + HOUR_MS - 1),
-            BackfillDecision::Skip,
+            detector.message_at("m2", 10, T0 + HOUR_MS - 1),
+            Skip,
             "the reorg left the arm clock standing, so pacing still gates the replay",
         );
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m3".into(), EpochId(10), T0 + HOUR_MS),
-            BackfillDecision::Reassess,
+            detector.message_at("m3", 10, T0 + HOUR_MS),
+            Reassess,
             "and the wedged group still earns its paced re-arm once the interval elapses",
         );
     }
@@ -1459,26 +1380,17 @@ mod tests {
 
         // The fork is adjudicated once: one commit parked, one withdrawal. The
         // run so far is ended by that signal, exactly as before.
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m0".into(), EpochId(10), T0),
-            BackfillDecision::Arm
-        );
+        assert_eq!(detector.message("m0", 10), Arm);
         detector.observe_convergence_reorg(&g);
 
         // The device then limps: recovers a little, advances an epoch, stalls
         // again, three times over — the ordinary escalation shape. Re-parking
         // that same commit is silent now, so nothing interrupts the run.
+        assert_eq!(detector.message("m1", 11), Arm);
+        assert_eq!(detector.message("m2", 12), Arm);
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(11), T0),
-            BackfillDecision::Arm
-        );
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m2".into(), EpochId(12), T0),
-            BackfillDecision::Arm
-        );
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m3".into(), EpochId(13), T0),
-            BackfillDecision::ArmAndEscalate { arms: 3 },
+            detector.message("m3", 13),
+            ArmAndEscalate { arms: 3 },
             "an adjudicated-then-stalling group now reaches escalation, because              the parking that adjudicated it no longer repeats",
         );
     }
@@ -1504,7 +1416,7 @@ mod tests {
                     EpochId(11 + round),
                     T0,
                 ),
-                BackfillDecision::Arm,
+                Arm,
                 "round {round}: each newly parked rival ends the run before it can escalate",
             );
             detector.observe_convergence_reorg(&g);
@@ -1521,8 +1433,8 @@ mod tests {
         assert!(!detector.groups.contains_key(&g));
 
         assert_eq!(
-            detector.observe_undecryptable(g, "m1".into(), EpochId(10), T0),
-            BackfillDecision::Arm,
+            detector.message("m1", 10),
+            Arm,
             "the first arm of a fresh run, not a second one off invented history",
         );
     }
@@ -1601,15 +1513,11 @@ mod tests {
     #[test]
     fn a_wedged_group_cannot_rearm_before_the_pacing_interval_elapses() {
         let mut detector = EpochStallDetector::new(1, 3).with_wedge_rearm_interval_ms(HOUR_MS);
-        let g = group(0x01);
 
+        assert_eq!(detector.message("m1", 10), Arm);
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0),
-            BackfillDecision::Arm
-        );
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m2".into(), EpochId(10), T0 + HOUR_MS - 1),
-            BackfillDecision::Skip,
+            detector.message_at("m2", 10, T0 + HOUR_MS - 1),
+            Skip,
             "traffic alone must not re-arm: the clock is what paces the attempt",
         );
     }
@@ -1617,19 +1525,15 @@ mod tests {
     #[test]
     fn a_wedged_group_rearms_once_the_pacing_interval_elapses() {
         let mut detector = EpochStallDetector::new(1, 3).with_wedge_rearm_interval_ms(HOUR_MS);
-        let g = group(0x01);
 
-        let _ = detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0);
+        let _ = detector.message("m1", 10);
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m2".into(), EpochId(10), T0 + HOUR_MS),
-            BackfillDecision::Reassess,
+            detector.message_at("m2", 10, T0 + HOUR_MS),
+            Reassess,
             "the timer schedules local reassessment without new history demand",
         );
         // And the re-arm resets its own clock rather than opening a window.
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m3".into(), EpochId(10), T0 + HOUR_MS + 1),
-            BackfillDecision::Skip,
-        );
+        assert_eq!(detector.message_at("m3", 10, T0 + HOUR_MS + 1), Skip);
     }
 
     /// The security property `EPOCH_STALL_ESCALATION_ARM_THRESHOLD` claims:
@@ -1665,13 +1569,12 @@ mod tests {
     #[test]
     fn storm_collapse_suppression_does_not_unlock_a_paced_rearm() {
         let mut detector = EpochStallDetector::new(2, 3).with_wedge_rearm_interval_ms(HOUR_MS);
-        let g = group(0x01);
-        let _ = detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0);
+        let _ = detector.message("m1", 10);
         detector.seed_suppression_for_test();
 
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m2".into(), EpochId(10), T0 + HOUR_MS * 5),
-            BackfillDecision::Skip,
+            detector.message_at("m2", 10, T0 + HOUR_MS * 5),
+            Skip,
             "a group that never armed has no arm to pace a re-arm from",
         );
     }
@@ -1683,13 +1586,12 @@ mod tests {
     #[test]
     fn storm_collapse_suppression_does_not_unlock_a_refused_rearm() {
         let mut detector = EpochStallDetector::new(2, 3).with_wedge_rearm_interval_ms(HOUR_MS);
-        let g = group(0x01);
-        let _ = detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0);
+        let _ = detector.message("m1", 10);
         detector.seed_suppression_for_test();
 
         assert_eq!(
-            detector.observe_resource_refusal(g.clone(), EpochId(10), T0 + HOUR_MS * 5),
-            BackfillDecision::Skip,
+            detector.refusal(10, T0 + HOUR_MS * 5),
+            Skip,
             "a group that never armed has no arm to pace a re-arm from",
         );
     }
@@ -1697,25 +1599,21 @@ mod tests {
     #[test]
     fn a_refusal_only_group_still_earns_its_paced_rearm() {
         let mut detector = EpochStallDetector::new(1, 3).with_wedge_rearm_interval_ms(HOUR_MS);
-        let g = group(0x01);
-        assert_eq!(
-            detector.observe_resource_refusal(g.clone(), EpochId(10), T0),
-            BackfillDecision::Arm,
-        );
+        assert_eq!(detector.refusal(10, T0), Arm);
 
         assert_eq!(
-            detector.observe_resource_refusal(g.clone(), EpochId(10), T0 + HOUR_MS - 1),
-            BackfillDecision::Skip,
+            detector.refusal(10, T0 + HOUR_MS - 1),
+            Skip,
             "the clock paces the refusal path exactly as it paces the other one",
         );
         assert_eq!(
-            detector.observe_resource_refusal(g.clone(), EpochId(10), T0 + HOUR_MS),
-            BackfillDecision::Reassess,
+            detector.refusal(10, T0 + HOUR_MS),
+            Reassess,
             "an existing latch must not end this group's reassessment for good",
         );
         assert_eq!(
-            detector.observe_resource_refusal(g.clone(), EpochId(10), T0 + HOUR_MS + 1),
-            BackfillDecision::Skip,
+            detector.refusal(10, T0 + HOUR_MS + 1),
+            Skip,
             "and the re-arm resets its own clock rather than opening a window",
         );
     }
@@ -1727,16 +1625,12 @@ mod tests {
     #[test]
     fn paced_refused_rearms_never_escalate_by_themselves() {
         let mut detector = EpochStallDetector::new(1, 3).with_wedge_rearm_interval_ms(HOUR_MS);
-        let g = group(0x01);
-        assert_eq!(
-            detector.observe_resource_refusal(g.clone(), EpochId(10), T0),
-            BackfillDecision::Arm,
-        );
+        assert_eq!(detector.refusal(10, T0), Arm);
 
         for hour in 1..=10 {
             assert_eq!(
-                detector.observe_resource_refusal(g.clone(), EpochId(10), T0 + hour * HOUR_MS),
-                BackfillDecision::Reassess,
+                detector.refusal(10, T0 + hour * HOUR_MS),
+                Reassess,
                 "hour {hour}: the timer cannot authorize network work or escalate",
             );
         }
@@ -1772,21 +1666,13 @@ mod tests {
         // interval and the run-continuation window.
         let mut decisions = Vec::new();
         for turn in 0..3u64 {
-            decisions.push(detector.observe_resource_refusal(
-                g.clone(),
-                EpochId(10),
-                T0 + turn * 15_000,
-            ));
+            decisions.push(detector.refusal(10, T0 + turn * 15_000));
             detector.clear_suppression_for_test(&refused);
         }
 
         assert_eq!(
             decisions,
-            vec![
-                BackfillDecision::Arm,
-                BackfillDecision::Arm,
-                BackfillDecision::ArmAndEscalate { arms: 3 },
-            ],
+            vec![Arm, Arm, ArmAndEscalate { arms: 3 },],
             "every refusal behind a fruitless replay takes the counted arm branch, so a \
              saturated cap reaches the escalation threshold without an authenticated commit \
              and without waiting out a single pacing interval",
@@ -1798,24 +1684,20 @@ mod tests {
     #[test]
     fn an_arm_past_the_run_continuation_window_starts_a_fresh_run() {
         let mut detector = EpochStallDetector::new(1, 3);
-        let g = group(0x01);
 
-        let _ = detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0);
-        let _ = detector.observe_undecryptable(g.clone(), "m2".into(), EpochId(11), T0);
+        let _ = detector.message("m1", 10);
+        let _ = detector.message("m2", 11);
         // Weeks of quiet, then an unrelated stall.
         let later = T0 + EPOCH_STALL_RUN_CONTINUATION_WINDOW_MS + 1;
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m3".into(), EpochId(12), later),
-            BackfillDecision::Arm,
+            detector.message_at("m3", 12, later),
+            Arm,
             "an arm this far from the last one starts its own run",
         );
+        assert_eq!(detector.message_at("m4", 13, later), Arm);
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m4".into(), EpochId(13), later),
-            BackfillDecision::Arm
-        );
-        assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m5".into(), EpochId(14), later),
-            BackfillDecision::ArmAndEscalate { arms: 3 },
+            detector.message_at("m5", 14, later),
+            ArmAndEscalate { arms: 3 },
             "the fresh run still escalates on its own third arm",
         );
     }
@@ -1823,23 +1705,12 @@ mod tests {
     #[test]
     fn an_arm_inside_the_run_continuation_window_continues_the_run() {
         let mut detector = EpochStallDetector::new(1, 3);
-        let g = group(0x01);
 
-        let _ = detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0);
-        let _ = detector.observe_undecryptable(
-            g.clone(),
-            "m2".into(),
-            EpochId(11),
-            T0 + EPOCH_STALL_RUN_CONTINUATION_WINDOW_MS,
-        );
+        let _ = detector.message("m1", 10);
+        let _ = detector.message_at("m2", 11, T0 + EPOCH_STALL_RUN_CONTINUATION_WINDOW_MS);
         assert_eq!(
-            detector.observe_undecryptable(
-                g.clone(),
-                "m3".into(),
-                EpochId(12),
-                T0 + 2 * EPOCH_STALL_RUN_CONTINUATION_WINDOW_MS,
-            ),
-            BackfillDecision::ArmAndEscalate { arms: 3 },
+            detector.message_at("m3", 12, T0 + 2 * EPOCH_STALL_RUN_CONTINUATION_WINDOW_MS),
+            ArmAndEscalate { arms: 3 },
             "hours-long field stalls have to stay one run",
         );
     }
@@ -1852,20 +1723,11 @@ mod tests {
     #[test]
     fn a_mark_from_a_clock_that_ran_ahead_does_not_wedge_the_pacing_gate() {
         let mut detector = EpochStallDetector::new(1, 3).with_wedge_rearm_interval_ms(HOUR_MS);
-        let g = group(0x01);
-        assert_eq!(
-            detector.observe_undecryptable(
-                g.clone(),
-                "m0".into(),
-                EpochId(10),
-                T0 + 365 * 24 * HOUR_MS,
-            ),
-            BackfillDecision::Arm,
-        );
+        assert_eq!(detector.message_at("m0", 10, T0 + 365 * 24 * HOUR_MS), Arm);
 
         assert_eq!(
-            detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0),
-            BackfillDecision::Reassess,
+            detector.message("m1", 10),
+            Reassess,
             "a mark the clock cannot have produced reads as elapsed, not as zero",
         );
     }
@@ -1875,17 +1737,11 @@ mod tests {
     #[test]
     fn ordinary_clock_skew_does_not_buy_a_rearm() {
         let mut detector = EpochStallDetector::new(1, 3).with_wedge_rearm_interval_ms(HOUR_MS);
-        let g = group(0x01);
-        let _ = detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0);
+        let _ = detector.message("m1", 10);
 
         assert_eq!(
-            detector.observe_undecryptable(
-                g.clone(),
-                "m2".into(),
-                EpochId(10),
-                T0 - EPOCH_STALL_CLOCK_SKEW_ALLOWANCE_MS,
-            ),
-            BackfillDecision::Skip,
+            detector.message_at("m2", 10, T0 - EPOCH_STALL_CLOCK_SKEW_ALLOWANCE_MS),
+            Skip,
             "a reading a few minutes behind the mark is skew, not a year of waiting",
         );
     }

@@ -3,7 +3,6 @@
 //! phase 4).
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use cgka_traits::{GroupId, GroupStorage};
 use storage_sqlite::{
@@ -11,22 +10,15 @@ use storage_sqlite::{
     TransportReconciliationRoute,
 };
 
+use super::{arm_gaps, hide_group, notice_app};
 use crate::client::history_recovery::history_notices::LiveFacts;
 use crate::client::history_recovery::recovery_runner::RecoveryRunnerPolicy;
 use crate::history_notices::{encode_notice_id, ledger_route_tag};
-use crate::tests::{ScriptedPushRelayClient, client_on_app_relay_plane};
+use crate::tests::client_on_app_relay_plane;
 use crate::{AccountRecoveryStatus, AppClient, MarmotApp};
 
 const RELAY: &str = "wss://relay.example";
 const DAY: u64 = 24 * 60 * 60;
-
-fn app(dir: &tempfile::TempDir) -> MarmotApp {
-    crate::AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    MarmotApp::with_relay(dir.path(), RELAY)
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()))
-}
 
 /// One account with one group, its client opened directly, and the group's
 /// current route.
@@ -38,50 +30,42 @@ pub(super) async fn fixture(
     GroupId,
     TransportReconciliationRoute,
 ) {
-    let (_, client, storage, group, route) = opened(app(dir)).await;
-    (client, storage, group, route)
-}
-
-/// [`fixture`] recording audit v5, with its app to read the rows back.
-async fn audited_fixture(
-    dir: &tempfile::TempDir,
-) -> (
-    MarmotApp,
-    AppClient,
-    SqliteAppStorage,
-    GroupId,
-    TransportReconciliationRoute,
-) {
-    let app = app(dir);
-    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
-        .unwrap();
-    opened(app).await
+    opened(&notice_app(dir)).await
 }
 
 async fn opened(
-    app: MarmotApp,
+    app: &MarmotApp,
 ) -> (
-    MarmotApp,
     AppClient,
     SqliteAppStorage,
     GroupId,
     TransportReconciliationRoute,
 ) {
-    let mut client = client_on_app_relay_plane(&app, "alice").await;
-    let group = client
-        .create_group("ledger notices", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let route = client
-        .recovery_runner_routes()
-        .into_iter()
-        .find(|route| route.group_id.as_deref() == Some(group.as_slice()))
-        .unwrap()
-        .route;
+    let mut client = client_on_app_relay_plane(app, "alice").await;
+    let (group, route) = create_routed_group(&mut client, "ledger notices").await;
     let storage = app.account_storage("alice").unwrap().app_storage();
-    (app, client, storage, group, route)
+    (client, storage, group, route)
+}
+
+fn create_routed_group<'a>(
+    client: &'a mut AppClient,
+    name: &'static str,
+) -> impl Future<Output = (GroupId, TransportReconciliationRoute)> + 'a {
+    crate::client::boxed(|| async move {
+        let group = client
+            .create_group(name, &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        let route = client
+            .recovery_runner_routes()
+            .into_iter()
+            .find(|route| route.group_id.as_deref() == Some(group.as_slice()))
+            .unwrap()
+            .route;
+        (group, route)
+    })
 }
 
 /// The `recovery_need_changed` rows recorded with `change`.
@@ -134,7 +118,10 @@ pub(super) fn catching_up(client: &AppClient, routes: &[&TransportReconciliation
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ledger_parks_and_remainders_raise_no_notice() {
     let dir = tempfile::tempdir().unwrap();
-    let (app, mut client, storage, group, route) = audited_fixture(&dir).await;
+    let app = notice_app(&dir);
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+    let (mut client, storage, group, route) = opened(&app).await;
     client.take_history_notice_changes();
     let now = crate::unix_now_seconds();
     storage
@@ -294,18 +281,7 @@ pub(super) fn rejoin(
 async fn each_groups_notices_move_with_what_they_read() {
     let dir = tempfile::tempdir().unwrap();
     let (mut client, app, group, route) = fixture(&dir).await;
-    let other = client
-        .create_group("other notices", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let other_route = client
-        .recovery_runner_routes()
-        .into_iter()
-        .find(|route| route.group_id.as_deref() == Some(other.as_slice()))
-        .unwrap()
-        .route;
+    let (other, other_route) = create_routed_group(&mut client, "other notices").await;
     let storage = client.app.account_storage("alice").unwrap();
     let unknown = GroupId::new(vec![0xa5; 16]);
     let read = |client: &AppClient| {
@@ -350,14 +326,7 @@ async fn each_groups_notices_move_with_what_they_read() {
     };
     assert!(ids(&client, &group).is_empty());
 
-    let intents = [&group, &other]
-        .into_iter()
-        .map(|id| storage_sqlite::StoredEpochBackfillIntent {
-            group_id_hex: hex::encode(id.as_slice()),
-            stalled_epoch: client.group_mls_state(id).unwrap().epoch,
-        })
-        .collect::<Vec<_>>();
-    app.arm_epoch_backfill_intents(&intents).unwrap();
+    arm_gaps(&client, &app, [&group, &other]);
     for demand in app.pending_recovery_demands().unwrap() {
         super::park_recovery_for_test(&storage, demand.ticket.id);
     }
@@ -391,15 +360,7 @@ async fn each_groups_notices_move_with_what_they_read() {
         read(&client).group_notices(&group).clone(),
         generation(&client, &group),
     );
-    assert!(
-        app.insert_device_group(&storage_sqlite::DeviceGroupRecord {
-            group_id_hex: hex::encode(group.as_slice()),
-            trust: storage_sqlite::DeviceGroupTrust::Untrusted,
-            key_package_ref_hex: None,
-            recorded_at: crate::unix_now_seconds(),
-        })
-        .unwrap()
-    );
+    hide_group(&app, &group);
     assert_eq!(
         ids(&client, &group).len(),
         1,

@@ -153,17 +153,14 @@ impl LiveCoverage {
     ) -> Self {
         let (_, _, inherited) = observe_live_counts(&adapter.replay_admission().await, true);
         Self {
-            mark,
             broken: inherited
                 .into_keys()
                 .map(|key| (key, Broken::All))
                 .collect(),
-            settled: HashMap::new(),
-            tails: LiveTails::default(),
+            ..Self::opened_at(mark)
         }
     }
 
-    #[cfg(test)]
     fn opened_at(mark: Option<RecoveryCoverageMark>) -> Self {
         Self {
             mark,
@@ -736,6 +733,13 @@ fn log_failure(method: &'static str, error: &AppError) {
         "coverage ledger write skipped");
 }
 
+fn coverage_result<T>(result: StorageResult<T>) -> Option<T> {
+    result
+        .map_err(AppError::from)
+        .inspect_err(|error| log_failure("record_native_coverage", error))
+        .ok()
+}
+
 impl AppClient {
     /// Charge new or grown delivery-loss evidence directly into the Gen-3
     /// coverage ledger. The caller is the shared loss-import seam, never the
@@ -965,7 +969,7 @@ impl AppClient {
             let current = self.current_coverage_routes();
             // This turn reads the new debt immediately. Do not wake its own
             // runner, especially if a later write keeps the changes pending.
-            for (floor, routes) in self.standing_goals(&current.iter().collect::<Vec<_>>(), now)? {
+            for (floor, routes) in self.standing_goals(&current, now)? {
                 app.widen_recovery_coverage_goals(
                     &routes,
                     floor,
@@ -1042,10 +1046,8 @@ impl AppClient {
         // The cache only saves reads. A group with no current route (deleted,
         // or no longer routed) drops its entry and rereads its durable copy if
         // it comes back.
-        self.history_recovery
-            .state
-            .settled_recovery_copies
-            .retain(|group_id, _| groups.contains_key(group_id.as_slice()));
+        let copies = &mut self.history_recovery.state.settled_recovery_copies;
+        copies.retain(|group_id, _| groups.contains_key(group_id.as_slice()));
         for (group_id, routes) in groups {
             let carried = routes
                 .iter()
@@ -1061,25 +1063,16 @@ impl AppClient {
                 .group_write_generation(&gid)
                 .map(|generation| generation.committed);
             if let Some(committed_generation) = committed_generation
-                && self
-                    .history_recovery
-                    .state
-                    .settled_recovery_copies
-                    .get(group_id)
-                    .is_some_and(|settled| {
-                        settled.committed_generation == committed_generation
-                            && settled.carried == carried
-                    })
+                && copies.get(group_id).is_some_and(|settled| {
+                    settled.committed_generation == committed_generation
+                        && settled.carried == carried
+                })
             {
                 continue;
             }
             // Drop any stale entry before fallible work so a read or write
             // failure retries on the next turn instead of serving stale state.
-            let previous = self
-                .history_recovery
-                .state
-                .settled_recovery_copies
-                .remove(group_id);
+            let previous = copies.remove(group_id);
             let group = match self.engine_storage.get_group(&gid) {
                 Ok(group) => group,
                 Err(StorageError::NotFound) => continue,
@@ -1129,7 +1122,7 @@ impl AppClient {
                 }
             }
             if let Some(committed_generation) = committed_generation {
-                self.history_recovery.state.settled_recovery_copies.insert(
+                copies.insert(
                     group_id.to_vec(),
                     super::SettledRecoveryCopy {
                         install_epoch: install,
@@ -1216,12 +1209,8 @@ impl AppClient {
     /// not suspended; one not hydrated yet reads its stored record
     /// ([`Self::unrecoverable_fact`]).
     pub(crate) fn group_unrecoverable(&self, group_id: &[u8]) -> bool {
-        let group_id = cgka_traits::GroupId::new(group_id.to_vec());
-        let record = self
-            .runtime
-            .group_record(&group_id)
-            .map_err(crate::AppError::from);
-        self.unrecoverable_fact(&group_id, record.as_ref()).value
+        use super::history_notices::{GroupFacts, LiveFacts};
+        LiveFacts(self).unrecoverable(group_id).value
     }
 
     fn coverage_storage(&self) -> Result<storage_sqlite::SqliteAccountStorage, AppError> {
@@ -1273,7 +1262,7 @@ impl AppClient {
     /// Group standing goals by floor so one write can widen each set.
     fn standing_goals(
         &self,
-        routes: &[&CurrentRoute],
+        routes: &[CurrentRoute],
         now: u64,
     ) -> StorageResult<BTreeMap<u64, Vec<TransportReconciliationRoute>>> {
         let mut by_floor = std::collections::BTreeMap::<u64, Vec<_>>::new();
@@ -1292,7 +1281,7 @@ impl AppClient {
     fn widen_standing_goals(
         &self,
         app: &SqliteAppStorage,
-        routes: &[&CurrentRoute],
+        routes: &[CurrentRoute],
         now: u64,
     ) -> Result<(), AppError> {
         for (floor, routes) in self.standing_goals(routes, now)? {
@@ -1313,13 +1302,9 @@ impl AppClient {
         let now = unix_now_seconds();
         self.history_recovery.state.runner_prune_clock = now;
         let current = self.current_coverage_routes();
-        let result = self.coverage_storage().and_then(|storage| {
-            self.widen_standing_goals(
-                &storage.app_storage(),
-                &current.iter().collect::<Vec<_>>(),
-                now,
-            )
-        });
+        let result = self
+            .coverage_storage()
+            .and_then(|storage| self.widen_standing_goals(&storage.app_storage(), &current, now));
         if let Err(error) = result {
             log_failure("record_open_coverage_goals", &error);
         }
@@ -1354,21 +1339,9 @@ impl AppClient {
         live.tails = LiveTails::default();
         // Before the adapter: whatever this observation sees for the first
         // time began after this mark.
-        let mark = match app.recovery_coverage_mark() {
-            Ok(mark) => mark,
-            Err(error) => {
-                log_failure("record_native_coverage", &error.into());
-                return None;
-            }
-        };
+        let mark = coverage_result(app.recovery_coverage_mark())?;
         let lost = match live.mark {
-            Some(previous) => match app.recovery_coverage_lost_since(previous) {
-                Ok(lost) => lost,
-                Err(error) => {
-                    log_failure("record_native_coverage", &error.into());
-                    return None;
-                }
-            },
+            Some(previous) => coverage_result(app.recovery_coverage_lost_since(previous))?,
             None => None,
         };
         let (input_placed, facts, present, mut live_read) = {
@@ -1399,43 +1372,9 @@ impl AppClient {
                 })
             })
             .collect::<Vec<_>>();
-        let facts = if slices.is_empty() {
-            // No SQLite coverage write is needed, so skip the write transaction
-            // and the second adapter observation. Keep the cheap post-read
-            // un-cover check (no adapter lock) so loss imported during the
-            // first observation still breaks affected tails and withholds
-            // marking affected `durable` entries as settled.
-            let lost = match app.recovery_coverage_lost_since(mark) {
-                Ok(lost) => lost,
-                Err(error) => {
-                    log_failure("record_native_coverage", &error.into());
-                    return Some(live_read);
-                }
-            };
-            live.break_reached(&present, lost.as_deref());
-            if self.delivery_loss_blocks_cursor() {
-                return Some(live_read);
-            }
-            for (fact, _, routes) in &durable {
-                let unsettled = routes
-                    .iter()
-                    .filter(|route| !live.route_broken(&fact.key, route))
-                    .map(|route| (*route).clone())
-                    .collect::<Vec<_>>();
-                if !unsettled.is_empty() {
-                    live.settled
-                        .entry(fact.key.clone())
-                        .or_default()
-                        .extend(unsettled);
-                }
-            }
-            facts
-                .into_iter()
-                .filter(|fact| !fact.ended)
-                .collect::<Vec<_>>()
-        } else {
-            match app.record_recovery_coverage_since(&slices, now, mark) {
-                Ok(true) => {
+        if !slices.is_empty() {
+            match coverage_result(app.record_recovery_coverage_since(&slices, now, mark)) {
+                Some(true) => {
                     for (fact, _, routes) in &durable {
                         live.settled
                             .entry(fact.key.clone())
@@ -1443,26 +1382,44 @@ impl AppClient {
                             .extend(routes.iter().map(|route| (*route).clone()));
                     }
                 }
-                Ok(false) => {
+                Some(false) => {
                     tracing::debug!(target: TARGET, method = "record_native_coverage",
                         slices = slices.len(), "un-cover log no longer reaches the observation's mark");
                     return Some(live_read);
                 }
-                Err(error) => {
-                    log_failure("record_native_coverage", &error.into());
-                    return Some(live_read);
+                None => return Some(live_read),
+            }
+        }
+        // Loss imported while the adapter was read may have reached routes
+        // of a generation this observation saw: the write left their seconds
+        // out, and they get no tail either.
+        let Some(lost) = coverage_result(app.recovery_coverage_lost_since(mark)) else {
+            return Some(live_read);
+        };
+        live.break_reached(&present, lost.as_deref());
+        let facts = if slices.is_empty() {
+            // No SQLite coverage write is needed, so skip the write transaction
+            // and the second adapter observation. Keep the cheap post-read
+            // un-cover check (no adapter lock) so loss imported during the
+            // first observation still breaks affected tails and withholds
+            // marking affected `durable` entries as settled.
+            if self.delivery_loss_blocks_cursor() {
+                return Some(live_read);
+            }
+            for (fact, _, mut routes) in durable {
+                routes.retain(|route| !live.route_broken(&fact.key, route));
+                if !routes.is_empty() {
+                    live.settled
+                        .entry(fact.key.clone())
+                        .or_default()
+                        .extend(routes.into_iter().cloned());
                 }
             }
-            // Loss imported while the adapter was read may have reached routes
-            // of a generation this observation saw: the write left their seconds
-            // out, and they get no tail either.
-            match app.recovery_coverage_lost_since(mark) {
-                Ok(lost) => live.break_reached(&present, lost.as_deref()),
-                Err(error) => {
-                    log_failure("record_native_coverage", &error.into());
-                    return Some(live_read);
-                }
-            }
+            facts
+                .into_iter()
+                .filter(|fact| !fact.ended)
+                .collect::<Vec<_>>()
+        } else {
             // The adapter may also have ended a generation while the ledger was
             // written (a `CLOSED` or reconnect it processed meanwhile): a tail
             // stands only on a generation it still reports streaming, with the
@@ -1490,16 +1447,11 @@ impl AppClient {
         };
         // One read for every route: a turn otherwise looks once per route
         // and relay.
-        let released = match app
-            .recovery_coverage_newest_released(facts.iter().flat_map(|fact| &fact.routes))
-        {
-            Ok(released) => released,
-            Err(error) => {
-                log_failure("record_native_coverage", &error.into());
-                return Some(live_read);
-            }
-        };
-        live.tails = live.tails(&facts, &released);
+        if let Some(released) = coverage_result(
+            app.recovery_coverage_newest_released(facts.iter().flat_map(|fact| &fact.routes)),
+        ) {
+            live.tails = live.tails(&facts, &released);
+        }
         Some(live_read)
     }
 
@@ -1507,6 +1459,10 @@ impl AppClient {
     /// [`Self::record_native_coverage_at`] does, then returns what it found.
     pub(crate) async fn live_tails(&self, app: &SqliteAppStorage, now: u64) -> LiveTails {
         self.record_native_coverage_at(app, now).await;
+        self.current_live_tails().await
+    }
+
+    async fn current_live_tails(&self) -> LiveTails {
         self.history_recovery
             .state
             .live_coverage
@@ -1526,14 +1482,7 @@ impl AppClient {
         now: u64,
     ) -> (LiveTails, LiveCountRead) {
         let live_read = self.record_native_coverage_observing(app, now).await;
-        let tails = self
-            .history_recovery
-            .state
-            .live_coverage
-            .lock()
-            .await
-            .tails
-            .clone();
+        let tails = self.current_live_tails().await;
         let live_read = match live_read {
             Some(read) => read,
             None => self.recovery_runner_live_counts().await,

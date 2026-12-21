@@ -237,13 +237,8 @@ impl AppClient {
         slot_id_hex: &str,
         request: DeviceEdit<'_>,
     ) -> Result<(), AppError> {
-        if !self.app.device_groups_enabled() {
-            return Err(AppError::DeviceGroupRefused("roster_unsupported"));
-        }
-        let slot =
-            device_slot(slot_id_hex).map_err(|_| AppError::DeviceGroupRefused("unknown_device"))?;
-        let device_group = self.trusted_device_group().ok().flatten();
-        self.sync_runtime_groups_for_send("edit_linked_device", device_group.as_ref())
+        let slot = self
+            .sync_linked_device(slot_id_hex, "edit_linked_device")
             .await?;
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let slot_id_hex = hex::encode(slot);
