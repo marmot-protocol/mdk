@@ -53,8 +53,71 @@ impl Fixture {
         }
     }
 
+    fn original_rows(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.active)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+
+    fn configure_sender(&self, endpoint: String, token: &str) {
+        self.runtime
+            .set_audit_otlp_sender(Some(
+                AuditOtlpSender::for_loopback_dev(DEST, endpoint, token).unwrap(),
+            ))
+            .unwrap();
+    }
+
+    fn hold_attempt(
+        &self,
+        account: &'static str,
+        status: u16,
+    ) -> impl Future<Output = (HeldAttempt, Vec<u8>)> {
+        crate::client::boxed(move || async move {
+            let (endpoint, observed, release, server) = held_receiver(status).await;
+            let sender = test_sender(endpoint);
+            let runtime = self.runtime.clone();
+            let mut task = tokio::spawn(async move {
+                runtime
+                    .send_audit_otlp_once(account, &sender)
+                    .await
+                    .unwrap()
+            });
+            let wire = request_or_completed(observed, &mut task).await;
+            (
+                HeldAttempt {
+                    release,
+                    task,
+                    server,
+                },
+                wire,
+            )
+        })
+    }
+
     fn cursor(&self) -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(&self.state).unwrap()).unwrap()
+    }
+}
+
+struct HeldAttempt {
+    release: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<AuditOtlpAttemptOutcome>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl HeldAttempt {
+    async fn assert_completed(self, local: Option<DeliveryStep>) {
+        self.release.send(()).unwrap();
+        assert_eq!(
+            self.task.await.unwrap(),
+            AuditOtlpAttemptOutcome::Sent {
+                receiver: AuditOtlpSendResult::Complete,
+                local,
+            }
+        );
+        self.server.await.unwrap();
     }
 }
 
@@ -146,35 +209,14 @@ async fn real_recorder_exact_bodies_success_and_conflict_retry() {
             .to_string_lossy()
             .ends_with("-v5.jsonl")
     );
-    let original: Vec<String> = std::fs::read_to_string(&f.active)
-        .unwrap()
-        .lines()
-        .map(ToOwned::to_owned)
-        .collect();
+    let original = f.original_rows();
     assert!(original.iter().all(|line| {
         serde_json::from_str::<serde_json::Value>(line).unwrap()["schema_version"]
             == "marmot-forensics-audit/v5"
     }));
-    let (endpoint, observed, release, server) = held_receiver(200).await;
-    let sender = test_sender(endpoint);
-    let runtime = f.runtime.clone();
-    let mut task = tokio::spawn(async move {
-        runtime
-            .send_audit_otlp_once("alice", &sender)
-            .await
-            .unwrap()
-    });
-    let wire = request_or_completed(observed, &mut task).await;
+    let (attempt, wire) = f.hold_attempt("alice", 200).await;
     assert_eq!(sent_bodies(&wire), original);
-    release.send(()).unwrap();
-    assert_eq!(
-        task.await.unwrap(),
-        AuditOtlpAttemptOutcome::Sent {
-            receiver: AuditOtlpSendResult::Complete,
-            local: Some(DeliveryStep::Accepted),
-        }
-    );
-    server.await.unwrap();
+    attempt.assert_completed(Some(DeliveryStep::Accepted)).await;
     assert!(f.cursor()["journals"][0]["acknowledged"].as_u64().unwrap() > 0);
 
     // A fresh row gives the same real recorder a second prepared range.
@@ -187,16 +229,14 @@ async fn real_recorder_exact_bodies_success_and_conflict_retry() {
     ));
     drop(recorder);
     let before = f.cursor()["journals"][0]["acknowledged"].clone();
-    let (endpoint, observed, release, server) = held_receiver(409).await;
-    let sender = test_sender(endpoint);
-    let runtime = f.runtime.clone();
-    let mut task = tokio::spawn(async move {
-        runtime
-            .send_audit_otlp_once("alice", &sender)
-            .await
-            .unwrap()
-    });
-    request_or_completed(observed, &mut task).await;
+    let (
+        HeldAttempt {
+            task,
+            release,
+            server,
+        },
+        _,
+    ) = f.hold_attempt("alice", 409).await;
     release.send(()).unwrap();
     assert_eq!(
         task.await.unwrap(),
@@ -216,17 +256,9 @@ async fn real_recorder_exact_bodies_success_and_conflict_retry() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn configured_manual_tracker_delivers_real_v5_rows() {
     let f = Fixture::new();
-    let original: Vec<String> = std::fs::read_to_string(&f.active)
-        .unwrap()
-        .lines()
-        .map(ToOwned::to_owned)
-        .collect();
+    let original = f.original_rows();
     let (endpoint, observed, release, server) = held_receiver(200).await;
-    f.runtime
-        .set_audit_otlp_sender(Some(
-            AuditOtlpSender::for_loopback_dev(DEST, endpoint, "test-token").unwrap(),
-        ))
-        .unwrap();
+    f.configure_sender(endpoint, "test-token");
     let runtime = f.runtime.clone();
     let mut task =
         tokio::spawn(async move { runtime.post_audit_log_tracker_update().await.unwrap() });
@@ -246,11 +278,7 @@ async fn configured_manual_tracker_delivers_real_v5_rows() {
 async fn configured_activity_trigger_delivers_v5_rows() {
     let f = Fixture::new();
     let (endpoint, observed, release, server) = held_receiver(200).await;
-    f.runtime
-        .set_audit_otlp_sender(Some(
-            AuditOtlpSender::for_loopback_dev(DEST, endpoint, "test-token").unwrap(),
-        ))
-        .unwrap();
+    f.configure_sender(endpoint, "test-token");
     f.runtime
         .set_audit_log_batch_window_for_test(std::time::Duration::ZERO);
     f.runtime
@@ -283,11 +311,7 @@ async fn configured_activity_trigger_delivers_v5_rows() {
 async fn reconfiguring_a_configured_tracker_fences_an_old_ack() {
     let f = Fixture::new();
     let (endpoint, observed, release, server) = held_receiver(200).await;
-    f.runtime
-        .set_audit_otlp_sender(Some(
-            AuditOtlpSender::for_loopback_dev(DEST, endpoint, "test-token").unwrap(),
-        ))
-        .unwrap();
+    f.configure_sender(endpoint, "test-token");
     let runtime = f.runtime.clone();
     let mut pass =
         tokio::spawn(async move { runtime.post_audit_log_tracker_update().await.unwrap() });
@@ -301,11 +325,7 @@ async fn reconfiguring_a_configured_tracker_fences_an_old_ack() {
     assert_eq!(f.cursor(), prepared);
 
     let (endpoint, observed, release, server) = held_receiver(200).await;
-    f.runtime
-        .set_audit_otlp_sender(Some(
-            AuditOtlpSender::for_loopback_dev(DEST, endpoint, "replacement-token").unwrap(),
-        ))
-        .unwrap();
+    f.configure_sender(endpoint, "replacement-token");
     let runtime = f.runtime.clone();
     let mut pass =
         tokio::spawn(async move { runtime.post_audit_log_tracker_update().await.unwrap() });
@@ -318,16 +338,7 @@ async fn reconfiguring_a_configured_tracker_fences_an_old_ack() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disable_reenable_cannot_finish_old_http_and_replays_exact_range() {
     let f = Fixture::new();
-    let (endpoint, observed, release, server) = held_receiver(200).await;
-    let sender = test_sender(endpoint);
-    let runtime = f.runtime.clone();
-    let mut task = tokio::spawn(async move {
-        runtime
-            .send_audit_otlp_once("alice", &sender)
-            .await
-            .unwrap()
-    });
-    let first = request_or_completed(observed, &mut task).await;
+    let (attempt, first) = f.hold_attempt("alice", 200).await;
     let prepared = f.cursor();
     let overlapping_sender = test_sender("http://127.0.0.1:1/v1/logs".into());
     assert_eq!(
@@ -345,72 +356,39 @@ async fn disable_reenable_cannot_finish_old_http_and_replays_exact_range() {
         .set_audit_log_settings(AuditLogSettings { enabled: true })
         .await
         .unwrap();
-    release.send(()).unwrap();
-    assert_eq!(
-        task.await.unwrap(),
-        AuditOtlpAttemptOutcome::Sent {
-            receiver: AuditOtlpSendResult::Complete,
-            local: None,
-        }
-    );
-    server.await.unwrap();
+    attempt.assert_completed(None).await;
     assert_eq!(f.cursor(), prepared);
 
-    let (endpoint, observed, release, server) = held_receiver(200).await;
-    let replay_sender = test_sender(endpoint);
-    let runtime = f.runtime.clone();
-    let mut task = tokio::spawn(async move {
-        runtime
-            .send_audit_otlp_once("alice", &replay_sender)
-            .await
-            .unwrap()
-    });
-    assert_eq!(
-        sent_bodies(&request_or_completed(observed, &mut task).await),
-        sent_bodies(&first)
-    );
-    release.send(()).unwrap();
-    assert_eq!(
-        task.await.unwrap(),
-        AuditOtlpAttemptOutcome::Sent {
-            receiver: AuditOtlpSendResult::Complete,
-            local: Some(DeliveryStep::Accepted),
-        }
-    );
-    server.await.unwrap();
+    let (replay, wire) = f.hold_attempt("alice", 200).await;
+    assert_eq!(sent_bodies(&wire), sent_bodies(&first));
+    replay.assert_completed(Some(DeliveryStep::Accepted)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_caller_replays_prepared_range_without_acknowledging_it() {
     let f = Fixture::new();
-    let (endpoint, observed, release, server) = held_receiver(200).await;
-    let sender = test_sender(endpoint);
-    let runtime = f.runtime.clone();
-    let mut task = tokio::spawn(async move {
-        runtime
-            .send_audit_otlp_once("alice", &sender)
-            .await
-            .unwrap()
-    });
-    let first = request_or_completed(observed, &mut task).await;
+    let (
+        HeldAttempt {
+            task,
+            release,
+            server,
+        },
+        first,
+    ) = f.hold_attempt("alice", 200).await;
     let prepared = f.cursor();
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     assert_eq!(f.cursor(), prepared);
 
-    let (endpoint, observed, replay_release, replay_server) = held_receiver(200).await;
-    let sender = test_sender(endpoint);
-    let runtime = f.runtime.clone();
-    let mut replay = tokio::spawn(async move {
-        runtime
-            .send_audit_otlp_once("alice", &sender)
-            .await
-            .unwrap()
-    });
-    assert_eq!(
-        sent_bodies(&request_or_completed(observed, &mut replay).await),
-        sent_bodies(&first)
-    );
+    let (
+        HeldAttempt {
+            task: replay,
+            release: replay_release,
+            server: replay_server,
+        },
+        wire,
+    ) = f.hold_attempt("alice", 200).await;
+    assert_eq!(sent_bodies(&wire), sent_bodies(&first));
     replay_release.send(()).unwrap();
     assert_eq!(
         replay.await.unwrap(),
@@ -427,16 +405,14 @@ async fn cancelled_caller_replays_prepared_range_without_acknowledging_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retryable_response_retains_the_prepared_range() {
     let f = Fixture::new();
-    let (endpoint, observed, release, server) = held_receiver(503).await;
-    let sender = test_sender(endpoint);
-    let runtime = f.runtime.clone();
-    let mut task = tokio::spawn(async move {
-        runtime
-            .send_audit_otlp_once("alice", &sender)
-            .await
-            .unwrap()
-    });
-    let first = request_or_completed(observed, &mut task).await;
+    let (
+        HeldAttempt {
+            task,
+            release,
+            server,
+        },
+        first,
+    ) = f.hold_attempt("alice", 503).await;
     let prepared = f.cursor();
     release.send(()).unwrap();
     assert_eq!(
@@ -449,43 +425,15 @@ async fn retryable_response_retains_the_prepared_range() {
     server.await.unwrap();
     assert_eq!(f.cursor(), prepared);
 
-    let (endpoint, observed, release, server) = held_receiver(200).await;
-    let sender = test_sender(endpoint);
-    let runtime = f.runtime.clone();
-    let mut retry = tokio::spawn(async move {
-        runtime
-            .send_audit_otlp_once("alice", &sender)
-            .await
-            .unwrap()
-    });
-    assert_eq!(
-        sent_bodies(&request_or_completed(observed, &mut retry).await),
-        sent_bodies(&first)
-    );
-    release.send(()).unwrap();
-    assert_eq!(
-        retry.await.unwrap(),
-        AuditOtlpAttemptOutcome::Sent {
-            receiver: AuditOtlpSendResult::Complete,
-            local: Some(DeliveryStep::Accepted),
-        }
-    );
-    server.await.unwrap();
+    let (replay, wire) = f.hold_attempt("alice", 200).await;
+    assert_eq!(sent_bodies(&wire), sent_bodies(&first));
+    replay.assert_completed(Some(DeliveryStep::Accepted)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn different_destination_cancels_old_result_and_does_not_retarget_cursor() {
     let f = Fixture::new();
-    let (endpoint, observed, release, server) = held_receiver(200).await;
-    let sender = test_sender(endpoint);
-    let runtime = f.runtime.clone();
-    let mut task = tokio::spawn(async move {
-        runtime
-            .send_audit_otlp_once("alice", &sender)
-            .await
-            .unwrap()
-    });
-    request_or_completed(observed, &mut task).await;
+    let (attempt, _) = f.hold_attempt("alice", 200).await;
     let prepared = f.cursor();
     let changed = AuditOtlpSender::for_loopback_dev(
         "another-profile",
@@ -500,15 +448,7 @@ async fn different_destination_cancels_old_result_and_does_not_retarget_cursor()
             .unwrap(),
         AuditOtlpAttemptOutcome::Busy
     );
-    release.send(()).unwrap();
-    assert_eq!(
-        task.await.unwrap(),
-        AuditOtlpAttemptOutcome::Sent {
-            receiver: AuditOtlpSendResult::Complete,
-            local: None,
-        }
-    );
-    server.await.unwrap();
+    attempt.assert_completed(None).await;
     assert_eq!(f.cursor(), prepared);
 }
 
@@ -516,16 +456,7 @@ async fn different_destination_cancels_old_result_and_does_not_retarget_cursor()
 async fn runtime_delete_direct_delete_and_account_removal_cancel_late_success() {
     for action in ["runtime_delete", "direct_delete", "remove_account"] {
         let f = Fixture::new();
-        let (endpoint, observed, release, server) = held_receiver(200).await;
-        let sender = test_sender(endpoint);
-        let runtime = f.runtime.clone();
-        let mut task = tokio::spawn(async move {
-            runtime
-                .send_audit_otlp_once("alice", &sender)
-                .await
-                .unwrap()
-        });
-        request_or_completed(observed, &mut task).await;
+        let (attempt, _) = f.hold_attempt("alice", 200).await;
         let prepared = f.cursor();
         match action {
             "remove_account" => f.runtime.accounts().remove_account("alice").await.unwrap(),
@@ -537,15 +468,7 @@ async fn runtime_delete_direct_delete_and_account_removal_cancel_late_success() 
                     .unwrap();
             }
         }
-        release.send(()).unwrap();
-        assert_eq!(
-            task.await.unwrap(),
-            AuditOtlpAttemptOutcome::Sent {
-                receiver: AuditOtlpSendResult::Complete,
-                local: None,
-            }
-        );
-        server.await.unwrap();
+        attempt.assert_completed(None).await;
         if action != "remove_account" {
             assert_eq!(f.cursor(), prepared);
         }
@@ -565,22 +488,9 @@ async fn deleting_one_account_file_does_not_cancel_another_account() {
     ));
     drop(recorder);
 
-    let (endpoint, observed, release, server) = held_receiver(200).await;
-    let sender = test_sender(endpoint);
-    let runtime = f.runtime.clone();
-    let mut task =
-        tokio::spawn(async move { runtime.send_audit_otlp_once("bob", &sender).await.unwrap() });
-    request_or_completed(observed, &mut task).await;
+    let (attempt, _) = f.hold_attempt("bob", 200).await;
     f.app.remove_audit_log_file(&f.active).unwrap();
-    release.send(()).unwrap();
-    assert_eq!(
-        task.await.unwrap(),
-        AuditOtlpAttemptOutcome::Sent {
-            receiver: AuditOtlpSendResult::Complete,
-            local: Some(DeliveryStep::Accepted),
-        }
-    );
-    server.await.unwrap();
+    attempt.assert_completed(Some(DeliveryStep::Accepted)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -605,16 +515,7 @@ async fn queued_worker_delete_still_fences_after_its_caller_is_cancelled() {
     delete.abort();
     assert!(delete.await.unwrap_err().is_cancelled());
 
-    let (endpoint, observed, release, server) = held_receiver(200).await;
-    let sender = test_sender(endpoint);
-    let runtime = f.runtime.clone();
-    let mut attempt = tokio::spawn(async move {
-        runtime
-            .send_audit_otlp_once("alice", &sender)
-            .await
-            .unwrap()
-    });
-    request_or_completed(observed, &mut attempt).await;
+    let (attempt, _) = f.hold_attempt("alice", 200).await;
     let prepared = f.cursor();
 
     // The queued command must finish before the sentinel Drain in worker FIFO.
@@ -635,15 +536,7 @@ async fn queued_worker_delete_still_fences_after_its_caller_is_cancelled() {
             .contains("one original body")
     );
 
-    release.send(()).unwrap();
-    assert_eq!(
-        attempt.await.unwrap(),
-        AuditOtlpAttemptOutcome::Sent {
-            receiver: AuditOtlpSendResult::Complete,
-            local: None,
-        }
-    );
-    server.await.unwrap();
+    attempt.assert_completed(None).await;
     assert_eq!(f.cursor(), prepared);
     f.runtime.shutdown_and_close().await.unwrap();
 }
@@ -651,16 +544,7 @@ async fn queued_worker_delete_still_fences_after_its_caller_is_cancelled() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_close_releases_root_before_stalled_http_and_late_success_cannot_finish() {
     let f = Fixture::new();
-    let (endpoint, observed, release, server) = held_receiver(200).await;
-    let sender = test_sender(endpoint);
-    let runtime = f.runtime.clone();
-    let mut task = tokio::spawn(async move {
-        runtime
-            .send_audit_otlp_once("alice", &sender)
-            .await
-            .unwrap()
-    });
-    request_or_completed(observed, &mut task).await;
+    let (attempt, _) = f.hold_attempt("alice", 200).await;
     let prepared = f.cursor();
     // A completed shutdown while the receiver is blocked proves that no
     // storage_lifecycle guard or file handle crosses sender.send.
@@ -673,15 +557,7 @@ async fn terminal_close_releases_root_before_stalled_http_and_late_success_canno
         Default::default(),
     )
     .unwrap();
-    release.send(()).unwrap();
-    assert_eq!(
-        task.await.unwrap(),
-        AuditOtlpAttemptOutcome::Sent {
-            receiver: AuditOtlpSendResult::Complete,
-            local: None,
-        }
-    );
-    server.await.unwrap();
+    attempt.assert_completed(None).await;
     assert_eq!(f.cursor(), prepared);
     replacement.close_storage().unwrap();
 }
@@ -689,27 +565,10 @@ async fn terminal_close_releases_root_before_stalled_http_and_late_success_canno
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_app_close_rejects_a_late_response() {
     let f = Fixture::new();
-    let (endpoint, observed, release, server) = held_receiver(200).await;
-    let sender = test_sender(endpoint);
-    let runtime = f.runtime.clone();
-    let mut task = tokio::spawn(async move {
-        runtime
-            .send_audit_otlp_once("alice", &sender)
-            .await
-            .unwrap()
-    });
-    request_or_completed(observed, &mut task).await;
+    let (attempt, _) = f.hold_attempt("alice", 200).await;
     let prepared = f.cursor();
     f.app.close_storage().unwrap();
-    release.send(()).unwrap();
-    assert_eq!(
-        task.await.unwrap(),
-        AuditOtlpAttemptOutcome::Sent {
-            receiver: AuditOtlpSendResult::Complete,
-            local: None,
-        }
-    );
-    server.await.unwrap();
+    attempt.assert_completed(None).await;
     assert_eq!(f.cursor(), prepared);
 }
 

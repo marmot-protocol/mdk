@@ -1,5 +1,70 @@
 use super::*;
 
+async fn observe_group_copy(
+    adapter: &transport_nostr_adapter::NostrTransportAdapter,
+    account: &cgka_traits::MemberId,
+    event: NostrRelayEvent,
+) {
+    adapter
+        .observe_relay_event(
+            &hex::decode(&event.event.id).unwrap(),
+            &event.endpoint,
+            event.subscription_id.as_deref(),
+            event.event.created_at,
+        )
+        .await;
+    adapter
+        .handle_group_relay_copy(event, Some(account))
+        .await
+        .unwrap();
+}
+
+async fn drain_and_check_history(
+    fixture: &mut CryptoFixture,
+    expected: BTreeMap<String, String>,
+    drain_message: &str,
+    stored_message: &str,
+) {
+    for turn in 0..=TEXTS {
+        if !fixture.receiver.admit_native_turn(None).await.unwrap() {
+            break;
+        }
+        assert!(turn < TEXTS, "{drain_message}");
+    }
+    let summary = fixture.receiver.take_pending_applied_sync_summary();
+    assert_eq!(summary.messages.len(), TEXTS);
+    assert_eq!(
+        summary
+            .messages
+            .into_iter()
+            .map(|message| (message.message_id_hex, message.plaintext))
+            .collect::<BTreeMap<_, _>>(),
+        expected
+    );
+    let stored = fixture
+        .receiver
+        .app
+        .account_storage("receiver")
+        .unwrap()
+        .app_storage()
+        .app_messages(storage_sqlite::StoredAppMessageQuery {
+            group_id_hex: Some(hex::encode(fixture.group.as_slice())),
+            kinds: Some(vec![MARMOT_APP_EVENT_KIND_CHAT]),
+            limit: None,
+        })
+        .unwrap();
+    assert_eq!(stored.len(), TEXTS);
+    assert!(stored.iter().all(|message| !message.invalidated));
+    assert_eq!(
+        stored
+            .into_iter()
+            .map(|message| (message.message_id_hex, message.plaintext))
+            .collect::<BTreeMap<_, _>>(),
+        expected,
+        "{stored_message}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_publish_keeps_history() {
     timeout(Duration::from_secs(120), async {
@@ -44,8 +109,7 @@ async fn local_publish_keeps_history() {
         for event in events[..180].iter().rev() {
             let mut event = event.clone();
             event.subscription_id = Some(id.clone());
-            adapter.observe_relay_event(&hex::decode(&event.event.id).unwrap(), &event.endpoint, event.subscription_id.as_deref(), event.event.created_at).await;
-            adapter.handle_group_relay_copy(event, Some(&account)).await.unwrap();
+            observe_group_copy(&adapter, &account, event).await;
         }
         // A newer real send is locally fanned out before the receiver's older
         // history reaches EOF. Publication must not introduce a second group
@@ -68,23 +132,12 @@ async fn local_publish_keeps_history() {
         assert!(!fixture.receiver.admit_native_turn(None).await.unwrap(), "new local ciphertext cannot overtake an in-deadline historical prefix");
         assert!(fixture.receiver.take_pending_applied_sync_summary().messages.is_empty());
         adapter.handle_relay_eose(endpoint, id).await;
-        for turn in 0..=TEXTS {
-            if !fixture.receiver.admit_native_turn(None).await.unwrap() {
-                break;
-            }
-            assert!(turn < TEXTS, "the combined group lane drains in bounded owner turns");
-        }
-        let summary = fixture.receiver.take_pending_applied_sync_summary();
-        assert_eq!(summary.messages.len(), TEXTS);
-        assert_eq!(summary.messages.into_iter().map(|message| (message.message_id_hex, message.plaintext)).collect::<BTreeMap<_, _>>(), expected);
-        let stored = fixture.receiver.app.account_storage("receiver").unwrap().app_storage().app_messages(storage_sqlite::StoredAppMessageQuery {
-            group_id_hex: Some(hex::encode(fixture.group.as_slice())),
-            kinds: Some(vec![MARMOT_APP_EVENT_KIND_CHAT]),
-            limit: None,
-        }).unwrap();
-        assert_eq!(stored.len(), TEXTS);
-        assert!(stored.iter().all(|message| !message.invalidated));
-        assert_eq!(stored.into_iter().map(|message| (message.message_id_hex, message.plaintext)).collect::<BTreeMap<_, _>>(), expected, "all real MLS plaintexts survive local fanout while older native history is pending");
+        drain_and_check_history(
+            &mut fixture,
+            expected,
+            "the combined group lane drains in bounded owner turns",
+            "all real MLS plaintexts survive local fanout while older native history is pending",
+        ).await;
         let status = adapter.take_replay_status(&account).await;
         assert!(!status.pending);
         assert!(status.loss.is_none());
@@ -150,18 +203,7 @@ async fn queued_live_rejoins() {
         for event in &events[..180] {
             let mut event = event.clone();
             event.subscription_id = Some(old.clone());
-            adapter
-                .observe_relay_event(
-                    &hex::decode(&event.event.id).unwrap(),
-                    &event.endpoint,
-                    event.subscription_id.as_deref(),
-                    event.event.created_at,
-                )
-                .await;
-            adapter
-                .handle_group_relay_copy(event, Some(&account))
-                .await
-                .unwrap();
+            observe_group_copy(&adapter, &account, event).await;
         }
         assert!(
             timeout(Duration::from_millis(25), adapter.receive())
@@ -208,18 +250,7 @@ async fn queued_live_rejoins() {
             let mut event = event.clone();
             event.endpoint = b.clone();
             event.subscription_id = Some(current.clone());
-            adapter
-                .observe_relay_event(
-                    &hex::decode(&event.event.id).unwrap(),
-                    &event.endpoint,
-                    event.subscription_id.as_deref(),
-                    event.event.created_at,
-                )
-                .await;
-            adapter
-                .handle_group_relay_copy(event, Some(&account))
-                .await
-                .unwrap();
+            observe_group_copy(&adapter, &account, event).await;
         }
         assert!(
             !fixture.receiver.admit_native_turn(None).await.unwrap(),
@@ -227,47 +258,12 @@ async fn queued_live_rejoins() {
         );
         adapter.handle_relay_eose(b, current.clone()).await;
         adapter.handle_relay_eose(a, current).await;
-        for turn in 0..=TEXTS {
-            if !fixture.receiver.admit_native_turn(None).await.unwrap() {
-                break;
-            }
-            assert!(
-                turn < TEXTS,
-                "one native lane drains in bounded owner turns"
-            );
-        }
-        let summary = fixture.receiver.take_pending_applied_sync_summary();
-        assert_eq!(summary.messages.len(), TEXTS);
-        assert_eq!(
-            summary
-                .messages
-                .into_iter()
-                .map(|message| (message.message_id_hex, message.plaintext))
-                .collect::<BTreeMap<_, _>>(),
-            expected
-        );
-        let stored = fixture
-            .receiver
-            .app
-            .account_storage("receiver")
-            .unwrap()
-            .app_storage()
-            .app_messages(storage_sqlite::StoredAppMessageQuery {
-                group_id_hex: Some(hex::encode(fixture.group.as_slice())),
-                kinds: Some(vec![MARMOT_APP_EVENT_KIND_CHAT]),
-                limit: None,
-            })
-            .unwrap();
-        assert_eq!(stored.len(), TEXTS);
-        assert!(stored.iter().all(|message| !message.invalidated));
-        assert_eq!(
-            stored
-                .into_iter()
-                .map(|message| (message.message_id_hex, message.plaintext))
-                .collect::<BTreeMap<_, _>>(),
+        drain_and_check_history(
+            &mut fixture,
             expected,
-            "the real post-EOSE prefix and new-peer replay must preserve all durable MLS plaintexts"
-        );
+            "one native lane drains in bounded owner turns",
+            "the real post-EOSE prefix and new-peer replay must preserve all durable MLS plaintexts",
+        ).await;
         let status = adapter.take_replay_status(&account).await;
         assert!(!status.pending);
         assert!(status.loss.is_none());

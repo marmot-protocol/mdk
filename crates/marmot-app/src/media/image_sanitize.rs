@@ -1117,7 +1117,6 @@ fn plan_webp(
                 false
             }
             _ => {
-                // Drop `XMP ` and any unknown chunks.
                 changed = true;
                 false
             }

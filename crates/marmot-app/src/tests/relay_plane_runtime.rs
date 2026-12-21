@@ -192,21 +192,23 @@ fn inbox_subscription_count(relay: &RecordingRelayClient) -> usize {
         .count()
 }
 
-async fn managed_runtime(
+fn managed_runtime(
     app: crate::MarmotApp,
     relay: &RecordingRelayClient,
-) -> crate::MarmotAppRuntime {
-    let runtime = crate::MarmotAppRuntime::new(app);
+) -> impl Future<Output = crate::MarmotAppRuntime> {
+    crate::client::boxed(move || async move {
+        let runtime = crate::MarmotAppRuntime::new(app);
 
-    runtime.reconcile_accounts().await.unwrap();
-    timeout(Duration::from_secs(5), async {
-        while inbox_subscription_count(relay) < 1 {
-            tokio::task::yield_now().await;
-        }
+        runtime.reconcile_accounts().await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            while inbox_subscription_count(relay) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the managed account worker should activate its initial inbox subscription");
+        runtime
     })
-    .await
-    .expect("the managed account worker should activate its initial inbox subscription");
-    runtime
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -734,6 +736,28 @@ async fn late_activation_liveness() {
     receive.shutdown();
 }
 
+fn account_with_two_inbox_relays(
+    dir: &tempfile::TempDir,
+    receive_url: &str,
+    other: String,
+) -> (
+    marmot_account::AccountSummary,
+    crate::MarmotApp,
+    crate::AccountRelayListStatus,
+) {
+    let account = marmot_account::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = loopback_app(dir, receive_url);
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.nip65.created_at = crate::unix_now_seconds();
+    lists.nip65.relays = vec![receive_url.to_owned()];
+    lists.inbox.created_at = lists.nip65.created_at;
+    lists.inbox.relays = vec![receive_url.to_owned(), other];
+    remember_lists(&app, &account.account_id_hex, &mut lists);
+    (account, app, lists)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn liveness_manual_lifetime() {
     let receive = crate::tests::limited_relay::app_relay().await;
@@ -743,16 +767,8 @@ async fn liveness_manual_lifetime() {
     let manual_url = manual.url().await.to_string();
     let unconfigured_url = unconfigured.url().await.to_string();
     let dir = tempfile::tempdir().unwrap();
-    let account = marmot_account::AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = loopback_app(&dir, &receive_url);
-    let mut lists = crate::AccountRelayListStatus::empty();
-    lists.nip65.created_at = crate::unix_now_seconds();
-    lists.nip65.relays = vec![receive_url.clone()];
-    lists.inbox.created_at = lists.nip65.created_at;
-    lists.inbox.relays = vec![receive_url.clone(), "relay.example.com".into()];
-    remember_lists(&app, &account.account_id_hex, &mut lists);
+    let (account, app, mut lists) =
+        account_with_two_inbox_relays(&dir, &receive_url, "relay.example.com".into());
     let account_id = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
     let mut changes = app.inner.relay_plane.relay_liveness_changes().unwrap();
     let runtime = crate::MarmotAppRuntime::new(app.clone());
@@ -1099,16 +1115,8 @@ async fn relay_health_changed_follows_lists_not_liveness() {
             .expect("a configured retired host")
     );
     let dir = tempfile::tempdir().unwrap();
-    let account = marmot_account::AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = loopback_app(&dir, &receive_url);
-    let mut lists = crate::AccountRelayListStatus::empty();
-    lists.nip65.created_at = crate::unix_now_seconds();
-    lists.nip65.relays = vec![receive_url.clone()];
-    lists.inbox.created_at = lists.nip65.created_at;
-    lists.inbox.relays = vec![receive_url.clone(), dead_url.clone()];
-    remember_lists(&app, &account.account_id_hex, &mut lists);
+    let (account, app, mut lists) =
+        account_with_two_inbox_relays(&dir, &receive_url, dead_url.clone());
     let mut liveness = app.inner.relay_plane.relay_liveness_changes().unwrap();
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     let mut events = runtime.subscribe();

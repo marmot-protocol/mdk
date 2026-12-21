@@ -196,6 +196,57 @@ impl AccountSetup<'_> {
         }
     }
 
+    fn auto_inbox_error(
+        &self,
+        c: &mut OnboardingCheckpoint,
+        error: &AppError,
+    ) -> Result<bool, AppError> {
+        set_operation_error(c, OnboardingStep::InboxRelays, error);
+        self.save_onboarding(c)?;
+        Ok(false)
+    }
+
+    fn request_manual_inbox(&self, c: &mut OnboardingCheckpoint) -> Result<bool, AppError> {
+        c.set(
+            OnboardingStep::InboxRelays,
+            OnboardingStatus::NeedsInput,
+            vec![missing_record_finding()],
+        );
+        self.save_onboarding(c)?;
+        Ok(false)
+    }
+
+    fn retry_auto_inbox_later(
+        &self,
+        c: &mut OnboardingCheckpoint,
+        findings: Vec<OnboardingFinding>,
+    ) -> Result<bool, AppError> {
+        c.set(
+            OnboardingStep::InboxRelays,
+            OnboardingStatus::RetryableFailure,
+            findings,
+        );
+        self.save_onboarding(c)?;
+        Ok(false)
+    }
+
+    async fn recheck_auto_inbox(
+        &self,
+        c: &mut OnboardingCheckpoint,
+        account_id: &str,
+        attempt: OnboardingAttempt,
+    ) -> Result<StepCheckOutcome, AppError> {
+        let outcome = self
+            .await_while_onboarding_live(
+                account_id,
+                attempt,
+                self.check_onboarding_step_outcome(c, OnboardingStep::InboxRelays),
+            )
+            .await??;
+        self.require_live_onboarding_attempt(c)?;
+        Ok(outcome)
+    }
+
     /// Sign a fresh automatic kind-10050 candidate, durably checkpoint it as
     /// `Signed`, and drive publication. Nothing is stored in `c.auto_inbox`
     /// until signing succeeds.
@@ -207,11 +258,7 @@ impl AccountSetup<'_> {
         let account = self.records().resolve(&c.snapshot.account_id_hex)?;
         let signer = match self.app().account_signer_for_summary(&account) {
             Ok(signer) => signer.as_nostr_signer(),
-            Err(error) => {
-                set_operation_error(c, OnboardingStep::InboxRelays, &error);
-                self.save_onboarding(c)?;
-                return Ok(false);
-            }
+            Err(error) => return self.auto_inbox_error(c, &error),
         };
         self.require_live_onboarding_attempt(c)?;
         if account.external_signing {
@@ -247,19 +294,11 @@ impl AccountSetup<'_> {
                 self.require_live_onboarding_attempt(c)?;
                 c.auto_inbox = None;
                 c.auto_inbox_declined = true;
-                c.set(
-                    OnboardingStep::InboxRelays,
-                    OnboardingStatus::NeedsInput,
-                    vec![missing_record_finding()],
-                );
-                self.save_onboarding(c)?;
-                return Ok(false);
+                return self.request_manual_inbox(c);
             }
             Err(error) => {
                 self.require_live_onboarding_attempt(c)?;
-                set_operation_error(c, OnboardingStep::InboxRelays, &error);
-                self.save_onboarding(c)?;
-                return Ok(false);
+                return self.auto_inbox_error(c, &error);
             }
         };
         c.auto_inbox = Some(PendingAutoInbox {
@@ -306,11 +345,7 @@ impl AccountSetup<'_> {
             let account = self.records().resolve(&account_id)?;
             let signer = match self.app().account_signer_for_summary(&account) {
                 Ok(signer) => signer.as_nostr_signer(),
-                Err(error) => {
-                    set_operation_error(c, OnboardingStep::InboxRelays, &error);
-                    self.save_onboarding(c)?;
-                    return Ok(false);
-                }
+                Err(error) => return self.auto_inbox_error(c, &error),
             };
 
             // Capture prior exposure BEFORE persisting in-flight `Sending` so a
@@ -333,14 +368,7 @@ impl AccountSetup<'_> {
                 let targets = if freshly_verified {
                     targets
                 } else {
-                    let outcome = self
-                        .await_while_onboarding_live(
-                            &account_id,
-                            attempt,
-                            self.check_onboarding_step_outcome(c, OnboardingStep::InboxRelays),
-                        )
-                        .await??;
-                    self.require_live_onboarding_attempt(c)?;
+                    let outcome = self.recheck_auto_inbox(c, &account_id, attempt).await?;
                     match outcome {
                         StepCheckOutcome::CreateMissingInbox(fresh) if fresh.relays == relays => {
                             fresh.targets
@@ -349,13 +377,7 @@ impl AccountSetup<'_> {
                             // Recommended defaults changed (e.g. policy retired the
                             // pre-signed relay); abort instead of sending stale bytes.
                             c.auto_inbox = None;
-                            c.set(
-                                OnboardingStep::InboxRelays,
-                                OnboardingStatus::NeedsInput,
-                                vec![missing_record_finding()],
-                            );
-                            self.save_onboarding(c)?;
-                            return Ok(false);
+                            return self.request_manual_inbox(c);
                         }
                         StepCheckOutcome::Checked {
                             status: OnboardingStatus::RetryableFailure,
@@ -364,13 +386,7 @@ impl AccountSetup<'_> {
                         } => {
                             // Freshness check was incomplete with no list found:
                             // keep `Signed` so retry checks again without re-signing.
-                            c.set(
-                                OnboardingStep::InboxRelays,
-                                OnboardingStatus::RetryableFailure,
-                                findings,
-                            );
-                            self.save_onboarding(c)?;
-                            return Ok(false);
+                            return self.retry_auto_inbox_later(c, findings);
                         }
                         StepCheckOutcome::Checked {
                             status,
@@ -439,16 +455,13 @@ impl AccountSetup<'_> {
                 if let Some(pending) = c.auto_inbox.as_mut() {
                     pending.may_have_published = Some(prior_exposed);
                 }
-                c.set(
-                    OnboardingStep::InboxRelays,
-                    OnboardingStatus::RetryableFailure,
+                return self.retry_auto_inbox_later(
+                    c,
                     vec![finding(OnboardingIssue::PublicationFailed).in_context(
                         OnboardingFindingContext::RepairPublication,
                         OnboardingCheckPurpose::EventPublication,
                     )],
                 );
-                self.save_onboarding(c)?;
-                return Ok(false);
             }
             let Some(outcome) = self
                 .publish_onboarding_event(c, &account, signer, &endpoints, &event)
@@ -471,9 +484,7 @@ impl AccountSetup<'_> {
                                 AppError::ExternalSignerUnavailable(_)
                                     | AppError::ExternalSignerRejected
                             ) {
-                                set_operation_error(c, OnboardingStep::InboxRelays, &app_error);
-                                self.save_onboarding(c)?;
-                                return Ok(false);
+                                return self.auto_inbox_error(c, &app_error);
                             }
                             Vec::new()
                         }
@@ -493,13 +504,7 @@ impl AccountSetup<'_> {
                     if let Some(pending) = c.auto_inbox.as_mut() {
                         pending.may_have_published = Some(may_have_published);
                     }
-                    c.set(
-                        OnboardingStep::InboxRelays,
-                        OnboardingStatus::RetryableFailure,
-                        findings,
-                    );
-                    self.save_onboarding(c)?;
-                    return Ok(false);
+                    return self.retry_auto_inbox_later(c, findings);
                 }
             };
             let accepted_endpoints: Vec<String> = accepted
@@ -536,30 +541,27 @@ impl AccountSetup<'_> {
         // Phase 3: Verifying -> idempotently ingest accepted event into the
         // directory, verify it is still the effective declaration, and check
         // the effective kind-1059 inbox route before passing `InboxRelays`.
-        let (targets, event, accepted_endpoints) = match c.auto_inbox.as_ref() {
-            Some(PendingAutoInbox {
-                targets,
-                phase:
-                    PendingAutoInboxPhase::Verifying {
-                        event,
-                        accepted_endpoints,
-                    },
-                ..
-            }) => (targets.clone(), event.clone(), accepted_endpoints.clone()),
-            _ => return Err(onboarding_error()),
+        let Some(PendingAutoInbox {
+            targets,
+            phase:
+                PendingAutoInboxPhase::Verifying {
+                    event,
+                    accepted_endpoints,
+                },
+            ..
+        }) = c.auto_inbox.as_ref()
+        else {
+            return Err(onboarding_error());
         };
-        let ingest_endpoints: Vec<TransportEndpoint> = if accepted_endpoints.is_empty() {
-            targets.into_iter().map(TransportEndpoint).collect()
+        let urls = if accepted_endpoints.is_empty() {
+            targets
         } else {
             accepted_endpoints
-                .into_iter()
-                .map(TransportEndpoint)
-                .collect()
         };
         self.app()
             .directory()
             .ingest_directory_relay_event(DirectoryRelayEventRecord {
-                endpoints: ingest_endpoints,
+                endpoints: urls.iter().cloned().map(TransportEndpoint).collect(),
                 event: event.clone(),
             })?;
 
@@ -567,21 +569,14 @@ impl AccountSetup<'_> {
         // the directory superseded this accepted event (e.g. a lagging relay
         // accepted older bytes while the directory already holds a newer list).
         if self
-            .cached_effective_inbox_supersedes(&account_id, &event)?
+            .cached_effective_inbox_supersedes(&account_id, event)?
             .is_some()
         {
             c.auto_inbox = None;
             c.snapshot.created_inbox_list = None;
             c.records[OnboardingStep::InboxRelays.index()] = None;
             self.save_onboarding(c)?;
-            let outcome = self
-                .await_while_onboarding_live(
-                    &account_id,
-                    attempt,
-                    self.check_onboarding_step_outcome(c, OnboardingStep::InboxRelays),
-                )
-                .await??;
-            self.require_live_onboarding_attempt(c)?;
+            let outcome = self.recheck_auto_inbox(c, &account_id, attempt).await?;
             match outcome {
                 StepCheckOutcome::Checked {
                     status,
@@ -604,17 +599,12 @@ impl AccountSetup<'_> {
                 StepCheckOutcome::CreateMissingInbox(_) => {
                     // `seen_signed_inbox_list` is already true, so this arm is
                     // unreachable; fail closed to manual selection.
-                    c.set(
-                        OnboardingStep::InboxRelays,
-                        OnboardingStatus::NeedsInput,
-                        vec![missing_record_finding()],
-                    );
-                    self.save_onboarding(c)?;
-                    return Ok(false);
+                    return self.request_manual_inbox(c);
                 }
             }
         }
 
+        let event = event.clone();
         let (status, findings, _) = self
             .await_while_onboarding_live(
                 &account_id,

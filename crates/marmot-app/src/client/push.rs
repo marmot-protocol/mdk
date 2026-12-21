@@ -2377,6 +2377,15 @@ impl AppClient {
         )
     }
 
+    fn ensure_linked_for_anonymous_publish(&self) -> Result<(), AppError> {
+        if self.device_unlinked {
+            return Err(AppError::AccountHome(
+                marmot_account::AccountHomeError::AccountUnlinked(self.state.label.clone()),
+            ));
+        }
+        Ok(())
+    }
+
     /// Publish one already-signed ephemeral `kind:1059` gift wrap (push
     /// triggers or device pairing) without NIP-42 account authentication,
     /// enforcing the unlinked-account stop first (mdk#2628 D67).
@@ -2385,11 +2394,7 @@ impl AppClient {
         endpoints: &[TransportEndpoint],
         event: &transport_nostr_peeler::NostrTransportEvent,
     ) -> Result<transport_nostr_adapter::NostrPublishOutcome, AppError> {
-        if self.device_unlinked {
-            return Err(AppError::AccountHome(
-                marmot_account::AccountHomeError::AccountUnlinked(self.state.label.clone()),
-            ));
-        }
+        self.ensure_linked_for_anonymous_publish()?;
         publish_anonymous_gift_wrap_on_adapter(&self.adapter, endpoints, event).await
     }
 
@@ -2453,11 +2458,7 @@ impl AppClient {
         mut follow_up: Option<&mut TriggerFollowUp>,
     ) -> Result<(), AppError> {
         // An unlinked account wakes no one (mdk#2628 D67).
-        if self.device_unlinked {
-            return Err(AppError::AccountHome(
-                marmot_account::AccountHomeError::AccountUnlinked(self.state.label.clone()),
-            ));
-        }
+        self.ensure_linked_for_anonymous_publish()?;
         let account = self.app.account_home().account(&self.state.label)?;
         let started_at = tokio::time::Instant::now();
         let mut first_error = None;
@@ -2660,12 +2661,8 @@ impl AppClient {
                         "trigger",
                         crate::ProductUnit::Attempt,
                     );
-                    let result = if self.device_unlinked {
-                        Err(AppError::AccountHome(
-                            marmot_account::AccountHomeError::AccountUnlinked(
-                                self.state.label.clone(),
-                            ),
-                        ))
+                    let result = if let Err(err) = self.ensure_linked_for_anonymous_publish() {
+                        Err(err)
                     } else if detach_inbox_confirm {
                         publish_anonymous_gift_wrap_on_adapter(&self.adapter, endpoints, &event)
                             .await

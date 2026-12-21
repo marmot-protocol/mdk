@@ -287,6 +287,38 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    fn list_app(dir: &tempfile::TempDir) -> MarmotApp {
+        MarmotApp::with_relay(dir.path(), "wss://relay.example")
+            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()))
+    }
+
+    fn list_group(
+        dir: &tempfile::TempDir,
+        name: &'static str,
+    ) -> impl Future<Output = (MarmotApp, crate::AppClient, cgka_traits::GroupId)> {
+        crate::client::boxed(move || async move {
+            let app = list_app(dir);
+            let mut client = app.client("alice").await.unwrap();
+            let group = client
+                .create_group(name, &[])
+                .await
+                .unwrap()
+                .operation
+                .expect("eligible fixture members");
+            (app, client, group)
+        })
+    }
+
+    async fn next_update(
+        sub: &mut RuntimePresentedChatListSubscription,
+    ) -> PresentedChatListUpdate {
+        tokio::time::timeout(Duration::from_secs(5), sub.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn presented_list_coalesces_draft_bursts_and_lag_before_reading() {
         for saves in [16, 2048] {
@@ -294,30 +326,21 @@ mod tests {
             AccountHome::open(dir.path())
                 .create_account("alice")
                 .unwrap();
-            let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-                .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-            let mut client = app.client("alice").await.unwrap();
-            let group = client
-                .create_group("Drafts", &[])
-                .await
-                .unwrap()
-                .operation
-                .expect("eligible fixture members");
+            let (app, client, group) = list_group(&dir, "Drafts").await;
             let id = hex::encode(group.as_slice());
             let runtime = MarmotAppRuntime::new(app.clone());
             let mut sub = runtime
                 .open_presented_chat_list("alice", false)
                 .await
                 .unwrap();
-            for revision in 0..saves {
-                app.save_message_draft("alice", &id, &revision.to_string(), None, vec![])
-                    .unwrap();
-            }
-            let update = tokio::time::timeout(Duration::from_secs(5), sub.recv())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
+            let save_burst = || {
+                for revision in 0..saves {
+                    app.save_message_draft("alice", &id, &revision.to_string(), None, vec![])
+                        .unwrap();
+                }
+            };
+            save_burst();
+            let update = next_update(&mut sub).await;
             assert!(matches!(&update.snapshot.rows[0].preview,
                 crate::SelectedChatPreview::Draft(d) if d.text == (saves - 1).to_string()));
             assert_eq!(update.sequence, 1);
@@ -329,26 +352,15 @@ mod tests {
             );
             app.save_message_draft("alice", &id, "later", None, vec![])
                 .unwrap();
-            let update = tokio::time::timeout(Duration::from_secs(5), sub.recv())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
+            let update = next_update(&mut sub).await;
             assert!(matches!(&update.snapshot.rows[0].preview,
                 crate::SelectedChatPreview::Draft(d) if d.text == "later"));
             assert_eq!(update.sequence, 2);
             // Queue another burst and close storage immediately after its one snapshot.
             // Any redundant read for already-covered events would now return an error
             // instead of waiting for genuinely new input.
-            for revision in 0..saves {
-                app.save_message_draft("alice", &id, &revision.to_string(), None, vec![])
-                    .unwrap();
-            }
-            let update = tokio::time::timeout(Duration::from_secs(5), sub.recv())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
+            save_burst();
+            let update = next_update(&mut sub).await;
             assert_eq!(update.sequence, 3);
             app.account_storage("alice").unwrap().close().unwrap();
             assert!(
@@ -369,15 +381,7 @@ mod tests {
         AccountHome::open(dir.path())
             .create_account("alice")
             .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = app.client("alice").await.unwrap();
-        let group = client
-            .create_group("Muted", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (app, _client, group) = list_group(&dir, "Muted").await;
         let id = hex::encode(group.as_slice());
         let runtime = MarmotAppRuntime::new(app.clone());
         runtime.set_chat_muted("alice", &id, None).unwrap();
@@ -416,15 +420,7 @@ mod tests {
         let account = AccountHome::open(dir.path())
             .create_account("alice")
             .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = app.client("alice").await.unwrap();
-        client
-            .create_group("Pending", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (app, client, _) = list_group(&dir, "Pending").await;
         app.ensure_chat_list_projection(&account).unwrap();
         let storage = app.account_storage("alice").unwrap();
         let app = storage.app_storage();
@@ -471,15 +467,7 @@ mod tests {
         AccountHome::open(dir.path())
             .create_account("alice")
             .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = app.client("alice").await.unwrap();
-        let group = client
-            .create_group("Before", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (app, _client, group) = list_group(&dir, "Before").await;
         let id = hex::encode(group.as_slice());
         let runtime = MarmotAppRuntime::new(app.clone());
         // Neither legacy list reads nor a subscription have warmed the projection.
@@ -518,15 +506,7 @@ mod tests {
             .create_account("alice")
             .unwrap();
         AccountHome::open(dir.path()).create_account("bob").unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = app.client("alice").await.unwrap();
-        let group = client
-            .create_group("Initial name", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (app, client, group) = list_group(&dir, "Initial name").await;
         let id = hex::encode(group.as_slice());
         let runtime = MarmotAppRuntime::new(app.clone());
         let mut sub = runtime
@@ -553,11 +533,7 @@ mod tests {
         runtime
             .set_chat_manually_unread("alice", &id, true)
             .unwrap();
-        let update = tokio::time::timeout(Duration::from_secs(5), sub.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let update = next_update(&mut sub).await;
         assert_eq!(update.sequence, 1);
         assert_eq!(update.subscription_generation, sub.subscription_generation);
         assert_eq!(
@@ -566,11 +542,7 @@ mod tests {
         );
         assert!(update.snapshot.rows[0].row.manually_marked_unread);
         runtime.set_chat_pinned("alice", &id, true).unwrap();
-        let update = tokio::time::timeout(Duration::from_secs(5), sub.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let update = next_update(&mut sub).await;
         assert_eq!(update.sequence, 2);
         assert!(update.snapshot.rows[0].row.pinned);
         // Independently owned handles never share a generation.
@@ -587,10 +559,7 @@ mod tests {
         runtime.shutdown_and_close().await.unwrap();
         drop(runtime);
         drop(app);
-        let reopened = MarmotAppRuntime::new(
-            MarmotApp::with_relay(dir.path(), "wss://relay.example")
-                .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default())),
-        );
+        let reopened = MarmotAppRuntime::new(list_app(&dir));
         let restored = reopened.presented_chat_list("alice", false).await.unwrap();
         assert_eq!(restored.presentation_version, version);
         assert!(
@@ -605,15 +574,7 @@ mod tests {
         let account = AccountHome::open(dir.path())
             .create_account("alice")
             .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = app.client("alice").await.unwrap();
-        let group = client
-            .create_group("Before", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (app, client, group) = list_group(&dir, "Before").await;
         let id = hex::encode(group.as_slice());
         let runtime = MarmotAppRuntime::new(app.clone());
         let mut sub = runtime
@@ -639,11 +600,7 @@ mod tests {
                     version: storage.chat_presentation_version().unwrap(),
                 });
         }
-        let update = tokio::time::timeout(Duration::from_secs(5), sub.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let update = next_update(&mut sub).await;
         assert_eq!(update.snapshot.rows[0].row.group_id_hex, id);
         assert!(
             matches!(&update.snapshot.rows[0].presentation.title, PresentationText::Literal(s) if s == "After")
@@ -658,11 +615,7 @@ mod tests {
         runtime
             .set_chat_manually_unread("alice", &id, true)
             .unwrap();
-        let update = tokio::time::timeout(Duration::from_secs(5), sub.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let update = next_update(&mut sub).await;
         assert_eq!(update.sequence, 2);
         assert!(update.snapshot.rows[0].row.manually_marked_unread);
         runtime.shared.lifecycle().begin_shutdown();

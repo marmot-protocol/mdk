@@ -12,21 +12,71 @@ use marmot_account::{AccountHomeResult, AccountSecretStore, LocalFileSecretStore
 
 const KEY_PACKAGE_KIND: u64 = 30443;
 
+const ACCOUNT_RELAY: &str = "wss://account-relay.example";
+
+fn endpoints() -> Vec<TransportEndpoint> {
+    vec![TransportEndpoint(ACCOUNT_RELAY.into())]
+}
+
+fn login_setup(publish_initial_key_package: bool) -> AccountSetupRequest {
+    AccountSetupRequest {
+        default_relays: endpoints(),
+        bootstrap_relays: endpoints(),
+        publish_missing_relay_lists: true,
+        publish_initial_key_package,
+        ..Default::default()
+    }
+}
+
+fn login_app(
+    dir: &tempfile::TempDir,
+    home: AccountHome,
+    relay: Arc<ScriptedPushRelayClient>,
+) -> MarmotApp {
+    MarmotApp::with_relays_and_account_home_and_config(
+        dir.path(),
+        vec![ACCOUNT_RELAY.into()],
+        home,
+        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+    )
+    .with_test_relay_client(relay)
+}
+
+fn login_app_with_fetcher(
+    dir: &tempfile::TempDir,
+    home: AccountHome,
+    relay: Arc<ScriptedPushRelayClient>,
+    fetcher: Arc<MemberResolutionDirectoryFetcher>,
+) -> MarmotApp {
+    let mut app = login_app(dir, home, relay.clone());
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        Some(Duration::from_secs(120)),
+        relay,
+        fetcher,
+        false,
+    );
+    app
+}
+
+fn spawn_login(
+    runtime: &crate::MarmotAppRuntime,
+    session: &Nip46Session,
+) -> tokio::task::JoinHandle<Result<marmot_account::AccountSummary, AppError>> {
+    let runtime = runtime.clone();
+    let session = session.clone();
+    tokio::spawn(async move {
+        runtime
+            .nip46_login(session, endpoints(), endpoints(), Vec::new())
+            .await
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nip46_restore_and_signout() {
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
-    let open_app = || {
-        MarmotApp::with_relays_and_account_home_and_config(
-            dir.path(),
-            vec!["wss://account-relay.example".into()],
-            home.clone(),
-            config.clone(),
-        )
-        .with_test_relay_client(relay.clone())
-    };
+    let open_app = || login_app(&dir, home.clone(), relay.clone());
     let app = open_app();
     let mut accounts = Vec::new();
     let mut communication_keys = Vec::new();
@@ -456,28 +506,19 @@ async fn run_nip46_drop(settlement: DropSettlement) {
     let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let open_app = || {
-        MarmotApp::with_relays_and_account_home_and_config(
-            dir.path(),
-            vec!["wss://account-relay.example".into()],
+        login_app(
+            &dir,
             AccountHome::open_with_secret_store(dir.path(), store.clone()),
-            MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+            relay.clone(),
         )
-        .with_test_relay_client(relay.clone())
     };
     let app = open_app();
     let runtime = app.runtime();
-    let endpoints = || vec![TransportEndpoint("wss://account-relay.example".into())];
     let completed = runtime
         .login_external_signer(
             peer.user.public_key().to_hex(),
             TestExternalAccountSigner::new(peer.user.clone()),
-            AccountSetupRequest {
-                default_relays: endpoints(),
-                bootstrap_relays: endpoints(),
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: false,
-                ..Default::default()
-            },
+            login_setup(false),
         )
         .await
         .unwrap();
@@ -505,15 +546,7 @@ async fn run_nip46_drop(settlement: DropSettlement) {
     relay.fail_publishes_of_kind(KEY_PACKAGE_KIND);
     peer.hold_kp
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let login = {
-        let runtime = runtime.clone();
-        let session = session.clone();
-        tokio::spawn(async move {
-            runtime
-                .nip46_login(session, endpoints(), endpoints(), Vec::new())
-                .await
-        })
-    };
+    let login = spawn_login(&runtime, &session);
     let held = tokio::time::timeout(Duration::from_secs(10), peer.kp_seen.notified())
         .await
         .is_ok();
@@ -743,32 +776,11 @@ async fn nip46_remove_after_rollback() {
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
     let (entered, release) = fetcher.hold_fetches_for_kind(KIND_NIP65_RELAY_LIST);
-    let mut app = MarmotApp::with_relays_and_account_home_and_config(
-        dir.path(),
-        vec!["wss://account-relay.example".into()],
-        home.clone(),
-        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-    )
-    .with_test_relay_client(relay.clone());
-    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-        Some(Duration::from_secs(120)),
-        relay,
-        fetcher,
-        false,
-    );
+    let app = login_app_with_fetcher(&dir, home.clone(), relay, fetcher);
     let runtime = app.runtime();
     let session = peer.session(&app);
     session.connect_async().await.unwrap();
-    let mut login = {
-        let runtime = runtime.clone();
-        let session = session.clone();
-        tokio::spawn(async move {
-            let endpoints = || vec![TransportEndpoint("wss://account-relay.example".into())];
-            runtime
-                .nip46_login(session, endpoints(), endpoints(), Vec::new())
-                .await
-        })
-    };
+    let mut login = spawn_login(&runtime, &session);
     let held = tokio::time::timeout(Duration::from_secs(10), entered.notified())
         .await
         .is_ok();
@@ -831,20 +843,17 @@ async fn nip46_login_needs_pairing() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(LocalFileSecretStore::new(dir.path()));
         let home = AccountHome::open_with_secret_store(dir.path(), store);
-        let app = MarmotApp::with_relays_and_account_home_and_config(
-            dir.path(),
-            vec!["wss://account-relay.example".into()],
+        let app = login_app(
+            &dir,
             home.clone(),
-            MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-        )
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+            Arc::new(ScriptedPushRelayClient::default()),
+        );
         let runtime = app.runtime();
         let session = peer.session(&app);
         if matches!(*case, PairingCase::CachedDisconnected) {
             session.connect_async().await.unwrap();
             session.disconnect();
         }
-        let endpoints = || vec![TransportEndpoint("wss://account-relay.example".into())];
         let result = runtime
             .nip46_login(session.clone(), endpoints(), endpoints(), Vec::new())
             .await;
@@ -869,22 +878,12 @@ async fn nip46_login_retains_retry() {
     let home = AccountHome::open(dir.path());
     let relay = Arc::new(ScriptedPushRelayClient::default());
     relay.fail_publishes_of_kind(KEY_PACKAGE_KIND);
-    let config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
-    let open_app = || {
-        MarmotApp::with_relays_and_account_home_and_config(
-            dir.path(),
-            vec!["wss://account-relay.example".into()],
-            home.clone(),
-            config.clone(),
-        )
-        .with_test_relay_client(relay.clone())
-    };
+    let open_app = || login_app(&dir, home.clone(), relay.clone());
     let app = open_app();
     let runtime = app.runtime();
     let session = peer.session(&app);
     let communication_key = session.client_public_key().unwrap();
     session.connect_async().await.unwrap();
-    let endpoints = || vec![TransportEndpoint("wss://account-relay.example".into())];
     runtime
         .nip46_login(session.clone(), endpoints(), endpoints(), Vec::new())
         .await
@@ -966,7 +965,7 @@ async fn external_login_ready_with_device_groups() {
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let app = MarmotApp::with_relays_and_account_home_and_config(
             dir.path(),
-            vec!["wss://account-relay.example".into()],
+            vec![ACCOUNT_RELAY.into()],
             home.clone(),
             MarmotAppConfig::white_noise()
                 .with_allow_loopback_relay_endpoints(true)
@@ -974,18 +973,11 @@ async fn external_login_ready_with_device_groups() {
         )
         .with_test_relay_client(relay.clone());
         let runtime = app.runtime();
-        let endpoints = || vec![TransportEndpoint("wss://account-relay.example".into())];
         let completed = runtime
             .login_external_signer(
                 account.account_id_hex.clone(),
                 TestExternalAccountSigner::new(user),
-                AccountSetupRequest {
-                    default_relays: endpoints(),
-                    bootstrap_relays: endpoints(),
-                    publish_missing_relay_lists: true,
-                    publish_initial_key_package: false,
-                    ..Default::default()
-                },
+                login_setup(false),
             )
             .await
             .unwrap();
@@ -1019,29 +1011,14 @@ async fn nip46_login_restores_host() {
             .add_external_signer_account(&peer.user.public_key().to_hex())
             .unwrap();
         let relay = Arc::new(ScriptedPushRelayClient::default());
-        let open_app = || {
-            MarmotApp::with_relays_and_account_home_and_config(
-                dir.path(),
-                vec!["wss://account-relay.example".into()],
-                home.clone(),
-                MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-            )
-            .with_test_relay_client(relay.clone())
-        };
+        let open_app = || login_app(&dir, home.clone(), relay.clone());
         let app = open_app();
         let runtime = app.runtime();
-        let endpoints = || vec![TransportEndpoint("wss://account-relay.example".into())];
         runtime
             .login_external_signer(
                 account.account_id_hex.clone(),
                 TestExternalAccountSigner::new(peer.user.clone()),
-                AccountSetupRequest {
-                    default_relays: endpoints(),
-                    bootstrap_relays: endpoints(),
-                    publish_missing_relay_lists: true,
-                    publish_initial_key_package: false,
-                    ..Default::default()
-                },
+                login_setup(false),
             )
             .await
             .unwrap();
@@ -1150,29 +1127,14 @@ async fn nip46_cold_rebind_failure() {
     let store = Arc::new(LocalFileSecretStore::new(dir.path()));
     let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let open_app = || {
-        MarmotApp::with_relays_and_account_home_and_config(
-            dir.path(),
-            vec!["wss://account-relay.example".into()],
-            home.clone(),
-            MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-        )
-        .with_test_relay_client(relay.clone())
-    };
+    let open_app = || login_app(&dir, home.clone(), relay.clone());
     let app = open_app();
     let runtime = app.runtime();
-    let endpoints = || vec![TransportEndpoint("wss://account-relay.example".into())];
     let completed = runtime
         .login_external_signer(
             peer.user.public_key().to_hex(),
             TestExternalAccountSigner::new(peer.user.clone()),
-            AccountSetupRequest {
-                default_relays: endpoints(),
-                bootstrap_relays: endpoints(),
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..Default::default()
-            },
+            login_setup(true),
         )
         .await
         .unwrap();
@@ -1310,19 +1272,16 @@ async fn nip46_post_commit_failure() {
     let peer = LoginPeer::new().await;
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
-    let app = MarmotApp::with_relays_and_account_home_and_config(
-        dir.path(),
-        vec!["wss://account-relay.example".into()],
+    let app = login_app(
+        &dir,
         home.clone(),
-        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-    )
-    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        Arc::new(ScriptedPushRelayClient::default()),
+    );
     let runtime = app.runtime();
     let session = peer.session(&app);
     let communication_key = session.client_public_key().unwrap();
     session.connect_async().await.unwrap();
     *peer.completion_fault.lock().unwrap() = Some(home.clone());
-    let endpoints = || vec![TransportEndpoint("wss://account-relay.example".into())];
     runtime
         .nip46_login(session.clone(), endpoints(), endpoints(), Vec::new())
         .await
@@ -1440,7 +1399,7 @@ async fn nip46_erase_retry() {
     .unwrap();
     let app = MarmotApp::with_relays_and_account_home_and_config(
         dir.path(),
-        vec!["wss://account-relay.example".into()],
+        vec![ACCOUNT_RELAY.into()],
         home.clone(),
         MarmotAppConfig::white_noise(),
     );
@@ -1559,32 +1518,11 @@ async fn nip46_disconnect_during_bind() {
         let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
         let (fetch_entered, fetch_release) = fetcher.hold_fetches_for_kind(KIND_NIP65_RELAY_LIST);
         let relay = Arc::new(ScriptedPushRelayClient::default());
-        let mut app = MarmotApp::with_relays_and_account_home_and_config(
-            dir.path(),
-            vec!["wss://account-relay.example".into()],
-            home.clone(),
-            MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-        )
-        .with_test_relay_client(relay.clone());
-        app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-            Some(Duration::from_secs(120)),
-            relay,
-            fetcher,
-            false,
-        );
+        let app = login_app_with_fetcher(&dir, home.clone(), relay, fetcher);
         let runtime = app.runtime();
         let session = peer.session(&app);
         session.connect_async().await.unwrap();
-        let mut login = {
-            let runtime = runtime.clone();
-            let session = session.clone();
-            tokio::spawn(async move {
-                let endpoints = || vec![TransportEndpoint("wss://account-relay.example".into())];
-                runtime
-                    .nip46_login(session, endpoints(), endpoints(), Vec::new())
-                    .await
-            })
-        };
+        let mut login = spawn_login(&runtime, &session);
         tokio::time::timeout(Duration::from_secs(10), store.entered.notified())
             .await
             .unwrap();

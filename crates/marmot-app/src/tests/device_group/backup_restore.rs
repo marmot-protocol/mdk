@@ -76,6 +76,32 @@ async fn write_backup(client: &mut AppClient) {
     client.finish_backup_pass(pass.run().await).await;
 }
 
+async fn write_and_list_blobs(
+    devices: &mut Devices,
+    blossom: &LocalBlossom,
+    words: &Words,
+) -> Vec<(GroupId, String)> {
+    write_backup(&mut devices.phone).await;
+    let entries = pointer(&devices.relay, &words.public);
+    let (_, index) = read_backup(blossom, &entries[0], &words.public);
+    index
+        .blobs()
+        .map(|(_, chat, blob)| {
+            (
+                GroupId::new(hex::decode(&chat.chat).unwrap()),
+                blob.sha256.clone(),
+            )
+        })
+        .collect()
+}
+
+async fn restore_until_catalog(client: &mut AppClient, chat: &GroupId) {
+    while client.backup_history_availability(chat).unwrap().is_empty() {
+        let work = client.prepare_backup_restore().unwrap().unwrap();
+        client.finish_backup_restore(work.run().await);
+    }
+}
+
 fn first_message(client: &AppClient, chat: &GroupId) -> String {
     client
         .export_chat_history(chat, None, HISTORY_BUNDLE_MAX_PLAINTEXT)
@@ -240,34 +266,14 @@ async fn backup_restore_imports_only_current_memberships_and_catalog_survives_a_
         .local_client_with_relay_plane_and_hydration("alice", &plane, None, true, None)
         .await
         .unwrap();
-    assert!(
-        devices
-            .laptop
-            .runtime
-            .unhydrated_group_ids()
-            .contains(&chat)
-    );
-    assert!(
-        devices
-            .laptop
-            .runtime
-            .unhydrated_group_ids()
-            .contains(&unrelated)
-    );
+    let is_cold =
+        |client: &AppClient, group: &GroupId| client.runtime.unhydrated_group_ids().contains(group);
+    assert!(is_cold(&devices.laptop, &chat));
+    assert!(is_cold(&devices.laptop, &unrelated));
     let status = restore(&mut devices.laptop, &words).await;
+    assert!(!is_cold(&devices.laptop, &chat));
     assert!(
-        !devices
-            .laptop
-            .runtime
-            .unhydrated_group_ids()
-            .contains(&chat)
-    );
-    assert!(
-        devices
-            .laptop
-            .runtime
-            .unhydrated_group_ids()
-            .contains(&unrelated),
+        is_cold(&devices.laptop, &unrelated),
         "restore hydrates indexed current candidates, not an account-wide barrier"
     );
     assert_eq!(status.phase, BackupRestorePhase::Complete);
@@ -323,13 +329,7 @@ async fn backup_restore_imports_only_current_memberships_and_catalog_survives_a_
         .await
         .unwrap();
     devices.laptop_app = reopened;
-    assert!(
-        devices
-            .laptop
-            .runtime
-            .unhydrated_group_ids()
-            .contains(&chat)
-    );
+    assert!(is_cold(&devices.laptop, &chat));
     assert_eq!(
         devices
             .laptop
@@ -339,13 +339,7 @@ async fn backup_restore_imports_only_current_memberships_and_catalog_survives_a_
         1,
         "a current cold chat still exposes its persisted private availability hint"
     );
-    assert!(
-        devices
-            .laptop
-            .runtime
-            .unhydrated_group_ids()
-            .contains(&unrelated)
-    );
+    assert!(is_cold(&devices.laptop, &unrelated));
     let reader = alice_storage(&devices.laptop_app);
     assert_eq!(
         devices.laptop.backup_restore_status().phase,
@@ -445,18 +439,7 @@ async fn losing_own_leaf_before_fetch_or_before_apply_prevents_backup_history() 
         (one.clone(), first_message(&devices.phone, &one)),
         (two.clone(), first_message(&devices.phone, &two)),
     ]);
-    write_backup(&mut devices.phone).await;
-    let entries = pointer(&devices.relay, &words.public);
-    let (_, index) = read_backup(&blossom, &entries[0], &words.public);
-    let ordered = index
-        .blobs()
-        .map(|(_, chat, blob)| {
-            (
-                GroupId::new(hex::decode(&chat.chat).unwrap()),
-                blob.sha256.clone(),
-            )
-        })
-        .collect::<Vec<_>>();
+    let ordered = write_and_list_blobs(&mut devices, &blossom, &words).await;
     assert_eq!(ordered.len(), 2);
     add_laptop(&mut devices, &one).await;
     add_laptop(&mut devices, &two).await;
@@ -466,15 +449,7 @@ async fn losing_own_leaf_before_fetch_or_before_apply_prevents_backup_history() 
         .unwrap();
     // The catalog becomes visible only after a real head has been read and
     // accepted, before the serialized worker admits its next content fetch.
-    while devices
-        .laptop
-        .backup_history_availability(&one)
-        .unwrap()
-        .is_empty()
-    {
-        let work = devices.laptop.prepare_backup_restore().unwrap().unwrap();
-        devices.laptop.finish_backup_restore(work.run().await);
-    }
+    restore_until_catalog(&mut devices.laptop, &one).await;
     assert!(!blossom.reads.lock().unwrap().contains(&ordered[0].1));
     remove_reader_leaf(&mut devices, &ordered[0].0).await;
     let mut hold = blossom.hold_get(&ordered[1].1);
@@ -534,18 +509,7 @@ async fn manual_backup_restore_cancels_and_closes_while_a_blob_is_held() {
     let (mut devices, one, words) = lone_writer(&blossom).await;
     let two = create_chat(&mut devices.phone, "second chat", &[]).await;
     send_text(&mut devices.phone, &two, "second history").await;
-    write_backup(&mut devices.phone).await;
-    let entries = pointer(&devices.relay, &words.public);
-    let (_, index) = read_backup(&blossom, &entries[0], &words.public);
-    let ordered = index
-        .blobs()
-        .map(|(_, chat, blob)| {
-            (
-                GroupId::new(hex::decode(&chat.chat).unwrap()),
-                blob.sha256.clone(),
-            )
-        })
-        .collect::<Vec<_>>();
+    let ordered = write_and_list_blobs(&mut devices, &blossom, &words).await;
     let ids = HashMap::from([
         (one.clone(), first_message(&devices.phone, &one)),
         (two.clone(), first_message(&devices.phone, &two)),
@@ -560,15 +524,7 @@ async fn manual_backup_restore_cancels_and_closes_while_a_blob_is_held() {
         .unwrap()
         .operation
         .unwrap();
-    while devices
-        .laptop
-        .backup_history_availability(&one)
-        .unwrap()
-        .is_empty()
-    {
-        let work = devices.laptop.prepare_backup_restore().unwrap().unwrap();
-        devices.laptop.finish_backup_restore(work.run().await);
-    }
+    restore_until_catalog(&mut devices.laptop, &one).await;
     let cancelled_work = devices.laptop.prepare_backup_restore().unwrap().unwrap();
     let reads_before_cancelled_work = blossom.reads.lock().unwrap().len();
     assert!(devices.laptop.cancel_backup_restore(cancelled));
@@ -681,18 +637,21 @@ async fn manual_backup_restore_cancels_and_closes_while_a_blob_is_held() {
             b"ordinary transfer"
         );
     }
-    assert!(
-        reader
-            .timeline_message(&hex::encode(ordered[0].0.as_slice()), &ids[&ordered[0].0])
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        reader
-            .timeline_message(&hex::encode(ordered[1].0.as_slice()), &ids[&ordered[1].0])
-            .unwrap()
-            .is_none()
-    );
+    let assert_restored_prefix = |reader: &storage_sqlite::SqliteAppStorage| {
+        assert!(
+            reader
+                .timeline_message(&hex::encode(ordered[0].0.as_slice()), &ids[&ordered[0].0])
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            reader
+                .timeline_message(&hex::encode(ordered[1].0.as_slice()), &ids[&ordered[1].0])
+                .unwrap()
+                .is_none()
+        );
+    };
+    assert_restored_prefix(&reader);
     assert_eq!(
         runtime
             .backup_restore_status("alice")
@@ -749,18 +708,7 @@ async fn manual_backup_restore_cancels_and_closes_while_a_blob_is_held() {
     held_retry.release();
     let reopened = device_group_app_at(&_dirs[1], relay);
     let reopened_storage = alice_storage(&reopened);
-    assert!(
-        reopened_storage
-            .timeline_message(&hex::encode(ordered[0].0.as_slice()), &ids[&ordered[0].0])
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        reopened_storage
-            .timeline_message(&hex::encode(ordered[1].0.as_slice()), &ids[&ordered[1].0])
-            .unwrap()
-            .is_none()
-    );
+    assert_restored_prefix(&reopened_storage);
     let reopened_runtime = MarmotAppRuntime::new(reopened);
     reopened_runtime.reconcile_accounts().await.unwrap();
     assert_eq!(
