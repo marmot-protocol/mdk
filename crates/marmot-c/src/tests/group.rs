@@ -770,16 +770,24 @@ fn durable_invite_plan_preserves_variants_and_frees_deeply() {
         );
         assert_eq!(standalone.members_len, 6);
         let members = std::slice::from_raw_parts(standalone.members, standalone.members_len);
-        assert_eq!(
-            members[0].status.kind,
-            MarmotAppInvitePlanMemberStatusKind::Confirmed
-        );
+        use MarmotAppInvitePlanMemberStatusKind as Status;
+        let expected = [
+            Status::Confirmed,
+            Status::Failed,
+            Status::Failed,
+            Status::AlreadyMember,
+            Status::InFlight,
+            Status::Pending,
+        ];
+        for (member, kind) in members.iter().zip(expected) {
+            assert_eq!(member.status.kind, kind);
+            assert_eq!(member.status.has_failure, kind == Status::Failed);
+            assert_eq!(
+                !member.status.commit_id_hex.is_null(),
+                kind == Status::Confirmed
+            );
+        }
         assert_eq!(text(members[0].status.commit_id_hex), "dd".repeat(32));
-        assert_eq!(
-            members[1].status.kind,
-            MarmotAppInvitePlanMemberStatusKind::Failed
-        );
-        assert!(members[1].status.has_failure);
         assert_eq!(
             members[1].status.failure.kind,
             MarmotAppInvitePlanMemberFailureKind::EventTooLarge
@@ -797,6 +805,7 @@ fn durable_invite_plan_preserves_variants_and_frees_deeply() {
             members[2].status.failure.kind,
             MarmotAppInvitePlanMemberFailureKind::StageFailed
         );
+        assert!(!members[2].status.failure.has_event_too_large);
         marmot_app_invite_plan_free(boxed(standalone));
         marmot_app_invite_plan_free(std::ptr::null_mut());
     }

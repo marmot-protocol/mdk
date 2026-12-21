@@ -349,7 +349,7 @@ mod ownership {
     /// a U+0000 must not reach a C host as a different coordinate
     /// (test ownership: untrusted reference surface).
     #[test]
-    fn unrepresentable_strings_are_refused_before_any_allocation() {
+    fn unrepresentable_coordinates_are_refused_without_leaking() {
         let _lock = audit::test_lock();
         let before = audit::live_allocations();
         let coordinate = |d: &str| DecodedReferenceFfi {
@@ -369,15 +369,22 @@ mod ownership {
             field, "d",
             "the refusal names the field it cannot represent"
         );
-        // The same coordinate without the NUL crosses intact, and the
-        // refusal above allocated nothing to free.
+        assert_eq!(audit::live_allocations(), before);
         let mut decoded = MarmotDecodedReference::try_from_ffi(coordinate("pack-1"))
             .expect("a NUL-free coordinate crosses");
+        let MarmotReferenceTarget::Coordinate {
+            kind,
+            author_hex,
+            d,
+        } = &decoded.target
+        else {
+            panic!("expected a coordinate");
+        };
+        assert_eq!(*kind, 30078);
+        assert!(!author_hex.is_null() && !d.is_null());
+        assert_eq!(c_text(*author_hex), ACCOUNT_ID_HEX);
+        assert_eq!(c_text(*d), "pack-1");
         unsafe {
-            assert!(matches!(
-                decoded.target,
-                MarmotReferenceTarget::Coordinate { kind: 30078, .. }
-            ));
             decoded.free_in_place();
         }
         assert_eq!(audit::live_allocations(), before);
