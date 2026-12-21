@@ -52,40 +52,39 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::base::migrations::fixtures::query_tuple;
-    use crate::base::migrations::{MIGRATIONS, run};
-    use rusqlite::Connection;
+    use crate::base::migrations::fixtures::{query_tuple, schema_at};
 
     /// The log starts empty at generation zero and keeps every-route rows'
     /// route columns together.
     #[test]
     fn log_starts_empty_and_keeps_route_columns_together() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        let end = MIGRATIONS.iter().position(|m| m.version == 126).unwrap() + 1;
-        run(&mut conn, &MIGRATIONS[..end]).unwrap();
+        let conn = schema_at(126);
         let state: (i64, i64) = query_tuple(
             &conn,
             "SELECT generation, pruned_through FROM account_recovery_coverage_uncover_state",
         );
         assert_eq!(state, (0, 0));
-        conn.execute(
-            "INSERT INTO account_recovery_coverage_uncovers VALUES (1, NULL, NULL, 10, NULL, 0)",
-            [],
-        )
-        .unwrap();
-        assert!(
-            conn.execute(
-                "INSERT INTO account_recovery_coverage_uncovers VALUES (1, 1, NULL, 10, 20, 0)",
-                [],
-            )
-            .is_err()
-        );
-        assert!(
-            conn.execute(
-                "INSERT INTO account_recovery_coverage_uncovers VALUES (1, 0, x'', 10, 9, 0)",
-                [],
-            )
-            .is_err()
-        );
+        let insert = "INSERT INTO account_recovery_coverage_uncovers VALUES (1, ?1, ?2, 10, ?3, 0)";
+        let mut statement = conn.prepare(insert).unwrap();
+        let mut append = |kind: Option<i64>, route: Option<&[u8]>, until: Option<i64>| {
+            statement.execute(rusqlite::params![kind, route, until])
+        };
+        assert_eq!(append(None, None, None).unwrap(), 1);
+        assert_eq!(append(Some(0), Some(&[]), Some(20)).unwrap(), 1);
+        let paired = "CHECK constraint failed: (route_kind IS NULL) = (route_id IS NULL)";
+        for (error, expected) in [
+            (append(Some(1), None, Some(20)).unwrap_err(), paired),
+            (append(None, Some(&[]), Some(20)).unwrap_err(), paired),
+            (
+                append(Some(0), Some(&[]), Some(9)).unwrap_err(),
+                "CHECK constraint failed: until_seconds >= since_seconds",
+            ),
+        ] {
+            assert!(
+                matches!(&error, rusqlite::Error::SqliteFailure(code, Some(reason))
+                if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK && reason == expected),
+                "{error:?}"
+            );
+        }
     }
 }

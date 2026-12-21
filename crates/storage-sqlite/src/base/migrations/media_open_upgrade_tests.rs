@@ -297,7 +297,11 @@ fn failed_parent_rebuild_rolls_back_and_restores_foreign_key_enforcement() {
         },
         ..PARTIAL_REBUILD
     };
-    assert!(apply_migration(&mut connection, &migration, None).is_err());
+    let error = apply_migration(&mut connection, &migration, None).unwrap_err();
+    assert!(
+        matches!(&error, StorageError::Backend(reason) if reason == "synthetic post-rebuild failure"),
+        "{error:?}"
+    );
     assert!(foreign_keys(&connection));
     assert_eq!(
         connection
@@ -545,7 +549,11 @@ fn declared_foreign_key_scope_rejects_orphans_and_restores_mode() {
             suspend_foreign_keys: &["child"],
             apply: |tx| tx.execute_batch("DELETE FROM parent;").storage(),
         };
-        assert!(run_with_summary(&mut connection, &[migration]).is_err());
+        let error = run_with_summary(&mut connection, &[migration]).unwrap_err();
+        assert!(
+            matches!(&error, StorageError::Backend(reason) if reason == "migration would violate foreign keys"),
+            "{error:?}"
+        );
         assert_eq!(scalar_i64(&connection, "SELECT count(*) FROM parent"), 1);
         assert_eq!(scalar_i64(&connection, "SELECT count(*) FROM child"), 1);
         assert_eq!(
@@ -571,7 +579,11 @@ fn rebuild_rejects_invalid_references_before_committing_a_ledger_row() {
             [],
         )
         .unwrap();
-    assert!(apply_migration(&mut connection, &PARTIAL_REBUILD, None).is_err());
+    let error = apply_migration(&mut connection, &PARTIAL_REBUILD, None).unwrap_err();
+    assert!(
+        matches!(&error, StorageError::Backend(reason) if reason == "migration would violate foreign keys"),
+        "{error:?}"
+    );
     assert!(!foreign_keys(&connection));
     assert_rebuild_not_recorded(&connection);
     assert_eq!(chunk_count(&connection), 1);
@@ -590,13 +602,13 @@ fn unwinding_rebuild_restores_enforcement_and_rolls_back_metadata() {
         },
         ..PARTIAL_REBUILD
     };
-    assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply_migration(
-            &mut connection,
-            &migration,
-            None,
-        )))
-        .is_err()
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        apply_migration(&mut connection, &migration, None)
+    }))
+    .unwrap_err();
+    assert_eq!(
+        panic.downcast_ref::<&str>().copied(),
+        Some("synthetic migration unwind")
     );
     assert!(foreign_keys(&connection));
     assert_rebuild_not_recorded(&connection);

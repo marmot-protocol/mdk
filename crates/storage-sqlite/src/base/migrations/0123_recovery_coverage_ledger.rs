@@ -50,13 +50,15 @@ mod tests {
         let conn = schema_at(123);
         let rows: i64 = query_value(&conn, "SELECT COUNT(*) FROM account_recovery_coverage");
         assert_eq!(rows, 0);
+        let insert = "INSERT INTO account_recovery_coverage
+                 VALUES (0, x'', 'wss://relay.example', 1, 10, ?1, 0)";
+        let error = conn.execute(insert, [9]).unwrap_err();
         assert!(
-            conn.execute(
-                "INSERT INTO account_recovery_coverage
-                 VALUES (0, x'', 'wss://relay.example', 1, 10, 9, 0)",
-                [],
-            )
-            .is_err()
+            matches!(&error, rusqlite::Error::SqliteFailure(code, Some(reason))
+            if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
+                && reason == "CHECK constraint failed: until_seconds >= since_seconds"),
+            "{error:?}"
         );
+        assert_eq!(conn.execute(insert, [10]).unwrap(), 1);
     }
 }

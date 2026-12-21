@@ -256,7 +256,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 #[cfg(test)]
 mod tests {
     use crate::base::migrations::fixtures::{
-        query_column, query_tuple, query_value, schema_at_fk, table_exists,
+        query_column, query_tuple, query_tuples, query_value, schema_at_fk, table_exists,
     };
     use crate::base::migrations::run_through;
     use rusqlite::Connection;
@@ -404,20 +404,44 @@ mod tests {
         }
 
         assert_eq!(count(&conn, "account_recovery_conversion_loss"), 1);
-        assert_eq!(count(&conn, "account_recovery_coverage"), 2);
-        assert_eq!(count(&conn, "account_recovery_coverage_goals"), 2);
-        assert_eq!(count(&conn, "account_recovery_coverage_released"), 2);
-        assert_eq!(count(&conn, "account_recovery_coverage_remainders"), 2);
-        assert_eq!(count(&conn, "account_recovery_coverage_uncovers"), 3);
-        assert_eq!(count(&conn, "account_recovery_units"), 2);
-        assert_eq!(count(&conn, "account_recovery_unit_spans"), 2);
-        assert_eq!(count(&conn, "account_recovery_unit_fences"), 1);
-        assert_eq!(count(&conn, "account_recovery_staged"), 1);
-        assert_eq!(count(&conn, "account_delivery_loss_evidence_routes"), 2);
-        assert_eq!(count(&conn, "account_recovery_copies"), 1);
-        assert_eq!(count(&conn, "account_recovery_copy_routes"), 1);
-        assert_eq!(count(&conn, "account_recovery_copy_units"), 1);
-        assert_eq!(count(&conn, "account_recovery_epoch_gaps"), 1);
+        let routes = |table: &str| {
+            query_tuples::<(Option<i64>, Option<Vec<u8>>)>(
+                &conn,
+                &format!("SELECT route_kind, route_id FROM {table} ORDER BY route_kind, route_id"),
+            )
+        };
+        let expected = [
+            (None, None),
+            (Some(0), Some(vec![])),
+            (Some(1), Some(vec![0x11; 32])),
+        ];
+        assert_eq!(routes("account_recovery_coverage_uncovers"), expected);
+        for table in [
+            "account_recovery_coverage",
+            "account_recovery_coverage_goals",
+            "account_recovery_coverage_released",
+            "account_recovery_coverage_remainders",
+            "account_recovery_units",
+            "account_recovery_unit_spans",
+            "account_delivery_loss_evidence_routes",
+        ] {
+            assert_eq!(routes(table), expected[1..], "{table}");
+        }
+        for table in [
+            "account_recovery_unit_fences",
+            "account_recovery_staged",
+            "account_recovery_copy_routes",
+            "account_recovery_copy_units",
+        ] {
+            assert_eq!(routes(table), expected[2..], "{table}");
+        }
+        for table in ["account_recovery_copies", "account_recovery_epoch_gaps"] {
+            assert_eq!(
+                query_column::<Vec<u8>>(&conn, &format!("SELECT group_id FROM {table}")),
+                [vec![1]],
+                "{table}"
+            );
+        }
 
         let pruned_through: i64 = query_value(
             &conn,
@@ -493,8 +517,11 @@ mod tests {
 
         run_through(&mut conn, 233).unwrap();
 
-        // Shadow LiveBoundary coverage and shadow remainders were quarantined; real sweep coverage survived.
-        assert_eq!(count(&conn, "account_recovery_coverage"), 1);
+        assert_eq!(
+            query_column::<i64>(&conn, "SELECT proof FROM account_recovery_coverage"),
+            [2],
+            "only comparison coverage survives"
+        );
         assert_eq!(count(&conn, "account_recovery_coverage_remainders"), 0);
 
         // Live loss became importable again (imported_count IS NULL); retired loss was untouched.

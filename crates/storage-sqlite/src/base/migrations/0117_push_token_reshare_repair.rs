@@ -55,7 +55,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 #[cfg(test)]
 mod tests {
     use crate::base::migrations::fixtures::{query_tuples, query_value, schema_at};
-    use crate::base::migrations::{MIGRATIONS, run};
+    use crate::base::migrations::{MIGRATIONS, run, run_through};
     use rusqlite::Connection;
 
     fn before_repair(native_push_enabled: bool) -> Connection {
@@ -81,11 +81,11 @@ mod tests {
         conn
     }
 
-    fn pending(conn: &Connection) -> Vec<(String, String, i64, Option<i64>)> {
+    fn pending(conn: &Connection) -> Vec<(String, String, i64, i64, Option<i64>)> {
         query_tuples(
             conn,
             "SELECT group_id_hex, token_fingerprint, registration_updated_at_ms,
-                    last_attempted_at_ms
+                    queued_at_ms, last_attempted_at_ms
              FROM pending_push_registration_shares ORDER BY group_id_hex",
         )
     }
@@ -99,8 +99,9 @@ mod tests {
     #[test]
     fn queues_every_joined_group_for_the_current_registration() {
         let mut conn = before_repair(true);
-        run(&mut conn, MIGRATIONS).unwrap();
-        let queued = |group: &str| (group.to_owned(), "fingerprint".to_owned(), 11, None);
+        conn.execute("UPDATE pending_push_registration_shares SET token_fingerprint = 'old', registration_updated_at_ms = 4", []).unwrap();
+        run_through(&mut conn, 117).unwrap();
+        let queued = |group: &str| (group.to_owned(), "fingerprint".to_owned(), 11, 11, None);
         assert_eq!(pending(&conn), vec![queued("shared"), queued("unshared")]);
         assert_eq!(last_shared_at_ms(&conn), None);
     }
@@ -112,7 +113,7 @@ mod tests {
         run(&mut conn, MIGRATIONS).unwrap();
         assert_eq!(
             pending(&conn),
-            vec![("unshared".to_owned(), "fingerprint".to_owned(), 11, Some(6))]
+            vec![("unshared".to_owned(), "fingerprint".to_owned(), 11, 5, Some(6))]
         );
         assert_eq!(last_shared_at_ms(&conn), Some(12));
     }

@@ -1663,8 +1663,143 @@ mod tests {
 
     #[test]
     fn migration_0228_covers_every_text_group_id_column_in_schema() {
+        use rusqlite::types::Value;
+
         let mut conn = schema_at_fk(227);
+        conn.execute_batch(
+            "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES ('AbCdEf01', 'ep', 10);
+             INSERT INTO account_compromise_warning_baseline VALUES (1, 'AbCdEf01', 12);
+             INSERT INTO account_group_app_components VALUES ('AbCdEf01', 42, 'component', 'aa', 13);
+             INSERT INTO app_events(group_id_hex, message_id_hex, source_message_id_hex, direction,
+                 sender, plaintext, kind, tags_json, recorded_at, received_at, source_epoch)
+                 VALUES ('AbCdEf01', 'm1', 'src1', 'received', 'alice', 'hi', 9, '[]', 10, 10, 4);
+             INSERT INTO app_event_imports(group_id_hex, message_id_hex, imported_at, source_slot)
+                 VALUES ('AbCdEf01', 'm1', 17, zeroblob(32));
+             INSERT INTO app_pending_welcome_delivery(message_id_hex, group_id_hex, recipient_hex, recorded_at)
+                 VALUES ('w1', 'AbCdEf01', 'bb', 13);
+             INSERT INTO app_prepared_group_image_upload(upload_id, state, component_data, group_id_hex, recorded_at, updated_at)
+                 VALUES ('image', 'consumed', x'', 'AbCdEf01', 14, 15);
+             INSERT INTO chat_list_rows(group_id_hex, updated_at, unread_count) VALUES ('AbCdEf01', 10, 3);
+             INSERT INTO chat_pin_positions VALUES ('AbCdEf01', 0);
+             INSERT INTO chat_list_unread_messages VALUES ('AbCdEf01', 'm1', 1, 1, 4, 1, 10);
+             INSERT INTO chat_list_unread_ready_groups VALUES ('AbCdEf01');
+             INSERT INTO chat_notification_settings VALUES ('AbCdEf01', 200, 15);
+             INSERT INTO chat_presentation_dependencies VALUES ('AbCdEf01', 'aa', 3);
+             INSERT INTO chat_presentation_members VALUES ('AbCdEf01', 'aa');
+             INSERT INTO chat_presentation_row_work VALUES ('AbCdEf01');
+             INSERT INTO conversation_read_state(group_id_hex, initialized_at, updated_at) VALUES ('AbCdEf01', 11, 12);
+             INSERT INTO direct_conversation_members VALUES ('AbCdEf01', 'bb');
+             INSERT INTO message_timeline(group_id_hex, message_id_hex, source_message_id_hex, direction,
+                 sender, plaintext, kind, tags_json, timeline_at, received_at, source_epoch, reactions_json)
+                 VALUES ('AbCdEf01', 'm2', 'src2', 'received', 'bob', 'hi', 9, '[]', 10, 10, 4, '[]');
+             INSERT INTO message_modifier_edges VALUES ('AbCdEf01', 'm1', 'm2', 7, 'alice', 13);
+             INSERT INTO kept_recipient_receipts VALUES ('AbCdEf01', 'm1');
+             INSERT INTO content_removal_validation VALUES ('AbCdEf01', 'm1', 0, NULL);
+             INSERT INTO content_removal_legacy_holds VALUES ('AbCdEf01', 'm1', 'm2');
+             INSERT INTO content_reports VALUES ('AbCdEf01', 'm1', 'm2', 'bob', 'alice', 'spam', 16);
+             INSERT INTO agent_item_expired_targets VALUES ('AbCdEf01', 'm3');
+             INSERT INTO content_expired_targets VALUES ('AbCdEf01', 'm4');
+             INSERT INTO content_pruned_controls VALUES ('AbCdEf01', 'm5');
+             INSERT INTO blocked_notification_suppressions VALUES ('AbCdEf01', 'm6');
+             INSERT INTO blocked_pending_invites VALUES ('BaDcFe02');
+             INSERT INTO avatar_acquisition_bootstrap VALUES ('AbCdEf01');
+             INSERT INTO avatar_identity_demand VALUES ('owner', 'AbCdEf01', 'aa', zeroblob(16), 5, 6);
+             INSERT INTO attachment_history(group_id_hex, message_id_hex, attachment_index, source_message_id_hex,
+                 source_epoch, sender, timeline_at, received_at, order_class, order_primary, order_phase, order_at, slot_json, visible)
+                 VALUES ('AbCdEf01', 'm1', 0, 'src1', 4, 'alice', 10, 10, 1, 4, 1, 10, '[]', 1);
+             INSERT INTO attachment_acquisition(token, group_id_hex, message_id_hex, attachment_index,
+                 source_message_id_hex, source_epoch, slot_json, plaintext_digest)
+                 VALUES (zeroblob(16), 'AbCdEf01', 'm1', 0, 'src1', 4, '[]', zeroblob(32));
+             INSERT INTO attachment_body_removals VALUES (1, 'AbCdEf01', 'm2', 'src2', 0, 1);
+             INSERT INTO attachment_removal_suppression VALUES ('AbCdEf01', 'm1', 1, 1);
+             INSERT INTO imported_media_file_keys VALUES ('AbCdEf01', 'm1', hex(zeroblob(32)), zeroblob(32));
+             INSERT INTO encrypted_media_epoch_secrets(group_id_hex, component_id, source_epoch, secret,
+                 created_at_unix_seconds, retention_managed) VALUES ('AbCdEf01', 32776, 4, x'01', 10, 1);
+             INSERT INTO encrypted_media_epoch_secret_references VALUES ('AbCdEf01', 'm1', 32776, 4);
+             INSERT INTO encrypted_media_epoch_secret_retirement_watermarks VALUES ('AbCdEf01', 3, 50);
+             INSERT INTO outgoing_attachment_uploads(token, group_id_hex, source_epoch, plaintext_digest, bytes, expires_at)
+                 VALUES (zeroblob(16), 'AbCdEf01', 4, zeroblob(32), x'01', 123);
+             INSERT INTO outgoing_attachment_upload_owners VALUES (zeroblob(16), 'AbCdEf01', 'm1');
+             UPDATE outgoing_attachment_recovery_cursor SET group_id_hex='AbCdEf01', message_id_hex='m1';
+             INSERT INTO local_group_deletion_frontiers(group_id_hex, message_insert_order) VALUES ('AbCdEf01', 12);
+             INSERT INTO local_message_submissions(group_id_hex, client_token, message_id_hex, request_hash, payload_hash)
+                 VALUES ('AbCdEf01', 'client', 'm1', zeroblob(32), zeroblob(32));
+             INSERT INTO message_drafts(group_id_hex, content, created_at_ms, updated_at_ms)
+                 VALUES ('AbCdEf01', 'draft', 10, 11);
+             INSERT INTO message_draft_attachments(group_id_hex, position, attachment_id, file_name, media_type, plaintext)
+                 VALUES ('AbCdEf01', 0, 'att1', 'a.txt', 'text/plain', x'01');
+             INSERT INTO message_draft_submissions VALUES ('AbCdEf01', 1, 'event', zeroblob(32));
+             INSERT INTO secure_delete_checkpoint_intents(operation_kind, scope, intent_nonce, result_json)
+                 VALUES ('local_group', 'AbCdEf01', zeroblob(16), '{}');
+             INSERT INTO small_state_items(group_id_hex, item, version, change_id, flag, unsent, updated_at)
+                 VALUES ('AbCdEf01', 'pin', 1, zeroblob(16), 1, 0, 14);
+             INSERT INTO device_group_joins VALUES ('AbCdEf01', 11);
+             INSERT INTO device_group_messages VALUES ('AbCdEf01', 'event', 'm1', 9, 12);
+             INSERT INTO device_groups VALUES ('AbCdEf01', 'linked', 'bb', 10);
+             INSERT INTO device_heartbeat_sent VALUES (1, 'AbCdEf01', 123);
+             INSERT INTO device_links VALUES ('AbCdEf01', 'aa', 'bb', 'cc', 10, 'linked', 11, 0);
+             INSERT INTO device_removals VALUES ('AbCdEf01', 'dd', 13, 14);
+             INSERT INTO history_deliveries_owed(group_id_hex, receiver_slot_hex, owed_at) VALUES ('AbCdEf01', 'aa', 15);
+             INSERT INTO history_deliveries_parked(app_event_id, group_id_hex, sender_slot_hex, sealed, bundle, received_at)
+                 VALUES ('event', 'AbCdEf01', 'bb', x'01', x'02', 16);
+             INSERT INTO history_delivery_sends VALUES ('event', 'AbCdEf01', 'aa', 17);
+             INSERT INTO invitation_decisions VALUES ('AbCdEf01', zeroblob(32), 1, 0, 1, 0, 0);
+             INSERT INTO link_chat_reports VALUES ('AbCdEf01', 'aa', 'ref1', zeroblob(32), 1, 2, 1, 999);
+             INSERT INTO link_chat_report_pages VALUES ('AbCdEf01', 'ref1', 1, 0, 2, 999, x'03', NULL);
+             INSERT INTO sibling_welcomes_received(message_id_hex, content, created_at, received_at, held_group_id_hex)
+                 VALUES ('w1', x'01', 1, 2, 'AbCdEf01');
+             INSERT INTO group_push_gossip_state(group_id_hex, joined_at_ms) VALUES ('AbCdEf01', 10);
+             INSERT INTO group_push_token_tombstones VALUES ('AbCdEf01', 'cc', 1, 1, 'bb', 9, 'digest', 10, NULL, NULL);
+             INSERT INTO group_push_tokens VALUES ('AbCdEf01', 'aa', 0, 1, 'fp', 'bb', NULL, x'01', 11, 'sig', 'digest', 12);
+             INSERT INTO pending_push_registration_removals VALUES ('AbCdEf01', 'alice', 'aa', 1, 'fp', 'bb', NULL, 1, 2, 3, NULL);
+             INSERT INTO pending_push_registration_shares VALUES ('AbCdEf01', 'fp', 2, 3, NULL);",
+        ).unwrap();
+
+        fn row(conn: &rusqlite::Connection, table: &str, column: &str) -> (String, Vec<Value>) {
+            let mut statement = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+            let key = statement.column_index(column).unwrap();
+            let payload = statement
+                .column_names()
+                .enumerate()
+                .filter_map(|(i, name)| {
+                    (i != key
+                        && !matches!(
+                            (table, name),
+                            ("message_draft_revisions", "revision")
+                                | ("attachment_worker_demand", "generation")
+                        ))
+                    .then_some(i)
+                })
+                .collect::<Vec<_>>();
+            statement
+                .query_one([], |row| {
+                    Ok((
+                        row.get(key)?,
+                        payload
+                            .iter()
+                            .map(|&i| row.get(i))
+                            .collect::<rusqlite::Result<_>>()?,
+                    ))
+                })
+                .unwrap_or_else(|error| panic!("expected one row in {table}: {error}"))
+        }
+        let before: Vec<_> = HANDLED_COLUMNS
+            .iter()
+            .map(|&(table, column)| {
+                let (id, payload) = row(&conn, table, column);
+                let canonical = id.to_ascii_lowercase();
+                assert_ne!(id, canonical, "{table}.{column} needs a mixed-case fixture");
+                (table, column, (canonical, payload))
+            })
+            .collect();
         run_through(&mut conn, 228).unwrap();
+        for (table, column, expected) in before {
+            assert_eq!(row(&conn, table, column), expected, "{table}.{column}");
+        }
+        assert_eq!(
+            query_value::<i64>(&conn, "SELECT sent_at FROM device_heartbeat_sent"),
+            123
+        );
 
         let tables: Vec<String> = {
             let mut stmt = conn

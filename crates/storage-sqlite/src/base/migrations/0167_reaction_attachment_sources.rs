@@ -103,17 +103,12 @@ SELECT * FROM reaction_attachment_history_source;
 
 #[cfg(test)]
 mod tests {
-    use crate::base::migrations::fixtures::{query_tuple, query_value};
-    use crate::base::migrations::{MIGRATIONS, run};
+    use crate::base::migrations::fixtures::{query_tuples, query_value, schema_at};
+    use crate::base::migrations::run_through;
 
     #[test]
     fn reaction_artwork_upgrade_backfills_active_event_sources_without_timeline_rows() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        run(
-            &mut conn,
-            &MIGRATIONS[..MIGRATIONS.partition_point(|migration| migration.version < 167)],
-        )
-        .unwrap();
+        let mut conn = schema_at(166);
         conn.execute_batch(r#"
 INSERT INTO account_groups(group_id_hex,endpoint,updated_at,pending_confirmation) VALUES('aa','',0,0);
 INSERT INTO app_events(group_id_hex,message_id_hex,source_message_id_hex,source_epoch,direction,sender,plaintext,kind,tags_json,recorded_at,received_at)
@@ -129,22 +124,20 @@ INSERT INTO message_modifier_edges VALUES('aa','active','root',7,'alice',2),('aa
             query_value::<i64>(&conn, "SELECT count(*) FROM attachment_history"),
             0
         );
-        run(
-            &mut conn,
-            &MIGRATIONS[..MIGRATIONS.partition_point(|migration| migration.version <= 167)],
-        )
-        .unwrap();
-        let actual: (String, String, i64) = query_tuple(
-            &conn,
-            "SELECT message_id_hex,source_message_id_hex,attachment_index FROM attachment_history",
-        );
-        assert_eq!(actual, ("active".into(), "source-active".into(), 1));
+        run_through(&mut conn, 167).unwrap();
         assert_eq!(
-            query_value::<i64>(
+            query_tuples::<(String, String, String, i64)>(
                 &conn,
-                "SELECT count(*) FROM attachment_worker_demand WHERE message_id_hex='active'"
+                "SELECT group_id_hex, message_id_hex, source_message_id_hex, attachment_index FROM attachment_history"
             ),
-            1
+            [("aa".into(), "active".into(), "source-active".into(), 1)]
+        );
+        assert_eq!(
+            query_tuples::<(String, String, i64)>(
+                &conn,
+                "SELECT group_id_hex, message_id_hex, attachment_index FROM attachment_worker_demand"
+            ),
+            [("aa".into(), "active".into(), 1)]
         );
         assert_eq!(
             query_value::<i64>(&conn, "SELECT count(*) FROM message_timeline WHERE kind=7"),

@@ -1706,7 +1706,11 @@ mod tests {
         )
         .unwrap();
         let before = recovery_completion_rows(&conn, "account_recovery_obligations");
-        assert!(run_all(&mut conn).is_err());
+        let error = run_through(&mut conn, 93).unwrap_err();
+        assert!(
+            matches!(&error, StorageError::Backend(reason) if reason == "UNIQUE constraint failed: account_recovery_obligations.cause"),
+            "{error:?}"
+        );
         assert_eq!(applied_name(&conn, 93).unwrap(), None);
         assert!(
             conn.prepare("SELECT route_snapshot FROM account_recovery_state")
@@ -3380,6 +3384,7 @@ mod tests {
             storage.close().unwrap();
         }
 
+        fixtures::assert_downgrade_refused(264, 263);
         let old_263 = migrations_through(263);
         assert_eq!(old_263.last().unwrap().version, 263);
 
@@ -3745,9 +3750,9 @@ mod tests {
         )
         .unwrap();
 
-        run(&mut conn, MIGRATIONS).unwrap();
+        run_through(&mut conn, 33).unwrap();
 
-        let pending = query_tuple::<(String, String, i64, i64)>(
+        let pending = query_tuples::<(String, String, i64, i64)>(
             &conn,
             "SELECT group_id_hex, token_fingerprint, registration_updated_at_ms,
                         queued_at_ms
@@ -3755,7 +3760,7 @@ mod tests {
         );
         assert_eq!(
             pending,
-            ("joined".to_owned(), "fingerprint".to_owned(), 11, 11)
+            [("joined".to_owned(), "fingerprint".to_owned(), 11, 11)]
         );
         let last_shared_at_ms: Option<i64> = query_value(
             &conn,
@@ -3773,50 +3778,30 @@ mod tests {
 
     #[test]
     fn foreign_key_migration_fails_hard_on_existing_orphans() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run(
-            &mut conn,
-            &[Migration {
-                version: 1,
-                name: "0001_initial_schema",
-                suspend_foreign_keys: &[],
-                apply: migration_0001_initial_schema::apply,
-            }],
-        )
-        .unwrap();
+        let mut conn = schema_at_fk(1);
         conn.execute(
             "INSERT INTO cgka_messages (id, group_id, epoch, state, record)
-             VALUES (?1, ?2, 0, 0, ?3)",
-            params![vec![0x01_u8; 4], vec![0x99_u8; 4], vec![0xAA_u8]],
+             VALUES (x'01010101', x'99999999', 0, 0, x'AA')",
+            [],
         )
         .unwrap();
 
-        let result = run(
-            &mut conn,
-            &[
-                Migration {
-                    version: 1,
-                    name: "0001_initial_schema",
-                    suspend_foreign_keys: &[],
-                    apply: migration_0001_initial_schema::apply,
-                },
-                Migration {
-                    version: 2,
-                    name: "0002_account_device_signers",
-                    suspend_foreign_keys: &[],
-                    apply: migration_0002_account_device_signers::apply,
-                },
-                Migration {
-                    version: 3,
-                    name: "0003_group_foreign_keys",
-                    suspend_foreign_keys: &[],
-                    apply: migration_0003_group_foreign_keys::apply,
-                },
-            ],
+        let error = run_through(&mut conn, 3).unwrap_err();
+        assert!(
+            matches!(&error, StorageError::Backend(reason) if reason == "FOREIGN KEY constraint failed"),
+            "{error:?}"
         );
-
-        assert!(result.is_err());
+        assert_eq!(
+            applied_name(&conn, 2).unwrap().as_deref(),
+            Some("0002_account_device_signers")
+        );
+        assert_eq!(
+            query_tuples::<(Vec<u8>, Vec<u8>, i64, i64, Vec<u8>)>(
+                &conn,
+                "SELECT id, group_id, epoch, state, record FROM cgka_messages"
+            ),
+            [(vec![1; 4], vec![0x99; 4], 0, 0, vec![0xaa])]
+        );
         assert_eq!(applied_name(&conn, 3).unwrap(), None);
     }
 
@@ -4709,17 +4694,17 @@ mod poll_response_edge_tests {
         let make_tomb = |new_id| Some(reinit_tombstone(new_id, 3, 0x0020, 100));
         let mut conn = schema_at(249);
 
-        let g1_wiped_pred = gid(1);
+        let g1_wiped_pred = gid(0xab);
         let g1_succ = gid(2);
-        let g2_unjoined_pred = gid(3);
+        let g2_unjoined_pred = gid(0xcd);
         let g2_succ = gid(4);
         let g3_active = gid(5);
         let g4_disbanded = gid(6);
         let g5_device = gid(7);
         let g6_malformed = gid(8);
 
-        let g1_hex = hex::encode(g1_wiped_pred.as_slice()).to_ascii_uppercase();
-        let g2_hex = hex::encode(g2_unjoined_pred.as_slice());
+        let g1_hex = hex::encode(g1_wiped_pred.as_slice()).replace('a', "A");
+        let g2_hex = hex::encode(g2_unjoined_pred.as_slice()).replace('c', "C");
         let g3_hex = hex::encode(g3_active.as_slice());
         let g4_hex = hex::encode(g4_disbanded.as_slice());
         let g5_hex = hex::encode(g5_device.as_slice());
