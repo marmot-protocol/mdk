@@ -233,7 +233,7 @@ int main(int argc, char **argv) {
           "experimental constructor symbol and output preflight");
     MarmotOnboardingSnapshot *onboarding = (MarmotOnboardingSnapshot *)0x1;
     check(marmot_begin_onboarding_with_options(
-              NULL, NULL, NULL, 0, NULL, 0, NULL, 0, 4, &onboarding) ==
+              NULL, NULL, NULL, 0, NULL, 0, NULL, 0, 8, &onboarding) ==
                   MARMOT_STATUS_INVALID_ARGUMENT &&
               onboarding == NULL,
           "begin onboarding with options rejects unknown flags and clears output");
