@@ -2,8 +2,6 @@
 
 use super::*;
 use cgka_traits::group::Group;
-use cgka_traits::storage::{MaintenanceStorage, OutboundFanoutStorage, StorageProvider};
-use openmls::prelude::MlsGroup;
 use rusqlite::{Connection, types::Value};
 use storage_sqlite::{SqlCipherHardening, open_hardened_sqlcipher};
 
@@ -58,15 +56,6 @@ fn stored_rows(
     (record, messages, mls)
 }
 
-fn load_mls(storage: &SqliteAccountStorage, group: &GroupId) -> MlsGroup {
-    MlsGroup::load(
-        storage.mls_storage(),
-        &openmls::group::GroupId::from_slice(group.as_slice()),
-    )
-    .unwrap()
-    .unwrap()
-}
-
 fn assert_recovered(
     engine: &Engine<SqliteAccountStorage>,
     storage: &SqliteAccountStorage,
@@ -108,14 +97,10 @@ fn kill_during_orphan_pending_recovery_preserves_retryable_state() {
         let (mut bob, _) = build_memory_client(BOB);
         let (mut carol, _) = build_memory_client(CAROL);
         let (id, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "orphan recovery crash".into(),
-                description: String::new(),
-                members: vec![bob.fresh_key_package().unwrap()],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
+            .create_group(crash_group(
+                "orphan recovery crash",
+                vec![bob.fresh_key_package().unwrap()],
+            ))
             .unwrap();
         group = id;
         let SendResult::GroupCreated { pending, .. } = created else {

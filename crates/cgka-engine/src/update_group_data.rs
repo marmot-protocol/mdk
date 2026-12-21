@@ -2,7 +2,9 @@
 //! `marmot.group.profile.v1`.
 
 use crate::engine::Engine;
+use crate::epoch_manager::PreparedPendingPublish;
 use crate::provider::EngineOpenMlsProvider;
+use crate::publish::EvolutionCommit;
 use cgka_traits::app_components::{
     APP_OWNED_APP_COMPONENT_ID_START, AccountEntryV1, AppComponentData, AppComponentId,
     DEVICE_ROSTER_COMPONENT_ID, DeviceEntryV1, DeviceRosterOperationV1, DeviceRosterUpdateV1,
@@ -13,15 +15,15 @@ use cgka_traits::app_components::{
 use cgka_traits::engine::SendResult;
 use cgka_traits::engine_state::EpochState;
 use cgka_traits::error::EngineError;
-use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::storage::StorageProvider;
-use cgka_traits::transport::{EncryptedPayload, TransportEnvelope, TransportMessage};
-use cgka_traits::types::{EpochId, GroupId};
+use cgka_traits::transport::TransportMessage;
+use cgka_traits::types::{EpochId, GroupId, MessageId};
 use openmls::group::MlsGroup;
 use openmls::messages::proposals::{AppDataUpdateProposal, Proposal};
 use openmls::prelude::{KeyPackage as MlsKeyPackage, LeafNodeIndex, MlsMessageOut};
+use openmls_traits::OpenMlsProvider as _;
 use std::collections::BTreeSet;
-use tls_codec::{Serialize as _, Size as _, VLByteSlice};
+use tls_codec::{Size as _, VLByteSlice};
 
 // Local authoring limits for opaque application state carried by later Welcomes.
 const APP_STATE_MAX_ENTRIES: usize = 32;
@@ -56,31 +58,24 @@ impl<S: StorageProvider> Engine<S> {
         )
     }
 
-    pub(crate) fn wrap_evolution_commit(
-        &self,
-        commit_bytes: &[u8],
-        pre_commit_ctx: &GroupContextSnapshot,
+    pub(crate) fn finish_component_commit(
+        &mut self,
         group_id: &GroupId,
-    ) -> Result<TransportMessage, EngineError> {
-        let wrapped = self
-            .peeler
-            .wrap_group_message(
-                &EncryptedPayload {
-                    ciphertext: commit_bytes.to_vec(),
-                    aad: vec![],
-                },
-                pre_commit_ctx,
-            )
-            .map_err(EngineError::Peeler)?;
-        Ok(TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: pre_commit_ctx
-                    .transport_group_id()
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| group_id.as_slice().to_vec()),
-            },
-            ..wrapped
-        })
+        prepared: PreparedPendingPublish,
+        wrapped: TransportMessage,
+        content_id: MessageId,
+        guard: crate::pending_commit_guard::PendingCommitCleanupGuard<S>,
+    ) -> SendResult {
+        self.sent_message_ids.insert(wrapped.id.clone());
+        self.sent_message_ids.insert(content_id);
+        let pending_ref = self.install_membership_publish(group_id, prepared, &wrapped);
+        guard.disarm();
+
+        SendResult::GroupEvolution {
+            msg: wrapped,
+            welcomes: vec![],
+            pending: pending_ref,
+        }
     }
 
     pub(crate) fn do_send_update_group_data(
@@ -266,6 +261,21 @@ impl<S: StorageProvider> Engine<S> {
         if operations.is_empty() {
             return Ok(SendResult::NoChange { group_id });
         }
+        self.send_roster_operations(
+            group_id,
+            operations,
+            AppDataCommitPurpose::Isolated {
+                context: "carried_rejections",
+            },
+        )
+    }
+
+    fn send_roster_operations(
+        &mut self,
+        group_id: GroupId,
+        operations: Vec<DeviceRosterOperationV1>,
+        purpose: AppDataCommitPurpose,
+    ) -> Result<SendResult, EngineError> {
         let update = DeviceRosterUpdateV1::new(operations)
             .and_then(|update| encode_device_roster_update_v1(&update))
             .map_err(EngineError::Serialize)?;
@@ -276,9 +286,7 @@ impl<S: StorageProvider> Engine<S> {
                 data: update,
             }],
             Vec::new(),
-            AppDataCommitPurpose::Isolated {
-                context: "carried_rejections",
-            },
+            purpose,
             false,
         )
     }
@@ -314,19 +322,10 @@ impl<S: StorageProvider> Engine<S> {
         }
         let mut moved = expected;
         moved.status = cgka_traits::app_components::DeviceStatusV1::Moved;
-        let update =
-            DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(slot, moved)])
-                .and_then(|update| encode_device_roster_update_v1(&update))
-                .map_err(EngineError::Serialize)?;
-        self.do_send_app_data_updates_with_purpose(
+        self.send_roster_operations(
             group_id,
-            vec![AppComponentData {
-                component_id: DEVICE_ROSTER_COMPONENT_ID,
-                data: update,
-            }],
-            Vec::new(),
+            vec![DeviceRosterOperationV1::SetDevice(slot, moved)],
             AppDataCommitPurpose::MoveStatus(slot),
-            false,
         )
     }
 
@@ -350,16 +349,10 @@ impl<S: StorageProvider> Engine<S> {
         if current.as_ref() != Some(&expected) {
             return Err(EngineError::DeviceEntryChanged { group_id });
         }
-        let update =
-            DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(slot, entry)])
-                .and_then(|update| encode_device_roster_update_v1(&update))
-                .map_err(EngineError::Serialize)?;
-        self.do_send_update_app_components(
+        self.send_roster_operations(
             group_id,
-            vec![AppComponentData {
-                component_id: DEVICE_ROSTER_COMPONENT_ID,
-                data: update,
-            }],
+            vec![DeviceRosterOperationV1::SetDevice(slot, entry)],
+            AppDataCommitPurpose::Ordinary,
         )
     }
 
@@ -379,15 +372,10 @@ impl<S: StorageProvider> Engine<S> {
         if current.as_ref() != Some(&expected) {
             return Err(EngineError::AccountEntryChanged { group_id });
         }
-        let update = DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetAccount(entry)])
-            .and_then(|update| encode_device_roster_update_v1(&update))
-            .map_err(EngineError::Serialize)?;
-        self.do_send_update_app_components(
+        self.send_roster_operations(
             group_id,
-            vec![AppComponentData {
-                component_id: DEVICE_ROSTER_COMPONENT_ID,
-                data: update,
-            }],
+            vec![DeviceRosterOperationV1::SetAccount(entry)],
+            AppDataCommitPurpose::Ordinary,
         )
     }
 
@@ -425,47 +413,34 @@ impl<S: StorageProvider> Engine<S> {
             ));
         }
 
-        if let Some(state) = self.epoch_manager.state(&group_id)
-            && !matches!(state, EpochState::Stable { .. })
-        {
-            return Err(EngineError::InvalidTransition(
-                cgka_traits::engine_state::InvalidTransition {
-                    from: state.name(),
-                    to: "UpdateAppComponents",
-                    reason: "update_app_components requires Stable",
-                },
-            ));
-        }
+        self.require_stable_epoch(
+            &group_id,
+            "UpdateAppComponents",
+            "update_app_components requires Stable",
+        )?;
 
         let mut seen = BTreeSet::new();
-        for component_id in &removals {
-            if !seen.insert(*component_id) {
+        let mut check_id = |component_id: AppComponentId| {
+            if !seen.insert(component_id) {
                 return Err(EngineError::Other(
                     "UpdateAppComponents contains duplicate component ids".into(),
                 ));
             }
-            if !allow_lifecycle_enable && *component_id == GROUP_LIFECYCLE_COMPONENT_ID {
+            if !allow_lifecycle_enable && component_id == GROUP_LIFECYCLE_COMPONENT_ID {
                 return Err(EngineError::Other(
                     "group lifecycle component cannot be updated through UpdateAppComponents; \
                      use EnableDisbanding or Disband"
                         .into(),
                 ));
             }
+            Ok(())
+        };
+        for component_id in &removals {
+            check_id(*component_id)?;
             crate::app_components::refuse_local_group_context_entry(*component_id)?;
         }
         for update in &updates {
-            if !seen.insert(update.component_id) {
-                return Err(EngineError::Other(
-                    "UpdateAppComponents contains duplicate component ids".into(),
-                ));
-            }
-            if !allow_lifecycle_enable && update.component_id == GROUP_LIFECYCLE_COMPONENT_ID {
-                return Err(EngineError::Other(
-                    "group lifecycle component cannot be updated through UpdateAppComponents; \
-                     use EnableDisbanding or Disband"
-                        .into(),
-                ));
-            }
+            check_id(update.component_id)?;
             // MIP-03 §150, ordered ahead of the component validator: that
             // validator refuses the same payload as a malformed encoding, which
             // would hide the policy refusal behind a wire fault.
@@ -564,34 +539,22 @@ impl<S: StorageProvider> Engine<S> {
         let prepared_pending = self.prepare_membership_publish(&group_id, pre_commit_epoch)?;
         let (wrapped, content_id) = self.storage.with_transaction(|storage| {
             let tx_provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
-            let commit_out = match purpose {
-                AppDataCommitPurpose::Ordinary => self.stage_commit_with_app_data_updates(
-                    &mut mls_group,
-                    &tx_provider,
-                    Vec::new(),
-                    Vec::new(),
-                    proposals,
-                    "app_data_update",
-                )?,
-                AppDataCommitPurpose::Isolated { context } => self.stage_app_data_commit(
-                    &mut mls_group,
-                    &tx_provider,
-                    Vec::new(),
-                    Vec::new(),
-                    proposals,
-                    false,
+            let (consume_pending, parameters, context) = match purpose {
+                AppDataCommitPurpose::Ordinary => (
+                    self.first_own_roster_tag(&mls_group, &proposals).is_none(),
                     None,
-                    context,
-                    true,
-                )?,
+                    "app_data_update",
+                ),
+                AppDataCommitPurpose::Isolated { context } => (false, None, context),
                 AppDataCommitPurpose::MoveStatus(slot) => {
                     // Only this status operation tags from the authenticated old
                     // roster. Ordinary old queued work may have replaced its tag
                     // after the global name changed; it must not strand cleanup.
+                    let changed = || EngineError::DeviceEntryChanged {
+                        group_id: group_id.clone(),
+                    };
                     let roster = crate::app_components::device_roster_of_group(&mls_group)
-                        .ok_or_else(|| EngineError::DeviceEntryChanged {
-                            group_id: group_id.clone(),
-                        })?;
+                        .ok_or_else(changed)?;
                     let group_ciphersuite = mls_group.ciphersuite();
                     let own_key = self
                         .signer_key_pair_for_ciphersuite(group_ciphersuite)?
@@ -602,14 +565,8 @@ impl<S: StorageProvider> Engine<S> {
                         group_ciphersuite,
                         own_key,
                     )
-                    .ok_or_else(|| EngineError::DeviceEntryChanged {
-                        group_id: group_id.clone(),
-                    })?;
-                    let leaf = mls_group.own_leaf_node().ok_or_else(|| {
-                        EngineError::DeviceEntryChanged {
-                            group_id: group_id.clone(),
-                        }
-                    })?;
+                    .ok_or_else(changed)?;
+                    let leaf = mls_group.own_leaf_node().ok_or_else(changed)?;
                     let parameters = if own.reads_as_own(leaf) {
                         openmls::prelude::LeafNodeParameters::default()
                     } else {
@@ -624,44 +581,32 @@ impl<S: StorageProvider> Engine<S> {
                             Some(tag),
                             None,
                         )?
-                        .ok_or_else(|| {
-                            EngineError::DeviceEntryChanged {
-                                group_id: group_id.clone(),
-                            }
-                        })?;
+                        .ok_or_else(changed)?;
                         openmls::prelude::LeafNodeParameters::builder()
                             .with_extensions(extensions)
                             .build()
                     };
-                    self.stage_app_data_commit(
-                        &mut mls_group,
-                        &tx_provider,
-                        Vec::new(),
-                        Vec::new(),
-                        proposals,
-                        false,
-                        Some(parameters),
-                        "move_status",
-                        true,
-                    )?
+                    (false, Some(parameters), "move_status")
                 }
-            }
-            .0;
-            let staged_commit = mls_group.pending_commit().ok_or_else(|| {
-                EngineError::Backend("app data update produced no pending commit".into())
-            })?;
-            crate::commit_class::authorize_own_staged_commit(
+            };
+            let (commit_out, _) = self.stage_app_data_commit(
+                &mut mls_group,
+                &tx_provider,
+                Vec::new(),
+                Vec::new(),
+                proposals,
+                consume_pending,
+                parameters,
+                context,
+                true,
+            )?;
+            let (wrapped, commit_bytes) = self.wrap_evolution_commit(
                 &mls_group,
                 &group_id,
-                self.identity.self_id(),
-                staged_commit,
+                &commit_out,
+                &pre_commit_ctx,
+                EvolutionCommit::AppData,
             )?;
-            self.validate_own_commit_profile(&mls_group, staged_commit)?;
-            let commit_bytes = commit_out
-                .tls_serialize_detached()
-                .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
-
-            let wrapped = self.wrap_evolution_commit(&commit_bytes, &pre_commit_ctx, &group_id)?;
             // Derive the app projection before writing any outbound rows. The
             // synchronous staging unit commits both before installing pending state.
             let mut group = self.live_group_record_in(storage, &group_id)?;
@@ -683,16 +628,13 @@ impl<S: StorageProvider> Engine<S> {
             storage.put_group_keeping_roster(&group)?;
             Ok::<_, EngineError>((wrapped, content_id))
         })?;
-        self.sent_message_ids.insert(wrapped.id.clone());
-        self.sent_message_ids.insert(content_id);
-        let pending_ref = self.install_membership_publish(&group_id, prepared_pending, &wrapped);
-        pending_commit_guard.disarm();
-
-        Ok(SendResult::GroupEvolution {
-            msg: wrapped,
-            welcomes: vec![],
-            pending: pending_ref,
-        })
+        Ok(self.finish_component_commit(
+            &group_id,
+            prepared_pending,
+            wrapped,
+            content_id,
+            pending_commit_guard,
+        ))
     }
 
     /// Stage (don't merge) a commit that carries `AppDataUpdate` proposals,
@@ -842,11 +784,7 @@ impl<S: StorageProvider> Engine<S> {
             .propose_adds(adds)
             .add_proposals(proposals)
             .leaf_node_parameters(leaf_node_parameters)
-            .load_psks(
-                <EngineOpenMlsProvider<'_, P> as openmls_traits::OpenMlsProvider>::storage(
-                    provider,
-                ),
-            )
+            .load_psks(provider.storage())
             .map_err(|e| EngineError::Backend(format!("{context} load_psks: {e:?}")))?
             .use_ratchet_tree_extension(include_ratchet_tree);
         let mut app_data = builder.app_data_dictionary_updater();
@@ -858,13 +796,7 @@ impl<S: StorageProvider> Engine<S> {
         builder.with_app_data_dictionary_updates(app_data.changes());
         let commit_bundle = self.storage.with_transaction(|_| {
             builder
-                .build(
-                    <EngineOpenMlsProvider<'_, P> as openmls_traits::OpenMlsProvider>::crypto(
-                        provider,
-                    ),
-                    &signer,
-                    |_| true,
-                )
+                .build(provider.crypto(), &signer, |_| true)
                 .map_err(|e| EngineError::Backend(format!("{context} build: {e:?}")))?
                 .stage_commit(provider)
                 .map_err(|e| EngineError::Backend(format!("{context} stage: {e:?}")))
