@@ -194,7 +194,7 @@ async fn nip46_binding_lifecycle() {
     assert!(matches!(
         other
             .clone()
-            .nip46_login(session.clone(), vec![], vec![], vec![])
+            .nip46_login(session.clone(), vec![], vec![], vec![], false)
             .await,
         Err(MarmotKitError::ExternalSignerMismatch)
     ));
@@ -334,7 +334,7 @@ async fn login_existing_identity_returns_duplicate_identity_error() {
     let kit = open_kit(&tmp);
 
     assert!(matches!(
-        kit.login(nsec.to_string(), Vec::new(), Vec::new(), Vec::new())
+        kit.login(nsec.to_string(), Vec::new(), Vec::new(), Vec::new(), false)
             .await
             .expect_err("duplicate login should fail"),
         MarmotKitError::DuplicateIdentity { account } if account == existing.account_id_hex
@@ -1466,7 +1466,12 @@ async fn send_custom_event_to_members_with_client_token_enforces_audience_and_id
     kit.start().await.expect("start marmot kit");
 
     let account = kit
-        .create_identity(vec![relay_url.clone()], vec![relay_url.clone()], Vec::new())
+        .create_identity(
+            vec![relay_url.clone()],
+            vec![relay_url.clone()],
+            Vec::new(),
+            false,
+        )
         .await
         .expect("create identity");
     let group_id_hex = kit

@@ -1596,6 +1596,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
 - Crate root `src/`: `config.rs` (`MarmotAppConfig`, collector endpoints, attachment acquisition policy),
   `deployment.rs` (`MarmotDeployment`: the deployment services, with `neutral()` and the White Noise preset; the one
   place White Noise's values are defined), `error.rs`,
+  `selected_relays.rs` (the per-account choice to stay off public indexers, saved by `marmot-account`, and the preview
+  of setup's destinations; `spawn_public_indexer_copy` checks the choice for every copy, `apply_selected_relays_only`
+  for one-shot setup, and `onboarding_indexers` for onboarding: new indexer use for an account's own records goes through them),
   `close_registry.rs` (terminal-close closures for runtime-owned handles outside the storage caches),
   `ids.rs` (group-id and admin-key helpers; it wraps the npub/nprofile/account-ref helpers in `nostr-directory`'s `ids.rs`), `drafts.rs` (encrypted per-account composer drafts),
   `chat_presentation.rs` + `chat_presentation/` (shared selected-chat presentation policy and maintenance),

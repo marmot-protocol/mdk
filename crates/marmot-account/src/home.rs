@@ -1132,6 +1132,28 @@ impl AccountHome {
         write_optional_bytes(path, bytes)
     }
 
+    /// Whether the app keeps this account's setup and public records off public
+    /// indexers. It outlives setup and sign-out, and is removed with the account.
+    pub fn selected_relays_only(&self, account_ref: &str) -> AccountHomeResult<bool> {
+        let account = self.account(account_ref)?;
+        Ok(read_optional_bytes(self.selected_relays_only_path(&account.label))?.is_some())
+    }
+
+    /// Save the choice durably. The file's presence is the setting, so no
+    /// damaged content can read as unrestricted.
+    pub fn set_selected_relays_only(
+        &self,
+        account_ref: &str,
+        selected_relays_only: bool,
+    ) -> AccountHomeResult<()> {
+        let _guard = self.lock_mutations();
+        let account = self.account(account_ref)?;
+        write_optional_bytes(
+            self.selected_relays_only_path(&account.label),
+            selected_relays_only.then_some(b"{}".as_slice()),
+        )
+    }
+
     /// Retain the last cancelled checkpoint while removing its active gate.
     /// The caller must first durably sign out and retain any setup journal.
     /// A later cancellation replaces this evidence even if publication is uncertain.
@@ -2830,6 +2852,10 @@ impl AccountHome {
 
     fn relay_list_replication_path(&self, label: &str) -> PathBuf {
         self.account_dir(label).join("relay-list-replication.json")
+    }
+
+    fn selected_relays_only_path(&self, label: &str) -> PathBuf {
+        self.account_dir(label).join("selected-relays-only.json")
     }
 
     fn account_setup_state_path(&self, label: &str) -> PathBuf {

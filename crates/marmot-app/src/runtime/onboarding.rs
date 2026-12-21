@@ -664,6 +664,12 @@ pub struct OnboardingOptions {
     /// keeping `single_device_notice` in the snapshot for display.
     #[serde(default)]
     pub pass_device_notice_when_none_found: bool,
+    /// Keep this account off public indexers, now and after setup, and never
+    /// create a missing inbox list automatically. `false` leaves an existing
+    /// account's saved choice, which the checkpoint does not copy
+    /// (see [`crate::MarmotApp::set_account_selected_relays_only`]).
+    #[serde(skip)]
+    pub selected_relays_only: bool,
 }
 impl OnboardingOptions {
     /// The recommended relays for a relay-list step.
@@ -2261,6 +2267,10 @@ impl AccountSetup<'_> {
             {
                 return Err(onboarding_error());
             }
+            self.app().restrict_account_to_selected_relays(
+                &account.label,
+                options.selected_relays_only,
+            )?;
             if account.signed_out && existing.snapshot.ready {
                 // A completed checkpoint can carry an optional unsigned cleanup.
                 // Fresh checks must not stop at its now-stale preview revision.
@@ -2329,6 +2339,8 @@ impl AccountSetup<'_> {
             .map(OnboardingCheckpoint::high_water)
             .unwrap_or(0);
         let attempt = high_water.checked_add(1).ok_or_else(onboarding_error)?;
+        self.app()
+            .restrict_account_to_selected_relays(&account.label, options.selected_relays_only)?;
         let mut checkpoint =
             OnboardingCheckpoint::new_attempt(account, options, attempt, high_water);
         checkpoint.snapshot.recovery_epoch = cancelled
@@ -3783,16 +3795,28 @@ impl AccountSetup<'_> {
             .authoritative_completed_keys(c, sources, completed)
             .is_empty()
     }
+    /// Public indexers this onboarding may ask: none once the host selected
+    /// the discovery relays or restricted the account to its own.
+    fn onboarding_indexers(&self, c: &OnboardingCheckpoint) -> Vec<TransportEndpoint> {
+        if c.explicit_discovery
+            || !self
+                .app()
+                .account_allows_public_indexers(&c.snapshot.account_id_hex)
+        {
+            return Vec::new();
+        }
+        self.app().discovery_indexer_relays()
+    }
     async fn onboarding_sources(
         &self,
         c: &OnboardingCheckpoint,
         step: OnboardingStep,
     ) -> Vec<String> {
         // KeyPackages live on the account's own relays, not on indexers.
-        let indexers = if step == OnboardingStep::SingleDevice || c.explicit_discovery {
+        let indexers = if step == OnboardingStep::SingleDevice {
             Vec::new()
         } else {
-            self.app().discovery_indexer_relays()
+            self.onboarding_indexers(c)
         };
         self.onboarding_sources_with(c, step, &indexers).await
     }
@@ -3865,7 +3889,11 @@ impl AccountSetup<'_> {
     ) -> Result<StepCheckOutcome, AppError> {
         let auto_inbox_enabled = step == OnboardingStep::InboxRelays
             && c.options.create_missing_inbox_list
-            && !c.auto_inbox_declined;
+            && !c.auto_inbox_declined
+            // Too few places are asked to create a list without approval.
+            && self
+                .app()
+                .account_allows_public_indexers(&c.snapshot.account_id_hex);
         let recommended_inbox = auto_inbox_enabled
             .then(|| self.recommended_inbox_relay(c))
             .flatten();

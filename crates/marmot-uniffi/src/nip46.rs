@@ -271,12 +271,17 @@ impl Marmot {
     /// Await successful connect first. Other states are rejected without connecting,
     /// discovering relays, or creating an account. Admitted adoption is runtime-owned;
     /// dropping this wait does not cancel it.
+    ///
+    /// `selected_relays_only` (default `false`) works as in
+    /// [`login_external_signer`](Marmot::login_external_signer).
+    #[uniffi::method(default(selected_relays_only = false))]
     pub async fn nip46_login(
         &self,
         session: Arc<Nip46SessionFfi>,
         default_relays: Vec<String>,
         bootstrap_relays: Vec<String>,
         inbox_relays: Vec<String>,
+        selected_relays_only: bool,
     ) -> Result<AccountSummaryFfi, MarmotKitError> {
         session.check_owner(self)?;
         let account = self
@@ -286,6 +291,7 @@ impl Marmot {
                 endpoints(&default_relays),
                 endpoints(&bootstrap_relays),
                 endpoints(&inbox_relays),
+                selected_relays_only,
             )
             .await?;
         Ok(AccountSummaryFfi::from_setup(account))
@@ -368,6 +374,7 @@ mod tests {
             inbox_relays: Vec::new(),
             create_missing_inbox_list: false,
             pass_device_notice_when_none_found: false,
+            selected_relays_only: false,
         }
     }
 

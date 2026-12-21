@@ -78,6 +78,7 @@ fn row_owned_draft_version_compares_and_deep_frees() {
                 1,
                 ptr::null(),
                 0,
+                0,
                 &mut account
             ),
             MarmotStatus::Ok

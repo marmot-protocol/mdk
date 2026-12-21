@@ -101,7 +101,7 @@ const EXPORTS: &[(&str, &str)] = &[
     ("presentation", "crate::handles::MarmotChatListDraftVersion"),
     (
         "onboarding",
-        "crate::commands::{MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST,MARMOT_ONBOARDING_PASS_DEVICE_NOTICE_WHEN_NONE_FOUND}",
+        "crate::commands::{MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST,MARMOT_ONBOARDING_PASS_DEVICE_NOTICE_WHEN_NONE_FOUND,MARMOT_ONBOARDING_SELECTED_RELAYS_ONLY}",
     ),
     (
         "draft",

@@ -125,6 +125,30 @@ impl From<MissingRelayListKind> for MissingRelayListKindFfi {
     }
 }
 
+/// One relay account setup may contact, with every reason it may do so.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AccountSetupDestinationFfi {
+    pub endpoint: String,
+    /// The account's published relay lists will name this relay.
+    pub declared: bool,
+    /// The host chose this relay for lookup or for the first publication.
+    pub selected: bool,
+    /// The deployment lists this relay as a public indexer. Without
+    /// `declared` or `selected`, setup contacts it only for that reason.
+    pub public_indexer: bool,
+}
+
+impl From<marmot_app::AccountSetupDestination> for AccountSetupDestinationFfi {
+    fn from(value: marmot_app::AccountSetupDestination) -> Self {
+        Self {
+            endpoint: value.endpoint,
+            declared: value.declared,
+            selected: value.selected,
+            public_indexer: value.public_indexer,
+        }
+    }
+}
+
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct AccountRelayListsFfi {
     pub complete: bool,

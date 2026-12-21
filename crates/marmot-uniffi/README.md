@@ -690,7 +690,9 @@ Imported identities can use the durable preflight API instead of `login`:
 1. Call `begin_onboarding(nsec, options)` or
    `begin_external_signer_onboarding(public_key, signer, options)`. Supply the
    same `default_relays` (and optional `inbox_relays`) as new-account creation
-   and a separate set of trusted `discovery_relays`. Two opt-in flags on
+   and a separate set of trusted `discovery_relays`. Set `selected_relays_only`
+   to [keep setup off public indexers](#keeping-an-account-off-public-indexers).
+   Two more opt-in flags on
    `OnboardingOptionsFfi` default to `false`: `create_missing_inbox_list` lets
    MDK automatically publish the recommended kind-10050 inbox list after
    complete discovery (including the recommended inbox relay) confirms no
@@ -1022,6 +1024,54 @@ confirmation, before initial KeyPackage publication, and an outage is reported
 only as an aggregate warning. Shutdown or account removal cancels pending copies.
 Existing identities are not automatically republished to the indexers and need a
 client-initiated backfill of their current lists and profile.
+
+### Keeping an account off public indexers
+
+By default, setup asks the deployment's public indexers for an existing
+identity's relay lists and profile, and copies new ones to them. To let a user
+avoid that before the first request leaves the device:
+
+1. Call `account_setup_destinations(declared_relays, selected_relays,
+   selected_relays_only)`. It contacts nothing and returns each relay setup may
+   contact, marked `declared` (its relay lists will name it), `selected` (you
+   chose it for lookup or first publication) and `public_indexer`. One relay can
+   have several roles. A relay that is only `public_indexer` disappears when you
+   pass `true`; one the user also declared or selected stays, because it is still
+   contacted.
+2. Pass the user's choice as `selected_relays_only` to `create_identity`,
+   `create_identity_with_profile`, `create_identity_with_initial_profile`,
+   `login`, `login_recovering_incomplete_setup`, `login_external_signer` or
+   `nip46_login`, or in `OnboardingOptionsFfi`.
+
+MDK saves the choice with the account before setup contacts a relay. It holds
+through retries, restarts, resumed setup, later relay-list and profile edits, and
+relay repair. A later call that leaves the argument at `false` does not lift it:
+only `set_account_selected_relays_only(account_ref, false)` does, and
+`account_selected_relays_only` reads it. Removing the account, or a failed setup
+that rolls a new account back, removes the choice too, so pass it again on the
+next attempt.
+
+A restricted lookup asks fewer places, so it never replaces a list it did not
+find. `login` and the signer logins fail with `MissingRelayLists` when the named
+relays answered without the lists, or with a lookup error when they did not
+answer. Interactive onboarding shows its normal repair proposal and waits for
+approval, even with `create_missing_inbox_list`. Offer the user another discovery
+relay, or `set_account_selected_relays_only(account_ref, false)` and a retry,
+before they approve a new list.
+
+What the choice does not do:
+
+- Every relay contacted still sees the device's IP address (unless a proxy hides
+  it), the time, the public key being looked up or published, and the published
+  events. Anyone can copy a public event to an indexer.
+- Setup still contacts the relays named by an imported account's own published
+  relay lists. The preview cannot list them, because nobody knows them before the
+  first lookup.
+- It covers this account's own lists and profile on this device. Finding other
+  people's KeyPackages and opening public event previews can still ask the
+  indexers, and a linked device keeps its own choice.
+- It withdraws nothing already published, and a copy already being sent when you
+  set it may finish.
 
 `accountIdHex` / `normalizeMemberRef` accept `nprofile` and
 `nostr:nprofile` mentions and QR scans in addition to hex, `npub`,

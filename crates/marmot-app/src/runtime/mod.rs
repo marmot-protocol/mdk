@@ -1732,6 +1732,11 @@ pub struct AccountSetupRequest {
     pub discovery_relays: Vec<TransportEndpoint>,
     pub publish_missing_relay_lists: bool,
     pub publish_initial_key_package: bool,
+    /// Keep this account off public indexers, now and after setup: ignore
+    /// `discovery_relays`, and never publish relay lists because the other
+    /// relays have none. `false` leaves an existing account's saved choice
+    /// (see [`MarmotApp::set_account_selected_relays_only`]).
+    pub selected_relays_only: bool,
 }
 
 impl std::fmt::Debug for AccountSetupRequest {
@@ -1757,6 +1762,7 @@ impl std::fmt::Debug for AccountSetupRequest {
                 "publish_initial_key_package",
                 &self.publish_initial_key_package,
             )
+            .field("selected_relays_only", &self.selected_relays_only)
             .finish()
     }
 }
@@ -1776,6 +1782,7 @@ impl AccountSetupRequest {
             discovery_relays: self.discovery_relays.clone(),
             publish_missing_relay_lists: self.publish_missing_relay_lists,
             publish_initial_key_package: self.publish_initial_key_package,
+            selected_relays_only: self.selected_relays_only,
         }
     }
 }
@@ -1900,6 +1907,8 @@ impl GeneratedAccountSetupContext {
                 .collect(),
             publish_missing_relay_lists: self.publish_missing_relay_lists,
             publish_initial_key_package: self.publish_initial_key_package,
+            // The account's saved choice governs a resumed setup.
+            selected_relays_only: false,
         }
     }
 
@@ -9869,7 +9878,7 @@ impl AccountManager {
 
     async fn create_or_import_account_as(
         &self,
-        request: AccountSetupRequest,
+        mut request: AccountSetupRequest,
         generated: GeneratedIdentity<'_>,
     ) -> Result<AccountSetupResult, AppError> {
         let observed = self.shared.observer.product().observed(
@@ -9923,6 +9932,12 @@ impl AccountManager {
                 } else {
                     self.create_nostr_account_from_setup(&request, generated)?
                 };
+                if let Err(err) = self
+                    .app
+                    .apply_selected_relays_only(&account.label, &mut request)
+                {
+                    return self.rollback_import_after_setup_failure(&account, err);
+                }
                 let reactivating_existing = account.signed_out;
                 let recent_relay_lists =
                     if imports_private_key || reactivating_existing || !account.local_signing {
@@ -10415,6 +10430,9 @@ impl AccountManager {
         request: &AccountSetupRequest,
         login: &crate::nip46::Login,
     ) -> Result<AccountRelayListStatus, AppError> {
+        let mut request = request.relay_options_only();
+        self.app
+            .apply_selected_relays_only(&account.label, &mut request)?;
         // Discovery precedes default publication so existing relay lists are not clobbered.
         login.phase("discovering_relays");
         let recent = bounded_advisory_step(
@@ -10423,12 +10441,12 @@ impl AccountManager {
             "login_directory_preflight",
             self.preflight_existing_account_directory(
                 &account.account_id_hex,
-                directory_discovery_relays_for_setup(request),
+                directory_discovery_relays_for_setup(&request),
             ),
         )
         .await
         .flatten();
-        self.setup_relay_lists_for_account(account, request, true, false, recent, login)
+        self.setup_relay_lists_for_account(account, &request, true, false, recent, login)
             .await
     }
 
@@ -10783,7 +10801,9 @@ impl AccountManager {
             {
                 return Err(AppError::MissingDefaultRelays);
             }
-            if imports_private_key
+            // A restricted account looks for its lists first: publishing the
+            // defaults unseen would replace lists it was never shown.
+            if (imports_private_key || request.selected_relays_only)
                 && (!request.default_relays.is_empty() || !request.bootstrap_relays.is_empty())
             {
                 let bootstrap = AccountRelayListBootstrap::new(

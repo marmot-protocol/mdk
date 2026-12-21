@@ -256,10 +256,10 @@ fn host_scenario(relay_url: String) -> HostOutcome {
     let bob = open(bob_root.path(), &relay_url);
 
     let relays = || vec![relay_url.clone()];
-    let alice_id = block_on(alice.__ffi_create_identity(relays(), relays(), Vec::new()))
+    let alice_id = block_on(alice.__ffi_create_identity(relays(), relays(), Vec::new(), false))
         .expect("create alice")
         .account_id_hex;
-    let bob_id = block_on(bob.__ffi_create_identity(relays(), relays(), Vec::new()))
+    let bob_id = block_on(bob.__ffi_create_identity(relays(), relays(), Vec::new(), false))
         .expect("create bob")
         .account_id_hex;
     let bob_events = bob.subscribe_events();
@@ -289,7 +289,7 @@ fn host_scenario(relay_url: String) -> HostOutcome {
     // and Bob ingests it, each from its own host thread.
     let carol_root = tempfile::tempdir().unwrap();
     let carol = open(carol_root.path(), &relay_url);
-    let carol_id = block_on(carol.__ffi_create_identity(relays(), relays(), Vec::new()))
+    let carol_id = block_on(carol.__ffi_create_identity(relays(), relays(), Vec::new(), false))
         .expect("create carol")
         .account_id_hex;
     block_on(carol.__ffi_start()).expect("start carol");

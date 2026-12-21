@@ -316,6 +316,7 @@ mod tests {
             inbox_relays: Vec::new(),
             create_missing_inbox_list: false,
             pass_device_notice_when_none_found: false,
+            selected_relays_only: false,
         }
     }
 

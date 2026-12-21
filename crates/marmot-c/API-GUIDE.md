@@ -196,6 +196,28 @@ Acknowledge a failed disband request so the UI can stop surfacing it. Writes whe
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotacknowledge_disband_failure)
 
+### `marmot_account_setup_destinations`
+
+Every relay account setup may contact for these choices, without network I/O. Free with `marmot_account_setup_destination_list_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotaccount_setup_destinations)
+
+### `marmot_account_setup_destination_list_free`
+
+Free a value of this type returned by this library. NULL is a no-op.
+
+### `marmot_account_selected_relays_only`
+
+Whether the account's setup and public records stay off the deployment's public indexers.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotaccount_selected_relays_only)
+
+### `marmot_set_account_selected_relays_only`
+
+Restrict the account to its selected and declared relays (`1`), or let it use public indexers again (`0`).
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotset_account_selected_relays_only)
+
 ### `marmot_account_setup_readiness`
 
 How far the account's setup has progressed.
@@ -427,7 +449,7 @@ Build the NIP-92 `imeta` tag for an already-uploaded attachment, so a host can c
 
 ### `marmot_begin_onboarding_with_options`
 
-Import an identity and persist its onboarding gate without publishing, configured by bitmask `flags`: `0` keeps both opt-in behaviors off, `MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST` (`1`) automatically creates a kind-10050 inbox list from recommended defaults after complete discovery confirms none exists, and `MARMOT_ONBOARDING_PASS_DEVICE_NOTICE_WHEN_NONE_FOUND` (`2`) passes `SingleDevice` automatically when complete discovery finds `MARMOT_ONBOARDING_DEVICE_DISCOVERY_NONE_FOUND` while keeping `single_device_notice` populated. Unknown flag bits return `MARMOT_STATUS_INVALID_ARGUMENT` after clearing `*out`. Free the returned snapshot (including any nested `created_inbox_list`) with `marmot_onboarding_snapshot_free`.
+Import an identity and persist its onboarding gate without publishing, configured by bitmask `flags`: `0` keeps every opt-in behavior off, `MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST` (`1`) automatically creates a kind-10050 inbox list from recommended defaults after complete discovery confirms none exists, and `MARMOT_ONBOARDING_PASS_DEVICE_NOTICE_WHEN_NONE_FOUND` (`2`) passes `SingleDevice` automatically when complete discovery finds `MARMOT_ONBOARDING_DEVICE_DISCOVERY_NONE_FOUND` while keeping `single_device_notice` populated. `MARMOT_ONBOARDING_SELECTED_RELAYS_ONLY` (`4`) keeps the account off public indexers. Unknown flag bits return `MARMOT_STATUS_INVALID_ARGUMENT` after clearing `*out`. Free the returned snapshot (including any nested `created_inbox_list`) with `marmot_onboarding_snapshot_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotbegin_onboarding)
 

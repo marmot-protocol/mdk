@@ -566,6 +566,13 @@ pub struct OnboardingOptionsFfi {
     /// `NoneFound`, while keeping `single_device_notice` in the snapshot.
     #[uniffi(default = false)]
     pub pass_device_notice_when_none_found: bool,
+    /// Keep the account off the deployment's public indexers, now and until
+    /// `set_account_selected_relays_only` changes it. Onboarding then asks
+    /// only `discovery_relays` and relays the account declares, and never
+    /// creates an inbox list without approval. `false` does not lift a saved
+    /// restriction.
+    #[uniffi(default = false)]
+    pub selected_relays_only: bool,
 }
 impl From<marmot_app::OnboardingOptions> for OnboardingOptionsFfi {
     fn from(value: marmot_app::OnboardingOptions) -> Self {
@@ -575,6 +582,7 @@ impl From<marmot_app::OnboardingOptions> for OnboardingOptionsFfi {
             inbox_relays: value.inbox_relays,
             create_missing_inbox_list: value.create_missing_inbox_list,
             pass_device_notice_when_none_found: value.pass_device_notice_when_none_found,
+            selected_relays_only: value.selected_relays_only,
         }
     }
 }
@@ -586,6 +594,7 @@ impl From<OnboardingOptionsFfi> for marmot_app::OnboardingOptions {
             inbox_relays: value.inbox_relays,
             create_missing_inbox_list: value.create_missing_inbox_list,
             pass_device_notice_when_none_found: value.pass_device_notice_when_none_found,
+            selected_relays_only: value.selected_relays_only,
         }
     }
 }
@@ -1078,6 +1087,7 @@ mod tests {
             inbox_relays: vec!["wss://inbox.example".into()],
             create_missing_inbox_list: true,
             pass_device_notice_when_none_found: true,
+            selected_relays_only: true,
         };
         let ffi_opts = OnboardingOptionsFfi::from(native_opts.clone());
         assert!(ffi_opts.create_missing_inbox_list);

@@ -108,11 +108,7 @@ impl AccountSetup<'_> {
         c: &OnboardingCheckpoint,
         recommended: Option<&str>,
     ) -> (Vec<String>, Vec<String>) {
-        let indexers = if c.explicit_discovery {
-            Vec::new()
-        } else {
-            self.app().discovery_indexer_relays()
-        };
+        let indexers = self.onboarding_indexers(c);
         let mut non_indexers = self
             .onboarding_sources_with(c, OnboardingStep::InboxRelays, &[])
             .await;

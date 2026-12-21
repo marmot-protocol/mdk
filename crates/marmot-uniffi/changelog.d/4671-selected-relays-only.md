@@ -1,0 +1,4 @@
+### Added
+
+- Let a host keep an account off the deployment's public indexers from before its first setup request (#4671). `create_identity`, `create_identity_with_profile`, `create_identity_with_initial_profile`, `login`, `login_recovering_incomplete_setup`, `login_external_signer` and `nip46_login` take a trailing `selected_relays_only` (default `false`), and `OnboardingOptionsFfi` has the same field. The choice is saved with the account and covers retries, resumed setup, later relay-list and profile edits, and relay repair. `account_selected_relays_only` and `set_account_selected_relays_only` read and change it. A restricted sign-in never publishes relay lists it could not find without approval.
+- Added `account_setup_destinations`, which lists every relay setup may contact and why, without network I/O (#4671).

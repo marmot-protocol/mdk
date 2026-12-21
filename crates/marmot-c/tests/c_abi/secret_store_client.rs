@@ -630,6 +630,7 @@ mod experimental_host {
                             1,
                             relays.as_ptr(),
                             1,
+                            0,
                             &mut summary,
                         )
                     });

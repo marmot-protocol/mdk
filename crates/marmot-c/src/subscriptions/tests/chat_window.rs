@@ -65,7 +65,7 @@ pub(crate) fn loopback_client(
         .block_on(
             client
                 .marmot
-                .create_identity(vec![url.clone()], vec![url], Vec::new()),
+                .create_identity(vec![url.clone()], vec![url], Vec::new(), false),
         )
         .unwrap()
         .account_id_hex;

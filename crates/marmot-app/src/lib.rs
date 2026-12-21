@@ -154,6 +154,8 @@ mod relay_repair;
 mod root_closers;
 mod root_runtime_lease;
 mod runtime;
+mod selected_relays;
+pub use selected_relays::AccountSetupDestination;
 mod small_state;
 mod sqlcipher;
 mod startup_diagnostics;
@@ -4340,6 +4342,9 @@ impl MarmotApp {
 
     pub(crate) fn spawn_public_indexer_copy(&self, copy: PublicIndexerCopy) {
         let account_id_hex = hex::encode(copy.account_id.as_slice());
+        if !self.account_allows_public_indexers(&account_id_hex) {
+            return;
+        }
         self.spawn_account_publication_copy(account_id_hex, copy.run());
     }
 

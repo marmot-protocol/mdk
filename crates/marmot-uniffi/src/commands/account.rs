@@ -118,14 +118,25 @@ impl Marmot {
     ///
     /// `inbox_relays` (default empty) sets the kind-10050 inbox list
     /// separately; empty declares `default_relays` in both lists.
-    #[uniffi::method(default(inbox_relays = []))]
+    ///
+    /// `selected_relays_only` (default `false`) keeps the account off the
+    /// deployment's public indexers during setup and until
+    /// [`set_account_selected_relays_only`](Self::set_account_selected_relays_only)
+    /// changes it. `false` does not lift a saved restriction.
+    #[uniffi::method(default(inbox_relays = [], selected_relays_only = false))]
     pub async fn create_identity(
         &self,
         default_relays: Vec<String>,
         bootstrap_relays: Vec<String>,
         inbox_relays: Vec<String>,
+        selected_relays_only: bool,
     ) -> Result<AccountSummaryFfi, MarmotKitError> {
-        let request = self.account_setup_request(&default_relays, &bootstrap_relays, &inbox_relays);
+        let request = self.account_setup_request(
+            &default_relays,
+            &bootstrap_relays,
+            &inbox_relays,
+            selected_relays_only,
+        );
         let result = self.runtime.create_identity(request).await?;
         Ok(AccountSummaryFfi::from_setup(result.account))
     }
@@ -138,15 +149,27 @@ impl Marmot {
     ///
     /// `inbox_relays` (default empty) sets the kind-10050 inbox list
     /// separately; empty declares `default_relays` in both lists.
-    #[uniffi::method(default(inbox_relays = []))]
+    ///
+    /// `selected_relays_only` (default `false`) keeps the account off the
+    /// deployment's public indexers during setup and until
+    /// [`set_account_selected_relays_only`](Self::set_account_selected_relays_only)
+    /// changes it. `false` does not lift a saved restriction.
+    #[uniffi::method(default(inbox_relays = [], selected_relays_only = false))]
     pub async fn create_identity_with_profile(
         &self,
         default_relays: Vec<String>,
         bootstrap_relays: Vec<String>,
         inbox_relays: Vec<String>,
+        selected_relays_only: bool,
     ) -> Result<IdentityCreationResultFfi, MarmotKitError> {
-        self.create_local_ready_identity(default_relays, bootstrap_relays, inbox_relays, None)
-            .await
+        self.create_local_ready_identity(
+            default_relays,
+            bootstrap_relays,
+            inbox_relays,
+            selected_relays_only,
+            None,
+        )
+        .await
     }
 
     /// Create a generated identity whose first public kind-0 is `profile`,
@@ -157,21 +180,77 @@ impl Marmot {
     ///
     /// `inbox_relays` (default empty) sets the kind-10050 inbox list
     /// separately; empty declares `default_relays` in both lists.
-    #[uniffi::method(default(inbox_relays = []))]
+    ///
+    /// `selected_relays_only` (default `false`) keeps the account off the
+    /// deployment's public indexers during setup and until
+    /// [`set_account_selected_relays_only`](Self::set_account_selected_relays_only)
+    /// changes it. `false` does not lift a saved restriction.
+    #[uniffi::method(default(inbox_relays = [], selected_relays_only = false))]
     pub async fn create_identity_with_initial_profile(
         &self,
         profile: UserProfileMetadataFfi,
         default_relays: Vec<String>,
         bootstrap_relays: Vec<String>,
         inbox_relays: Vec<String>,
+        selected_relays_only: bool,
     ) -> Result<IdentityCreationResultFfi, MarmotKitError> {
         self.create_local_ready_identity(
             default_relays,
             bootstrap_relays,
             inbox_relays,
+            selected_relays_only,
             Some(UserProfileMetadata::from(profile)),
         )
         .await
+    }
+
+    /// Every relay account setup may contact for these choices, without any
+    /// network I/O, so a host can show them before the first request. Pass the
+    /// `default_relays` and `inbox_relays` setup will use as `declared_relays`,
+    /// and its bootstrap or onboarding discovery relays as `selected_relays`.
+    ///
+    /// Relays the safety policy refuses are left out. An imported account's own
+    /// published relay lists can add relays once setup has found them. For an
+    /// existing account, pass `account_selected_relays_only || your choice`.
+    pub fn account_setup_destinations(
+        &self,
+        declared_relays: Vec<String>,
+        selected_relays: Vec<String>,
+        selected_relays_only: bool,
+    ) -> Vec<conversions::AccountSetupDestinationFfi> {
+        self.app
+            .account_setup_destinations(
+                endpoints(&declared_relays),
+                endpoints(&selected_relays),
+                selected_relays_only,
+            )
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    /// Whether the account's setup and public records stay off the
+    /// deployment's public indexers. No network I/O.
+    pub fn account_selected_relays_only(
+        &self,
+        account_ref: String,
+    ) -> Result<bool, MarmotKitError> {
+        Ok(self.app.account_selected_relays_only(&account_ref)?)
+    }
+
+    /// Restrict the account to its selected and declared relays, or let it use
+    /// public indexers again. Saved with the account on this device; it covers
+    /// later setup retries, relay-list and profile edits, and relay repair. It
+    /// contacts nothing and withdraws nothing already published. A copy already
+    /// being sent may still finish.
+    pub fn set_account_selected_relays_only(
+        &self,
+        account_ref: String,
+        selected_relays_only: bool,
+    ) -> Result<(), MarmotKitError> {
+        Ok(self
+            .app
+            .set_account_selected_relays_only(&account_ref, selected_relays_only)?)
     }
 
     /// Read setup readiness without performing network I/O.
@@ -191,7 +270,14 @@ impl Marmot {
     ///
     /// It keeps running when the call is cancelled, so an interrupted setup
     /// still completes or rolls back.
-    #[uniffi::method(default(inbox_relays = []))]
+    ///
+    /// `selected_relays_only` (default `false`) keeps the account off the
+    /// deployment's public indexers during setup and until
+    /// [`set_account_selected_relays_only`](Self::set_account_selected_relays_only)
+    /// changes it. `false` does not lift a saved restriction.
+    /// Relay lists the named relays do not serve then fail the call with
+    /// `MissingRelayLists` instead of being published from the defaults.
+    #[uniffi::method(default(inbox_relays = [], selected_relays_only = false))]
     #[marmot_uniffi_macros::survives_cancellation]
     pub async fn login(
         &self,
@@ -199,6 +285,7 @@ impl Marmot {
         default_relays: Vec<String>,
         bootstrap_relays: Vec<String>,
         inbox_relays: Vec<String>,
+        selected_relays_only: bool,
     ) -> Result<AccountSummaryFfi, MarmotKitError> {
         let (public_identity, import_nsec) = if marmot_app::is_nostr_secret(&identity) {
             (None, Some(Zeroizing::new(identity)))
@@ -208,7 +295,12 @@ impl Marmot {
         let request = AccountSetupRequest {
             identity: public_identity,
             import_nsec,
-            ..self.account_setup_request(&default_relays, &bootstrap_relays, &inbox_relays)
+            ..self.account_setup_request(
+                &default_relays,
+                &bootstrap_relays,
+                &inbox_relays,
+                selected_relays_only,
+            )
         };
         let result = self.runtime.create_or_import_account(request).await?;
         Ok(AccountSummaryFfi::from_setup(result.account))
@@ -240,7 +332,14 @@ impl Marmot {
     ///
     /// It keeps running when the call is cancelled, so an interrupted setup
     /// still completes or rolls back.
-    #[uniffi::method(default(inbox_relays = []))]
+    ///
+    /// `selected_relays_only` (default `false`) keeps the account off the
+    /// deployment's public indexers during setup and until
+    /// [`set_account_selected_relays_only`](Self::set_account_selected_relays_only)
+    /// changes it. `false` does not lift a saved restriction.
+    /// Relay lists the named relays do not serve then fail the call with
+    /// `MissingRelayLists` instead of being published from the defaults.
+    #[uniffi::method(default(inbox_relays = [], selected_relays_only = false))]
     #[marmot_uniffi_macros::survives_cancellation]
     pub async fn login_recovering_incomplete_setup(
         &self,
@@ -249,6 +348,7 @@ impl Marmot {
         bootstrap_relays: Vec<String>,
         acknowledge_possible_key_package_orphan: bool,
         inbox_relays: Vec<String>,
+        selected_relays_only: bool,
     ) -> Result<AccountSummaryFfi, MarmotKitError> {
         if !marmot_app::is_nostr_secret(&nsec) {
             return Err(MarmotKitError::InvalidIdentity {
@@ -258,7 +358,12 @@ impl Marmot {
         let request = AccountSetupRequest {
             identity: None,
             import_nsec: Some(Zeroizing::new(nsec)),
-            ..self.account_setup_request(&default_relays, &bootstrap_relays, &inbox_relays)
+            ..self.account_setup_request(
+                &default_relays,
+                &bootstrap_relays,
+                &inbox_relays,
+                selected_relays_only,
+            )
         };
         let result = self
             .runtime
@@ -281,7 +386,14 @@ impl Marmot {
     /// It keeps running when the call is cancelled, so an interrupted setup
     /// still completes or rolls back. It can then still ask the signer to sign;
     /// declining rolls the setup back.
-    #[uniffi::method(default(inbox_relays = []))]
+    ///
+    /// `selected_relays_only` (default `false`) keeps the account off the
+    /// deployment's public indexers during setup and until
+    /// [`set_account_selected_relays_only`](Self::set_account_selected_relays_only)
+    /// changes it. `false` does not lift a saved restriction.
+    /// Relay lists the named relays do not serve then fail the call with
+    /// `MissingRelayLists` instead of being published from the defaults.
+    #[uniffi::method(default(inbox_relays = [], selected_relays_only = false))]
     #[marmot_uniffi_macros::survives_cancellation]
     pub async fn login_external_signer(
         &self,
@@ -290,8 +402,14 @@ impl Marmot {
         default_relays: Vec<String>,
         bootstrap_relays: Vec<String>,
         inbox_relays: Vec<String>,
+        selected_relays_only: bool,
     ) -> Result<AccountSummaryFfi, MarmotKitError> {
-        let request = self.account_setup_request(&default_relays, &bootstrap_relays, &inbox_relays);
+        let request = self.account_setup_request(
+            &default_relays,
+            &bootstrap_relays,
+            &inbox_relays,
+            selected_relays_only,
+        );
         let signer = ExternalAccountSignerAdapter::new(signer);
         let result = self
             .runtime
@@ -457,7 +575,8 @@ impl Marmot {
             .await? as u64)
     }
 
-    /// Publish the new NIP-65 list to the account relays and public indexers.
+    /// Publish the new NIP-65 list to the account relays, and to public
+    /// indexers unless the account is restricted to its selected relays.
     pub async fn set_account_nip65_relays(
         &self,
         account_ref: String,
@@ -476,7 +595,8 @@ impl Marmot {
         Ok(status.into())
     }
 
-    /// Publish the new inbox list to the account relays and public indexers.
+    /// Publish the new inbox list to the account relays, and to public
+    /// indexers unless the account is restricted to its selected relays.
     pub async fn set_account_inbox_relays(
         &self,
         account_ref: String,
@@ -699,6 +819,7 @@ impl Marmot {
         default_relays: &[String],
         bootstrap_relays: &[String],
         inbox_relays: &[String],
+        selected_relays_only: bool,
     ) -> AccountSetupRequest {
         AccountSetupRequest {
             identity: None,
@@ -709,6 +830,7 @@ impl Marmot {
             discovery_relays: self.app.discovery_indexer_relays(),
             publish_missing_relay_lists: true,
             publish_initial_key_package: true,
+            selected_relays_only,
         }
     }
 
@@ -717,9 +839,15 @@ impl Marmot {
         default_relays: Vec<String>,
         bootstrap_relays: Vec<String>,
         inbox_relays: Vec<String>,
+        selected_relays_only: bool,
         initial_profile: Option<UserProfileMetadata>,
     ) -> Result<IdentityCreationResultFfi, MarmotKitError> {
-        let request = self.account_setup_request(&default_relays, &bootstrap_relays, &inbox_relays);
+        let request = self.account_setup_request(
+            &default_relays,
+            &bootstrap_relays,
+            &inbox_relays,
+            selected_relays_only,
+        );
         let result = match initial_profile {
             Some(profile) => {
                 self.runtime
@@ -742,6 +870,7 @@ impl Marmot {
 #[cfg(test)]
 mod tests {
     use crate::commands::test_support as support;
+    use crate::conversions::AccountSetupDestinationFfi;
 
     use marmot_account::AccountHome;
     use marmot_app::{AccountRelayListBootstrap, MarmotApp, npub_for_account_id};
@@ -760,11 +889,50 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn setup_saves_the_relay_choice_and_the_preview_labels_each_role() {
+        let (_relay, _root, kit, relay_url) = support::mock_kit().await;
+        let account = kit
+            .create_identity_with_profile(vec![relay_url.clone()], vec![relay_url], vec![], true)
+            .await
+            .unwrap()
+            .account
+            .account_id_hex;
+        assert!(kit.account_selected_relays_only(account.clone()).unwrap());
+        kit.set_account_selected_relays_only(account.clone(), false)
+            .unwrap();
+        assert!(!kit.account_selected_relays_only(account).unwrap());
+
+        let preview = kit.account_setup_destinations(
+            vec!["wss://own.example".into()],
+            vec!["wss://lookup.example".into()],
+            true,
+        );
+        let destination = |endpoint: &str, declared| AccountSetupDestinationFfi {
+            endpoint: endpoint.into(),
+            declared,
+            selected: !declared,
+            public_indexer: false,
+        };
+        assert_eq!(
+            preview,
+            [
+                destination("wss://own.example", true),
+                destination("wss://lookup.example", false),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn generated_identity_result_returns_the_exact_local_profile_and_readiness() {
         let (_relay, _root, kit, relay_url) = support::mock_kit().await;
 
         let created = kit
-            .create_identity_with_profile(vec![relay_url.clone()], vec![relay_url], Vec::new())
+            .create_identity_with_profile(
+                vec![relay_url.clone()],
+                vec![relay_url],
+                Vec::new(),
+                false,
+            )
             .await
             .expect("create generated identity at local readiness");
 
@@ -798,6 +966,7 @@ mod tests {
                 vec![relay_url.clone()],
                 vec![relay_url],
                 Vec::new(),
+                false,
             )
             .await
             .expect("create identity with a selected profile");

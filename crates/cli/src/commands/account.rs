@@ -212,6 +212,7 @@ pub(crate) async fn create_or_import_account_command(
             discovery_relays,
             publish_missing_relay_lists,
             publish_initial_key_package,
+            selected_relays_only: false,
         })
         .await;
     // Setup reconciles every local account's worker. Shut down before the

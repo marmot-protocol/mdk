@@ -47,6 +47,7 @@ impl MarmotAppRuntime {
         default_relays: Vec<TransportEndpoint>,
         bootstrap_relays: Vec<TransportEndpoint>,
         inbox_relays: Vec<TransportEndpoint>,
+        selected_relays_only: bool,
     ) -> Result<AccountSummary, AppError> {
         let (public_key, generation) = self.ready_nip46_signer(&session)?;
         let public_key = public_key.to_hex();
@@ -57,6 +58,7 @@ impl MarmotAppRuntime {
             discovery_relays: self.accounts.app.discovery_indexer_relays(),
             publish_missing_relay_lists: true,
             publish_initial_key_package: true,
+            selected_relays_only,
             ..Default::default()
         };
         let runtime = self.clone();
