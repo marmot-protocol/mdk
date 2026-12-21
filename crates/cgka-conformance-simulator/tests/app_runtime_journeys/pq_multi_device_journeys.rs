@@ -656,12 +656,14 @@ async fn journey_02_staggered_reinit_upgrade_across_devices() -> TestResult {
             .create_group("staggered-reinit-chat", &[bob_account])
             .await?;
         wait_for_pending_invite_and_accept(&mut subject, "bob", &chat).await?;
+        // Bob's acceptance says nothing about the phone's sibling Welcome.
+        // Settle the first founding on both devices before starting another.
+        let chat_before = wait_for_group_leaf_count(&mut subject, &chat, &everyone, 2, 3).await?;
         let notes = subject
             .probe("alice:laptop")?
             .create_group("alice-notes", &[])
             .await?;
 
-        let chat_before = wait_for_group_leaf_count(&mut subject, &chat, &everyone, 2, 3).await?;
         let notes_before =
             wait_for_group_leaf_count(&mut subject, &notes, &alice_devices, 1, 2).await?;
         assert!(
@@ -769,9 +771,11 @@ async fn journey_02_staggered_reinit_upgrade_across_devices() -> TestResult {
         // take alice:phone offline so alice:laptop + bob complete Phase 1 ->
         // Phase 2 while alice:phone is closed, and finally reopen alice:phone
         // to prove offline/restart catch-up and sibling auto-accept.
-        subject
-            .reopen_post_quantum("alice:laptop", ReInitAutoUpgradeTiers::all())
-            .await?;
+        // A reopen can publish immediately. Hold both responders until the
+        // requests are counted, so an early offer cannot enter the baseline.
+        for responder in ["alice:phone", "bob"] {
+            subject.probe(responder)?.pause_maintenance().await?;
+        }
         let chat_route = subject
             .probe("alice:laptop")?
             .nostr_route(&chat)
@@ -785,6 +789,9 @@ async fn journey_02_staggered_reinit_upgrade_across_devices() -> TestResult {
         let before_chat_462 = subject.relay_admitted_mls_messages(Some(&chat_route)).await?;
         let before_notes_462 = subject
             .relay_admitted_mls_messages(Some(&notes_route))
+            .await?;
+        subject
+            .reopen_post_quantum("alice:laptop", ReInitAutoUpgradeTiers::all())
             .await?;
         let deadline = tokio::time::Instant::now() + STEP_BUDGET;
         loop {
@@ -809,6 +816,9 @@ async fn journey_02_staggered_reinit_upgrade_across_devices() -> TestResult {
         let after_notes_462 = subject
             .relay_admitted_mls_messages(Some(&notes_route))
             .await?;
+        for responder in ["alice:phone", "bob"] {
+            subject.probe(responder)?.resume_maintenance().await?;
+        }
         let deadline = tokio::time::Instant::now() + STEP_BUDGET;
         loop {
             subject.catch_up(&labels(&["alice:phone", "bob"])).await?;

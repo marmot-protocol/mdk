@@ -1409,12 +1409,24 @@ async fn execute_assertion(
             );
             let mut matched = false;
             for iteration in 0..=*max_iterations {
-                let observation = subject.evaluate_predicate(predicate)?;
-                samples += 1;
-                final_actual = observation.actual;
-                if observation.matched && !wait.expired() {
-                    matched = true;
-                    break;
+                match subject.evaluate_predicate(predicate) {
+                    Ok(observation) => {
+                        samples += 1;
+                        final_actual = observation.actual;
+                        if observation.matched && !wait.expired() {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    // Founding Welcomes may still be in flight. Only a tick can
+                    // accept the invite and populate the invitee's MLS cache.
+                    Err(error)
+                        if matches!(
+                            predicate,
+                            crate::ScenarioPredicateV2::PublicGroupState { .. }
+                        ) && error.code == "unknown_group"
+                            && iteration < *max_iterations => {}
+                    Err(error) => return Err(error),
                 }
                 if wait.expired()
                     || iteration == *max_iterations
@@ -1923,14 +1935,66 @@ mod tests {
 
         fn evaluate_predicate(
             &mut self,
-            _predicate: &crate::ScenarioPredicateV2,
+            predicate: &crate::ScenarioPredicateV2,
         ) -> Result<crate::ScenarioPredicateObservationV2, SubjectError> {
+            if self.ticks == 0
+                && matches!(
+                    predicate,
+                    crate::ScenarioPredicateV2::PublicGroupState { .. }
+                )
+            {
+                return Err(SubjectError::classified(
+                    SubjectFailureCategory::ExpectedRefusal,
+                    "unknown_group",
+                    "invite not yet accepted",
+                ));
+            }
             let elapsed = self.started.elapsed();
             Ok(crate::ScenarioPredicateObservationV2 {
                 matched: self.ready_after.is_some_and(|ready| elapsed >= ready),
                 actual: serde_json::json!({"elapsed_ms": elapsed.as_millis()}),
             })
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eventual_public_group_waits_for_invite_without_counting_a_missing_sample() {
+        let clients = vec!["alice".to_owned(), "bob".to_owned()];
+        let predicate = crate::ScenarioPredicateV2::PublicGroupState {
+            clients: clients.clone(),
+            members: clients.clone(),
+            admins: vec!["alice".into()],
+            name: "chat".into(),
+            description: String::new(),
+            minimum_epoch: 1,
+        };
+        let mut subject = AssertionTimingSubject {
+            started: tokio::time::Instant::now(),
+            ready_after: Some(std::time::Duration::ZERO),
+            tick_delay: std::time::Duration::ZERO,
+            wall_clock: true,
+            ticks: 0,
+        };
+        let exact = crate::ScenarioAssertionV2::Exactly {
+            predicate: predicate.clone(),
+        };
+        assert_eq!(
+            execute_assertion(&exact, &mut subject, &clients, 0)
+                .await
+                .unwrap_err()
+                .code,
+            "unknown_group"
+        );
+        let eventual = crate::ScenarioAssertionV2::Eventually {
+            predicate,
+            max_iterations: 1,
+        };
+        let result = execute_assertion(&eventual, &mut subject, &clients, 0)
+            .await
+            .unwrap();
+        assert!(result.passed);
+        assert_eq!((subject.ticks, result.samples), (1, 1));
+        assert_eq!(result.elapsed_wall_ms, Some(1000));
     }
 
     async fn timed_assertion(
