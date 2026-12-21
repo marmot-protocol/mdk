@@ -9,18 +9,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use cgka_traits::transport::Timestamp;
 use cgka_traits::{
-    GroupId, MemberId, MessageId, TransportAccountActivation, TransportAdapter,
-    TransportAdapterError, TransportDelivery, TransportDeliveryPlane, TransportEndpoint,
-    TransportEndpointFailure, TransportEndpointFailureKind, TransportGroupSubscription,
-    TransportGroupSync, TransportMessage, TransportPublishFailure, TransportPublishReport,
-    TransportPublishRequest, TransportReadBack,
+    EntropySource, GroupId, MemberId, MessageId, OsEntropy, TransportAccountActivation,
+    TransportAdapter, TransportAdapterError, TransportDelivery, TransportDeliveryPlane,
+    TransportEndpoint, TransportEndpointFailure, TransportEndpointFailureKind,
+    TransportGroupSubscription, TransportGroupSync, TransportMessage, TransportPublishFailure,
+    TransportPublishReport, TransportPublishRequest, TransportReadBack,
 };
 use futures::{FutureExt, Stream, StreamExt, stream::FuturesUnordered};
 use nostr_sdk::prelude::{
     Client as NostrSdkClient, ClientNotification, Event as NostrEvent, Filter, Kind, PublicKey,
     RelayMessage, RelayUrl, SingleLetterTag, SubscriptionId, Timestamp as NostrTimestamp,
 };
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -769,6 +768,7 @@ enum AccountDeliveryLossCharge<'a> {
     /// could have delivered the lost history, overall and per route.
     Notification {
         loss: &'a NostrNotificationLossBounds,
+        token: u64,
     },
 }
 
@@ -1062,7 +1062,17 @@ impl AccountDeliveryOverflowState {
     /// Record notification or replay loss with its REQ floors, returning the
     /// generation only when this caller must enqueue its control record.
     fn record_notification_loss(&self, loss: &NostrNotificationLossBounds) -> Option<u64> {
-        self.record_loss(0, AccountDeliveryLossCharge::Notification { loss })
+        self.record_loss(
+            0,
+            AccountDeliveryLossCharge::Notification {
+                loss,
+                token: Self::loss_token(),
+            },
+        )
+    }
+
+    fn loss_token() -> u64 {
+        OsEntropy.next_u64() & i64::MAX as u64
     }
 
     fn record_loss(&self, queue_depth: usize, charge: AccountDeliveryLossCharge) -> Option<u64> {
@@ -1071,23 +1081,23 @@ impl AccountDeliveryOverflowState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !state.pending {
+            state.marker_token = Self::loss_token();
             state.generation = state.generation.saturating_add(1);
             state.pending = true;
             Self::reset_dropped(&mut state);
             Self::reset_notification_loss(&mut state);
             state.started_at = Some(Instant::now());
-            state.marker_token = rand::rngs::OsRng.next_u64() & i64::MAX as u64;
             state.marker_adopted = false;
             state.marker_in_progress = false;
             state.marker_durable = false;
             state.marker_closed = false;
         }
         match charge {
-            AccountDeliveryLossCharge::Notification { loss } => {
+            AccountDeliveryLossCharge::Notification { loss, token } => {
                 state.notification_losses = state.notification_losses.saturating_add(1);
                 // Each loss mints a token, so a changed floor always imports as
                 // new loss and bumps the obligation's revision.
-                state.notification_token = rand::rngs::OsRng.next_u64() & i64::MAX as u64;
+                state.notification_token = token;
                 match loss.floor.since_seconds() {
                     Some(since) => {
                         state.notification_floor =
@@ -1114,8 +1124,9 @@ impl AccountDeliveryOverflowState {
                 }
             }
             AccountDeliveryLossCharge::Drop { created_at, route } => {
-                if std::mem::take(&mut state.marker_adopted) {
-                    state.marker_token = rand::rngs::OsRng.next_u64() & i64::MAX as u64;
+                if state.marker_adopted {
+                    state.marker_token = Self::loss_token();
+                    state.marker_adopted = false;
                 }
                 state.dropped = state.dropped.saturating_add(1);
                 match created_at {

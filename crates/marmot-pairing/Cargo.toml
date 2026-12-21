@@ -11,7 +11,6 @@ cgka-traits.workspace = true
 hex.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
-rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -20,6 +19,7 @@ x25519-dalek.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+rand.workspace = true
 # This crate's own integration tests pin keys through `test-support`.
 marmot-pairing = { workspace = true, features = ["test-support"] }
 workspace-hack.workspace = true

@@ -917,7 +917,8 @@ where
             })
             .map_or(0, |index| (index + 1) % state.coordinators.len());
         let peer = state.coordinators[next].clone();
-        let request_id = rand::random();
+        let mut request_id = [0_u8; 32];
+        OsEntropy.fill_bytes(&mut request_id);
         let expires_at = now.saturating_add(REQUEST_LIFETIME_SECS);
         let message = GroupRecoveryMessage {
             group_id: group_id.clone(),

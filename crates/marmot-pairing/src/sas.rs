@@ -14,10 +14,9 @@
 //! its key in the request and reveals it last.
 
 use cgka_traits::app_components::encode_quic_varint;
+use cgka_traits::{EntropySource, OsEntropy};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use rand::RngCore;
-use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
@@ -110,7 +109,7 @@ pub(crate) struct EphemeralKey {
 impl EphemeralKey {
     pub(crate) fn generate() -> Self {
         let mut bytes = Zeroizing::new([0_u8; 32]);
-        OsRng.fill_bytes(bytes.as_mut());
+        OsEntropy.fill_bytes(bytes.as_mut());
         Self::from_secret_bytes(*bytes)
     }
 

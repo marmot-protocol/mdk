@@ -22,7 +22,6 @@ cgka-traits.workspace = true
 futures.workspace = true
 hex.workspace = true
 marmot-forensics.workspace = true
-rand.workspace = true
 sha2.workspace = true
 storage-sqlite.workspace = true
 thiserror.workspace = true
