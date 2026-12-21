@@ -162,10 +162,9 @@ fn tb_indented_four_is_code_block() {
 
 #[test]
 fn tb_after_paragraph_closes_paragraph() {
-    assert_blocks(
-        "foo\n\n***\nbar",
-        &[paragraph("foo"), Block::ThematicBreak, paragraph("bar")],
-    );
+    let expected = [paragraph("foo"), Block::ThematicBreak, paragraph("bar")];
+    assert_blocks("foo\n\n***\nbar", &expected);
+    assert_blocks("foo\n***\nbar", &expected);
 }
 
 // ----- Paragraph behaviour ----------------------------------------------

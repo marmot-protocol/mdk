@@ -230,8 +230,17 @@ fn task_checked_upper() {
 #[test]
 fn task_marker_inside_word_is_not_a_task() {
     assert_blocks(
-        "- [no] foo",
-        &[bullet(b'-', true, vec![plain_item("[no] foo")])],
+        "- [no] foo\n- [x]word\n- [q] foo\n- [x] word",
+        &[bullet(
+            b'-',
+            true,
+            vec![
+                plain_item("[no] foo"),
+                plain_item("[x]word"),
+                plain_item("[q] foo"),
+                task(true, "word"),
+            ],
+        )],
     );
 }
 
