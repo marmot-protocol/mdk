@@ -2686,27 +2686,43 @@ async fn republish_key_package_persists_policy_removal_when_no_targets_remain() 
     drop(runtime);
 
     let mut no_targets = routed_slot_runtime(
-        session(database, &key, b"alice"),
+        session(database.clone(), &key, b"alice"),
         publisher.clone(),
         wall,
         23,
         key_package_routing(&[]),
     );
 
-    no_targets
+    let error = no_targets
         .republish_key_package()
         .await
         .expect_err("republish without authoritative targets must fail");
+    assert!(matches!(error, AccountError::KeyPackage(failure)
+        if !failure.externally_exposed && !failure.artifact_unusable
+            && failure.message == "no KeyPackage publication endpoints are configured"));
     assert_eq!(
         publisher.publications().len(),
         1,
         "empty policy must not trigger a publication"
     );
-    let lifecycle = slot_lifecycle(&no_targets);
-    assert!(lifecycle.publication_targets.iter().all(|target| {
-        target.state == cgka_traits::TransportFanoutAttemptState::PolicyProhibited
-            && target.failure_code.as_deref() == Some("endpoint_removed_from_policy")
-    }));
+    drop(no_targets);
+    let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let lifecycle = storage
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .unwrap();
+    let [target] = lifecycle.publication_targets.as_slice() else {
+        panic!("expected exactly the removed endpoint");
+    };
+    assert_eq!(target.endpoint.0, KEY_ENDPOINT);
+    assert_eq!(
+        target.state,
+        cgka_traits::TransportFanoutAttemptState::PolicyProhibited
+    );
+    assert_eq!(
+        target.failure_code.as_deref(),
+        Some("endpoint_removed_from_policy")
+    );
 }
 
 #[tokio::test]
@@ -2714,8 +2730,16 @@ async fn key_package_expiry_sweep_deletes_private_material_while_network_mainten
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("marmot kp paused expiry key");
     let wall = Arc::new(TestWallClock::new(80_000));
+    let database = dir.path().join("alice.sqlite");
+    let bundle_count = || {
+        SqliteAccountStorage::open_encrypted(&database, &key)
+            .unwrap()
+            .stored_key_package_bundles()
+            .unwrap()
+            .len()
+    };
     let mut runtime = slot_runtime(
-        session(dir.path().join("alice.sqlite"), &key, b"alice"),
+        session(database.clone(), &key, b"alice"),
         RecordingKeyPackages::default(),
         &wall,
         29,
@@ -2725,6 +2749,7 @@ async fn key_package_expiry_sweep_deletes_private_material_while_network_mainten
     runtime.publish_fresh_key_package().await.unwrap();
     let not_after = slot_lifecycle(&runtime).current_not_after.unwrap();
 
+    assert_eq!(bundle_count(), 1);
     runtime.pause_maintenance();
     wall.set(not_after.0);
     assert_eq!(
@@ -2740,6 +2765,8 @@ async fn key_package_expiry_sweep_deletes_private_material_while_network_mainten
     assert!(expired.authored_signed_event.is_none());
     assert!(expired.publication_targets.is_empty());
     assert!(runtime.key_package_network_maintenance_due().unwrap());
+    drop(runtime);
+    assert_eq!(bundle_count(), 0);
 }
 
 #[tokio::test]
@@ -4307,6 +4334,22 @@ async fn undelivered_commit_is_reported_and_holds_the_next_self_update_for_an_ho
             .iter()
             .all(|publish| publish.message == commit),
         "no new commit is authored while the last one is owed"
+    );
+
+    wall.set(100_000 + 60 * 60 - 1);
+    runtime.run_due_maintenance().await.unwrap();
+    runtime.run_due_maintenance().await.unwrap();
+    let still_held = stored_obligation(&runtime, &second);
+    assert_eq!(still_held.phase, cgka_traits::MaintenancePhase::Retry);
+    assert_eq!(
+        still_held.last_failure_code.as_deref(),
+        Some("commit_delivery_hold")
+    );
+    assert!(
+        adapter
+            .publishes()
+            .iter()
+            .all(|publish| publish.message == commit)
     );
 
     // A relay that never answers must not suppress rotation: after an hour
@@ -7511,7 +7554,22 @@ async fn runtime_ciphersuite_accessors_and_chosen_id_group_creation() {
             .unwrap(),
         runtime.own_signature_key()
     );
-    assert!(runtime.own_signature_key_for_ciphersuite(0x0020).is_err());
+    let assert_unsupported = |error: &cgka_traits::EngineError| {
+        assert!(
+            matches!(
+                error,
+                cgka_traits::EngineError::UnsupportedCiphersuite {
+                    got: 0x0020,
+                    required: DEFAULT_CIPHERSUITE_ID,
+                }
+            ),
+            "{error:?}"
+        );
+    };
+    let error = runtime
+        .own_signature_key_for_ciphersuite(0x0020)
+        .unwrap_err();
+    assert_unsupported(error.as_engine_error());
 
     let gid = GroupId::new(vec![0xd1; 16]);
     let created = runtime
@@ -7530,19 +7588,18 @@ async fn runtime_ciphersuite_accessors_and_chosen_id_group_creation() {
         runtime.group_ciphersuite_id(&gid).unwrap(),
         DEFAULT_CIPHERSUITE_ID
     );
-    assert!(
-        runtime
-            .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-                group_request(String::new(), Vec::new()),
-                GroupId::new(vec![0xd2; 16]),
-                0x0020,
-                None,
-                Timestamp(u64::MAX),
-                Default::default(),
-            )
-            .await
-            .is_err()
-    );
+    let error = runtime
+        .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+            group_request(String::new(), Vec::new()),
+            GroupId::new(vec![0xd2; 16]),
+            0x0020,
+            None,
+            Timestamp(u64::MAX),
+            Default::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_unsupported(error.as_engine_error().unwrap());
 }
 
 /// mdk#2102: a retrying maintenance obligation with no in-flight evolution must
