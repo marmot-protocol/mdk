@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cgka_conformance_simulator::app_runtime::{
@@ -896,12 +896,17 @@ struct Live {
 }
 
 impl Live {
+    /// Given `first_live`, bob's whole chat is read until a live message
+    /// shows, and that same read's older messages are recorded there. A
+    /// second read could find a backlog that finished in between. Otherwise,
+    /// and from then on, only his newest messages are read.
     fn start(
         alice: AppRuntimeProbe,
         bob: AppRuntimeProbe,
         group: GroupId,
         every: Duration,
         prefix: &'static str,
+        first_live: Option<Arc<OnceLock<Vec<String>>>>,
     ) -> Self {
         let (stop, stop_watch) = (
             Arc::new(AtomicBool::new(false)),
@@ -932,8 +937,16 @@ impl Live {
             let (stop, seen) = (stop_watch.clone(), seen.clone());
             async move {
                 while !stop.load(Ordering::Relaxed) {
-                    if let Ok((_, chat)) = bob.chat_view(&group, Some(256)).await {
+                    let unseen = first_live.as_ref().filter(|older| older.get().is_none());
+                    let window = unseen.is_none().then_some(256);
+                    if let Ok((_, chat)) = bob.chat_view(&group, window).await {
                         let now = t0.elapsed().as_secs_f64();
+                        if let Some(older) = unseen
+                            && chat.iter().any(|text| text.starts_with(prefix))
+                        {
+                            let held = chat.iter().filter(|text| !text.starts_with(prefix));
+                            older.get_or_init(|| held.cloned().collect());
+                        }
                         let mut seen = seen.lock().expect("live visibility lock");
                         for text in chat.into_iter().filter(|t| t.starts_with(prefix)) {
                             seen.entry(text).or_insert(now);
@@ -1045,10 +1058,11 @@ async fn timeline_view(
     expected: &[String],
 ) -> TestResult<Value> {
     let (_, observed) = bob.chat_view(group, None).await?;
-    let mut shown = BTreeMap::<&str, usize>::new();
-    for text in &observed {
-        *shown.entry(text).or_default() += 1;
-    }
+    Ok(shown_view(&observed, expected))
+}
+
+fn shown_view(observed: &[String], expected: &[String]) -> Value {
+    let shown = tally(observed.iter().map(String::as_str));
     let missing = expected
         .iter()
         .filter(|text| !shown.contains_key(text.as_str()));
@@ -1056,14 +1070,14 @@ async fn timeline_view(
         .iter()
         .filter(|(_, count)| **count > 1)
         .map(|(text, _)| *text);
-    Ok(json!({
+    json!({
         "shown": observed.len(),
         "distinct": shown.len(),
         "missing": missing.clone().count(),
         "first_missing": missing.take(10).collect::<Vec<_>>(),
         "repeated": repeated.clone().count(),
         "first_repeated": repeated.take(10).collect::<Vec<_>>(),
-    }))
+    })
 }
 
 fn tally<T: Ord>(items: impl IntoIterator<Item = T>) -> BTreeMap<T, usize> {
@@ -1758,7 +1772,7 @@ async fn stalled_relay_loop_case(case: LoopCase) {
         epoch_case["bob_first_live_epoch"] = json!(bob.epoch(&group).await.ok());
         epoch_case["bob_first_live_epoch_read_ms"] = json!(t0.elapsed().as_millis());
         save(out, "epoch-case.json", &epoch_case)?;
-        let live = Live::start(alice, bob.clone(), group.clone(), Duration::from_secs(2), TICK_PREFIX);
+        let live = Live::start(alice, bob.clone(), group.clone(), Duration::from_secs(2), TICK_PREFIX, None);
         let mut recovered = None;
         while t0.elapsed() < LOOP_WINDOW {
             if recovered.is_none() {
@@ -1941,7 +1955,7 @@ pub(super) async fn owed_history() {
         subject.set_online("bob", true).await?;
         let bob = subject.probe("bob")?;
         let commands = CommandProbe::start(&bob, &busy);
-        let live = Live::start(alice.clone(), bob.clone(), busy.clone(), Duration::from_secs(3), "live-");
+        let live = Live::start(alice.clone(), bob.clone(), busy.clone(), Duration::from_secs(3), "live-", None);
         let (quiet_after_restart_send_ms, quiet_after_restart) =
             visible_after(&alice, &bob, &quiet, "quiet-after-restart", Duration::from_secs(60)).await?;
         quiet_expected.push("quiet-after-restart".into());
@@ -2250,6 +2264,14 @@ pub(super) async fn ordered_backlog_regression() {
         bob.start_audit_log().await?;
         subject.set_online("bob", false).await?;
         let sent = publish(subject, &group, "owed-", 6_000).await?;
+        wait_lanes_published(subject, &group, "owed-", 6_000, SETTLEMENT).await?;
+        // Nostr timestamps are whole seconds, so an owed message has no order
+        // against a live one sent in the same second.
+        let last_owed = unix_ms() / 1_000;
+        wait_for("the backlog's last second to pass", Duration::from_secs(5), async || {
+            Ok(unix_ms() / 1_000 > last_owed)
+        })
+        .await?;
         let mut expected = payloads(&sent);
         save(out, "expected.json", &expected)?;
         note(started, "6,000-message failure backlog published");
@@ -2260,26 +2282,29 @@ pub(super) async fn ordered_backlog_regression() {
         subject.set_online("bob", true).await?;
         let (alice, bob) = (subject.probe("alice")?, subject.probe("bob")?);
         let commands = CommandProbe::start(&bob, &group);
+        let first_live = Arc::new(OnceLock::new());
         let live = Live::start(
             alice,
             bob.clone(),
             group.clone(),
             Duration::from_secs(3),
             "live-",
+            Some(first_live.clone()),
         );
-        let recovery = wait_for(
-            "all 6,000 older messages visible",
+        let shown = wait_for(
+            "a live message at bob",
             Duration::from_secs(180),
-            async || {
-                let (_, chat) = bob.chat_view(&group, None).await?;
-                Ok(chat.iter().filter(|text| text.starts_with("owed-")).count() == 6_000)
-            },
+            async || Ok(first_live.get().is_some()),
         )
         .await;
         let recovery_seconds = t0.elapsed().as_secs_f64();
         let recovered_trace = runner_trace::now_ms();
         let (worker_command_ms, _) = commands.finish((trace_from, recovered_trace)).await?;
         let (live_sent, visibility) = live.finish().await?;
+        let older = json!(first_live.get().map(|held| shown_view(held, &expected)));
+        let backlog_first = first_live
+            .get()
+            .is_some_and(|held| tally(held) == tally(&expected));
         expected.extend(live_sent);
         let exact = holds_exactly(&bob, &group, &expected).await?;
         let timeline = timeline_view(&bob, &group, &expected).await?;
@@ -2295,13 +2320,23 @@ pub(super) async fn ordered_backlog_regression() {
         save(out, "runner-trace.json", &runner_trace::since(trace_from))?;
         save(out, "audit.json", &bob.finish_audit_log().await?)?;
         save(out, "expected.json", &expected)?;
-        let proof = json!({"owed_messages": 6_000, "recovery_seconds": recovery_seconds,
+        let proof = json!({"owed_messages": 6_000, "older_at_first_live": older, "recovery_seconds": recovery_seconds,
             "timeline_exact": exact, "timeline": timeline, "live_visibility_ms": visibility,
             "pacing": pacing(trace_from, recovered_trace), "worker_command_ms": worker_command_ms,
             "bandwidth": bandwidth_view(&bob_traffic(subject, &sessions).await?),
             "native_paging_requests_per_endpoint": native_pages(&history)});
         save(out, "before-reopen.json", &proof)?;
-        if recovery.is_err() || !exact || !live_complete(&visibility) {
+        if let Err(error) = shown {
+            return Err(format!("ordered backlog: {error}: {proof}").into());
+        }
+        if !backlog_first {
+            return Err(format!(
+                "a live message showed before the whole backlog; the older messages then: \
+                 {older}: {proof}"
+            )
+            .into());
+        }
+        if !exact || !live_complete(&visibility) {
             return Err(format!("ordered backlog lost history: {proof}").into());
         }
         if native_pages(&history).iter().any(|pages| *pages > 0) {

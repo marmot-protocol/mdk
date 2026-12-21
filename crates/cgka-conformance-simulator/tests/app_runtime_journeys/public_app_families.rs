@@ -100,17 +100,31 @@ async fn public_catalog_is_replayable_and_preflights_without_private_capabilitie
 
 #[test]
 fn public_group_checkpoints_reject_invalid_rosters_before_execution() {
-    for mutation in 0..5 {
-        let mut case = generate_family_case(PUBLIC_APP_ADMIN_HANDOFF_FAMILY, 7, 0).unwrap();
-        let predicate = case
-            .scenario
+    let original = generate_family_case(PUBLIC_APP_ADMIN_HANDOFF_FAMILY, 7, 0)
+        .unwrap()
+        .scenario;
+    compile_scenario(&original).unwrap();
+    let membership = "public group observers and admins must be expected members";
+    for (mutation, reason) in [
+        "assertion predicate requires at least one client",
+        "public group state references unknown client unknown-client",
+        "public group state repeats a client",
+        membership,
+        membership,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut scenario = original.clone();
+        let (index, predicate) = scenario
             .steps
             .iter_mut()
-            .find_map(|step| match step {
+            .enumerate()
+            .find_map(|(index, step)| match step {
                 ScenarioStep::Assert {
                     assertion: ScenarioAssertionV2::Eventually { predicate, .. },
                 } if matches!(predicate, ScenarioPredicateV2::PublicGroupState { .. }) => {
-                    Some(predicate)
+                    Some((index, predicate))
                 }
                 _ => None,
             })
@@ -137,10 +151,10 @@ fn public_group_checkpoints_reject_invalid_rosters_before_execution() {
                 assert_eq!(admins, &["alice"]);
             }
         }
-        assert!(
-            compile_scenario(&case.scenario).is_err(),
-            "invalid public checkpoint {mutation} compiled"
-        );
+        let error = compile_scenario(&scenario).unwrap_err();
+        assert_eq!(error.kind, "scenario_compile_error");
+        assert_eq!(error.step_index, Some(index));
+        assert_eq!(error.message, reason);
     }
 }
 
