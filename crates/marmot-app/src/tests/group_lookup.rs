@@ -135,20 +135,24 @@ async fn group_reads_skip_seen_events() {
         .collect();
     app.save_state(&state).unwrap();
     let listed = app.groups("alice").unwrap();
-    let keyed = app.group("alice", &id_hex).unwrap();
+    let keyed = app.group("alice", &id_hex).unwrap().unwrap();
+    assert_eq!(keyed.group_id_hex, id_hex);
+    assert!(keyed.archived);
     let connection = fault_connection(&app);
     connection.execute_batch("DROP TABLE seen_events").unwrap();
     assert!(app.load_state("alice").is_err());
     assert!(app.groups("alice").unwrap() == listed);
     assert!(app.visible_groups("alice").unwrap().is_empty());
-    assert!(app.group("alice", &id_hex).unwrap() == keyed);
+    assert!(app.group("alice", &id_hex).unwrap() == Some(keyed));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyed_read_ignores_other_rows() {
     let (_dir, app, group_id, other_id) = group_fixture().await;
     let id_hex = hex::encode(group_id.as_slice());
-    let keyed = app.group("alice", &id_hex).unwrap();
+    let keyed = app.group("alice", &id_hex).unwrap().unwrap();
+    assert_eq!(keyed.group_id_hex, id_hex);
+    assert!(keyed.archived);
     let connection = fault_connection(&app);
     // Corrupt unrelated rows must not be read by the keyed path.
     connection
@@ -158,7 +162,7 @@ async fn keyed_read_ignores_other_rows() {
         )
         .unwrap();
     assert!(app.groups("alice").is_err());
-    assert!(app.group("alice", &id_hex).unwrap() == keyed);
+    assert!(app.group("alice", &id_hex).unwrap() == Some(keyed));
 }
 
 /// A group created before the agent text stream retirement holds `0x8006`

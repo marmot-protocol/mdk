@@ -435,6 +435,8 @@ async fn draft_image_attachments_strip_exif_on_staging_upload_and_captured_admis
 
     let jpeg =
         crate::media::tests::test_jpeg_with_exif_secret(1, b"GPS:37.7749,-122.4194;DraftCam\0");
+    let contains =
+        |bytes: &[u8], marker: &[u8]| bytes.windows(marker.len()).any(|window| window == marker);
     let expected_clean = crate::media::image_sanitize::sanitize_image_bytes(&jpeg)
         .unwrap()
         .into_owned();
@@ -475,6 +477,10 @@ async fn draft_image_attachments_strip_exif_on_staging_upload_and_captured_admis
         .await
         .unwrap()
         .unwrap();
+    for marker in [b"GPS:37.7749,-122.4194".as_slice(), b"DraftCam"] {
+        assert!(contains(&jpeg, marker));
+        assert!(!contains(&read_back, marker));
+    }
     assert_eq!(read_back.as_slice(), expected_clean.as_slice());
 
     let (url, puts, server) = crate::client::upload_cleanup_tests::upload_endpoint().await;

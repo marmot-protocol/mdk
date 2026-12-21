@@ -176,24 +176,34 @@ async fn draft_metadata_and_conditional_commands_remain_available_through_runtim
         .expect("eligible fixture members");
     let hex = hex::encode(group.as_slice());
     drop(client);
-    let runtime = MarmotAppRuntime::new(app);
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let reply = "aa".repeat(32);
     let initial = runtime.selected_message_draft("alice", &hex).unwrap();
     let mut changes = runtime.subscribe_message_draft_changes();
     let saved = runtime
-        .save_message_draft_if_revision(
-            "alice",
-            &initial.revision,
-            "reply",
-            Some(&"aa".repeat(32)),
-            vec![],
-        )
+        .save_message_draft_if_revision("alice", &initial.revision, "reply", Some(&reply), vec![])
         .unwrap();
     assert_eq!(changes.try_recv().unwrap().group_id_hex, hex);
+    let reselected = runtime.selected_message_draft("alice", &hex).unwrap();
+    for selection in [&saved, &reselected] {
+        let draft = selection.draft.as_ref().unwrap();
+        assert_eq!(
+            draft.reply_to_message_id_hex.as_deref(),
+            Some(reply.as_str())
+        );
+    }
     let result = runtime
         .send_message_draft("alice", &group, saved.revision, vec![])
         .await
         .unwrap();
     assert_eq!(result.published, 1);
+    let messages = app.messages("alice").unwrap();
+    let sent = messages
+        .iter()
+        .find(|message| message.plaintext == "reply")
+        .unwrap();
+    assert!(sent.tags.contains(&vec!["e".into(), reply.clone()]));
+    assert!(sent.tags.contains(&vec!["q".into(), reply]));
     assert!(
         runtime
             .selected_message_draft("alice", &hex)
