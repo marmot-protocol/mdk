@@ -12,7 +12,7 @@ This is the contract for bounded finite-REQ reads and the notification-loss watc
 Notification-loss and delivery-route types live in `crates/transport-nostr-adapter/src/notification_loss.rs`; the
 bounded finite-REQ engine lives in `crates/transport-nostr-adapter/src/finite_req.rs`. Recovery policy, durable
 admission and completion stay outside the transport. NIP-77 comparison is a separate SDK client operation; see
-[reconciliation progress ownership](../../../crates/transport-nostr-adapter/README.md#reconciliation-progress-ownership).
+[NIP-77 comparison](../../../crates/transport-nostr-adapter/README.md#nip-77-comparison).
 
 ## Operations
 

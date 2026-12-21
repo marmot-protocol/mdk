@@ -1066,8 +1066,8 @@ production build had written them since. Readers keep decoding them for older lo
 rows: [`recovery_runner_paused`](#recovery_runner_paused-v5-only) and the
 [Recovery runner rows](#recovery-runner-rows-v5-only).
 
-Producers live in [`client/audit_recovery.rs`](../../crates/marmot-app/src/client/audit_recovery.rs); storage reports
-the transitions ([`account_recovery/observe.rs`](../../crates/storage-sqlite/src/account_recovery/observe.rs)).
+Producers live in [`client/audit_recovery.rs`](../../crates/marmot-app/src/client/audit_recovery.rs), alongside
+account-recovery storage in [`app/account_recovery.rs`](../../crates/storage-sqlite/src/app/account_recovery.rs).
 
 Shared conventions:
 

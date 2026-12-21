@@ -1,7 +1,7 @@
 ---
 title: "Marmot Architecture — Index"
 created: 2026-04-15
-updated: 2026-12-20
+updated: 2026-12-21
 tags: [marmot, architecture, index]
 ---
 
@@ -83,10 +83,19 @@ Written to be readable in 5 minutes each, shareable as a package.
     `fs-private` helpers, the one octal-mode parser, the DB sidecar/PRAGMA-at-open rules, and the close-before-host-
     suspension rules that release WAL and root-lease file locks.
 
+- **Doc:** [`overview/dial-safety.md`](./overview/dial-safety.md)
+  - **What it covers:** Host-safety dial discipline for every outbound network connection: validate each resolved
+    address with `reject_non_public_ip`, pin the validated address, choose TLS trust from config, enforce connect
+    timeouts, and gate loopback behind an explicit dev flag.
+
 - **Doc:** [`overview/hostile-content.md`](./overview/hostile-content.md)
   - **What it covers:** The contract every client follows for links and attachments from a compromised group member:
     rules R1–R9 and their owners, MDK's link and attachment verdicts, the shared link and attachment confirmations,
     media containment per platform, and the fetch policy.
+
+- **Doc:** [`overview/content-moderation.md`](./overview/content-moderation.md)
+  - **What it covers:** Group content reporting (`kind 1984`), admin report dismissals (`kind 1985` NIP-32 labels),
+    and admin message deletion (`kind 4891`) along with the runtime boundary and client compatibility rules.
 
 - **Doc:** [`overview/multi-step-state-changes.md`](./overview/multi-step-state-changes.md)
   - **What it covers:** The no-torn-writes convention for multi-step operations: validate-before-mutate, full
@@ -131,9 +140,22 @@ These are longer working documents. Go here when you need depth, not orientation
   - **What it covers:** Current implementation inventory for relay telemetry, OTLP export, engine reorg metrics,
     tracing/logging guardrails, local surfaces, and exactly what fields are collected or exported.
 
+- **Doc:** [`runtime-latency-telemetry.md`](./runtime-latency-telemetry.md)
+  - **What it covers:** Conversation readiness and runtime latency telemetry: `RuntimePerformanceOperation` metrics,
+    OTLP export suffixes, and the host read-class table (`R1`–`R6`) distinguishing worker reads from published read-state
+    reads.
+
 - **Doc:** [`usage-diagnostics.md`](./usage-diagnostics.md)
   - **What it covers:** Combined consent, stock Aptabase privacy disclosure, finite backend and host observations,
     bounded delivery, host adoption, operator queries, and separate deployment acceptance.
+
+- **Doc:** [`usage-diagnostics-validation.md`](./usage-diagnostics-validation.md)
+  - **What it covers:** Implementation and local validation checkpoint for usage diagnostics, combined consent,
+    bounded product collection, backend observation families, and staging verification.
+
+- **Doc:** [`invitation-recovery.md`](./invitation-recovery.md)
+  - **What it covers:** Invitation provenance and Unrecoverable group recovery: retaining origin commits for Welcomes,
+    holding `ConvergenceDeferred` deliveries, retiring invalidated Welcomes, and source-bound `RecoverMembers` grants.
 
 - **Doc:** [`audit-logging.md`](./audit-logging.md)
   - **What it covers:** Current implementation inventory for opt-in forensic JSONL logs, file identity, every event
@@ -149,6 +171,10 @@ These are longer working documents. Go here when you need depth, not orientation
   - **What it covers:** Private NIP-56 reports to the deployment's moderation team, gift-wrapped per NIP-59: event
     layers, labels, reader steps, and client durability, idempotency and privacy behavior. Additive to in-group
     moderation.
+
+- **Doc:** [`further-context/content-moderation.md`](./further-context/content-moderation.md)
+  - **What it covers:** Implementation details for in-group content moderation: `AppMessageAuthority` epoch-authenticator
+    binding, verdict provenance across publish/replay/projection, and historical source authorization.
 
 - **Doc:** [`runtime-state-bounds.md`](./runtime-state-bounds.md)
   - **What it covers:** Inventory of long-lived daemon and app runtime structures (maps, counters, handle sets, temp
@@ -181,6 +207,18 @@ These are longer working documents. Go here when you need depth, not orientation
 
 - **Doc:** [`further-context/conversation-opening.md`](./further-context/conversation-opening.md)
   - **What it covers:** C5 M1 bounded storage opening, canonical anchors, read-state readiness and later screen inputs.
+
+- **Doc:** [`further-context/account-attention.md`](./further-context/account-attention.md)
+  - **What it covers:** Independent account-switcher attention snapshots (`subscribe_account_attention`) over durable
+    chat counters and invitation eligibility keys without starting account workers.
+
+- **Doc:** [`further-context/chat-list-windows.md`](./further-context/chat-list-windows.md)
+  - **What it covers:** Bounded live chat-list window subscriptions (`open_chat_list_window`), filtered views, actor
+    serialization, and coalescing `ChatListWindowSnapshot` delivery.
+
+- **Doc:** [`further-context/conversation-presentation.md`](./further-context/conversation-presentation.md)
+  - **What it covers:** Shared conversation header, lifecycle/capability authority, window-scoped identity dictionary,
+    verified system-event attribution, and reaction/mention presentation sidecars.
 
 - **Doc:** [`further-context/chat-projections-native.md`](./further-context/chat-projections-native.md)
   - **What it covers:** C4 native list-window and account-attention contracts, ownership, validation and client handoff.
