@@ -91,6 +91,9 @@ fn nostr_entity_length_boundary() {
 fn at_nevent_rejected_in_bare_form() {
     // Only `@npub` triggers bare-mention; `@nevent...` is just text.
     assert_literal(&format!("@{NEVENT}"));
+    let token = identities::NEVENT_EVENT_HRP;
+    assert_inlines(token, &[nuri(NostrHrp::Nevent, token)]);
+    assert_literal(&format!("@{token}"));
 }
 
 #[test]

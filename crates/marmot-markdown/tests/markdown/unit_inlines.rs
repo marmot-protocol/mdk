@@ -222,6 +222,7 @@ fn distinct_unclosed_code_span_runs_do_not_rescan_the_suffix() {
 #[test]
 fn code_span_no_escapes_inside() {
     assert_inlines("`\\n`", &[code("\\n")]);
+    assert_inlines(r"\* `\*`", &[t("* "), code(r"\*")]);
 }
 
 #[test]

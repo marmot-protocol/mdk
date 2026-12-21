@@ -14,7 +14,7 @@
 //! the test binary (SIGABRT), so simply returning from `parse()` is the pass
 //! condition for the pathological inputs.
 
-use crate::common::{walk_block_inlines, walk_inlines};
+use crate::common::walk_block_inlines;
 use marmot_markdown::{Block, Inline, parse};
 
 /// Maximum inline nesting depth the parser is allowed to emit. Mirrors the
@@ -127,29 +127,21 @@ fn deeply_nested_images_do_not_overflow_parse() {
 
 #[test]
 fn excess_image_delimiters_stay_literal_not_dropped() {
-    // When wrapping would exceed the cap, the closing `]` is left as literal
-    // text rather than silently dropping content. The single `a` must always
-    // survive, and excess `]`/`[` characters must remain as literal text.
     let n = 4_000;
     let doc = parse(&nested_images(n));
-    let mut letters = 0usize;
-    let mut brackets = 0usize;
-    // Iterative leaf walk over every recursive inline container.
-    for block in &doc.blocks {
-        if let Block::Paragraph { inlines } = block {
-            walk_inlines(inlines, |inline, _| {
-                if let Inline::Text(s) = inline {
-                    letters += s.bytes().filter(|&b| b == b'a').count();
-                    brackets += s.bytes().filter(|&b| b == b']' || b == b'[').count();
-                }
-            });
+    let mut images = 0;
+    let mut literal = String::new();
+    walk_block_inlines(&doc.blocks, |inline, _| match inline {
+        Inline::Image { dest, title, .. } => {
+            assert_eq!(dest, "x");
+            assert_eq!(title, &None);
+            images += 1;
         }
-    }
-    assert_eq!(letters, 1, "the single literal letter must survive");
-    assert!(
-        brackets > 0,
-        "excess bracket delimiters must remain as literal text"
-    );
+        Inline::Text(text) => literal.push_str(text),
+        _ => panic!("unexpected inline in nested images"),
+    });
+    assert_eq!(images, DEPTH_CEILING - 1);
+    assert_eq!(literal, nested_images(n - images));
 }
 
 #[test]
@@ -182,47 +174,37 @@ fn image_nesting_can_reach_depth_ceiling_without_off_by_one() {
 
 #[test]
 fn excess_emphasis_delimiters_stay_literal_not_dropped() {
-    // The cap leaves un-paired delimiter runs as literal text rather than
-    // silently discarding content. Concatenating all Text leaves must recover
-    // every `*` and the `a`.
-    let n = 100_000;
-    let doc = parse(&nested_stars(n));
-    let mut stars = 0usize;
-    let mut letters = 0usize;
-    // Iterative leaf walk.
-    let mut stack: Vec<&Inline> = Vec::new();
-    for block in &doc.blocks {
-        if let Block::Paragraph { inlines } = block {
-            stack.extend(inlines.iter());
-        }
-    }
-    while let Some(item) = stack.pop() {
-        match item {
-            Inline::Text(s) => {
-                stars += s.bytes().filter(|&b| b == b'*').count();
-                letters += s.bytes().filter(|&b| b == b'a').count();
-            }
-            Inline::Emph(c) | Inline::Strong(c) | Inline::Strikethrough(c) => {
-                stack.extend(c.iter());
-            }
-            _ => {}
-        }
-    }
-    // Each successful pairing consumes delimiter chars from the literal text
-    // but re-homes them as structure; the `a` is always preserved. The total
-    // `*` retained as literal text is whatever the depth cap left unpaired.
-    assert_eq!(letters, 1, "the single literal letter must survive");
-    assert!(stars > 0, "excess delimiters must remain as literal text");
+    assert_strong_nesting(100_000, DEPTH_CEILING - 1);
 }
 
-// ----- Ordinary nesting is unaffected by the cap -------------------------
+fn assert_strong_nesting(stars_per_side: usize, wrappers: usize) {
+    let doc = parse(&nested_stars(stars_per_side));
+    let [Block::Paragraph { inlines }] = doc.blocks.as_slice() else {
+        panic!("expected one paragraph");
+    };
+    let excess = stars_per_side - 2 * wrappers;
+    let mut inner = inlines.as_slice();
+    if excess > 0 {
+        let [Inline::Text(left), strong, Inline::Text(right)] = inner else {
+            panic!("expected literal stars on both sides of the strong run");
+        };
+        assert_eq!(left, &"*".repeat(excess));
+        assert_eq!(right, left);
+        inner = std::slice::from_ref(strong);
+    }
+    for depth in 1..=wrappers {
+        let [Inline::Strong(children)] = inner else {
+            panic!("expected strong at depth {depth}");
+        };
+        inner = children;
+    }
+    assert!(matches!(inner, [Inline::Text(text)] if text == "a"));
+}
 
 #[test]
 fn nesting_just_under_cap_is_preserved() {
-    // Build genuine alternating nesting a few levels deep and confirm the
-    // structure is retained (cap only bites at MAX_INLINE_NESTING_DEPTH).
-    let doc = parse(&nested_stars(10));
-    let d = max_inline_depth(&doc);
-    assert!(d >= 2, "modest nesting should still produce nested nodes");
-    assert!(d <= DEPTH_CEILING);
+    for wrappers in [5, DEPTH_CEILING - 2, DEPTH_CEILING - 1] {
+        assert_strong_nesting(2 * wrappers, wrappers);
+    }
+    assert_strong_nesting(2 * DEPTH_CEILING, DEPTH_CEILING - 1);
 }
