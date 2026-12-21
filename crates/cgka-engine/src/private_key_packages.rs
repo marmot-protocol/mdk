@@ -696,6 +696,15 @@ pub(crate) fn delete_issued<S: StorageProvider>(
     Ok(())
 }
 
+fn in_stock(record: &IssuedPrivateKeyPackage, recipient: &DeviceSlotId, now: u64) -> bool {
+    matches!(
+        record.kind,
+        cgka_traits::storage::PrivateKeyPackageKind::Sibling
+    ) && &record.recipient_slot == recipient
+        && record.counted
+        && now < private_key_package_halfway(record.not_before, record.not_after)
+}
+
 /// How many of `records` count toward `recipient`'s stock at `now`: counted
 /// and before halfway.
 pub fn private_key_package_stock(
@@ -705,14 +714,7 @@ pub fn private_key_package_stock(
 ) -> usize {
     records
         .iter()
-        .filter(|record| {
-            matches!(
-                record.kind,
-                cgka_traits::storage::PrivateKeyPackageKind::Sibling
-            ) && &record.recipient_slot == recipient
-                && record.counted
-                && now < private_key_package_halfway(record.not_before, record.not_after)
-        })
+        .filter(|record| in_stock(record, recipient, now))
         .count()
 }
 
@@ -727,12 +729,7 @@ pub fn private_key_package_stock_for_ciphersuite(
     records
         .iter()
         .filter(|record| {
-            matches!(
-                record.kind,
-                cgka_traits::storage::PrivateKeyPackageKind::Sibling
-            ) && &record.recipient_slot == recipient
-                && record.counted
-                && now < private_key_package_halfway(record.not_before, record.not_after)
+            in_stock(record, recipient, now)
                 && private_key_package_ciphersuite_id(&record.key_package) == Some(ciphersuite)
         })
         .count()
@@ -814,38 +811,36 @@ impl<S: StorageProvider> Engine<S> {
         self.storage.with_transaction(|storage| {
             let private = private_storage(storage)?;
             let records = private.list_issued_private_key_packages()?;
-            let record_matches: Vec<bool> = records
-                .iter()
-                .map(|record| {
-                    matches!(
-                        record.kind,
-                        cgka_traits::storage::PrivateKeyPackageKind::Sibling
-                    ) && issued_record_ciphersuite(record) == Some(ciphersuite)
-                })
-                .collect();
-            if let Some(request) = request {
-                if records
+            if let Some(request) = request
+                && records
                     .iter()
                     .any(|record| record.request_id.as_ref() == Some(request))
+            {
+                return Ok(0);
+            }
+            let mut retained = 0;
+            let mut held = Vec::new();
+            for mut record in records {
+                if &record.recipient_slot != recipient
+                    || !matches!(
+                        record.kind,
+                        cgka_traits::storage::PrivateKeyPackageKind::Sibling
+                    )
+                    || issued_record_ciphersuite(&record) != Some(ciphersuite)
                 {
-                    return Ok(0);
+                    continue;
                 }
-                for (record, matches_suite) in records.iter().zip(&record_matches) {
-                    if *matches_suite && &record.recipient_slot == recipient && record.counted {
-                        private.put_issued_private_key_package(&IssuedPrivateKeyPackage {
-                            counted: false,
-                            ..record.clone()
-                        })?;
+                if request.is_some() && record.counted {
+                    record.counted = false;
+                    private.put_issued_private_key_package(&record)?;
+                }
+                if now < record.not_after {
+                    retained += 1;
+                    if request.is_some() {
+                        held.push(record);
                     }
                 }
             }
-            let retained = records
-                .iter()
-                .zip(&record_matches)
-                .filter(|(record, matches_suite)| {
-                    **matches_suite && &record.recipient_slot == recipient && now < record.not_after
-                })
-                .count();
             let fresh = count.min(MAX_RETAINED_PRIVATE_KEY_PACKAGES.saturating_sub(retained));
             for _ in 0..fresh {
                 let (wire, key_package) =
@@ -866,16 +861,6 @@ impl<S: StorageProvider> Engine<S> {
             let Some(request) = request else {
                 return Ok::<_, EngineError>(fresh);
             };
-            let mut held: Vec<_> = records
-                .iter()
-                .zip(&record_matches)
-                .filter_map(|(record, matches_suite)| {
-                    (*matches_suite
-                        && &record.recipient_slot == recipient
-                        && now < record.not_after)
-                        .then_some(record)
-                })
-                .collect();
             held.sort_by(|a, b| {
                 (b.issued_at, b.not_after, &b.key_package_ref).cmp(&(
                     a.issued_at,
@@ -885,13 +870,11 @@ impl<S: StorageProvider> Engine<S> {
             });
             let again = held.into_iter().take(count - fresh);
             let mut answered = fresh;
-            for record in again {
-                private.put_issued_private_key_package(&IssuedPrivateKeyPackage {
-                    hand_off_queued: false,
-                    counted: true,
-                    request_id: Some(request.clone()),
-                    ..record.clone()
-                })?;
+            for mut record in again {
+                record.hand_off_queued = false;
+                record.counted = true;
+                record.request_id = Some(request.clone());
+                private.put_issued_private_key_package(&record)?;
                 answered += 1;
             }
             Ok(answered)
@@ -1353,20 +1336,17 @@ mod tests {
         bytes.extend_from_slice(&[1; 32]);
         bytes.extend_from_slice(&[2; 32]);
         VLBytes::new(Vec::new()).tls_serialize(&mut bytes).unwrap();
-        assert_serialize_error(
-            PrivateKeyPackageHandOff::decode(&bytes),
-            "invalid private KeyPackage hand-off",
-        );
+        let assert_invalid = |bytes: &[u8]| {
+            assert_serialize_error(
+                PrivateKeyPackageHandOff::decode(bytes),
+                "invalid private KeyPackage hand-off",
+            );
+        };
+        assert_invalid(&bytes);
         bytes.push(0);
-        assert_serialize_error(
-            PrivateKeyPackageHandOff::decode(&bytes),
-            "invalid private KeyPackage hand-off",
-        );
+        assert_invalid(&bytes);
         bytes[0] = 2;
-        assert_serialize_error(
-            PrivateKeyPackageHandOff::decode(&bytes),
-            "invalid private KeyPackage hand-off",
-        );
+        assert_invalid(&bytes);
         // Each framing guard also gets a nonempty valid control, so another
         // guard cannot supply the refusal when the intended one regresses.
         let valid = PrivateKeyPackageHandOff {
@@ -1377,16 +1357,10 @@ mod tests {
         assert_eq!(PrivateKeyPackageHandOff::decode(&bytes).unwrap(), valid);
         let mut trailing = bytes.clone();
         trailing.push(0);
-        assert_serialize_error(
-            PrivateKeyPackageHandOff::decode(&trailing),
-            "invalid private KeyPackage hand-off",
-        );
+        assert_invalid(&trailing);
         let mut wrong_version = bytes;
         wrong_version[0] = 2;
-        assert_serialize_error(
-            PrivateKeyPackageHandOff::decode(&wrong_version),
-            "invalid private KeyPackage hand-off",
-        );
+        assert_invalid(&wrong_version);
     }
 
     #[test]

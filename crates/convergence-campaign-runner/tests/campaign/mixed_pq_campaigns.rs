@@ -100,22 +100,35 @@ async fn mixed_classical_and_pq_process_campaign_converges_on_classical_across_o
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rolling_upgrade_reopens_persisted_classical_node_with_pq_without_losing_state() {
-    let root = tempfile::tempdir().unwrap();
-    let alice_root = root.path().join("alice");
-    let bob_root = root.path().join("bob");
-    let log_dir = root.path().join("logs");
+fn node_directories(root: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
+    let alice_root = root.join("alice");
+    let bob_root = root.join("bob");
+    let log_dir = root.join("logs");
     fs_private::create_dir_all_private(&alice_root).unwrap();
     fs_private::create_dir_all_private(&bob_root).unwrap();
     fs_private::create_dir_all_private(&log_dir).unwrap();
+    (alice_root, bob_root, log_dir)
+}
 
+async fn loopback_servers() -> (
+    nostr_sdk::local_relay::LocalRelay,
+    String,
+    LoopbackBlossomServer,
+) {
     let relay = harness_relay_builder()
         .addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
         .build();
     relay.run().await.unwrap();
     let relay_url = relay.url().await.to_string();
     let blossom = LoopbackBlossomServer::start().await.unwrap();
+    (relay, relay_url, blossom)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rolling_upgrade_reopens_persisted_classical_node_with_pq_without_losing_state() {
+    let root = tempfile::tempdir().unwrap();
+    let (alice_root, bob_root, log_dir) = node_directories(root.path());
+    let (_relay, relay_url, blossom) = loopback_servers().await;
     let blossom_urls = vec![blossom.url().to_owned()];
 
     let mut alice = NodeClient::spawn("alice", node_binary(), &[], &log_dir.join("alice.log"));
@@ -219,19 +232,8 @@ async fn rolling_upgrade_classical_to_pq_converges_on_single_reinit_successor() 
     );
 
     let root = tempfile::tempdir().unwrap();
-    let alice_root = root.path().join("alice");
-    let bob_root = root.path().join("bob");
-    let log_dir = root.path().join("logs");
-    fs_private::create_dir_all_private(&alice_root).unwrap();
-    fs_private::create_dir_all_private(&bob_root).unwrap();
-    fs_private::create_dir_all_private(&log_dir).unwrap();
-
-    let relay = harness_relay_builder()
-        .addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
-        .build();
-    relay.run().await.unwrap();
-    let relay_url = relay.url().await.to_string();
-    let blossom = LoopbackBlossomServer::start().await.unwrap();
+    let (alice_root, bob_root, log_dir) = node_directories(root.path());
+    let (_relay, relay_url, blossom) = loopback_servers().await;
     let blossom_urls = vec![blossom.url().to_owned()];
 
     run_rolling_upgrade_reinit_journey(

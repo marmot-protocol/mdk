@@ -1163,9 +1163,34 @@ fn stale_backlog_sample_cannot_enter_new_grant() {
 }
 
 #[cfg(feature = "product-analytics-export")]
+async fn loopback_collector() -> (
+    tokio::net::TcpListener,
+    ProductAnalytics,
+    Arc<super::fixtures::FakeClock>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (c, clock) = configured();
+    clock.wall.store(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        Ordering::Relaxed,
+    );
+    let mut config = c.lock().config.clone();
+    config.events_endpoint = Some(format!(
+        "http://{}/api/v0/events",
+        listener.local_addr().unwrap()
+    ));
+    c.configure(config, String::new()).unwrap();
+    grant(&c);
+    (listener, c, clock)
+}
+
+#[cfg(feature = "product-analytics-export")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejection_suspends_only_product_and_ambiguous_failure_is_not_retried() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     crate::collector_host_safety::hand_in_direct_http_builder();
     for (status, expire_during_retry) in [
         (400u16, false),
@@ -1182,22 +1207,7 @@ async fn rejection_suspends_only_product_and_ambiguous_failure_is_not_retried() 
         (429, false),
         (429, true),
     ] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (c, clock) = configured();
-        clock.wall.store(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-            Ordering::Relaxed,
-        );
-        let mut config = c.lock().config.clone();
-        config.events_endpoint = Some(format!(
-            "http://{}/api/v0/events",
-            listener.local_addr().unwrap()
-        ));
-        c.configure(config, String::new()).unwrap();
-        grant(&c);
+        let (listener, c, clock) = loopback_collector().await;
         let permit = c.permit().unwrap();
         c.activity(ProductAnalyticsActivity::Foreground);
         let requests = Arc::new(AtomicU64::new(0));
@@ -1205,27 +1215,7 @@ async fn rejection_suspends_only_product_and_ambiguous_failure_is_not_retried() 
         let server = tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut bytes = Vec::new();
-                loop {
-                    let mut buffer = [0u8; 4096];
-                    let n = socket.read(&mut buffer).await.unwrap();
-                    assert!(n > 0);
-                    bytes.extend_from_slice(&buffer[..n]);
-                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let headers = std::str::from_utf8(&bytes[..end]).unwrap();
-                        let length: usize = headers
-                            .lines()
-                            .find_map(|line| {
-                                line.to_ascii_lowercase()
-                                    .strip_prefix("content-length: ")
-                                    .map(|v| v.parse().unwrap())
-                            })
-                            .unwrap();
-                        if bytes.len() >= end + 4 + length {
-                            break;
-                        }
-                    }
-                }
+                read_product_body(&mut socket, |_| ()).await;
                 let index = accepted.fetch_add(1, Ordering::Relaxed);
                 if expire_during_retry {
                     clock
@@ -1280,24 +1270,9 @@ async fn rejection_suspends_only_product_and_ambiguous_failure_is_not_retried() 
 #[cfg(feature = "product-analytics-export")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bounded_flush_drains_multiple_batches_without_reviving_old_senders() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     crate::collector_host_safety::hand_in_direct_http_builder();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (c, clock) = configured();
-    clock.wall.store(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-        Ordering::Relaxed,
-    );
-    let mut config = c.lock().config.clone();
-    config.events_endpoint = Some(format!(
-        "http://{}/api/v0/events",
-        listener.local_addr().unwrap()
-    ));
-    c.configure(config, String::new()).unwrap();
-    grant(&c);
+    let (listener, c, _clock) = loopback_collector().await;
     let old = c.permit().unwrap();
     c.activity(ProductAnalyticsActivity::Foreground);
     for _ in 0..50 {
@@ -1314,30 +1289,7 @@ async fn bounded_flush_drains_multiple_batches_without_reviving_old_senders() {
         let mut batch_sizes = Vec::new();
         for _ in 0..3 {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            let batch = loop {
-                let mut buffer = [0u8; 4096];
-                let n = socket.read(&mut buffer).await.unwrap();
-                assert!(n > 0);
-                bytes.extend_from_slice(&buffer[..n]);
-                if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let headers = std::str::from_utf8(&bytes[..end]).unwrap();
-                    let length: usize = headers
-                        .lines()
-                        .find_map(|line| {
-                            line.to_ascii_lowercase()
-                                .strip_prefix("content-length: ")
-                                .map(|v| v.parse().unwrap())
-                        })
-                        .unwrap();
-                    if bytes.len() >= end + 4 + length {
-                        break serde_json::from_slice::<Vec<serde_json::Value>>(
-                            &bytes[end + 4..end + 4 + length],
-                        )
-                        .unwrap();
-                    }
-                }
-            };
+            let batch = read_product_batch(&mut socket).await;
             batch_sizes.push(batch.len());
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -2283,6 +2235,14 @@ fn backlog_sources_are_bounded_and_existing_sources_can_update_at_capacity() {
 
 #[cfg(feature = "product-analytics-export")]
 async fn read_product_batch(stream: &mut tokio::net::TcpStream) -> Vec<serde_json::Value> {
+    read_product_body(stream, |body| serde_json::from_slice(body).unwrap()).await
+}
+
+#[cfg(feature = "product-analytics-export")]
+async fn read_product_body<T>(
+    stream: &mut tokio::net::TcpStream,
+    decode: impl FnOnce(&[u8]) -> T,
+) -> T {
     use tokio::io::AsyncReadExt;
     let mut bytes = Vec::new();
     loop {
@@ -2301,7 +2261,7 @@ async fn read_product_batch(stream: &mut tokio::net::TcpStream) -> Vec<serde_jso
                 })
                 .unwrap();
             if bytes.len() >= end + 4 + content_length {
-                return serde_json::from_slice(&bytes[end + 4..end + 4 + content_length]).unwrap();
+                return decode(&bytes[end + 4..end + 4 + content_length]);
             }
         }
     }
@@ -2474,22 +2434,7 @@ async fn delivery_retry_budget_and_long_cooldowns_drop_an_unaccepted_batch_once(
     use tokio::io::AsyncWriteExt;
     crate::collector_host_safety::hand_in_direct_http_builder();
     for (retry_after, expected_attempts) in [("0", 4), ("301", 1)] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (collector, clock) = configured();
-        clock.wall.store(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-            Ordering::Relaxed,
-        );
-        let mut config = collector.lock().config.clone();
-        config.events_endpoint = Some(format!(
-            "http://{}/api/v0/events",
-            listener.local_addr().unwrap()
-        ));
-        collector.configure(config, String::new()).unwrap();
-        grant(&collector);
+        let (listener, collector, _clock) = loopback_collector().await;
         collector.activity(ProductAnalyticsActivity::Foreground);
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let observed = attempts.clone();
@@ -2582,22 +2527,7 @@ async fn refused_resolution_backoff_and_expiry_drop_the_detached_batch_once() {
 async fn detached_delivery_cancellation_and_flush_deadline_preserve_generation_accounting() {
     crate::collector_host_safety::hand_in_direct_http_builder();
     for stop in ["revoke", "abort", "flush_deadline"] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (collector, clock) = configured();
-        clock.wall.store(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-            Ordering::Relaxed,
-        );
-        let mut config = collector.lock().config.clone();
-        config.events_endpoint = Some(format!(
-            "http://{}/api/v0/events",
-            listener.local_addr().unwrap()
-        ));
-        collector.configure(config, String::new()).unwrap();
-        grant(&collector);
+        let (listener, collector, _clock) = loopback_collector().await;
         let old = collector.permit().unwrap();
         collector.activity(ProductAnalyticsActivity::Foreground);
         let (received, request_received) = tokio::sync::oneshot::channel();

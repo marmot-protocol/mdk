@@ -459,6 +459,24 @@ pub fn generate_cross_route_restart_permutation_family(
         .collect()
 }
 
+fn cross_route_client_state(client: &str) -> [TraceExpectation; 2] {
+    [
+        TraceExpectation::ClientState {
+            client: client.to_owned(),
+            epoch: 5,
+            member_count: 4,
+            received_payloads: None,
+            added_members: None,
+            removed_members: None,
+        },
+        TraceExpectation::GroupProfile {
+            client: client.to_owned(),
+            name: "zeta-branch-depth-two".into(),
+            description: String::new(),
+        },
+    ]
+}
+
 /// Generate one indexed cross-route restart case without regenerating prior
 /// catalog entries.
 pub fn generate_cross_route_restart_permutation_case(
@@ -479,20 +497,8 @@ pub fn generate_cross_route_restart_permutation_case(
         member_count: Some(4),
     }];
     for client in &clients {
+        expected_outcomes.extend(cross_route_client_state(client));
         expected_outcomes.extend([
-            TraceExpectation::ClientState {
-                client: client.clone(),
-                epoch: 5,
-                member_count: 4,
-                received_payloads: None,
-                added_members: None,
-                removed_members: None,
-            },
-            TraceExpectation::GroupProfile {
-                client: client.clone(),
-                name: "zeta-branch-depth-two".into(),
-                description: String::new(),
-            },
             TraceExpectation::ApplicationPayloadMultiset {
                 client: client.clone(),
                 payloads: expected_payloads.clone(),
@@ -555,20 +561,8 @@ pub fn generate_cross_route_exact_restart_permutation_case(
         },
     ];
     for client in &clients {
+        expected_outcomes.extend(cross_route_client_state(client));
         expected_outcomes.extend([
-            TraceExpectation::ClientState {
-                client: client.clone(),
-                epoch: 5,
-                member_count: 4,
-                received_payloads: None,
-                added_members: None,
-                removed_members: None,
-            },
-            TraceExpectation::GroupProfile {
-                client: client.clone(),
-                name: "zeta-branch-depth-two".into(),
-                description: String::new(),
-            },
             // Public app-runtime projections include sender-visible accepted events and
             // therefore expect all probes plus the witness. Exact retained-engine
             // projections contain only payloads received/decrypted by this client, so
@@ -1804,6 +1798,48 @@ fn convergence_chaos_large_partitioned_storm(
     (scenario, expected)
 }
 
+fn finish_commit_storm(
+    rng: &mut StdRng,
+    case_index: u64,
+    clients: Vec<String>,
+    committers: &[String],
+    mut steps: Vec<ScenarioStep>,
+) -> (ScenarioSpec, Vec<TraceExpectation>) {
+    // Vary which queued commit is duplicated and how the queue is reordered
+    // from the seed. Convergence and per-committer confirmation are invariant
+    // under delivery schedule, so the expectations stay fixed while distinct
+    // seeds drive distinct adversarial commit-delivery orders.
+    let duplicate_index = rng.gen_range(0..committers.len());
+    let duplicate_selector = commit_selector(&committers[duplicate_index]);
+    steps.push(ScenarioStep::DuplicateMessage {
+        selector: duplicate_selector.clone(),
+    });
+    let mut queued = committers
+        .iter()
+        .map(|committer| commit_selector(committer))
+        .collect::<Vec<_>>();
+    queued.insert(duplicate_index + 1, with_occurrence(duplicate_selector, 1));
+    steps.push(ScenarioStep::ReorderMessages {
+        order: reorder_selectors(&queued, &shuffled_order(rng, queued.len())),
+    });
+    steps.push(ScenarioStep::DeliverAll);
+    steps.push(tick_vec(committers.to_vec()));
+    steps.push(observe_vec(committers.to_vec()));
+
+    let scenario = ScenarioSpec {
+        name: format!("convergence-chaos/v1/case-{case_index}"),
+        spec_version: "2".into(),
+        topology: Default::default(),
+        clients,
+        steps,
+    };
+    let expected = vec![
+        confirmed(1, "alice", "create"),
+        clients_converged_vec(committers.to_vec(), Some(2), Some(21)),
+    ];
+    (scenario, expected)
+}
+
 fn convergence_chaos_large_commit_storm(
     rng: &mut StdRng,
     case_index: u64,
@@ -1827,38 +1863,8 @@ fn convergence_chaos_large_commit_storm(
     for committer in &committers {
         steps.push(confirmed_step(committer, &format!("{committer}-update")));
     }
-    // Vary which queued commit is duplicated and how the queue is reordered
-    // from the seed. Convergence and per-committer confirmation are invariant
-    // under delivery schedule, so the expectations stay fixed while distinct
-    // seeds drive distinct adversarial commit-delivery orders.
-    let duplicate_index = rng.gen_range(0..committers.len());
-    let duplicate_selector = commit_selector(&committers[duplicate_index]);
-    steps.push(ScenarioStep::DuplicateMessage {
-        selector: duplicate_selector.clone(),
-    });
-    let mut queued = committers
-        .iter()
-        .map(|committer| commit_selector(committer))
-        .collect::<Vec<_>>();
-    queued.insert(duplicate_index + 1, with_occurrence(duplicate_selector, 1));
-    steps.push(ScenarioStep::ReorderMessages {
-        order: reorder_selectors(&queued, &shuffled_order(rng, queued.len())),
-    });
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(committers.clone()));
-    steps.push(observe_vec(committers.clone()));
-
-    let scenario = ScenarioSpec {
-        name: format!("convergence-chaos/v1/case-{case_index}"),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients,
-        steps,
-    };
-    let mut expected = vec![
-        confirmed(1, "alice", "create"),
-        clients_converged_vec(committers.clone(), Some(2), Some(21)),
-    ];
+    let (scenario, mut expected) =
+        finish_commit_storm(rng, case_index, clients, &committers, steps);
     for (offset, committer) in committers.iter().enumerate() {
         expected.push(confirmed(
             13 + offset,
@@ -1918,36 +1924,8 @@ fn convergence_chaos_large_mixed_message_commit_storm(
             &format!("{committer}-mixed-update"),
         ));
     }
-    // Vary the commit-storm duplicate target and reorder from the seed.
-    // Convergence and per-committer confirmation are schedule-invariant.
-    let duplicate_index = rng.gen_range(0..committers.len());
-    let duplicate_selector = commit_selector(&committers[duplicate_index]);
-    steps.push(ScenarioStep::DuplicateMessage {
-        selector: duplicate_selector.clone(),
-    });
-    let mut queued = committers
-        .iter()
-        .map(|committer| commit_selector(committer))
-        .collect::<Vec<_>>();
-    queued.insert(duplicate_index + 1, with_occurrence(duplicate_selector, 1));
-    steps.push(ScenarioStep::ReorderMessages {
-        order: reorder_selectors(&queued, &shuffled_order(rng, queued.len())),
-    });
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(tick_vec(committers.clone()));
-    steps.push(observe_vec(committers.clone()));
-
-    let scenario = ScenarioSpec {
-        name: format!("convergence-chaos/v1/case-{case_index}"),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients,
-        steps,
-    };
-    let mut expected = vec![
-        confirmed(1, "alice", "create"),
-        clients_converged_vec(committers.clone(), Some(2), Some(21)),
-    ];
+    let (scenario, mut expected) =
+        finish_commit_storm(rng, case_index, clients, &committers, steps);
     for (offset, committer) in committers.iter().enumerate() {
         expected.push(confirmed(
             36 + offset,

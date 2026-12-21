@@ -612,65 +612,28 @@ mod tests {
                 .unwrap();
         let sealed = seal_to_recovery_key(&crypto, &tagged, CONTEXT, b"archive key").unwrap();
 
-        assert_eq!(
+        let open = |words, context: &[u8], ciphertext: &[u8]| {
             open_with_recovery_key_v2(
                 &crypto,
-                &entropy,
+                words,
                 RecoveryKeyHpkeSuite::DEFAULT_V2,
-                CONTEXT,
-                &sealed
+                context,
+                ciphertext,
             )
-            .unwrap(),
+            .unwrap()
+        };
+        assert_eq!(
+            open(&entropy, CONTEXT, &sealed),
             Some(SecretBytes::new(b"archive key".to_vec()))
         );
-        assert_eq!(
-            open_with_recovery_key_v2(
-                &crypto,
-                &entropy,
-                RecoveryKeyHpkeSuite::DEFAULT_V2,
-                b"another",
-                &sealed
-            )
-            .unwrap(),
-            None
-        );
-        assert_eq!(
-            open_with_recovery_key_v2(
-                &crypto,
-                &[4; RECOVERY_V2_ENTROPY_LEN],
-                RecoveryKeyHpkeSuite::DEFAULT_V2,
-                CONTEXT,
-                &sealed
-            )
-            .unwrap(),
-            None
-        );
+        assert_eq!(open(&entropy, b"another", &sealed), None);
+        assert_eq!(open(&[4; RECOVERY_V2_ENTROPY_LEN], CONTEXT, &sealed), None);
         let mut flipped = sealed.clone();
         *flipped.last_mut().unwrap() ^= 0x01;
-        assert_eq!(
-            open_with_recovery_key_v2(
-                &crypto,
-                &entropy,
-                RecoveryKeyHpkeSuite::DEFAULT_V2,
-                CONTEXT,
-                &flipped
-            )
-            .unwrap(),
-            None
-        );
+        assert_eq!(open(&entropy, CONTEXT, &flipped), None);
         let mut trailing = sealed;
         trailing.push(0);
-        assert_eq!(
-            open_with_recovery_key_v2(
-                &crypto,
-                &entropy,
-                RecoveryKeyHpkeSuite::DEFAULT_V2,
-                CONTEXT,
-                &trailing
-            )
-            .unwrap(),
-            None
-        );
+        assert_eq!(open(&entropy, CONTEXT, &trailing), None);
     }
 
     #[test]
@@ -772,12 +735,10 @@ mod tests {
 
         // v1 label separation
         let v1_entropy = [5; RECOVERY_V1_ENTROPY_LEN];
-        let v1_public = derive_recovery_key_pair_v1(&crypto, &v1_entropy)
-            .unwrap()
-            .public;
         let v1_pair = derive_recovery_key_pair_v1(&crypto, &v1_entropy).unwrap();
         let backup_info = b"\x15MLS 1.0 Marmot Backup\x18backup id and index hash";
-        let v1_sealed = seal_to_recovery_key(&crypto, &v1_public, CONTEXT, b"archive key").unwrap();
+        let v1_sealed =
+            seal_to_recovery_key(&crypto, &v1_pair.public, CONTEXT, b"archive key").unwrap();
         let v1_ciphertext = HpkeCiphertext::tls_deserialize_exact(&v1_sealed).unwrap();
         assert_eq!(
             crypto
@@ -794,7 +755,7 @@ mod tests {
         let independently_sealed = crypto
             .hpke_seal(
                 RECOVERY_CIPHERSUITE_V1.hpke_config(),
-                &v1_public,
+                &v1_pair.public,
                 backup_info,
                 &[],
                 b"independent backup",
@@ -810,7 +771,7 @@ mod tests {
         let as_history = seal_history(
             &crypto,
             RECOVERY_CIPHERSUITE_V1,
-            &v1_public,
+            &v1_pair.public,
             CONTEXT,
             b"archive key",
         )

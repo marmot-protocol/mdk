@@ -469,10 +469,7 @@ fn prune_control(control: StoredAppEvent) -> crate::TimelineMessageRecord {
              END;",
     );
 
-    assert_pruned_one(&app);
-
-    let timeline = timeline_aa(&app);
-    assert_eq!(timeline.messages.len(), 1);
+    let timeline = prune_one_event(&app);
     let target = timeline.messages.into_iter().next().unwrap();
     assert_eq!(target.message_id_hex, "target");
     target
@@ -504,29 +501,39 @@ fn create_trusted_group(app: &SqliteAppStorage, id: &str, package: &str) {
     .unwrap();
 }
 
+impl StoredAccountGroup {
+    pub(crate) fn test_member(group_id_hex: &str) -> Self {
+        Self {
+            group_id_hex: group_id_hex.to_owned(),
+            endpoint: String::new(),
+            profile_name: String::new(),
+            profile_description: String::new(),
+            image_hash_hex: String::new(),
+            image_key_hex: String::new(),
+            image_nonce_hex: String::new(),
+            image_upload_key_hex: String::new(),
+            image_media_type: None,
+            admin_keys_hex: String::new(),
+            archived: false,
+            pending_confirmation: false,
+            member_count: None,
+            direct_member_ids_hex: None,
+            presentation_member_ids_hex: None,
+            welcomer_account_id_hex: None,
+            via_welcome_message_id_hex: None,
+            nostr_routing_last_epoch: 0,
+            prior_nostr_routes: Vec::new(),
+            self_membership: SelfMembership::Member,
+            reinitialized: false,
+            components: Vec::new(),
+        }
+    }
+}
+
 fn group(id: &str, name: &str) -> StoredAccountGroup {
     StoredAccountGroup {
-        group_id_hex: id.to_owned(),
         endpoint: "wss://relay.example".to_owned(),
         profile_name: name.to_owned(),
-        profile_description: String::new(),
-        image_hash_hex: String::new(),
-        image_key_hex: String::new(),
-        image_nonce_hex: String::new(),
-        image_upload_key_hex: String::new(),
-        image_media_type: None,
-        admin_keys_hex: String::new(),
-        archived: false,
-        pending_confirmation: false,
-        member_count: None,
-        direct_member_ids_hex: None,
-        presentation_member_ids_hex: None,
-        welcomer_account_id_hex: None,
-        via_welcome_message_id_hex: None,
-        nostr_routing_last_epoch: 0,
-        prior_nostr_routes: Vec::new(),
-        self_membership: SelfMembership::Member,
-        reinitialized: false,
         components: vec![
             StoredAccountGroupComponent {
                 component_id: 0x8001,
@@ -539,6 +546,7 @@ fn group(id: &str, name: &str) -> StoredAccountGroup {
                 component_data_hex: "0304".to_owned(),
             },
         ],
+        ..StoredAccountGroup::test_member(id)
     }
 }
 
@@ -2034,6 +2042,13 @@ fn secure_delete_pragma(store: &SqliteAccountStorage) -> i64 {
         .unwrap()
 }
 
+fn prune_one_event(app: &SqliteAppStorage) -> crate::TimelinePage {
+    assert_pruned_one(app);
+    let timeline = timeline_aa(app);
+    assert_eq!(timeline.messages.len(), 1);
+    timeline
+}
+
 #[test]
 fn prune_app_events_before_does_not_delete_surviving_timeline_rows() {
     let store = SqliteAccountStorage::in_memory().unwrap();
@@ -2053,10 +2068,7 @@ fn prune_app_events_before_does_not_delete_surviving_timeline_rows() {
         .unwrap();
     }
 
-    assert_pruned_one(&app);
-
-    let timeline = timeline_aa(&app);
-    assert_eq!(timeline.messages.len(), 1);
+    let timeline = prune_one_event(&app);
     assert_eq!(timeline.messages[0].message_id_hex, "new-aa");
 }
 
@@ -2118,10 +2130,7 @@ fn prune_app_events_before_does_not_reproject_replies_when_parent_is_pruned() {
         .unwrap();
     }
 
-    assert_pruned_one(&app);
-
-    let timeline = timeline_aa(&app);
-    assert_eq!(timeline.messages.len(), 1);
+    let timeline = prune_one_event(&app);
     let reply = &timeline.messages[0];
     assert_eq!(reply.message_id_hex, "reply");
     assert_eq!(reply.reply_to_message_id_hex.as_deref(), Some("old-parent"));
@@ -2894,14 +2903,23 @@ fn push_registration_preserves_progress_on_resume_and_requeues_changed_routing()
     assert_eq!(store.pending_push_registration_removals().unwrap().len(), 2);
 }
 
-#[test]
-fn push_registration_completion_is_version_guarded_and_membership_scoped() {
+fn initial_push_registration(
+    groups: Vec<StoredAccountGroup>,
+    fingerprint: &str,
+) -> (SqliteAppStorage, AccountPushRegistration) {
     let store = memory_app();
-    save_groups(&store, 16, vec![group("aa", "alpha"), group("bb", "beta")]);
-    let mut registration = alice_registration("first");
+    save_groups(&store, 16, groups);
+    let registration = alice_registration(fingerprint);
     store
         .upsert_push_registration(registration.clone(), vec![1])
         .unwrap();
+    (store, registration)
+}
+
+#[test]
+fn push_registration_completion_is_version_guarded_and_membership_scoped() {
+    let (store, mut registration) =
+        initial_push_registration(vec![group("aa", "alpha"), group("bb", "beta")], "first");
     store
         .set_group_self_membership("bb", SelfMembership::Left)
         .unwrap();
@@ -2939,14 +2957,9 @@ fn current_push_registration_share_requeues_a_completed_revision() {
         .unwrap();
     let registration = |label: &str, fingerprint: &str, at: i64| AccountPushRegistration {
         account_label: label.to_owned(),
-        account_id_hex: "11".repeat(32),
-        platform: 1,
-        token_fingerprint: fingerprint.to_owned(),
-        server_pubkey_hex: "22".repeat(32),
-        relay_hint: None,
         created_at_ms: at,
         updated_at_ms: at,
-        last_shared_at_ms: None,
+        ..alice_registration(fingerprint)
     };
     store
         .upsert_push_registration(registration("legacy", "legacy", 30), vec![3])
@@ -3069,12 +3082,8 @@ fn a_reinit_stitch_queues_the_heads_push_share_with_the_edge() {
 
 #[test]
 fn push_registration_rotation_and_clear_queue_durable_removals() {
-    let store = memory_app();
-    save_groups(&store, 16, vec![group("aa", "alpha"), group("bb", "beta")]);
-    let mut registration = alice_registration("first");
-    store
-        .upsert_push_registration(registration.clone(), vec![1])
-        .unwrap();
+    let (store, mut registration) =
+        initial_push_registration(vec![group("aa", "alpha"), group("bb", "beta")], "first");
 
     registration.token_fingerprint = "same-key-refresh".to_owned();
     registration.updated_at_ms = 11;
@@ -3130,12 +3139,8 @@ fn push_registration_rotation_and_clear_queue_durable_removals() {
 
 #[test]
 fn push_registration_removal_outbox_preserves_same_server_revisions() {
-    let store = memory_app();
-    save_groups(&store, 16, vec![group("aa", "alpha")]);
-    let mut registration = alice_registration("token-a");
-    store
-        .upsert_push_registration(registration.clone(), vec![1])
-        .unwrap();
+    let (store, mut registration) =
+        initial_push_registration(vec![group("aa", "alpha")], "token-a");
     store.clear_push_registration("alice").unwrap();
 
     registration.token_fingerprint = "token-b".to_owned();

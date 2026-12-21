@@ -33,7 +33,12 @@ unsafe fn input_text(value: *const c_char) -> Result<String, u32> {
         .map_err(|_| StoreStatus::Failed as u32)
 }
 
-unsafe extern "C" fn has_label(data: *mut c_void, key: *const c_char, out: *mut u8) -> u32 {
+unsafe fn has_key(
+    data: *mut c_void,
+    key: *const c_char,
+    out: *mut u8,
+    matches: impl Fn(&(String, String), &str) -> bool,
+) -> u32 {
     let Ok(key) = (unsafe { input_text(key) }) else {
         return StoreStatus::Failed as u32;
     };
@@ -41,20 +46,36 @@ unsafe extern "C" fn has_label(data: *mut c_void, key: *const c_char, out: *mut 
     let Ok(entries) = vault.0.lock() else {
         return StoreStatus::Failed as u32;
     };
-    unsafe { out.write(u8::from(entries.keys().any(|(label, _)| label == &key))) };
+    unsafe { out.write(u8::from(entries.keys().any(|entry| matches(entry, &key)))) };
     StoreStatus::Ok as u32
 }
 
+unsafe extern "C" fn has_label(data: *mut c_void, key: *const c_char, out: *mut u8) -> u32 {
+    unsafe { has_key(data, key, out, |(label, _), key| label == key) }
+}
+
 unsafe extern "C" fn has_account(data: *mut c_void, key: *const c_char, out: *mut u8) -> u32 {
-    let Ok(key) = (unsafe { input_text(key) }) else {
+    unsafe { has_key(data, key, out, |(_, account), key| account == key) }
+}
+
+unsafe fn with_entry(
+    data: *mut c_void,
+    label: *const c_char,
+    account: *const c_char,
+    apply: impl FnOnce(
+        &mut std::collections::HashMap<(String, String), String>,
+        (String, String),
+    ) -> u32,
+) -> u32 {
+    let (Ok(label), Ok(account)) = (unsafe { input_text(label) }, unsafe { input_text(account) })
+    else {
         return StoreStatus::Failed as u32;
     };
     let vault = unsafe { &*(data as *const Vault) };
-    let Ok(entries) = vault.0.lock() else {
+    let Ok(mut entries) = vault.0.lock() else {
         return StoreStatus::Failed as u32;
     };
-    unsafe { out.write(u8::from(entries.keys().any(|(_, account)| account == &key))) };
-    StoreStatus::Ok as u32
+    apply(&mut entries, (label, account))
 }
 
 unsafe extern "C" fn store_write(
@@ -84,22 +105,18 @@ unsafe extern "C" fn store_load(
     account: *const c_char,
     out: *mut *mut c_char,
 ) -> u32 {
-    let (Ok(label), Ok(account)) = (unsafe { input_text(label) }, unsafe { input_text(account) })
-    else {
-        return StoreStatus::Failed as u32;
-    };
-    let vault = unsafe { &*(data as *const Vault) };
-    let Ok(entries) = vault.0.lock() else {
-        return StoreStatus::Failed as u32;
-    };
-    let Some(secret) = entries.get(&(label, account)) else {
-        return StoreStatus::NotFound as u32;
-    };
-    let Ok(secret) = CString::new(secret.as_str()) else {
-        return StoreStatus::Failed as u32;
-    };
-    unsafe { out.write(secret.into_raw()) };
-    StoreStatus::Ok as u32
+    unsafe {
+        with_entry(data, label, account, |entries, key| {
+            let Some(secret) = entries.get(&key) else {
+                return StoreStatus::NotFound as u32;
+            };
+            let Ok(secret) = CString::new(secret.as_str()) else {
+                return StoreStatus::Failed as u32;
+            };
+            out.write(secret.into_raw());
+            StoreStatus::Ok as u32
+        })
+    }
 }
 
 unsafe extern "C" fn store_remove(
@@ -107,16 +124,12 @@ unsafe extern "C" fn store_remove(
     label: *const c_char,
     account: *const c_char,
 ) -> u32 {
-    let (Ok(label), Ok(account)) = (unsafe { input_text(label) }, unsafe { input_text(account) })
-    else {
-        return StoreStatus::Failed as u32;
-    };
-    let vault = unsafe { &*(data as *const Vault) };
-    let Ok(mut entries) = vault.0.lock() else {
-        return StoreStatus::Failed as u32;
-    };
-    entries.remove(&(label, account));
-    StoreStatus::Ok as u32
+    unsafe {
+        with_entry(data, label, account, |entries, key| {
+            entries.remove(&key);
+            StoreStatus::Ok as u32
+        })
+    }
 }
 
 unsafe extern "C" fn store_free(_: *mut c_void, value: *mut c_char) {

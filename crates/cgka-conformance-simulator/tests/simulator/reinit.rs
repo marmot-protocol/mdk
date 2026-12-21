@@ -11,12 +11,7 @@ use cgka_traits::group::ProtocolProfile;
 
 const PQ_SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; 32];
-    let n = name.len().min(32);
-    out[..n].copy_from_slice(&name[..n]);
-    out
-}
+use super::canonical_scenarios::pad32;
 
 mod pq_simulator {
     use super::*;

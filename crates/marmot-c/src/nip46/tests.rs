@@ -417,75 +417,37 @@ fn nip46_owner_and_review() {
         MarmotStatus::NullPointer
     );
     let mut onboarding = std::ptr::dangling_mut();
+    let begin = |owner, flags, out| unsafe {
+        marmot_begin_nip46_onboarding(
+            owner,
+            session.0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            flags,
+            out,
+        )
+    };
     assert_eq!(
-        unsafe {
-            marmot_begin_nip46_onboarding(
-                other.0,
-                session.0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                0,
-                &mut onboarding,
-            )
-        },
+        begin(other.0, 0, &mut onboarding),
         MarmotStatus::InvalidArgument
     );
     assert!(onboarding.is_null());
     assert_eq!(
-        unsafe {
-            marmot_begin_nip46_onboarding(
-                client.0,
-                session.0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                0x80,
-                &mut onboarding,
-            )
-        },
+        begin(client.0, 0x80, &mut onboarding),
         MarmotStatus::InvalidArgument
     );
     assert!(onboarding.is_null());
     assert_eq!(
-        unsafe {
-            marmot_begin_nip46_onboarding(
-                client.0,
-                session.0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                0,
-                &mut onboarding,
-            )
-        },
+        begin(client.0, 0, &mut onboarding),
         MarmotStatus::ExternalSignerUnavailable
     );
     assert!(onboarding.is_null());
     assert_eq!(
-        unsafe {
-            marmot_begin_nip46_onboarding(
-                client.0,
-                session.0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                0,
-                std::ptr::null_mut(),
-            )
-        },
+        begin(client.0, 0, std::ptr::null_mut()),
         MarmotStatus::NullPointer
     );
     let account = std::ffi::CString::new("unknown").unwrap();

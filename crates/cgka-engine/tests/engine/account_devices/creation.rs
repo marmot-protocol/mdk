@@ -124,14 +124,7 @@ fn a_host_cannot_supply_account_devices_data_at_creation() {
         (vec![bob_kp.clone(), dave_kp.clone()], vec![0x01]),
     ] {
         let refused = alice.engine.create_group_with_optional_app_components(
-            CreateGroupRequest {
-                name: "account-devices".into(),
-                description: String::new(),
-                members,
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            },
+            group_request("account-devices", members),
             vec![AppComponentData {
                 component_id: ACCOUNT_DEVICES_COMPONENT_ID,
                 data,
@@ -179,17 +172,7 @@ fn a_member_adds_and_removes_its_own_devices_from_the_start() {
 
     let mut laptop = new.remove(0);
     let sibling = handed(&mut laptop, slot(2), slot(1));
-    let SendResult::GroupEvolution {
-        msg,
-        welcomes,
-        pending,
-    } = bob
-        .engine
-        .send(add_own_devices(&gid, vec![sibling]))
-        .unwrap()
-    else {
-        panic!("expected GroupEvolution")
-    };
+    let (msg, welcomes, pending) = bob.stage_evolution(add_own_devices(&gid, vec![sibling]));
     assert!(welcomes.is_empty(), "{welcomes:?}");
     bob.engine.confirm_published(pending).unwrap();
     assert_accepted(&mut alice, &route_to_group(&msg, &gid), &gid);

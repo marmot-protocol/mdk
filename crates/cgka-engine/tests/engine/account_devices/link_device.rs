@@ -16,10 +16,10 @@ use super::device_roster::{
 use super::send_intents::{pending_proposals, queue, store_pending_add};
 use super::support::raw_inbox::raw_seal;
 use super::*;
-use cgka_engine::engine::{OutboundWelcomeStatus, WelcomeWithdrawal};
+use cgka_engine::engine::WelcomeWithdrawal;
 use cgka_traits::app_components::{
-    DeviceEntryV1, DeviceRosterOperationV1, DeviceRosterUpdateV1, MAX_LEAVES_PER_ACCOUNT,
-    RejectedSlotReasonV1, RejectedSlotV1, encode_device_roster_update_v1,
+    DeviceEntryV1, DeviceRosterOperationV1, MAX_LEAVES_PER_ACCOUNT, RejectedSlotReasonV1,
+    RejectedSlotV1,
 };
 use cgka_traits::engine::SealedWelcome;
 use openmls::prelude::ProposalOrRefType;
@@ -37,10 +37,6 @@ fn linked_entry(label: &str, key_package: &KeyPackage) -> DeviceEntryV1 {
     }
 }
 
-fn update(operations: Vec<DeviceRosterOperationV1>) -> Vec<u8> {
-    encode_device_roster_update_v1(&DeviceRosterUpdateV1::new(operations).unwrap()).unwrap()
-}
-
 fn link(
     gid: &GroupId,
     key_package: &KeyPackage,
@@ -49,9 +45,24 @@ fn link(
     SendIntent::LinkDevice {
         group_id: gid.clone(),
         key_package: key_package.clone(),
-        roster_update: update(operations),
+        roster_update: device_roster::update_bytes(operations),
         deliver_until: NO_WELCOME_DEADLINE,
     }
+}
+
+fn link_at(gid: &GroupId, key_package: &KeyPackage, n: u8, label: &str) -> SendIntent {
+    link(
+        gid,
+        key_package,
+        vec![DeviceRosterOperationV1::SetDevice(
+            slot(n),
+            linked_entry(label, key_package),
+        )],
+    )
+}
+
+fn tablet_link(gid: &GroupId, key_package: &KeyPackage) -> SendIntent {
+    link_at(gid, key_package, 3, "Tablet")
 }
 
 /// A link's Welcome keeps its delivery deadline, staged with the Commit and
@@ -62,25 +73,13 @@ fn a_links_welcome_keeps_its_delivery_deadline() {
     let (mut phone, _laptop, gid) = phone_and_laptop();
     let key_package = roster_device(b"alice").engine.fresh_key_package().unwrap();
     let deadline = Timestamp(1_700_000_600);
-    let mut intent = link(
-        &gid,
-        &key_package,
-        vec![DeviceRosterOperationV1::SetDevice(
-            slot(3),
-            linked_entry("Tablet", &key_package),
-        )],
-    );
+    let mut intent = tablet_link(&gid, &key_package);
     let SendIntent::LinkDevice { deliver_until, .. } = &mut intent else {
         unreachable!()
     };
     *deliver_until = deadline;
 
-    let SendResult::GroupEvolution {
-        welcomes, pending, ..
-    } = phone.engine.send(intent).unwrap()
-    else {
-        panic!("expected GroupEvolution")
-    };
+    let (_, welcomes, pending) = phone.stage_evolution(intent);
     let welcomes = seal_and_bind(&mut phone.engine, &welcomes);
     let id = &welcomes[0].id;
     assert!(phone.engine.sent_welcome_awaits_commit(id).unwrap());
@@ -96,17 +95,7 @@ fn a_links_welcome_keeps_its_delivery_deadline() {
         Some(deadline),
         "promotion keeps the deadline"
     );
-    assert!(matches!(
-        phone
-            .engine
-            .outbound_welcome_status(id, Timestamp(deadline.0 - 1))
-            .unwrap(),
-        OutboundWelcomeStatus::Owed { .. }
-    ));
-    assert_eq!(
-        phone.engine.outbound_welcome_status(id, deadline).unwrap(),
-        OutboundWelcomeStatus::PastDeadline
-    );
+    assert_welcome_deadline(&phone, id, deadline);
 }
 
 #[test]
@@ -125,14 +114,7 @@ fn a_link_adds_the_device_and_writes_its_entry_in_one_commit() {
         )],
     );
 
-    let SendResult::GroupEvolution {
-        msg,
-        welcomes,
-        pending,
-    } = phone.engine.send(intent).unwrap()
-    else {
-        panic!("expected GroupEvolution")
-    };
+    let (msg, welcomes, pending) = phone.stage_evolution(intent);
     let welcomes = seal_and_bind(&mut phone.engine, &welcomes);
     assert_eq!(welcomes.len(), 1, "one Welcome, for the linked device");
     phone.engine.confirm_published(pending).unwrap();
@@ -167,20 +149,8 @@ fn a_link_leaves_pending_proposals_alone() {
     assert_eq!(pending_proposals(&phone, &gid), 1);
 
     let key_package = roster_device(b"alice").engine.fresh_key_package().unwrap();
-    let intent = link(
-        &gid,
-        &key_package,
-        vec![DeviceRosterOperationV1::SetDevice(
-            slot(3),
-            linked_entry("Tablet", &key_package),
-        )],
-    );
-    let SendResult::GroupEvolution {
-        welcomes, pending, ..
-    } = phone.engine.send(intent).unwrap()
-    else {
-        panic!("expected GroupEvolution")
-    };
+    let intent = tablet_link(&gid, &key_package);
+    let (_, welcomes, pending) = phone.stage_evolution(intent);
     assert_eq!(welcomes.len(), 1);
     let group = load_group(&phone, &gid);
     let staged = group.pending_commit().expect("the Commit is staged");
@@ -288,11 +258,7 @@ fn a_refused_link_leaves_the_group_as_it_was() {
     );
     let laptops = laptop.engine.fresh_key_package().unwrap();
     assert_refused(
-        phone.engine.send(link(
-            &gid,
-            &laptops,
-            vec![set(3, linked_entry("Laptop", &laptops))],
-        )),
+        phone.engine.send(link_at(&gid, &laptops, 3, "Laptop")),
         "the device to link is already in the device group",
     );
 
@@ -314,15 +280,7 @@ fn a_refused_link_leaves_the_group_as_it_was() {
     assert_eq!(phone.engine.epoch(&gid).unwrap(), epoch);
     assert_eq!(roster_of(&phone, &gid), held);
     assert!(load_group(&phone, &gid).pending_commit().is_none());
-    send_commit(
-        &mut phone,
-        link(
-            &gid,
-            &key_package,
-            vec![set(3, linked_entry("Tablet", &key_package))],
-        ),
-        &gid,
-    );
+    send_commit(&mut phone, tablet_link(&gid, &key_package), &gid);
 }
 
 /// A link, and a removed slot's lone record (mdk#2761), each need a group
@@ -339,22 +297,11 @@ fn a_link_needs_a_device_group() {
     .unwrap();
     let mut tablet = roster_device(b"alice");
     let key_package = tablet.engine.fresh_key_package().unwrap();
-    let refused = alice.engine.send(link(
-        &gid,
-        &key_package,
-        vec![DeviceRosterOperationV1::SetDevice(
-            slot(3),
-            linked_entry("Tablet", &key_package),
-        )],
-    ));
+    let refused = alice.engine.send(tablet_link(&gid, &key_package));
     let refused_record = alice
         .engine
         .send(record_removed_slot(&gid, vec![removed_slot(3, None)]));
-    let refused_unlink = alice.engine.send(unlink(
-        &gid,
-        vec![0x44; 32],
-        vec![DeviceRosterOperationV1::RemoveDevice(slot(3))],
-    ));
+    let refused_unlink = alice.engine.send(undo_tablet_link(&gid, vec![0x44; 32]));
     for refused in [refused, refused_record, refused_unlink] {
         assert!(
             matches!(
@@ -375,11 +322,7 @@ fn a_device_joins_the_device_group_only_through_a_link() {
     let mut tablet = roster_device(b"alice");
     let epoch = phone.engine.epoch(&gid).unwrap();
     for intent in [
-        SendIntent::Invite {
-            group_id: gid.clone(),
-            key_packages: vec![tablet.engine.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        },
+        invite(&gid, tablet.engine.fresh_key_package().unwrap()),
         SendIntent::AddOwnAccountDevices {
             group_id: gid.clone(),
             siblings: vec![SiblingKeyPackage {
@@ -412,21 +355,8 @@ fn a_link_is_refused_not_queued_while_convergence_is_unsettled() {
     let (mut phone, mut laptop, gid) = phone_and_laptop();
     let mut tablet = roster_device(b"alice");
     let key_package = tablet.engine.fresh_key_package().unwrap();
-    let intent = link(
-        &gid,
-        &key_package,
-        vec![DeviceRosterOperationV1::SetDevice(
-            slot(3),
-            linked_entry("Tablet", &key_package),
-        )],
-    );
-    let update = send_commit(
-        &mut laptop,
-        SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        },
-        &gid,
-    );
+    let intent = tablet_link(&gid, &key_package);
+    let update = send_commit(&mut laptop, self_update(&gid), &gid);
     buffer_unsettled(&mut phone, &update);
 
     let refused = phone.engine.send(intent.clone());
@@ -452,29 +382,11 @@ fn a_link_or_unlink_behind_a_queued_intent_is_refused() {
     let (mut phone, mut laptop, gid) = phone_and_laptop();
     let tablet = link_tablet(&mut phone, &mut laptop, &gid);
     let key_package = roster_device(b"alice").engine.fresh_key_package().unwrap();
-    queue(
-        &phone,
-        &gid,
-        b"waiting",
-        SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        },
-    );
+    queue(&phone, &gid, b"waiting", self_update(&gid));
 
     for intent in [
-        link(
-            &gid,
-            &key_package,
-            vec![DeviceRosterOperationV1::SetDevice(
-                slot(4),
-                linked_entry("Watch", &key_package),
-            )],
-        ),
-        unlink(
-            &gid,
-            signature_key(&tablet, &gid),
-            vec![DeviceRosterOperationV1::RemoveDevice(slot(3))],
-        ),
+        link_at(&gid, &key_package, 4, "Watch"),
+        undo_tablet_link(&gid, signature_key(&tablet, &gid)),
     ] {
         let refused = phone.engine.send(intent);
         assert!(
@@ -492,23 +404,8 @@ fn a_link_while_a_commit_is_in_flight_is_refused_as_unsettled() {
     let (mut phone, _laptop, gid) = phone_and_laptop();
     let mut tablet = roster_device(b"alice");
     let key_package = tablet.engine.fresh_key_package().unwrap();
-    let intent = link(
-        &gid,
-        &key_package,
-        vec![DeviceRosterOperationV1::SetDevice(
-            slot(3),
-            linked_entry("Tablet", &key_package),
-        )],
-    );
-    let SendResult::GroupEvolution { pending, .. } = phone
-        .engine
-        .send(SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("expected GroupEvolution")
-    };
+    let intent = tablet_link(&gid, &key_package);
+    let (_, _, pending) = phone.stage_evolution(self_update(&gid));
 
     let refused = phone.engine.send(intent.clone());
     assert!(
@@ -541,14 +438,7 @@ fn a_link_the_resulting_roster_refuses_is_refused() {
     let mut tablet = roster_device(b"alice");
     let key_package = tablet.engine.fresh_key_package().unwrap();
     assert_refused(
-        phone.engine.send(link(
-            &gid,
-            &key_package,
-            vec![DeviceRosterOperationV1::SetDevice(
-                slot(3),
-                linked_entry("Tablet", &key_package),
-            )],
-        )),
+        phone.engine.send(tablet_link(&gid, &key_package)),
         "invalid device roster update",
     );
 
@@ -560,14 +450,9 @@ fn a_link_the_resulting_roster_refuses_is_refused() {
     let full = found_device_group(&mut phone, &roster(&devices), &mut []);
     let next = MAX_LEAVES_PER_ACCOUNT as u8 + 1;
     assert_refused(
-        phone.engine.send(link(
-            &full,
-            &key_package,
-            vec![DeviceRosterOperationV1::SetDevice(
-                slot(next),
-                linked_entry("Tablet", &key_package),
-            )],
-        )),
+        phone
+            .engine
+            .send(link_at(&full, &key_package, next, "Tablet")),
         "invalid device roster update",
     );
 }
@@ -608,18 +493,25 @@ fn a_device_group_commit_takes_no_add_from_the_proposal_store() {
     }
 
     let key_package = roster_device(b"alice").engine.fresh_key_package().unwrap();
-    send_commit(
-        &mut phone,
-        link(
-            &gid,
-            &key_package,
-            vec![DeviceRosterOperationV1::SetDevice(
-                slot(3),
-                linked_entry("Tablet", &key_package),
-            )],
-        ),
-        &gid,
-    );
+    send_commit(&mut phone, tablet_link(&gid, &key_package), &gid);
+}
+
+fn found_with_laptop(
+    first: &mut Device,
+    package: KeyPackage,
+    id: u8,
+) -> (GroupId, Vec<OutboundWelcome>) {
+    let (founded, created) = create_under(
+        first,
+        &roster(&[(1, "Phone"), (2, "Laptop")]),
+        vec![package],
+        &GroupId::new(vec![id; 16]),
+    )
+    .unwrap();
+    let SendResult::FoundingGroupCreated { welcomes } = created else {
+        panic!("current-profile founding group")
+    };
+    (founded, welcomes)
 }
 
 /// A device group's founding Welcome its session could not seal yet (its
@@ -631,16 +523,7 @@ fn an_unsealed_founding_welcome_is_withdrawn_by_its_key_package_ref() {
     let mut first = roster_device(b"alice");
     let laptop_key_package = roster_device(b"alice").engine.fresh_key_package().unwrap();
     let founding_ref = key_package_ref(&laptop_key_package);
-    let (founded, created) = create_under(
-        &mut first,
-        &roster(&[(1, "Phone"), (2, "Laptop")]),
-        vec![laptop_key_package],
-        &GroupId::new(vec![0x43; 16]),
-    )
-    .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("current-profile founding group")
-    };
+    let (founded, welcomes) = found_with_laptop(&mut first, laptop_key_package, 0x43);
     let (owed, unread) = first.engine.unsealed_owed_welcomes().unwrap();
     assert_eq!(owed, welcomes);
     assert!(!unread);
@@ -669,16 +552,7 @@ fn a_welcome_is_found_by_its_key_package_ref() {
     let laptop_key_package = roster_device(b"alice").engine.fresh_key_package().unwrap();
     assert!(laptop_key_package.source.is_none());
     let founding_ref = key_package_ref(&laptop_key_package);
-    let (founded, created) = create_under(
-        &mut first,
-        &roster(&[(1, "Phone"), (2, "Laptop")]),
-        vec![laptop_key_package],
-        &GroupId::new(vec![0x42; 16]),
-    )
-    .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("current-profile founding group")
-    };
+    let (founded, welcomes) = found_with_laptop(&mut first, laptop_key_package, 0x42);
     let welcomes = seal_and_bind(&mut first.engine, &welcomes);
     assert_eq!(
         first
@@ -691,14 +565,7 @@ fn a_welcome_is_found_by_its_key_package_ref() {
     let (mut phone, _laptop, gid) = phone_and_laptop();
     let key_package = roster_device(b"alice").engine.fresh_key_package().unwrap();
     let link_ref = key_package_ref(&key_package);
-    let intent = link(
-        &gid,
-        &key_package,
-        vec![DeviceRosterOperationV1::SetDevice(
-            slot(3),
-            linked_entry("Tablet", &key_package),
-        )],
-    );
+    let intent = tablet_link(&gid, &key_package);
     let found = |phone: &Device| {
         phone
             .engine
@@ -706,12 +573,7 @@ fn a_welcome_is_found_by_its_key_package_ref() {
             .unwrap()
     };
     let attempt = |phone: &mut Device, carrier_id: MessageId| {
-        let SendResult::GroupEvolution {
-            welcomes, pending, ..
-        } = phone.engine.send(intent.clone()).unwrap()
-        else {
-            panic!("expected GroupEvolution")
-        };
+        let (_, welcomes, pending) = phone.stage_evolution(intent.clone());
         let mut message = raw_seal(&welcomes[0]);
         message.id = carrier_id.clone();
         phone
@@ -746,6 +608,25 @@ fn a_welcome_is_found_by_its_key_package_ref() {
     );
 }
 
+fn undo_tablet_link(gid: &GroupId, key: Vec<u8>) -> SendIntent {
+    unlink(
+        gid,
+        key,
+        vec![DeviceRosterOperationV1::RemoveDevice(slot(3))],
+    )
+}
+
+fn unlink_and_record(gid: &GroupId, n: u8, key: &[u8]) -> SendIntent {
+    unlink(
+        gid,
+        key.to_vec(),
+        vec![
+            DeviceRosterOperationV1::RemoveDevice(slot(n)),
+            removed_slot(n, Some(key.to_vec())),
+        ],
+    )
+}
+
 fn unlink(
     gid: &GroupId,
     leaf_signature_key: Vec<u8>,
@@ -754,7 +635,7 @@ fn unlink(
     SendIntent::UnlinkDevice {
         group_id: gid.clone(),
         leaf_signature_key,
-        roster_update: update(operations),
+        roster_update: device_roster::update_bytes(operations),
     }
 }
 
@@ -775,22 +656,8 @@ fn link_welcome(
     gid: &GroupId,
 ) -> TransportMessage {
     let key_package = tablet.engine.fresh_key_package().unwrap();
-    let intent = link(
-        gid,
-        &key_package,
-        vec![DeviceRosterOperationV1::SetDevice(
-            slot(3),
-            linked_entry("Tablet", &key_package),
-        )],
-    );
-    let SendResult::GroupEvolution {
-        msg,
-        welcomes,
-        pending,
-    } = phone.engine.send(intent).unwrap()
-    else {
-        panic!("expected GroupEvolution")
-    };
+    let intent = tablet_link(gid, &key_package);
+    let (msg, welcomes, pending) = phone.stage_evolution(intent);
     let welcomes = seal_and_bind(&mut phone.engine, &welcomes);
     phone.engine.confirm_published(pending).unwrap();
     assert_accepted(laptop, &route_to_group(&msg, gid), gid);
@@ -809,11 +676,7 @@ fn a_device_that_forgot_its_device_group_joins_it_through_the_next_link() {
     assert_joins(&mut tablet, &installed, &gid, &phone);
     let removal = send_commit(
         &mut phone,
-        unlink(
-            &gid,
-            signature_key(&tablet, &gid),
-            vec![DeviceRosterOperationV1::RemoveDevice(slot(3))],
-        ),
+        undo_tablet_link(&gid, signature_key(&tablet, &gid)),
         &gid,
     );
     assert_accepted(&mut laptop, &removal, &gid);
@@ -835,20 +698,9 @@ fn an_unlink_removes_the_device_and_its_entry_in_one_commit() {
     let (mut phone, mut laptop, gid) = phone_and_laptop();
     let expected = roster_of(&phone, &gid);
     let mut tablet = link_tablet(&mut phone, &mut laptop, &gid);
-    let intent = unlink(
-        &gid,
-        signature_key(&tablet, &gid),
-        vec![DeviceRosterOperationV1::RemoveDevice(slot(3))],
-    );
+    let intent = undo_tablet_link(&gid, signature_key(&tablet, &gid));
 
-    let SendResult::GroupEvolution {
-        msg,
-        welcomes,
-        pending,
-    } = phone.engine.send(intent).unwrap()
-    else {
-        panic!("expected GroupEvolution")
-    };
+    let (msg, welcomes, pending) = phone.stage_evolution(intent);
     assert!(welcomes.is_empty());
     phone.engine.confirm_published(pending).unwrap();
     let commit = route_to_group(&msg, &gid);
@@ -879,25 +731,14 @@ fn an_unlink_whose_leaf_is_gone_removes_only_the_entry() {
     let tablet_key = signature_key(&tablet, &gid);
     let leaf_only = send_commit(
         &mut phone,
-        SendIntent::RemoveOwnAccountDevices {
-            group_id: gid.clone(),
-            leaf_signature_keys: vec![tablet_key.clone()],
-        },
+        remove_own_devices(&gid, vec![tablet_key.clone()]),
         &gid,
     );
     assert_accepted(&mut laptop, &leaf_only, &gid);
     assert_eq!(load_group(&phone, &gid).members().count(), 2);
     assert!(roster_of(&phone, &gid).devices.contains_key(&slot(3)));
 
-    let commit = send_commit(
-        &mut phone,
-        unlink(
-            &gid,
-            tablet_key,
-            vec![DeviceRosterOperationV1::RemoveDevice(slot(3))],
-        ),
-        &gid,
-    );
+    let commit = send_commit(&mut phone, undo_tablet_link(&gid, tablet_key), &gid);
     assert_accepted(&mut laptop, &commit, &gid);
     for device in [&phone, &laptop] {
         assert_eq!(roster_of(device, &gid), expected);
@@ -926,13 +767,7 @@ fn commit_tablet_update(
     laptop: &mut Device,
     gid: &GroupId,
 ) {
-    let update = send_commit(
-        tablet,
-        SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        },
-        gid,
-    );
+    let update = send_commit(tablet, self_update(gid), gid);
     assert_accepted(phone, &update, gid);
     assert_accepted(laptop, &update, gid);
 }
@@ -949,18 +784,7 @@ fn a_removal_records_the_slot_as_removed_in_the_same_commit() {
     let tag_key = signature_key(&tablet, &gid);
     let mut expected = roster_of(&phone, &gid);
 
-    let commit = send_commit(
-        &mut phone,
-        unlink(
-            &gid,
-            tag_key.clone(),
-            vec![
-                DeviceRosterOperationV1::RemoveDevice(slot(3)),
-                removed_slot(3, Some(tag_key.clone())),
-            ],
-        ),
-        &gid,
-    );
+    let commit = send_commit(&mut phone, unlink_and_record(&gid, 3, &tag_key), &gid);
     assert_accepted(&mut laptop, &commit, &gid);
     assert_accepted(&mut tablet, &commit, &gid);
     assert!(tablet.engine.group_record(&gid).unwrap().removed);
@@ -1000,18 +824,7 @@ fn the_founders_removal_records_its_slot_as_removed() {
         Some(&phone_key)
     );
 
-    let commit = send_commit(
-        &mut laptop,
-        unlink(
-            &gid,
-            phone_key.clone(),
-            vec![
-                DeviceRosterOperationV1::RemoveDevice(slot(1)),
-                removed_slot(1, Some(phone_key.clone())),
-            ],
-        ),
-        &gid,
-    );
+    let commit = send_commit(&mut laptop, unlink_and_record(&gid, 1, &phone_key), &gid);
     assert_accepted(&mut phone, &commit, &gid);
 
     assert!(phone.engine.group_record(&gid).unwrap().removed);
@@ -1037,27 +850,12 @@ fn a_pending_links_leaf_is_never_recorded_as_removed() {
     let before = super::send_intents::Untouched::of(&phone, &gid);
 
     assert_refused(
-        phone.engine.send(unlink(
-            &gid,
-            tablet_key.clone(),
-            vec![
-                DeviceRosterOperationV1::RemoveDevice(slot(3)),
-                removed_slot(3, Some(tablet_key.clone())),
-            ],
-        )),
+        phone.engine.send(unlink_and_record(&gid, 3, &tablet_key)),
         "the removed leaf is still its link's KeyPackage leaf",
     );
     assert_eq!(super::send_intents::Untouched::of(&phone, &gid), before);
 
-    let undo = send_commit(
-        &mut phone,
-        unlink(
-            &gid,
-            tablet_key,
-            vec![DeviceRosterOperationV1::RemoveDevice(slot(3))],
-        ),
-        &gid,
-    );
+    let undo = send_commit(&mut phone, undo_tablet_link(&gid, tablet_key), &gid);
     assert_accepted(&mut laptop, &undo, &gid);
     for device in [&phone, &laptop] {
         let roster = roster_of(device, &gid);
@@ -1090,57 +888,34 @@ fn a_refused_unlink_leaves_the_group_as_it_was() {
     );
     assert_eq!(super::send_intents::Untouched::of(&phone, &gid), before);
 
+    let undo = |operations| unlink(&gid, tablet_key.clone(), operations);
+    let wrong_key = "has reason removed and keeps the entry's tag signature key";
     let cases = [
         (
-            unlink(&gid, tablet_key.clone(), vec![remove(3), remove(2)]),
+            undo(vec![remove(3), remove(2)]),
             "it must remove exactly one device entry",
         ),
         (
-            unlink(&gid, tablet_key.clone(), vec![reject_slot(3)]),
+            undo(vec![reject_slot(3)]),
             "it must remove exactly one device entry",
         ),
+        (undo(vec![remove(4)]), "the roster lists no such device"),
         (
-            unlink(&gid, tablet_key.clone(), vec![remove(4)]),
-            "the roster lists no such device",
-        ),
-        (
-            unlink(
-                &gid,
-                tablet_key.clone(),
-                vec![remove(3), removed_slot(4, None)],
-            ),
+            undo(vec![remove(3), removed_slot(4, None)]),
             "may only record that slot as removed",
         ),
+        (undo(vec![remove(3), reject_slot(3)]), wrong_key),
         (
-            unlink(&gid, tablet_key.clone(), vec![remove(3), reject_slot(3)]),
-            "has reason removed and keeps the entry's tag signature key",
-        ),
-        (
-            unlink(
-                &gid,
-                tablet_key.clone(),
-                vec![remove(3), removed_slot(3, Some(vec![0x44; 32]))],
-            ),
-            "has reason removed and keeps the entry's tag signature key",
+            undo(vec![remove(3), removed_slot(3, Some(vec![0x44; 32]))]),
+            wrong_key,
         ),
         // A record always keeps a key.
-        (
-            unlink(
-                &gid,
-                tablet_key.clone(),
-                vec![remove(3), removed_slot(3, None)],
-            ),
-            "has reason removed and keeps the entry's tag signature key",
-        ),
+        (undo(vec![remove(3), removed_slot(3, None)]), wrong_key),
         // The tablet's entry holds the key its Add bound, but its leaf is
         // still its link's KeyPackage leaf, so the link is not made and the
         // slot is not recorded (mdk#3679).
         (
-            unlink(
-                &gid,
-                tablet_key.clone(),
-                vec![remove(3), removed_slot(3, Some(tablet_key.clone()))],
-            ),
+            undo(vec![remove(3), removed_slot(3, Some(tablet_key.clone()))]),
             "the removed leaf is still its link's KeyPackage leaf",
         ),
         (
@@ -1163,20 +938,8 @@ fn a_refused_unlink_leaves_the_group_as_it_was() {
 fn an_unlink_is_refused_not_queued_while_a_commit_is_in_flight() {
     let (mut phone, mut laptop, gid) = phone_and_laptop();
     let tablet = link_tablet(&mut phone, &mut laptop, &gid);
-    let intent = unlink(
-        &gid,
-        signature_key(&tablet, &gid),
-        vec![DeviceRosterOperationV1::RemoveDevice(slot(3))],
-    );
-    let SendResult::GroupEvolution { pending, .. } = phone
-        .engine
-        .send(SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("expected GroupEvolution")
-    };
+    let intent = undo_tablet_link(&gid, signature_key(&tablet, &gid));
+    let (_, _, pending) = phone.stage_evolution(self_update(&gid));
 
     let refused = phone.engine.send(intent.clone());
     assert!(
@@ -1193,7 +956,7 @@ fn an_unlink_is_refused_not_queued_while_a_commit_is_in_flight() {
 fn record_removed_slot(gid: &GroupId, operations: Vec<DeviceRosterOperationV1>) -> SendIntent {
     SendIntent::RecordRemovedSlot {
         group_id: gid.clone(),
-        roster_update: update(operations),
+        roster_update: device_roster::update_bytes(operations),
     }
 }
 
@@ -1254,18 +1017,12 @@ fn a_lone_removed_record_is_checked_and_never_queued() {
         );
         assert!(queued_intents(phone, &gid).is_empty());
     };
-    let self_update = || SendIntent::SelfUpdate {
-        group_id: gid.clone(),
-    };
-    let SendResult::GroupEvolution { msg, pending, .. } = phone.engine.send(self_update()).unwrap()
-    else {
-        panic!("expected GroupEvolution")
-    };
+    let (msg, _, pending) = phone.stage_evolution(self_update(&gid));
     assert_unsettled(phone.engine.send(intent.clone()), &phone);
     phone.engine.confirm_published(pending).unwrap();
     assert_accepted(&mut laptop, &route_to_group(&msg, &gid), &gid);
 
-    let update = send_commit(&mut laptop, self_update(), &gid);
+    let update = send_commit(&mut laptop, self_update(&gid), &gid);
     buffer_unsettled(&mut phone, &update);
     assert_unsettled(phone.engine.send(intent.clone()), &phone);
     phone
@@ -1310,7 +1067,7 @@ fn a_carried_rejection_keeps_no_key() {
     };
     let carried = |tag_signature_key| SendIntent::ImportDeviceGroupRejections {
         group_id: gid.clone(),
-        roster_update: update(vec![DeviceRosterOperationV1::SetRejectedSlot(
+        roster_update: device_roster::update_bytes(vec![DeviceRosterOperationV1::SetRejectedSlot(
             slot(3),
             record(tag_signature_key),
         )]),
@@ -1341,9 +1098,7 @@ fn a_lone_removed_record_a_lost_fork_drops_is_not_reissued() {
     // The laptop's branch is longer, so it wins.
     let mut rivals = Vec::new();
     for _ in 0..2 {
-        let intent = SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        };
+        let intent = self_update(&gid);
         rivals.push(send_commit(&mut laptop, intent, &gid));
     }
     for rival in rivals {

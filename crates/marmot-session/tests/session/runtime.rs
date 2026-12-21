@@ -318,18 +318,10 @@ fn deferred_session(
     key: &SqlCipherKey,
     identity: &[u8],
 ) -> AccountDeviceSession {
-    let keys = deterministic_nostr_keys(identity);
     AccountDeviceSession::open(
-        SessionConfig::new(
-            path,
-            duplicate_test_key(key),
-            pad32(identity),
-            Box::new(MockPeeler),
-            Arc::new(MockSealer),
-        )
-        .legacy_compatibility_profile()
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner { keys }))
-        .defer_group_hydration(),
+        mock_session_config(path, key, identity, Arc::new(MockSealer))
+            .legacy_compatibility_profile()
+            .defer_group_hydration(),
     )
     .unwrap()
 }
@@ -372,18 +364,10 @@ fn deferred_current_session(
     key: &SqlCipherKey,
     identity: &[u8],
 ) -> AccountDeviceSession {
-    let keys = deterministic_nostr_keys(identity);
     AccountDeviceSession::open(
-        SessionConfig::new(
-            path,
-            duplicate_test_key(key),
-            pad32(identity),
-            Box::new(MockPeeler),
-            Arc::new(MockSealer),
-        )
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner { keys }))
-        .protocol_profile(ProtocolProfile::Current)
-        .defer_group_hydration(),
+        mock_session_config(path, key, identity, Arc::new(MockSealer))
+            .protocol_profile(ProtocolProfile::Current)
+            .defer_group_hydration(),
     )
     .unwrap()
 }
@@ -406,19 +390,11 @@ fn session_with_registry_and_components(
         cgka_traits::app_components::AppComponentId,
     >,
 ) -> AccountDeviceSession {
-    let keys = deterministic_nostr_keys(identity);
     AccountDeviceSession::open(
-        SessionConfig::new(
-            path,
-            duplicate_test_key(key),
-            pad32(identity),
-            Box::new(MockPeeler),
-            Arc::new(MockSealer),
-        )
-        .legacy_compatibility_profile()
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner { keys }))
-        .feature_registry(registry)
-        .supported_app_components(supported_app_components),
+        mock_session_config(path, key, identity, Arc::new(MockSealer))
+            .legacy_compatibility_profile()
+            .feature_registry(registry)
+            .supported_app_components(supported_app_components),
     )
     .unwrap()
 }
@@ -560,6 +536,14 @@ impl Default for WelcomePublishGate {
 }
 
 impl RecordingAdapter {
+    fn reported_id(&self, id: MessageId) -> MessageId {
+        self.inner
+            .reported_message_ids
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(id)
+    }
     fn gate_welcome_publishes(&self) -> Arc<WelcomePublishGate> {
         let gate = Arc::new(WelcomePublishGate::default());
         *self.inner.welcome_gate.lock().unwrap() = Some(gate.clone());
@@ -897,13 +881,7 @@ impl TransportAdapter for RecordingAdapter {
                             rejection_category: *self.inner.error_category.lock().unwrap(),
                         })
                         .collect();
-                    let message_id = self
-                        .inner
-                        .reported_message_ids
-                        .lock()
-                        .unwrap()
-                        .pop_front()
-                        .unwrap_or(request.message.id);
+                    let message_id = self.reported_id(request.message.id);
                     return Err(TransportAdapterError::PublishEndpoints(
                         TransportPublishFailure::with_endpoint_failures(
                             "injected typed endpoint failure",
@@ -920,13 +898,7 @@ impl TransportAdapter for RecordingAdapter {
         let accepted_endpoints = self.inner.accept_policy.lock().unwrap().clone();
         if let Some(accepted_endpoints) = accepted_endpoints {
             return Ok(TransportPublishReport {
-                message_id: self
-                    .inner
-                    .reported_message_ids
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .unwrap_or(request.message.id),
+                message_id: self.reported_id(request.message.id),
                 accepted: request
                     .target
                     .endpoints()
@@ -966,13 +938,7 @@ impl TransportAdapter for RecordingAdapter {
             .pop_front()
             .unwrap_or_else(|| request.target.endpoints().len());
         Ok(TransportPublishReport {
-            message_id: self
-                .inner
-                .reported_message_ids
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or(request.message.id),
+            message_id: self.reported_id(request.message.id),
             accepted: request
                 .target
                 .endpoints()
@@ -1784,6 +1750,29 @@ impl KeyPackagePublisher for ExposedThenFailsKeyPackages {
     }
 }
 
+fn assert_same_publication(
+    calls: &[(
+        KeyPackagePublication,
+        cgka_traits::SignedPublicationArtifact,
+    )],
+) {
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].1, calls[1].1);
+    assert_eq!(calls[0].0.slot_id, calls[1].0.slot_id);
+    assert_eq!(calls[0].0.created_at, calls[1].0.created_at);
+}
+
+fn assert_all_targets_accepted(completed: &cgka_traits::maintenance::KeyPackageLifecycleState) {
+    assert_eq!(completed.publication_targets.len(), 2);
+    assert_eq!(completed.phase, cgka_traits::MaintenancePhase::Complete);
+    assert!(
+        completed
+            .publication_targets
+            .iter()
+            .all(|target| target.state == cgka_traits::TransportFanoutAttemptState::Accepted)
+    );
+}
+
 fn test_key_package_artifact(
     publication: &KeyPackagePublication,
 ) -> cgka_traits::SignedPublicationArtifact {
@@ -1837,18 +1826,7 @@ async fn open_builds_the_transport_only_after_the_session_opens() {
     let dir = relaxed_storage_dir().unwrap();
     let path = dir.path().join("alice.sqlite");
     let key = raw_test_key("marmot account open key");
-    let config = || {
-        SessionConfig::new(
-            path.clone(),
-            duplicate_test_key(&key),
-            pad32(b"alice"),
-            Box::new(MockPeeler),
-            Arc::new(MockSealer),
-        )
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: deterministic_nostr_keys(b"alice"),
-        }))
-    };
+    let config = || mock_session_config(&path, &key, b"alice", Arc::new(MockSealer));
     let transport = || {
         (
             RecordingAdapter::default(),
@@ -2264,22 +2242,13 @@ async fn key_package_first_ack_promotes_then_paused_maintenance_finishes_exact_f
     wall.set(70_030);
     restarted.run_due_maintenance().await.unwrap();
     let calls = publisher.publications();
-    assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0].1, calls[1].1);
-    assert_eq!(calls[0].0.slot_id, calls[1].0.slot_id);
-    assert_eq!(calls[0].0.created_at, calls[1].0.created_at);
+    assert_same_publication(&calls);
     assert_eq!(
         calls[1].0.endpoints,
         vec![TransportEndpoint("wss://keys-b.example".into())]
     );
     let completed = slot_lifecycle(&restarted);
-    assert_eq!(completed.phase, cgka_traits::MaintenancePhase::Complete);
-    assert!(
-        completed
-            .publication_targets
-            .iter()
-            .all(|target| { target.state == cgka_traits::TransportFanoutAttemptState::Accepted })
-    );
+    assert_all_targets_accepted(&completed);
 }
 
 #[tokio::test]
@@ -2342,10 +2311,7 @@ async fn republish_key_package_resends_exact_authored_event_and_finishes_partial
     );
 
     let calls = publisher.publications();
-    assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0].1, calls[1].1);
-    assert_eq!(calls[0].0.slot_id, calls[1].0.slot_id);
-    assert_eq!(calls[0].0.created_at, calls[1].0.created_at);
+    assert_same_publication(&calls);
     assert_eq!(
         calls[1].0.endpoints,
         vec![
@@ -2354,13 +2320,7 @@ async fn republish_key_package_resends_exact_authored_event_and_finishes_partial
         ]
     );
     let completed = slot_lifecycle(&runtime);
-    assert_eq!(completed.phase, cgka_traits::MaintenancePhase::Complete);
-    assert!(
-        completed
-            .publication_targets
-            .iter()
-            .all(|target| { target.state == cgka_traits::TransportFanoutAttemptState::Accepted })
-    );
+    assert_all_targets_accepted(&completed);
 
     drop(runtime);
     let mut restarted = routed_slot_runtime(
@@ -3565,20 +3525,12 @@ async fn unhydrated_group_does_not_abort_periodic_maintenance_for_other_groups()
     let (reopened, _, live) =
         partially_hydrated_session(&database, &key, b"alice-unhydrated-sweep").await;
 
-    let mut runtime = timed_runtime(
-        local_runtime(reopened),
-        Arc::new(TestWallClock::new(100_000)),
-        31,
-    );
+    let mut runtime = maintenance_runtime(reopened, 31);
 
     runtime.run_due_maintenance().await.unwrap();
 
     assert!(
-        runtime
-            .session()
-            .group_maintenance(&live)
-            .unwrap()
-            .unwrap()
+        maintenance_state(&runtime, &live)
             .next_periodic_rotation_at
             .is_some(),
         "the sweep must still schedule the live group's next rotation"
@@ -3605,51 +3557,29 @@ async fn unhydrated_group_obligation_does_not_abort_the_sweep_for_other_groups()
     let stuck = cgka_traits::MessageId::new(vec![9; 32]);
     let advancing = cgka_traits::MessageId::new(vec![11; 32]);
     reopened
-        .put_maintenance_obligation(&cgka_traits::maintenance::MaintenanceObligation {
-            id: stuck.clone(),
-            group_id: unhydrated.clone(),
-            trigger: cgka_traits::MaintenanceTrigger::Periodic,
-            phase: cgka_traits::MaintenancePhase::Retry,
-            created_at: cgka_traits::Timestamp(100),
-            operational_target_at: None,
-            overdue: false,
-            eose_deadline_at: None,
-            grace_until: None,
-            quiet_since: None,
-            own_leaf_baseline_hash: None,
-            sampled_jitter_ms: 0,
-            not_before: None,
-            attempt_count: 0,
-            semantic_rearm_count: 0,
-            last_failure_code: None,
-        })
+        .put_maintenance_obligation(&obligation_record(
+            &stuck,
+            &unhydrated,
+            cgka_traits::MaintenanceTrigger::Periodic,
+            cgka_traits::MaintenancePhase::Retry,
+            100,
+        ))
         .unwrap();
     reopened
         .put_maintenance_obligation(&cgka_traits::maintenance::MaintenanceObligation {
-            id: advancing.clone(),
-            group_id: live.clone(),
-            trigger: cgka_traits::MaintenanceTrigger::Manual,
-            phase: cgka_traits::MaintenancePhase::Quiet,
-            created_at: cgka_traits::Timestamp(200),
-            operational_target_at: None,
-            overdue: false,
-            eose_deadline_at: None,
-            grace_until: None,
             quiet_since: Some(cgka_traits::Timestamp(0)),
             own_leaf_baseline_hash: Some(reopened.own_leaf_hash(&live).unwrap()),
-            sampled_jitter_ms: 0,
-            not_before: None,
-            attempt_count: 0,
-            semantic_rearm_count: 0,
-            last_failure_code: None,
+            ..obligation_record(
+                &advancing,
+                &live,
+                cgka_traits::MaintenanceTrigger::Manual,
+                cgka_traits::MaintenancePhase::Quiet,
+                200,
+            )
         })
         .unwrap();
 
-    let mut runtime = timed_runtime(
-        local_runtime(reopened),
-        Arc::new(TestWallClock::new(100_000)),
-        31,
-    );
+    let mut runtime = maintenance_runtime(reopened, 31);
 
     runtime.run_due_maintenance().await.unwrap();
 
@@ -3671,6 +3601,79 @@ async fn unhydrated_group_obligation_does_not_abort_the_sweep_for_other_groups()
         stored_obligation(&runtime, &stuck).phase,
         cgka_traits::MaintenancePhase::Retry
     );
+}
+
+async fn assert_obligation_waits(runtime: &mut SelfUpdateRuntime, id: &MessageId, gate: &str) {
+    let before = stored_obligation(runtime, id);
+    // Zero windows walk a live obligation one phase per sweep, so this is
+    // enough sweeps to reach the send several times over.
+    for _ in 0..6 {
+        runtime.run_due_maintenance().await.unwrap();
+    }
+    let after = stored_obligation(runtime, id);
+    assert_eq!(
+        after.last_failure_code, None,
+        "a send the {gate} gate refuses must never be attempted"
+    );
+    assert_eq!(after.attempt_count, 0);
+    assert_eq!(
+        after, before,
+        "the obligation waits untouched until the {gate} resolves"
+    );
+}
+
+fn maintenance_state(
+    runtime: &SelfUpdateRuntime,
+    group: &GroupId,
+) -> cgka_traits::maintenance::GroupMaintenanceState {
+    runtime.session().group_maintenance(group).unwrap().unwrap()
+}
+
+fn store_periodic_obligation(
+    runtime: &SelfUpdateRuntime,
+    group: &GroupId,
+    deadline: u64,
+    periodic: &mut cgka_traits::maintenance::MaintenanceObligation,
+) {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"marmot-periodic-self-update-v1");
+    hasher.update((group.as_slice().len() as u64).to_be_bytes());
+    hasher.update(group.as_slice());
+    hasher.update(deadline.to_be_bytes());
+    periodic.id = MessageId::new(hasher.finalize().to_vec());
+    periodic.trigger = cgka_traits::MaintenanceTrigger::Periodic;
+    runtime
+        .session()
+        .put_maintenance_obligation(periodic)
+        .unwrap();
+}
+
+fn obligation_record(
+    id: &MessageId,
+    group: &GroupId,
+    trigger: cgka_traits::MaintenanceTrigger,
+    phase: cgka_traits::MaintenancePhase,
+    created_at: u64,
+) -> cgka_traits::maintenance::MaintenanceObligation {
+    cgka_traits::maintenance::MaintenanceObligation {
+        id: id.clone(),
+        group_id: group.clone(),
+        trigger,
+        phase,
+        created_at: Timestamp(created_at),
+        operational_target_at: None,
+        overdue: false,
+        eose_deadline_at: None,
+        grace_until: None,
+        quiet_since: None,
+        own_leaf_baseline_hash: None,
+        sampled_jitter_ms: 0,
+        not_before: None,
+        attempt_count: 0,
+        semantic_rearm_count: 0,
+        last_failure_code: None,
+    }
 }
 
 fn stored_obligation(
@@ -3714,11 +3717,7 @@ async fn maintenance_reconciles_restored_copy_from_final_canonical_membership() 
                 .session()
                 .put_maintenance_obligation(&failed)
                 .unwrap();
-            let mut enrolled = runtime
-                .session()
-                .group_maintenance(&group_id)
-                .unwrap()
-                .unwrap();
+            let mut enrolled = maintenance_state(&runtime, &group_id);
             enrolled.periodic_enrolled = true;
             enrolled.next_periodic_rotation_at = Some(Timestamp(200_000));
             runtime.session().put_group_maintenance(&enrolled).unwrap();
@@ -3760,11 +3759,7 @@ async fn maintenance_reconciles_restored_copy_from_final_canonical_membership() 
                     "an unchanged active leaf still owes its rotation"
                 );
             }
-            let state = runtime
-                .session()
-                .group_maintenance(&group_id)
-                .unwrap()
-                .unwrap();
+            let state = maintenance_state(&runtime, &group_id);
             assert!(
                 state.periodic_enrolled,
                 "intermediate termination must not disenroll the restored copy"
@@ -3920,24 +3915,7 @@ async fn maintenance_waits_on_an_obligation_while_a_leave_is_pending() {
         })
         .await
         .unwrap();
-    let before = stored_obligation(&bob_runtime, &obligation_id);
-
-    // Zero windows walk a live obligation one phase per sweep, so this is
-    // enough sweeps to reach the send several times over.
-    for _ in 0..6 {
-        bob_runtime.run_due_maintenance().await.unwrap();
-    }
-
-    let after = stored_obligation(&bob_runtime, &obligation_id);
-    assert_eq!(
-        after.last_failure_code, None,
-        "a send the leave gate refuses must never be attempted"
-    );
-    assert_eq!(after.attempt_count, 0);
-    assert_eq!(
-        after, before,
-        "the obligation waits untouched until the leave resolves"
-    );
+    assert_obligation_waits(&mut bob_runtime, &obligation_id, "leave").await;
 }
 
 /// The disband twin of the pending-leave wait: a disband in progress gates
@@ -3976,22 +3954,49 @@ async fn maintenance_waits_on_an_obligation_while_a_disband_is_in_progress() {
         .unwrap();
     assert!(runtime.session().disbanding_in_progress(&group_id).unwrap());
     let obligation_id = runtime.schedule_manual_self_update(&group_id).unwrap();
-    let before = stored_obligation(&runtime, &obligation_id);
+    assert_obligation_waits(&mut runtime, &obligation_id, "disband").await;
+}
 
-    for _ in 0..6 {
-        runtime.run_due_maintenance().await.unwrap();
+fn assert_relay_causes(
+    outcome: &serde_json::Value,
+    timed_out: &TransportEndpoint,
+    refused: &TransportEndpoint,
+) {
+    let failed_relays = outcome["event"]["failed_relays"].as_array().unwrap();
+    assert_eq!(failed_relays.len(), 2);
+    for (endpoint, reason) in [
+        (timed_out, "connect_relay_timed_out"),
+        (refused, "connect_relay_failed"),
+    ] {
+        let endpoint_ref =
+            marmot_forensics::v5::EndpointRef::from_normalized_url(&endpoint.0).unwrap();
+        let relay = failed_relays
+            .iter()
+            .find(|relay| relay["endpoint_ref"] == endpoint_ref.as_str())
+            .unwrap_or_else(|| panic!("missing relay row: {failed_relays:?}"));
+        assert_eq!(relay["reason"], reason, "{failed_relays:?}");
     }
+}
 
-    let after = stored_obligation(&runtime, &obligation_id);
-    assert_eq!(
-        after.last_failure_code, None,
-        "a send the disband gate refuses must never be attempted"
+fn failing_relays(timed_out: &TransportEndpoint, refused: &TransportEndpoint) -> RecordingAdapter {
+    let adapter = RecordingAdapter::default();
+    adapter.fail_endpoints_with_reasons(
+        TransportEndpointFailureKind::RetryableUnavailable,
+        vec![
+            (timed_out.clone(), "connect relay timed out"),
+            (refused.clone(), "connect relay failed"),
+        ],
     );
-    assert_eq!(after.attempt_count, 0);
-    assert_eq!(
-        after, before,
-        "the obligation waits untouched until the disband resolves"
-    );
+    adapter
+}
+
+fn assert_rolled_back_create(effects: &AccountDeviceEffects) {
+    assert_eq!(effects.pending.len(), 1);
+    assert!(matches!(
+        effects.pending[0],
+        PendingResolution::RolledBack { .. }
+    ));
+    assert_eq!(effects.failures.len(), 1);
 }
 
 fn v5_audit_recorder(path: &std::path::Path) -> Box<marmot_forensics::JsonlRecorder> {
@@ -4011,9 +4016,18 @@ fn v5_audit_recorder(path: &std::path::Path) -> Box<marmot_forensics::JsonlRecor
     )
 }
 
+fn private_audit_rows(path: &std::path::Path) -> Vec<serde_json::Value> {
+    let audit = std::fs::read_to_string(path).unwrap();
+    assert!(!audit.contains("wss://"));
+    parse_v5_rows(&audit)
+}
+
 fn v5_audit_rows(path: &std::path::Path) -> Vec<serde_json::Value> {
-    std::fs::read_to_string(path)
-        .unwrap()
+    parse_v5_rows(&std::fs::read_to_string(path).unwrap())
+}
+
+fn parse_v5_rows(audit: &str) -> Vec<serde_json::Value> {
+    audit
         .lines()
         .map(|line| {
             marmot_forensics::v5::Record::from_json(line.as_bytes()).expect("strict v5 row");
@@ -4134,12 +4148,7 @@ async fn manual_self_update_confirms_on_first_ack_and_retries_unacked_relays_aud
         cgka_traits::MaintenancePhase::Complete
     );
     assert!(
-        !runtime
-            .session()
-            .group_maintenance(&group_id)
-            .unwrap()
-            .unwrap()
-            .periodic_enrolled,
+        !maintenance_state(&runtime, &group_id).periodic_enrolled,
         "manual success must not enroll an existing/manual-only group"
     );
     let publishes = adapter.publishes();
@@ -4592,32 +4601,14 @@ async fn legacy_self_update_stays_pending_when_a_retry_reaches_no_relay() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
     let key = raw_test_key("marmot legacy unsent retry key");
-    let mut initial = current_session(database.clone(), &key, b"alice");
-    let group_id = initial
-        .create_group(CreateGroupRequest {
-            name: "legacy unsent retry".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap()
-        .group_id;
-    drop(initial);
+    let group_id = stored_current_group(&database, &key, "legacy unsent retry").await;
 
     let relay = TransportEndpoint("wss://group.example".into());
     let adapter = RecordingAdapter::default();
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = recording_runtime(
         current_session(database, &key, b"alice"),
         adapter.clone(),
-        StaticTransportRouting::new(vec![]).with_group_route(
-            group_id.clone(),
-            group_id.as_slice().to_vec(),
-            vec![relay.clone()],
-        ),
-        RecordingKeyPackages::default(),
+        group_routing(&group_id, vec![relay.clone()]),
     )
     .with_maintenance_sources(
         Arc::new(TestWallClock::new(100_000)),
@@ -4735,14 +4726,7 @@ async fn adapter_publish_failure_records_per_relay_causes() {
         .swap(v5_audit_recorder(&audit_path));
     let timed_out = TransportEndpoint("wss://bob-timed-out.example".into());
     let refused = TransportEndpoint("wss://bob-refused.example".into());
-    let adapter = RecordingAdapter::default();
-    adapter.fail_endpoints_with_reasons(
-        TransportEndpointFailureKind::RetryableUnavailable,
-        vec![
-            (timed_out.clone(), "connect relay timed out"),
-            (refused.clone(), "connect relay failed"),
-        ],
-    );
+    let adapter = failing_relays(&timed_out, &refused);
     let routing = alice_inbox().with_inbox_route(bob_id, vec![timed_out.clone(), refused.clone()]);
     let mut runtime = recording_runtime(session, adapter.clone(), routing);
 
@@ -4773,15 +4757,7 @@ async fn adapter_publish_failure_records_per_relay_causes() {
     }
     drop(runtime);
 
-    let audit = std::fs::read_to_string(&audit_path).unwrap();
-    assert!(!audit.contains("wss://"));
-    let rows = audit
-        .lines()
-        .map(|line| {
-            marmot_forensics::v5::Record::from_json(line.as_bytes()).expect("strict v5 row");
-            serde_json::from_str::<serde_json::Value>(line).unwrap()
-        })
-        .collect::<Vec<_>>();
+    let rows = private_audit_rows(&audit_path);
     let failure = rows
         .iter()
         .find(|row| row["event"]["type"] == "publish_failure")
@@ -4796,20 +4772,7 @@ async fn adapter_publish_failure_records_per_relay_causes() {
         .find(|row| row["event"]["type"] == "publish_outcome")
         .expect("per-relay publish outcome row");
     assert_eq!(outcome["event"]["met_required_acks"], false);
-    let failed_relays = outcome["event"]["failed_relays"].as_array().unwrap();
-    assert_eq!(failed_relays.len(), 2);
-    for (endpoint, reason) in [
-        (&timed_out, "connect_relay_timed_out"),
-        (&refused, "connect_relay_failed"),
-    ] {
-        let endpoint_ref =
-            marmot_forensics::v5::EndpointRef::from_normalized_url(&endpoint.0).unwrap();
-        let relay = failed_relays
-            .iter()
-            .find(|relay| relay["endpoint_ref"] == endpoint_ref.as_str())
-            .unwrap_or_else(|| panic!("missing relay row: {failed_relays:?}"));
-        assert_eq!(relay["reason"], reason, "{failed_relays:?}");
-    }
+    assert_relay_causes(outcome, &timed_out, &refused);
 }
 
 #[tokio::test]
@@ -4914,12 +4877,7 @@ async fn ambiguous_self_update_exposure_survives_restart_and_respects_retry_back
         source_epoch.0 + 1
     );
     assert_eq!(
-        restarted
-            .session()
-            .maintenance_obligation(&obligation_id)
-            .unwrap()
-            .unwrap()
-            .phase,
+        stored_obligation(&restarted, &obligation_id).phase,
         cgka_traits::MaintenancePhase::Complete
     );
 }
@@ -4943,14 +4901,7 @@ async fn frozen_self_update_publish_failure_records_per_relay_causes() {
         .swap(v5_audit_recorder(&audit_path));
     let timed_out = TransportEndpoint("wss://group-timed-out.example".into());
     let refused = TransportEndpoint("wss://group-refused.example".into());
-    let adapter = RecordingAdapter::default();
-    adapter.fail_endpoints_with_reasons(
-        TransportEndpointFailureKind::RetryableUnavailable,
-        vec![
-            (timed_out.clone(), "connect relay timed out"),
-            (refused.clone(), "connect relay failed"),
-        ],
-    );
+    let adapter = failing_relays(&timed_out, &refused);
     let routing =
         StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())])
             .with_group_route(
@@ -5056,15 +5007,7 @@ async fn frozen_self_update_publish_failure_records_per_relay_causes() {
     );
     drop(runtime);
 
-    let audit = std::fs::read_to_string(&audit_path).unwrap();
-    assert!(!audit.contains("wss://"));
-    let rows = audit
-        .lines()
-        .map(|line| {
-            marmot_forensics::v5::Record::from_json(line.as_bytes()).expect("strict v5 row");
-            serde_json::from_str::<serde_json::Value>(line).unwrap()
-        })
-        .collect::<Vec<_>>();
+    let rows = private_audit_rows(&audit_path);
     let attempts = rows
         .iter()
         .filter(|row| row["event"]["type"] == "publish_attempt")
@@ -5089,20 +5032,7 @@ async fn frozen_self_update_publish_failure_records_per_relay_causes() {
             .as_array()
             .is_none_or(Vec::is_empty)
     );
-    let failed_relays = outcome["event"]["failed_relays"].as_array().unwrap();
-    assert_eq!(failed_relays.len(), 2);
-    for (endpoint, reason) in [
-        (&timed_out, "connect_relay_timed_out"),
-        (&refused, "connect_relay_failed"),
-    ] {
-        let endpoint_ref =
-            marmot_forensics::v5::EndpointRef::from_normalized_url(&endpoint.0).unwrap();
-        let relay = failed_relays
-            .iter()
-            .find(|relay| relay["endpoint_ref"] == endpoint_ref.as_str())
-            .unwrap_or_else(|| panic!("missing relay row: {failed_relays:?}"));
-        assert_eq!(relay["reason"], reason, "{failed_relays:?}");
-    }
+    assert_relay_causes(outcome, &timed_out, &refused);
     assert!(
         rows.iter()
             .all(|row| row["event"]["reason"] != "unclassified"),
@@ -5128,12 +5058,7 @@ async fn create_group_rolls_back_pending_when_publish_acks_are_insufficient() {
         .await
         .unwrap();
 
-    assert_eq!(effects.pending.len(), 1);
-    assert!(matches!(
-        effects.pending[0],
-        PendingResolution::RolledBack { .. }
-    ));
-    assert_eq!(effects.failures.len(), 1);
+    assert_rolled_back_create(&effects);
     assert_eq!(runtime.session().epoch(&group_id).unwrap().0, 0);
     assert_eq!(runtime.session().members(&group_id).unwrap().len(), 1);
 }
@@ -5162,12 +5087,7 @@ async fn create_group_with_best_effort_acks_rolls_back_when_nothing_accepted() {
         .await
         .unwrap();
 
-    assert_eq!(effects.pending.len(), 1);
-    assert!(matches!(
-        effects.pending[0],
-        PendingResolution::RolledBack { .. }
-    ));
-    assert_eq!(effects.failures.len(), 1);
+    assert_rolled_back_create(&effects);
     assert_eq!(effects.reports.len(), 1);
     assert_eq!(effects.reports[0].accepted_count(), 0);
     assert!(!effects.reports[0].met_required_acks());
@@ -5199,12 +5119,7 @@ async fn create_group_stops_welcome_publish_after_unexposed_failure() {
         .await
         .unwrap();
 
-    assert_eq!(effects.pending.len(), 1);
-    assert!(matches!(
-        effects.pending[0],
-        PendingResolution::RolledBack { .. }
-    ));
-    assert_eq!(effects.failures.len(), 1);
+    assert_rolled_back_create(&effects);
     assert_eq!(effects.reports.len(), 1);
     assert_eq!(effects.reports[0].accepted_count(), 0);
     assert_eq!(runtime.session().epoch(&group_id).unwrap().0, 0);
@@ -6461,6 +6376,31 @@ async fn staged_self_update_awaiting_publication(
     (runtime, group_id, obligation_id)
 }
 
+fn maintenance_runtime(session: AccountDeviceSession, seed: u64) -> SelfUpdateRuntime {
+    timed_runtime(
+        local_runtime(session),
+        Arc::new(TestWallClock::new(100_000)),
+        seed,
+    )
+}
+
+fn reopen_parked_commit(
+    database: std::path::PathBuf,
+    key: &SqlCipherKey,
+    commit: &MessageId,
+    group: &GroupId,
+    adapter: RecordingAdapter,
+    wall: Arc<TestWallClock>,
+) -> SelfUpdateRuntime {
+    park_commit(&database, key, commit);
+    let runtime = recording_runtime(
+        current_session(database, key, b"alice"),
+        adapter,
+        self_update_routing(group),
+    );
+    timed_runtime(runtime, wall, 0)
+}
+
 fn self_update_routing(group_id: &GroupId) -> StaticTransportRouting {
     StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())])
         .with_group_route(
@@ -6537,16 +6477,13 @@ async fn maintenance_supersedes_an_evolution_whose_withdrawal_announcement_was_l
 
     // The pass's apply transaction parked the commit off the selected branch and
     // committed. The `GroupStateInvalidated` it emitted was never consumed.
-    park_commit(&database, &key, &commit_id);
-
-    let mut runtime = timed_runtime(
-        recording_runtime(
-            current_session(database, &key, b"alice"),
-            adapter.clone(),
-            self_update_routing(&group_id),
-        ),
+    let mut runtime = reopen_parked_commit(
+        database,
+        &key,
+        &commit_id,
+        &group_id,
+        adapter.clone(),
         wall.clone(),
-        0,
     );
 
     runtime.run_due_maintenance().await.unwrap();
@@ -6663,16 +6600,13 @@ async fn maintenance_supersedes_an_in_flight_evolution_whose_commit_reads_parked
     let commit_id = evolution.signed_message_id.clone().unwrap();
     drop(runtime);
 
-    park_commit(&database, &key, &commit_id);
-
-    let mut runtime = timed_runtime(
-        recording_runtime(
-            current_session(database, &key, b"alice"),
-            adapter.clone(),
-            self_update_routing(&group_id),
-        ),
+    let mut runtime = reopen_parked_commit(
+        database,
+        &key,
+        &commit_id,
+        &group_id,
+        adapter.clone(),
         wall.clone(),
-        0,
     );
 
     let publishes_before = adapter.publishes().len();
@@ -6738,16 +6672,13 @@ async fn maintenance_supersession_leaves_a_failed_obligation_terminal() {
 
     // ... and the same pass parked the commit behind it, with the
     // `GroupStateInvalidated` never consumed.
-    park_commit(&database, &key, &commit_id);
-
-    let mut runtime = timed_runtime(
-        recording_runtime(
-            current_session(database, &key, b"alice"),
-            adapter.clone(),
-            self_update_routing(&group_id),
-        ),
+    let mut runtime = reopen_parked_commit(
+        database,
+        &key,
+        &commit_id,
+        &group_id,
+        adapter.clone(),
         wall.clone(),
-        0,
     );
 
     let publishes_before = adapter.publishes().len();
@@ -6984,11 +6915,7 @@ async fn later_restoration_reschedules_periodic_maintenance_without_reviving_fai
                 &raw_test_key("marmot maintenance timing group key"),
             )
             .unwrap();
-            let mut state = runtime
-                .session()
-                .group_maintenance(&group)
-                .unwrap()
-                .unwrap();
+            let mut state = maintenance_state(&runtime, &group);
             state.periodic_enrolled = enrolled;
             state.last_own_leaf_rotation_at = last_rotation;
             state.next_periodic_rotation_at = Some(Timestamp(100_000));
@@ -7013,11 +6940,7 @@ async fn later_restoration_reschedules_periodic_maintenance_without_reviving_fai
                 .unwrap();
             let failed = stored_obligation(&runtime, &failed_id);
             assert_eq!(failed.phase, cgka_traits::MaintenancePhase::Failed);
-            let terminal_state = runtime
-                .session()
-                .group_maintenance(&group)
-                .unwrap()
-                .unwrap();
+            let terminal_state = maintenance_state(&runtime, &group);
             assert_eq!(terminal_state.periodic_enrolled, enrolled);
             assert_eq!(terminal_state.next_periodic_rotation_at, None);
             runtime.run_due_maintenance().await.unwrap();
@@ -7039,25 +6962,10 @@ async fn later_restoration_reschedules_periodic_maintenance_without_reviving_fai
                 }))
                 .await
                 .unwrap();
-            let mut restored = runtime
-                .session()
-                .group_maintenance(&group)
-                .unwrap()
-                .unwrap();
+            let mut restored = maintenance_state(&runtime, &group);
             let failed_periodic = if let Some(deadline) = restored.next_periodic_rotation_at {
-                use sha2::{Digest, Sha256};
-                let mut hasher = Sha256::new();
-                hasher.update(b"marmot-periodic-self-update-v1");
-                hasher.update((group.as_slice().len() as u64).to_be_bytes());
-                hasher.update(group.as_slice());
-                hasher.update(deadline.0.to_be_bytes());
                 let mut periodic = failed.clone();
-                periodic.id = cgka_traits::MessageId::new(hasher.finalize().to_vec());
-                periodic.trigger = cgka_traits::MaintenanceTrigger::Periodic;
-                runtime
-                    .session()
-                    .put_maintenance_obligation(&periodic)
-                    .unwrap();
+                store_periodic_obligation(&runtime, &group, deadline.0, &mut periodic);
                 storage.put_group(&removed).unwrap();
                 runtime
                     .publish_session_effects(effects(GroupEvent::LocalGroupCopyTerminated {
@@ -7075,11 +6983,7 @@ async fn later_restoration_reschedules_periodic_maintenance_without_reviving_fai
                     }))
                     .await
                     .unwrap();
-                restored = runtime
-                    .session()
-                    .group_maintenance(&group)
-                    .unwrap()
-                    .unwrap();
+                restored = maintenance_state(&runtime, &group);
                 assert_eq!(
                     restored.next_periodic_rotation_at,
                     Some(Timestamp(deadline.0 + 1))
@@ -7121,7 +7025,6 @@ async fn later_restoration_reschedules_periodic_maintenance_without_reviving_fai
 #[tokio::test]
 async fn restore_fault_keeps_effects() {
     use cgka_traits::GroupStorage;
-    use sha2::{Digest, Sha256};
 
     const MIN_PERIOD_SECS: u64 = 24 * 24 * 60 * 60;
     const MAX_PERIOD_SECS: u64 = 36 * 24 * 60 * 60;
@@ -7144,28 +7047,14 @@ async fn restore_fault_keeps_effects() {
             runtime = timed_runtime(runtime, wall.clone(), period_offset);
 
             let candidate = 100_000u64 + MIN_PERIOD_SECS + period_offset;
-            let mut state = runtime
-                .session()
-                .group_maintenance(&group)
-                .unwrap()
-                .unwrap();
+            let mut state = maintenance_state(&runtime, &group);
             state.periodic_enrolled = true;
             state.last_own_leaf_rotation_at = last_rotation;
             state.next_periodic_rotation_at = Some(Timestamp(candidate));
             runtime.session().put_group_maintenance(&state).unwrap();
             let manual_id = runtime.schedule_manual_self_update(&group).unwrap();
             let mut periodic = stored_obligation(&runtime, &manual_id);
-            let mut hasher = Sha256::new();
-            hasher.update(b"marmot-periodic-self-update-v1");
-            hasher.update((group.as_slice().len() as u64).to_be_bytes());
-            hasher.update(group.as_slice());
-            hasher.update(candidate.to_be_bytes());
-            periodic.id = MessageId::new(hasher.finalize().to_vec());
-            periodic.trigger = cgka_traits::MaintenanceTrigger::Periodic;
-            runtime
-                .session()
-                .put_maintenance_obligation(&periodic)
-                .unwrap();
+            store_periodic_obligation(&runtime, &group, candidate, &mut periodic);
 
             let live = storage.get_group(&group).unwrap();
             let mut removed = live.clone();
@@ -7194,12 +7083,7 @@ async fn restore_fault_keeps_effects() {
                     .all(|item| item.phase == cgka_traits::MaintenancePhase::Failed)
             );
             assert_eq!(
-                runtime
-                    .session()
-                    .group_maintenance(&group)
-                    .unwrap()
-                    .unwrap()
-                    .next_periodic_rotation_at,
+                maintenance_state(&runtime, &group).next_periodic_rotation_at,
                 None
             );
 
@@ -7253,12 +7137,7 @@ async fn restore_fault_keeps_effects() {
                         .local_leaf_active
                 );
                 assert_eq!(
-                    runtime
-                        .session()
-                        .group_maintenance(&group)
-                        .unwrap()
-                        .unwrap()
-                        .next_periodic_rotation_at,
+                    maintenance_state(&runtime, &group).next_periodic_rotation_at,
                     None
                 );
 
@@ -7296,11 +7175,7 @@ async fn restore_fault_keeps_effects() {
                 );
             }
             runtime.run_due_maintenance().await.unwrap();
-            let restored = runtime
-                .session()
-                .group_maintenance(&group)
-                .unwrap()
-                .unwrap();
+            let restored = maintenance_state(&runtime, &group);
             assert!(restored.periodic_enrolled);
             assert_eq!(restored.last_own_leaf_rotation_at, last_rotation);
             let deadline = restored
@@ -7346,11 +7221,7 @@ async fn epoch_keeps_periodic_baseline() {
     let deadline = 10u64 + 24 * 24 * 60 * 60;
     let wall = Arc::new(TestWallClock::new(deadline + 100));
     runtime = timed_runtime(runtime, wall, 0);
-    let mut state = runtime
-        .session()
-        .group_maintenance(&group)
-        .unwrap()
-        .unwrap();
+    let mut state = maintenance_state(&runtime, &group);
     state.periodic_enrolled = true;
     state.last_own_leaf_rotation_at = Some(Timestamp(10));
     state.next_periodic_rotation_at = None;
@@ -7371,12 +7242,7 @@ async fn epoch_keeps_periodic_baseline() {
         "ordinary committed rename"
     );
     assert_eq!(
-        runtime
-            .session()
-            .group_maintenance(&group)
-            .unwrap()
-            .unwrap()
-            .next_periodic_rotation_at,
+        maintenance_state(&runtime, &group).next_periodic_rotation_at,
         Some(Timestamp(deadline))
     );
 
@@ -7405,11 +7271,7 @@ async fn periodic_fault_keeps_effects() {
         let key = raw_test_key(key_text);
         let wall = Arc::new(TestWallClock::new(100_000));
         runtime = timed_runtime(runtime, wall.clone(), 0);
-        let mut state = runtime
-            .session()
-            .group_maintenance(&group)
-            .unwrap()
-            .unwrap();
+        let mut state = maintenance_state(&runtime, &group);
         state.periodic_enrolled = true;
         state.last_own_leaf_rotation_at = Some(Timestamp(10));
         state.next_periodic_rotation_at = Some(Timestamp(100_000));
@@ -7471,11 +7333,7 @@ async fn periodic_fault_keeps_effects() {
         runtime.run_due_maintenance().await.unwrap();
         let complete = stored_obligation(&runtime, &id);
         assert_eq!(complete.phase, cgka_traits::MaintenancePhase::Complete);
-        let repaired = runtime
-            .session()
-            .group_maintenance(&group)
-            .unwrap()
-            .unwrap();
+        let repaired = maintenance_state(&runtime, &group);
         assert_eq!(repaired.last_own_leaf_rotation_at, Some(confirmed_at));
         let deadline = repaired.next_periodic_rotation_at.unwrap();
         assert!(deadline.0 >= confirmed_at.0 + 24 * 24 * 60 * 60);

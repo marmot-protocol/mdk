@@ -35,40 +35,54 @@ impl ScenarioTopologyV2 {
             && self.relays.is_empty()
     }
 
+    pub(crate) fn for_clients(
+        clients: &[String],
+        binary_version: &str,
+        policy_version: &str,
+        relays: Vec<ScenarioRelayV2>,
+    ) -> Self {
+        Self {
+            accounts: clients
+                .iter()
+                .map(|client| ScenarioAccountV2 {
+                    id: format!("account:{client}"),
+                    roles: vec!["member".into()],
+                })
+                .collect(),
+            devices: clients
+                .iter()
+                .map(|client| ScenarioDeviceV2 {
+                    id: format!("device:{client}"),
+                    account: format!("account:{client}"),
+                    process: format!("process:{client}"),
+                    client: client.clone(),
+                })
+                .collect(),
+            processes: clients
+                .iter()
+                .map(|client| ScenarioProcessV2 {
+                    id: format!("process:{client}"),
+                    binary_version: binary_version.into(),
+                    policy_version: policy_version.into(),
+                    relays: relays.iter().map(|relay| relay.id.clone()).collect(),
+                })
+                .collect(),
+            groups: Vec::new(),
+            relays,
+        }
+    }
+
     /// Resolve legacy client-only documents to one account/device/process per
     /// client. The values are intentionally explicit in compiled reports, but
     /// `unspecified` makes clear that an old vector did not pin a binary.
     pub fn resolve_for_clients(&self, clients: &[String]) -> Result<Self, ScenarioRunError> {
         let resolved = if self.is_empty() {
-            Self {
-                accounts: clients
-                    .iter()
-                    .map(|client| ScenarioAccountV2 {
-                        id: format!("account:{client}"),
-                        roles: vec!["member".into()],
-                    })
-                    .collect(),
-                devices: clients
-                    .iter()
-                    .map(|client| ScenarioDeviceV2 {
-                        id: format!("device:{client}"),
-                        account: format!("account:{client}"),
-                        process: format!("process:{client}"),
-                        client: client.clone(),
-                    })
-                    .collect(),
-                processes: clients
-                    .iter()
-                    .map(|client| ScenarioProcessV2 {
-                        id: format!("process:{client}"),
-                        binary_version: UNSPECIFIED_VERSION.into(),
-                        policy_version: UNSPECIFIED_VERSION.into(),
-                        relays: Vec::new(),
-                    })
-                    .collect(),
-                groups: Vec::new(),
-                relays: Vec::new(),
-            }
+            Self::for_clients(
+                clients,
+                UNSPECIFIED_VERSION,
+                UNSPECIFIED_VERSION,
+                Vec::new(),
+            )
         } else {
             self.clone()
         };

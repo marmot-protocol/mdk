@@ -16,13 +16,10 @@ use cgka_conformance_simulator::openmls_projection::{
 use cgka_conformance_simulator::{
     ClientBuilder, HarnessClient, POST_QUANTUM_CIPHERSUITE, TransportBus,
 };
-use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::provider::{EngineOpenMlsProvider, is_post_quantum_ciphersuite, new_crypto};
 use cgka_engine::{DEFAULT_CIPHERSUITE, openmls_projection::OpenMlsProjectionError};
 use cgka_traits::app_components::{GROUP_PROFILE_COMPONENT_ID, encode_component_vectors};
-use cgka_traits::capabilities::{
-    Capability, CapabilityRequirement, Feature, GroupCapabilities, RequirementLevel,
-};
+use cgka_traits::capabilities::GroupCapabilities;
 use cgka_traits::engine::CgkaEngine;
 use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::group::ProtocolProfile;
@@ -45,25 +42,9 @@ use openmls_traits::OpenMlsProvider;
 use sha2::{Digest, Sha256};
 use tls_codec::Serialize;
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; 32];
-    let n = name.len().min(32);
-    out[..n].copy_from_slice(&name[..n]);
-    out
-}
-
-fn selfremove_registry() -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    r
-}
+use super::canonical_scenarios::{
+    openmls_projection_messages, pad32, self_remove_client, selfremove_registry,
+};
 
 fn base_test_policy() -> CanonicalizationPolicy {
     CanonicalizationPolicy {
@@ -97,19 +78,6 @@ async fn openmls_projection_message(
         .openmls_projection_message(msg)
         .await
         .expect("transport message peels to MLS projection bytes")
-}
-
-async fn openmls_projection_messages(
-    client: &HarnessClient,
-    messages: Vec<TransportMessage>,
-) -> Vec<TransportMessage> {
-    let mut out = Vec::new();
-    for message in messages {
-        if let Ok(message) = client.openmls_projection_message(&message).await {
-            out.push(message);
-        }
-    }
-    out
 }
 
 async fn queued_commit_messages(
@@ -276,11 +244,11 @@ struct InviteFork {
 impl InviteFork {
     async fn new(name: &str) -> Self {
         let bus = TransportBus::ordered();
-        let mut alice = client(b"alice").attach(&bus);
-        let mut bob = client(b"bob").attach(&bus);
-        let mut carol = client(b"carol").attach(&bus);
-        let david = client(b"david").attach(&bus);
-        let eve = client(b"eve").attach(&bus);
+        let mut alice = self_remove_client(b"alice", &bus);
+        let mut bob = self_remove_client(b"bob", &bus);
+        let mut carol = self_remove_client(b"carol", &bus);
+        let david = self_remove_client(b"david", &bus);
+        let eve = self_remove_client(b"eve", &bus);
         let group_id = join_with_co_admin(name, &bus, &mut alice, &mut bob, &mut carol).await;
         Self {
             bus,
@@ -521,9 +489,9 @@ async fn proposal_authorization_vector_rejects_direct_and_nostr_wrapped_input() 
 #[tokio::test]
 async fn openmls_probe_replays_consumed_proposal_without_mutating_live_state() {
     let bus = TransportBus::ordered();
-    let mut alice = client(b"alice").attach(&bus);
-    let mut bob = client(b"bob").attach(&bus);
-    let mut carol = client(b"carol").attach(&bus);
+    let mut alice = self_remove_client(b"alice", &bus);
+    let mut bob = self_remove_client(b"bob", &bus);
+    let mut carol = self_remove_client(b"carol", &bus);
 
     let (group_id, proposal_msg) =
         leave_proposal("openmls-probe", &bus, &mut alice, &mut bob, &mut carol).await;
@@ -651,9 +619,9 @@ async fn openmls_materializes_competing_commit_paths_from_same_anchor() {
 #[tokio::test]
 async fn openmls_canonicalization_maps_consumed_proposal_refs_to_pending_proposals() {
     let bus = TransportBus::ordered();
-    let mut alice = client(b"alice").attach(&bus);
-    let mut bob = client(b"bob").attach(&bus);
-    let mut carol = client(b"carol").attach(&bus);
+    let mut alice = self_remove_client(b"alice", &bus);
+    let mut bob = self_remove_client(b"bob", &bus);
+    let mut carol = self_remove_client(b"carol", &bus);
 
     let (group_id, proposal_msg) = leave_proposal(
         "openmls-canonical-proposal",
@@ -1118,12 +1086,12 @@ async fn retained_anchor_missing_anchor_reports_error_without_mutation() {
 #[tokio::test]
 async fn retained_anchor_commit_beyond_anchor_is_invalidated() {
     let bus = TransportBus::ordered();
-    let mut alice = client(b"alice").attach(&bus);
-    let mut bob = client(b"bob").attach(&bus);
-    let mut carol = client(b"carol").attach(&bus);
-    let mut david = client(b"david").attach(&bus);
-    let mut eve = client(b"eve").attach(&bus);
-    let mut frank = client(b"frank").attach(&bus);
+    let mut alice = self_remove_client(b"alice", &bus);
+    let mut bob = self_remove_client(b"bob", &bus);
+    let mut carol = self_remove_client(b"carol", &bus);
+    let mut david = self_remove_client(b"david", &bus);
+    let mut eve = self_remove_client(b"eve", &bus);
+    let mut frank = self_remove_client(b"frank", &bus);
 
     let group_id = join_with_co_admin(
         "retained-anchor-beyond",

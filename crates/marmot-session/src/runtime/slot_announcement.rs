@@ -12,6 +12,7 @@
 //! is made again. With no device group, publication runs as before.
 
 use cgka_traits::engine::SendIntent;
+use cgka_traits::maintenance::KeyPackageLifecycleState;
 use cgka_traits::{DEFAULT_CIPHERSUITE_ID, GroupId, Timestamp, TransportAdapter};
 
 use super::device_roster::DeviceRosterEdit;
@@ -249,6 +250,23 @@ where
         }
     }
 
+    fn announcement_ref(
+        &self,
+        lifecycle: KeyPackageLifecycleState,
+        now: Timestamp,
+    ) -> Option<Vec<u8>> {
+        match lifecycle.pending_replacement {
+            Some(ref pending)
+                if pending.signed_event.is_none()
+                    || self.pending_replacement_obsolete(&lifecycle, pending, now) =>
+            {
+                None
+            }
+            Some(pending) => Some(pending.key_package_ref),
+            None => lifecycle.current_key_package_ref,
+        }
+    }
+
     /// Announce, in this device's roster entry, the KeyPackage this device is
     /// about to publish, or has published: its pending replacement, otherwise
     /// its current one, along with what this device says about itself
@@ -271,16 +289,7 @@ where
             return Ok(AccountDeviceEffects::default());
         };
         let now = self.wall_clock.now();
-        let Some(key_package_ref) = (match lifecycle.pending_replacement.as_ref() {
-            Some(pending)
-                if pending.signed_event.is_none()
-                    || self.pending_replacement_obsolete(&lifecycle, pending, now) =>
-            {
-                return Ok(AccountDeviceEffects::default());
-            }
-            Some(pending) => Some(pending.key_package_ref.clone()),
-            None => lifecycle.current_key_package_ref,
-        }) else {
+        let Some(key_package_ref) = self.announcement_ref(lifecycle, now) else {
             return Ok(AccountDeviceEffects::default());
         };
         let Some(slot) = self.own_device_slot()? else {
@@ -453,16 +462,7 @@ where
         let Some(lifecycle) = self.session.key_package_lifecycle()? else {
             return Ok(false);
         };
-        let Some(key_package_ref) = (match lifecycle.pending_replacement.as_ref() {
-            Some(pending)
-                if pending.signed_event.is_none()
-                    || self.pending_replacement_obsolete(&lifecycle, pending, now) =>
-            {
-                return Ok(false);
-            }
-            Some(pending) => Some(pending.key_package_ref.clone()),
-            None => lifecycle.current_key_package_ref,
-        }) else {
+        let Some(key_package_ref) = self.announcement_ref(lifecycle, now) else {
             return Ok(false);
         };
         let Some(slot) = self.own_device_slot()? else {

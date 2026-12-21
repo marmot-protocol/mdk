@@ -37,6 +37,7 @@ use crate::canonicalization::{
     DroppedMessage, DroppedMessageReason, InvalidatedAppMessageReason, MaterializedCandidate,
     MessageKind, OutboundIntent, PeeledMessage, PeeledMessageKind,
 };
+use crate::capability_manager::required_capabilities_from_group;
 use crate::convergence::BranchCandidate;
 
 #[cfg(test)]
@@ -67,6 +68,13 @@ pub struct OpenMlsMessageProjection {
     pub kind: OpenMlsContentKind,
     pub source_epoch: Option<u64>,
     pub message_digest: [u8; 32],
+}
+
+impl OpenMlsMessageProjection {
+    fn required_source_epoch(&self) -> Result<u64, OpenMlsProjectionError> {
+        self.source_epoch
+            .ok_or(OpenMlsProjectionError::UnsupportedMessageKind(self.kind))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -768,19 +776,10 @@ pub(crate) fn retire_commits_superseded_by_replacement_welcome<S: StorageProvide
         // Fail open on unreadable rows, exactly as the stale-deferred sweep
         // does: this maintenance path must not turn unrelated storage damage
         // into a failed repair.
-        let Ok(payload) = StoredMessagePayload::decode(&record.payload) else {
+        let Some(source_epoch) = stored_commit_epoch(&record.payload) else {
             continue;
         };
-        let Some(message) = payload.as_openmls_wire() else {
-            continue;
-        };
-        let Ok(projection) = project_mls_message(&message.payload) else {
-            continue;
-        };
-        let Some(source_epoch) = projection.source_epoch else {
-            continue;
-        };
-        if projection.kind != OpenMlsContentKind::Commit || source_epoch >= replacement_epoch {
+        if source_epoch >= replacement_epoch {
             continue;
         }
         storage.update_message_state(&record.id, MessageState::EpochInvalidated)?;
@@ -935,21 +934,10 @@ pub(crate) fn retire_stale_convergence_deferred_commits<S: StorageProvider>(
         let mut retired = Vec::new();
 
         for record in records {
-            let Ok(payload) = StoredMessagePayload::decode(&record.payload) else {
+            let Some(source_epoch) = stored_commit_epoch(&record.payload) else {
                 continue;
             };
-            let Some(message) = payload.as_openmls_wire() else {
-                continue;
-            };
-            let Ok(projection) = project_mls_message(&message.payload) else {
-                continue;
-            };
-            let Some(source_epoch) = projection.source_epoch else {
-                continue;
-            };
-            if projection.kind != OpenMlsContentKind::Commit
-                || source_epoch >= retained_anchor_epoch
-            {
+            if source_epoch >= retained_anchor_epoch {
                 continue;
             }
 
@@ -970,6 +958,15 @@ pub(crate) fn retire_stale_convergence_deferred_commits<S: StorageProvider>(
 
         Ok(retired)
     })
+}
+
+fn stored_commit_epoch(payload: &[u8]) -> Option<u64> {
+    let stored = StoredMessagePayload::decode(payload).ok()?;
+    let projection = project_mls_message(&stored.as_openmls_wire()?.payload).ok()?;
+    match projection.kind {
+        OpenMlsContentKind::Commit => projection.source_epoch,
+        _ => None,
+    }
 }
 
 /// Fail-open decode of a stored payload into its openmls-wire
@@ -1463,51 +1460,26 @@ pub(crate) fn canonicalize_stored_openmls_messages_with_profile_policy<S: Storag
     let mut state = state;
     state.retained_anchor_epoch = effective_floor;
 
-    if replay_start_epoch < current_epoch {
-        let mut result = canonicalize_stored_openmls_messages_from_retained_anchor(
-            storage,
-            rewinds,
-            group_id,
-            StoredOpenMlsCanonicalizationWork {
-                state,
-                commit_messages,
-                pending_messages,
-                already_delivered_app_ids,
-                outbound_intents,
-                policy,
-                now_ms,
-                replay_start_epoch,
-                own_commits,
-                profile_policy,
-                admit_app_witnesses: options.admit_app_witnesses,
-                replay_probe_budget_override: options.replay_probe_budget_override,
-                shared_seen_message_ids: options.shared_seen_message_ids,
-            },
-        )?;
-        append_dropped_messages(&mut result, stale_commit_drops);
-        return Ok(result);
-    }
-
-    let mut result = canonicalize_stored_openmls_messages_from_current(
-        storage,
-        rewinds,
-        group_id,
-        StoredOpenMlsCanonicalizationWork {
-            state,
-            commit_messages,
-            pending_messages,
-            already_delivered_app_ids,
-            outbound_intents,
-            policy,
-            now_ms,
-            replay_start_epoch,
-            own_commits,
-            profile_policy,
-            admit_app_witnesses: options.admit_app_witnesses,
-            replay_probe_budget_override: options.replay_probe_budget_override,
-            shared_seen_message_ids: options.shared_seen_message_ids.clone(),
-        },
-    )?;
+    let work = StoredOpenMlsCanonicalizationWork {
+        state,
+        commit_messages,
+        pending_messages,
+        already_delivered_app_ids,
+        outbound_intents,
+        policy,
+        now_ms,
+        replay_start_epoch,
+        own_commits,
+        profile_policy,
+        admit_app_witnesses: options.admit_app_witnesses,
+        replay_probe_budget_override: options.replay_probe_budget_override,
+        shared_seen_message_ids: options.shared_seen_message_ids,
+    };
+    let mut result = if replay_start_epoch < current_epoch {
+        canonicalize_stored_openmls_messages_from_retained_anchor(storage, rewinds, group_id, work)
+    } else {
+        canonicalize_stored_openmls_messages_from_current(storage, rewinds, group_id, work)
+    }?;
     append_dropped_messages(&mut result, stale_commit_drops);
     Ok(result)
 }
@@ -4164,12 +4136,7 @@ fn replay_messages_for_canonicalization_result<S: StorageProvider>(
         {
             own_commits.insert_stamped(projection.message_digest, stamp.clone());
         }
-        let source_epoch =
-            projection
-                .source_epoch
-                .ok_or(OpenMlsProjectionError::UnsupportedMessageKind(
-                    projection.kind,
-                ))?;
+        let source_epoch = projection.required_source_epoch()?;
         // An accepted proposal below the apply-start epoch was consumed by a
         // commit in the skipped already-applied prefix: its effect is inside
         // the live state, and MLS proposals are epoch-scoped, so replaying it
@@ -4285,27 +4252,6 @@ fn update_group_record_from_replay<S: StorageProvider>(
         ),
     }
     .map_err(|e| OpenMlsProjectionError::Storage(format!("{e:?}")))
-}
-
-fn required_capabilities_from_group(
-    mls_group: &MlsGroup,
-) -> cgka_traits::capabilities::GroupCapabilities {
-    use openmls::extensions::Extension;
-    let mut caps = cgka_traits::capabilities::GroupCapabilities::default();
-    for ext in mls_group.extensions().iter() {
-        if let Extension::RequiredCapabilities(rc) = ext {
-            for t in rc.extension_types() {
-                caps.extensions.insert(u16::from(*t));
-            }
-            for t in rc.proposal_types() {
-                caps.proposals.insert(u16::from(*t));
-            }
-        }
-    }
-    if let Ok(components) = crate::app_components::required_app_components_of_group(mls_group) {
-        caps.app_components = components;
-    }
-    caps
 }
 
 /// Whether a stored row in this state is an input to the OpenMLS graph the
@@ -4445,35 +4391,23 @@ impl PendingReplayMessages {
         let mut applications_by_epoch: BTreeMap<u64, Vec<TransportMessage>> = BTreeMap::new();
         for message in pending_messages {
             let projection = project_mls_message(&message.payload)?;
-            match projection.kind {
-                OpenMlsContentKind::Proposal => {
-                    let source_epoch = projection.source_epoch.ok_or(
-                        OpenMlsProjectionError::UnsupportedMessageKind(projection.kind),
-                    )?;
-                    proposals_by_epoch
-                        .entry(source_epoch)
-                        .or_default()
-                        .push(message.clone());
-                }
-                OpenMlsContentKind::Application => {
-                    let source_epoch = projection.source_epoch.ok_or(
-                        OpenMlsProjectionError::UnsupportedMessageKind(projection.kind),
-                    )?;
-                    applications_by_epoch
-                        .entry(source_epoch)
-                        .or_default()
-                        .push(message.clone());
-                }
+            let by_epoch = match projection.kind {
+                OpenMlsContentKind::Proposal => &mut proposals_by_epoch,
+                OpenMlsContentKind::Application => &mut applications_by_epoch,
                 OpenMlsContentKind::Commit
                 | OpenMlsContentKind::Welcome
-                | OpenMlsContentKind::Other => {}
-            }
+                | OpenMlsContentKind::Other => continue,
+            };
+            by_epoch
+                .entry(projection.required_source_epoch()?)
+                .or_default()
+                .push(message.clone());
         }
-        for proposals in proposals_by_epoch.values_mut() {
-            proposals.sort_by(|a, b| a.id.as_slice().cmp(b.id.as_slice()));
-        }
-        for applications in applications_by_epoch.values_mut() {
-            applications.sort_by(|a, b| a.id.as_slice().cmp(b.id.as_slice()));
+        for messages in proposals_by_epoch
+            .values_mut()
+            .chain(applications_by_epoch.values_mut())
+        {
+            messages.sort_by(|a, b| a.id.as_slice().cmp(b.id.as_slice()));
         }
         Ok(Self {
             proposals_by_epoch,
@@ -4482,12 +4416,17 @@ impl PendingReplayMessages {
     }
 
     /// `path` with every pending message it should replay folded in.
-    fn fold_into(
-        &self,
-        path: &OpenMlsCandidatePath,
+    fn fold_into<'a>(
+        &'a self,
+        path: &'a OpenMlsCandidatePath,
     ) -> Result<OpenMlsCandidatePath, OpenMlsProjectionError> {
         let mut seen = BTreeSet::new();
         let mut messages = Vec::new();
+        let mut push = |message: &'a TransportMessage| {
+            if seen.insert(message.id.as_slice()) {
+                messages.push(message.clone());
+            }
+        };
         let mut final_epoch = None;
         let projected_messages = path
             .messages
@@ -4497,13 +4436,7 @@ impl PendingReplayMessages {
         let first_commit_epoch = projected_messages
             .iter()
             .find(|(_, projection)| projection.kind == OpenMlsContentKind::Commit)
-            .map(|(_, projection)| {
-                projection
-                    .source_epoch
-                    .ok_or(OpenMlsProjectionError::UnsupportedMessageKind(
-                        projection.kind,
-                    ))
-            })
+            .map(|(_, projection)| projection.required_source_epoch())
             .transpose()?;
         // A late application from common pre-fork history can be
         // older than every commit in the candidate path. Probe it
@@ -4512,74 +4445,42 @@ impl PendingReplayMessages {
         // The observation is shared by every candidate and therefore
         // cannot bias selection toward either fork.
         if let Some(first_commit_epoch) = first_commit_epoch {
-            for applications in self
-                .applications_by_epoch
-                .range(..first_commit_epoch)
-                .map(|(_, applications)| applications)
-            {
-                for application in applications {
-                    if seen.insert(hex::encode(application.id.as_slice())) {
-                        messages.push(application.clone());
-                    }
-                }
+            for (_, applications) in self.applications_by_epoch.range(..first_commit_epoch) {
+                applications.iter().for_each(&mut push);
             }
         }
         for (message, projection) in projected_messages {
             if projection.kind == OpenMlsContentKind::Commit {
-                let source_epoch = projection.source_epoch.ok_or(
-                    OpenMlsProjectionError::UnsupportedMessageKind(projection.kind),
-                )?;
-                if let Some(proposals) = self.proposals_by_epoch.get(&source_epoch) {
-                    for proposal in proposals {
-                        if seen.insert(hex::encode(proposal.id.as_slice())) {
-                            messages.push(proposal.clone());
-                        }
-                    }
-                }
+                let source_epoch = projection.required_source_epoch()?;
                 // Authenticate applications while the candidate still
                 // owns their source-epoch state. Their branch-specific
                 // observations are retained for witness scoring and the
                 // eventual post-selection disposition; delivery itself
                 // still happens only during canonical apply.
-                if let Some(applications) = self.applications_by_epoch.get(&source_epoch) {
-                    for application in applications {
-                        if seen.insert(hex::encode(application.id.as_slice())) {
-                            messages.push(application.clone());
-                        }
-                    }
-                }
+                self.at_epoch(source_epoch).for_each(&mut push);
                 final_epoch = Some(source_epoch.saturating_add(1));
             }
-            if seen.insert(hex::encode(message.id.as_slice())) {
-                messages.push(message.clone());
-            }
+            push(message);
         }
         // Proposals created at the path tip are still live evidence even
         // when no commit consumes them yet. Older proposals were either
         // folded immediately before their epoch's commit or are stale;
         // future proposals belong to a later path (#963).
-        if let Some(final_epoch) = final_epoch
-            && let Some(proposals) = self.proposals_by_epoch.get(&final_epoch)
-        {
-            for proposal in proposals {
-                if seen.insert(hex::encode(proposal.id.as_slice())) {
-                    messages.push(proposal.clone());
-                }
-            }
-        }
-        if let Some(final_epoch) = final_epoch
-            && let Some(applications) = self.applications_by_epoch.get(&final_epoch)
-        {
-            for application in applications {
-                if seen.insert(hex::encode(application.id.as_slice())) {
-                    messages.push(application.clone());
-                }
-            }
+        if let Some(epoch) = final_epoch {
+            self.at_epoch(epoch).for_each(push);
         }
         Ok(OpenMlsCandidatePath {
             branch_id: path.branch_id.clone(),
             messages,
         })
+    }
+
+    fn at_epoch(&self, epoch: u64) -> impl Iterator<Item = &TransportMessage> {
+        self.proposals_by_epoch
+            .get(&epoch)
+            .into_iter()
+            .chain(self.applications_by_epoch.get(&epoch))
+            .flatten()
     }
 }
 
@@ -4792,19 +4693,15 @@ fn process_openmls_messages_inner<S: StorageProvider>(
     for message in messages {
         let (projection, protocol) = project_protocol_message(&message.payload)?;
         let message_id = hex::encode(message.id.as_slice());
+        let ignored = |message_id| OpenMlsReplayObservation::Ignored {
+            message_id,
+            kind: projection.kind,
+        };
         let Some(protocol) = protocol else {
-            observations.push(OpenMlsReplayObservation::Ignored {
-                message_id,
-                kind: projection.kind,
-            });
+            observations.push(ignored(message_id));
             continue;
         };
-        let source_epoch =
-            projection
-                .source_epoch
-                .ok_or(OpenMlsProjectionError::UnsupportedMessageKind(
-                    projection.kind,
-                ))?;
+        let source_epoch = projection.required_source_epoch()?;
         if projection.kind == OpenMlsContentKind::Application
             && let Some(stamp) = own_commits.application_stamp(&message.id)
         {
@@ -5039,10 +4936,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                         ContentType::Proposal,
                     )
                 {
-                    observations.push(OpenMlsReplayObservation::Ignored {
-                        message_id,
-                        kind: projection.kind,
-                    });
+                    observations.push(ignored(message_id));
                     continue;
                 }
                 return Err(replay_error("process_message", err));
@@ -5065,10 +4959,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                             MlsGroupStateError::UseAfterEviction
                         )
                 ) {
-                    observations.push(OpenMlsReplayObservation::Ignored {
-                        message_id,
-                        kind: projection.kind,
-                    });
+                    observations.push(ignored(message_id));
                     continue;
                 } else {
                     return Err(replay_error("process_message", err));
@@ -5102,10 +4993,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                                 ),
                             },
                         );
-                        observations.push(OpenMlsReplayObservation::Ignored {
-                            message_id,
-                            kind: projection.kind,
-                        });
+                        observations.push(ignored(message_id));
                         continue;
                     }
                     return Err(OpenMlsProjectionError::RejectedProposal {
@@ -5116,10 +5004,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                 OpenMlsContentKind::Application
                 | OpenMlsContentKind::Welcome
                 | OpenMlsContentKind::Other => {
-                    observations.push(OpenMlsReplayObservation::Ignored {
-                        message_id,
-                        kind: projection.kind,
-                    });
+                    observations.push(ignored(message_id));
                     continue;
                 }
             }
@@ -5140,10 +5025,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                             rejected,
                             strict_cutover_legacy_add_drop(message_id.clone()),
                         );
-                        observations.push(OpenMlsReplayObservation::Ignored {
-                            message_id,
-                            kind: projection.kind,
-                        });
+                        observations.push(ignored(message_id));
                         continue;
                     }
                     return Err(OpenMlsProjectionError::RejectedProposal {
@@ -5179,13 +5061,16 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                 // retention pass captures it if this epoch remains the tip.
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
+                let invalid = |message_id, reason| OpenMlsProjectionError::InvalidCommit {
+                    message_id,
+                    reason,
+                    rejection_category: None,
+                };
                 if reject_legacy_group_additions && staged.add_proposals().next().is_some() {
-                    return Err(OpenMlsProjectionError::InvalidCommit {
+                    return Err(invalid(
                         message_id,
-                        reason: "strict cutover freezes membership additions in legacy groups"
-                            .into(),
-                        rejection_category: None,
-                    });
+                        "strict cutover freezes membership additions in legacy groups".into(),
+                    ));
                 }
                 // One class decides this Commit's authority and its branch
                 // priority, from the same parent state the committer stamped
@@ -5231,22 +5116,17 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                         &mls_group, group_id, &staged,
                     )
                 {
-                    return Err(OpenMlsProjectionError::InvalidCommit {
-                        message_id,
-                        reason: format!("admin leaf coupling: {err}"),
-                        rejection_category: None,
-                    });
+                    return Err(invalid(message_id, format!("admin leaf coupling: {err}")));
                 }
                 if let Err(err) =
                     crate::app_components::validate_app_component_integrity_for_staged_commit(
                         &mls_group, group_id, &staged,
                     )
                 {
-                    return Err(OpenMlsProjectionError::InvalidCommit {
+                    return Err(invalid(
                         message_id,
-                        reason: format!("app component integrity: {err}"),
-                        rejection_category: None,
-                    });
+                        format!("app component integrity: {err}"),
+                    ));
                 }
                 if sender_id.is_none() {
                     return Err(OpenMlsProjectionError::Replay(
@@ -5279,11 +5159,10 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                         mls_group.ciphersuite(),
                     )
                 {
-                    return Err(OpenMlsProjectionError::InvalidCommit {
+                    return Err(invalid(
                         message_id,
-                        reason: format!("invalid credential identity or account proof: {err}"),
-                        rejection_category: None,
-                    });
+                        format!("invalid credential identity or account proof: {err}"),
+                    ));
                 }
                 if let Err(err) =
                     crate::app_components::validate_current_profile_invariants_for_staged_commit(
@@ -5292,11 +5171,10 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                         committer_index,
                     )
                 {
-                    return Err(OpenMlsProjectionError::InvalidCommit {
+                    return Err(invalid(
                         message_id,
-                        reason: format!("current-profile resulting state: {err}"),
-                        rejection_category: None,
-                    });
+                        format!("current-profile resulting state: {err}"),
+                    ));
                 }
                 if retain_replayed_anchors.is_some()
                     && crate::app_components::staged_commit_disbands(&mls_group, &staged)
@@ -5481,10 +5359,8 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                     read_epoch_retention_seconds(&mls_group),
                 );
                 crate::app_components::validate_current_profile_group_invariants(&mls_group)
-                    .map_err(|error| OpenMlsProjectionError::InvalidCommit {
-                        message_id,
-                        reason: format!("current-profile merged state: {error}"),
-                        rejection_category: None,
+                    .map_err(|error| {
+                        invalid(message_id, format!("current-profile merged state: {error}"))
                     })?;
                 if retain_replayed_anchors.is_some() {
                     // One frozen pass may adopt several consecutive commits.
@@ -5526,10 +5402,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                             .is_ok()
                         });
                         if !valid_req {
-                            observations.push(OpenMlsReplayObservation::Ignored {
-                                message_id,
-                                kind: projection.kind,
-                            });
+                            observations.push(ignored(message_id));
                             continue;
                         }
                     } else if app_event.kind == crate::reinit::KIND_REINIT_KEY_PACKAGE_OFFER {
@@ -5559,10 +5432,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                                     .is_ok_and(|required| !required)
                         };
                         if !valid_offer {
-                            observations.push(OpenMlsReplayObservation::Ignored {
-                                message_id,
-                                kind: projection.kind,
-                            });
+                            observations.push(ignored(message_id));
                             continue;
                         }
                     }
@@ -5611,17 +5481,11 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                         ),
                     });
                 } else {
-                    observations.push(OpenMlsReplayObservation::Ignored {
-                        message_id,
-                        kind: projection.kind,
-                    });
+                    observations.push(ignored(message_id));
                 }
             }
             ProcessedMessageContent::ExternalJoinProposalMessage(_) => {
-                observations.push(OpenMlsReplayObservation::Ignored {
-                    message_id,
-                    kind: projection.kind,
-                });
+                observations.push(ignored(message_id));
             }
             ProcessedMessageContent::OwnPendingCommit
             | ProcessedMessageContent::OwnPrivateMessage => {
@@ -5630,10 +5494,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                 // the publish-before-apply lifecycle. A stamped own private
                 // message was handled before OpenMLS processing above; an
                 // unstamped OwnPrivateMessage is not trusted as provenance.
-                observations.push(OpenMlsReplayObservation::Ignored {
-                    message_id,
-                    kind: projection.kind,
-                });
+                observations.push(ignored(message_id));
             }
             ProcessedMessageContent::UnresolvedAppDataCommit(_) => {
                 // Commit processing above always resolves this variant before
