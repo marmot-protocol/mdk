@@ -210,31 +210,29 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let group = sample_group(gid(1), 1, 1);
         store.put_group_with_roster(&group, &members(&[0])).unwrap();
-        let mut highest = revision(
+        let highest = revision(
             store
                 .put_committed_roster(&group.id, &members(&[0, 1]))
                 .unwrap(),
         );
+        let rejoin = |highest| {
+            store.put_group_with_roster(&group, &members(&[0])).unwrap();
+            let rejoined = store.committed_roster(&group.id).unwrap().unwrap();
+            assert!(
+                rejoined.revision.0 > highest,
+                "{rejoined:?} after {highest}"
+            );
+            rejoined.revision.0
+        };
 
         assert!(store.forget_group_local(&group.id, Timestamp(10)).unwrap());
         assert_eq!(store.committed_roster(&group.id).unwrap(), None);
         store.complete_group_local_reset(&group.id).unwrap();
-        store.put_group_with_roster(&group, &members(&[0])).unwrap();
-        let rejoined = store.committed_roster(&group.id).unwrap().unwrap();
-        assert!(
-            rejoined.revision.0 > highest,
-            "{rejoined:?} after {highest}"
-        );
-        highest = rejoined.revision.0;
+        let highest = rejoin(highest);
 
         store.delete_group(&group.id).unwrap();
         assert_eq!(store.committed_roster(&group.id).unwrap(), None);
-        store.put_group_with_roster(&group, &members(&[0])).unwrap();
-        let rejoined = store.committed_roster(&group.id).unwrap().unwrap();
-        assert!(
-            rejoined.revision.0 > highest,
-            "{rejoined:?} after {highest}"
-        );
+        rejoin(highest);
     }
 
     /// Rolling a group back onto a snapshot restores its record and MLS
@@ -266,11 +264,7 @@ mod tests {
         assert_eq!(store.committed_roster(&anchor.id).unwrap(), Some(roster));
     }
 
-    /// A record write that merges membership commits with its roster or not
-    /// at all.
-    #[test]
-    fn a_failed_roster_write_leaves_no_record_behind() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
+    fn refuse_roster_members(store: &SqliteAccountStorage) {
         store
             .lock()
             .unwrap()
@@ -279,6 +273,22 @@ mod tests {
                  BEGIN SELECT RAISE(ABORT, 'roster member refused'); END;",
             )
             .unwrap();
+    }
+
+    fn assert_record_and_roster_absent(
+        store: &SqliteAccountStorage,
+        id: &cgka_traits::types::GroupId,
+    ) {
+        assert!(matches!(store.get_group(id), Err(StorageError::NotFound)));
+        assert_eq!(store.committed_roster(id).unwrap(), None);
+    }
+
+    /// A record write that merges membership commits with its roster or not
+    /// at all.
+    #[test]
+    fn a_failed_roster_write_leaves_no_record_behind() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        refuse_roster_members(&store);
         let group = sample_group(gid(1), 1, 1);
         let result =
             store.put_group_with_roster(&group, &CommittedMembers::of_members(&group.members));
@@ -286,11 +296,7 @@ mod tests {
             matches!(&result, Err(StorageError::Backend(reason)) if reason.contains("roster member refused")),
             "{result:?}"
         );
-        assert!(matches!(
-            store.get_group(&group.id),
-            Err(StorageError::NotFound)
-        ));
-        assert_eq!(store.committed_roster(&group.id).unwrap(), None);
+        assert_record_and_roster_absent(&store, &group.id);
     }
 
     /// The roster write joins the caller's transaction: a later step that
@@ -307,11 +313,7 @@ mod tests {
             matches!(&result, Err(StorageError::Backend(reason)) if reason == "later step refused"),
             "{result:?}"
         );
-        assert!(matches!(
-            store.get_group(&group.id),
-            Err(StorageError::NotFound)
-        ));
-        assert_eq!(store.committed_roster(&group.id).unwrap(), None);
+        assert_record_and_roster_absent(&store, &group.id);
     }
 
     /// A roster write is its own unit inside a caller's transaction. Hydration
@@ -323,14 +325,7 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let group = sample_group(gid(1), 1, 2);
         store.put_group_keeping_roster(&group).unwrap();
-        store
-            .lock()
-            .unwrap()
-            .execute_batch(
-                "CREATE TEMP TRIGGER refuse_roster_member BEFORE INSERT ON cgka_committed_roster_members
-                 BEGIN SELECT RAISE(ABORT, 'roster member refused'); END;",
-            )
-            .unwrap();
+        refuse_roster_members(&store);
         store
             .with_transaction(|store| {
                 let refused =

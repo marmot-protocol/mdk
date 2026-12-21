@@ -58,16 +58,19 @@ struct RecoveryProgress {
     restarts: usize,
 }
 
+fn labels(clients: &[&str]) -> Vec<String> {
+    clients.iter().map(|client| (*client).to_owned()).collect()
+}
+
 fn save(out: &Path, name: &str, value: &impl serde::Serialize) -> TestResult {
     fs_private::write_private(&out.join(name), &serde_json::to_vec_pretty(value)?)?;
     Ok(())
 }
 
 /// Private evidence directory, under `MDK_APP_JOURNEY_ARTIFACTS` when set.
-fn journey_artifacts(label: &str) -> tempfile::TempDir {
+fn journey_artifacts(prefix: &str) -> tempfile::TempDir {
     let mut builder = tempfile::Builder::new();
-    let prefix = format!("app-journey-{label}-");
-    builder.prefix(&prefix);
+    builder.prefix(prefix);
     let artifacts = if let Some(root) = std::env::var_os("MDK_APP_JOURNEY_ARTIFACTS") {
         fs_private::create_dir_all_private(Path::new(&root)).unwrap();
         builder.tempdir_in(root).unwrap()
@@ -537,6 +540,47 @@ async fn large_backlog(
     expect_timeline(subject, &expected, out, "after-restart.json").await
 }
 
+// Close every runtime before asserting. Never exit the process while a
+// SQLCipher worker may still be writing (see APP_PATH_COVERAGE.md).
+async fn close_clients(subject: &mut AppRuntimeHarness, clients: &[String]) -> Vec<String> {
+    let mut close_errors = Vec::new();
+    for client in clients {
+        if let Err(error) = subject.set_online(client, false).await {
+            close_errors.push(error.to_string());
+        }
+    }
+    close_errors
+}
+
+fn finish_journey(
+    artifacts: tempfile::TempDir,
+    label: &str,
+    result: TestResult,
+    close_errors: &[String],
+    retain_on_close_error: bool,
+) {
+    save(
+        artifacts.path(),
+        "result.json",
+        &json!({
+            "passed": result.is_ok() && close_errors.is_empty(),
+            "error": result.as_ref().err().map(ToString::to_string), "close_errors": close_errors,
+        }),
+    )
+    .unwrap();
+    if result.is_err()
+        || (retain_on_close_error && !close_errors.is_empty())
+        || std::env::var_os("MDK_APP_JOURNEY_ARTIFACTS").is_some()
+    {
+        eprintln!("public journey evidence: {}", artifacts.keep().display());
+    }
+    assert!(
+        close_errors.is_empty(),
+        "runtime close failed: {close_errors:?}"
+    );
+    assert!(result.is_ok(), "{label}: {}", result.unwrap_err());
+}
+
 async fn check(journey: Journey) {
     if std::env::var_os("MDK_BACKLOG_TRACE").is_some() {
         let _ = tracing_subscriber::fmt()
@@ -546,15 +590,15 @@ async fn check(journey: Journey) {
             .try_init();
     }
     let label = format!("{journey:?}").to_lowercase();
-    let artifacts = journey_artifacts(&label);
-    let labels: &[&str] = match journey {
+    let artifacts = journey_artifacts(&format!("app-journey-{label}-"));
+    let participants: &[&str] = match journey {
         Journey::Invite | Journey::Removal => &["alice", "bob", "carol"],
         Journey::LargeBacklog | Journey::LargeBacklogExtraEpochs => {
             &["alice", "bob", "carol", "david"]
         }
         _ => &["alice", "bob"],
     };
-    let clients = labels.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>();
+    let clients = labels(participants);
     let backlog_source = matches!(
         journey,
         Journey::LargeBacklog | Journey::LargeBacklogExtraEpochs
@@ -618,38 +662,12 @@ async fn check(journey: Journey) {
     if let Ok(observations) = subject.observations(&clients).await {
         save(artifacts.path(), "terminal.json", &observations).unwrap();
     }
-    // Close every runtime before asserting. Never exit the process while a
-    // SQLCipher worker may still be writing (see APP_PATH_COVERAGE.md).
-    let mut close_errors = Vec::new();
-    for client in &clients {
-        if let Err(error) = subject.set_online(client, false).await {
-            close_errors.push(error.to_string());
-        }
-    }
+    let mut close_errors = close_clients(&mut subject, &clients).await;
     if let Err(error) = subject.shutdown().await {
         close_errors.push(format!("shutdown: {error}"));
     }
     drop(subject);
-    save(
-        artifacts.path(),
-        "result.json",
-        &json!({
-            "passed": result.is_ok() && close_errors.is_empty(),
-            "error": result.as_ref().err().map(ToString::to_string), "close_errors": close_errors,
-        }),
-    )
-    .unwrap();
-    if result.is_err()
-        || !close_errors.is_empty()
-        || std::env::var_os("MDK_APP_JOURNEY_ARTIFACTS").is_some()
-    {
-        eprintln!("public journey evidence: {}", artifacts.keep().display());
-    }
-    assert!(
-        close_errors.is_empty(),
-        "runtime close failed: {close_errors:?}"
-    );
-    assert!(result.is_ok(), "{label}: {}", result.unwrap_err());
+    finish_journey(artifacts, &label, result, &close_errors, true);
 }
 
 #[test]

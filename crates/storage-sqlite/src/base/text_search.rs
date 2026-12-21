@@ -19,19 +19,7 @@ pub(crate) const SQL_CONTAINS_FUNCTION: &str = "marmot_search_contains";
 /// an empty needle matches nothing. Trimming the haystack is unnecessary: a
 /// trimmed needle starts and ends with non-whitespace.
 pub(crate) fn text_contains(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    if haystack.is_ascii() {
-        // Lowercasing ASCII yields ASCII, which cannot contain a non-ASCII needle.
-        return needle.is_ascii()
-            && haystack
-                .as_bytes()
-                .windows(needle.len())
-                .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()));
-    }
-    // Non-ASCII can lowercase to ASCII (KELVIN SIGN to `k`), so fold it all.
-    haystack.to_lowercase().contains(needle)
+    text_search_rank(haystack, needle) != 3
 }
 
 pub(crate) fn text_search_rank(haystack: &str, needle: &str) -> u8 {
@@ -39,6 +27,7 @@ pub(crate) fn text_search_rank(haystack: &str, needle: &str) -> u8 {
         return 3;
     }
     let (position, len) = if haystack.is_ascii() {
+        // Lowercasing ASCII yields ASCII, which cannot contain a non-ASCII needle.
         if !needle.is_ascii() {
             return 3;
         }
@@ -65,48 +54,21 @@ pub(crate) fn text_search_rank(haystack: &str, needle: &str) -> u8 {
 /// Non-text or invalid UTF-8 values match nothing. Rank is exact (0), prefix
 /// (1), contains (2), or nonmatch (3), without trimming the haystack.
 pub(crate) fn register_search_functions(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    use rusqlite::functions::FunctionFlags;
-    use rusqlite::types::ValueRef;
-    conn.create_scalar_function(
-        SQL_CONTAINS_FUNCTION,
-        2,
-        FunctionFlags::SQLITE_UTF8
-            | FunctionFlags::SQLITE_DETERMINISTIC
-            | FunctionFlags::SQLITE_INNOCUOUS,
-        |ctx| {
-            let (ValueRef::Text(haystack), ValueRef::Text(needle)) =
-                (ctx.get_raw(0), ctx.get_raw(1))
-            else {
-                return Ok(false);
-            };
-            Ok(
-                match (std::str::from_utf8(haystack), std::str::from_utf8(needle)) {
-                    (Ok(haystack), Ok(needle)) => text_contains(haystack, needle),
-                    _ => false,
-                },
-            )
-        },
-    )?;
-    conn.create_scalar_function(
-        "marmot_search_rank",
-        2,
-        FunctionFlags::SQLITE_UTF8
-            | FunctionFlags::SQLITE_DETERMINISTIC
-            | FunctionFlags::SQLITE_INNOCUOUS,
-        |ctx| {
-            let (ValueRef::Text(haystack), ValueRef::Text(needle)) =
-                (ctx.get_raw(0), ctx.get_raw(1))
-            else {
-                return Ok(3_u8);
-            };
-            Ok(
-                match (std::str::from_utf8(haystack), std::str::from_utf8(needle)) {
-                    (Ok(haystack), Ok(needle)) => text_search_rank(haystack, needle),
-                    _ => 3,
-                },
-            )
-        },
-    )
+    use rusqlite::functions::{Context, FunctionFlags};
+
+    fn search_args<'a>(ctx: &'a Context<'_>) -> Option<(&'a str, &'a str)> {
+        Some((ctx.get_raw(0).as_str().ok()?, ctx.get_raw(1).as_str().ok()?))
+    }
+
+    let flags = FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DETERMINISTIC
+        | FunctionFlags::SQLITE_INNOCUOUS;
+    conn.create_scalar_function(SQL_CONTAINS_FUNCTION, 2, flags, |ctx| {
+        Ok(search_args(ctx).is_some_and(|(haystack, needle)| text_contains(haystack, needle)))
+    })?;
+    conn.create_scalar_function("marmot_search_rank", 2, flags, |ctx| {
+        Ok(search_args(ctx).map_or(3, |(haystack, needle)| text_search_rank(haystack, needle)))
+    })
 }
 
 #[cfg(test)]

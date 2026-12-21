@@ -1,13 +1,12 @@
 use std::collections::BTreeSet;
 
 use cgka_conformance_simulator::{
-    GeneratedScenarioInputV1, GeneratedSubjectKind, HarnessStorageMode,
+    GeneratedScenarioCase, GeneratedSubjectKind, HarnessStorageMode,
     OFFLINE_CATCHUP_PRESSURE_FAMILY, OFFLINE_CATCHUP_PRESSURE_GENERATOR_VERSION,
     OFFLINE_CATCHUP_PRESSURE_PROFILE_VERSION, ScenarioAssertionV2, ScenarioPredicateV2,
     ScenarioRelayOrderV2, ScenarioRelaySyncModeV2, ScenarioStep, TraceExpectation,
     compile_scenario, generate_family_case, generate_offline_catchup_pressure_case,
-    generate_offline_catchup_pressure_family, resolve_scenario_input_bytes,
-    run_generated_case_report_with_storage_mode,
+    generate_offline_catchup_pressure_family, run_generated_case_report_with_storage_mode,
 };
 #[cfg(feature = "test-policy-overrides")]
 use cgka_conformance_simulator::{RetainedRelaySubject, run_scenario_report_with_subject};
@@ -286,60 +285,14 @@ fn every_case_keeps_bob_offline_until_the_terminal_catchup_and_has_strict_oracle
 #[test]
 fn workload_profile_survives_generated_input_replay_provenance() {
     let case = generate_offline_catchup_pressure_case(42, 12);
-    let bytes = serde_json::to_vec(&GeneratedScenarioInputV1::new(case.clone())).unwrap();
-    let resolved = resolve_scenario_input_bytes(&bytes).expect("generated input resolves");
-    assert_eq!(resolved.generated_case.as_ref(), Some(&case));
-    assert_eq!(
-        resolved
-            .provenance
-            .generated
-            .expect("generated provenance")
-            .workload_profile,
-        case.workload_profile
-    );
+    super::large_group_family::assert_workload_provenance(case);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn smoke_natural_and_duplicate_history_cases_pass_file_backed_strict_oracles() {
-    for case_index in [0, 2] {
-        let case = generate_offline_catchup_pressure_case(2026, case_index);
-        let report = run_generated_case_report_with_storage_mode(
-            &case,
-            None,
-            HarnessStorageMode::TempFileBackedSqlite,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("{}: {error}", case.scenario.name));
-        assert!(
-            report.expectation_failures.is_empty(),
-            "{} expectation failures: {:#?}",
-            case.scenario.name,
-            report.expectation_failures
-        );
-        assert!(
-            report.invariant_failures.is_empty(),
-            "{} invariant failures: {:#?}",
-            case.scenario.name,
-            report.invariant_failures
-        );
-        assert!(report.relay_sync_observations.iter().any(|observation| {
-            observation.client == "bob"
-                && matches!(observation.mode, ScenarioRelaySyncModeV2::FullHistory)
-                && observation.unique_events_returned
-                    > case
-                        .workload_profile
-                        .as_ref()
-                        .expect("profile")
-                        .application_message_count
-        }));
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn large_natural_history_fits_raised_deferred_capacity() {
-    let case = generate_offline_catchup_pressure_case(9101, 12);
+async fn file_backed_report(
+    case: &GeneratedScenarioCase,
+) -> cgka_conformance_simulator::ScenarioReport {
     let report = run_generated_case_report_with_storage_mode(
-        &case,
+        case,
         None,
         HarnessStorageMode::TempFileBackedSqlite,
     )
@@ -358,6 +311,31 @@ async fn large_natural_history_fits_raised_deferred_capacity() {
         case.scenario.name,
         report.invariant_failures
     );
+    report
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smoke_natural_and_duplicate_history_cases_pass_file_backed_strict_oracles() {
+    for case_index in [0, 2] {
+        let case = generate_offline_catchup_pressure_case(2026, case_index);
+        let report = file_backed_report(&case).await;
+        assert!(report.relay_sync_observations.iter().any(|observation| {
+            observation.client == "bob"
+                && matches!(observation.mode, ScenarioRelaySyncModeV2::FullHistory)
+                && observation.unique_events_returned
+                    > case
+                        .workload_profile
+                        .as_ref()
+                        .expect("profile")
+                        .application_message_count
+        }));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn large_natural_history_fits_raised_deferred_capacity() {
+    let case = generate_offline_catchup_pressure_case(9101, 12);
+    let report = file_backed_report(&case).await;
     assert_eq!(
         full_history_sync_count(&report),
         1,

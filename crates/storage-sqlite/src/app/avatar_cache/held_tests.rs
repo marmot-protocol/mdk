@@ -312,15 +312,12 @@ fn host_requests_never_fetch_a_blocked_accounts_avatar() {
 fn a_blocked_members_avatar_stays_held_without_its_registration() {
     let (store, app) = chat(false);
     request_member(&app);
-    let conn = store.lock().unwrap();
-    conn.execute("DELETE FROM avatar_identity_demand", [])
+    store
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM avatar_identity_demand", [])
         .unwrap();
-    conn.execute(
-        "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
-        [peer()],
-    )
-    .unwrap();
-    drop(conn);
+    block_peer(&store);
     assert!(
         app.claim_avatar_acquisition(u64::MAX >> 2)
             .unwrap()

@@ -332,18 +332,10 @@ pub(super) fn encode_public<T: Serialize + ?Sized>(
     let (blobs, body) = encode_parts(value, false).map_err(map_encode_error)?;
     let total = blobs.total_len(body.len()).map_err(map_encode_error)?;
     let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&VALUE_ENCODING_V3_PREFIX);
-    let mut varint = [0u8; 10];
-    let count_len = encode_varint(blobs.spans.len() as u64, &mut varint);
-    out.extend_from_slice(&varint[..count_len]);
-    let data = blobs.data.as_slice();
-    for &(start, end) in &blobs.spans {
-        let slice = &data[start..end];
-        let len_bytes = encode_varint(slice.len() as u64, &mut varint);
-        out.extend_from_slice(&varint[..len_bytes]);
+    write_envelope(&blobs, &body, |slice| {
         out.extend_from_slice(slice);
-    }
-    out.extend_from_slice(body.as_slice());
+        Ok(())
+    })?;
     debug_assert_eq!(out.len(), total);
     Ok(out)
 }
@@ -354,10 +346,19 @@ pub(super) fn encode_secret<T: Serialize + ?Sized>(
     let (blobs, body) = encode_parts(value, true).map_err(map_encode_error)?;
     let total = blobs.total_len(body.len()).map_err(map_encode_error)?;
     let mut out = SensitiveBytes::with_capacity(total);
-    let mut write_exact = |slice: &[u8]| {
+    write_envelope(&blobs, &body, |slice| {
         out.extend_exact(slice)
             .map_err(|err| map_encode_error(CodecError::msg(err.to_string())))
-    };
+    })?;
+    debug_assert_eq!(out.len(), total);
+    Ok(out)
+}
+
+fn write_envelope(
+    blobs: &BlobTable,
+    body: &ByteBuf,
+    mut write_exact: impl FnMut(&[u8]) -> Result<(), SqliteOpenMlsStorageError>,
+) -> Result<(), SqliteOpenMlsStorageError> {
     write_exact(&VALUE_ENCODING_V3_PREFIX)?;
     let mut varint = [0u8; 10];
     let count_len = encode_varint(blobs.spans.len() as u64, &mut varint);
@@ -369,9 +370,7 @@ pub(super) fn encode_secret<T: Serialize + ?Sized>(
         write_exact(&varint[..len_bytes])?;
         write_exact(slice)?;
     }
-    write_exact(body.as_slice())?;
-    debug_assert_eq!(out.len(), total);
-    Ok(out)
+    write_exact(body.as_slice())
 }
 
 fn encode_parts<T: Serialize + ?Sized>(
@@ -444,6 +443,27 @@ impl<'a> V3Serializer<'a> {
             self.body.push_varint(bytes.len() as u64)?;
             self.body.extend_from_slice(bytes)
         }
+    }
+
+    fn fixed_compound(
+        mut self,
+        tag: u8,
+        variant: Option<&str>,
+        len: usize,
+    ) -> Result<FixedCompoundSerializer<'a>, CodecError> {
+        let depth = self.next_depth()?;
+        self.body.push(tag)?;
+        if let Some(variant) = variant {
+            self.write_str_raw(variant)?;
+        }
+        self.body.push_varint(len as u64)?;
+        Ok(FixedCompoundSerializer {
+            body: self.body,
+            blobs: self.blobs,
+            depth,
+            expected_len: len,
+            written: 0,
+        })
     }
 }
 
@@ -613,36 +633,17 @@ impl<'a> Serializer for V3Serializer<'a> {
         _name: &'static str,
         len: usize,
     ) -> Result<Self::SerializeTupleStruct, CodecError> {
-        let depth = self.next_depth()?;
-        self.body.push(TAG_SEQ)?;
-        self.body.push_varint(len as u64)?;
-        Ok(FixedCompoundSerializer {
-            body: self.body,
-            blobs: self.blobs,
-            depth,
-            expected_len: len,
-            written: 0,
-        })
+        self.fixed_compound(TAG_SEQ, None, len)
     }
 
     fn serialize_tuple_variant(
-        mut self,
+        self,
         _name: &'static str,
         _variant_index: u32,
         variant: &'static str,
         len: usize,
     ) -> Result<Self::SerializeTupleVariant, CodecError> {
-        let depth = self.next_depth()?;
-        self.body.push(TAG_ENUM_TUPLE)?;
-        self.write_str_raw(variant)?;
-        self.body.push_varint(len as u64)?;
-        Ok(FixedCompoundSerializer {
-            body: self.body,
-            blobs: self.blobs,
-            depth,
-            expected_len: len,
-            written: 0,
-        })
+        self.fixed_compound(TAG_ENUM_TUPLE, Some(variant), len)
     }
 
     fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, CodecError> {
@@ -651,23 +652,17 @@ impl<'a> Serializer for V3Serializer<'a> {
             Some(expected_len) => {
                 self.body.push(TAG_MAP)?;
                 self.body.push_varint(expected_len as u64)?;
-                MapState::Streaming {
-                    expected_len,
-                    written_keys: 0,
-                    written_values: 0,
-                }
+                MapState::Streaming { expected_len }
             }
-            None => MapState::Buffered {
-                body: ByteBuf::new(self.body.is_secret()),
-                written_keys: 0,
-                written_values: 0,
-            },
+            None => MapState::Buffered(ByteBuf::new(self.body.is_secret())),
         };
         Ok(MapSerializer {
             body: self.body,
             blobs: self.blobs,
             depth,
             state,
+            written: 0,
+            pending_key: false,
         })
     }
 
@@ -676,36 +671,17 @@ impl<'a> Serializer for V3Serializer<'a> {
         _name: &'static str,
         len: usize,
     ) -> Result<Self::SerializeStruct, CodecError> {
-        let depth = self.next_depth()?;
-        self.body.push(TAG_SEQ)?;
-        self.body.push_varint(len as u64)?;
-        Ok(FixedCompoundSerializer {
-            body: self.body,
-            blobs: self.blobs,
-            depth,
-            expected_len: len,
-            written: 0,
-        })
+        self.fixed_compound(TAG_SEQ, None, len)
     }
 
     fn serialize_struct_variant(
-        mut self,
+        self,
         _name: &'static str,
         _variant_index: u32,
         variant: &'static str,
         len: usize,
     ) -> Result<Self::SerializeStructVariant, CodecError> {
-        let depth = self.next_depth()?;
-        self.body.push(TAG_ENUM_STRUCT)?;
-        self.write_str_raw(variant)?;
-        self.body.push_varint(len as u64)?;
-        Ok(FixedCompoundSerializer {
-            body: self.body,
-            blobs: self.blobs,
-            depth,
-            expected_len: len,
-            written: 0,
-        })
+        self.fixed_compound(TAG_ENUM_STRUCT, Some(variant), len)
     }
 }
 
@@ -762,31 +738,8 @@ impl<'a> SeqSerializer<'a> {
                 }
                 bytes.push(v)
             }
-            SeqState::Streaming {
-                expected_len,
-                written,
-            } => {
-                if *written >= *expected_len {
-                    return Err(CodecError::msg(
-                        "sequence emitted more elements than declared",
-                    ));
-                }
-                *written += 1;
-                V3Serializer {
-                    body: self.body,
-                    blobs: self.blobs,
-                    depth: self.depth,
-                }
-                .serialize_u8(v)
-            }
-            SeqState::Buffered { body, written } => {
-                *written += 1;
-                V3Serializer {
-                    body,
-                    blobs: self.blobs,
-                    depth: self.depth,
-                }
-                .serialize_u8(v)
+            SeqState::Streaming { .. } | SeqState::Buffered { .. } => {
+                self.general_element_serializer()?.serialize_u8(v)
             }
         }
     }
@@ -1006,29 +959,8 @@ impl<'a> SerializeSeq for SeqSerializer<'a> {
     fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), CodecError> {
         match &mut self.state {
             SeqState::MaybeBytes { .. } => value.serialize(SeqElementSerializer { seq: self }),
-            SeqState::Streaming {
-                expected_len,
-                written,
-            } => {
-                if *written >= *expected_len {
-                    return Err(CodecError::msg(
-                        "sequence emitted more elements than declared",
-                    ));
-                }
-                *written += 1;
-                value.serialize(V3Serializer {
-                    body: self.body,
-                    blobs: self.blobs,
-                    depth: self.depth,
-                })
-            }
-            SeqState::Buffered { body, written } => {
-                *written += 1;
-                value.serialize(V3Serializer {
-                    body,
-                    blobs: self.blobs,
-                    depth: self.depth,
-                })
+            SeqState::Streaming { .. } | SeqState::Buffered { .. } => {
+                value.serialize(self.general_element_serializer()?)
             }
         }
     }
@@ -1084,77 +1016,35 @@ impl<'a> FixedCompoundSerializer<'a> {
     }
 }
 
-impl<'a> SerializeTupleStruct for FixedCompoundSerializer<'a> {
-    type Ok = ();
-    type Error = CodecError;
+macro_rules! fixed_compound_fields {
+    ($kind:ident $(, $key:ident)?) => {
+        impl $kind for FixedCompoundSerializer<'_> {
+            type Ok = ();
+            type Error = CodecError;
 
-    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), CodecError> {
-        self.write_item(value)
-    }
+            fn serialize_field<T: Serialize + ?Sized>(
+                &mut self,
+                $($key: &'static str,)?
+                value: &T,
+            ) -> Result<(), CodecError> {
+                self.write_item(value)
+            }
 
-    fn end(self) -> Result<(), CodecError> {
-        self.finish()
-    }
+            fn end(self) -> Result<(), CodecError> {
+                self.finish()
+            }
+        }
+    };
 }
 
-impl<'a> SerializeTupleVariant for FixedCompoundSerializer<'a> {
-    type Ok = ();
-    type Error = CodecError;
-
-    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), CodecError> {
-        self.write_item(value)
-    }
-
-    fn end(self) -> Result<(), CodecError> {
-        self.finish()
-    }
-}
-
-impl<'a> SerializeStruct for FixedCompoundSerializer<'a> {
-    type Ok = ();
-    type Error = CodecError;
-
-    fn serialize_field<T: Serialize + ?Sized>(
-        &mut self,
-        _key: &'static str,
-        value: &T,
-    ) -> Result<(), CodecError> {
-        self.write_item(value)
-    }
-
-    fn end(self) -> Result<(), CodecError> {
-        self.finish()
-    }
-}
-
-impl<'a> SerializeStructVariant for FixedCompoundSerializer<'a> {
-    type Ok = ();
-    type Error = CodecError;
-
-    fn serialize_field<T: Serialize + ?Sized>(
-        &mut self,
-        _key: &'static str,
-        value: &T,
-    ) -> Result<(), CodecError> {
-        self.write_item(value)
-    }
-
-    fn end(self) -> Result<(), CodecError> {
-        self.finish()
-    }
-}
+fixed_compound_fields!(SerializeTupleStruct);
+fixed_compound_fields!(SerializeTupleVariant);
+fixed_compound_fields!(SerializeStruct, _key);
+fixed_compound_fields!(SerializeStructVariant, _key);
 
 enum MapState {
-    Streaming {
-        expected_len: usize,
-        written_keys: usize,
-        written_values: usize,
-    },
-    Buffered {
-        body: ByteBuf,
-        written_keys: usize,
-        written_values: usize,
-    },
+    Streaming { expected_len: usize },
+    Buffered(ByteBuf),
 }
 
 struct MapSerializer<'a> {
@@ -1162,6 +1052,22 @@ struct MapSerializer<'a> {
     blobs: &'a mut BlobTable,
     depth: usize,
     state: MapState,
+    written: usize,
+    pending_key: bool,
+}
+
+impl MapSerializer<'_> {
+    fn element_serializer(&mut self) -> V3Serializer<'_> {
+        let body = match &mut self.state {
+            MapState::Streaming { .. } => &mut *self.body,
+            MapState::Buffered(body) => body,
+        };
+        V3Serializer {
+            body,
+            blobs: self.blobs,
+            depth: self.depth,
+        }
+    }
 }
 
 impl<'a> SerializeMap for MapSerializer<'a> {
@@ -1169,96 +1075,43 @@ impl<'a> SerializeMap for MapSerializer<'a> {
     type Error = CodecError;
 
     fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), CodecError> {
-        let target_body = match &mut self.state {
-            MapState::Streaming {
-                expected_len,
-                written_keys,
-                written_values,
-            } => {
-                if *written_keys != *written_values {
-                    return Err(CodecError::msg("map serialized two keys without a value"));
-                }
-                if *written_keys >= *expected_len {
-                    return Err(CodecError::msg("map emitted more entries than declared"));
-                }
-                *written_keys += 1;
-                &mut *self.body
-            }
-            MapState::Buffered {
-                body,
-                written_keys,
-                written_values,
-            } => {
-                if *written_keys != *written_values {
-                    return Err(CodecError::msg("map serialized two keys without a value"));
-                }
-                *written_keys += 1;
-                body
-            }
-        };
-        key.serialize(V3Serializer {
-            body: target_body,
-            blobs: self.blobs,
-            depth: self.depth,
-        })
+        if self.pending_key {
+            return Err(CodecError::msg("map serialized two keys without a value"));
+        }
+        if let MapState::Streaming { expected_len } = self.state
+            && self.written >= expected_len
+        {
+            return Err(CodecError::msg("map emitted more entries than declared"));
+        }
+        self.pending_key = true;
+        key.serialize(self.element_serializer())
     }
 
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), CodecError> {
-        let target_body = match &mut self.state {
-            MapState::Streaming {
-                written_keys,
-                written_values,
-                ..
-            } => {
-                if *written_values + 1 != *written_keys {
-                    return Err(CodecError::msg("map serialized a value without a key"));
-                }
-                *written_values += 1;
-                &mut *self.body
-            }
-            MapState::Buffered {
-                body,
-                written_keys,
-                written_values,
-            } => {
-                if *written_values + 1 != *written_keys {
-                    return Err(CodecError::msg("map serialized a value without a key"));
-                }
-                *written_values += 1;
-                body
-            }
-        };
-        value.serialize(V3Serializer {
-            body: target_body,
-            blobs: self.blobs,
-            depth: self.depth,
-        })
+        if !self.pending_key {
+            return Err(CodecError::msg("map serialized a value without a key"));
+        }
+        self.pending_key = false;
+        self.written += 1;
+        value.serialize(self.element_serializer())
     }
 
     fn end(self) -> Result<(), CodecError> {
         match self.state {
-            MapState::Streaming {
-                expected_len,
-                written_keys,
-                written_values,
-            } => {
-                if written_keys != written_values || written_keys != expected_len {
+            MapState::Streaming { expected_len } => {
+                if self.pending_key || self.written != expected_len {
                     return Err(CodecError::msg(
                         "map entry count differed from declared length",
                     ));
                 }
                 Ok(())
             }
-            MapState::Buffered {
-                body,
-                written_keys,
-                written_values,
-            } => {
-                if written_keys != written_values {
+            MapState::Buffered(body) => {
+                if self.pending_key {
                     return Err(CodecError::msg("map ended with an unpaired key"));
                 }
                 self.body.push(TAG_MAP)?;
-                self.body.push_varint(written_keys as u64)?;
+                self.body.push_varint(self.written as u64)?;
                 self.body.extend_from_slice(body.as_slice())
             }
         }
@@ -1365,9 +1218,8 @@ impl<'de> V3Deserializer<'de> {
     }
 
     fn read_str_raw(&mut self) -> Result<&'de str, CodecError> {
-        let len = read_len(&mut self.input)?;
-        let bytes = read_bytes(&mut self.input, len)?;
-        std::str::from_utf8(bytes).map_err(|_| CodecError::msg("invalid UTF-8 in v3 string"))
+        std::str::from_utf8(self.read_inline_bytes()?)
+            .map_err(|_| CodecError::msg("invalid UTF-8 in v3 string"))
     }
 
     fn read_inline_bytes(&mut self) -> Result<&'de [u8], CodecError> {
@@ -1392,6 +1244,12 @@ impl<'de> V3Deserializer<'de> {
             self.materialized_blob_bytes = next;
         }
         Ok(slice)
+    }
+
+    fn read_char(&mut self) -> Result<char, CodecError> {
+        let code = u32::try_from(read_varint(&mut self.input)?)
+            .map_err(|_| CodecError::msg("v3 char code out of range"))?;
+        char::from_u32(code).ok_or_else(|| CodecError::msg("invalid Unicode scalar in v3 char"))
     }
 
     fn read_neg_i64(&mut self) -> Result<i64, CodecError> {
@@ -1431,6 +1289,16 @@ impl<'de> V3Deserializer<'de> {
         let result = f(self);
         self.depth -= 1;
         result
+    }
+
+    fn visit_sequence<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value, CodecError> {
+        let len = self.read_seq_len()?;
+        self.with_depth(|de| de.visit_seq_exact(len, visitor))
+    }
+
+    fn visit_map<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value, CodecError> {
+        let len = self.read_map_len()?;
+        self.with_depth(|de| de.visit_map_exact(len, visitor))
     }
 
     fn visit_seq_exact<V: Visitor<'de>>(
@@ -1517,48 +1385,25 @@ impl<'de> V3Deserializer<'de> {
         let tag = self.read_tag()?;
         match tag {
             0..=MAX_FIXUINT | TAG_UNIT | TAG_FALSE | TAG_TRUE | TAG_NONE => Ok(()),
-            TAG_UINT => {
-                let _ = read_varint(&mut self.input)?;
-                Ok(())
+            TAG_UINT => read_varint(&mut self.input).map(drop),
+            TAG_NEG_INT => self.read_neg_i64().map(drop),
+            TAG_U128 | TAG_I128 => read_bytes(&mut self.input, 16).map(drop),
+            TAG_F32 => read_bytes(&mut self.input, 4).map(drop),
+            TAG_F64 => read_bytes(&mut self.input, 8).map(drop),
+            TAG_CHAR => self.read_char().map(drop),
+            TAG_STR | TAG_ENUM_UNIT => self.read_str_raw().map(drop),
+            TAG_BYTES | TAG_BYTE_SEQ => self.read_inline_bytes().map(drop),
+            TAG_BYTES_REF | TAG_BYTE_SEQ_REF => self.read_blob_ref(false).map(drop),
+            TAG_SOME | TAG_ENUM_NEWTYPE => {
+                if tag == TAG_ENUM_NEWTYPE {
+                    self.read_str_raw()?;
+                }
+                self.with_depth(Self::skip_value)
             }
-            TAG_NEG_INT => {
-                let _ = self.read_neg_i64()?;
-                Ok(())
-            }
-            TAG_U128 | TAG_I128 => {
-                let _ = read_exact_array::<16>(&mut self.input)?;
-                Ok(())
-            }
-            TAG_F32 => {
-                let _ = read_exact_array::<4>(&mut self.input)?;
-                Ok(())
-            }
-            TAG_F64 => {
-                let _ = read_exact_array::<8>(&mut self.input)?;
-                Ok(())
-            }
-            TAG_CHAR => {
-                let code = read_varint(&mut self.input)?;
-                let code_u32 = u32::try_from(code)
-                    .map_err(|_| CodecError::msg("v3 char code out of range"))?;
-                char::from_u32(code_u32)
-                    .ok_or_else(|| CodecError::msg("invalid Unicode scalar in v3 char"))?;
-                Ok(())
-            }
-            TAG_STR | TAG_ENUM_UNIT => {
-                let _ = self.read_str_raw()?;
-                Ok(())
-            }
-            TAG_BYTES | TAG_BYTE_SEQ => {
-                let _ = self.read_inline_bytes()?;
-                Ok(())
-            }
-            TAG_BYTES_REF | TAG_BYTE_SEQ_REF => {
-                let _ = self.read_blob_ref(false)?;
-                Ok(())
-            }
-            TAG_SOME => self.with_depth(|de| de.skip_value()),
-            TAG_SEQ => {
+            TAG_SEQ | TAG_ENUM_TUPLE | TAG_ENUM_STRUCT => {
+                if tag != TAG_SEQ {
+                    self.read_str_raw()?;
+                }
                 let len = self.read_seq_len()?;
                 self.with_depth(|de| {
                     for _ in 0..len {
@@ -1572,20 +1417,6 @@ impl<'de> V3Deserializer<'de> {
                 self.with_depth(|de| {
                     for _ in 0..len {
                         de.skip_value()?;
-                        de.skip_value()?;
-                    }
-                    Ok(())
-                })
-            }
-            TAG_ENUM_NEWTYPE => {
-                let _ = self.read_str_raw()?;
-                self.with_depth(|de| de.skip_value())
-            }
-            TAG_ENUM_TUPLE | TAG_ENUM_STRUCT => {
-                let _ = self.read_str_raw()?;
-                let len = self.read_seq_len()?;
-                self.with_depth(|de| {
-                    for _ in 0..len {
                         de.skip_value()?;
                     }
                     Ok(())
@@ -1614,20 +1445,9 @@ impl<'de> de::Deserializer<'de> for &mut V3Deserializer<'de> {
             TAG_NEG_INT => visitor.visit_i64(self.read_neg_i64()?),
             TAG_U128 => visitor.visit_u128(u128::from_be_bytes(read_exact_array(&mut self.input)?)),
             TAG_I128 => visitor.visit_i128(i128::from_be_bytes(read_exact_array(&mut self.input)?)),
-            TAG_F32 => visitor.visit_f32(f32::from_bits(u32::from_be_bytes(read_exact_array(
-                &mut self.input,
-            )?))),
-            TAG_F64 => visitor.visit_f64(f64::from_bits(u64::from_be_bytes(read_exact_array(
-                &mut self.input,
-            )?))),
-            TAG_CHAR => {
-                let code = read_varint(&mut self.input)?;
-                let code_u32 = u32::try_from(code)
-                    .map_err(|_| CodecError::msg("v3 char code out of range"))?;
-                let ch = char::from_u32(code_u32)
-                    .ok_or_else(|| CodecError::msg("invalid Unicode scalar in v3 char"))?;
-                visitor.visit_char(ch)
-            }
+            TAG_F32 => visitor.visit_f32(f32::from_be_bytes(read_exact_array(&mut self.input)?)),
+            TAG_F64 => visitor.visit_f64(f64::from_be_bytes(read_exact_array(&mut self.input)?)),
+            TAG_CHAR => visitor.visit_char(self.read_char()?),
             TAG_STR | TAG_ENUM_UNIT => visitor.visit_borrowed_str(self.read_str_raw()?),
             TAG_NONE => visitor.visit_none(),
             TAG_SOME => self.with_depth(|de| visitor.visit_some(de)),
@@ -1639,32 +1459,20 @@ impl<'de> de::Deserializer<'de> for &mut V3Deserializer<'de> {
             TAG_BYTE_SEQ_REF => {
                 V3Deserializer::visit_bytes_seq_exact(self.read_blob_ref(true)?, visitor)
             }
-            TAG_SEQ => {
-                let remaining = self.read_seq_len()?;
-                self.with_depth(|de| de.visit_seq_exact(remaining, visitor))
-            }
-            TAG_MAP => {
-                let remaining = self.read_map_len()?;
-                self.with_depth(|de| de.visit_map_exact(remaining, visitor))
-            }
-            TAG_ENUM_NEWTYPE => {
+            TAG_SEQ => self.visit_sequence(visitor),
+            TAG_MAP => self.visit_map(visitor),
+            TAG_ENUM_NEWTYPE | TAG_ENUM_TUPLE | TAG_ENUM_STRUCT => {
                 let variant = self.read_str_raw()?;
+                let payload = if tag == TAG_ENUM_NEWTYPE {
+                    VariantPayload::Single
+                } else {
+                    VariantPayload::Seq(self.read_seq_len()?)
+                };
                 self.with_depth(|de| {
                     visitor.visit_map(SingleVariantMapAccess {
                         de,
                         variant: Some(variant),
-                        payload: VariantPayload::Single,
-                    })
-                })
-            }
-            TAG_ENUM_TUPLE | TAG_ENUM_STRUCT => {
-                let variant = self.read_str_raw()?;
-                let len = self.read_seq_len()?;
-                self.with_depth(|de| {
-                    visitor.visit_map(SingleVariantMapAccess {
-                        de,
-                        variant: Some(variant),
-                        payload: VariantPayload::Seq(len),
+                        payload,
                     })
                 })
             }
@@ -1740,9 +1548,7 @@ impl<'de> de::Deserializer<'de> for &mut V3Deserializer<'de> {
 
     fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, CodecError> {
         match self.read_tag()? {
-            TAG_F32 => visitor.visit_f32(f32::from_bits(u32::from_be_bytes(read_exact_array(
-                &mut self.input,
-            )?))),
+            TAG_F32 => visitor.visit_f32(f32::from_be_bytes(read_exact_array(&mut self.input)?)),
             tag => Err(CodecError::msg(format!(
                 "expected f32 tag, found 0x{tag:02x}"
             ))),
@@ -1751,12 +1557,10 @@ impl<'de> de::Deserializer<'de> for &mut V3Deserializer<'de> {
 
     fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, CodecError> {
         match self.read_tag()? {
-            TAG_F64 => visitor.visit_f64(f64::from_bits(u64::from_be_bytes(read_exact_array(
+            TAG_F64 => visitor.visit_f64(f64::from_be_bytes(read_exact_array(&mut self.input)?)),
+            TAG_F32 => visitor.visit_f64(f64::from(f32::from_be_bytes(read_exact_array(
                 &mut self.input,
             )?))),
-            TAG_F32 => visitor.visit_f64(f64::from(f32::from_bits(u32::from_be_bytes(
-                read_exact_array(&mut self.input)?,
-            )))),
             tag => Err(CodecError::msg(format!(
                 "expected f64 tag, found 0x{tag:02x}"
             ))),
@@ -1765,14 +1569,7 @@ impl<'de> de::Deserializer<'de> for &mut V3Deserializer<'de> {
 
     fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, CodecError> {
         match self.read_tag()? {
-            TAG_CHAR => {
-                let code = read_varint(&mut self.input)?;
-                let code_u32 = u32::try_from(code)
-                    .map_err(|_| CodecError::msg("v3 char code out of range"))?;
-                let ch = char::from_u32(code_u32)
-                    .ok_or_else(|| CodecError::msg("invalid Unicode scalar in v3 char"))?;
-                visitor.visit_char(ch)
-            }
+            TAG_CHAR => visitor.visit_char(self.read_char()?),
             TAG_STR => {
                 let s = self.read_str_raw()?;
                 let mut chars = s.chars();
@@ -1806,10 +1603,7 @@ impl<'de> de::Deserializer<'de> for &mut V3Deserializer<'de> {
             TAG_BYTES_REF | TAG_BYTE_SEQ_REF => {
                 visitor.visit_borrowed_bytes(self.read_blob_ref(true)?)
             }
-            TAG_SEQ => {
-                let remaining = self.read_seq_len()?;
-                self.with_depth(|de| de.visit_seq_exact(remaining, visitor))
-            }
+            TAG_SEQ => self.visit_sequence(visitor),
             tag => Err(CodecError::msg(format!(
                 "expected bytes tag, found 0x{tag:02x}"
             ))),
@@ -1863,10 +1657,7 @@ impl<'de> de::Deserializer<'de> for &mut V3Deserializer<'de> {
             TAG_BYTE_SEQ_REF | TAG_BYTES_REF => {
                 V3Deserializer::visit_bytes_seq_exact(self.read_blob_ref(true)?, visitor)
             }
-            TAG_SEQ => {
-                let remaining = self.read_seq_len()?;
-                self.with_depth(|de| de.visit_seq_exact(remaining, visitor))
-            }
+            TAG_SEQ => self.visit_sequence(visitor),
             tag => Err(CodecError::msg(format!(
                 "expected sequence tag, found 0x{tag:02x}"
             ))),
@@ -1879,17 +1670,12 @@ impl<'de> de::Deserializer<'de> for &mut V3Deserializer<'de> {
         visitor: V,
     ) -> Result<V::Value, CodecError> {
         match self.read_tag()? {
-            TAG_BYTE_SEQ | TAG_BYTES => {
-                let bytes = self.read_inline_bytes()?;
-                if bytes.len() != len {
-                    return Err(CodecError::msg(
-                        "v3 byte sequence length mismatch for tuple",
-                    ));
-                }
-                V3Deserializer::visit_bytes_seq_exact(bytes, visitor)
-            }
-            TAG_BYTE_SEQ_REF | TAG_BYTES_REF => {
-                let bytes = self.read_blob_ref(true)?;
+            tag @ (TAG_BYTE_SEQ | TAG_BYTES | TAG_BYTE_SEQ_REF | TAG_BYTES_REF) => {
+                let bytes = if matches!(tag, TAG_BYTE_SEQ | TAG_BYTES) {
+                    self.read_inline_bytes()?
+                } else {
+                    self.read_blob_ref(true)?
+                };
                 if bytes.len() != len {
                     return Err(CodecError::msg(
                         "v3 byte sequence length mismatch for tuple",
@@ -1921,10 +1707,7 @@ impl<'de> de::Deserializer<'de> for &mut V3Deserializer<'de> {
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, CodecError> {
         match self.read_tag()? {
-            TAG_MAP => {
-                let remaining = self.read_map_len()?;
-                self.with_depth(|de| de.visit_map_exact(remaining, visitor))
-            }
+            TAG_MAP => self.visit_map(visitor),
             tag => Err(CodecError::msg(format!(
                 "expected map tag, found 0x{tag:02x}"
             ))),
@@ -1938,14 +1721,8 @@ impl<'de> de::Deserializer<'de> for &mut V3Deserializer<'de> {
         visitor: V,
     ) -> Result<V::Value, CodecError> {
         match self.read_tag()? {
-            TAG_SEQ => {
-                let remaining = self.read_seq_len()?;
-                self.with_depth(|de| de.visit_seq_exact(remaining, visitor))
-            }
-            TAG_MAP => {
-                let remaining = self.read_map_len()?;
-                self.with_depth(|de| de.visit_map_exact(remaining, visitor))
-            }
+            TAG_SEQ => self.visit_sequence(visitor),
+            TAG_MAP => self.visit_map(visitor),
             tag => Err(CodecError::msg(format!(
                 "expected struct tag, found 0x{tag:02x}"
             ))),
@@ -1959,49 +1736,11 @@ impl<'de> de::Deserializer<'de> for &mut V3Deserializer<'de> {
         visitor: V,
     ) -> Result<V::Value, CodecError> {
         let tag = self.read_tag()?;
-        match tag {
-            TAG_ENUM_UNIT | TAG_STR => {
-                let variant = self.read_str_raw()?;
-                self.with_depth(|de| {
-                    visitor.visit_enum(V3EnumAccess {
-                        de,
-                        variant,
-                        kind: EnumKind::Unit,
-                    })
-                })
-            }
-            TAG_ENUM_NEWTYPE => {
-                let variant = self.read_str_raw()?;
-                self.with_depth(|de| {
-                    visitor.visit_enum(V3EnumAccess {
-                        de,
-                        variant,
-                        kind: EnumKind::Newtype,
-                    })
-                })
-            }
-            TAG_ENUM_TUPLE => {
-                let variant = self.read_str_raw()?;
-                let len = self.read_seq_len()?;
-                self.with_depth(|de| {
-                    visitor.visit_enum(V3EnumAccess {
-                        de,
-                        variant,
-                        kind: EnumKind::Tuple(len),
-                    })
-                })
-            }
-            TAG_ENUM_STRUCT => {
-                let variant = self.read_str_raw()?;
-                let len = self.read_seq_len()?;
-                self.with_depth(|de| {
-                    visitor.visit_enum(V3EnumAccess {
-                        de,
-                        variant,
-                        kind: EnumKind::Struct(len),
-                    })
-                })
-            }
+        let (variant, kind) = match tag {
+            TAG_ENUM_UNIT | TAG_STR => (self.read_str_raw()?, EnumKind::Unit),
+            TAG_ENUM_NEWTYPE => (self.read_str_raw()?, EnumKind::Newtype),
+            TAG_ENUM_TUPLE => (self.read_str_raw()?, EnumKind::Tuple(self.read_seq_len()?)),
+            TAG_ENUM_STRUCT => (self.read_str_raw()?, EnumKind::Struct(self.read_seq_len()?)),
             TAG_MAP => {
                 let len = self.read_map_len()?;
                 if len != 1 {
@@ -2015,18 +1754,15 @@ impl<'de> de::Deserializer<'de> for &mut V3Deserializer<'de> {
                         )));
                     }
                 };
-                self.with_depth(|de| {
-                    visitor.visit_enum(V3EnumAccess {
-                        de,
-                        variant,
-                        kind: EnumKind::MapValue,
-                    })
-                })
+                (variant, EnumKind::MapValue)
             }
-            _ => Err(CodecError::msg(format!(
-                "expected enum tag, found 0x{tag:02x}"
-            ))),
-        }
+            _ => {
+                return Err(CodecError::msg(format!(
+                    "expected enum tag, found 0x{tag:02x}"
+                )));
+            }
+        };
+        self.with_depth(|de| visitor.visit_enum(V3EnumAccess { de, variant, kind }))
     }
 
     fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, CodecError> {

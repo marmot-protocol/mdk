@@ -202,6 +202,39 @@ pub fn cross_route_seeded_recovery_scenario(seed: u64, case_index: u64) -> Scena
     scenario
 }
 
+fn accepted(client: &str, publication: &str) -> ScenarioStep {
+    ScenarioStep::AcknowledgeOutbound {
+        client: client.into(),
+        publication: Some(publication.into()),
+        selection: Default::default(),
+        outcome: SubjectOutboundOutcome::Accepted,
+    }
+}
+
+fn root_visibility(publication: &str, peer: &str, visible: bool) -> ScenarioStep {
+    ScenarioStep::SetRelayEventVisibility {
+        relay: "relay:shared".into(),
+        selector: ScenarioMessageSelectorV2 {
+            publication: Some(publication.into()),
+            ..Default::default()
+        },
+        clients: vec![peer.into(), "observer".into()],
+        visible,
+    }
+}
+
+fn full_history_round(clients: &[String]) -> [ScenarioStep; 2] {
+    [
+        ScenarioStep::SyncRelayHistory {
+            clients: clients.to_vec(),
+            sync: ScenarioRelaySyncModeV2::FullHistory,
+        },
+        ScenarioStep::Tick {
+            clients: clients.to_vec(),
+        },
+    ]
+}
+
 fn build_cross_route_with_schedule(
     strict_engine_tail: bool,
     restart_permutation: Option<CrossRouteRestartPermutationV1>,
@@ -222,55 +255,28 @@ fn build_cross_route_with_schedule(
             initial_admins: Some(vec!["zeta".into()]),
             pending: "create".into(),
         }),
-        ScenarioStep::AcknowledgeOutbound {
-            client: "zeta".into(),
-            publication: Some("create".into()),
-            selection: Default::default(),
-            outcome: SubjectOutboundOutcome::Accepted,
-        },
-        ScenarioStep::SyncRelayHistory {
-            clients: vec!["alpha".into(), "yankee".into(), "observer".into()],
-            sync: ScenarioRelaySyncModeV2::FullHistory,
-        },
-        ScenarioStep::Tick {
-            clients: vec!["alpha".into(), "yankee".into(), "observer".into()],
-        },
+        accepted("zeta", "create"),
+    ];
+    steps.extend(full_history_round(&clients[1..]));
+    steps.extend([
         in_group(ScenarioStep::UpdateAdminPolicy {
             client: "zeta".into(),
             admins: vec!["zeta".into(), "alpha".into()],
             pending: "promote-alpha".into(),
         }),
-        ScenarioStep::AcknowledgeOutbound {
-            client: "zeta".into(),
-            publication: Some("promote-alpha".into()),
-            selection: Default::default(),
-            outcome: SubjectOutboundOutcome::Accepted,
-        },
-        ScenarioStep::SyncRelayHistory {
-            clients: clients.clone(),
-            sync: ScenarioRelaySyncModeV2::FullHistory,
-        },
-        ScenarioStep::Tick {
-            clients: clients.clone(),
-        },
+        accepted("zeta", "promote-alpha"),
+    ]);
+    steps.extend(full_history_round(&clients));
+    steps.extend([
         in_group(ScenarioStep::UpdateAdminPolicy {
             client: "zeta".into(),
             admins: vec!["zeta".into(), "alpha".into(), "yankee".into()],
             pending: "promote-yankee".into(),
         }),
-        ScenarioStep::AcknowledgeOutbound {
-            client: "zeta".into(),
-            publication: Some("promote-yankee".into()),
-            selection: Default::default(),
-            outcome: SubjectOutboundOutcome::Accepted,
-        },
-        ScenarioStep::SyncRelayHistory {
-            clients: clients.clone(),
-            sync: ScenarioRelaySyncModeV2::FullHistory,
-        },
-        ScenarioStep::Tick {
-            clients: clients.clone(),
-        },
+        accepted("zeta", "promote-yankee"),
+    ]);
+    steps.extend(full_history_round(&clients));
+    steps.extend([
         in_group(ScenarioStep::ClearEvents {
             clients: clients.clone(),
         }),
@@ -288,12 +294,7 @@ fn build_cross_route_with_schedule(
             name: "zeta-root".into(),
             pending: "zeta-root".into(),
         }),
-        ScenarioStep::AcknowledgeOutbound {
-            client: "zeta".into(),
-            publication: Some("zeta-root".into()),
-            selection: Default::default(),
-            outcome: SubjectOutboundOutcome::Accepted,
-        },
+        accepted("zeta", "zeta-root"),
         ScenarioStep::SyncRelayHistory {
             clients: vec!["yankee".into()],
             sync: ScenarioRelaySyncModeV2::Incremental,
@@ -301,6 +302,22 @@ fn build_cross_route_with_schedule(
         ScenarioStep::Tick {
             clients: vec!["yankee".into()],
         },
+    ]);
+    if !strict_engine_tail {
+        // EOSE only completes a relay drain; the app can still be settling the
+        // root commit. Establish the witness's epoch before sending or partitioning.
+        steps.push(ScenarioStep::Assert {
+            assertion: crate::ScenarioAssertionV2::Eventually {
+                predicate: crate::ScenarioPredicateV2::ClientState {
+                    client: "yankee".into(),
+                    epoch: Some(4),
+                    member_count: Some(4),
+                },
+                max_iterations: 100,
+            },
+        });
+    }
+    steps.extend([
         in_group(ScenarioStep::SendAppMessage {
             sender: "yankee".into(),
             payload: "zeta-branch-witness".into(),
@@ -311,15 +328,7 @@ fn build_cross_route_with_schedule(
         ScenarioStep::SetClientOffline {
             client: "yankee".into(),
         },
-        ScenarioStep::SetRelayEventVisibility {
-            relay: "relay:shared".into(),
-            selector: ScenarioMessageSelectorV2 {
-                publication: Some("zeta-root".into()),
-                ..Default::default()
-            },
-            clients: vec!["alpha".into(), "observer".into()],
-            visible: false,
-        },
+        root_visibility("zeta-root", "alpha", false),
         ScenarioStep::ReconnectClient {
             client: "alpha".into(),
         },
@@ -328,12 +337,7 @@ fn build_cross_route_with_schedule(
             name: "alpha-root".into(),
             pending: "alpha-root".into(),
         }),
-        ScenarioStep::AcknowledgeOutbound {
-            client: "alpha".into(),
-            publication: Some("alpha-root".into()),
-            selection: Default::default(),
-            outcome: SubjectOutboundOutcome::Accepted,
-        },
+        accepted("alpha", "alpha-root"),
         ScenarioStep::ReconnectClient {
             client: "zeta".into(),
         },
@@ -350,15 +354,7 @@ fn build_cross_route_with_schedule(
         ScenarioStep::SetClientOffline {
             client: "zeta".into(),
         },
-        ScenarioStep::SetRelayEventVisibility {
-            relay: "relay:shared".into(),
-            selector: ScenarioMessageSelectorV2 {
-                publication: Some("alpha-root".into()),
-                ..Default::default()
-            },
-            clients: vec!["yankee".into(), "observer".into()],
-            visible: false,
-        },
+        root_visibility("alpha-root", "yankee", false),
         in_group(ScenarioStep::Observe {
             clients: clients.clone(),
         }),
@@ -370,78 +366,24 @@ fn build_cross_route_with_schedule(
             name: "zeta-branch-depth-two".into(),
             pending: "zeta-child".into(),
         }),
-        ScenarioStep::AcknowledgeOutbound {
-            client: "yankee".into(),
-            publication: Some("zeta-child".into()),
-            selection: Default::default(),
-            outcome: SubjectOutboundOutcome::Accepted,
-        },
+        accepted("yankee", "zeta-child"),
         ScenarioStep::RestartClient {
             client: "zeta".into(),
         },
         ScenarioStep::ReconnectClient {
             client: "zeta".into(),
         },
-        ScenarioStep::SetRelayEventVisibility {
-            relay: "relay:shared".into(),
-            selector: ScenarioMessageSelectorV2 {
-                publication: Some("zeta-root".into()),
-                ..Default::default()
-            },
-            clients: vec!["alpha".into(), "observer".into()],
-            visible: true,
-        },
-        ScenarioStep::SetRelayEventVisibility {
-            relay: "relay:shared".into(),
-            selector: ScenarioMessageSelectorV2 {
-                publication: Some("alpha-root".into()),
-                ..Default::default()
-            },
-            clients: vec!["yankee".into(), "observer".into()],
-            visible: true,
-        },
+        root_visibility("zeta-root", "alpha", true),
+        root_visibility("alpha-root", "yankee", true),
         ScenarioStep::ReconnectClient {
             client: "alpha".into(),
         },
         ScenarioStep::ReconnectClient {
             client: "observer".into(),
         },
-        ScenarioStep::SyncRelayHistory {
-            clients: clients.clone(),
-            sync: ScenarioRelaySyncModeV2::FullHistory,
-        },
-        ScenarioStep::Tick {
-            clients: clients.clone(),
-        },
-        ScenarioStep::SyncRelayHistory {
-            clients: clients.clone(),
-            sync: ScenarioRelaySyncModeV2::FullHistory,
-        },
-        ScenarioStep::Tick {
-            clients: clients.clone(),
-        },
-    ];
-    if !strict_engine_tail {
-        // EOSE only completes a relay drain; the app can still be settling the
-        // root commit. Establish the witness's epoch before sending or partitioning.
-        let witness = steps.iter().position(|step| matches!(step,
-            ScenarioStep::InGroup { action, .. } if matches!(action.as_ref(),
-                ScenarioStep::SendAppMessage { payload, .. } if payload == "zeta-branch-witness"
-            )
-        )).expect("cross-route witness action");
-        steps.insert(
-            witness,
-            ScenarioStep::Assert {
-                assertion: crate::ScenarioAssertionV2::Eventually {
-                    predicate: crate::ScenarioPredicateV2::ClientState {
-                        client: "yankee".into(),
-                        epoch: Some(4),
-                        member_count: Some(4),
-                    },
-                    max_iterations: 100,
-                },
-            },
-        );
+    ]);
+    for _ in 0..2 {
+        steps.extend(full_history_round(&clients));
     }
     if let Some(permutation) = restart_permutation {
         insert_restart_permutation(&mut steps, permutation, &clients);
@@ -495,13 +437,14 @@ fn build_cross_route_with_schedule(
         steps = waves;
     }
     bind_relay_visibility_action_ids(&mut steps);
+    let await_quiescence = || ScenarioStep::AwaitQuiescence {
+        policy: crate::QuiescencePolicy {
+            max_iterations: 200,
+            ..Default::default()
+        },
+    };
     if strict_engine_tail {
-        steps.push(ScenarioStep::AwaitQuiescence {
-            policy: crate::QuiescencePolicy {
-                max_iterations: 200,
-                ..Default::default()
-            },
-        });
+        steps.push(await_quiescence());
     }
     for client in &clients {
         steps.push(in_group(ScenarioStep::SendAppMessage {
@@ -509,29 +452,11 @@ fn build_cross_route_with_schedule(
             payload: format!("probe-from-{client}"),
         }));
     }
-    steps.extend([
-        ScenarioStep::SyncRelayHistory {
-            clients: clients.clone(),
-            sync: ScenarioRelaySyncModeV2::FullHistory,
-        },
-        ScenarioStep::Tick {
-            clients: clients.clone(),
-        },
-        ScenarioStep::SyncRelayHistory {
-            clients: clients.clone(),
-            sync: ScenarioRelaySyncModeV2::FullHistory,
-        },
-        ScenarioStep::Tick {
-            clients: clients.clone(),
-        },
-    ]);
+    for _ in 0..2 {
+        steps.extend(full_history_round(&clients));
+    }
     if strict_engine_tail {
-        steps.push(ScenarioStep::AwaitQuiescence {
-            policy: crate::QuiescencePolicy {
-                max_iterations: 200,
-                ..Default::default()
-            },
-        });
+        steps.push(await_quiescence());
     }
     steps.push(in_group(ScenarioStep::Observe {
         clients: clients.clone(),

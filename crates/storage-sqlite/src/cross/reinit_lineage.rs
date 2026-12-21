@@ -261,24 +261,11 @@ impl SqliteAccountStorage {
                 &succ_hex,
                 "invalid reinit predecessor/successor pair for import",
             )?;
-            let succ_exists: bool = conn
-                .query_row_cached(
-                    "SELECT EXISTS(SELECT 1 FROM account_groups WHERE group_id_hex = ?1)",
-                    params![&succ_hex],
-                    |row| row.get(0),
-                )
-                .storage()?;
-            if !succ_exists {
+            if !account_group_exists_tx(&conn, &succ_hex)? {
                 return Err(StorageError::NotFound);
             }
 
-            let pred_existed: bool = conn
-                .query_row_cached(
-                    "SELECT EXISTS(SELECT 1 FROM account_groups WHERE group_id_hex = ?1)",
-                    params![&pred_hex],
-                    |row| row.get(0),
-                )
-                .storage()?;
+            let pred_existed = account_group_exists_tx(&conn, &pred_hex)?;
 
             let source_chain_before = capture_source_chain_before_tx(&conn, &pred_hex, &succ_hex)?;
 
@@ -562,14 +549,7 @@ fn suppress_predecessor_chat_list_row_tx(conn: &Connection, pred_hex: &str) -> S
         )
         .storage()?
         > 0;
-    let pred_exists: bool = conn
-        .query_row_cached(
-            "SELECT EXISTS(SELECT 1 FROM account_groups WHERE group_id_hex = ?1)",
-            params![pred_hex],
-            |row| row.get(0),
-        )
-        .storage()?;
-    if !pred_exists {
+    if !account_group_exists_tx(conn, pred_hex)? {
         return Ok(discarded_dirty);
     }
     conn.execute_cached(
@@ -768,6 +748,15 @@ fn list_stitch_candidate_edges_tx(conn: &Connection) -> StorageResult<Vec<GroupR
         .storage()
 }
 
+fn account_group_exists_tx(conn: &Connection, group_id_hex: &str) -> StorageResult<bool> {
+    conn.query_row_cached(
+        "SELECT EXISTS(SELECT 1 FROM account_groups WHERE group_id_hex = ?1)",
+        params![group_id_hex],
+        |row| row.get(0),
+    )
+    .storage()
+}
+
 fn edge_needs_stitch_tx(conn: &Connection, edge: &GroupReInitLineageEdge) -> StorageResult<bool> {
     let pred_hex = hex::encode(edge.predecessor_group_id.as_slice());
     let succ_hex = hex::encode(edge.successor_group_id.as_slice());
@@ -782,14 +771,7 @@ fn edge_needs_stitch_tx(conn: &Connection, edge: &GroupReInitLineageEdge) -> Sto
     {
         return Ok(false);
     }
-    let succ_projected: bool = conn
-        .query_row_cached(
-            "SELECT EXISTS(SELECT 1 FROM account_groups WHERE group_id_hex = ?1)",
-            params![&succ_hex],
-            |row| row.get(0),
-        )
-        .storage()?;
-    if !succ_projected {
+    if !account_group_exists_tx(conn, &succ_hex)? {
         return Ok(false);
     }
     let Ok(old_epoch_i64) = i64::try_from(edge.old_group_epoch.0) else {
@@ -852,25 +834,12 @@ fn stitch_single_edge_tx(
     if is_reinit_predecessor_detached_tx(conn, &pred_hex)? {
         return Ok(None);
     }
-    let succ_projected: bool = conn
-        .query_row_cached(
-            "SELECT EXISTS(SELECT 1 FROM account_groups WHERE group_id_hex = ?1)",
-            params![&succ_hex],
-            |row| row.get(0),
-        )
-        .storage()?;
-    if !succ_projected {
+    if !account_group_exists_tx(conn, &succ_hex)? {
         return Ok(None);
     }
 
     let source_chain_before = capture_source_chain_before_tx(conn, &pred_hex, &succ_hex)?;
-    let pred_projected: bool = conn
-        .query_row_cached(
-            "SELECT EXISTS(SELECT 1 FROM account_groups WHERE group_id_hex = ?1)",
-            params![&pred_hex],
-            |row| row.get(0),
-        )
-        .storage()?;
+    let pred_projected = account_group_exists_tx(conn, &pred_hex)?;
     let updated_pred_flag = if pred_projected {
         conn.execute_cached(
             "UPDATE account_groups SET reinitialized = 1 WHERE group_id_hex = ?1 AND reinitialized = 0",
@@ -1871,18 +1840,7 @@ fn carry_over_conversation_state_tx(
         )
         .optional()
         .storage()?;
-    if let Some(PredReadState {
-        last_read_msg,
-        last_read_at,
-        initialized_at,
-        updated_at,
-        manually_marked_unread,
-        order_class,
-        order_primary,
-        order_phase,
-        order_at,
-    }) = pred_read
-    {
+    if let Some(read) = pred_read {
         conn.execute_cached(
             "INSERT INTO conversation_read_state (
                 group_id_hex, last_read_message_id_hex, last_read_timeline_at,
@@ -1929,19 +1887,19 @@ fn carry_over_conversation_state_tx(
                 updated_at = MAX(conversation_read_state.updated_at, excluded.updated_at)",
             params![
                 succ_hex,
-                last_read_msg,
-                last_read_at,
-                initialized_at,
-                updated_at,
-                manually_marked_unread,
-                order_class,
-                order_primary,
-                order_phase,
-                order_at
+                read.last_read_msg,
+                read.last_read_at,
+                read.initialized_at,
+                read.updated_at,
+                read.manually_marked_unread,
+                read.order_class,
+                read.order_primary,
+                read.order_phase,
+                read.order_at
             ],
         )
         .storage()?;
-        if manually_marked_unread != 0 {
+        if read.manually_marked_unread != 0 {
             conn.execute_cached(
                 "UPDATE chat_list_rows SET manually_marked_unread = 1
                  WHERE group_id_hex = ?1 AND manually_marked_unread = 0",
@@ -1989,7 +1947,6 @@ fn carry_over_conversation_state_tx(
     Ok(())
 }
 
-#[derive(Clone, Debug)]
 struct StoredVersionedSmallState {
     version: i64,
     change_id: Vec<u8>,
@@ -2032,7 +1989,6 @@ fn upsert_versioned_small_state_tx(
     item: &str,
     value: &StoredVersionedSmallState,
     observed: Option<&str>,
-    updated_at: i64,
 ) -> StorageResult<()> {
     conn.execute_cached(
         "INSERT INTO small_state_items (
@@ -2057,16 +2013,42 @@ fn upsert_versioned_small_state_tx(
             value.mute_until,
             observed,
             value.unsent,
-            updated_at,
+            value.updated_at,
         ],
     )
     .storage()?;
     Ok(())
 }
 
-fn pred_wins_versioned(pred: &StoredVersionedSmallState, head: &StoredVersionedSmallState) -> bool {
-    (pred.version, std::cmp::Reverse(pred.change_id.as_slice()))
-        > (head.version, std::cmp::Reverse(head.change_id.as_slice()))
+enum SmallStateWinner {
+    Unversioned,
+    Head(StoredVersionedSmallState),
+    Predecessor(StoredVersionedSmallState),
+}
+
+fn small_state_winner_tx(
+    conn: &Connection,
+    pred_hex: &str,
+    head_hex: &str,
+    item: &str,
+) -> StorageResult<SmallStateWinner> {
+    let pred = load_versioned_small_state_tx(conn, pred_hex, item)?;
+    let head = load_versioned_small_state_tx(conn, head_hex, item)?;
+    Ok(match (pred, head) {
+        (None, None) => SmallStateWinner::Unversioned,
+        (None, Some(head)) => SmallStateWinner::Head(head),
+        (Some(pred), None) => SmallStateWinner::Predecessor(pred),
+        (Some(mut pred), Some(head)) => {
+            if (pred.version, std::cmp::Reverse(pred.change_id.as_slice()))
+                > (head.version, std::cmp::Reverse(head.change_id.as_slice()))
+            {
+                pred.updated_at = pred.updated_at.max(head.updated_at);
+                SmallStateWinner::Predecessor(pred)
+            } else {
+                SmallStateWinner::Head(head)
+            }
+        }
+    })
 }
 
 fn set_head_archived_tx(conn: &Connection, head_hex: &str, archived: bool) -> StorageResult<()> {
@@ -2113,12 +2095,9 @@ fn carry_over_versioned_settings_and_small_state_tx(
     head_hex: &str,
     pred_existed: bool,
 ) -> StorageResult<()> {
-    let pred_archive_item = load_versioned_small_state_tx(conn, pred_hex, "archive")?;
-    let head_archive_item = load_versioned_small_state_tx(conn, head_hex, "archive")?;
-    let pred_mute_item = load_versioned_small_state_tx(conn, pred_hex, "mute")?;
-    let head_mute_item = load_versioned_small_state_tx(conn, head_hex, "mute")?;
-    let pred_pin_item = load_versioned_small_state_tx(conn, pred_hex, "pin")?;
-    let head_pin_item = load_versioned_small_state_tx(conn, head_hex, "pin")?;
+    let archive = small_state_winner_tx(conn, pred_hex, head_hex, "archive")?;
+    let mute = small_state_winner_tx(conn, pred_hex, head_hex, "mute")?;
+    let pin = small_state_winner_tx(conn, pred_hex, head_hex, "pin")?;
 
     let initial_head_archived: bool = conn
         .query_row_cached(
@@ -2177,49 +2156,38 @@ fn carry_over_versioned_settings_and_small_state_tx(
 
     // 1. Archive: decide winner and target `account_groups.archived` first because Pin depends on it.
     let mut final_head_archived = initial_head_archived;
-    match (pred_archive_item.as_ref(), head_archive_item.as_ref()) {
-        (None, None) => {
+    match archive {
+        SmallStateWinner::Unversioned => {
             if pred_existed && pred_archived && !initial_head_archived {
                 final_head_archived = true;
                 set_head_archived_tx(conn, head_hex, true)?;
             }
         }
-        (None, Some(_)) => {}
-        (Some(p), Some(h)) if !pred_wins_versioned(p, h) => {}
-        (Some(p), maybe_h) => {
-            let updated_at = maybe_h.map_or(p.updated_at, |h| h.updated_at.max(p.updated_at));
+        SmallStateWinner::Head(_) => {}
+        SmallStateWinner::Predecessor(p) => {
             let new_obs = if p.observed.is_none() || !pred_existed {
                 None
             } else {
                 let pred_flag_str = if pred_archived { "1" } else { "0" };
-                if p.observed.as_deref() == Some(pred_flag_str) {
+                let observed = if p.observed.as_deref() == Some(pred_flag_str) {
                     final_head_archived = p.flag != 0;
-                    if final_head_archived != initial_head_archived {
-                        set_head_archived_tx(conn, head_hex, final_head_archived)?;
-                    }
-                    Some(if p.flag != 0 { "1" } else { "0" }.to_owned())
+                    Some(if final_head_archived { "1" } else { "0" })
                 } else {
                     final_head_archived = pred_archived;
-                    if final_head_archived != initial_head_archived {
-                        set_head_archived_tx(conn, head_hex, final_head_archived)?;
-                    }
-                    p.observed.clone()
+                    p.observed.as_deref()
+                };
+                if final_head_archived != initial_head_archived {
+                    set_head_archived_tx(conn, head_hex, final_head_archived)?;
                 }
+                observed
             };
-            upsert_versioned_small_state_tx(
-                conn,
-                head_hex,
-                "archive",
-                p,
-                new_obs.as_deref(),
-                updated_at,
-            )?;
+            upsert_versioned_small_state_tx(conn, head_hex, "archive", &p, new_obs)?;
         }
     }
 
     // 2. Mute: keep local `chat_notification_settings` synchronized with winning item.
-    match (pred_mute_item.as_ref(), head_mute_item.as_ref()) {
-        (None, None) => {
+    match mute {
+        SmallStateWinner::Unversioned => {
             if pred_existed && let Some((muted_until_ms, updated_at_ms)) = pred_mute {
                 conn.execute_cached(
                     "INSERT INTO chat_notification_settings (group_id_hex, muted_until_ms, updated_at_ms)
@@ -2230,24 +2198,15 @@ fn carry_over_versioned_settings_and_small_state_tx(
                 .storage()?;
             }
         }
-        (None, Some(_)) => {}
-        (Some(p), Some(h)) if !pred_wins_versioned(p, h) => {}
-        (Some(p), maybe_h) => {
-            let updated_at = maybe_h.map_or(p.updated_at, |h| h.updated_at.max(p.updated_at));
+        SmallStateWinner::Head(_) => {}
+        SmallStateWinner::Predecessor(p) => {
             let new_obs = if p.observed.is_none() || !pred_existed {
                 None
             } else {
                 apply_mute_row_to_head_tx(conn, head_hex, pred_mute)?;
-                p.observed.clone()
+                p.observed.as_deref()
             };
-            upsert_versioned_small_state_tx(
-                conn,
-                head_hex,
-                "mute",
-                p,
-                new_obs.as_deref(),
-                updated_at,
-            )?;
+            upsert_versioned_small_state_tx(conn, head_hex, "mute", &p, new_obs)?;
         }
     }
 
@@ -2259,8 +2218,8 @@ fn carry_over_versioned_settings_and_small_state_tx(
         )
         .storage()?;
     }
-    match (pred_pin_item.as_ref(), head_pin_item.as_ref()) {
-        (None, None) => {
+    match pin {
+        SmallStateWinner::Unversioned => {
             if pred_existed && pred_pinned && !final_head_archived && !head_pinned {
                 conn.execute_cached(
                     "UPDATE chat_pin_positions SET group_id_hex = ?2 WHERE group_id_hex = ?1",
@@ -2269,7 +2228,7 @@ fn carry_over_versioned_settings_and_small_state_tx(
                 .storage()?;
             }
         }
-        (None, Some(h)) => {
+        SmallStateWinner::Head(h) => {
             if final_head_archived && h.flag != 0 && h.observed.is_some() {
                 conn.execute_cached(
                     "UPDATE small_state_items SET observed = NULL
@@ -2279,26 +2238,9 @@ fn carry_over_versioned_settings_and_small_state_tx(
                 .storage()?;
             }
         }
-        (Some(p), Some(h)) if !pred_wins_versioned(p, h) => {
-            if final_head_archived && h.flag != 0 && h.observed.is_some() {
-                conn.execute_cached(
-                    "UPDATE small_state_items SET observed = NULL
-                     WHERE group_id_hex = ?1 AND item = 'pin'",
-                    params![head_hex],
-                )
-                .storage()?;
-            }
-        }
-        (Some(p), maybe_h) => {
-            let updated_at = maybe_h.map_or(p.updated_at, |h| h.updated_at.max(p.updated_at));
-            let new_obs: Option<String> = if final_head_archived {
-                if p.flag != 0 {
-                    None
-                } else if p.observed.is_some() {
-                    Some("0".to_owned())
-                } else {
-                    None
-                }
+        SmallStateWinner::Predecessor(p) => {
+            let new_obs = if final_head_archived {
+                (p.flag == 0 && p.observed.is_some()).then_some("0")
             } else if p.observed.is_none() || !pred_existed {
                 None
             } else {
@@ -2317,16 +2259,9 @@ fn carry_over_versioned_settings_and_small_state_tx(
                     )
                     .storage()?;
                 }
-                p.observed.clone()
+                p.observed.as_deref()
             };
-            upsert_versioned_small_state_tx(
-                conn,
-                head_hex,
-                "pin",
-                p,
-                new_obs.as_deref(),
-                updated_at,
-            )?;
+            upsert_versioned_small_state_tx(conn, head_hex, "pin", &p, new_obs)?;
         }
     }
     conn.execute_cached(
@@ -2367,17 +2302,62 @@ fn prune_superseded_chain_read_items_tx(conn: &Connection, head_hex: &str) -> St
     }
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use crate::SqliteAccountStorage;
     use crate::base::test_support::gid;
-    use crate::cross::tests::{continuity_count, gid16, read_class, received_chat, record_edge};
+    use crate::cross::tests::{
+        continuity_count, gid16, read_class, received_chat, record_edge, stitch,
+    };
     use cgka_traits::group::GroupReInitLineageEdge;
     use cgka_traits::storage::{GroupStorage, StorageError};
     use cgka_traits::transport::Timestamp;
     use cgka_traits::types::EpochId;
-    use rusqlite::{OptionalExtension, params};
+    use rusqlite::{Connection, OptionalExtension, params};
+
+    fn assert_carried_draft(conn: &Connection, head: &str, mute: i64, content: &str) {
+        let (archived, created, pin, muted_until, manual_unread, draft) = conn.query_row(
+                "SELECT ag.archived, ag.conversation_created_at,
+                        (SELECT ordinal FROM chat_pin_positions WHERE group_id_hex = ag.group_id_hex),
+                        (SELECT muted_until_ms FROM chat_notification_settings WHERE group_id_hex = ag.group_id_hex),
+                        (SELECT manually_marked_unread FROM conversation_read_state WHERE group_id_hex = ag.group_id_hex),
+                        (SELECT content FROM message_drafts WHERE group_id_hex = ag.group_id_hex)
+                 FROM account_groups ag WHERE ag.group_id_hex = ?1",
+            [head],
+            |r| Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+            )),
+        ).unwrap();
+        assert_eq!(archived, 1);
+        assert_eq!(created, 111);
+        assert_eq!(pin, None);
+        assert_eq!(muted_until, Some(mute));
+        assert_eq!(manual_unread, 1);
+        assert_eq!(draft, content);
+    }
+
+    fn media_exists(conn: &Connection, file_id: &[u8]) -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM media_files WHERE id = ?1)",
+            [file_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn draft_count(conn: &Connection, group: &str) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM message_drafts WHERE group_id_hex = ?1",
+            [group],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
 
     #[test]
     fn stitch_reinit_continuity_carries_state_and_preserves_file_backed_drafts() {
@@ -2419,20 +2399,13 @@ mod tests {
 
         record_edge(&store, g1, g2, 4, 0x0021, 300);
 
-        let stitched = store
-            .stitch_all_pending_reinit_continuity(500, "", &|_, _| false)
-            .unwrap();
+        let stitched = stitch(&store, 500);
         assert_eq!(stitched.len(), 1);
         assert_eq!(stitched[0].predecessor_group_id_hex, g1_hex);
         assert_eq!(stitched[0].successor_group_id_hex, g2_hex);
 
         // Idempotent replay
-        assert!(
-            store
-                .stitch_all_pending_reinit_continuity(501, "", &|_, _| false)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(stitch(&store, 501).is_empty());
 
         let conn = store.lock().unwrap();
         let (pred_reinit, pred_scope, pred_unread): (i64, i64, i64) = conn
@@ -2446,41 +2419,10 @@ mod tests {
             .unwrap();
         assert_eq!((pred_reinit, pred_scope, pred_unread), (1, 3, 0));
 
-        let (succ_archived, succ_created, succ_pin, succ_mute, succ_manual_unread, draft_content): (
-            i64,
-            i64,
-            Option<i64>,
-            Option<i64>,
-            i64,
-            String,
-        ) = conn
-            .query_row(
-                "SELECT ag.archived, ag.conversation_created_at,
-                        (SELECT ordinal FROM chat_pin_positions WHERE group_id_hex = ag.group_id_hex),
-                        (SELECT muted_until_ms FROM chat_notification_settings WHERE group_id_hex = ag.group_id_hex),
-                        (SELECT manually_marked_unread FROM conversation_read_state WHERE group_id_hex = ag.group_id_hex),
-                        (SELECT content FROM message_drafts WHERE group_id_hex = ag.group_id_hex)
-                 FROM account_groups ag WHERE ag.group_id_hex = ?1",
-                params![&g2_hex],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-            )
-            .unwrap();
-        assert_eq!(succ_archived, 1);
-        assert_eq!(succ_created, 111);
-        assert_eq!(succ_pin, None);
-        assert_eq!(succ_mute, Some(99999));
-        assert_eq!(succ_manual_unread, 1);
-        assert_eq!(draft_content, "half written msg");
+        assert_carried_draft(&conn, &g2_hex, 99999, "half written msg");
 
         // File-backed draft attachment moved without triggering media_files deletion!
-        let media_exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM media_files WHERE id = ?1)",
-                params![file_id.as_slice()],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(media_exists);
+        assert!(media_exists(&conn, &file_id));
         let moved_att: String = conn
             .query_row(
                 "SELECT group_id_hex FROM message_draft_attachments WHERE attachment_id = 'att-1'",
@@ -2510,9 +2452,7 @@ mod tests {
             .unwrap();
         }
         record_edge(&store, unproj_pred, unproj_succ, 1, 0x0021, 200);
-        let stitched = store
-            .stitch_all_pending_reinit_continuity(250, "", &|_, _| false)
-            .unwrap();
+        let stitched = stitch(&store, 250);
         assert_eq!(stitched.len(), 1);
         assert_eq!(continuity_count(&store), 1);
 
@@ -2541,28 +2481,10 @@ mod tests {
             .unwrap();
         }
         record_edge(&store, g1, g2, 2, 0x0021, 300);
-        assert_eq!(
-            store
-                .stitch_all_pending_reinit_continuity(350, "", &|_, _| false)
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(stitch(&store, 350).len(), 1);
         let conn = store.lock().unwrap();
-        let pred_drafts: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM message_drafts WHERE group_id_hex = ?1",
-                params![&g1_hex],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let media_exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM media_files WHERE id = ?1)",
-                params![pred_file_id.as_slice()],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let pred_drafts = draft_count(&conn, &g1_hex);
+        let media_exists = media_exists(&conn, &pred_file_id);
         let succ_draft: String = conn
             .query_row(
                 "SELECT content FROM message_drafts WHERE group_id_hex = ?1",
@@ -2595,9 +2517,7 @@ mod tests {
             ))
             .unwrap();
         }
-        let stitched = store
-            .stitch_all_pending_reinit_continuity(200, "", &|_, _| false)
-            .unwrap();
+        let stitched = stitch(&store, 200);
         assert_eq!(stitched.len(), 1);
 
         // Device group exclusion
@@ -2614,12 +2534,7 @@ mod tests {
                 params![dg1_hex],
             )
             .unwrap();
-        assert!(
-            store
-                .stitch_all_pending_reinit_continuity(400, "", &|_, _| false)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(stitch(&store, 400).is_empty());
         assert_eq!(
             crate::app::reinit_lineage::resolve_reinit_head_hex_tx(
                 &store.lock().unwrap(),
@@ -2727,9 +2642,7 @@ mod tests {
         }
         record_edge(&store, g1.clone(), g2.clone(), 1, 0x0020, 200);
         record_edge(&store, g2.clone(), g3.clone(), 2, 0x0021, 300);
-        store
-            .stitch_all_pending_reinit_continuity(400, "", &|_, _| false)
-            .unwrap();
+        stitch(&store, 400);
 
         assert!(store.forget_group_local(&g3, Timestamp(500)).unwrap());
         for (hop, hop_hex) in [(&g1, &g1_hex), (&g2, &g2_hex), (&g3, &g3_hex)] {
@@ -2792,9 +2705,7 @@ mod tests {
         record_edge(&store, g2.clone(), g3, 2, 0x0021, 1000);
         record_edge(&store, g1, g2, 1, 0x0020, 1000);
 
-        let stitched = store
-            .stitch_all_pending_reinit_continuity(1500, "", &|_, _| false)
-            .unwrap();
+        let stitched = stitch(&store, 1500);
         assert_eq!(stitched.len(), 2);
         assert_eq!(stitched[0].predecessor_group_id_hex, g1_hex);
         assert_eq!(stitched[0].successor_group_id_hex, g2_hex);
@@ -2802,67 +2713,20 @@ mod tests {
         assert_eq!(stitched[1].successor_group_id_hex, g3_hex);
 
         let conn = store.lock().unwrap();
-        let (g3_archived, g3_created, g3_pin, g3_mute, g3_unread, g3_draft, g3_att_count): (
-            i64,
-            i64,
-            Option<i64>,
-            Option<i64>,
-            i64,
-            Option<String>,
-            i64,
-        ) = conn
+        assert_carried_draft(&conn, &g3_hex, 88888, "multihop carried draft");
+        let attachments: i64 = conn
             .query_row(
-                "SELECT ag.archived, ag.conversation_created_at,
-                        (SELECT ordinal FROM chat_pin_positions WHERE group_id_hex = ag.group_id_hex),
-                        (SELECT muted_until_ms FROM chat_notification_settings WHERE group_id_hex = ag.group_id_hex),
-                        (SELECT manually_marked_unread FROM conversation_read_state WHERE group_id_hex = ag.group_id_hex),
-                        (SELECT content FROM message_drafts WHERE group_id_hex = ag.group_id_hex),
-                        (SELECT COUNT(*) FROM message_draft_attachments WHERE group_id_hex = ag.group_id_hex)
-                 FROM account_groups ag
-                 WHERE ag.group_id_hex = ?1",
-                params![&g3_hex],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                },
+                "SELECT COUNT(*) FROM message_draft_attachments WHERE group_id_hex = ?1",
+                [&g3_hex],
+                |row| row.get(0),
             )
             .unwrap();
+        assert_eq!(attachments, 1);
         assert_eq!(
-            (
-                g3_archived,
-                g3_created,
-                g3_pin,
-                g3_mute,
-                g3_unread,
-                g3_draft.as_deref(),
-                g3_att_count
-            ),
-            (
-                1,
-                111,
-                None,
-                Some(88888),
-                1,
-                Some("multihop carried draft"),
-                1
-            )
+            draft_count(&conn, &g2_hex),
+            0,
+            "draft must not strand on hidden G2"
         );
-
-        let g2_draft_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM message_drafts WHERE group_id_hex = ?1",
-                params![&g2_hex],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(g2_draft_count, 0, "draft must not strand on hidden G2");
         drop(conn);
 
         // Unarchived 3-hop chain preserves explicit chat_pin_positions through G1 -> G2 -> G3.
@@ -2891,9 +2755,7 @@ mod tests {
         }
         record_edge(&store, ug2.clone(), ug3, 2, 0x0021, 1100);
         record_edge(&store, ug1, ug2, 1, 0x0020, 1100);
-        let ug_stitched = store
-            .stitch_all_pending_reinit_continuity(1600, "", &|_, _| false)
-            .unwrap();
+        let ug_stitched = stitch(&store, 1600);
         assert_eq!(ug_stitched.len(), 2);
         let ug3_pin: Option<i64> = store
             .lock()
@@ -2934,9 +2796,7 @@ mod tests {
             .unwrap();
         }
         record_edge(&store, g1, g2, 2, 0x0021, 250);
-        let stitched = store
-            .stitch_all_pending_reinit_continuity(300, "", &|_, _| false)
-            .unwrap();
+        let stitched = stitch(&store, 300);
         assert_eq!(stitched.len(), 1);
         // Deleting local data on G1 detaches G1 from continuity and reanchors G2's read order class from stale m-g1.
         store.delete_local_group_data(&g1_hex).unwrap();
@@ -2962,12 +2822,7 @@ mod tests {
             )
             .unwrap();
         assert!(!ready);
-        assert!(
-            store
-                .stitch_all_pending_reinit_continuity(400, "", &|_, _| false)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(stitch(&store, 400).is_empty());
         assert_eq!(continuity_count(&store), 0);
     }
 
@@ -3006,9 +2861,7 @@ mod tests {
         record_edge(&store, bad_pred, bad_succ, 1, 0x0020, 200);
         record_edge(&store, good_pred.clone(), good_succ.clone(), 1, 0x0020, 201);
 
-        let stitched = store
-            .stitch_all_pending_reinit_continuity(300, "", &|_, _| false)
-            .unwrap();
+        let stitched = stitch(&store, 300);
         assert_eq!(stitched.len(), 1);
         assert_eq!(
             stitched[0].predecessor_group_id_hex,
@@ -3019,12 +2872,7 @@ mod tests {
             hex::encode(good_succ.as_slice())
         );
         // Repeating reconciliation skips the permanently conflicting edge via `edge_needs_stitch_tx`.
-        assert!(
-            store
-                .stitch_all_pending_reinit_continuity(301, "", &|_, _| false)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(stitch(&store, 301).is_empty());
     }
 
     #[test]
@@ -3116,13 +2964,7 @@ mod tests {
             .unwrap();
         }
         record_edge(&store, g2, g3, 2, 0x0021, 700);
-        assert_eq!(
-            store
-                .stitch_all_pending_reinit_continuity(700, "", &|_, _| false)
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(stitch(&store, 700).len(), 1);
         assert_eq!(read_class(&store, &g3_hex), 5);
         record(&g3_hex, &"33".repeat(32), 1, "new in g3", 250);
         let row_g3 = app.chat_list_row(&g3_hex).unwrap().unwrap();

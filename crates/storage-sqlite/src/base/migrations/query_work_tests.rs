@@ -1,7 +1,30 @@
+use super::test_support::{assert_integrity, rows, scalar_i64, table_columns};
 use crate::SqliteAccountStorage;
 use crate::app::encrypted_media_secrets::retire_unreferenced_encrypted_media_secret_epochs_tx;
 use crate::base::query_work_test_support::{QUERY_MEASUREMENT, measure, measured};
+use cgka_traits::message::MessageState;
+use cgka_traits::storage::{MessageStorage, OpenMlsContentFilter};
+use cgka_traits::types::{EpochId, GroupId};
 use std::collections::BTreeSet;
+
+const GRAPH_STATES: [MessageState; 5] = [
+    MessageState::Sent,
+    MessageState::Created,
+    MessageState::Retryable,
+    MessageState::ConvergenceDeferred,
+    MessageState::Processed,
+];
+
+fn seed_fixture_numbers(conn: &rusqlite::Connection, count: i64) {
+    conn.execute_batch("CREATE TEMP TABLE fixture_numbers(x INTEGER PRIMARY KEY);")
+        .unwrap();
+    conn.execute(
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < ?1)
+         INSERT INTO fixture_numbers SELECT x FROM n",
+        [count],
+    )
+    .unwrap();
+}
 
 fn seed_query_history(conn: &rusqlite::Connection, count: i64) {
     conn.execute_batch(
@@ -51,17 +74,6 @@ fn seed_query_history(conn: &rusqlite::Connection, count: i64) {
 /// sixteenfold.
 #[test]
 fn convergence_listing_query_work() {
-    use cgka_traits::message::MessageState;
-    use cgka_traits::storage::{MessageStorage, OpenMlsContentFilter};
-    use cgka_traits::types::{EpochId, GroupId};
-
-    const GRAPH_STATES: [MessageState; 5] = [
-        MessageState::Sent,
-        MessageState::Created,
-        MessageState::Retryable,
-        MessageState::ConvergenceDeferred,
-        MessageState::Processed,
-    ];
     const WORKING_STATES: [MessageState; 3] = [
         MessageState::Created,
         MessageState::Retryable,
@@ -138,17 +150,6 @@ fn convergence_listing_query_work() {
 /// grow sixteenfold.
 #[test]
 fn horizon_listing_query_work() {
-    use cgka_traits::message::MessageState;
-    use cgka_traits::storage::{MessageStorage, OpenMlsContentFilter};
-    use cgka_traits::types::{EpochId, GroupId};
-
-    const GRAPH_STATES: [MessageState; 5] = [
-        MessageState::Sent,
-        MessageState::Created,
-        MessageState::Retryable,
-        MessageState::ConvergenceDeferred,
-        MessageState::Processed,
-    ];
     let _measurement = QUERY_MEASUREMENT.lock().unwrap();
     let group = GroupId::new(vec![0xaa]);
     let mut previous = None;
@@ -261,14 +262,7 @@ fn seed_replay_history(store: &SqliteAccountStorage, count: i64, now: i64) {
     let group = openmls::group::GroupId::from_slice(&[0xaa]);
     let group_key = serde_json::to_vec(&group).unwrap();
     let conn = store.lock().unwrap();
-    conn.execute_batch("CREATE TEMP TABLE fixture_numbers(x INTEGER PRIMARY KEY);")
-        .unwrap();
-    conn.execute(
-        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < ?1)
-         INSERT INTO fixture_numbers SELECT x FROM n",
-        [count],
-    )
-    .unwrap();
+    seed_fixture_numbers(&conn, count);
     conn.execute_batch(
         "INSERT INTO cgka_groups(id, epoch, record) VALUES (x'cc', 1, x'00'), (x'dd', 1, x'00');
          INSERT INTO cgka_messages(id, group_id, epoch, state, storage_format, payload)
@@ -323,7 +317,7 @@ fn seed_replay_history(store: &SqliteAccountStorage, count: i64, now: i64) {
 
 #[test]
 fn replay_query_work() {
-    use cgka_traits::storage::{KeyPackageBundleStorage, MessageStorage};
+    use cgka_traits::storage::KeyPackageBundleStorage;
     use openmls_traits::storage::StorageProvider;
 
     let _measurement = QUERY_MEASUREMENT.lock().unwrap();
@@ -376,11 +370,10 @@ fn replay_query_work() {
             store.openmls.clear_proposal_queue::<openmls::group::GroupId,
                 openmls::ciphersuite::hash_ref::ProposalRef>(&openmls::group::GroupId::from_slice(&[0xaa])).unwrap();
         });
-        let remaining: i64 = store
-            .lock()
-            .unwrap()
-            .query_row("SELECT count(*) FROM openmls_values", [], |row| row.get(0))
-            .unwrap();
+        let remaining = scalar_i64(
+            &store.lock().unwrap(),
+            "SELECT count(*) FROM openmls_values",
+        );
         assert_eq!(remaining, count + 4);
 
         // Writing the deletion frontier also runs the once-per-transaction
@@ -388,16 +381,11 @@ fn replay_query_work() {
         measured(&store, "local deletion frontier", 520, || {
             store.delete_local_group_data("cc").unwrap();
         });
-        let frontier = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT message_insert_order FROM local_group_deletion_frontiers
+        let frontier = scalar_i64(
+            &store.lock().unwrap(),
+            "SELECT message_insert_order FROM local_group_deletion_frontiers
              WHERE group_id_hex = 'cc'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap();
+        );
         assert_eq!(frontier, count);
 
         // Adding a frontier index must not turn an epoch-range read into a history scan.
@@ -424,15 +412,10 @@ fn replay_query_work() {
                 )))
                 .unwrap();
         });
-        let retained: i64 = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM transport_reconciliation_items",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let retained = scalar_i64(
+            &store.lock().unwrap(),
+            "SELECT count(*) FROM transport_reconciliation_items",
+        );
         assert_eq!(retained, count);
     }
 }
@@ -460,15 +443,10 @@ fn openmls_index_scope() {
     store.openmls.clear_proposal_queue::<openmls::group::GroupId,
         openmls::ciphersuite::hash_ref::ProposalRef>(
             &openmls::group::GroupId::from_slice(&[0xaa])).unwrap();
-    let remaining: i64 = store
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT count(*) FROM openmls_values WHERE label = CAST('QueuedProposal' AS BLOB)",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let remaining = scalar_i64(
+        &store.lock().unwrap(),
+        "SELECT count(*) FROM openmls_values WHERE label = CAST('QueuedProposal' AS BLOB)",
+    );
     assert_eq!(remaining, 3);
 }
 
@@ -492,14 +470,7 @@ fn query_indexes_upgrade() {
     ]
     .into_iter()
     .map(|table| {
-        let mut query = conn
-            .prepare(&format!("PRAGMA table_info({table})"))
-            .unwrap();
-        let columns = query
-            .query_map([], |row| row.get::<_, String>(1))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
+        let columns = table_columns(&conn, table)
             .into_iter()
             .filter(|column| {
                 !(table == "chat_list_rows"
@@ -513,26 +484,15 @@ fn query_indexes_upgrade() {
     })
     .collect();
     let contents = |conn: &rusqlite::Connection| {
-        let mut rows = Vec::new();
-        for (table, column_names) in &tables {
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT {column_names} FROM {table} ORDER BY rowid"
-                ))
-                .unwrap();
-            let columns = stmt.column_count();
-            rows.extend(
-                stmt.query_map([], |row| {
-                    (0..columns)
-                        .map(|column| row.get::<_, rusqlite::types::Value>(column))
-                        .collect::<rusqlite::Result<Vec<_>>>()
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap(),
-            );
-        }
-        rows
+        tables
+            .iter()
+            .flat_map(|(table, columns)| {
+                rows(
+                    conn,
+                    &format!("SELECT {columns} FROM {table} ORDER BY rowid"),
+                )
+            })
+            .collect::<Vec<_>>()
     };
     let before = contents(&conn);
     super::run_all(&mut conn).unwrap();
@@ -544,10 +504,7 @@ fn query_indexes_upgrade() {
     super::migration_0063_query_indexes::apply(&tx).unwrap();
     tx.commit().unwrap();
     assert_eq!(contents(&conn), before);
-    let integrity: String = conn
-        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(integrity, "ok");
+    assert_integrity(&conn);
 }
 
 #[test]
@@ -635,18 +592,15 @@ fn media_reference_query_work() {
                 assert_eq!(conn.total_changes() - before, 4);
             });
             let conn = store.lock().unwrap();
-            let retained: i64 = conn.query_row(
-                    "SELECT count(*) FROM encrypted_media_epoch_secrets WHERE retention_managed = 1",
-                    [], |row| row.get(0),
-                ).unwrap();
+            let retained = scalar_i64(
+                &conn,
+                "SELECT count(*) FROM encrypted_media_epoch_secrets WHERE retention_managed = 1",
+            );
             assert_eq!(retained, 2);
-            let references: i64 = conn
-                .query_row(
-                    "SELECT count(*) FROM encrypted_media_epoch_secret_references",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
+            let references = scalar_i64(
+                &conn,
+                "SELECT count(*) FROM encrypted_media_epoch_secret_references",
+            );
             assert_eq!(references, 2);
         }
     }
@@ -710,10 +664,7 @@ fn retention_indexes_upgrade() {
     super::migration_0069_chat_readiness_index::apply(&tx).unwrap();
     tx.commit().unwrap();
     assert_eq!(contents(&conn), before);
-    let integrity: String = conn
-        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(integrity, "ok");
+    assert_integrity(&conn);
 }
 
 #[test]
@@ -766,15 +717,10 @@ fn chat_readiness_query_work() {
             )
             .unwrap();
         app.ensure_chat_list_rows("local", &|_, _| false).unwrap();
-        let updated: i64 = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT updated_at FROM chat_list_rows WHERE group_id_hex = 'aa'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let updated = scalar_i64(
+            &store.lock().unwrap(),
+            "SELECT updated_at FROM chat_list_rows WHERE group_id_hex = 'aa'",
+        );
         assert!(updated > 100000);
         app.ensure_chat_list_rows("local", &|_, _| panic!("unexpected rebuild"))
             .unwrap();
@@ -921,14 +867,7 @@ fn recovery_hot_path_queries_stay_bounded_and_read_only() {
         let store = SqliteAccountStorage::in_memory().unwrap();
         {
             let conn = store.lock().unwrap();
-            conn.execute_batch("CREATE TEMP TABLE fixture_numbers(x INTEGER PRIMARY KEY);")
-                .unwrap();
-            conn.execute(
-                "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < ?1)
-                 INSERT INTO fixture_numbers SELECT x FROM n",
-                [count],
-            )
-            .unwrap();
+            seed_fixture_numbers(&conn, count);
             conn.execute(
                 "INSERT INTO account_recovery_units (route_kind, route_id, relay, state, probe)
                  SELECT 1, CAST(printf('%032x', x) AS BLOB), ?1, 0, 0
@@ -995,22 +934,14 @@ fn recovery_hot_path_queries_stay_bounded_and_read_only() {
             released_steps,
             caps_steps,
         );
-        assert!(
-            probe_steps < 100,
-            "arm_due_recovery_probes used {probe_steps}"
-        );
-        assert!(
-            pending_steps < 100,
-            "pending_recovery_probes used {pending_steps}"
-        );
-        assert!(
-            parked_steps < 100,
-            "parked_recovery_routes used {parked_steps}"
-        );
-        assert!(
-            released_steps < 100,
-            "newest_released used {released_steps}"
-        );
+        for (operation, work) in [
+            ("arm_due_recovery_probes", probe_steps),
+            ("pending_recovery_probes", pending_steps),
+            ("parked_recovery_routes", parked_steps),
+            ("newest_released", released_steps),
+        ] {
+            assert!(work < 100, "{operation} used {work}");
+        }
         if let Some(prev) = previous.replace(steps) {
             assert_eq!(steps.0, prev.0, "arm_due_recovery_probes grew with rows");
             assert_eq!(steps.1, prev.1, "pending_recovery_probes grew with rows");

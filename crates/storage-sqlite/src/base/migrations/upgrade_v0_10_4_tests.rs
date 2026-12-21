@@ -7,6 +7,7 @@
 //! The test loads it into an encrypted file and opens it through the
 //! production open path.
 
+use super::test_support::{assert_integrity, rows, scalar_i64, table_columns};
 use super::{MIGRATIONS, run};
 use crate::{SqlCipherHardening, SqlCipherKey, SqliteAccountStorage, open_hardened_sqlcipher};
 use cgka_traits::storage::StorageError;
@@ -39,10 +40,7 @@ const PRESERVED_TABLES: &[&str] = &[
 ];
 
 fn write_fixture(path: &std::path::Path) {
-    let key = SqlCipherKey::raw(FIXTURE_KEY);
-    let conn = rusqlite::Connection::open(path).unwrap();
-    open_hardened_sqlcipher(&conn, &key, SqlCipherHardening::live_cache()).unwrap();
-    conn.execute_batch(FIXTURE).unwrap();
+    raw(path).execute_batch(FIXTURE).unwrap();
 }
 
 fn raw(path: &std::path::Path) -> rusqlite::Connection {
@@ -50,16 +48,6 @@ fn raw(path: &std::path::Path) -> rusqlite::Connection {
     let conn = rusqlite::Connection::open(path).unwrap();
     open_hardened_sqlcipher(&conn, &key, SqlCipherHardening::live_cache()).unwrap();
     conn
-}
-
-fn rows(conn: &rusqlite::Connection, sql: &str) -> Vec<Vec<Value>> {
-    let mut statement = conn.prepare(sql).unwrap();
-    let width = statement.column_count();
-    statement
-        .query_map([], |row| (0..width).map(|index| row.get(index)).collect())
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap()
 }
 
 /// Every row of `table` in a canonical order (some tables have no rowid).
@@ -72,21 +60,8 @@ fn table_rows(conn: &rusqlite::Connection, table: &str, columns: &[String]) -> V
     all
 }
 
-fn table_columns(conn: &rusqlite::Connection, table: &str) -> Vec<String> {
-    rows(conn, &format!("PRAGMA table_info({table})"))
-        .into_iter()
-        .map(|column| match &column[1] {
-            Value::Text(name) => name.clone(),
-            other => panic!("unexpected column name {other:?}"),
-        })
-        .collect()
-}
-
 fn count(conn: &rusqlite::Connection, table: &str) -> i64 {
-    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-        row.get(0)
-    })
-    .unwrap()
+    scalar_i64(conn, &format!("SELECT COUNT(*) FROM {table}"))
 }
 
 fn schema(conn: &rusqlite::Connection) -> Vec<Vec<Value>> {
@@ -197,7 +172,8 @@ fn v0_10_4_account_upgrades_without_losing_state_or_raising_notices() {
 
         // Same schema as a database created by this build.
         let fresh = SqliteAccountStorage::in_memory().unwrap();
-        assert_eq!(schema(&conn), schema(&fresh.lock().unwrap()));
+        let upgraded_schema = schema(&conn);
+        assert_eq!(upgraded_schema, schema(&fresh.lock().unwrap()));
         assert!(fresh.was_created_empty().unwrap());
         // The member-capability cache v0.10.4 kept is dropped (0121), the dead
         // Gen-1/Gen-2 epoch-gap tables are dropped (0232), the remaining dead
@@ -217,17 +193,14 @@ fn v0_10_4_account_upgrades_without_losing_state_or_raising_notices() {
             "account_recovery_conversion",
         ] {
             assert!(
-                !schema(&conn)
+                !upgraded_schema
                     .iter()
-                    .any(|row| row[1] == Value::Text(dropped.into())),
+                    .any(|row| matches!(&row[1], Value::Text(name) if name == dropped)),
                 "{dropped} must be dropped on upgrade"
             );
         }
 
-        let integrity: String = conn
-            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(integrity, "ok");
+        assert_integrity(&conn);
         assert!(rows(&conn, "PRAGMA foreign_key_check").is_empty());
 
         // Nothing v0.10.4 held becomes recovery debt or a notice.
@@ -249,14 +222,11 @@ fn v0_10_4_account_upgrades_without_losing_state_or_raising_notices() {
                 "{table} changed"
             );
         }
-        let current: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM chat_list_rows WHERE presentation_json IS NOT NULL
+        let current = scalar_i64(
+            &conn,
+            "SELECT count(*) FROM chat_list_rows WHERE presentation_json IS NOT NULL
                  AND presentation_applied_source_revision = presentation_source_revision",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(
             current, 0,
             "every stored presentation is redone for its search text"

@@ -30,6 +30,27 @@ use crate::{
     AppRuntimeApplicationProjectionV1, AppRuntimeProtocolProjectionV1, SubjectFailureCategory,
 };
 
+pub(crate) async fn setup_runtime_identity(
+    runtime: &MarmotAppRuntime,
+    endpoints: Vec<TransportEndpoint>,
+    import_nsec: Option<String>,
+) -> Result<String, AppError> {
+    let mut request = AccountSetupRequest {
+        default_relays: endpoints.clone(),
+        bootstrap_relays: endpoints,
+        publish_missing_relay_lists: true,
+        publish_initial_key_package: true,
+        ..AccountSetupRequest::default()
+    };
+    let setup = if let Some(nsec) = import_nsec {
+        request.import_nsec = Some(nsec.into());
+        runtime.create_or_import_account(request).await?
+    } else {
+        runtime.create_identity(request).await?
+    };
+    Ok(setup.account.account_id_hex)
+}
+
 pub const NODE_PROTOCOL_VERSION: &str = "marmot-convergence-node-v1";
 pub const NODE_OBSERVATION_SCHEMA_VERSION: &str = "1";
 pub const NODE_FAILURE_CAPSULE_SCHEMA_VERSION: &str = "1";
@@ -746,34 +767,9 @@ impl NodeServer {
                 .cloned()
                 .map(TransportEndpoint::from)
                 .collect::<Vec<_>>();
-            if let Some(nsec) = import_nsec {
-                runtime
-                    .create_or_import_account(AccountSetupRequest {
-                        import_nsec: Some(nsec.into()),
-                        default_relays: endpoints.clone(),
-                        bootstrap_relays: endpoints,
-                        publish_missing_relay_lists: true,
-                        publish_initial_key_package: true,
-                        ..AccountSetupRequest::default()
-                    })
-                    .await
-                    .map_err(app_node_error)?
-                    .account
-                    .account_id_hex
-            } else {
-                runtime
-                    .create_identity(AccountSetupRequest {
-                        default_relays: endpoints.clone(),
-                        bootstrap_relays: endpoints,
-                        publish_missing_relay_lists: true,
-                        publish_initial_key_package: true,
-                        ..AccountSetupRequest::default()
-                    })
-                    .await
-                    .map_err(app_node_error)?
-                    .account
-                    .account_id_hex
-            }
+            setup_runtime_identity(&runtime, endpoints, import_nsec)
+                .await
+                .map_err(app_node_error)?
         };
         let events = runtime.subscribe();
         self.state = Some(NodeRuntimeState {
