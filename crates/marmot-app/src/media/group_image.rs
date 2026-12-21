@@ -433,6 +433,13 @@ mod tests {
 
         let prepared = prepare_group_image_upload(PNG, "image/png").unwrap();
         let debug = format!("{prepared:?}");
+        assert_eq!(
+            debug,
+            format!(
+                "PreparedGroupImageUpload {{ encrypted_blob_len: {}, has_upload_secret: true }}",
+                prepared.encrypted_blob.len()
+            )
+        );
         assert!(!debug.contains(&prepared.input.image_hash_hex));
         assert!(!debug.contains(&prepared.input.image_key_hex));
         assert!(!debug.contains(&prepared.input.image_nonce_hex));
@@ -497,14 +504,17 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let accepted = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
         let server_accepted = accepted.clone();
-        let server_release = release.clone();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let _ = read_upload(&mut stream).await;
             server_accepted.notify_one();
-            server_release.notified().await;
+            use tokio::io::AsyncReadExt;
+            assert_eq!(
+                stream.read(&mut [0]).await.unwrap(),
+                0,
+                "client closed the stalled PUT"
+            );
         });
         let prepared = prepare_group_image_upload(SQUARE, "image/png").unwrap();
         let hash = prepared.input.image_hash_hex.clone();
@@ -523,8 +533,10 @@ mod tests {
         accepted.notified().await;
         upload.abort();
         assert!(upload.await.unwrap_err().is_cancelled());
-        release.notify_one();
-        server.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("request outlived cancellation")
+            .unwrap();
     }
 
     #[test]

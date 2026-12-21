@@ -85,7 +85,9 @@ fn decrypt_file(
         .map_err(staging_error)?
         .len();
     assert_eq!(output.len, encrypted.len - MEDIA_AEAD_TAG_BYTES);
-    output.digest = plaintext_hash;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut output.reader()?, &mut hash).map_err(staging_error)?;
+    output.digest = hash.finalize().into();
     Ok(output)
 }
 
@@ -212,14 +214,51 @@ fn rejected_tag_never_returns_plaintext_and_cleans_private_partial() {
     // Rehash the corrupted bytes so the AEAD check, rather than the transport
     // hash check, is the boundary exercised here.
     encrypted.digest = Sha256::digest(bytes(&encrypted)).into();
-    let before = std::fs::read_dir(directory.path()).unwrap().count();
-    let plaintext_directory = directory.path().join("never-created-plaintext");
-    assert_download_rejected(&encrypted, &plaintext_directory, source.digest, &control);
+    let error = decrypt_file_to_writer(
+        &mut encrypted.reader().unwrap(),
+        encrypted.len,
+        encrypted.digest,
+        &FIXTURE_KEY,
+        &FIXTURE_NONCE,
+        b"metadata",
+        source.digest,
+        &control,
+        &mut std::io::sink(),
+    )
+    .unwrap_err();
     assert!(
-        !plaintext_directory.exists(),
-        "rejected plaintext never reaches disk"
+        matches!(error, AppError::InvalidEncryptedMedia(detail) if detail == "media authentication failed")
     );
-    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), before);
+
+    use media_store::{Category, MediaError, MediaStore, memory::MemoryCatalog};
+    let root = directory.path().join("media");
+    let catalog = MemoryCatalog::default();
+    let store = MediaStore::new(&root, catalog.clone());
+    let target = catalog.target(1);
+    let mut reader = DecryptingReader::new(
+        Box::new(encrypted.reader().unwrap()),
+        encrypted.len,
+        &FIXTURE_KEY,
+        &FIXTURE_NONCE,
+        b"metadata",
+    )
+    .unwrap();
+    let result = store.publish(
+        &target,
+        Category::Retained,
+        &mut reader,
+        source.len,
+        source.digest,
+        1,
+        &|| false,
+    );
+    assert_eq!(
+        result.unwrap_err(),
+        MediaError::Io(std::io::ErrorKind::InvalidData)
+    );
+    assert!(root.is_dir());
+    assert_eq!(crate::tests::files_under(&root), 0);
+    assert!(catalog.release(1).is_empty());
 }
 
 #[test]
@@ -305,6 +344,14 @@ fn generated_758_mb_streaming_crypto_roundtrip() {
     let directory = tempfile::tempdir().unwrap();
     let mut source = PrivateMediaFile::create(directory.path()).unwrap();
     source.file.as_file().set_len(758_000_000).unwrap();
+    source
+        .file
+        .seek(SeekFrom::Start(FILE_TRANSFER_BUFFER_BYTES as u64 - 1))
+        .unwrap();
+    source.file.write_all(b"across chunks").unwrap();
+    source.file.seek(SeekFrom::End(-1)).unwrap();
+    source.file.write_all(&[0x5a]).unwrap();
+    source.file.flush().unwrap();
     source.len = 758_000_000;
     let mut hash = Sha256::new();
     std::io::copy(&mut source.reader().unwrap(), &mut hash).unwrap();
