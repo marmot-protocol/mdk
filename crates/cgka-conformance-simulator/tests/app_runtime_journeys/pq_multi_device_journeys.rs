@@ -35,7 +35,7 @@ use marmot_app::{
     AppGroupMlsState, MarmotDeployment, PeerPqKeyAlertSource, PushPlatform, ReInitAutoUpgradeTiers,
 };
 
-use super::{SETTLEMENT, TestResult, labels};
+use super::{SETTLEMENT, TestResult, labels, states};
 
 const STEP_BUDGET: Duration = Duration::from_secs(120);
 const POLL_PACING: Duration = Duration::from_millis(100);
@@ -55,6 +55,70 @@ fn assert_pq_suite_configured() -> u16 {
     expected
 }
 
+async fn maintenance_round(subject: &mut AppRuntimeHarness, devices: &[String]) -> TestResult {
+    subject.catch_up(devices).await?;
+    subject.run_due_maintenance(devices).await?;
+    subject.catch_up(devices).await?;
+    Ok(())
+}
+
+async fn pq_key(subject: &AppRuntimeHarness, client: &str) -> TestResult<Option<String>> {
+    Ok(subject
+        .probe(client)?
+        .device_security_status()
+        .await?
+        .account_pq_key_hash_hex)
+}
+
+fn synced(
+    status: &marmot_app::DeviceSecurityStatus,
+    expected_key_hash: &str,
+    device_count: usize,
+) -> bool {
+    let own_matches = status.account_pq_key_hash_hex.as_deref() == Some(expected_key_hash);
+    let slots_match = !status.key_package_slots.is_empty()
+        && status.key_package_slots.iter().all(|slot| {
+            slot.published && slot.account_pq_key_hash_hex.as_deref() == Some(expected_key_hash)
+        });
+    let roster_matches = status
+        .device_group
+        .as_ref()
+        .is_some_and(|group| group.devices.len() == device_count);
+    own_matches && slots_match && roster_matches
+}
+
+async fn assert_classical(
+    subject: &AppRuntimeHarness,
+    clients: &[String],
+    group: &GroupId,
+    original: &str,
+    reason: &str,
+) -> TestResult {
+    for client in clients {
+        let state = subject.probe(client)?.group_mls_state(group).await?;
+        assert_eq!(state.group_id_hex, original);
+        assert_eq!(
+            state.ciphersuite,
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            "{reason}"
+        );
+    }
+    Ok(())
+}
+
+async fn chat_and_notes(
+    subject: &AppRuntimeHarness,
+    client: &str,
+    chat: &GroupId,
+    notes: &GroupId,
+) -> TestResult<(AppGroupMlsState, AppGroupMlsState)> {
+    let probe = subject.probe(client)?;
+    Ok((
+        probe.group_mls_state(chat).await?,
+        probe.group_mls_state(notes).await?,
+    ))
+}
+
 async fn primary_slot_hex(subject: &AppRuntimeHarness, client: &str) -> TestResult<String> {
     let status = subject.probe(client)?.device_security_status().await?;
     status
@@ -71,23 +135,11 @@ async fn wait_for_unified_pq_key(
 ) -> TestResult {
     let deadline = tokio::time::Instant::now() + STEP_BUDGET;
     loop {
-        subject.catch_up(devices).await?;
-        subject.run_due_maintenance(devices).await?;
-        subject.catch_up(devices).await?;
+        maintenance_round(subject, devices).await?;
         let mut all_matched = true;
         for device in devices {
             let status = subject.probe(device)?.device_security_status().await?;
-            let own_matches = status.account_pq_key_hash_hex.as_deref() == Some(expected_key_hash);
-            let slots_match = !status.key_package_slots.is_empty()
-                && status.key_package_slots.iter().all(|slot| {
-                    slot.published
-                        && slot.account_pq_key_hash_hex.as_deref() == Some(expected_key_hash)
-                });
-            let roster_matches = status
-                .device_group
-                .as_ref()
-                .is_some_and(|group| group.devices.len() == devices.len());
-            if !(own_matches && slots_match && roster_matches) {
+            if !synced(&status, expected_key_hash, devices.len()) {
                 all_matched = false;
                 break;
             }
@@ -111,30 +163,21 @@ async fn wait_for_group_leaf_count(
 ) -> TestResult<Vec<AppGroupMlsState>> {
     let deadline = tokio::time::Instant::now() + STEP_BUDGET;
     loop {
-        subject.catch_up(participants).await?;
-        subject.run_due_maintenance(participants).await?;
-        subject.catch_up(participants).await?;
+        maintenance_round(subject, participants).await?;
         let mut states = Vec::with_capacity(participants.len());
-        let mut ready = true;
         for participant in participants {
-            match subject.probe(participant)?.group_mls_state(group).await {
-                Ok(state) => {
-                    if state.member_count != expected_members || state.leaf_count != expected_leaves
-                    {
-                        ready = false;
-                    }
-                    states.push(state);
-                }
-                Err(_) => {
-                    ready = false;
-                }
+            if let Ok(state) = subject.probe(participant)?.group_mls_state(group).await {
+                states.push(state);
             }
         }
-        if ready
-            && states.len() == participants.len()
-            && states
-                .first()
-                .is_some_and(|first| states.iter().all(|s| s.epoch == first.epoch))
+        if states.len() == participants.len()
+            && states.first().is_some_and(|first| {
+                states.iter().all(|s| {
+                    s.epoch == first.epoch
+                        && s.member_count == expected_members
+                        && s.leaf_count == expected_leaves
+                })
+            })
         {
             return Ok(states);
         }
@@ -160,13 +203,11 @@ async fn wait_for_plaintexts(
         let mut all_present = true;
         for participant in participants {
             let (_, texts) = subject.probe(participant)?.chat_view(group, None).await?;
-            for needle in expected {
-                if !texts.iter().any(|text| text == needle) {
-                    all_present = false;
-                    break;
-                }
-            }
-            if !all_present {
+            if !expected
+                .iter()
+                .all(|needle| texts.iter().any(|text| text == needle))
+            {
+                all_present = false;
                 break;
             }
         }
@@ -270,17 +311,11 @@ async fn journey_01_pq_device_pairing_and_seed_sync() -> TestResult {
             subject.account_identity("bob")?
         );
 
-        let phone_key_before = subject
-            .probe("alice:phone")?
-            .device_security_status()
+        let phone_key_before = pq_key(&subject, "alice:phone")
             .await?
-            .account_pq_key_hash_hex
             .ok_or("alice:phone missing initial PQ key hash")?;
-        let laptop_key_before = subject
-            .probe("alice:laptop")?
-            .device_security_status()
+        let laptop_key_before = pq_key(&subject, "alice:laptop")
             .await?
-            .account_pq_key_hash_hex
             .ok_or("alice:laptop missing initial PQ key hash")?;
         assert_ne!(
             phone_key_before, laptop_key_before,
@@ -348,11 +383,8 @@ async fn journey_01_pq_device_pairing_and_seed_sync() -> TestResult {
             .spawn_sibling_device("alice:tablet", "alice:phone", false)
             .await?;
         let tablet_slot = primary_slot_hex(&subject, "alice:tablet").await?;
-        let tablet_key_initial = subject
-            .probe("alice:tablet")?
-            .device_security_status()
+        let tablet_key_initial = pq_key(&subject, "alice:tablet")
             .await?
-            .account_pq_key_hash_hex
             .ok_or("alice:tablet missing initial PQ key hash")?;
         assert_ne!(tablet_key_initial, phone_key_before);
 
@@ -510,26 +542,12 @@ async fn journey_01_pq_device_pairing_and_seed_sync() -> TestResult {
         let tablet_only = labels(&["alice:tablet"]);
         let deadline = tokio::time::Instant::now() + STEP_BUDGET;
         loop {
-            subject.catch_up(&tablet_only).await?;
-            subject.run_due_maintenance(&tablet_only).await?;
-            subject.catch_up(&tablet_only).await?;
+            maintenance_round(&mut subject, &tablet_only).await?;
             let status = subject
                 .probe("alice:tablet")?
                 .device_security_status()
                 .await?;
-            let own_matches =
-                status.account_pq_key_hash_hex.as_deref() == Some(phone_key_before.as_str());
-            let slots_match = !status.key_package_slots.is_empty()
-                && status.key_package_slots.iter().all(|slot| {
-                    slot.published
-                        && slot.account_pq_key_hash_hex.as_deref()
-                            == Some(phone_key_before.as_str())
-                });
-            let roster_matches = status
-                .device_group
-                .as_ref()
-                .is_some_and(|group| group.devices.len() == 3);
-            if own_matches && slots_match && roster_matches {
+            if synced(&status, &phone_key_before, 3) {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
@@ -677,38 +695,28 @@ async fn journey_02_staggered_reinit_upgrade_across_devices() -> TestResult {
         }
         let chat_orig_hex = hex::encode(chat.as_slice());
         let notes_orig_hex = hex::encode(notes.as_slice());
-        for participant in &everyone {
-            let state = subject.probe(participant)?.group_mls_state(&chat).await?;
-            assert_eq!(state.group_id_hex, chat_orig_hex);
-            assert_eq!(
-                state.ciphersuite,
-                cgka_traits::DEFAULT_CIPHERSUITE_ID,
-                "chat must hold on 0x0001 while alice:phone lacks 0x0020"
-            );
-        }
-        for device in &alice_devices {
-            let state = subject.probe(device)?.group_mls_state(&notes).await?;
-            assert_eq!(state.group_id_hex, notes_orig_hex);
-            assert_eq!(
-                state.ciphersuite,
-                cgka_traits::DEFAULT_CIPHERSUITE_ID,
-                "notes must hold on 0x0001 while alice:phone lacks 0x0020"
-            );
-        }
+        assert_classical(
+            &subject,
+            &everyone,
+            &chat,
+            &chat_orig_hex,
+            "chat must hold on 0x0001 while alice:phone lacks 0x0020",
+        )
+        .await?;
+        assert_classical(
+            &subject,
+            &alice_devices,
+            &notes,
+            &notes_orig_hex,
+            "notes must hold on 0x0001 while alice:phone lacks 0x0020",
+        )
+        .await?;
 
         // Snapshot the pre-upgrade epochs BEFORE reopening alice:phone as PQ or
         // scheduling manual self-updates so background maintenance cannot race
         // ahead of the baseline reading.
-        let chat_epoch_pre = subject
-            .probe("alice:phone")?
-            .group_mls_state(&chat)
-            .await?
-            .epoch;
-        let notes_epoch_pre = subject
-            .probe("alice:phone")?
-            .group_mls_state(&notes)
-            .await?
-            .epoch;
+        let (chat_pre, notes_pre) = chat_and_notes(&subject, "alice:phone", &chat, &notes).await?;
+        let (chat_epoch_pre, notes_epoch_pre) = (chat_pre.epoch, notes_pre.epoch);
 
         // Upgrade alice:phone to PQ (tiers off initially so we can refresh its
         // leaves cleanly, then exercise an offline/restart window during Phase 1 -> Phase 2).
@@ -730,16 +738,9 @@ async fn journey_02_staggered_reinit_upgrade_across_devices() -> TestResult {
         loop {
             subject.run_due_maintenance(&everyone).await?;
             subject.catch_up(&everyone).await?;
-            let chat_ep = subject
-                .probe("alice:laptop")?
-                .group_mls_state(&chat)
-                .await?
-                .epoch;
-            let notes_ep = subject
-                .probe("alice:laptop")?
-                .group_mls_state(&notes)
-                .await?
-                .epoch;
+            let (chat_state, notes_state) =
+                chat_and_notes(&subject, "alice:laptop", &chat, &notes).await?;
+            let (chat_ep, notes_ep) = (chat_state.epoch, notes_state.epoch);
             let phone_chat_open = subject
                 .probe("alice:phone")?
                 .open_maintenance(&chat)
@@ -834,8 +835,7 @@ async fn journey_02_staggered_reinit_upgrade_across_devices() -> TestResult {
         // Neither chat may have switched to its 0x0020 successor yet before
         // alice:phone goes offline.
         for label in ["alice:laptop", "alice:phone"] {
-            let chat_pre = subject.probe(label)?.group_mls_state(&chat).await?;
-            let notes_pre = subject.probe(label)?.group_mls_state(&notes).await?;
+            let (chat_pre, notes_pre) = chat_and_notes(&subject, label, &chat, &notes).await?;
             assert_eq!(chat_pre.group_id_hex, chat_orig_hex);
             assert_eq!(chat_pre.ciphersuite, cgka_traits::DEFAULT_CIPHERSUITE_ID);
             assert_eq!(notes_pre.group_id_hex, notes_orig_hex);
@@ -866,20 +866,10 @@ async fn journey_02_staggered_reinit_upgrade_across_devices() -> TestResult {
         let laptop_and_bob = labels(&["alice:laptop", "bob"]);
         let deadline = tokio::time::Instant::now() + STEP_BUDGET;
         let (chat_offline_successor, notes_offline_successor) = loop {
-            subject.catch_up(&laptop_and_bob).await?;
-            subject.run_due_maintenance(&laptop_and_bob).await?;
-            subject.catch_up(&laptop_and_bob).await?;
+            maintenance_round(&mut subject, &laptop_and_bob).await?;
 
-            let chat_states = vec![
-                subject.probe("alice:laptop")?.group_mls_state(&chat).await?,
-                subject.probe("bob")?.group_mls_state(&chat).await?,
-            ];
-            let notes_states = vec![
-                subject
-                    .probe("alice:laptop")?
-                    .group_mls_state(&notes)
-                    .await?,
-            ];
+            let chat_states = states(&subject, &chat, &laptop_and_bob).await?;
+            let notes_states = states(&subject, &notes, &laptop_and_bob[..1]).await?;
             if is_pq_successor(&chat_states, &chat_orig_hex, 2, 3)
                 && is_pq_successor(&notes_states, &notes_orig_hex, 1, 2)
             {
@@ -904,18 +894,10 @@ async fn journey_02_staggered_reinit_upgrade_across_devices() -> TestResult {
             .await?;
         let deadline = tokio::time::Instant::now() + STEP_BUDGET;
         loop {
-            subject.catch_up(&everyone).await?;
-            subject.run_due_maintenance(&everyone).await?;
-            subject.catch_up(&everyone).await?;
+            maintenance_round(&mut subject, &everyone).await?;
 
-            let mut chat_states = Vec::new();
-            for p in &everyone {
-                chat_states.push(subject.probe(p)?.group_mls_state(&chat).await?);
-            }
-            let mut notes_states = Vec::new();
-            for p in &alice_devices {
-                notes_states.push(subject.probe(p)?.group_mls_state(&notes).await?);
-            }
+            let chat_states = states(&subject, &chat, &everyone).await?;
+            let notes_states = states(&subject, &notes, &alice_devices).await?;
             if is_pq_successor(&chat_states, &chat_orig_hex, 2, 3)
                 && is_pq_successor(&notes_states, &notes_orig_hex, 1, 2)
                 && chat_states[0].group_id_hex == chat_offline_successor
@@ -933,16 +915,10 @@ async fn journey_02_staggered_reinit_upgrade_across_devices() -> TestResult {
 
         // Verify sibling auto-accept: neither alice:phone nor alice:laptop (nor bob)
         // is stuck pending_confirmation on the upgraded successors.
-        let chat_successor_hex = subject
-            .probe("alice:laptop")?
-            .group_mls_state(&chat)
-            .await?
-            .group_id_hex;
-        let notes_successor_hex = subject
-            .probe("alice:laptop")?
-            .group_mls_state(&notes)
-            .await?
-            .group_id_hex;
+        let (chat_post, notes_post) =
+            chat_and_notes(&subject, "alice:laptop", &chat, &notes).await?;
+        let chat_successor_hex = chat_post.group_id_hex;
+        let notes_successor_hex = notes_post.group_id_hex;
         for participant in &everyone {
             let rows = subject.probe(participant)?.chat_list().await?;
             let chat_row = rows
@@ -1042,12 +1018,7 @@ async fn journey_03_same_account_device_removal_races() -> TestResult {
             4,
             "all 4 participants must run as separate OS processes"
         );
-        let phone_key = subject
-            .probe("alice:phone")?
-            .device_security_status()
-            .await?
-            .account_pq_key_hash_hex
-            .ok_or("missing phone PQ key")?;
+        let phone_key = pq_key(&subject, "alice:phone").await?.ok_or("missing phone PQ key")?;
         let all_alice = labels(&["alice:phone", "alice:laptop", "alice:tablet"]);
         wait_for_unified_pq_key(&mut subject, &all_alice, &phone_key).await?;
 
@@ -1105,9 +1076,7 @@ async fn journey_03_same_account_device_removal_races() -> TestResult {
         let survivors_after_first = labels(&["alice:phone", "alice:laptop", "bob"]);
         let deadline = tokio::time::Instant::now() + STEP_BUDGET;
         loop {
-            subject.catch_up(&survivors_after_first).await?;
-            subject.run_due_maintenance(&survivors_after_first).await?;
-            subject.catch_up(&survivors_after_first).await?;
+            maintenance_round(&mut subject, &survivors_after_first).await?;
             let states = [
                 subject.probe("alice:phone")?.group_mls_state(&chat).await?,
                 subject.probe("alice:laptop")?.group_mls_state(&chat).await?,
@@ -1175,22 +1144,11 @@ async fn journey_03_same_account_device_removal_races() -> TestResult {
                 let _ = subject.catch_up(&single).await;
             }
             let bob_state = subject.probe("bob")?.group_mls_state(&chat).await?;
-            let phone_alone = subject
-                .probe("alice:phone")
-                .ok()
-                .map(|p| async move { p.linked_devices().await });
-            let phone_devs = match phone_alone {
-                Some(f) => f.await.ok(),
-                None => None,
+            let linked = async |device: &str| {
+                subject.probe(device).ok()?.linked_devices().await.ok()
             };
-            let laptop_alone = subject
-                .probe("alice:laptop")
-                .ok()
-                .map(|p| async move { p.linked_devices().await });
-            let laptop_devs = match laptop_alone {
-                Some(f) => f.await.ok(),
-                None => None,
-            };
+            let phone_devs = linked("alice:phone").await;
+            let laptop_devs = linked("alice:laptop").await;
             let phone_won = phone_devs
                 .as_ref()
                 .is_some_and(|d| d.len() == 1 && d[0].slot_id_hex == phone_slot);
@@ -1296,17 +1254,11 @@ async fn journey_04_peer_pq_key_pinning_confirm_and_reorg_clear() -> TestResult 
         let carol_account = subject.account_identity("carol")?.to_owned();
         let dave_account = subject.account_identity("dave")?.to_owned();
 
-        let phone_key = subject
-            .probe("alice:phone")?
-            .device_security_status()
+        let phone_key = pq_key(&subject, "alice:phone")
             .await?
-            .account_pq_key_hash_hex
             .ok_or("alice:phone missing PQ key hash")?;
-        let laptop_key = subject
-            .probe("alice:laptop")?
-            .device_security_status()
+        let laptop_key = pq_key(&subject, "alice:laptop")
             .await?
-            .account_pq_key_hash_hex
             .ok_or("alice:laptop missing PQ key hash")?;
         assert_ne!(phone_key, laptop_key);
 
@@ -1364,16 +1316,12 @@ async fn journey_04_peer_pq_key_pinning_confirm_and_reorg_clear() -> TestResult 
             .await?;
         let reorg_group_hex = hex::encode(reorg_group.as_slice());
         subject.register_scenario_group("reorg", reorg_group.clone());
-        wait_for_pending_invite_and_accept(&mut subject, "bob", &reorg_group).await?;
-        wait_for_pending_invite_and_accept(&mut subject, "dave", &reorg_group).await?;
-        subject
-            .probe("carol")?
-            .promote_admin(&reorg_group, &bob_account)
-            .await?;
-        subject
-            .probe("carol")?
-            .promote_admin(&reorg_group, &dave_account)
-            .await?;
+        for invitee in ["bob", "dave"] {
+            wait_for_pending_invite_and_accept(&mut subject, invitee, &reorg_group).await?;
+        }
+        for account in [&bob_account, &dave_account] {
+            subject.probe("carol")?.promote_admin(&reorg_group, account).await?;
+        }
         let reorg_admins = labels(&["carol", "bob", "dave"]);
         wait_for_group_leaf_count(&mut subject, &reorg_group, &reorg_admins, 3, 3).await?;
 
@@ -1581,18 +1529,14 @@ async fn journey_05_push_v2_kem_hold_and_reinit_unblock() -> TestResult {
             subject.run_due_maintenance(&pair).await?;
             subject.catch_up(&pair).await?;
         }
-        for participant in &pair {
-            let state = subject
-                .probe(participant)?
-                .group_mls_state(&held_group)
-                .await?;
-            assert_eq!(state.group_id_hex, held_orig_hex);
-            assert_eq!(
-                state.ciphersuite,
-                cgka_traits::DEFAULT_CIPHERSUITE_ID,
-                "ReInit must hold on 0x0001 while push server KEM key is unpinned"
-            );
-        }
+        assert_classical(
+            &subject,
+            &pair,
+            &held_group,
+            &held_orig_hex,
+            "ReInit must hold on 0x0001 while push server KEM key is unpinned",
+        )
+        .await?;
 
         // Pin a valid ML-KEM-768 server public key offline (zero live network
         // traffic; uses only the static public-key bytes for validation).

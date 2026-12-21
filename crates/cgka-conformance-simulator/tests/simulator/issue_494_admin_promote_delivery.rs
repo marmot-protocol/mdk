@@ -7,12 +7,11 @@
 //! far-future clock. These tests model the production ingest + scheduled
 //! convergence path using the real Nostr peeler.
 
-use cgka_conformance_simulator::{ClientBuilder, HarnessClient, TransportBus};
+use super::self_remove_clients;
+use cgka_conformance_simulator::{HarnessClient, TransportBus};
 use cgka_engine::canonicalization::CanonicalizationPolicy;
 use cgka_traits::types::MemberId;
 use std::time::Duration;
-
-use super::canonical_scenarios::{pad32, selfremove_registry};
 
 const PRODUCTION_QUIESCENCE_MS: u64 = 1_000;
 
@@ -26,12 +25,7 @@ fn production_convergence_policy() -> CanonicalizationPolicy {
 async fn two_member_group(
     bus: &TransportBus,
 ) -> (HarnessClient, HarnessClient, MemberId, MemberId) {
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(bus);
+    let [mut alice, mut bob] = self_remove_clients(bus, ["alice", "bob"]);
 
     let bob_kp = bob.fresh_key_package().await;
     let (_gid, pending) = alice

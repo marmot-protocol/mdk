@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use super::{join_trio, openmls_projection_messages, self_remove_client, self_remove_clients};
 use cgka_conformance_simulator::canonicalization::{
     CanonicalizationError, CanonicalizationInput, CanonicalizationPolicy, CanonicalizationResult,
     CanonicalizationState, ConvergenceStatus, DeferredMessage, DeferredMessageReason,
@@ -13,9 +14,7 @@ use cgka_conformance_simulator::openmls_projection::{
     canonicalize_stored_openmls_messages, materialize_openmls_candidate_paths,
     persist_openmls_canonicalization_dispositions, project_mls_message, replay_openmls_messages,
 };
-use cgka_conformance_simulator::{
-    ClientBuilder, HarnessClient, POST_QUANTUM_CIPHERSUITE, TransportBus,
-};
+use cgka_conformance_simulator::{HarnessClient, POST_QUANTUM_CIPHERSUITE, TransportBus};
 use cgka_engine::provider::{EngineOpenMlsProvider, is_post_quantum_ciphersuite, new_crypto};
 use cgka_engine::{DEFAULT_CIPHERSUITE, openmls_projection::OpenMlsProjectionError};
 use cgka_traits::app_components::{GROUP_PROFILE_COMPONENT_ID, encode_component_vectors};
@@ -41,10 +40,6 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider;
 use sha2::{Digest, Sha256};
 use tls_codec::Serialize;
-
-use super::canonical_scenarios::{
-    openmls_projection_messages, pad32, self_remove_client, selfremove_registry,
-};
 
 fn base_test_policy() -> CanonicalizationPolicy {
     CanonicalizationPolicy {
@@ -157,10 +152,6 @@ fn stored_pending_proposal_count(client: &HarnessClient, group_id: &GroupId) -> 
         .count()
 }
 
-fn client(seed: &[u8]) -> ClientBuilder {
-    ClientBuilder::new(pad32(seed)).registry(selfremove_registry())
-}
-
 fn state(current_tip_epoch: u64, retained_anchor_epoch: u64) -> CanonicalizationState {
     CanonicalizationState {
         current_tip_epoch,
@@ -200,15 +191,7 @@ async fn leave_proposal(
     bob: &mut HarnessClient,
     carol: &mut HarnessClient,
 ) -> (GroupId, TransportMessage) {
-    let bob_kp = bob.fresh_key_package().await;
-    let carol_kp = carol.fresh_key_package().await;
-    let (group_id, pending) = alice
-        .create_group(name, vec![bob_kp, carol_kp], vec![])
-        .await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
-    carol.tick().await;
+    let group_id = join_trio(bus, name, alice, bob, carol).await;
     let proposal = bob.leave_capture().await.expect("leave proposal");
     (group_id, openmls_projection_message(carol, &proposal).await)
 }
@@ -244,11 +227,8 @@ struct InviteFork {
 impl InviteFork {
     async fn new(name: &str) -> Self {
         let bus = TransportBus::ordered();
-        let mut alice = self_remove_client(b"alice", &bus);
-        let mut bob = self_remove_client(b"bob", &bus);
-        let mut carol = self_remove_client(b"carol", &bus);
-        let david = self_remove_client(b"david", &bus);
-        let eve = self_remove_client(b"eve", &bus);
+        let [mut alice, mut bob, mut carol, david, eve] =
+            self_remove_clients(&bus, ["alice", "bob", "carol", "david", "eve"]);
         let group_id = join_with_co_admin(name, &bus, &mut alice, &mut bob, &mut carol).await;
         Self {
             bus,
@@ -379,10 +359,10 @@ impl WitnessedCommits {
 #[tokio::test]
 async fn proposal_authorization_vector_rejects_direct_and_nostr_wrapped_input() {
     let bus = TransportBus::ordered();
-    let mut alice = client(b"alice")
+    let mut alice = self_remove_client("alice")
         .protocol_profile(ProtocolProfile::Current)
         .attach(&bus);
-    let mut bob = client(b"bob")
+    let mut bob = self_remove_client("bob")
         .protocol_profile(ProtocolProfile::Current)
         .attach(&bus);
 
@@ -489,9 +469,7 @@ async fn proposal_authorization_vector_rejects_direct_and_nostr_wrapped_input() 
 #[tokio::test]
 async fn openmls_probe_replays_consumed_proposal_without_mutating_live_state() {
     let bus = TransportBus::ordered();
-    let mut alice = self_remove_client(b"alice", &bus);
-    let mut bob = self_remove_client(b"bob", &bus);
-    let mut carol = self_remove_client(b"carol", &bus);
+    let [mut alice, mut bob, mut carol] = self_remove_clients(&bus, ["alice", "bob", "carol"]);
 
     let (group_id, proposal_msg) =
         leave_proposal("openmls-probe", &bus, &mut alice, &mut bob, &mut carol).await;
@@ -619,9 +597,7 @@ async fn openmls_materializes_competing_commit_paths_from_same_anchor() {
 #[tokio::test]
 async fn openmls_canonicalization_maps_consumed_proposal_refs_to_pending_proposals() {
     let bus = TransportBus::ordered();
-    let mut alice = self_remove_client(b"alice", &bus);
-    let mut bob = self_remove_client(b"bob", &bus);
-    let mut carol = self_remove_client(b"carol", &bus);
+    let [mut alice, mut bob, mut carol] = self_remove_clients(&bus, ["alice", "bob", "carol"]);
 
     let (group_id, proposal_msg) = leave_proposal(
         "openmls-canonical-proposal",
@@ -693,18 +669,18 @@ async fn openmls_canonicalization_uses_app_messages_as_branch_witnesses() {
 #[tokio::test]
 async fn multi_device_account_witness_deduplication_uses_real_openmls_leaves() {
     let bus = TransportBus::ordered();
-    let current = |seed: &[u8]| {
-        client(seed)
+    let current = |seed: &str| {
+        self_remove_client(seed)
             .protocol_profile(ProtocolProfile::Current)
             .attach(&bus)
     };
-    let mut device_a = current(b"shared-account");
-    let mut device_b = current(b"shared-account");
-    let mut other_account = current(b"other-account");
-    let mut competitor = current(b"competitor");
-    let mut observer = current(b"observer");
-    let mut app_invitee = current(b"app-invitee");
-    let mut quiet_invitee = current(b"quiet-invitee");
+    let mut device_a = current("shared-account");
+    let mut device_b = current("shared-account");
+    let mut other_account = current("other-account");
+    let mut competitor = current("competitor");
+    let mut observer = current("observer");
+    let mut app_invitee = current("app-invitee");
+    let mut quiet_invitee = current("quiet-invitee");
 
     assert_eq!(
         device_a.member_id(),
@@ -1086,12 +1062,8 @@ async fn retained_anchor_missing_anchor_reports_error_without_mutation() {
 #[tokio::test]
 async fn retained_anchor_commit_beyond_anchor_is_invalidated() {
     let bus = TransportBus::ordered();
-    let mut alice = self_remove_client(b"alice", &bus);
-    let mut bob = self_remove_client(b"bob", &bus);
-    let mut carol = self_remove_client(b"carol", &bus);
-    let mut david = self_remove_client(b"david", &bus);
-    let mut eve = self_remove_client(b"eve", &bus);
-    let mut frank = self_remove_client(b"frank", &bus);
+    let [mut alice, mut bob, mut carol, mut david, mut eve, mut frank] =
+        self_remove_clients(&bus, ["alice", "bob", "carol", "david", "eve", "frank"]);
 
     let group_id = join_with_co_admin(
         "retained-anchor-beyond",
@@ -1426,11 +1398,11 @@ fn store_created_message(
 async fn native_pq_0x0020_openmls_replay_probe_materializes_witnessed_branch_and_rolls_back_cleanly()
  {
     let bus = TransportBus::ordered();
-    let pq = |seed: &[u8]| client(seed).current_pq_defaults().attach(&bus);
-    let mut alice = pq(b"pq-probe-alice");
-    let mut bob = pq(b"pq-probe-bob");
-    let mut carol = pq(b"pq-probe-carol");
-    let mut observer = pq(b"pq-probe-observer");
+    let pq = |seed: &str| self_remove_client(seed).current_pq_defaults().attach(&bus);
+    let mut alice = pq("pq-probe-alice");
+    let mut bob = pq("pq-probe-bob");
+    let mut carol = pq("pq-probe-carol");
+    let mut observer = pq("pq-probe-observer");
 
     let bob_kp = bob
         .fresh_key_package_for_ciphersuite(POST_QUANTUM_CIPHERSUITE)

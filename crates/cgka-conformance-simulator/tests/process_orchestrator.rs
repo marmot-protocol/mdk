@@ -3,68 +3,81 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cgka_conformance_simulator::process_orchestrator::{
-    ProcessActionStatusV1, ProcessNodeLaunchV1, ProcessOrchestrator, ProcessScenarioReportV1,
+    ProcessActionStatusV1, ProcessNodeLaunchV1, ProcessOrchestrator, ProcessOrchestratorError,
+    ProcessScenarioReportV1,
 };
 use cgka_conformance_simulator::{
     AppRuntimeHarness, AppRuntimeObservationV1, GeneratedScenarioCase, GeneratedScenarioInputV1,
     GeneratedSubjectKind, HarnessStorageMode, RetainedRelaySubject, ScenarioAccountV2,
     ScenarioDeviceV2, ScenarioInputDisposition, ScenarioProcessV2, ScenarioRelayV2, ScenarioSpec,
     ScenarioStep, ScenarioTopologyV2, TraceExpectation, assert_default_protocol_projection_pq,
-    compile_scenario, node_protocol::NodeObservationV1, resolve_scenario_input_bytes,
-    run_scenario_report, run_scenario_report_with_subject,
+    compile_scenario, cross_route_app_runtime_recovery_exact_scenario,
+    cross_route_app_runtime_recovery_public_scenario, node_protocol::NodeObservationV1,
+    resolve_scenario_input_bytes, run_scenario_report, run_scenario_report_with_subject,
+    validate_cross_route_public_process_report,
 };
 use cgka_traits::group::ProtocolProfile;
 
-fn in_group(group: &str, action: ScenarioStep) -> ScenarioStep {
+const NODE: &str = env!("CARGO_BIN_EXE_cgka-conformance-node");
+
+fn in_main(action: ScenarioStep) -> ScenarioStep {
     ScenarioStep::InGroup {
-        group: group.into(),
+        group: "main".into(),
         action: Box::new(action),
     }
 }
 
 async fn launch_processes(spec: &ScenarioSpec) -> (tempfile::TempDir, ProcessOrchestrator) {
     let artifacts = tempfile::tempdir().unwrap();
-    let orchestrator = ProcessOrchestrator::launch(
-        env!("CARGO_BIN_EXE_cgka-conformance-node"),
-        spec,
-        artifacts.path(),
-    )
-    .await
-    .unwrap();
+    let orchestrator = launch(spec, &artifacts).await.unwrap();
     (artifacts, orchestrator)
 }
 
-fn assert_expected_process_refusal(report: &ProcessScenarioReportV1) {
-    let failed = report
-        .actions
-        .iter()
-        .find(|action| action.status == ProcessActionStatusV1::Failed)
-        .unwrap_or_else(|| panic!("process report has no failed action: {report:#?}"));
-    assert_eq!(
-        failed.action_type, "expect_update_admin_policy_error",
-        "failed action {} ({}) was not the expected process refusal: {report:#?}",
-        failed.action_id, failed.action_type
-    );
+fn create(creator: &str, name: &str, invitees: &[&str]) -> ScenarioStep {
+    in_main(ScenarioStep::CreateGroup {
+        creator: creator.into(),
+        name: name.into(),
+        invitees: invitees.iter().map(|&name| name.into()).collect(),
+        required_features: Vec::new(),
+        initial_admins: Some(vec![creator.into()]),
+        pending: "create".into(),
+    })
+}
+
+fn send(sender: &str, payload: &str) -> ScenarioStep {
+    in_main(ScenarioStep::SendAppMessage {
+        sender: sender.into(),
+        payload: payload.into(),
+    })
+}
+
+fn tick(clients: &[String]) -> ScenarioStep {
+    ScenarioStep::Tick {
+        clients: clients.to_vec(),
+    }
+}
+
+fn observe(clients: &[String]) -> ScenarioStep {
+    in_main(ScenarioStep::Observe {
+        clients: clients.to_vec(),
+    })
+}
+
+fn acknowledge(publication: &str) -> ScenarioStep {
+    ScenarioStep::AcknowledgeOutbound {
+        client: "alice".into(),
+        publication: Some(publication.into()),
+        selection: Default::default(),
+        outcome: cgka_conformance_simulator::SubjectOutboundOutcome::Accepted,
+    }
 }
 
 fn process_scenario(name: &str, lifecycle: bool) -> ScenarioSpec {
     let clients = vec!["alice".to_owned(), "bob".to_owned()];
     let mut steps = vec![
-        in_group(
-            "main",
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "process group".into(),
-                invitees: vec!["bob".into()],
-                required_features: Vec::new(),
-                initial_admins: Some(vec!["alice".into()]),
-                pending: "create".into(),
-            },
-        ),
+        create("alice", "process group", &["bob"]),
         ScenarioStep::DeliverAll,
-        ScenarioStep::Tick {
-            clients: clients.clone(),
-        },
+        tick(&clients),
     ];
     if lifecycle {
         steps.push(ScenarioStep::SetClientOffline {
@@ -72,21 +85,12 @@ fn process_scenario(name: &str, lifecycle: bool) -> ScenarioSpec {
         });
     }
     steps.extend([
-        in_group(
-            "main",
-            ScenarioStep::UpdateGroupData {
-                client: "alice".into(),
-                name: "settled process group".into(),
-                pending: "rename".into(),
-            },
-        ),
-        in_group(
-            "main",
-            ScenarioStep::SendAppMessage {
-                sender: "alice".into(),
-                payload: "visible after settlement".into(),
-            },
-        ),
+        in_main(ScenarioStep::UpdateGroupData {
+            client: "alice".into(),
+            name: "settled process group".into(),
+            pending: "rename".into(),
+        }),
+        send("alice", "visible after settlement"),
     ]);
     if lifecycle {
         steps.extend([
@@ -112,32 +116,25 @@ fn process_scenario(name: &str, lifecycle: bool) -> ScenarioSpec {
             clients: clients.clone(),
             sync: cgka_conformance_simulator::ScenarioRelaySyncModeV2::FullHistory,
         },
-        in_group(
-            "main",
-            ScenarioStep::ClearEvents {
-                clients: clients.clone(),
-            },
-        ),
+        in_main(ScenarioStep::ClearEvents {
+            clients: clients.clone(),
+        }),
         ScenarioStep::AwaitQuiescence {
             policy: Default::default(),
         },
-        in_group(
-            "main",
-            ScenarioStep::Observe {
-                clients: clients.clone(),
-            },
-        ),
+        observe(&clients),
     ]);
     ScenarioSpec {
         name: name.into(),
         spec_version: "2".into(),
+        topology: controlled_relay_topology(&clients, &["relay:a", "relay:b"]),
         clients,
-        topology: controlled_relay_topology(),
         steps,
     }
 }
 
-fn controlled_relay_topology() -> ScenarioTopologyV2 {
+fn controlled_relay_topology(clients: &[String], relays: &[&str]) -> ScenarioTopologyV2 {
+    let device_name = |client: &str| client.replace(':', "-");
     ScenarioTopologyV2 {
         accounts: ["alice", "bob"]
             .into_iter()
@@ -146,28 +143,34 @@ fn controlled_relay_topology() -> ScenarioTopologyV2 {
                 roles: vec!["member".into()],
             })
             .collect(),
-        devices: ["alice", "bob"]
-            .into_iter()
-            .map(|client| ScenarioDeviceV2 {
-                id: format!("device:{client}"),
-                account: format!("account:{client}"),
-                process: format!("process:{client}"),
-                client: client.into(),
+        devices: clients
+            .iter()
+            .map(|client| {
+                let name = device_name(client);
+                let account = client
+                    .split_once(':')
+                    .map_or(client.as_str(), |(account, _)| account);
+                ScenarioDeviceV2 {
+                    id: format!("device:{name}"),
+                    account: format!("account:{account}"),
+                    process: format!("process:{name}"),
+                    client: client.clone(),
+                }
             })
             .collect(),
-        processes: ["alice", "bob"]
-            .into_iter()
+        processes: clients
+            .iter()
             .map(|client| ScenarioProcessV2 {
-                id: format!("process:{client}"),
+                id: format!("process:{}", device_name(client)),
                 binary_version: "current-test-node".into(),
                 policy_version: "marmot-convergence-v1".into(),
-                relays: vec!["relay:a".into(), "relay:b".into()],
+                relays: relays.iter().map(|&relay| relay.into()).collect(),
             })
             .collect(),
         groups: Vec::new(),
-        relays: ["relay:a", "relay:b"]
-            .into_iter()
-            .map(|id| ScenarioRelayV2 {
+        relays: relays
+            .iter()
+            .map(|&id| ScenarioRelayV2 {
                 id: id.into(),
                 implementation_version: "mock-relay-v1".into(),
                 policy_version: "retain-all-v1".into(),
@@ -186,33 +189,15 @@ fn build_cross_adapter_scenario(recovery: CrossAdapterRecovery) -> ScenarioSpec 
     let include_offline_recovery = matches!(recovery, CrossAdapterRecovery::OfflineFullHistory);
     let clients = vec!["alice".into(), "bob".into(), "carol".into()];
     let mut steps = vec![
-        in_group(
-            "main",
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "initial".into(),
-                invitees: vec!["bob".into(), "carol".into()],
-                required_features: Vec::new(),
-                initial_admins: Some(vec!["alice".into()]),
-                pending: "create".into(),
-            },
-        ),
-        ScenarioStep::AcknowledgeOutbound {
-            client: "alice".into(),
-            publication: Some("create".into()),
-            selection: Default::default(),
-            outcome: cgka_conformance_simulator::SubjectOutboundOutcome::Accepted,
-        },
+        create("alice", "initial", &["bob", "carol"]),
+        acknowledge("create"),
         ScenarioStep::DeliverAll,
         ScenarioStep::Tick {
             clients: vec!["bob".into(), "carol".into()],
         },
-        in_group(
-            "main",
-            ScenarioStep::ClearEvents {
-                clients: clients.clone(),
-            },
-        ),
+        in_main(ScenarioStep::ClearEvents {
+            clients: clients.clone(),
+        }),
     ];
     if include_offline_recovery {
         steps.push(ScenarioStep::SetClientOffline {
@@ -220,28 +205,14 @@ fn build_cross_adapter_scenario(recovery: CrossAdapterRecovery) -> ScenarioSpec 
         });
     }
     steps.extend([
-        in_group(
-            "main",
-            ScenarioStep::UpdateGroupProfile {
-                client: "alice".into(),
-                name: Some("equivalent result".into()),
-                description: Some("equivalent description".into()),
-                pending: "rename".into(),
-            },
-        ),
-        ScenarioStep::AcknowledgeOutbound {
+        in_main(ScenarioStep::UpdateGroupProfile {
             client: "alice".into(),
-            publication: Some("rename".into()),
-            selection: Default::default(),
-            outcome: cgka_conformance_simulator::SubjectOutboundOutcome::Accepted,
-        },
-        in_group(
-            "main",
-            ScenarioStep::SendAppMessage {
-                sender: "alice".into(),
-                payload: "sent before restart".into(),
-            },
-        ),
+            name: Some("equivalent result".into()),
+            description: Some("equivalent description".into()),
+            pending: "rename".into(),
+        }),
+        acknowledge("rename"),
+        send("alice", "sent before restart"),
         ScenarioStep::DeliverAll,
         ScenarioStep::Tick {
             clients: vec!["alice".into(), "carol".into()],
@@ -262,26 +233,11 @@ fn build_cross_adapter_scenario(recovery: CrossAdapterRecovery) -> ScenarioSpec 
         ]);
     }
     steps.extend([
-        ScenarioStep::Tick {
-            clients: clients.clone(),
-        },
-        in_group(
-            "main",
-            ScenarioStep::SendAppMessage {
-                sender: "alice".into(),
-                payload: "sent after restart".into(),
-            },
-        ),
+        tick(&clients),
+        send("alice", "sent after restart"),
         ScenarioStep::DeliverAll,
-        ScenarioStep::Tick {
-            clients: clients.clone(),
-        },
-        in_group(
-            "main",
-            ScenarioStep::Observe {
-                clients: clients.clone(),
-            },
-        ),
+        tick(&clients),
+        observe(&clients),
     ]);
     ScenarioSpec {
         name: if include_offline_recovery {
@@ -296,20 +252,28 @@ fn build_cross_adapter_scenario(recovery: CrossAdapterRecovery) -> ScenarioSpec 
     }
 }
 
-fn cross_adapter_restart_scenario() -> ScenarioSpec {
-    build_cross_adapter_scenario(CrossAdapterRecovery::Restart)
+async fn launch(
+    spec: &ScenarioSpec,
+    artifacts: &tempfile::TempDir,
+) -> Result<ProcessOrchestrator, ProcessOrchestratorError> {
+    ProcessOrchestrator::launch(NODE, spec, artifacts.path()).await
 }
 
-fn cross_adapter_offline_scenario() -> ScenarioSpec {
-    build_cross_adapter_scenario(CrossAdapterRecovery::OfflineFullHistory)
-}
-
-fn cross_route_app_runtime_scenario(strict_engine_tail: bool) -> ScenarioSpec {
-    if strict_engine_tail {
-        cgka_conformance_simulator::cross_route_app_runtime_recovery_exact_scenario()
-    } else {
-        cgka_conformance_simulator::cross_route_app_runtime_recovery_public_scenario()
+async fn expect_launch_error(
+    result: Result<ProcessOrchestrator, ProcessOrchestratorError>,
+    message: &str,
+) -> ProcessOrchestratorError {
+    match result {
+        Ok(mut orchestrator) => {
+            orchestrator.shutdown().await;
+            panic!("{message}");
+        }
+        Err(error) => error,
     }
+}
+
+fn payload_set(payloads: &[String]) -> BTreeSet<&str> {
+    payloads.iter().map(String::as_str).collect()
 }
 
 async fn run_app_runtime_adapter(
@@ -354,10 +318,10 @@ async fn run_app_and_process_adapters(
     assert!(process_report.completed, "{process_report:#?}");
     let process_observations = process_report
         .observations
-        .iter()
+        .into_iter()
         .rev()
         .take(spec.clients.len())
-        .map(|observation| (observation.participant.clone(), observation.clone()))
+        .map(|observation| (observation.participant.clone(), observation))
         .collect::<BTreeMap<_, _>>();
 
     process.shutdown().await;
@@ -410,7 +374,7 @@ async fn orchestrator_runs_canonical_schedule_with_isolated_process_roots() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn engine_app_runtime_and_process_adapters_reach_equivalent_public_state() {
-    let spec = cross_adapter_restart_scenario();
+    let spec = build_cross_adapter_scenario(CrossAdapterRecovery::Restart);
     let engine_report = run_scenario_report(&spec, None).await.unwrap();
     let engine = engine_report
         .observed_trace
@@ -468,18 +432,8 @@ async fn engine_app_runtime_and_process_adapters_reach_equivalent_public_state()
             "{client} process description"
         );
         assert_eq!(engine.group_description, "equivalent description");
-        let app_payloads = app
-            .application
-            .visible_plaintexts
-            .iter()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>();
-        let process_payloads = process
-            .application
-            .visible_plaintexts
-            .iter()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>();
+        let app_payloads = payload_set(&app.application.visible_plaintexts);
+        let process_payloads = payload_set(&process.application.visible_plaintexts);
         assert_eq!(
             app_payloads, process_payloads,
             "{client} app/process projection"
@@ -498,11 +452,7 @@ async fn engine_app_runtime_and_process_adapters_reach_equivalent_public_state()
             // app/process projection correctly retains already-projected rows.
             assert_eq!(engine.received_payloads, ["sent after restart"]);
         } else {
-            let engine_payloads = engine
-                .received_payloads
-                .iter()
-                .map(String::as_str)
-                .collect::<BTreeSet<_>>();
+            let engine_payloads = payload_set(&engine.received_payloads);
             assert_eq!(
                 engine_payloads, app_payloads,
                 "{client} inbound application projection"
@@ -522,7 +472,7 @@ async fn engine_app_runtime_and_process_adapters_reach_equivalent_public_state()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_runtime_and_process_adapters_recover_the_same_offline_projection() {
-    let spec = cross_adapter_offline_scenario();
+    let spec = build_cross_adapter_scenario(CrossAdapterRecovery::OfflineFullHistory);
     let (app_observations, process_observations) = run_app_and_process_adapters(&spec).await;
 
     let expected_payloads = BTreeSet::from(["sent after restart", "sent before restart"]);
@@ -543,18 +493,8 @@ async fn app_runtime_and_process_adapters_recover_the_same_offline_projection() 
             app.protocol, process.protocol,
             "{client} protocol projection"
         );
-        let app_payloads = app
-            .application
-            .visible_plaintexts
-            .iter()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>();
-        let process_payloads = process
-            .application
-            .visible_plaintexts
-            .iter()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>();
+        let app_payloads = payload_set(&app.application.visible_plaintexts);
+        let process_payloads = payload_set(&process.application.visible_plaintexts);
         assert_eq!(app_payloads, expected_payloads, "{client} app message set");
         assert_eq!(
             process_payloads, expected_payloads,
@@ -595,7 +535,7 @@ struct AppRuntimeCrossRouteTrial {
 }
 
 async fn run_four_party_cross_route_app_runtime_trial() -> AppRuntimeCrossRouteTrial {
-    let strict_spec = cross_route_app_runtime_scenario(true);
+    let strict_spec = cross_route_app_runtime_recovery_exact_scenario();
     let clients = strict_spec.clients.clone();
     let mut expectations = clients
         .iter()
@@ -694,7 +634,7 @@ async fn run_four_party_cross_route_app_runtime_trial() -> AppRuntimeCrossRouteT
         }
     }
 
-    let public_spec = cross_route_app_runtime_scenario(false);
+    let public_spec = cross_route_app_runtime_recovery_public_scenario();
     let (app_report, app_observations) = run_app_runtime_adapter(&public_spec).await;
     let app_trace = app_report.observed_trace.unwrap().observations;
     assert_eq!(app_trace.len(), clients.len() * 4);
@@ -713,11 +653,12 @@ async fn run_four_party_cross_route_app_runtime_trial() -> AppRuntimeCrossRouteT
     assert_eq!(app_routed["alpha"].epoch, 3);
     assert_eq!(app_routed["yankee"].epoch, 4);
     assert_eq!(app_routed["observer"].epoch, 3);
-    let mut expected_payloads = clients
+    let probes: Vec<_> = clients
         .iter()
         .map(|client| format!("probe-from-{client}"))
-        .collect::<BTreeSet<_>>();
-    expected_payloads.insert("zeta-branch-witness".into());
+        .collect();
+    let mut expected_payloads = payload_set(&probes);
+    expected_payloads.insert("zeta-branch-witness");
     let mut protocol_equivalent = true;
     let mut protocol_equivalent_by_client = BTreeMap::new();
     let mut protocol_non_epoch_equivalent_by_client = BTreeMap::new();
@@ -753,12 +694,7 @@ async fn run_four_party_cross_route_app_runtime_trial() -> AppRuntimeCrossRouteT
             "{client} exact roster"
         );
         assert_eq!(app.protocol.admin_identities, ["alpha", "yankee", "zeta"]);
-        let app_payloads = app
-            .application
-            .visible_plaintexts
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>();
+        let app_payloads = payload_set(&app.application.visible_plaintexts);
         assert!(
             app_payloads.is_subset(&expected_payloads),
             "{client} projected an unexpected application payload"
@@ -828,10 +764,10 @@ async fn run_four_party_cross_route_app_runtime_trial() -> AppRuntimeCrossRouteT
         );
     }
 
-    let fully_equivalent = protocol_equivalent
-        && app_payloads_by_client
-            .values()
-            .all(|payloads| payloads == &expected_payloads);
+    let all_payloads_visible = app_payloads_by_client
+        .values()
+        .all(|payloads| payloads == &expected_payloads);
+    let fully_equivalent = protocol_equivalent && all_payloads_visible;
 
     let zeta_one_epoch_behind = clients.iter().all(|client| {
         if client == "zeta" {
@@ -842,9 +778,7 @@ async fn run_four_party_cross_route_app_runtime_trial() -> AppRuntimeCrossRouteT
         } else {
             protocol_equivalent_by_client[client]
         }
-    }) && app_payloads_by_client
-        .values()
-        .all(|payloads| payloads == &expected_payloads);
+    }) && all_payloads_visible;
 
     let missing_at_zeta_after_agreement = |missing: &[&str]| {
         let mut expected_at_zeta = expected_payloads.clone();
@@ -862,52 +796,42 @@ async fn run_four_party_cross_route_app_runtime_trial() -> AppRuntimeCrossRouteT
             })
     };
 
-    let payload_set = |payloads: &[&str]| {
-        payloads
-            .iter()
-            .map(|payload| (*payload).to_owned())
-            .collect::<BTreeSet<_>>()
-    };
     let alpha_branch = |client: &str| {
         let app = &app_observations[client];
         app.protocol.epoch == app_baseline[client].epoch + 1
             && app.protocol.group_name == "alpha-root"
             && app.protocol.group_description.is_empty()
     };
-    let legacy_split = alpha_branch("alpha")
+    let split = alpha_branch("alpha")
+        && protocol_equivalent_by_client["yankee"]
+        && protocol_equivalent_by_client["zeta"]
+        && app_payloads_by_client["alpha"]
+            == BTreeSet::from(["probe-from-alpha", "probe-from-observer"])
+        && app_payloads_by_client["zeta"] == app_payloads_by_client["yankee"];
+    let legacy_split = split
         && app_observations["observer"].protocol.epoch == app_baseline["observer"].epoch
         && app_observations["observer"].protocol.group_name == "cross-route"
         && app_observations["observer"]
             .protocol
             .group_description
             .is_empty()
-        && protocol_equivalent_by_client["yankee"]
-        && protocol_equivalent_by_client["zeta"]
-        && app_payloads_by_client["alpha"]
-            == payload_set(&["probe-from-alpha", "probe-from-observer"])
-        && app_payloads_by_client["observer"] == payload_set(&["probe-from-observer"])
+        && app_payloads_by_client["observer"] == BTreeSet::from(["probe-from-observer"])
         && app_payloads_by_client["yankee"]
-            == payload_set(&[
+            == BTreeSet::from([
                 "probe-from-observer",
                 "probe-from-yankee",
                 "probe-from-zeta",
                 "zeta-branch-witness",
-            ])
-        && app_payloads_by_client["zeta"] == app_payloads_by_client["yankee"];
-    let corrected_split = alpha_branch("alpha")
+            ]);
+    let corrected_split = split
         && alpha_branch("observer")
-        && protocol_equivalent_by_client["yankee"]
-        && protocol_equivalent_by_client["zeta"]
-        && app_payloads_by_client["alpha"]
-            == payload_set(&["probe-from-alpha", "probe-from-observer"])
         && app_payloads_by_client["observer"] == app_payloads_by_client["alpha"]
         && app_payloads_by_client["yankee"]
-            == payload_set(&[
+            == BTreeSet::from([
                 "probe-from-yankee",
                 "probe-from-zeta",
                 "zeta-branch-witness",
-            ])
-        && app_payloads_by_client["zeta"] == app_payloads_by_client["yankee"];
+            ]);
 
     let observed_outcome = if fully_equivalent {
         AppRuntimeCrossRouteOutcome::FullyEquivalent
@@ -974,22 +898,11 @@ async fn four_party_cross_route_recovery_app_runtime_equivalence_soak() {
 const PROCESS_ROUTE_EQUIVALENCE_SOAK_TRIALS: usize = 20;
 type CrossRouteProcessTrial = Result<(ScenarioSpec, ProcessScenarioReportV1), String>;
 
-fn validate_four_party_cross_route_process_report(
-    spec: &ScenarioSpec,
-    report: &ProcessScenarioReportV1,
-) -> Result<(), String> {
-    cgka_conformance_simulator::validate_cross_route_public_process_report(spec, report)
-}
-
 async fn execute_cross_route_process_spec(spec: ScenarioSpec) -> CrossRouteProcessTrial {
     let artifacts = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let mut process = ProcessOrchestrator::launch(
-        env!("CARGO_BIN_EXE_cgka-conformance-node"),
-        &spec,
-        artifacts.path(),
-    )
-    .await
-    .map_err(|error| error.to_string())?;
+    let mut process = launch(&spec, &artifacts)
+        .await
+        .map_err(|error| error.to_string())?;
     let roots = process.participant_roots();
     if roots.len() != spec.clients.len()
         || roots.values().collect::<BTreeSet<_>>().len() != spec.clients.len()
@@ -1003,12 +916,12 @@ async fn execute_cross_route_process_spec(spec: ScenarioSpec) -> CrossRouteProce
 }
 
 async fn execute_cross_route_process_trial() -> CrossRouteProcessTrial {
-    execute_cross_route_process_spec(cross_route_app_runtime_scenario(false)).await
+    execute_cross_route_process_spec(cross_route_app_runtime_recovery_public_scenario()).await
 }
 
 async fn run_four_party_cross_route_process_trial() -> Result<(), String> {
     let (spec, report) = execute_cross_route_process_trial().await?;
-    validate_four_party_cross_route_process_report(&spec, &report)
+    validate_cross_route_public_process_report(&spec, &report)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1016,7 +929,7 @@ async fn four_party_cross_route_recovery_processes_match_unified_route() {
     let (spec, report) = execute_cross_route_process_trial()
         .await
         .unwrap_or_else(|error| panic!("four-process cross-route recovery failed: {error}"));
-    validate_four_party_cross_route_process_report(&spec, &report)
+    validate_cross_route_public_process_report(&spec, &report)
         .unwrap_or_else(|error| panic!("four-process cross-route recovery failed: {error}"));
 
     assert!(
@@ -1035,14 +948,13 @@ async fn four_party_cross_route_recovery_processes_match_unified_route() {
             2 => missing_wait.assertion_observations[0].samples = 102,
             _ => missing_wait.assertion_observations[0].final_actual["epoch"] = 3.into(),
         }
-        let error =
-            validate_four_party_cross_route_process_report(&spec, &missing_wait).unwrap_err();
+        let error = validate_cross_route_public_process_report(&spec, &missing_wait).unwrap_err();
         assert!(error.contains("public state assertion evidence"), "{error}");
     }
 
     let mut malformed = report.clone();
     malformed.observations[1].participant = malformed.observations[0].participant.clone();
-    let error = validate_four_party_cross_route_process_report(&spec, &malformed).unwrap_err();
+    let error = validate_cross_route_public_process_report(&spec, &malformed).unwrap_err();
     assert!(
         error.contains("exactly one observation per participant"),
         "{error}"
@@ -1052,8 +964,8 @@ async fn four_party_cross_route_recovery_processes_match_unified_route() {
     missing_restart_evidence
         .lifecycle
         .retain(|event| event.event != "restarted");
-    let error = validate_four_party_cross_route_process_report(&spec, &missing_restart_evidence)
-        .unwrap_err();
+    let error =
+        validate_cross_route_public_process_report(&spec, &missing_restart_evidence).unwrap_err();
     assert!(error.contains("did not durably reopen"), "{error}");
 }
 
@@ -1084,7 +996,7 @@ async fn four_party_cross_route_process_restart_permutations_match_unified_route
         );
         match execute_cross_route_process_spec(spec).await {
             Ok((spec, report)) => {
-                if let Err(error) = validate_four_party_cross_route_process_report(&spec, &report) {
+                if let Err(error) = validate_cross_route_public_process_report(&spec, &report) {
                     failures.push((case_index, spec.name, error));
                 }
             }
@@ -1099,7 +1011,7 @@ async fn four_party_cross_route_process_restart_permutations_match_unified_route
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn process_adapter_executes_the_ir_embedded_in_a_saved_generated_input() {
-    let spec = cross_adapter_restart_scenario();
+    let spec = build_cross_adapter_scenario(CrossAdapterRecovery::Restart);
     let input = GeneratedScenarioInputV1::new(GeneratedScenarioCase {
         family_name: "selectable-process/v1".into(),
         generator_version: "4".into(),
@@ -1116,13 +1028,9 @@ async fn process_adapter_executes_the_ir_embedded_in_a_saved_generated_input() {
     });
     let resolved = resolve_scenario_input_bytes(&serde_json::to_vec(&input).unwrap()).unwrap();
     let artifacts = tempfile::tempdir().unwrap();
-    let mut process = ProcessOrchestrator::launch_resolved(
-        env!("CARGO_BIN_EXE_cgka-conformance-node"),
-        &resolved,
-        artifacts.path(),
-    )
-    .await
-    .unwrap();
+    let mut process = ProcessOrchestrator::launch_resolved(NODE, &resolved, artifacts.path())
+        .await
+        .unwrap();
 
     let report = process.run().await.unwrap();
     assert!(report.completed, "{report:#?}");
@@ -1159,68 +1067,68 @@ async fn process_kill_disconnect_reconnect_and_restart_agree_with_uninterrupted_
     assert!(recovered_report.completed, "{recovered_report:#?}");
     let recovered_final = &recovered_report.observations[recovered_report.observations.len() - 2..];
 
-    let public_results =
-        |observations: &[cgka_conformance_simulator::node_protocol::NodeObservationV1]| {
-            observations
-                .iter()
-                .map(|item| {
-                    (
-                        item.participant.clone(),
-                        item.protocol.clone(),
-                        item.application.visible_plaintexts.clone(),
-                        item.application.invalidated_message_ids.clone(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
+    let public_results = |observations: &[NodeObservationV1]| {
+        observations
+            .iter()
+            .map(|item| {
+                (
+                    item.participant.clone(),
+                    item.protocol.clone(),
+                    item.application.visible_plaintexts.clone(),
+                    item.application.invalidated_message_ids.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
         public_results(uninterrupted_final),
         public_results(recovered_final)
     );
-    assert!(
-        recovered_report
-            .lifecycle
-            .iter()
-            .any(|event| event.event == "disconnected")
-    );
-    assert!(
-        recovered_report
-            .lifecycle
-            .iter()
-            .any(|event| event.event == "reconnected")
-    );
-    assert!(
-        recovered_report
-            .lifecycle
-            .iter()
-            .any(|event| event.event == "killed")
-    );
-    assert!(
-        recovered_report
-            .lifecycle
-            .iter()
-            .any(|event| event.event == "restarted")
-    );
+    for expected in ["disconnected", "reconnected", "killed", "restarted"] {
+        assert!(
+            recovered_report
+                .lifecycle
+                .iter()
+                .any(|event| event.event == expected),
+            "missing {expected}"
+        );
+    }
     recovered.shutdown().await;
+}
+
+fn failure_scenario(name: &str, marker: &str) -> ScenarioSpec {
+    let mut spec = process_scenario(name, false);
+    spec.steps
+        .push(in_main(ScenarioStep::ExpectUpdateAdminPolicyError {
+            client: "alice".into(),
+            admins: vec!["alice".into()],
+            error: marker.into(),
+        }));
+    spec
+}
+
+fn assert_process_refusal(report: &ProcessScenarioReportV1) {
+    let failed = report
+        .actions
+        .iter()
+        .find(|action| action.status == ProcessActionStatusV1::Failed)
+        .unwrap_or_else(|| panic!("process report has no failed action: {report:#?}"));
+    assert_eq!(
+        failed.action_type, "expect_update_admin_policy_error",
+        "failed action {} ({}) was not the expected process refusal: {report:#?}",
+        failed.action_id, failed.action_type
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn process_failures_write_replayable_privacy_safe_capsules() {
     let marker = "sensitive-production-log-marker";
-    let mut spec = process_scenario("app-process-failure-capsule", false);
-    spec.steps.push(in_group(
-        "main",
-        ScenarioStep::ExpectUpdateAdminPolicyError {
-            client: "alice".into(),
-            admins: vec!["alice".into()],
-            error: marker.into(),
-        },
-    ));
-    let (_orchestrator_artifacts, mut orchestrator) = launch_processes(&spec).await;
+    let spec = failure_scenario("app-process-failure-capsule", marker);
+    let (_artifacts, mut orchestrator) = launch_processes(&spec).await;
     let report = orchestrator.run().await.unwrap_or_else(|error| {
         panic!("orchestrator-level failure before the expected process capsule: {error}");
     });
-    assert_expected_process_refusal(&report);
+    assert_process_refusal(&report);
     assert!(!report.completed, "{report:#?}");
     assert_eq!(report.failure_capsules.len(), 1, "{report:#?}");
     let capsule_path = &report.failure_capsules[0];
@@ -1269,19 +1177,11 @@ async fn unsupported_process_capabilities_fail_before_launch() {
         },
     });
     let artifacts = tempfile::tempdir().unwrap();
-    let error = match ProcessOrchestrator::launch(
-        env!("CARGO_BIN_EXE_cgka-conformance-node"),
-        &spec,
-        artifacts.path(),
+    let error = expect_launch_error(
+        launch(&spec, &artifacts).await,
+        "unsupported capability launched participant processes",
     )
-    .await
-    {
-        Ok(mut orchestrator) => {
-            orchestrator.shutdown().await;
-            panic!("unsupported capability launched participant processes")
-        }
-        Err(error) => error,
-    };
+    .await;
     assert_eq!(error.code, "process_capability_preflight");
     assert!(
         error
@@ -1297,48 +1197,42 @@ async fn unsupported_process_capabilities_fail_before_launch() {
 async fn external_relay_map_must_exactly_match_topology() {
     let spec = process_scenario("external-relay-map", false);
     let artifacts = tempfile::tempdir().unwrap();
-    let error = match ProcessOrchestrator::launch_with(
-        ProcessNodeLaunchV1::executable(env!("CARGO_BIN_EXE_cgka-conformance-node")),
-        Some(BTreeMap::from([
-            ("relay:a".into(), "ws://127.0.0.1:1".into()),
-            ("relay:b".into(), "ws://127.0.0.1:2".into()),
-            ("relay:unexpected".into(), "ws://127.0.0.1:3".into()),
-        ])),
-        &spec,
-        artifacts.path(),
+    let error = expect_launch_error(
+        ProcessOrchestrator::launch_with(
+            ProcessNodeLaunchV1::executable(NODE),
+            Some(BTreeMap::from([
+                ("relay:a".into(), "ws://127.0.0.1:1".into()),
+                ("relay:b".into(), "ws://127.0.0.1:2".into()),
+                ("relay:unexpected".into(), "ws://127.0.0.1:3".into()),
+            ])),
+            &spec,
+            artifacts.path(),
+        )
+        .await,
+        "relay entries outside the topology launched participant processes",
     )
-    .await
-    {
-        Ok(mut orchestrator) => {
-            orchestrator.shutdown().await;
-            panic!("relay entries outside the topology launched participant processes")
-        }
-        Err(error) => error,
-    };
+    .await;
     assert_eq!(error.code, "missing_external_relay");
 }
 
 #[tokio::test]
 async fn external_relays_do_not_claim_runner_owned_visibility_control() {
-    let spec = cross_route_app_runtime_scenario(false);
+    let spec = cross_route_app_runtime_recovery_public_scenario();
     let artifacts = tempfile::tempdir().unwrap();
-    let error = match ProcessOrchestrator::launch_with(
-        ProcessNodeLaunchV1::executable(env!("CARGO_BIN_EXE_cgka-conformance-node")),
-        Some(BTreeMap::from([(
-            "relay:shared".into(),
-            "ws://127.0.0.1:1".into(),
-        )])),
-        &spec,
-        artifacts.path(),
+    let error = expect_launch_error(
+        ProcessOrchestrator::launch_with(
+            ProcessNodeLaunchV1::executable(NODE),
+            Some(BTreeMap::from([(
+                "relay:shared".into(),
+                "ws://127.0.0.1:1".into(),
+            )])),
+            &spec,
+            artifacts.path(),
+        )
+        .await,
+        "an uncontrolled external relay passed retained-control preflight",
     )
-    .await
-    {
-        Ok(mut orchestrator) => {
-            orchestrator.shutdown().await;
-            panic!("an uncontrolled external relay passed retained-control preflight")
-        }
-        Err(error) => error,
-    };
+    .await;
     assert_eq!(error.code, "process_capability_preflight");
     assert!(
         error.message.contains("retained_relay_control"),
@@ -1347,22 +1241,29 @@ async fn external_relays_do_not_claim_runner_owned_visibility_control() {
     );
 }
 
-#[test]
-fn process_cli_writes_a_private_versioned_report() {
-    let root = tempfile::tempdir().unwrap();
+fn run_cli(
+    root: &tempfile::TempDir,
+    spec: &ScenarioSpec,
+) -> (std::process::Output, std::path::PathBuf) {
     let scenario_path = root.path().join("scenario.json");
     let report_path = root.path().join("report.json");
-    fs_private::write_private(
-        &scenario_path,
-        &serde_json::to_vec_pretty(&cross_adapter_restart_scenario()).unwrap(),
-    )
-    .unwrap();
+    fs_private::write_private(&scenario_path, &serde_json::to_vec_pretty(spec).unwrap()).unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_cgka-conformance-process"))
-        .arg(&scenario_path)
-        .arg(env!("CARGO_BIN_EXE_cgka-conformance-node"))
+        .arg(scenario_path)
+        .arg(NODE)
         .arg(&report_path)
         .output()
         .unwrap();
+    (output, report_path)
+}
+
+#[test]
+fn process_cli_writes_a_private_versioned_report() {
+    let root = tempfile::tempdir().unwrap();
+    let (output, report_path) = run_cli(
+        &root,
+        &build_cross_adapter_scenario(CrossAdapterRecovery::Restart),
+    );
     assert!(
         output.status.success(),
         "stdout={}\nstderr={}",
@@ -1381,7 +1282,7 @@ fn process_cli_writes_a_private_versioned_report() {
             0o600
         );
     }
-    let report: cgka_conformance_simulator::process_orchestrator::ProcessScenarioReportV1 =
+    let report: ProcessScenarioReportV1 =
         serde_json::from_slice(&std::fs::read(report_path).unwrap()).unwrap();
     assert_eq!(report.schema_version, "1");
     assert!(report.completed, "{report:#?}");
@@ -1390,24 +1291,8 @@ fn process_cli_writes_a_private_versioned_report() {
 #[test]
 fn process_cli_failure_report_keeps_capsules_after_exit() {
     let root = tempfile::tempdir().unwrap();
-    let scenario_path = root.path().join("scenario.json");
-    let report_path = root.path().join("report.json");
-    let mut spec = process_scenario("cli-failure-capsule", false);
-    spec.steps.push(in_group(
-        "main",
-        ScenarioStep::ExpectUpdateAdminPolicyError {
-            client: "alice".into(),
-            admins: vec!["alice".into()],
-            error: "controlled failure".into(),
-        },
-    ));
-    fs_private::write_private(&scenario_path, &serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cgka-conformance-process"))
-        .arg(&scenario_path)
-        .arg(env!("CARGO_BIN_EXE_cgka-conformance-node"))
-        .arg(&report_path)
-        .output()
-        .unwrap();
+    let spec = failure_scenario("cli-failure-capsule", "controlled failure");
+    let (output, report_path) = run_cli(&root, &spec);
     assert!(
         !output.status.success(),
         "controlled failure unexpectedly succeeded; stderr={}",
@@ -1420,10 +1305,9 @@ fn process_cli_failure_report_keeps_capsules_after_exit() {
             String::from_utf8_lossy(&output.stderr)
         )
     });
-    let report: cgka_conformance_simulator::process_orchestrator::ProcessScenarioReportV1 =
-        serde_json::from_slice(&report_bytes).unwrap();
+    let report: ProcessScenarioReportV1 = serde_json::from_slice(&report_bytes).unwrap();
     assert!(!report.completed, "{report:#?}");
-    assert_expected_process_refusal(&report);
+    assert_process_refusal(&report);
     assert_eq!(report.failure_capsules.len(), 1, "{report:#?}");
     assert!(report.failure_capsules[0].is_file());
     let capsule: cgka_conformance_simulator::node_protocol::NodeFailureCapsuleV1 =
@@ -1514,23 +1398,20 @@ async fn unsupported_process_assertions_fail_before_launch() {
         let mut spec = process_scenario("unsupported-process-assertion", false);
         spec.steps.push(ScenarioStep::Assert { assertion });
         let artifacts = tempfile::tempdir().unwrap();
-        let error = match ProcessOrchestrator::launch(
-            env!("CARGO_BIN_EXE_cgka-conformance-node"),
-            &spec,
-            artifacts.path(),
+        let error = expect_launch_error(
+            launch(&spec, &artifacts).await,
+            "unsupported assertion launched processes",
         )
-        .await
-        {
-            Ok(mut orchestrator) => {
-                orchestrator.shutdown().await;
-                panic!("unsupported assertion launched processes");
-            }
-            Err(error) => error,
-        };
+        .await;
         assert_eq!(error.code, "process_capability_preflight");
         assert!(error.message.contains("required by assert"), "{error}");
         assert_eq!(std::fs::read_dir(artifacts.path()).unwrap().count(), 0);
     }
+}
+
+async fn maintain(orchestrator: &mut ProcessOrchestrator, clients: &[String]) {
+    orchestrator.run_due_maintenance(clients).await.unwrap();
+    orchestrator.catch_up_participants(clients).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1547,105 +1428,23 @@ async fn multi_device_process_orchestrator_pairs_pq_device_group_and_removes_sib
         "alice:laptop".to_owned(),
         "bob:phone".to_owned(),
     ];
-    let topology = ScenarioTopologyV2 {
-        accounts: vec![
-            ScenarioAccountV2 {
-                id: "account:alice".into(),
-                roles: vec!["member".into()],
-            },
-            ScenarioAccountV2 {
-                id: "account:bob".into(),
-                roles: vec!["member".into()],
-            },
-        ],
-        devices: vec![
-            ScenarioDeviceV2 {
-                id: "device:alice-phone".into(),
-                account: "account:alice".into(),
-                process: "process:alice-phone".into(),
-                client: "alice:phone".into(),
-            },
-            ScenarioDeviceV2 {
-                id: "device:alice-laptop".into(),
-                account: "account:alice".into(),
-                process: "process:alice-laptop".into(),
-                client: "alice:laptop".into(),
-            },
-            ScenarioDeviceV2 {
-                id: "device:bob-phone".into(),
-                account: "account:bob".into(),
-                process: "process:bob-phone".into(),
-                client: "bob:phone".into(),
-            },
-        ],
-        processes: vec![
-            ScenarioProcessV2 {
-                id: "process:alice-phone".into(),
-                binary_version: "current-test-node".into(),
-                policy_version: "marmot-convergence-v1".into(),
-                relays: vec!["relay:shared".into()],
-            },
-            ScenarioProcessV2 {
-                id: "process:alice-laptop".into(),
-                binary_version: "current-test-node".into(),
-                policy_version: "marmot-convergence-v1".into(),
-                relays: vec!["relay:shared".into()],
-            },
-            ScenarioProcessV2 {
-                id: "process:bob-phone".into(),
-                binary_version: "current-test-node".into(),
-                policy_version: "marmot-convergence-v1".into(),
-                relays: vec!["relay:shared".into()],
-            },
-        ],
-        groups: Vec::new(),
-        relays: vec![ScenarioRelayV2 {
-            id: "relay:shared".into(),
-            implementation_version: "mock-relay-v1".into(),
-            policy_version: "retain-all-v1".into(),
-        }],
-    };
+    let topology = controlled_relay_topology(&clients, &["relay:shared"]);
     let spec = ScenarioSpec {
         name: "multi-device-process-orchestrator".into(),
         spec_version: "3".into(),
         clients: clients.clone(),
         topology,
         steps: vec![
-            in_group(
-                "main",
-                ScenarioStep::CreateGroup {
-                    creator: "alice:phone".into(),
-                    name: "multi-device process group".into(),
-                    invitees: vec!["bob:phone".into()],
-                    required_features: Vec::new(),
-                    initial_admins: Some(vec!["alice:phone".into()]),
-                    pending: "create".into(),
-                },
-            ),
+            create("alice:phone", "multi-device process group", &["bob:phone"]),
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: clients.clone(),
-            },
-            in_group(
-                "main",
-                ScenarioStep::SendAppMessage {
-                    sender: "alice:phone".into(),
-                    payload: "hello-multi-device-processes".into(),
-                },
-            ),
+            tick(&clients),
+            send("alice:phone", "hello-multi-device-processes"),
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: clients.clone(),
-            },
+            tick(&clients),
             ScenarioStep::AwaitQuiescence {
                 policy: Default::default(),
             },
-            in_group(
-                "main",
-                ScenarioStep::Observe {
-                    clients: clients.clone(),
-                },
-            ),
+            observe(&clients),
         ],
     };
 
@@ -1687,11 +1486,7 @@ async fn multi_device_process_orchestrator_pairs_pq_device_group_and_removes_sib
             .catch_up_participants(&alice_pair)
             .await
             .unwrap();
-        orchestrator.run_due_maintenance(&alice_pair).await.unwrap();
-        orchestrator
-            .catch_up_participants(&alice_pair)
-            .await
-            .unwrap();
+        maintain(&mut orchestrator, &alice_pair).await;
         let phone_sec = orchestrator
             .device_security_status("alice:phone")
             .await
@@ -1703,18 +1498,13 @@ async fn multi_device_process_orchestrator_pairs_pq_device_group_and_removes_sib
         let dg = phone_sec.device_group.as_ref().expect("PQ device group");
         assert_eq!(dg.ciphersuite, expected_pq);
         assert!(dg.post_quantum);
-        assert!(
-            dg.required_app_components
-                .contains(&DEVICE_ROSTER_COMPONENT_ID)
-        );
-        assert!(
-            dg.required_app_components
-                .contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
-        );
-        assert!(
-            dg.required_app_components
-                .contains(&ACCOUNT_DEVICES_COMPONENT_ID)
-        );
+        for required in [
+            DEVICE_ROSTER_COMPONENT_ID,
+            ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+            ACCOUNT_DEVICES_COMPONENT_ID,
+        ] {
+            assert!(dg.required_app_components.contains(&required));
+        }
         if laptop_sec.account_pq_key_hash_hex.as_deref() == Some(phone_key.as_str())
             && laptop_sec.key_package_slots.iter().all(|s| {
                 s.published && s.account_pq_key_hash_hex.as_deref() == Some(phone_key.as_str())
@@ -1723,11 +1513,7 @@ async fn multi_device_process_orchestrator_pairs_pq_device_group_and_removes_sib
             // Run two maintenance rounds so the laptop's private KeyPackage
             // reaches the phone before CreateGroup.
             for _ in 0..2 {
-                orchestrator.run_due_maintenance(&alice_pair).await.unwrap();
-                orchestrator
-                    .catch_up_participants(&alice_pair)
-                    .await
-                    .unwrap();
+                maintain(&mut orchestrator, &alice_pair).await;
             }
             break;
         }
@@ -1743,8 +1529,7 @@ async fn multi_device_process_orchestrator_pairs_pq_device_group_and_removes_sib
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     let settled = loop {
         orchestrator.catch_up_participants(&clients).await.unwrap();
-        orchestrator.run_due_maintenance(&clients).await.unwrap();
-        orchestrator.catch_up_participants(&clients).await.unwrap();
+        maintain(&mut orchestrator, &clients).await;
         let obs = orchestrator.observe_participants(&clients).await.unwrap();
         if obs.iter().all(|o| {
             o.protocol.leaf_count == 3
@@ -1793,11 +1578,7 @@ async fn multi_device_process_orchestrator_pairs_pq_device_group_and_removes_sib
             .catch_up_participants(&remaining)
             .await
             .unwrap();
-        orchestrator.run_due_maintenance(&remaining).await.unwrap();
-        orchestrator
-            .catch_up_participants(&remaining)
-            .await
-            .unwrap();
+        maintain(&mut orchestrator, &remaining).await;
         let obs = orchestrator.observe_participants(&remaining).await.unwrap();
         let phone_devices = orchestrator.linked_devices("alice:phone").await.unwrap();
         if phone_devices.len() == 1

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use cgka_conformance_simulator::{
     MEMBERSHIP_REENTRY_FAMILY, MEMBERSHIP_REENTRY_GENERATOR_VERSION, ScenarioStep,
@@ -141,19 +141,24 @@ fn complete_catalog_guarantees_reentry_and_high_risk_interactions() {
         step,
         ScenarioStep::Tick { clients } if clients.len() == 7
     )));
-    assert_eq!(
-        cases[8]
+    let auto_ack_count = |index: usize| {
+        cases[index]
             .scenario
             .steps
             .iter()
-            .filter(|step| matches!(
-                step,
-                ScenarioStep::AcknowledgeOutbound {
-                    publication: None,
-                    ..
-                }
-            ))
-            .count(),
+            .filter(|step| {
+                matches!(
+                    step,
+                    ScenarioStep::AcknowledgeOutbound {
+                        publication: None,
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+    assert_eq!(
+        auto_ack_count(8),
         8,
         "seven competing SelfRemove committers plus the re-added member's probe message"
     );
@@ -170,30 +175,19 @@ fn complete_catalog_guarantees_reentry_and_high_risk_interactions() {
         })
         .expect("partial-impact arm ticks only a handful of early committers");
     assert_eq!(
-        cases[9]
-            .scenario
-            .steps
-            .iter()
-            .filter(|step| matches!(
-                step,
-                ScenarioStep::AcknowledgeOutbound {
-                    publication: None,
-                    ..
-                }
-            ))
-            .count(),
+        auto_ack_count(9),
         partial_committer_count + 1,
         "only the early competing committers and re-added member's probe are auto-acknowledged"
     );
 
-    let mut removals_by_case = BTreeMap::new();
+    let mut case_indices = BTreeSet::new();
     for case in &cases {
         let removed = case
             .scenario
             .steps
             .iter()
             .filter_map(|step| match step {
-                ScenarioStep::RemoveMembers { members, .. } => Some(members.clone()),
+                ScenarioStep::RemoveMembers { members, .. } => Some(members),
                 _ => None,
             })
             .flatten()
@@ -205,7 +199,7 @@ fn complete_catalog_guarantees_reentry_and_high_risk_interactions() {
             .filter_map(|step| match step {
                 ScenarioStep::InviteMembers {
                     invitees, pending, ..
-                } if pending.starts_with("readd-") => Some(invitees.clone()),
+                } if pending.starts_with("readd-") => Some(invitees),
                 _ => None,
             })
             .flatten()
@@ -217,9 +211,9 @@ fn complete_catalog_guarantees_reentry_and_high_risk_interactions() {
                 case.scenario.name
             );
         }
-        removals_by_case.insert(case.case_index, removed);
+        case_indices.insert(case.case_index);
     }
-    assert_eq!(removals_by_case.len(), COMPLETE_CATALOG_CASES);
+    assert_eq!(case_indices.len(), COMPLETE_CATALOG_CASES);
 }
 
 #[tokio::test(flavor = "multi_thread")]
