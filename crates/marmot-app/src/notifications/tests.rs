@@ -23,13 +23,123 @@ fn server_pubkey_hex(secret: &SecretKey) -> String {
 }
 
 #[test]
-fn trigger_relays_prefer_record_hints_over_10050_fallback() {
-    // Hint present -> hint (the 10050 list is not consulted).
+fn trigger_relays_merge_record_hints_before_10050_inbox_relays() {
+    // Contract: hints are prioritized first and merged with the server's
+    // kind-10050 inbox relays (deduplicated with stable order) so a single
+    // token relay_hint is never a single point of failure (#4668).
     let selected = select_notification_trigger_relays(
         &["wss://hint.example".to_owned()],
-        &["wss://inbox.example".to_owned()],
+        &[
+            "wss://hint.example".to_owned(),
+            "wss://inbox.example".to_owned(),
+        ],
     );
-    assert_eq!(selected, vec!["wss://hint.example".to_owned()]);
+    assert_eq!(
+        selected,
+        vec![
+            "wss://hint.example".to_owned(),
+            "wss://inbox.example".to_owned(),
+        ]
+    );
+
+    // Distinct non-root paths on the same host remain distinct, while bare-root
+    // trailing-slash variants deduplicate as the same relay identity.
+    assert_eq!(
+        select_notification_trigger_relays(
+            &["wss://relay.example/inbox".to_owned()],
+            &["wss://relay.example/inbox/".to_owned()],
+        ),
+        vec![
+            "wss://relay.example/inbox".to_owned(),
+            "wss://relay.example/inbox/".to_owned(),
+        ]
+    );
+    assert_eq!(
+        select_notification_trigger_relays(
+            &["wss://relay.example/".to_owned()],
+            &["wss://relay.example".to_owned()],
+        ),
+        vec!["wss://relay.example/".to_owned()]
+    );
+}
+
+#[test]
+fn trigger_relays_cap_preserves_10050_relays_when_hints_overflow() {
+    // Regression: many distinct peer-supplied relay_hints must stay within the
+    // 16-endpoint route cap without crowding out the server's kind-10050 relays,
+    // including when an inbox relay also appears as a hint beyond the cutoff.
+    let hints = (0..20)
+        .map(|i| format!("wss://hint-{i}.example"))
+        .collect::<Vec<_>>();
+    let inboxes = vec![
+        "wss://inbox-a.example".to_owned(),
+        "wss://inbox-b.example".to_owned(),
+    ];
+    let selected = select_notification_trigger_relays(&hints, &inboxes);
+    assert_eq!(selected.len(), MAX_NOTIFICATION_TRIGGER_RELAYS);
+    assert_eq!(selected[0], "wss://hint-0.example");
+    assert!(selected.contains(&"wss://inbox-a.example".to_owned()));
+    assert!(selected.contains(&"wss://inbox-b.example".to_owned()));
+
+    // Overlapping overflow: 16 distinct peer hints followed by a 17th hint
+    // equal to the server's sole kind-10050 relay must still preserve that
+    // server inbox relay rather than dropping it after deduplication.
+    let mut overlapping_hints = (0..MAX_NOTIFICATION_TRIGGER_RELAYS)
+        .map(|i| format!("wss://hint-{i}.example"))
+        .collect::<Vec<_>>();
+    overlapping_hints.push("wss://inbox-only.example".to_owned());
+    let overlapping_selected = select_notification_trigger_relays(
+        &overlapping_hints,
+        &["wss://inbox-only.example".to_owned()],
+    );
+    assert_eq!(overlapping_selected.len(), MAX_NOTIFICATION_TRIGGER_RELAYS);
+    assert!(
+        overlapping_selected.contains(&"wss://inbox-only.example".to_owned()),
+        "server 10050 relay must survive even when duplicated past the hint cutoff"
+    );
+
+    // Partial overlap across the cutoff with >= half-budget server inboxes:
+    // all 8 guaranteed server inboxes must still appear in the final 16.
+    let eight_inboxes = (0..8)
+        .map(|i| format!("wss://inbox-{i}.example"))
+        .collect::<Vec<_>>();
+    let mut mixed_overflow = (0..12)
+        .map(|i| format!("wss://hint-{i}.example"))
+        .collect::<Vec<_>>();
+    mixed_overflow.extend(eight_inboxes.iter().cloned());
+    let mixed_selected = select_notification_trigger_relays(&mixed_overflow, &eight_inboxes);
+    assert_eq!(mixed_selected.len(), MAX_NOTIFICATION_TRIGGER_RELAYS);
+    for inbox in &eight_inboxes {
+        assert!(
+            mixed_selected.contains(inbox),
+            "guaranteed server 10050 relay {inbox} must survive hint overflow"
+        );
+    }
+
+    // Verify MAX_NOTIFICATION_TRIGGER_RELAYS matches transport-nostr's
+    // RelaySafetyPolicy default route cap so merged lists never trip it.
+    let policy = transport_nostr::RelaySafetyPolicy::default();
+    let endpoints = selected
+        .iter()
+        .cloned()
+        .map(cgka_traits::TransportEndpoint)
+        .collect::<Vec<_>>();
+    assert!(
+        policy
+            .sanitize_endpoints(endpoints.clone(), "trigger cap match")
+            .is_ok(),
+        "merged list at MAX_NOTIFICATION_TRIGGER_RELAYS must pass RelaySafetyPolicy"
+    );
+    let mut over_cap = endpoints;
+    over_cap.push(cgka_traits::TransportEndpoint(
+        "wss://one-too-many.example".to_owned(),
+    ));
+    assert!(
+        policy
+            .sanitize_endpoints(over_cap, "trigger cap overflow")
+            .is_err(),
+        "RelaySafetyPolicy cap changed; update MAX_NOTIFICATION_TRIGGER_RELAYS to match"
+    );
 }
 
 #[test]

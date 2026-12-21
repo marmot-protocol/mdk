@@ -14,12 +14,17 @@ mod announce;
 mod repair;
 #[cfg(test)]
 mod tests;
+pub(crate) mod triggers;
 
 use announce::PushShareTarget;
 pub(crate) use announce::{AcceptedPushAnnounce, PushAnnounceTiming, PushFetchClock};
 #[cfg(test)]
 pub(crate) use announce::{TestPushNowGuard, TestPushOverride, TestPushOverrideGuard};
 pub(crate) use repair::PushRepairs;
+pub(crate) use triggers::{
+    PushServerRelayLookupRegistry, PushTriggerState, TriggerFollowUp, TriggerPublishFailureClass,
+    TriggerRetryMode, classify_trigger_publish_error, resolve_notification_trigger_endpoints,
+};
 
 /// Per-group push negotiation posture derived from `GroupContext` (`0x8011`),
 /// ciphersuite security rank, and `MarmotAppConfig::require_push_v2_only`.
@@ -262,6 +267,114 @@ fn push_warning(method: &'static str, error: &AppError, message: &'static str) {
         error_kind = error.privacy_safe_kind(),
         "{message}",
     );
+}
+
+/// Upper bound on the follow-up send to a push server's `kind 10050` inbox
+/// relays when only a non-10050 token `relay_hint` acknowledged the initial
+/// one-ACK quorum race.
+pub(super) const SERVER_INBOX_CONFIRM_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+pub(super) fn same_trigger_endpoint(a: &TransportEndpoint, b: &TransportEndpoint) -> bool {
+    transport_nostr::same_relay(a.as_str(), b.as_str())
+}
+
+/// Return the server-listed `kind 10050` inbox endpoints that still need one
+/// bounded follow-up confirmation send because only a non-10050 token
+/// `relay_hint` acknowledged `outcome` (skipping any inbox relay that already
+/// failed permanently in `outcome`).
+fn remaining_server_inbox_endpoints_to_confirm(
+    outcome: &transport_nostr_adapter::NostrPublishOutcome,
+    server_inbox_endpoints: &[TransportEndpoint],
+) -> Vec<TransportEndpoint> {
+    if server_inbox_endpoints.is_empty()
+        || outcome.accepted.iter().any(|receipt| {
+            server_inbox_endpoints
+                .iter()
+                .any(|inbox| same_trigger_endpoint(&receipt.endpoint, inbox))
+        })
+    {
+        return Vec::new();
+    }
+    server_inbox_endpoints
+        .iter()
+        .filter(|inbox| {
+            !outcome.failed.iter().any(|failure| {
+                triggers::is_permanent_trigger_endpoint_failure(failure)
+                    && same_trigger_endpoint(&failure.endpoint, inbox)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Single chokepoint for publishing an already-signed ephemeral `kind:1059`
+/// gift wrap on an account adapter after checking the unlinked-account stop
+/// (mdk#2628 D67).
+pub(super) async fn publish_anonymous_gift_wrap_on_adapter(
+    adapter: &transport_nostr::MarmotRelayPlaneAccountAdapter,
+    endpoints: &[TransportEndpoint],
+    event: &transport_nostr_peeler::NostrTransportEvent,
+) -> Result<transport_nostr_adapter::NostrPublishOutcome, AppError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "callers refuse an unlinked account before calling and the adapter carries the account publish gate"
+    )]
+    adapter
+        .publish_signed_event(endpoints, event, 1)
+        .await
+        .map_err(AppError::Transport)
+}
+
+/// Publish a `kind 446` trigger gift wrap and keep one bounded follow-up send
+/// to the push server's `kind 10050` inbox relays whenever only a non-10050
+/// token `relay_hint` acknowledged before server-listed relays finished.
+pub(super) async fn publish_trigger_gift_wrap_on_adapter(
+    adapter: &transport_nostr::MarmotRelayPlaneAccountAdapter,
+    endpoints: &[TransportEndpoint],
+    server_inbox_endpoints: &[TransportEndpoint],
+    event: &transport_nostr_peeler::NostrTransportEvent,
+) -> Result<transport_nostr_adapter::NostrPublishOutcome, AppError> {
+    let mut outcome = publish_anonymous_gift_wrap_on_adapter(adapter, endpoints, event).await?;
+    let remaining_inboxes =
+        remaining_server_inbox_endpoints_to_confirm(&outcome, server_inbox_endpoints);
+    if remaining_inboxes.is_empty() {
+        return Ok(outcome);
+    }
+
+    match tokio::time::timeout(
+        SERVER_INBOX_CONFIRM_TIMEOUT,
+        publish_anonymous_gift_wrap_on_adapter(adapter, &remaining_inboxes, event),
+    )
+    .await
+    {
+        Ok(Ok(inbox_outcome)) => {
+            for receipt in inbox_outcome.accepted {
+                if !outcome
+                    .accepted
+                    .iter()
+                    .any(|existing| same_trigger_endpoint(&existing.endpoint, &receipt.endpoint))
+                {
+                    outcome.accepted.push(receipt);
+                }
+            }
+        }
+        Ok(Err(err)) => {
+            push_warning(
+                "confirm_notification_trigger_server_inbox",
+                &err,
+                "notification trigger hint acknowledged but server inbox follow-up failed",
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                target: "marmot_app::notifications",
+                method = "confirm_notification_trigger_server_inbox",
+                "notification trigger hint acknowledged but server inbox follow-up timed out",
+            );
+        }
+    }
+    Ok(outcome)
 }
 
 fn share_result<T>(result: Result<T, AppError>, message: &'static str) -> Option<T> {
@@ -2105,7 +2218,7 @@ impl AppClient {
     }
 
     pub(crate) async fn publish_targeted_group_state_wake_best_effort(
-        &self,
+        &mut self,
         _group_id: &GroupId,
         mut snapshot: GroupPushTriggerSnapshot,
         events: &[cgka_traits::engine::GroupEvent],
@@ -2131,39 +2244,41 @@ impl AppClient {
     }
 
     pub(crate) async fn publish_notification_trigger_best_effort(
-        &self,
+        &mut self,
         group_id: &GroupId,
-        trigger: notifications::NotificationTrigger,
+        _trigger: notifications::NotificationTrigger,
     ) {
-        if let Err(err) = self.publish_notification_trigger(group_id, trigger).await {
-            push_warning(
-                "publish_notification_trigger_best_effort",
-                &err,
-                "notification trigger publish failed",
-            );
-        }
+        let snapshot = match self.select_trigger_snapshot(group_id, None) {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                push_warning(
+                    "publish_notification_trigger_best_effort",
+                    &err,
+                    "notification trigger publish failed",
+                );
+                return;
+            }
+        };
+        self.publish_notification_trigger_snapshot_best_effort(snapshot)
+            .await;
     }
 
     async fn publish_notification_trigger_snapshot_best_effort(
-        &self,
+        &mut self,
         snapshot: GroupPushTriggerSnapshot,
     ) {
-        if let Err(err) = self.publish_notification_trigger_snapshot(snapshot).await {
+        let mut follow_up = TriggerFollowUp::default();
+        if let Err(err) = self
+            .publish_notification_trigger_snapshot_with_follow_up(snapshot, Some(&mut follow_up))
+            .await
+        {
             push_warning(
                 "publish_notification_trigger_snapshot_best_effort",
                 &err,
                 "notification trigger publish failed",
             );
         }
-    }
-
-    async fn publish_notification_trigger(
-        &self,
-        group_id: &GroupId,
-        _trigger: notifications::NotificationTrigger,
-    ) -> Result<(), AppError> {
-        let snapshot = self.select_trigger_snapshot(group_id, None)?;
-        self.publish_notification_trigger_snapshot(snapshot).await
+        self.finish_trigger_follow_up(follow_up).await;
     }
 
     /// Pre-validate stored v2/v1 push tokens against the current canonical
@@ -2239,21 +2354,25 @@ impl AppClient {
         })
     }
 
-    pub(crate) async fn publish_notification_trigger_snapshot(
+    async fn publish_notification_trigger_snapshot_with_follow_up(
         &self,
         snapshot: GroupPushTriggerSnapshot,
+        mut follow_up: Option<&mut TriggerFollowUp>,
     ) -> Result<(), AppError> {
         let v2 = if snapshot.v2_tokens.is_empty() {
             Ok(())
         } else {
-            self.publish_notification_trigger_v2_tokens(snapshot.v2_tokens)
-                .await
+            self.publish_notification_trigger_v2_tokens_with_follow_up(
+                snapshot.v2_tokens,
+                follow_up.as_deref_mut(),
+            )
+            .await
         };
         if snapshot.v1_tokens.is_empty() {
             return v2;
         }
         v2.and(
-            self.publish_notification_trigger_tokens(snapshot.v1_tokens)
+            self.publish_notification_trigger_tokens_with_follow_up(snapshot.v1_tokens, follow_up)
                 .await,
         )
     }
@@ -2271,19 +2390,22 @@ impl AppClient {
                 marmot_account::AccountHomeError::AccountUnlinked(self.state.label.clone()),
             ));
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "this helper refuses an unlinked account above and the adapter carries the account publish gate"
-        )]
-        self.adapter
-            .publish_signed_event(endpoints, event, 1)
-            .await
-            .map_err(AppError::Transport)
+        publish_anonymous_gift_wrap_on_adapter(&self.adapter, endpoints, event).await
     }
 
+    #[cfg(test)]
     async fn publish_notification_trigger_v2_tokens(
         &self,
         tokens: Vec<notifications::StoredGroupPushTokenV2>,
+    ) -> Result<(), AppError> {
+        self.publish_notification_trigger_v2_tokens_with_follow_up(tokens, None)
+            .await
+    }
+
+    async fn publish_notification_trigger_v2_tokens_with_follow_up(
+        &self,
+        tokens: Vec<notifications::StoredGroupPushTokenV2>,
+        follow_up: Option<&mut TriggerFollowUp>,
     ) -> Result<(), AppError> {
         self.publish_triggers_by_server(
             tokens,
@@ -2291,13 +2413,24 @@ impl AppClient {
             notifications::token_records_by_server_v2,
             |stored| stored.record.relay_hint.as_deref(),
             |stored| stored.record.encrypted_token,
+            follow_up,
         )
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn publish_notification_trigger_tokens(
         &self,
         tokens: Vec<notifications::GroupPushTokenRecord>,
+    ) -> Result<(), AppError> {
+        self.publish_notification_trigger_tokens_with_follow_up(tokens, None)
+            .await
+    }
+
+    async fn publish_notification_trigger_tokens_with_follow_up(
+        &self,
+        tokens: Vec<notifications::GroupPushTokenRecord>,
+        follow_up: Option<&mut TriggerFollowUp>,
     ) -> Result<(), AppError> {
         self.publish_triggers_by_server(
             tokens,
@@ -2305,6 +2438,7 @@ impl AppClient {
             notifications::token_records_by_server,
             |record| record.relay_hint.as_deref(),
             |record| record.encrypted_token,
+            follow_up,
         )
         .await
     }
@@ -2316,6 +2450,7 @@ impl AppClient {
         group: impl FnOnce(Vec<T>, &str) -> std::collections::BTreeMap<String, Vec<T>>,
         relay_hint: impl Fn(&T) -> Option<&str>,
         encrypted_token: impl Fn(T) -> Vec<u8>,
+        mut follow_up: Option<&mut TriggerFollowUp>,
     ) -> Result<(), AppError> {
         // An unlinked account wakes no one (mdk#2628 D67).
         if self.device_unlinked {
@@ -2324,44 +2459,88 @@ impl AppClient {
             ));
         }
         let account = self.app.account_home().account(&self.state.label)?;
+        let started_at = tokio::time::Instant::now();
         let mut first_error = None;
         for (server_pubkey_hex, records) in group(tokens, &account.account_id_hex) {
-            let endpoints = self.notification_trigger_target_relays(
+            let record_relay_hints: Arc<[String]> =
+                notifications::dedup_non_empty_relays_iter(records.iter().filter_map(&relay_hint))
+                    .into();
+            let resolved = resolve_notification_trigger_endpoints(
+                &self.app,
+                &self.relay_plane,
                 &server_pubkey_hex,
-                records.iter().map(&relay_hint),
+                &record_relay_hints,
             )?;
-            let endpoints = self
-                .relay_plane
-                .sanitize_relay_endpoints(endpoints, "notification trigger publish")
-                .map_err(|err| {
-                    AppError::Transport(cgka_traits::TransportAdapterError::Publish(err))
-                })?;
-            if endpoints.is_empty() {
-                // No relay hint and no published kind-10050 inbox list for this
-                // server: it is unreachable, so skip it as the genuine last
-                // resort.
-                continue;
+            let mut lookup_active = false;
+            if let Some(follow_up) = follow_up.as_deref_mut() {
+                if let Some(lookup) = self.try_claim_push_server_relay_lookup(
+                    &account.account_id_hex,
+                    &server_pubkey_hex,
+                    resolved.safe_hints,
+                ) {
+                    follow_up.push_lookup(lookup);
+                    lookup_active = true;
+                } else {
+                    lookup_active = self
+                        .app
+                        .inner
+                        .push_server_relay_lookups
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .is_in_flight(&server_pubkey_hex);
+                }
             }
             let encrypted = records
                 .into_iter()
                 .map(&encrypted_token)
                 .collect::<Vec<_>>();
+            if resolved.endpoints.is_empty() {
+                if lookup_active && let Some(follow_up) = follow_up.as_deref_mut() {
+                    let err = self
+                        .queue_trigger_chunks_for_discovery_retry(
+                            &account.account_id_hex,
+                            &server_pubkey_hex,
+                            &record_relay_hints,
+                            &encrypted,
+                            version,
+                            started_at,
+                            follow_up,
+                        )
+                        .await;
+                    if let Some(err) = err {
+                        first_error.get_or_insert(err);
+                    }
+                }
+                // No relay hint and no cached kind-10050 inbox list (and no
+                // discovery lookup in flight): skip as the genuine last resort.
+                continue;
+            }
             let error = match version {
                 PushGossipVersion::V1 => {
                     self.publish_trigger_chunks_for_server(
+                        &account.account_id_hex,
                         &server_pubkey_hex,
-                        &endpoints,
+                        &record_relay_hints,
+                        &resolved.endpoints,
+                        &resolved.server_inbox_endpoints,
                         notifications::padded_notification_trigger_chunks(&encrypted),
                         version,
+                        started_at,
+                        follow_up.as_deref_mut(),
                     )
                     .await
                 }
                 PushGossipVersion::V2 => {
                     self.publish_trigger_chunks_for_server(
+                        &account.account_id_hex,
                         &server_pubkey_hex,
-                        &endpoints,
+                        &record_relay_hints,
+                        &resolved.endpoints,
+                        &resolved.server_inbox_endpoints,
                         notifications::push_v2::padded_notification_trigger_chunks_v2(&encrypted),
                         version,
+                        started_at,
+                        follow_up.as_deref_mut(),
                     )
                     .await
                 }
@@ -2373,14 +2552,80 @@ impl AppClient {
         first_error.map_or(Ok(()), Err)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "builds trigger gift wraps for a server whose kind-10050 discovery lookup is in flight"
+    )]
+    async fn queue_trigger_chunks_for_discovery_retry(
+        &self,
+        account_id_hex: &str,
+        server_pubkey_hex: &str,
+        record_relay_hints: &Arc<[String]>,
+        encrypted: &[Vec<u8>],
+        version: PushGossipVersion,
+        started_at: tokio::time::Instant,
+        follow_up: &mut TriggerFollowUp,
+    ) -> Option<AppError> {
+        let chunks: Vec<Vec<Vec<u8>>> = match version {
+            PushGossipVersion::V1 => {
+                notifications::padded_notification_trigger_chunks(encrypted).collect()
+            }
+            PushGossipVersion::V2 => {
+                notifications::push_v2::padded_notification_trigger_chunks_v2(encrypted).collect()
+            }
+        };
+        let mut first_error = None;
+        for chunk in chunks {
+            let event = match version {
+                PushGossipVersion::V1 => {
+                    notifications::build_notification_gift_wrap(server_pubkey_hex, &chunk).await
+                }
+                PushGossipVersion::V2 => {
+                    notifications::push_v2::build_notification_gift_wrap_v2(
+                        server_pubkey_hex,
+                        &chunk,
+                    )
+                    .await
+                }
+            };
+            match event {
+                Ok(event) => follow_up.push_retry(self.prepare_trigger_retry(
+                    account_id_hex,
+                    server_pubkey_hex,
+                    Arc::clone(record_relay_hints),
+                    event,
+                    TriggerRetryMode::AwaitingServerDiscovery,
+                    started_at,
+                )),
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        first_error
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries server target metadata and optional bounded retry collector without duplicating chunk publication"
+    )]
     async fn publish_trigger_chunks_for_server(
         &self,
+        account_id_hex: &str,
         server_pubkey_hex: &str,
+        record_relay_hints: &Arc<[String]>,
         endpoints: &[TransportEndpoint],
+        server_inbox_endpoints: &[TransportEndpoint],
         mut chunks: impl Iterator<Item = Vec<Vec<u8>>>,
         version: PushGossipVersion,
+        started_at: tokio::time::Instant,
+        mut follow_up: Option<&mut TriggerFollowUp>,
     ) -> Option<AppError> {
         let mut first_error = None;
+        // On managed workers, hand any hint-only server-inbox confirmation off
+        // to `PushTriggerRuns` so a stalled/unreachable cached inbox relay
+        // never blocks sends or holds the serialized account worker lane.
+        let detach_inbox_confirm = self.push_triggers.detached && follow_up.is_some();
         // Keep each event's relay race independent; SDK batch pre-connect
         // waits for every endpoint, including unreachable relay hints.
         let mut publishes = FuturesUnordered::new();
@@ -2389,16 +2634,25 @@ impl AppClient {
                 let Some(chunk) = chunks.next() else { break };
                 publishes.push(async move {
                     let event = match version {
-                        PushGossipVersion::V1 => {
-                            notifications::build_notification_gift_wrap(server_pubkey_hex, &chunk)
-                                .await?
-                        }
+                        PushGossipVersion::V1 => match notifications::build_notification_gift_wrap(
+                            server_pubkey_hex,
+                            &chunk,
+                        )
+                        .await
+                        {
+                            Ok(event) => event,
+                            Err(err) => return Err((err, None)),
+                        },
                         PushGossipVersion::V2 => {
-                            notifications::push_v2::build_notification_gift_wrap_v2(
+                            match notifications::push_v2::build_notification_gift_wrap_v2(
                                 server_pubkey_hex,
                                 &chunk,
                             )
-                            .await?
+                            .await
+                            {
+                                Ok(event) => event,
+                                Err(err) => return Err((err, None)),
+                            }
                         }
                     };
                     let observation = self.app.inner.product_analytics.begin(
@@ -2406,7 +2660,24 @@ impl AppClient {
                         "trigger",
                         crate::ProductUnit::Attempt,
                     );
-                    let result = self.publish_anonymous_gift_wrap(endpoints, &event).await;
+                    let result = if self.device_unlinked {
+                        Err(AppError::AccountHome(
+                            marmot_account::AccountHomeError::AccountUnlinked(
+                                self.state.label.clone(),
+                            ),
+                        ))
+                    } else if detach_inbox_confirm {
+                        publish_anonymous_gift_wrap_on_adapter(&self.adapter, endpoints, &event)
+                            .await
+                    } else {
+                        publish_trigger_gift_wrap_on_adapter(
+                            &self.adapter,
+                            endpoints,
+                            server_inbox_endpoints,
+                            &event,
+                        )
+                        .await
+                    };
                     if let Some(observation) = observation {
                         observation.finish(if result.is_ok() {
                             "confirmed"
@@ -2414,49 +2685,62 @@ impl AppClient {
                             "failure"
                         });
                     }
-                    result.map(|_| ())
+                    match result {
+                        Ok(outcome) => Ok((outcome, event)),
+                        Err(err) => Err((err, Some(event))),
+                    }
                 });
             }
             let Some(result) = publishes.next().await else {
                 break;
             };
-            if let Err(err) = result {
-                first_error.get_or_insert(err);
+            match result {
+                Ok((outcome, event)) => {
+                    if detach_inbox_confirm
+                        && let Some(follow_up) = follow_up.as_deref_mut()
+                        && !self.device_unlinked
+                        && !self.app.account_publishing_stopped(account_id_hex)
+                    {
+                        let remaining_inboxes = remaining_server_inbox_endpoints_to_confirm(
+                            &outcome,
+                            server_inbox_endpoints,
+                        );
+                        if !remaining_inboxes.is_empty() {
+                            follow_up.push_retry(self.prepare_trigger_retry(
+                                account_id_hex,
+                                server_pubkey_hex,
+                                Arc::clone(record_relay_hints),
+                                event,
+                                TriggerRetryMode::ConfirmServerInbox { remaining_inboxes },
+                                started_at,
+                            ));
+                        }
+                    }
+                }
+                Err((err, event)) => {
+                    if let (Some(follow_up), Some(event)) = (follow_up.as_deref_mut(), event)
+                        && !self.device_unlinked
+                        && !self.app.account_publishing_stopped(account_id_hex)
+                        && let TriggerPublishFailureClass::Transient {
+                            permanent_endpoints,
+                        } = classify_trigger_publish_error(&err)
+                    {
+                        follow_up.push_retry(self.prepare_trigger_retry(
+                            account_id_hex,
+                            server_pubkey_hex,
+                            Arc::clone(record_relay_hints),
+                            event,
+                            TriggerRetryMode::AfterTransientFailure {
+                                permanently_failed_endpoints: permanent_endpoints,
+                            },
+                            started_at,
+                        ));
+                    }
+                    first_error.get_or_insert(err);
+                }
             }
         }
         first_error
-    }
-
-    /// Relays to publish the gift-wrapped trigger to for `server_pubkey_hex`.
-    /// Prefers the relay hints carried in the stored token records; when none
-    /// exist, falls back to the server account's published kind-10050 NIP-17
-    /// inbox relays (cached in the user directory). Returns empty when neither
-    /// is available, i.e. the server is unreachable.
-    fn notification_trigger_target_relays<'a>(
-        &self,
-        server_pubkey_hex: &str,
-        relay_hints: impl Iterator<Item = Option<&'a str>>,
-    ) -> Result<Vec<TransportEndpoint>, AppError> {
-        let record_relay_hints = relay_hints.flatten().map(str::to_owned).collect::<Vec<_>>();
-        let server_inbox_relays = if record_relay_hints.is_empty() {
-            self.app
-                .directory()
-                .directory_entry_for_account_id(server_pubkey_hex)?
-                .map(|entry| entry.relay_lists.inbox.relays)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        Ok(self.app.retain_safe_discovered_endpoints(
-            notifications::select_notification_trigger_relays(
-                &record_relay_hints,
-                &server_inbox_relays,
-            )
-            .into_iter()
-            .map(TransportEndpoint)
-            .collect(),
-            "notification trigger relay discovery",
-        ))
     }
 
     /// Diagnostics only: reads stored active v2/v1 push tokens and annotates

@@ -6,6 +6,7 @@ mod fanout_tails;
 #[cfg(test)]
 #[path = "account_worker/tests/isolation_tests.rs"]
 pub(crate) mod isolation_tests;
+mod push_triggers;
 mod read_queue;
 pub(crate) mod recovery_credits;
 mod relay_checks;
@@ -1953,13 +1954,16 @@ async fn run_app_runtime_account_worker(
     let mut avatar_resumed = false;
     let mut avatar_identities = super::avatar::IdentityAvatarMaintenance::default();
 
-    // Detach Welcome waves before serving the ordinary command queue. Start
-    // the background retry only once initial catch-up has finished.
+    // Detach Welcome waves and push-trigger retries before serving the
+    // ordinary command queue. Start the background retry only once initial
+    // catch-up has finished.
     client.detach_welcome_waves();
+    client.detach_push_triggers();
     if active_catch_up.is_none() && app.cursor_persistence() != crate::CursorPersistence::Frozen {
         client.start_startup_welcome_retry();
     }
     let mut welcome_runs = welcome_runs::WelcomeRuns::default();
+    let mut push_trigger_runs = push_triggers::PushTriggerRuns::default();
     // Lookups of invited recipients' inbox lists, beside the writer too
     // (mdk#2261).
     let mut welcome_route_lookups = welcome_route_lookups::WelcomeRouteLookups::default();
@@ -2010,15 +2014,18 @@ async fn run_app_runtime_account_worker(
         if !startup_draining {
             tests::welcome_wave_tests::held_after_notice_drain(&account_id_hex).await;
         }
-        // And run beside the writer the Welcome waves and secondary fanout tails it started.
+        // And run beside the writer the Welcome waves, secondary fanout tails,
+        // and bounded push-trigger retries/lookups it started.
         welcome_runs.adopt(&mut client);
         fanout_tail_runs.adopt(&mut client);
+        push_trigger_runs.adopt(&mut client);
         // An unlinked device stops: no sends, commits, publications or
         // pairing answers once its device group removed it. The account is
         // already marked unlinked; the runtime deactivates it once this
         // worker has exited (mdk#2628 D67).
         if client.device_unlinked() {
             client.open_read_state_unit();
+            push_trigger_runs.cancel();
             stop_recovery_runner(&mut recovery_runner, &mut client).await;
             // Its waves and secondary fanout tails stop before its audit recording closes.
             welcome_runs.stop(&mut client).await;
@@ -2427,6 +2434,11 @@ async fn run_app_runtime_account_worker(
             biased;
             _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
                 client.open_read_state_unit();
+                // Cancel sleeping push-trigger retries and lookups immediately
+                // so none can fire during the Welcome/fan-out shutdown grace
+                // period; `push_trigger_runs.end().await` joins them after the
+                // loop exits.
+                push_trigger_runs.cancel();
                 // The waves in flight get the shutdown bound to finish
                 // before exit cancels the rest (mdk#3466 L3). Their settles
                 // are recorded before the audit stop row.
@@ -2445,6 +2457,7 @@ async fn run_app_runtime_account_worker(
             }
             stop = &mut shutdown => {
                 client.open_read_state_unit();
+                push_trigger_runs.cancel();
                 if stop.is_ok() {
                     welcome_runs.stop(&mut client).await;
                     fanout_tail_runs.cancel_and_join(Some(&mut client)).await;
@@ -2667,6 +2680,8 @@ async fn run_app_runtime_account_worker(
                     schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
                 }
             }
+            // Reap finished off-lane push-trigger retries and server kind-10050 lookups.
+            () = push_trigger_runs.drive_next(), if push_trigger_runs.is_running() => {}
             // Consume completed blobs before admitting more commands.
             done = media_http_rx.recv() => {
                 client.open_read_state_unit();
@@ -3601,6 +3616,7 @@ async fn run_app_runtime_account_worker(
                         // So does each inbox lookup; the new client's
                         // session owes its own.
                         welcome_route_lookups.replace();
+                        push_trigger_runs.replace();
                         // Cancel any in-flight check when replacing the client;
                         // persisted observations stay in `app-cache.sqlite3` and
                         // the replacement client runs a fresh automatic check.
@@ -3826,6 +3842,7 @@ async fn run_app_runtime_account_worker(
                                     // An interrupted wave's Welcomes stay owed;
                                     // maintenance's fanout retry sends them.
                                     reopened.detach_welcome_waves();
+                                    reopened.detach_push_triggers();
                                     break reopened;
                                 }
                                 Err(setup_err) => {
@@ -4361,14 +4378,18 @@ async fn run_app_runtime_account_worker(
             tokio::task::yield_now().await;
         }
     }
+    // Cancel any remaining push-trigger work immediately on any exit path
+    // before joining Welcome waves and fanout tails.
+    push_trigger_runs.cancel();
     // No Welcome wave or secondary fanout tail outlives the worker.
     welcome_runs.end().await;
     fanout_tail_runs.cancel_and_join(None).await;
     // A waiting host check gets the error a queued command gets; no read
     // outlives the worker.
     sign_in_reads.end().await;
-    // No inbox lookup outlives the worker either.
+    // No inbox lookup or push-trigger retry outlives the worker either.
     welcome_route_lookups.end().await;
+    push_trigger_runs.end().await;
     // No inbox check outlives the worker either.
     relay_checks.end().await;
     // Cancel and drain all worker-spawned media HTTP, storage completion,

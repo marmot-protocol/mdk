@@ -993,6 +993,9 @@ pub(crate) struct MarmotAppInner {
     /// remain in the account SQLCipher database.
     pub(crate) sticker_mutation_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     pub(crate) emoji_set_mutation_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Process-wide cooldown and in-flight dedup state for opportunistic
+    /// push-server `kind 10050` inbox relay lookups (#4668).
+    pub(crate) push_server_relay_lookups: Arc<Mutex<client::push::PushServerRelayLookupRegistry>>,
     /// Cancelled for good when the runtime shuts down or storage closes:
     /// every running emoji set install stops and later ones are refused.
     pub(crate) emoji_install_stop: tokio_util::sync::CancellationToken,
@@ -2525,6 +2528,7 @@ impl MarmotApp {
                 relay_list_replication: Arc::default(),
                 sticker_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
                 emoji_set_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
+                push_server_relay_lookups: Arc::default(),
                 emoji_install_stop: tokio_util::sync::CancellationToken::new(),
             }),
         }
@@ -3071,6 +3075,7 @@ impl MarmotApp {
             maintenance_failed_backlog: 0,
             unpublished_welcome_delivery: None,
             detached_welcome_waves: false,
+            push_triggers: Box::default(),
             invite_plan_wake_due: false,
             started_welcome_waves: Vec::new(),
             pending_fanout_tail_hold: std::sync::Mutex::new(None),

@@ -2889,34 +2889,98 @@ pub(crate) fn token_records_by_server_v2(
     })
 }
 
+/// Maximum relay endpoints targeted by a single notification trigger publish,
+/// matching `transport-nostr`'s route endpoint cap (`MAX_RELAY_ENDPOINTS_PER_ROUTE`).
+pub(crate) const MAX_NOTIFICATION_TRIGGER_RELAYS: usize = 16;
+
 /// Choose the relays to publish a notification trigger to for one server.
 ///
-/// Per features/push-notifications.md the relay hints carried in stored token
-/// records are preferred; when none exist the fallback is the notification
-/// server account's published kind-10050 NIP-17 inbox relays. If neither is
-/// available the server is unreachable and the result is empty (the caller
-/// skips it as the genuine last resort). Blank entries are dropped and the
-/// result is de-duplicated with a stable order.
+/// Merges the relay hints carried in stored token records (prioritized first)
+/// with the notification server account's published kind-10050 NIP-17 inbox
+/// relays so a single token `relay_hint` is never a single point of failure
+/// (#4668). Blank entries are dropped and the result is de-duplicated with a
+/// stable order, bounded to [`MAX_NOTIFICATION_TRIGGER_RELAYS`]. When distinct
+/// peer-supplied hints would otherwise overflow the cap, up to half of the
+/// budget is reserved for the server's own kind-10050 inbox relays so peer
+/// hints cannot crowd them out. If neither source provides a relay, the result
+/// is empty.
 pub(crate) fn select_notification_trigger_relays(
     record_relay_hints: &[String],
     server_inbox_relays: &[String],
 ) -> Vec<String> {
-    let hints = dedup_non_empty_relays(record_relay_hints);
-    if !hints.is_empty() {
+    let hints = dedup_capped_trigger_relays(record_relay_hints, MAX_NOTIFICATION_TRIGGER_RELAYS);
+    let inboxes = dedup_capped_trigger_relays(server_inbox_relays, MAX_NOTIFICATION_TRIGGER_RELAYS);
+    if inboxes.is_empty() {
         return hints;
     }
-    dedup_non_empty_relays(server_inbox_relays)
+
+    // Reserve slots against the full server inbox list, deduplicating against
+    // the hints prefix actually retained so an inbox relay that also appeared
+    // beyond the hint cutoff cannot be dropped when peer hints overflow.
+    let guaranteed_inboxes = &inboxes[..inboxes.len().min(MAX_NOTIFICATION_TRIGGER_RELAYS / 2)];
+    let mut keep_hints = hints.len().min(MAX_NOTIFICATION_TRIGGER_RELAYS);
+    while keep_hints > 0 {
+        let missing_guaranteed = guaranteed_inboxes
+            .iter()
+            .filter(|relay| {
+                !hints[..keep_hints]
+                    .iter()
+                    .any(|hint| transport_nostr::same_relay(hint, relay))
+            })
+            .count();
+        if keep_hints + missing_guaranteed <= MAX_NOTIFICATION_TRIGGER_RELAYS {
+            break;
+        }
+        keep_hints -= 1;
+    }
+
+    let mut merged = hints.into_iter().take(keep_hints).collect::<Vec<_>>();
+    for relay in inboxes {
+        if merged.len() >= MAX_NOTIFICATION_TRIGGER_RELAYS {
+            break;
+        }
+        if !merged
+            .iter()
+            .any(|existing| transport_nostr::same_relay(existing, &relay))
+        {
+            merged.push(relay);
+        }
+    }
+    merged
 }
 
-fn dedup_non_empty_relays(relays: &[String]) -> Vec<String> {
+pub(crate) fn dedup_non_empty_relays_iter<'a>(
+    relays: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
     let mut seen = BTreeSet::new();
     relays
-        .iter()
-        .map(|relay| relay.trim())
+        .into_iter()
+        .map(str::trim)
         .filter(|relay| !relay.is_empty())
-        .filter(|relay| seen.insert(relay.to_owned()))
+        .filter(|relay| seen.insert((*relay).to_owned()))
         .map(str::to_owned)
         .collect()
+}
+
+fn dedup_capped_trigger_relays(relays: &[String], limit: usize) -> Vec<String> {
+    let mut deduped: Vec<String> = Vec::with_capacity(relays.len().min(limit));
+    for relay in relays
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|relay| !relay.is_empty())
+    {
+        if !deduped
+            .iter()
+            .any(|existing| transport_nostr::same_relay(existing, relay))
+        {
+            deduped.push(relay.to_owned());
+            if deduped.len() >= limit {
+                break;
+            }
+        }
+    }
+    deduped
 }
 
 pub(crate) fn unix_now_ms() -> i64 {
