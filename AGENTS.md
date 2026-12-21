@@ -224,11 +224,12 @@ cargo clippy -p <crate> --all-targets --all-features --locked -- -D warnings   #
 just dependents-nextest                                                        # fast mode: changed crates' nextest + cargo check on all reverse dependents
 ```
 
-- `just dependents-nextest` runs fast local verification by default: full nextest suites on every crate you changed
-  (with Canary's test features) plus `cargo check --locked --lib --bins --tests` with default features on shipped
+- `just dependents-nextest` runs fast local verification by default: nextest suites on every crate you changed
+  (with Canary's test features, skipping `marmot-app`'s handful of >=20s serialized/`num-cpus` timer tests unless your
+  diff touches their owning modules) plus `cargo check --locked --lib --bins --tests` with default features on shipped
   reverse-dependent crates (skipping offline `marmot-fuzz` and `convergence-campaign-runner` harnesses unless directly
-  touched or on simulator-only edits), so compile/signature breaks fail locally while reusing `clippy`'s warmed
-  artifacts and post-merge Canary runs the full workspace suite. Pass `--full`
+  touched or on simulator-only edits; feature-gated `test-policy-overrides` code in reverse dependents is checked under
+  `--full` and post-merge Canary). Pass `--full`
   (`just dependents-nextest --full`) when changing a cross-crate `pub` item or core engine/storage invariants (shared
   build inputs select the full workspace automatically). The default `origin/master` base already resolves to the
   correct merge-base for branches cut from `origin/canary` or `origin/master`. Record `just dependents-nextest` in

@@ -137,18 +137,19 @@ cargo clippy -p <crate> --all-targets --all-features --locked -- -D warnings   #
 just dependents-nextest                                                        # fast mode: changed crates' nextest + cargo check on all reverse dependents
 ```
 
-By default `just dependents-nextest` runs in **fast mode**: full `nextest`
-suites on every directly changed crate (with Canary's test features) plus
-`cargo check --locked --lib --bins --tests` with default features on shipped
-reverse-dependent crates (skipping offline `marmot-fuzz` and
-`convergence-campaign-runner` harnesses unless directly touched or on
-simulator-only edits), so cross-crate API/signature breaks fail locally while
-reusing `clippy`'s warmed default-feature artifacts without running 15 minutes
-of downstream e2e suites on leaf changes; continuous bare-metal Canary on
-`mdk-ci-1` runs the full workspace suite after merge. Pass `--full`
-(`just dependents-nextest --full`) whenever your change alters a cross-crate
-`pub` contract, core engine/storage invariants, or shared build inputs (shared
-build inputs automatically select the full workspace). Both `just
+By default `just dependents-nextest` runs in **fast mode**: `nextest` suites on
+every directly changed crate (with Canary's test features, skipping
+`marmot-app`'s handful of >=20s serialized/`num-cpus` real-time retry tests
+unless your diff touches their owning modules) plus `cargo check --locked --lib
+--bins --tests` with default features on shipped reverse-dependent crates
+(skipping offline `marmot-fuzz` and `convergence-campaign-runner` harnesses
+unless directly touched or on simulator-only edits; feature-gated
+`test-policy-overrides` code in reverse dependents is checked under `--full`
+and post-merge Canary). Continuous bare-metal Canary on `mdk-ci-1` runs the
+full workspace suite after merge. Pass `--full` (`just dependents-nextest
+--full`) whenever your change alters a cross-crate `pub` contract, core
+engine/storage invariants, or shared build inputs (shared build inputs
+automatically select the full workspace). Both `just
 dependents-nextest` and `just simulator-smoke` build/check first and then run
 the tests in one of a machine-wide pool of slots at
 `${XDG_CACHE_HOME:-$HOME/.cache}/mdk-verify.lock*` (one per 5 CPUs;
@@ -303,8 +304,8 @@ touched: `git diff --stat "$old_base" origin/master`.
   lists dependents). Rerun only `cargo fmt --all`, `cargo clippy` for
   your crates, and the targeted `cargo nextest` for your change.
 - **Overlap**, or `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`,
-  `.cargo/`, or `vendor/` changed: rerun all of step 2, including the
-  end-to-end smoke and every table row your change matches.
+  `.cargo/`, or `vendor/` changed: rerun all of step 2, including every
+  applicable smoke and table row your change matches.
 
 Keep the rerun short so another merge is less likely to land while it runs;
 `Local-Checks:` names what you reran, and keeps the `just dependents-nextest`

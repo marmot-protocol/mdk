@@ -314,6 +314,61 @@ class DependentsNextestTests(unittest.TestCase):
         shared_cmds = nextest_commands(["Cargo.lock"], WORKSPACE, FEATURES, full=False)
         self.assertEqual(len(packages(shared_cmds[0])), 9)
         self.assertEqual(len(shared_cmds), 2)
+        self.assertEqual(shared_cmds[0][-2:], ["-E", TEST_FILTER])
+
+    def test_fast_mode_skips_unrelated_slow_marmot_app_tests_and_reenables_on_owning_paths(self):
+        # Unrelated `marmot-app` edit skips all 6 slow timer/serialized/num-cpus groups in fast mode.
+        unrelated = nextest_command(["crates/marmot-app/src/external_signer.rs"], WORKSPACE, FEATURES, full=False)
+        self.assertIsNotNone(unrelated)
+        assert unrelated is not None
+        self.assertEqual(unrelated[-2], "-E")
+        expr = unrelated[-1]
+        self.assertTrue(expr.startswith(f"{TEST_FILTER} & not (package(marmot-app) & ("))
+        self.assertIn("selective_history_tests::late_commit", expr)
+        self.assertIn("three_linked_devices_converge_after_competing_edits_and_a_durable_reopen", expr)
+        self.assertIn("blossom_upload_allows_continuous_slow_body_ingest", expr)
+
+        # Touching `media/` or `account_worker/attachments.rs` re-enables the attachment/media slow group
+        # while keeping unrelated slow groups excluded.
+        for path in (
+            "crates/marmot-app/src/media/blossom.rs",
+            "crates/marmot-app/src/runtime/account_worker/attachments.rs",
+        ):
+            with self.subTest(path=path):
+                cmd = nextest_command([path], WORKSPACE, FEATURES, full=False)
+                assert cmd is not None
+                cmd_expr = cmd[-1]
+                self.assertNotIn("blossom_upload_allows_continuous_slow_body_ingest", cmd_expr)
+                self.assertNotIn("attachment_body_idle_deadline_releases_global_capacity_and_retries", cmd_expr)
+                self.assertIn("three_linked_devices_converge_after_competing_edits_and_a_durable_reopen", cmd_expr)
+
+        # Touching `account_worker.rs` re-enables all account-worker/sync/recovery slow groups, leaving only
+        # device-pairing and media excluded.
+        worker_cmd = nextest_command(["crates/marmot-app/src/runtime/account_worker.rs"], WORKSPACE, FEATURES, full=False)
+        assert worker_cmd is not None
+        worker_expr = worker_cmd[-1]
+        self.assertNotIn("selective_history_tests::late_commit", worker_expr)
+        self.assertNotIn("overdue_secondary_groups_", worker_expr)
+        self.assertNotIn("auto_rejoin_keeps_history", worker_expr)
+        self.assertNotIn("a_refused_delivery_stays_fetchable_through_the_catch_up_drain", worker_expr)
+        self.assertIn("three_linked_devices_converge_after_competing_edits_and_a_durable_reopen", worker_expr)
+        self.assertIn("blossom_upload_allows_continuous_slow_body_ingest", worker_expr)
+
+        # `--full` never skips slow `marmot-app` tests.
+        full_cmd = nextest_command(["crates/marmot-app/src/external_signer.rs"], WORKSPACE, FEATURES, full=True)
+        assert full_cmd is not None
+        self.assertEqual(full_cmd[-2:], ["-E", TEST_FILTER])
+
+        # Non-`marmot-app` crates keep the plain `TEST_FILTER`.
+        other_cmd = nextest_command(["crates/transport-nostr/src/lib.rs"], WORKSPACE, FEATURES, full=False)
+        assert other_cmd is not None
+        self.assertEqual(other_cmd[-2:], ["-E", TEST_FILTER])
+
+        # Every owning path prefix referenced by `FAST_MODE_SLOW_APP_TESTS` must exist in the repo.
+        repo_root = SCRIPT_DIR.parent
+        for _predicate, prefixes in dependents_nextest.FAST_MODE_SLOW_APP_TESTS:
+            for prefix in prefixes:
+                self.assertTrue((repo_root / prefix).exists(), f"stale owning path prefix: {prefix}")
 
     def test_fast_mode_promotes_immediate_dependents_for_testless_crates(self):
         graph = metadata({
