@@ -1244,22 +1244,19 @@ mod tests {
                 .shared
                 .local_submission_gate(&owner.account_id_hex);
             let admission = gate.lock_owned().await;
-            let (receipt, witness) = tokio::join!(
-                biased;
-                runtime.media_submission(&owner, "aa", "token"),
-                async move {
-                    let witness = tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        blocking_app_task(|| Ok(())),
-                    ).await;
-                    drop(admission);
-                    witness
-                },
-            );
-            witness
-                .expect("a receipt waiter must leave the blocking thread free")
-                .unwrap();
-            assert!(receipt.unwrap().is_none());
+            let receipt = runtime.media_submission(&owner, "aa", "token");
+            tokio::pin!(receipt);
+            assert!(futures::poll!(&mut receipt).is_pending());
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                blocking_app_task(|| Ok(())),
+            )
+            .await
+            .expect("a receipt waiter must leave the blocking thread free")
+            .unwrap();
+            assert!(futures::poll!(&mut receipt).is_pending());
+            drop(admission);
+            assert!(receipt.await.unwrap().is_none());
         });
     }
 

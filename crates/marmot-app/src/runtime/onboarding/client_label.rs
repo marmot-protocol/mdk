@@ -196,6 +196,9 @@ mod tests {
         // Grapheme rules never break before a combining mark or a joiner, so
         // these are single clusters of any length.
         for stack in ["\u{0301}", "\u{200D}"] {
+            let exact = format!("a{}", stack.repeat(15));
+            assert_eq!(client_label(&exact).as_deref(), Some(exact.as_str()));
+            assert_eq!(client_label(&format!("{exact}{stack}")), None);
             assert_eq!(client_label(&format!("a{}", stack.repeat(50_000))), None);
             assert_eq!(
                 client_label(&format!("Chat a{}", stack.repeat(50_000))).as_deref(),

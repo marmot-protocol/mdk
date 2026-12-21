@@ -9,6 +9,7 @@ struct Fixture {
     runtime: MarmotAppRuntime,
     account_id: String,
     store: SqliteAccountStorage,
+    relay: Arc<crate::tests::ScriptedPushRelayClient>,
 }
 impl Fixture {
     fn new(count: usize) -> Self {
@@ -26,8 +27,9 @@ impl Fixture {
         let account = AccountHome::open(dir.path())
             .create_account("alice")
             .unwrap();
+        let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
         let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+            .with_test_relay_client(relay.clone());
         if let Some(base_ms) = clock_base_ms {
             app = app.with_virtual_chat_list_clock(base_ms);
         }
@@ -101,6 +103,7 @@ impl Fixture {
             runtime,
             account_id: account.account_id_hex,
             store,
+            relay,
         }
     }
     fn signal(&self) {
@@ -539,10 +542,9 @@ async fn four_views_suppress_invite_and_left_badges_without_erasing_read_intent(
         assert_eq!(sub.snapshot.view, view);
         assert_eq!(ids(&sub.snapshot), expected);
         for row in &sub.snapshot.rows {
-            assert_eq!(
-                row.row.has_unread,
-                !row.row.pending_confirmation && view != ChatListView::Left
-            );
+            let visible = matches!(row.row.group_id_hex.as_str(), "0000" | "0002");
+            assert_eq!(row.row.has_unread, visible);
+            assert_eq!(row.row.manually_marked_unread, visible);
         }
     }
     assert!(
@@ -1454,6 +1456,13 @@ async fn avatar_batches_are_local_bounded_and_update_attached_windows_after_lag(
     );
     f.runtime.clear_avatar_cache("alice").await.unwrap();
     let cleared = next(&mut sub).await;
+    assert_eq!(ids(&cleared), ids(&sub.snapshot));
+    for (before, after) in sub.snapshot.rows.iter().zip(&cleared.rows) {
+        assert_eq!(
+            after.avatar_asset.as_ref().map(|a| &a.target),
+            before.avatar_asset.as_ref().map(|a| &a.target)
+        );
+    }
     assert!(
         cleared
             .rows
@@ -1496,6 +1505,13 @@ async fn avatar_batches_are_local_bounded_and_update_attached_windows_after_lag(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn draft_preview_updates_both_list_contracts_without_reordering_or_network() {
     let f = Fixture::with_base_rows(3, true);
+    f.runtime.reconcile_accounts().await.unwrap();
+    f.runtime
+        .accounts()
+        .wait_for_account_network_startup_to_settle("alice")
+        .await
+        .unwrap();
+    assert!(f.relay.subscription_count() > 0);
     let mut window = f
         .runtime
         .open_chat_list_window("alice", ChatListView::Chats, Some(3))
@@ -1506,7 +1522,18 @@ async fn draft_preview_updates_both_list_contracts_without_reordering_or_network
         .open_presented_chat_list("alice", false)
         .await
         .unwrap();
+    let activity = || {
+        (
+            f.relay.attempted_events().len(),
+            f.relay.subscription_count(),
+            f.relay
+                .connection_reads
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
+    };
+    let baseline = activity();
     let original = window.snapshot.clone();
+    assert_eq!(original.rows.len(), 3);
     let group = original.rows[0].row.group_id_hex.clone();
     f.app
         .save_message_draft("alice", &group, "first draft", None, vec![])
@@ -1568,6 +1595,7 @@ async fn draft_preview_updates_both_list_contracts_without_reordering_or_network
         .unwrap();
     assert_eq!(reopened.snapshot.rows[0].preview, row.preview);
     f.runtime.shutdown_and_close().await.unwrap();
+    assert_eq!(activity(), baseline);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2079,35 +2107,36 @@ async fn invalid_queries_fail_before_any_read() {
         MAX_CHAT_LIST_FILTER_GROUP_IDS
             + 1
     ]));
-    assert!(matches!(
-        f.runtime.open_chat_list_window("alice", too_many.clone(), None).await,
-        Err(ChatListWindowError::App(error))
-            if matches!(error.as_ref(), AppError::InvalidChatListQuery(ChatListQueryError::TooManyGroupIds))
-    ));
-    assert!(matches!(
-        f.runtime.chat_list_ids("alice", too_many).await,
-        Err(AppError::InvalidChatListQuery(
-            ChatListQueryError::TooManyGroupIds
-        ))
-    ));
-    assert!(matches!(
-        f.runtime
-            .chat_list_ids(
-                "alice",
-                filtered(ChatListFilter::GroupIds(vec!["zz".into()]))
-            )
-            .await,
-        Err(AppError::Hex(_))
-    ));
-    // Message text scans history: select-all accepts it, a window refuses it.
     let messages = filtered(ChatListFilter::Not(Box::new(ChatListFilter::MessageText(
         "anything".into(),
     ))));
-    assert!(matches!(
-        f.runtime.open_chat_list_window("alice", messages.clone(), None).await,
-        Err(ChatListWindowError::App(error))
-            if matches!(error.as_ref(), AppError::InvalidChatListQuery(ChatListQueryError::MessageTextInWindow))
-    ));
+    for account in ["alice", "absent"] {
+        assert!(matches!(
+            f.runtime.open_chat_list_window(account, too_many.clone(), None).await,
+            Err(ChatListWindowError::App(error))
+                if matches!(error.as_ref(), AppError::InvalidChatListQuery(ChatListQueryError::TooManyGroupIds))
+        ));
+        assert!(matches!(
+            f.runtime.chat_list_ids(account, too_many.clone()).await,
+            Err(AppError::InvalidChatListQuery(
+                ChatListQueryError::TooManyGroupIds
+            ))
+        ));
+        assert!(matches!(
+            f.runtime
+                .chat_list_ids(
+                    account,
+                    filtered(ChatListFilter::GroupIds(vec!["zz".into()]))
+                )
+                .await,
+            Err(AppError::Hex(_))
+        ));
+        assert!(matches!(
+            f.runtime.open_chat_list_window(account, messages.clone(), None).await,
+            Err(ChatListWindowError::App(error))
+                if matches!(error.as_ref(), AppError::InvalidChatListQuery(ChatListQueryError::MessageTextInWindow))
+        ));
+    }
     assert_eq!(
         f.runtime
             .chat_list_ids("alice", messages)
