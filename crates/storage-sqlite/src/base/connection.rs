@@ -3010,7 +3010,7 @@ mod tests {
                         inner.put_group(&sample_group(gid(2), 1, 1))?;
                         Err(StorageError::Backend("abandon the inner unit".into()))
                     });
-                assert!(inner.is_err());
+                assert!(matches!(&inner, Err(StorageError::Backend(detail)) if detail == "abandon the inner unit"), "{inner:?}");
                 outer.with_group_savepoint(&gid(3), "unused-fallback", |inner| {
                     inner.put_group(&sample_group(gid(3), 1, 1))
                 })
@@ -3018,7 +3018,10 @@ mod tests {
             .unwrap();
         assert!(!store.connection.is_current_thread_transaction_owner());
         assert!(store.get_group(&gid(1)).is_ok());
-        assert!(store.get_group(&gid(2)).is_err());
+        assert!(matches!(
+            store.get_group(&gid(2)),
+            Err(StorageError::NotFound)
+        ));
         assert!(store.get_group(&gid(3)).is_ok());
 
         let failed: StorageResult<()> =
@@ -3026,9 +3029,15 @@ mod tests {
                 storage.put_group(&sample_group(gid(4), 1, 1))?;
                 Err(StorageError::Backend("abandon the unit".into()))
             });
-        assert!(failed.is_err());
+        assert!(
+            matches!(&failed, Err(StorageError::Backend(detail)) if detail == "abandon the unit"),
+            "{failed:?}"
+        );
         assert!(!store.connection.is_current_thread_transaction_owner());
-        assert!(store.get_group(&gid(4)).is_err());
+        assert!(matches!(
+            store.get_group(&gid(4)),
+            Err(StorageError::NotFound)
+        ));
     }
 
     #[test]
@@ -3109,12 +3118,15 @@ mod tests {
                         inner.put_message(&sample_message(mid(1), gid(1), 2))?;
                         Err(StorageError::Backend("abandon the unit".into()))
                     });
-                assert!(failed.is_err());
+                assert!(matches!(&failed, Err(StorageError::Backend(detail)) if detail == "abandon the unit"), "{failed:?}");
                 outer.put_group(&sample_group(gid(2), 1, 1))
             })
             .unwrap();
         assert_eq!(store.get_group(&gid(1)).unwrap().epoch, EpochId(1));
-        assert!(store.get_message(&mid(1)).is_err());
+        assert!(matches!(
+            store.get_message(&mid(1)),
+            Err(StorageError::NotFound)
+        ));
         assert!(store.get_group(&gid(2)).is_ok());
         assert!(store.list_group_snapshots(&gid(1)).unwrap().is_empty());
 
@@ -3182,6 +3194,7 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let shared = store.connection.clone();
         let connection_guard = shared.inner.connection.lock().unwrap();
+        *lock_unpoisoned(&shared.inner.transaction_owner) = Some(std::thread::current().id());
         let (lock_returned_tx, lock_returned_rx) = mpsc::channel();
         let worker_connection = shared.clone();
         let worker = std::thread::spawn(move || {
@@ -3189,23 +3202,23 @@ mod tests {
             lock_returned_tx.send(()).unwrap();
         });
 
-        std::thread::sleep(Duration::from_millis(100));
-        {
-            let mut owner = shared
-                .inner
-                .transaction_owner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *owner = Some(std::thread::current().id());
+        wait_until_parked(&shared, 1);
+        shared.clear_transaction_owner();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while shared.inner.transaction_waiters.load(Ordering::SeqCst) != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker never left the first owner gate"
+            );
+            std::thread::yield_now();
         }
+        *lock_unpoisoned(&shared.inner.transaction_owner) = Some(std::thread::current().id());
         drop(connection_guard);
-
-        assert!(
-            lock_returned_rx
-                .recv_timeout(Duration::from_millis(100))
-                .is_err(),
-            "non-owner connection lock entered another thread's transaction",
-        );
+        wait_until_parked(&shared, 1);
+        assert!(matches!(
+            lock_returned_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
 
         shared.clear_transaction_owner();
         lock_returned_rx
@@ -3381,34 +3394,66 @@ mod tests {
         let closure_calls = Arc::new(AtomicU32::new(0));
         let worker_calls = closure_calls.clone();
         let worker_store = writer.clone();
-        let (closure_done_tx, closure_done_rx) = mpsc::channel();
+        thread_local! {
+            static BUSY: std::cell::OnceCell<mpsc::Sender<mpsc::Sender<()>>> = const { std::cell::OnceCell::new() };
+        }
+        let (busy_tx, busy_rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             worker_store.with_transaction(|storage| {
                 worker_calls.fetch_add(1, Ordering::SeqCst);
                 insert_boundary_probe(storage, 1)?;
-                closure_done_tx.send(()).unwrap();
+                BUSY.with(|signal| signal.set(busy_tx).unwrap());
+                storage
+                    .lock()?
+                    .busy_handler(Some(|_| {
+                        BUSY.with(|signal| {
+                            let (resume_tx, resume_rx) = mpsc::channel();
+                            if signal.get().unwrap().send(resume_tx).is_ok() {
+                                let _ = resume_rx.recv_timeout(Duration::from_secs(5));
+                            }
+                        });
+                        false
+                    }))
+                    .unwrap();
                 Ok::<_, StorageError>(())
             })
         });
 
-        closure_done_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("writer closure should reach the contended COMMIT");
+        let await_busy = || {
+            busy_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("SQLite did not report a busy COMMIT")
+        };
+        let first = await_busy();
 
         let waiting_store = writer.clone();
         let (lock_acquired_tx, lock_acquired_rx) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            let _guard = waiting_store.lock().unwrap();
+            let guard = waiting_store.lock().unwrap();
+            assert!(
+                guard.is_autocommit(),
+                "waiter entered the uncommitted transaction"
+            );
+
             lock_acquired_tx.send(()).unwrap();
         });
-        assert!(
-            lock_acquired_rx
-                .recv_timeout(Duration::from_millis(60))
-                .is_err(),
-            "transaction ownership must remain held while COMMIT is retrying",
-        );
-
+        let assert_excluded = || {
+            assert_eq!(
+                *lock_unpoisoned(&writer.connection.inner.transaction_owner),
+                Some(worker.thread().id())
+            );
+            wait_until_parked(&writer.connection, 1);
+            assert!(matches!(
+                lock_acquired_rx.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+        };
+        assert_excluded();
+        first.send(()).unwrap();
+        let retry = await_busy();
+        assert_excluded();
         reader.lock().unwrap().execute_batch("COMMIT").unwrap();
+        retry.send(()).unwrap();
         worker
             .join()
             .unwrap()

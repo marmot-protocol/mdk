@@ -410,9 +410,6 @@
     "crates/storage-sqlite/src/app/transport/user_blocks.rs": {
       "sleep": 1
     },
-    "crates/storage-sqlite/src/base/connection.rs": {
-      "sleep": 1
-    },
     "crates/storage-sqlite/src/base/migrations.rs": {
       "sleep": 2
     },

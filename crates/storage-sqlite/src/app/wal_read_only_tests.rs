@@ -568,7 +568,10 @@ fn same_thread_ui_reads_inside_transaction_see_uncommitted_writes_and_rollback()
         assert!(in_tx_group.disbanded);
         Err(StorageError::Backend("force rollback".into()))
     });
-    assert!(outcome.is_err());
+    assert!(
+        matches!(&outcome, Err(StorageError::Backend(detail)) if detail == "force rollback"),
+        "{outcome:?}"
+    );
 
     // After rollback, RO reads see neither the rolled-back rows nor the
     // uncommitted device-label publish (`after_commit` discarded it).
@@ -818,7 +821,31 @@ fn account_group_state_reads_group_and_leave_request_from_one_snapshot() {
     let reader_app = store.app_storage();
     let done = Arc::new(AtomicBool::new(false));
     let reader_done = done.clone();
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     let (started_tx, started_rx) = mpsc::channel();
+    let (committed_tx, committed_rx) = mpsc::channel();
+    let (leaving_tx, leaving_rx) = mpsc::channel();
+    let mut pause = Some(started_tx);
+    store
+        .connection
+        .lock_read_only()
+        .unwrap()
+        .authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(
+                ctx.action,
+                AuthAction::Read {
+                    table_name: "cgka_leave_requests",
+                    ..
+                }
+            ) && let Some(started) = pause.take()
+                && (started.send(()).is_err()
+                    || committed_rx.recv_timeout(Duration::from_secs(5)).is_err())
+            {
+                return Authorization::Deny;
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
     let reader = std::thread::spawn(move || {
         let mut reads = 0usize;
         loop {
@@ -856,7 +883,10 @@ fn account_group_state_reads_group_and_leave_request_from_one_snapshot() {
             }
             reads += 1;
             if reads == 1 {
-                let _ = started_tx.send(());
+                assert_eq!(state.group.profile_name, "Alpha Room");
+            } else if reads == 2 {
+                assert_eq!(state.group.profile_name, "Leaving 1");
+                leaving_tx.send(()).unwrap();
             }
             if reader_done.load(Ordering::Acquire) {
                 break;
@@ -866,7 +896,7 @@ fn account_group_state_reads_group_and_leave_request_from_one_snapshot() {
     });
     started_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("reader did not start");
+        .expect("reader did not reach the leave request");
 
     let gid = group_id();
     for step in 1u64..=50 {
@@ -904,6 +934,12 @@ fn account_group_state_reads_group_and_leave_request_from_one_snapshot() {
                 Ok(())
             })
             .unwrap();
+        if step == 1 {
+            committed_tx.send(()).unwrap();
+            leaving_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("reader did not see Leaving 1");
+        }
     }
 
     done.store(true, Ordering::Release);
