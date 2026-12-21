@@ -331,18 +331,9 @@ fn png_strips_metadata_chunks_preserves_color_apng_and_canonical_orientation() {
     assert!(contains_subslice(&cleaned, &srgb));
     assert!(!contains_subslice(&cleaned, b"tIME"));
 
-    let canonical_exif = &cleaned[33..71];
-    assert_eq!(
-        &canonical_exif[..34],
-        b"\0\0\0\x1aeXIfMM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0"
-    );
-    let mut crc_hasher = crc32fast::Hasher::new();
-    crc_hasher.update(b"eXIf");
-    crc_hasher.update(&canonical_exif[8..34]);
-    assert_eq!(
-        u32::from_be_bytes(canonical_exif[34..38].try_into().unwrap()),
-        crc_hasher.finalize()
-    );
+    let canonical_exif = b"\0\0\0\x1aeXIfMM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\
+                           \0\x06\0\0\0\0\0\0\xd6\x67\x4b\x69";
+    assert_eq!(&cleaned[33..33 + canonical_exif.len()], canonical_exif);
     assert_2x1(&cleaned, "image/png");
 
     // Second pass is zero-copy Unchanged.

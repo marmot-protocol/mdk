@@ -24,6 +24,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 use sha2::{Digest, Sha256};
 
+use crate::image_inspect::png_crc32;
+
 const SCAN_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_CONTAINER_BLOCKS: usize = 65_536;
 /// Bound how much of a single EXIF chunk/segment is read to locate IFD0's
@@ -546,18 +548,6 @@ fn minimal_jpeg_exif_app1(orientation: u8) -> Vec<u8> {
     out.extend_from_slice(EXIF_HEADER);
     out.extend_from_slice(&tiff);
     out
-}
-
-fn png_crc32(kind: &[u8; 4], payload: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
-    for &byte in kind.iter().chain(payload.iter()) {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
 }
 
 fn minimal_png_exif_chunk(orientation: u8) -> Vec<u8> {

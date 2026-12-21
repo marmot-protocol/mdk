@@ -123,6 +123,46 @@ pub fn inspect_image(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
     Ok(inspected)
 }
 
+pub(crate) fn png_crc32(kind: &[u8], payload: &[u8]) -> u32 {
+    // Row n gives each byte's CRC contribution with n more bytes in the block.
+    static TABLE: [[u32; 256]; 16] = {
+        let mut table = [[0; 256]; 16];
+        let mut byte = 0;
+        while byte < 256 {
+            let mut crc = byte as u32;
+            let mut row = 0;
+            while row < 16 {
+                let mut bit = 0;
+                while bit < 8 {
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+                    bit += 1;
+                }
+                table[row][byte] = crc;
+                row += 1;
+            }
+            byte += 1;
+        }
+        table
+    };
+
+    let mut crc = u32::MAX;
+    for bytes in [kind, payload] {
+        let (blocks, tail) = bytes.as_chunks::<16>();
+        for block in blocks {
+            let mut next = 0;
+            for (i, &byte) in block.iter().enumerate() {
+                next ^= TABLE[15 - i][usize::from(byte ^ crc as u8)];
+                crc >>= 8;
+            }
+            crc = next;
+        }
+        for &byte in tail {
+            crc = (crc >> 8) ^ TABLE[0][usize::from(byte ^ crc as u8)];
+        }
+    }
+    !crc
+}
+
 fn inspect_png(bytes: &[u8], policy: ImagePolicy) -> Result<InspectedImage, ImageRejection> {
     if bytes.len() < 33 || bytes.get(12..16) != Some(b"IHDR") {
         return Err(malformed("invalid PNG image"));
@@ -167,7 +207,8 @@ fn inspect_png(bytes: &[u8], policy: ImagePolicy) -> Result<InspectedImage, Imag
             {
                 return Err(malformed("unexpected PNG chunk before image data"));
             }
-            if crc32fast::hash(&bytes[offset + 4..chunk_end - 4]) != be_u32(bytes, chunk_end - 4)? {
+            let payload = &bytes[offset + 8..chunk_end - 4];
+            if png_crc32(kind, payload) != be_u32(bytes, chunk_end - 4)? {
                 return Err(malformed("invalid PNG chunk checksum"));
             }
         }
@@ -754,6 +795,25 @@ pub(crate) mod test_images {
 mod tests {
     use super::test_images::*;
     use super::*;
+
+    #[test]
+    fn only_avatars_check_png_checksums_and_only_before_idat() {
+        let base = include_bytes!("../tests/fixtures/images/2x1.png");
+        let text = b"\0\0\0\x2btEXtAuthor\0abcdefghijklmnopqrstuvwxyz0123456789\xfb\x59\x88\x76";
+        let mut png = [&base[..33], text, &base[33..]].concat();
+        let avatar = |bytes: &[u8]| ImageFormat::Png.avatar_dimensions(bytes);
+        assert_eq!(avatar(&png), Ok((2, 1)));
+
+        let checksum = 33 + text.len() - 1;
+        png[checksum] ^= 1;
+        assert_eq!(avatar(&png), Err(malformed("invalid PNG chunk checksum")));
+        assert_eq!(inspect_image(&png).unwrap(), inspect_image(base).unwrap());
+
+        png[checksum] ^= 1;
+        let idat_checksum = png.len() - 12 - 1;
+        png[idat_checksum] ^= 1;
+        assert_eq!(avatar(&png), Ok((2, 1)));
+    }
 
     #[test]
     fn image_inspection_enforces_dimensions_and_animation_limits() {
