@@ -5539,8 +5539,13 @@ mod tests {
             component_id: NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
             data: vec![0x64, 0x7a],
         };
-        assert!(refuse_local_group_context_entry(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID).is_err());
-        assert!(validate_initial_app_component(&bad_component).is_err());
+        for result in [
+            refuse_local_group_context_entry(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID),
+            validate_initial_app_component(&bad_component),
+        ] {
+            assert!(matches!(result, Err(EngineError::Other(msg))
+                if msg == "app component 0x8014 lives only in LeafNodes and cannot be set in GroupContext"));
+        }
 
         let required_ctx = CurrentContext {
             components: &[
@@ -5551,13 +5556,10 @@ mod tests {
             ..CURRENT
         }
         .extensions(None);
-        let err =
-            validate_current_profile_group_context(&required_ctx, "required 0x8014").unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("unsupported required component 0x8014"),
-            "{err}"
-        );
+        assert!(matches!(
+            validate_current_profile_group_context(&required_ctx, "required 0x8014"),
+            Err(EngineError::Other(msg)) if msg == "invalid current-profile required 0x8014: unsupported required component 0x8014"
+        ));
 
         let base_dict = admin_dictionary(&[GROUP_ADMIN_POLICY_COMPONENT_ID]);
         let (mut r_alice, mut r_bob) = raw_two_member_group(base_dict, &[], &[]);
@@ -5636,15 +5638,39 @@ mod tests {
         let mut gi_dict = AppDataDictionary::new();
         gi_dict.insert(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, vec![0x01; 8]);
         let gi_ext = AppDataDictionaryExtension::new(gi_dict);
-        let gi_result = validate_joined_group_invariants(&r_bob.group, Some(&gi_ext));
-        assert!(
-            !gi_result.is_err_and(|err| err.to_string().contains("0x8014")),
-            "a GroupInfo 0x8014 entry is opaque to the joiner"
-        );
+        validate_joined_group_invariants(&r_bob.group, Some(&gi_ext))
+            .expect("a GroupInfo 0x8014 entry is opaque to the joiner");
+
+        let mut forbidden = AppDataDictionary::new();
+        forbidden.insert(GROUP_REINIT_COMPONENT_ID, vec![0x01; 8]);
+        let forbidden = AppDataDictionaryExtension::new(forbidden);
+        assert!(matches!(
+            validate_joined_group_invariants(&r_bob.group, Some(&forbidden)),
+            Err(EngineError::Serialize(msg)) if msg == "invalid reinit state: GroupInfo app_data_dictionary carries 0x8010"
+        ));
     }
 
     #[test]
     fn current_profile_public_constants_align_with_v2_baseline_and_validator() {
+        let context = CurrentContext {
+            components: &CURRENT_PROFILE_REQUIRED_APP_COMPONENTS,
+            ..CURRENT
+        };
+        let required =
+            validate_current_profile_group_context(&context.extensions(None), "V2 founding group")
+                .unwrap();
+        assert_eq!(
+            required,
+            AppComponentSet::new([
+                GROUP_ADMIN_POLICY_COMPONENT_ID,
+                ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+            ])
+        );
+        assert_eq!(
+            CURRENT_PROFILE_LEAF_ONLY_APP_COMPONENTS,
+            [ACCOUNT_IDENTITY_PROOF_COMPONENT_ID]
+        );
+
         for state_component in CURRENT_PROFILE_REQUIRED_GROUP_CONTEXT_STATE_COMPONENTS {
             assert!(CURRENT_PROFILE_REQUIRED_APP_COMPONENTS.contains(&state_component));
         }

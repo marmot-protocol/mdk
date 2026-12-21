@@ -423,6 +423,15 @@ mod tests {
         let context = ConvergenceInputContext::from_inputs([commit, proposal]);
 
         assert!(context.is_potentially_selection_relevant(proposal));
+        use ConvergencePassMemberRole::{CommitEdge, ProposalDependency};
+        let mut members = [
+            member(CommitEdge, 3, 1),
+            member(ProposalDependency, 4, 3),
+            member(CommitEdge, 5, 4),
+        ];
+        assert!(!scan_selection_relevance(&members, proposal));
+        members[0] = member(CommitEdge, 4, 1);
+        assert!(scan_selection_relevance(&members, proposal));
         assert!(!context.opens_pass(proposal));
         assert!(!context.gates_outbound(proposal));
     }
@@ -477,6 +486,18 @@ mod tests {
         assert!(!context.gates_outbound(deferred));
         assert!(context.opens_pass(fresh));
         assert!(context.gates_outbound(fresh));
+
+        let witness = input(
+            ConvergencePassMemberRole::AppWitnessCandidate,
+            4,
+            MessageState::Created,
+            3,
+        );
+        let uncontested = ConvergenceInputContext::from_inputs([fresh]);
+        assert!(!uncontested.opens_pass(witness));
+        assert!(!uncontested.gates_outbound(witness));
+        assert!(context.opens_pass(witness));
+        assert!(context.gates_outbound(witness));
     }
 
     #[test]

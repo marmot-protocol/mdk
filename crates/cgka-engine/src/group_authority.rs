@@ -290,7 +290,7 @@ mod tests {
         let (engine, group) = fixture();
         let initial = engine.group_authority(&group).unwrap();
         let mut record = engine.storage.get_group(&group).unwrap();
-        engine
+        let error = engine
             .storage
             .with_transaction(|store| {
                 record.unrecoverable = true;
@@ -299,6 +299,7 @@ mod tests {
                 Err::<(), EngineError>(EngineError::Other("rollback".into()))
             })
             .unwrap_err();
+        assert!(matches!(error, EngineError::Other(msg) if msg == "rollback"));
         assert_eq!(engine.group_authority(&group).unwrap(), initial);
         record.unrecoverable = false;
         record.removed = true;
