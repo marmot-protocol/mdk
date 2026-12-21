@@ -103,6 +103,12 @@ fn group_messages_since(relay: &ScriptedPushRelayClient, from: usize) -> Vec<Nos
         .collect()
 }
 
+fn close_device(device: Device) -> (MarmotApp, String, String, usize) {
+    let app = device.client.app.clone();
+    drop(device.client);
+    (app, device.label, device.account_id_hex, device.cursor)
+}
+
 /// The adder relays an offline member's record and tombstone exactly as the
 /// owner signed them, and the new member applies both after verifying Bob's
 /// signatures, though Alice sent them.
@@ -239,13 +245,12 @@ async fn owed_snapshot_is_sent_after_a_restart() {
         _dir,
         relay,
         group,
-        alice,
+        mut alice,
         bob,
         mut carol,
         ..
     } = Fixture::new().await;
     let group_hex = hex::encode(group.as_slice());
-    let mut alice = alice;
     alice.invite(&group, &[carol.account_id_hex.as_str()]).await;
     let mut alice = alice.reopen().await;
     assert!(owed(&alice, &group_hex).is_some());
@@ -488,13 +493,7 @@ async fn unhydrated_group_keeps_its_owed_snapshot() {
     alice.invite(&group, &[carol.account_id_hex.as_str()]).await;
     // Leave the snapshot as the only push work.
     alice.client.share_push_registration().await.unwrap();
-    let app = alice.client.app.clone();
-    let (label, account_id_hex, cursor) = (
-        alice.label.clone(),
-        alice.account_id_hex.clone(),
-        alice.cursor,
-    );
-    drop(alice);
+    let (app, label, account_id_hex, cursor) = close_device(alice);
 
     let plane = transport_nostr::MarmotRelayPlane::new(None, relay.clone());
     let mut alice = app
@@ -526,9 +525,7 @@ async fn unhydrated_group_keeps_its_owed_snapshot() {
     assert!(!alice.client.send_owed_push_snapshots().await);
     assert!(group_message_count(&relay) > before);
     assert_eq!(owed(&alice, &group_hex), None);
-    carol.join(&relay, &group).await;
-    carol.receive(&relay).await;
-    assert!(carol.token_leaves(&group).contains(&bob.leaf(&group)));
+    assert_offline_record_delivered(&mut carol, &bob, &group, &relay).await;
 }
 
 /// A disband that is still in progress can fail and leave the group going, so

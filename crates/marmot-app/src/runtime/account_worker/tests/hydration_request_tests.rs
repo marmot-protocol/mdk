@@ -52,6 +52,17 @@ async fn within_hold<T>(read: &str, call: impl std::future::Future<Output = T>) 
 /// A read answers from the acknowledging version: live for a group that
 /// hydrates, `UnknownGroup` for one its hydration quarantines. Each asks
 /// the worker once, and a read of a group already hydrated asks nothing.
+fn empty_group(client: &mut crate::AppClient, name: &'static str) -> impl Future<Output = GroupId> {
+    crate::client::boxed(move || async move {
+        client
+            .create_group(name, &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("a group with no other members")
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hydration_is_acknowledged_as_live_and_quarantined() {
     let dir = tempfile::tempdir().unwrap();
@@ -61,21 +72,12 @@ async fn hydration_is_acknowledged_as_live_and_quarantined() {
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let fixture = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(relay.clone());
-    let mut groups = Vec::new();
-    {
+    let (live, damaged) = {
         let mut client = fixture.client("alice").await.unwrap();
-        for name in ["live", "damaged"] {
-            groups.push(
-                client
-                    .create_group(name, &[])
-                    .await
-                    .unwrap()
-                    .operation
-                    .expect("a group with no other members"),
-            );
-        }
-    }
-    let [live, damaged] = groups.try_into().unwrap();
+        let live = empty_group(&mut client, "live").await;
+        let damaged = empty_group(&mut client, "damaged").await;
+        (live, damaged)
+    };
     // A protocol profile the stored MLS group does not carry fails its
     // hydration, which quarantines it.
     let storage = fixture.account_storage("alice").unwrap();
@@ -245,6 +247,26 @@ async fn groups_with_stranded_commits_with_config(
     groups
 }
 
+async fn wait_for_publication(
+    app: &MarmotApp,
+    relay: &ScriptedPushRelayClient,
+    events: &mut crate::RuntimeEventsSubscription,
+    group: &str,
+    message_id: &str,
+) {
+    loop {
+        if let Some(source) = app
+            .timeline_message("alice", group, message_id)
+            .unwrap()
+            .and_then(|row| row.source_message_id_hex)
+        {
+            assert!(relay.published_event_ids().contains(&source));
+            break;
+        }
+        events.recv().await.expect("runtime event stream closed");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_publishes_while_another_chat_and_welcome_inventory_wait() {
     let dir = tempfile::tempdir().unwrap();
@@ -273,17 +295,7 @@ async fn startup_publishes_while_another_chat_and_welcome_inventory_wait() {
             .await
             .unwrap();
         let group = hex::encode(target.as_slice());
-        loop {
-            if let Some(source) = app
-                .timeline_message("alice", &group, &accepted.message_id_hex)
-                .unwrap()
-                .and_then(|row| row.source_message_id_hex)
-            {
-                assert!(relay.published_event_ids().contains(&source));
-                break;
-            }
-            events.recv().await.expect("runtime event stream closed");
-        }
+        wait_for_publication(&app, &relay, &mut events, &group, &accepted.message_id_hex).await;
         runtime
             .unhydrated_group_count_for_test("alice")
             .await
@@ -401,17 +413,7 @@ async fn synchronous_sends_publish_during_hydration_without_waiting_for_secondar
             )
             .await
             .unwrap();
-        loop {
-            if let Some(source) = app
-                .timeline_message("alice", &second, &accepted.message_id_hex)
-                .unwrap()
-                .and_then(|row| row.source_message_id_hex)
-            {
-                assert!(relay.published_event_ids().contains(&source));
-                break;
-            }
-            events.recv().await.expect("runtime event stream closed");
-        }
+        wait_for_publication(&app, &relay, &mut events, &second, &accepted.message_id_hex).await;
         runtime
             .unhydrated_group_count_for_test("alice")
             .await
@@ -842,24 +844,14 @@ async fn a_hydration_request_behind_a_forget_answers_its_group_gone() {
         .create_account("alice")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let groups = {
+    let (forgotten, read) = {
         let fixture = MarmotApp::with_relay(dir.path(), "wss://relay.example")
             .with_test_relay_client(relay.clone());
         let mut client = fixture.client("alice").await.unwrap();
-        let mut groups = Vec::new();
-        for name in ["forgotten", "read"] {
-            groups.push(
-                client
-                    .create_group(name, &[])
-                    .await
-                    .unwrap()
-                    .operation
-                    .expect("a group with no other members"),
-            );
-        }
-        groups
+        let forgotten = empty_group(&mut client, "forgotten").await;
+        let read = empty_group(&mut client, "read").await;
+        (forgotten, read)
     };
-    let [forgotten, read] = groups.try_into().unwrap();
     let runtime = crate::MarmotAppRuntime::new(held_app(&dir, relay));
     runtime.reconcile_accounts().await.unwrap();
 
@@ -1111,18 +1103,10 @@ async fn held_groups(dir: &tempfile::TempDir, relay: Arc<ScriptedPushRelayClient
     let fixture = MarmotApp::with_relays(dir.path(), vec![RELAY_A.to_owned(), RELAY_B.to_owned()])
         .with_test_relay_client(relay.clone());
     let mut client = fixture.client("alice").await.unwrap();
-    let mut groups = Vec::new();
-    for name in ["owed", "quiet", "damaged", "halted"] {
-        groups.push(
-            client
-                .create_group(name, &[])
-                .await
-                .unwrap()
-                .operation
-                .expect("a group with no other members"),
-        );
-    }
-    let [owed, quiet, damaged, halted] = groups.try_into().unwrap();
+    let owed = empty_group(&mut client, "owed").await;
+    let quiet = empty_group(&mut client, "quiet").await;
+    let damaged = empty_group(&mut client, "damaged").await;
+    let halted = empty_group(&mut client, "halted").await;
     relay.make_endpoints_unavailable(&[RELAY_B]);
     client
         .update_group_profile(&owed, Some("owed"), None)

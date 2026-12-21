@@ -675,6 +675,50 @@ fn member_failure_from_resolution_status(
     }
 }
 
+fn bisect_invite_batch(
+    mut members: Vec<String>,
+    tree_mode: StoredInviteTreeMode,
+) -> [StoredInvitePlanBatch; 2] {
+    let right = members.split_off(members.len() / 2);
+    [members, right].map(|members| StoredInvitePlanBatch { members, tree_mode })
+}
+
+fn invite_outcome(
+    plan: StoredInvitePlan,
+    member_outcomes: Vec<MemberResolutionOutcome>,
+    operation: Option<SendSummary>,
+) -> AppInviteMembersOutcome {
+    AppInviteMembersOutcome {
+        result: GroupMemberResult {
+            operation,
+            member_outcomes,
+        },
+        plan: Some(plan.into()),
+    }
+}
+
+fn first_member_failure(plan: &StoredInvitePlan, group_id: &GroupId) -> Option<AppError> {
+    plan.members.iter().find_map(|member| match member.status {
+        StoredInvitePlanMemberStatus::Failed(failure) => Some(app_error_from_member_failure(
+            group_id,
+            &member.account_id_hex,
+            failure,
+        )),
+        _ => None,
+    })
+}
+
+fn save_plan_update(
+    storage: &storage_sqlite::SqliteAppStorage,
+    plan: &mut StoredInvitePlan,
+    ts: u64,
+) -> Result<(), AppError> {
+    plan.updated_at_ms = ts;
+    recompute_plan_status(plan);
+    storage.save_invite_plan(plan)?;
+    Ok(())
+}
+
 fn recompute_plan_status(plan: &mut StoredInvitePlan) {
     if plan.in_flight.is_some() || !plan.pending_batches.is_empty() {
         plan.status = StoredInvitePlanStatus::Active;
@@ -1171,41 +1215,21 @@ impl AppClient {
         );
 
         if plan.status != StoredInvitePlanStatus::Active {
-            if let Some(member) = plan
-                .members
-                .iter()
-                .find(|member| matches!(member.status, StoredInvitePlanMemberStatus::Failed(_)))
-                && let StoredInvitePlanMemberStatus::Failed(failure) = member.status
-            {
-                return Err(app_error_from_member_failure(
-                    group_id,
-                    &member.account_id_hex,
-                    failure,
-                ));
+            if let Some(error) = first_member_failure(&plan, group_id) {
+                return Err(error);
             }
-            return Ok(AppInviteMembersOutcome {
-                result: GroupMemberResult {
-                    operation: None,
-                    member_outcomes,
-                },
-                plan: Some(plan.into()),
-            });
+            return Ok(invite_outcome(plan, member_outcomes, None));
         }
 
         if has_active_plan {
             self.invite_plan_wake_due = true;
-            return Ok(AppInviteMembersOutcome {
-                result: GroupMemberResult {
-                    operation: Some(SendSummary {
-                        published: 0,
-                        message_ids: Vec::new(),
-                        accept_disposition: SendAcceptDisposition::AcceptedPending,
-                        maintenance_disposition: cgka_traits::SendMaintenanceDisposition::Ready,
-                    }),
-                    member_outcomes,
-                },
-                plan: Some(plan.into()),
-            });
+            let pending = SendSummary {
+                published: 0,
+                message_ids: Vec::new(),
+                accept_disposition: SendAcceptDisposition::AcceptedPending,
+                maintenance_disposition: cgka_traits::SendMaintenanceDisposition::Ready,
+            };
+            return Ok(invite_outcome(plan, member_outcomes, Some(pending)));
         }
 
         let drive = self
@@ -1225,29 +1249,14 @@ impl AppClient {
         sync_member_outcomes_from_plan(&plan, &mut member_outcomes);
 
         if drive.confirmed_batches == 0 && plan.status == StoredInvitePlanStatus::Failed {
-            let terminal = plan
-                .members
-                .iter()
-                .find_map(|member| match member.status {
-                    StoredInvitePlanMemberStatus::Failed(failure) => Some(
-                        app_error_from_member_failure(group_id, &member.account_id_hex, failure),
-                    ),
-                    _ => None,
-                })
-                .unwrap_or_else(|| {
-                    AppError::Publish("durable invite plan failed before staging".into())
-                });
+            let terminal = first_member_failure(&plan, group_id).unwrap_or_else(|| {
+                AppError::Publish("durable invite plan failed before staging".into())
+            });
             return Err(terminal);
         }
 
         if drive.confirmed_batches == 0 && plan.status == StoredInvitePlanStatus::Completed {
-            return Ok(AppInviteMembersOutcome {
-                result: GroupMemberResult {
-                    operation: None,
-                    member_outcomes,
-                },
-                plan: Some(plan.into()),
-            });
+            return Ok(invite_outcome(plan, member_outcomes, None));
         }
 
         let accept_disposition = if plan.status != StoredInvitePlanStatus::Active {
@@ -1258,18 +1267,13 @@ impl AppClient {
             SendAcceptDisposition::AcceptedPending
         };
 
-        Ok(AppInviteMembersOutcome {
-            result: GroupMemberResult {
-                operation: Some(SendSummary {
-                    published: drive.confirmed_batches,
-                    message_ids: drive.confirmed_commit_ids,
-                    accept_disposition,
-                    maintenance_disposition: drive.last_maintenance_disposition,
-                }),
-                member_outcomes,
-            },
-            plan: Some(plan.into()),
-        })
+        let summary = SendSummary {
+            published: drive.confirmed_batches,
+            message_ids: drive.confirmed_commit_ids,
+            accept_disposition,
+            maintenance_disposition: drive.last_maintenance_disposition,
+        };
+        Ok(invite_outcome(plan, member_outcomes, Some(summary)))
     }
 
     /// Reconcile a single-Commit fast-path `EventTooLarge` refusal by splitting
@@ -1317,7 +1321,7 @@ impl AppClient {
                         group_id,
                         fallback_admins,
                         member_outcomes,
-                        bisect_batch(selected_accounts, tree_mode).into(),
+                        bisect_invite_batch(selected_accounts, tree_mode).into(),
                         initial_kps,
                         has_active_plan,
                         telemetry,
@@ -1773,9 +1777,7 @@ impl AppClient {
                                 plan.next_attempt_at_ms = now.saturating_add(retry_backoff_ms(
                                     plan.directory_incomplete_attempts,
                                 ));
-                                plan.updated_at_ms = now;
-                                recompute_plan_status(plan);
-                                storage.save_invite_plan(plan)?;
+                                save_plan_update(&storage, plan, now)?;
                                 break;
                             }
                         } else {
@@ -2074,10 +2076,8 @@ impl AppClient {
                     self.note_ratchet_tree_custody_changed();
 
                     let ts = now_ms();
-                    mark_batch_confirmed(plan, &ready_accounts, &commit_id_hex, ts);
-                    plan.updated_at_ms = ts;
-                    recompute_plan_status(plan);
-                    storage.save_invite_plan(plan)?;
+                    confirm_batch_members(plan, &ready_accounts, &commit_id_hex, ts);
+                    save_plan_update(&storage, plan, ts)?;
 
                     outcome.confirmed_batches = outcome.confirmed_batches.saturating_add(1);
                     if let Some(id) = summary.message_ids.into_iter().next() {
@@ -2492,10 +2492,7 @@ impl AppClient {
         let storage = self.app_storage()?;
         let ts = now_ms();
         plan.next_attempt_at_ms = ts.saturating_add(delay_ms);
-        plan.updated_at_ms = ts;
-        recompute_plan_status(plan);
-        storage.save_invite_plan(plan)?;
-        Ok(())
+        save_plan_update(&storage, plan, ts)
     }
 
     async fn confirm_in_flight_batch(
@@ -2512,11 +2509,9 @@ impl AppClient {
             .await;
         self.refresh_group(group_id);
         let ts = now_ms();
-        mark_batch_confirmed(plan, &in_flight.members, commit_id_hex, ts);
+        confirm_batch_members(plan, &in_flight.members, commit_id_hex, ts);
         plan.next_attempt_at_ms = ts;
-        plan.updated_at_ms = ts;
-        recompute_plan_status(plan);
-        storage.save_invite_plan(plan)?;
+        save_plan_update(&storage, plan, ts)?;
         Ok(InFlightResolution::Confirmed(commit_id_hex.to_owned()))
     }
 
@@ -2659,7 +2654,7 @@ impl AppClient {
         if !to_requeue.is_empty() {
             if is_size_refusal && to_requeue.len() > 1 {
                 plan.pending_batches
-                    .splice(0..0, bisect_batch(to_requeue, in_flight.tree_mode));
+                    .splice(..0, bisect_invite_batch(to_requeue, in_flight.tree_mode));
             } else if is_size_refusal && in_flight.members.len() == 1 && to_requeue.len() == 1 {
                 // Only fail with EventTooLarge when the size-refused batch
                 // itself started as a singleton; a multi-member batch that
@@ -2687,9 +2682,7 @@ impl AppClient {
             }
         }
         plan.next_attempt_at_ms = ts;
-        plan.updated_at_ms = ts;
-        recompute_plan_status(plan);
-        storage.save_invite_plan(plan)?;
+        save_plan_update(&storage, plan, ts)?;
         Ok(InFlightResolution::Resolved)
     }
 
@@ -2753,11 +2746,9 @@ impl AppClient {
                 set_member_status(plan, acct, StoredInvitePlanMemberStatus::Pending, ts);
             }
             plan.pending_batches
-                .splice(0..0, bisect_batch(ready_accounts, tree_mode));
+                .splice(..0, bisect_invite_batch(ready_accounts, tree_mode));
             plan.next_attempt_at_ms = ts;
-            plan.updated_at_ms = ts;
-            recompute_plan_status(plan);
-            storage.save_invite_plan(plan)?;
+            save_plan_update(&storage, plan, ts)?;
             return Ok(true);
         }
 
@@ -2776,9 +2767,7 @@ impl AppClient {
             );
         }
         plan.next_attempt_at_ms = ts;
-        plan.updated_at_ms = ts;
-        recompute_plan_status(plan);
-        storage.save_invite_plan(plan)?;
+        save_plan_update(&storage, plan, ts)?;
         Ok(!plan.pending_batches.is_empty())
     }
 
@@ -2808,9 +2797,7 @@ impl AppClient {
             let ts = now_ms();
             plan.retry_attempts = 0;
             plan.next_attempt_at_ms = ts;
-            plan.updated_at_ms = ts;
-            recompute_plan_status(plan);
-            storage.save_invite_plan(plan)?;
+            save_plan_update(&storage, plan, ts)?;
             return Ok(!plan.pending_batches.is_empty());
         }
 
@@ -2849,34 +2836,13 @@ impl AppClient {
             });
             if let Some(batch) = target_batch {
                 for acct in &batch.members {
-                    if matches!(
-                        plan.members
-                            .iter()
-                            .find(|m| m.account_id_hex == *acct)
-                            .map(|m| &m.status),
-                        Some(
-                            StoredInvitePlanMemberStatus::Pending
-                                | StoredInvitePlanMemberStatus::InFlight
-                        )
-                    ) {
-                        set_member_status(
-                            plan,
-                            acct,
-                            StoredInvitePlanMemberStatus::Failed(failure),
-                            ts,
-                        );
+                    if let Some(member) = plan_member_mut(plan, acct) {
+                        fail_unsettled_member(member, failure, ts);
                     }
                 }
             } else {
                 for member in &mut plan.members {
-                    if matches!(
-                        member.status,
-                        StoredInvitePlanMemberStatus::Pending
-                            | StoredInvitePlanMemberStatus::InFlight
-                    ) {
-                        member.status = StoredInvitePlanMemberStatus::Failed(failure);
-                        member.updated_at_ms = ts;
-                    }
+                    fail_unsettled_member(member, failure, ts);
                 }
             }
             plan.retry_attempts = 0;
@@ -2885,9 +2851,7 @@ impl AppClient {
             if plan.pending_batches.is_empty() {
                 plan.terminal_failure_kind = Some(error.privacy_safe_kind().to_owned());
             }
-            plan.updated_at_ms = ts;
-            recompute_plan_status(plan);
-            storage.save_invite_plan(plan)?;
+            save_plan_update(&storage, plan, ts)?;
             tracing::warn!(
                 target: "marmot_app::client",
                 method = "drive_invite_plan",
@@ -2900,22 +2864,17 @@ impl AppClient {
 
         if let Some(batch) = popped_batch {
             for acct in &batch.members {
-                if matches!(
-                    plan.members
-                        .iter()
-                        .find(|m| m.account_id_hex == *acct)
-                        .map(|m| &m.status),
-                    Some(StoredInvitePlanMemberStatus::InFlight)
-                ) {
-                    set_member_status(plan, acct, StoredInvitePlanMemberStatus::Pending, ts);
+                if let Some(member) = plan_member_mut(plan, acct)
+                    && matches!(member.status, StoredInvitePlanMemberStatus::InFlight)
+                {
+                    member.status = StoredInvitePlanMemberStatus::Pending;
+                    member.updated_at_ms = ts;
                 }
             }
             plan.pending_batches.insert(0, batch);
         }
         plan.next_attempt_at_ms = ts.saturating_add(retry_backoff_ms(plan.retry_attempts));
-        plan.updated_at_ms = ts;
-        recompute_plan_status(plan);
-        storage.save_invite_plan(plan)?;
+        save_plan_update(&storage, plan, ts)?;
         tracing::warn!(
             target: "marmot_app::client",
             method = "drive_invite_plan",
@@ -2941,18 +2900,9 @@ impl AppClient {
         plan.pending_batches.clear();
         plan.terminal_failure_kind = terminal_failure_kind.map(str::to_owned);
         for member in &mut plan.members {
-            if matches!(
-                member.status,
-                StoredInvitePlanMemberStatus::Pending | StoredInvitePlanMemberStatus::InFlight
-            ) {
-                member.status = StoredInvitePlanMemberStatus::Failed(failure);
-                member.updated_at_ms = ts;
-            }
+            fail_unsettled_member(member, failure, ts);
         }
-        plan.updated_at_ms = ts;
-        recompute_plan_status(plan);
-        storage.save_invite_plan(plan)?;
-        Ok(())
+        save_plan_update(&storage, plan, ts)
     }
 
     pub(crate) fn group_key_packages_by_account(
@@ -3179,15 +3129,7 @@ fn plan_admin_map(plan: &StoredInvitePlan) -> HashMap<String, bool> {
         .collect()
 }
 
-fn bisect_batch(
-    mut members: Vec<String>,
-    tree_mode: StoredInviteTreeMode,
-) -> [StoredInvitePlanBatch; 2] {
-    let right = members.split_off(members.len() / 2);
-    [members, right].map(|members| StoredInvitePlanBatch { members, tree_mode })
-}
-
-fn mark_batch_confirmed(
+fn confirm_batch_members(
     plan: &mut StoredInvitePlan,
     accounts: &[String],
     commit_id_hex: &str,
@@ -3209,17 +3151,36 @@ fn mark_batch_confirmed(
     plan.directory_incomplete_attempts = 0;
 }
 
+fn fail_unsettled_member(
+    member: &mut StoredInvitePlanMember,
+    failure: StoredInvitePlanMemberFailure,
+    ts: u64,
+) {
+    if matches!(
+        member.status,
+        StoredInvitePlanMemberStatus::Pending | StoredInvitePlanMemberStatus::InFlight
+    ) {
+        member.status = StoredInvitePlanMemberStatus::Failed(failure);
+        member.updated_at_ms = ts;
+    }
+}
+
+fn plan_member_mut<'a>(
+    plan: &'a mut StoredInvitePlan,
+    account_id_hex: &str,
+) -> Option<&'a mut StoredInvitePlanMember> {
+    plan.members
+        .iter_mut()
+        .find(|member| member.account_id_hex == account_id_hex)
+}
+
 fn set_member_status(
     plan: &mut StoredInvitePlan,
     account_id_hex: &str,
     status: StoredInvitePlanMemberStatus,
     updated_at_ms: u64,
 ) {
-    if let Some(member) = plan
-        .members
-        .iter_mut()
-        .find(|member| member.account_id_hex == account_id_hex)
-    {
+    if let Some(member) = plan_member_mut(plan, account_id_hex) {
         member.status = status;
         member.updated_at_ms = updated_at_ms;
     }

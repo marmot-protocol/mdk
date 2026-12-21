@@ -36,21 +36,31 @@ enum InboundReplay {
     Due,
 }
 
+fn client_with_group(
+    dir: &tempfile::TempDir,
+    name: &'static str,
+) -> impl Future<Output = (MarmotApp, crate::AppClient, cgka_traits::GroupId)> {
+    crate::client::boxed(move || async move {
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let mut client = client_on_app_relay_plane(&app, "alice").await;
+        let group = client
+            .create_group(name, &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        (app, client, group)
+    })
+}
+
 async fn assert_restart_schedule(required_acks: usize, replay: InboundReplay) {
     let due_replay = matches!(replay, InboundReplay::Due);
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = client_on_app_relay_plane(&app, "alice").await;
-    let group = client
-        .create_group("queued restart", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, mut client, group) = client_with_group(&dir, "queued restart").await;
     let account = client.runtime.session().self_id();
     if due_replay {
         seed_due_handoff(&app, &mut client, &group).await;
@@ -283,18 +293,7 @@ async fn seed_due_handoff(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn publication_barrier_rejects_unhydrated_inventory() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = client_on_app_relay_plane(&app, "alice").await;
-    let group = client
-        .create_group("deferred inventory", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, client, group) = client_with_group(&dir, "deferred inventory").await;
     drop(client);
     let mut reopened = app
         .local_client_with_relay_plane_and_hydration(
@@ -336,18 +335,7 @@ async fn publication_barrier_rejects_unhydrated_inventory() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn publication_barrier_keeps_pending_mls_after_quorum() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = client_on_app_relay_plane(&app, "alice").await;
-    let group = client
-        .create_group("pending confirmation", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, mut client, group) = client_with_group(&dir, "pending confirmation").await;
     seed_due_handoff(&app, &mut client, &group).await;
     assert_eq!(
         client.convergence_schedule_state(&group).unwrap(),

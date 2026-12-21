@@ -110,6 +110,13 @@ async fn retry(device: &mut Device) -> bool {
         .await
 }
 
+async fn settle_join(device: &mut Device) {
+    device.can_fetch().await;
+    end_join_windows(device);
+    device.client.push_announce_timing.repair_jitter_max = Duration::ZERO;
+    assert!(!retry(device).await);
+}
+
 async fn join_without_repair(fx: &mut Fixture) {
     finish_post_join_fetch(&fx.bob, &fx.group);
     fx.bob.can_fetch().await;
@@ -330,10 +337,7 @@ async fn only_time_the_device_could_fetch_counts_toward_the_window() {
 
 async fn announce_after_join(fx: &mut Fixture) {
     finish_post_join_fetch(&fx.bob, &fx.group);
-    fx.bob.can_fetch().await;
-    end_join_windows(&mut fx.bob);
-    fx.bob.client.push_announce_timing.repair_jitter_max = Duration::ZERO;
-    assert!(!retry(&mut fx.bob).await);
+    settle_join(&mut fx.bob).await;
 }
 
 async fn share_changed_token(fx: &mut Fixture) -> usize {
@@ -554,10 +558,7 @@ async fn settle_then_idle_for_an_hour(fx: &mut Fixture, cut: bool) {
     finish_post_join_fetch(&fx.bob, &group);
     let start = crate::notifications::unix_now_ms();
     fx.bob.client.test_push_now_ms = Some(start);
-    fx.bob.can_fetch().await;
-    end_join_windows(&mut fx.bob);
-    fx.bob.client.push_announce_timing.repair_jitter_max = Duration::ZERO;
-    assert!(!retry(&mut fx.bob).await);
+    settle_join(&mut fx.bob).await;
     fx.bob.client.push_announce_timing.catch_up_settle =
         PushAnnounceTiming::default().catch_up_settle;
     fx.bob.client.test_push_now_ms = Some(start + 15_000);

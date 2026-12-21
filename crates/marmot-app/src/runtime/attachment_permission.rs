@@ -477,6 +477,28 @@ fn notify_policy_change(
     let _ = app.inner.presentation_signals.avatars.send(label);
 }
 
+fn refresh_avatar_policy(
+    shared: &super::RuntimeSharedServices,
+    app: &crate::MarmotApp,
+    storage: &storage_sqlite::SqliteAccountStorage,
+    store: &[u8],
+    account: marmot_account::AccountSummary,
+    now: u64,
+) -> Result<(), AppError> {
+    let fetch_policy = storage.app_storage().automatic_fetch_policy()?;
+    let avatar_filter = shared.attachment_permissions.avatar_work_filter(
+        store,
+        &account.account_id_hex,
+        &app.inner.config,
+        fetch_policy,
+    );
+    storage
+        .app_storage()
+        .sync_avatar_policy_holds(now, &avatar_filter)?;
+    notify_policy_change(shared, app, account.label);
+    Ok(())
+}
+
 impl MarmotAppRuntime {
     fn ensure_host_managed_attachments(&self) -> Result<(), AppError> {
         if self.accounts.app.inner.config.attachment_acquisition_mode
@@ -507,9 +529,8 @@ impl MarmotAppRuntime {
         policy: AutomaticFetchPolicy,
     ) -> Result<(), AppError> {
         let shared = self.shared.clone();
-        let app = self.accounts.app.clone();
         let account_reference = account_ref.to_owned();
-        self.attachment_read(account_ref, move |storage, _| {
+        self.attachment_read_with(account_ref, move |app, _, storage, _| {
             let account = app.account_home().account(&account_reference)?;
             let store = storage.app_storage().attachment_store_identity()?;
             let now = crate::unix_now_seconds();
@@ -534,7 +555,7 @@ impl MarmotAppRuntime {
             storage
                 .app_storage()
                 .sync_avatar_policy_holds(now, &avatar_filter)?;
-            notify_policy_change(&shared, &app, account.label);
+            notify_policy_change(&shared, app, account.label);
             Ok(())
         })
         .await
@@ -545,10 +566,9 @@ impl MarmotAppRuntime {
     /// BEFORE asynchronous evaluation; apply only with the returned generation.
     pub async fn begin_network_class_update(&self, account_ref: &str) -> Result<String, AppError> {
         let shared = self.shared.clone();
-        let app = self.accounts.app.clone();
         let account_reference = account_ref.to_owned();
         let generation = hex::encode(rand::random::<[u8; 32]>());
-        self.attachment_read(account_ref, move |storage, _| {
+        self.attachment_read_with(account_ref, move |app, _, storage, _| {
             let store = storage.app_storage().attachment_store_identity()?;
             let account = app.account_home().account(&account_reference)?;
             if account.signed_out {
@@ -573,17 +593,7 @@ impl MarmotAppRuntime {
             }
             let now = crate::unix_now_seconds();
             storage.app_storage().pause_automatic_attachments(now)?;
-            let fetch_policy = storage.app_storage().automatic_fetch_policy()?;
-            let avatar_filter = shared.attachment_permissions.avatar_work_filter(
-                &store,
-                &account.account_id_hex,
-                &app.inner.config,
-                fetch_policy,
-            );
-            storage
-                .app_storage()
-                .sync_avatar_policy_holds(now, &avatar_filter)?;
-            notify_policy_change(&shared, &app, account.label);
+            refresh_avatar_policy(&shared, app, &storage, &store, account, now)?;
             Ok(generation)
         })
         .await
@@ -598,15 +608,14 @@ impl MarmotAppRuntime {
         network_class: RuntimeNetworkClass,
     ) -> Result<bool, AppError> {
         let shared = self.shared.clone();
-        let app = self.accounts.app.clone();
         let account_reference = account_ref.to_owned();
-        self.attachment_read(account_ref, move |storage, _| {
+        self.attachment_read_with(account_ref, move |app, _, storage, _| {
             let store = storage.app_storage().attachment_store_identity()?;
             let account = app.account_home().account(&account_reference)?;
             if account.signed_out {
                 return Ok(false);
             }
-            let applied = {
+            {
                 let mut map = shared.attachment_permissions.lock();
                 let Some(p) = map.get_mut(&store) else {
                     return Ok(false);
@@ -617,22 +626,19 @@ impl MarmotAppRuntime {
                 p.network_class = Some(network_class);
                 p.legacy_override = None;
                 p.applied = true;
-                true
-            };
-            if applied {
-                let fetch_policy = storage.app_storage().automatic_fetch_policy()?;
-                let avatar_filter = shared.attachment_permissions.avatar_work_filter(
-                    &store,
-                    &account.account_id_hex,
-                    &app.inner.config,
-                    fetch_policy,
-                );
-                storage
-                    .app_storage()
-                    .sync_avatar_policy_holds(crate::unix_now_seconds(), &avatar_filter)?;
-                notify_policy_change(&shared, &app, account.label);
             }
-            Ok(applied)
+            let fetch_policy = storage.app_storage().automatic_fetch_policy()?;
+            let avatar_filter = shared.attachment_permissions.avatar_work_filter(
+                &store,
+                &account.account_id_hex,
+                &app.inner.config,
+                fetch_policy,
+            );
+            storage
+                .app_storage()
+                .sync_avatar_policy_holds(crate::unix_now_seconds(), &avatar_filter)?;
+            notify_policy_change(&shared, app, account.label);
+            Ok(true)
         })
         .await
     }
@@ -661,9 +667,8 @@ impl MarmotAppRuntime {
                 AppError::InvalidEncryptedMedia("invalid trusted fetch sender pubkey".into())
             })?;
         let shared = self.shared.clone();
-        let app = self.accounts.app.clone();
         let account_reference = account_ref.to_owned();
-        self.attachment_read(account_ref, move |storage, _| {
+        self.attachment_read_with(account_ref, move |app, _, storage, _| {
             let account = app.account_home().account(&account_reference)?;
             let now = crate::unix_now_seconds();
             let changed = storage
@@ -677,17 +682,7 @@ impl MarmotAppRuntime {
                         .note_policy_revocation(&store, &account.account_id_hex);
                     storage.app_storage().pause_automatic_attachments(now)?;
                 }
-                let fetch_policy = storage.app_storage().automatic_fetch_policy()?;
-                let avatar_filter = shared.attachment_permissions.avatar_work_filter(
-                    &store,
-                    &account.account_id_hex,
-                    &app.inner.config,
-                    fetch_policy,
-                );
-                storage
-                    .app_storage()
-                    .sync_avatar_policy_holds(now, &avatar_filter)?;
-                notify_policy_change(&shared, &app, account.label);
+                refresh_avatar_policy(&shared, app, &storage, &store, account, now)?;
             }
             Ok(changed)
         })
@@ -698,9 +693,8 @@ impl MarmotAppRuntime {
     /// Revokes in-flight automatic approvals while preserving ready local files.
     pub async fn clear_trusted_fetch_senders(&self, account_ref: &str) -> Result<bool, AppError> {
         let shared = self.shared.clone();
-        let app = self.accounts.app.clone();
         let account_reference = account_ref.to_owned();
-        self.attachment_read(account_ref, move |storage, _| {
+        self.attachment_read_with(account_ref, move |app, _, storage, _| {
             let account = app.account_home().account(&account_reference)?;
             let changed = storage.app_storage().clear_trusted_fetch_senders()?;
             if changed {
@@ -710,17 +704,7 @@ impl MarmotAppRuntime {
                     .attachment_permissions
                     .note_policy_revocation(&store, &account.account_id_hex);
                 storage.app_storage().pause_automatic_attachments(now)?;
-                let fetch_policy = storage.app_storage().automatic_fetch_policy()?;
-                let avatar_filter = shared.attachment_permissions.avatar_work_filter(
-                    &store,
-                    &account.account_id_hex,
-                    &app.inner.config,
-                    fetch_policy,
-                );
-                storage
-                    .app_storage()
-                    .sync_avatar_policy_holds(now, &avatar_filter)?;
-                notify_policy_change(&shared, &app, account.label);
+                refresh_avatar_policy(&shared, app, &storage, &store, account, now)?;
             }
             Ok(changed)
         })
