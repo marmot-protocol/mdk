@@ -793,15 +793,41 @@ mod tests {
         );
     }
 
-    /// The runtime answers the notices from the published read state and
-    /// sends a dismissal to the account worker, which rejects a malformed
-    /// id and finds an unknown one stale.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn runtime_serves_notices_from_the_read_state_and_dismissals_on_the_worker() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = MarmotAppRuntime::new(app(&dir));
+        let app = app(&dir);
+        let mut client = client_on_app_relay_plane(&app, "alice").await;
+        let group = client
+            .create_group("runtime notice", &[])
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        let storage = app.account_storage("alice").unwrap();
+        storage
+            .app_storage()
+            .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(group.as_slice()),
+                stalled_epoch: client.group_mls_state(&group).unwrap().epoch,
+            }])
+            .unwrap();
+        let gap = storage
+            .app_storage()
+            .pending_recovery_demands()
+            .unwrap()
+            .into_iter()
+            .find(|demand| demand.cause == RecoveryCause::EpochGap)
+            .unwrap();
+        park_recovery_for_test(&storage, gap.ticket.id);
+        drop(client);
+        let runtime = MarmotAppRuntime::new(app);
         runtime.reconcile_accounts().await.unwrap();
-        assert!(runtime.history_notices("alice").await.unwrap().is_empty());
+        let notices = runtime.history_notices("alice").await.unwrap();
+        assert_eq!(notices.len(), 1);
+        let notice = &notices[0];
+        assert_eq!(notice.group_id_hex, Some(hex::encode(group.as_slice())));
+        assert_eq!(notice.cause, HistoryNoticeCause::EpochGap);
         assert!(matches!(
             runtime.dismiss_history_notice("alice", "not hex").await,
             Err(AppError::Hex(_))
@@ -819,5 +845,33 @@ mod tests {
                 .unwrap(),
             "an unknown occurrence is stale, not an error"
         );
+        assert_eq!(runtime.history_notices("alice").await.unwrap(), notices);
+        let mut events = runtime.subscribe();
+        assert!(
+            runtime
+                .dismiss_history_notice("alice", &notice.notice_id)
+                .await
+                .unwrap()
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if matches!(events.recv().await.unwrap(), crate::MarmotAppEvent::HistoryNoticesChanged { account_label, .. } if account_label == "alice") { break; }
+            }
+        }).await.expect("worker announced dismissal");
+        assert!(runtime.history_notices("alice").await.unwrap().is_empty());
+        assert!(
+            storage
+                .app_storage()
+                .pending_epoch_backfill_intents()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !runtime
+                .dismiss_history_notice("alice", &notice.notice_id)
+                .await
+                .unwrap()
+        );
+        runtime.shutdown().await;
     }
 }

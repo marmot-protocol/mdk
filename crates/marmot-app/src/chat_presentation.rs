@@ -358,6 +358,12 @@ mod tests {
         input.member_count = Some(3);
         let group = select_chat_presentation(&input, &"aa".repeat(32), None);
         assert_eq!(group.peer_id, None);
+        let other = select_chat_presentation(&input, &"cc".repeat(32), None);
+        let seed = |avatar| match avatar {
+            SelectedAvatar::Placeholder { stable_seed, .. } => stable_seed,
+            _ => panic!("expected a group placeholder"),
+        };
+        assert_ne!(seed(group.avatar), seed(other.avatar));
         assert!(
             group.title
                 == PresentationText::UnnamedGroup {
@@ -463,9 +469,14 @@ mod tests {
         assert!(select(&input).avatar == first.avatar);
         input.source_version.store_epoch = vec![2; 16];
         assert!(select(&input).avatar != first.avatar);
-        assert!(
-            select(&input).avatar
-                != select_chat_presentation(&input, &"bb".repeat(32), None).avatar
-        );
+        input.avatar_url = Some("https://example.com/group.png".into());
+        let key = |account: &str| match select_chat_presentation(&input, account, None).avatar {
+            SelectedAvatar::RemoteImage { cache_key, url } => {
+                assert_eq!(url, "https://example.com/group.png");
+                cache_key
+            }
+            _ => panic!("expected the group image"),
+        };
+        assert_ne!(key(&"aa".repeat(32)), key(&"bb".repeat(32)));
     }
 }

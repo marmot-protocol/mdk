@@ -899,7 +899,9 @@ mod tests {
             BackfillDecision::Arm
         );
         assert!(detector.has_signalled_at(&fresh, EpochId(4)));
+        assert!(!detector.has_signalled_at(&fresh, EpochId(5)));
         detector.observe_group_epoch(&fresh, EpochId(5));
+        assert!(!detector.has_signalled_at(&fresh, EpochId(4)));
         assert!(!detector.has_signalled_at(&fresh, EpochId(5)));
     }
 
@@ -1314,22 +1316,15 @@ mod tests {
         let mut detector = stall_detector(3);
         let g = group(0x01);
         let e = EpochId(19);
-
-        assert!(
-            !detector
-                .observe_undecryptable(g.clone(), "m1".into(), e, T0)
-                .arms_backfill()
-        );
-        assert!(
-            !detector
-                .observe_undecryptable(g.clone(), "m2".into(), e, T0)
-                .arms_backfill()
-        );
-        assert!(
-            detector
-                .observe_undecryptable(g.clone(), "m3".into(), e, T0)
-                .arms_backfill(),
-            "the threshold-crossing message should signal a backfill"
+        for id in ["m1", "m2", "m1"] {
+            assert_eq!(
+                detector.observe_undecryptable(g.clone(), id.into(), e, T0),
+                BackfillDecision::Skip
+            );
+        }
+        assert_eq!(
+            detector.observe_undecryptable(g, "m3".into(), e, T0),
+            BackfillDecision::Arm
         );
     }
 
@@ -1523,6 +1518,7 @@ mod tests {
         let g = group(0x01);
 
         detector.observe_convergence_reorg(&g);
+        assert!(!detector.groups.contains_key(&g));
 
         assert_eq!(
             detector.observe_undecryptable(g, "m1".into(), EpochId(10), T0),
@@ -1531,17 +1527,27 @@ mod tests {
         );
     }
 
-    /// Fork-side traffic still arms, and the row it arms says which kind of
-    /// recovery it is: the deferral counts as stall evidence exactly as any
-    /// other undecryptable does, because a fork that never resolves is a wedge
-    /// and the wedge report is gated on having armed.
-    #[test]
-    fn a_contested_fork_deferral_arms_under_its_own_trigger() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_contested_fork_deferral_requests_convergence_without_counting_toward_a_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example")
+            .with_test_relay_client(std::sync::Arc::new(
+                crate::tests::ScriptedPushRelayClient::default(),
+            ));
+        let mut client = crate::tests::client_on_app_relay_plane(&app, "alice").await;
+        let group = client
+            .create_group("fork", &[])
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
         let deferred = |lineage| IngestOutcome::TransportDeferred {
-            group_id: group(0x01),
+            group_id: group.clone(),
             lineage,
         };
-
         assert_eq!(
             backfill_trigger_for(&deferred(DeferralLineage::ContestedFork)),
             EpochStallBackfillTrigger::ContestedForkDeferral,
@@ -1552,19 +1558,40 @@ mod tests {
         );
         assert_eq!(
             backfill_trigger_for(&IngestOutcome::ResourceRefused {
-                group_id: group(0x01),
+                group_id: group.clone(),
                 resource: cgka_traits::ingest::InboundResourceLimit::TransportDeferredCapacity,
             }),
             EpochStallBackfillTrigger::ResourceRefusal,
         );
-
-        // And the label changes nothing about the decision: a fork-side
-        // deferral crosses the same threshold and arms the same replay.
-        let mut detector = stall_detector(1);
-        assert_eq!(
-            detector.observe_undecryptable(group(0x01), "fork-side".into(), EpochId(10), T0),
-            BackfillDecision::Arm,
+        let storage = app.account_storage("alice").unwrap().app_storage();
+        let now = cgka_traits::transport::Timestamp(crate::unix_now_seconds());
+        assert!(!client.pending_convergence_groups.contains(&group));
+        client.detect_epoch_stall(
+            Some(group.clone()),
+            "fork",
+            &deferred(DeferralLineage::ContestedFork),
+            now,
         );
+        assert!(client.pending_convergence_groups.contains(&group));
+        let threshold = client.history_recovery.epoch_stall_threshold();
+        for index in 1..threshold {
+            client.detect_epoch_stall(
+                Some(group.clone()),
+                &format!("gap-{index}"),
+                &deferred(DeferralLineage::Uncontested),
+                now,
+            );
+        }
+        assert!(storage.pending_epoch_backfill_intents().unwrap().is_empty());
+        client.detect_epoch_stall(
+            Some(group.clone()),
+            "last",
+            &deferred(DeferralLineage::Uncontested),
+            now,
+        );
+        let intents = storage.pending_epoch_backfill_intents().unwrap();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].group_id_hex, hex::encode(group.as_slice()));
     }
 
     /// The blind spot this pacing exists for: a group whose epoch never moves

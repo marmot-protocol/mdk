@@ -1330,16 +1330,27 @@ mod tests {
         fs::write(&target, b"keep").unwrap();
         age(&target, UNIX_EPOCH);
         fs::create_dir_all(root.path().join("accounts/real")).unwrap();
-        std::os::unix::fs::symlink(external.path(), root.path().join("accounts/linked")).unwrap();
-        std::os::unix::fs::symlink(&target, root.path().join("accounts/real").join(&name)).unwrap();
+        let directory_link = root.path().join("accounts/linked");
+        let file_link = root.path().join("accounts/real").join(&name);
+        std::os::unix::fs::symlink(external.path(), &directory_link).unwrap();
+        std::os::unix::fs::symlink(&target, &file_link).unwrap();
         let custom = root.path().join("accounts/real/audit-custom.jsonl");
         fs::write(&custom, b"keep").unwrap();
         age(&custom, UNIX_EPOCH);
         let home = marmot_account::AccountHome::open(root.path());
         let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home);
+        let victim = root
+            .path()
+            .join("accounts/real")
+            .join(format!("audit-{}-v5.jsonl", "b".repeat(32)));
+        fs::write(&victim, b"old").unwrap();
+        age(&victim, UNIX_EPOCH);
         cleanup_expired_audit_logs(&app);
-        assert!(target.exists());
-        assert!(custom.exists());
+        assert!(!victim.exists());
+        assert_eq!(fs::read_link(directory_link).unwrap(), external.path());
+        assert_eq!(fs::read_link(file_link).unwrap(), target);
+        assert_eq!(fs::read(target).unwrap(), b"keep");
+        assert_eq!(fs::read(custom).unwrap(), b"keep");
     }
     #[test]
     fn audit_retention_protects_live_files_without_keeping_recorders_alive() {
@@ -1400,13 +1411,23 @@ mod tests {
         })
         .await
         .unwrap();
-        lifecycle.begin_shutdown();
+        let task = worker
+            .0
+            .task
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .abort_handle();
+        assert!(!task.is_finished());
         worker.shutdown().await;
-        app.close_storage().unwrap();
+        assert!(task.is_finished());
         fs::write(&files[0], b"old").unwrap();
         age(&files[0], UNIX_EPOCH);
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        worker.request_sweep();
         assert!(files[0].exists());
+        assert!(app.expire_audit_file(&files[0]).unwrap());
+        app.close_storage().unwrap();
     }
 
     #[cfg(feature = "test-policy-overrides")]
@@ -1466,12 +1487,18 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(1);
         let scan_root_path = root.path().to_owned();
         let scanner = tokio::task::spawn_blocking(move || {
+            let mut closed = false;
             scan_root(
                 &scan_root_path,
                 u64::MAX,
                 || false,
-                |path| sender.blocking_send(path).is_ok(),
-            )
+                |path| {
+                    assert!(!closed, "enumeration continued after the receiver closed");
+                    closed = sender.blocking_send(path).is_err();
+                    !closed
+                },
+            );
+            assert!(closed);
         });
         receiver.recv().await.unwrap();
         drop(receiver);

@@ -346,39 +346,46 @@ mod retention_tests {
     fn source_mutation_waits_for_local_work_but_preserves_an_unrelated_completion() {
         let lifecycle = AuditExportLifecycle::default();
         let dir = PathBuf::from("account-a");
-        let attempt = Arc::new(lifecycle.reserve("a", "receiver", &dir).unwrap());
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let preparing = {
-            let lifecycle = lifecycle.clone();
-            let attempt = attempt.clone();
-            std::thread::spawn(move || {
-                lifecycle.admit(&attempt, || {
-                    entered_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                    lifecycle.prepared_source(&attempt, (7, 9));
-                })
+        let attempt = lifecycle.reserve("a", "receiver", &dir).unwrap();
+        let gate = lifecycle.0.lock().unwrap().accounts["a"].local_work.clone();
+        let mutating = lifecycle
+            .admit(&attempt, || {
+                assert!(matches!(
+                    gate.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                let mutating = {
+                    let lifecycle = lifecycle.clone();
+                    let dir = dir.clone();
+                    std::thread::spawn(move || {
+                        lifecycle.mutate_source(&dir, (7, 10), || {
+                            assert!(matches!(
+                                gate.try_lock(),
+                                Err(std::sync::TryLockError::WouldBlock)
+                            ));
+                            let state = lifecycle.0.lock().unwrap();
+                            assert_eq!(
+                                state.accounts["a"].active.as_ref().unwrap().source,
+                                Some((7, 9))
+                            );
+                        })
+                    })
+                };
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while !lifecycle
+                    .0
+                    .lock()
+                    .unwrap()
+                    .directory_blocks
+                    .contains_key(&dir)
+                {
+                    assert!(!mutating.is_finished() && std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                assert!(lifecycle.reserve("other", "receiver", &dir).is_none());
+                lifecycle.prepared_source(&attempt, (7, 9));
+                mutating
             })
-        };
-        entered_rx
-            .recv_timeout(std::time::Duration::from_secs(3))
-            .unwrap();
-        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
-        let mutating = {
-            let lifecycle = lifecycle.clone();
-            std::thread::spawn(move || {
-                lifecycle.mutate_source(&dir, (7, 10), || finished_tx.send(()).unwrap())
-            })
-        };
-        assert!(
-            finished_rx
-                .recv_timeout(std::time::Duration::from_millis(30))
-                .is_err()
-        );
-        release_tx.send(()).unwrap();
-        preparing.join().unwrap();
-        finished_rx
-            .recv_timeout(std::time::Duration::from_secs(3))
             .unwrap();
         mutating.join().unwrap();
         assert!(lifecycle.admit(&attempt, || ()).is_some());

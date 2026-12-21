@@ -1455,22 +1455,32 @@ async fn recovery_inbox_audit_metrics() {
                 storage_sqlite::SqlCipherHardening::cipher_only(),
             )
             .unwrap();
-            for mode in 0..3 {
+            enum Control {
+                Expired,
+                Valid,
+                CorruptJournal,
+            }
+            for mode in [Control::Expired, Control::Valid, Control::CorruptJournal] {
                 // The third delivery authenticates successfully, then fails in
                 // the recovery journal lookup, not in invitation/MLS processing.
-                if mode == 2 {
-                    connection
-                        .execute("UPDATE cgka_group_rejoin SET record = x'00'", [])
+                if matches!(mode, Control::CorruptJournal) {
+                    let changed = connection
+                        .execute(
+                            "UPDATE cgka_group_rejoin SET record = x'00'
+                         WHERE group_id = ?1 AND request_id = ?2 AND role = 1",
+                            rusqlite::params![
+                                request.group_id.as_slice(),
+                                request.request_id.as_slice()
+                            ],
+                        )
                         .unwrap();
+                    assert_eq!(changed, 1);
                 }
-                let control = GroupRecoveryMessage {
-                    expires_at: if mode == 1 {
-                        now - 1
-                    } else {
-                        request.expires_at
-                    },
-                    ..request.clone()
-                };
+                let mut control = request.clone();
+                if matches!(mode, Control::Expired) {
+                    control.request_id = [0x98; 32];
+                    control.expires_at = now - 1;
+                }
                 let message = sealer
                     .seal_group_recovery(&control, &scenario.alice.runtime.self_id())
                     .await
@@ -1491,10 +1501,16 @@ async fn recovery_inbox_audit_metrics() {
                         },
                     })
                     .await;
-                if mode == 2 {
+                if matches!(mode, Control::CorruptJournal) {
+                    let error = result.unwrap_err();
                     assert!(
-                        result.is_err(),
-                        "known control must retain real processing failure"
+                        matches!(
+                            error.as_engine_error(),
+                            Some(cgka_traits::EngineError::Storage(
+                                cgka_traits::StorageError::Serialization(_)
+                            ))
+                        ),
+                        "{error:?}"
                     );
                 } else {
                     let summary = result.unwrap();
@@ -1507,16 +1523,17 @@ async fn recovery_inbox_audit_metrics() {
                             .unwrap(),
                         marmot_session::GroupRejoinStatus::Inactive,
                     );
-                    if mode == 0 {
-                        let jobs = scenario
-                            .alice
-                            .engine_storage
-                            .list_group_recoveries()
-                            .unwrap();
-                        assert!(
-                            jobs.iter().any(|job| job.request_id == request.request_id),
-                            "the first control was accepted and persisted, not merely discarded"
-                        );
+                    let jobs = scenario
+                        .alice
+                        .engine_storage
+                        .list_group_recoveries()
+                        .unwrap();
+                    if matches!(mode, Control::Expired) {
+                        assert!(jobs.is_empty(), "expired request created a job");
+                    } else {
+                        assert_eq!(jobs.len(), 1);
+                        assert_eq!(jobs[0].request_id, request.request_id);
+                        assert_eq!(jobs[0].group_id, request.group_id);
                     }
                 }
                 if let Some(before) = before {
@@ -2743,14 +2760,25 @@ async fn welcome_checkpoint_with_distinct_application_ack_keeps_generic_outcome(
             .bob
             .pending_group_projection_updates
             .insert(hex::encode(group.as_slice()));
+        let before = actual_v5_rows(&scenario.bob_app, "bob").len();
+        let updates = scenario.updates().len();
         scenario.bob.accept_group_invite(&group).unwrap();
+        let after = scenario.updates();
+        assert_eq!(after.len(), updates + 1);
+        assert_eq!(after[updates].cause, UpdateCause::InviteConfirmation);
+        assert_eq!(after[updates].checkpoint, Checkpoint::Committed);
+        assert_eq!(after[updates].invite_state, InviteState::Accepted);
         let message_ref = EngineMessageRef::from_message_id(message_id.as_slice()).unwrap();
-        assert!(actual_v5_rows(&scenario.bob_app, "bob").iter().any(|row| {
-            matches!(&row.fields().event, Event::AppUpdateOutcome(outcome)
+        assert!(
+            actual_v5_rows(&scenario.bob_app, "bob")[before..]
+                .iter()
+                .any(|row| {
+                    matches!(&row.fields().event, Event::AppUpdateOutcome(outcome)
                 if outcome.category == AppUpdateCategory::AccountProjectionCheckpoint
                     && outcome.transaction == AppUpdateTransaction::Committed
                     && outcome.message_ref.as_ref() == Some(&message_ref))
-        }));
+                })
+        );
         scenario.assert_clean();
     })
     .await

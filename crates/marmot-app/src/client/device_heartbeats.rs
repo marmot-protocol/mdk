@@ -306,9 +306,24 @@ mod tests {
         assert_eq!(heartbeat_time(300, 200), 200);
     }
 
-    #[test]
-    fn a_heartbeat_is_due_an_hour_after_the_last_or_when_the_clock_went_back() {
-        let due = 1_000 + HEARTBEAT_INTERVAL_SECS;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_heartbeat_is_due_an_hour_after_the_last_or_when_the_clock_went_back() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example")
+            .with_test_relay_client(std::sync::Arc::new(
+                crate::tests::ScriptedPushRelayClient::default(),
+            ));
+        let client = crate::tests::client_on_app_relay_plane(&app, "alice").await;
+        let sent = DeviceHeartbeatSent {
+            group_id_hex: "ab".repeat(16),
+            sent_at: 1_000,
+        };
+        let due = client.next_device_heartbeat_at(&sent);
+        assert!((3_660..=4_500).contains(&(due - sent.sent_at)));
+        assert_eq!(client.next_device_heartbeat_at(&sent), due);
         assert!(heartbeat_is_recent(1_000, due, 1_000));
         assert!(heartbeat_is_recent(1_000, due, due - 1));
         assert!(!heartbeat_is_recent(1_000, due, due));
