@@ -249,22 +249,30 @@ async fn maintenance_tick(
 
 /// A new account database is incremental: the maintenance task never finds
 /// a compaction due, so the worker never waits for one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_tick_with_nothing_to_compact_does_not_make_the_worker_wait() {
-    let (dir, client, storage, _reference) = offline_fixture().await;
-    test_free_space::set(dir.path(), 1 << 40);
-    assert!(storage.app_storage().database_space().unwrap().incremental);
-    let shared = RuntimeSharedServices::default();
-    let mut admission = Admission::default();
-    maintenance_tick(&client, &shared, &mut admission).await;
-    assert!(
-        !admission
-            .compaction_due
-            .load(std::sync::atomic::Ordering::Acquire)
-    );
-    assert!(!admission.compaction_attempted);
-    assert_eq!(admission.compaction_rollbacks, 0);
-    test_free_space::clear(dir.path());
+#[test]
+fn a_tick_with_nothing_to_compact_does_not_make_the_worker_wait() {
+    one_blocking_thread_runtime().block_on(async {
+        let (dir, client, storage, _reference) = offline_fixture().await;
+        test_free_space::set(dir.path(), 1 << 40);
+        assert!(storage.app_storage().database_space().unwrap().incremental);
+        let shared = RuntimeSharedServices::default();
+        let mut admission = Admission::default();
+        spawn_legacy_migration(&client, &shared, &mut admission);
+        admission.legacy_migration.take().unwrap().await.unwrap();
+        let release = hold_blocking_thread().await;
+        assert!(
+            futures::poll!(Box::pin(compact_if_due(&client, &shared, &mut admission))).is_ready()
+        );
+        release.send(()).unwrap();
+        assert!(
+            !admission
+                .compaction_due
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        assert!(!admission.compaction_attempted);
+        assert_eq!(admission.compaction_rollbacks, 0);
+        test_free_space::clear(dir.path());
+    });
 }
 
 /// The worker never compacts on its own: without the maintenance task's due

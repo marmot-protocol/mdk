@@ -14803,31 +14803,47 @@ mod tests {
         assert_eq!(scheduled.take_ready(), None);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn assert_convergence_wake(
+        scheduled: &mut ScheduledConvergence,
+        group: &GroupId,
+        delay_ms: u64,
+    ) {
+        let delay = Duration::from_millis(delay_ms);
+        assert_eq!(scheduled.timer.deadline(), TokioInstant::now() + delay);
+        tokio::time::advance(delay - Duration::from_millis(1)).await;
+        assert!(!scheduled.has_ready());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(scheduled.has_ready());
+        assert_eq!(scheduled.take_ready().as_ref(), Some(group));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn scheduled_convergence_clamps_zero_delay_and_clears_retry_state() {
         let group_id = test_group_id(7);
         let mut scheduled = ScheduledConvergence::new(Duration::ZERO);
 
-        assert_eq!(scheduled.normal_delay(), MIN_CONVERGENCE_SETTLEMENT_DELAY);
+        assert_eq!(scheduled.normal_delay(), Duration::from_millis(10));
 
         scheduled.schedule_retry_groups([group_id.clone()]);
         assert_eq!(scheduled.retry_attempts.get(&group_id), Some(&1));
 
-        scheduled.schedule_groups([group_id.clone()]);
+        scheduled.schedule_after_pass(
+            &group_id,
+            ConvergenceScheduleState::PendingOutbound {
+                retry_after_ms: None,
+            },
+        );
         assert!(!scheduled.retry_attempts.contains_key(&group_id));
-
-        let ready = scheduled.take_ready();
-        assert_eq!(ready, Some(group_id));
+        assert_convergence_wake(&mut scheduled, &group_id, 10).await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(start_paused = true)]
     async fn schedule_unsettled_groups_rearms_settlement_delay() {
         let group_id = test_group_id(9);
         let mut scheduled = ScheduledConvergence::new(Duration::from_millis(1_100));
 
         scheduled.schedule_unsettled_groups([group_id.clone()]);
-        let ready = scheduled.take_ready();
-        assert_eq!(ready, Some(group_id.clone()));
+        assert_convergence_wake(&mut scheduled, &group_id, 1_100).await;
         assert!(!scheduled.retry_attempts.contains_key(&group_id));
     }
 
@@ -14859,7 +14875,7 @@ mod tests {
         assert!(scheduled.deadlines.is_empty());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(start_paused = true)]
     async fn pending_outbound_rearms_without_counting_toward_backoff() {
         let group_id = test_group_id(15);
         let mut scheduled = ScheduledConvergence::new(Duration::from_millis(1_100));
@@ -14871,7 +14887,7 @@ mod tests {
                     retry_after_ms: None,
                 },
             );
-            scheduled.take_ready();
+            assert_convergence_wake(&mut scheduled, &group_id, 1_100).await;
         }
 
         // A healthy waiting queue re-arms on the normal delay indefinitely
@@ -14884,14 +14900,14 @@ mod tests {
         // unopenable streak.
         for _ in 0..=CONVERGENCE_UNSETTLED_MAX_REARMS {
             scheduled.schedule_after_pass(&group_id, ConvergenceScheduleState::PendingUnopenable);
-            scheduled.take_ready();
+            assert_convergence_wake(&mut scheduled, &group_id, 1_100).await;
             scheduled.schedule_after_pass(
                 &group_id,
                 ConvergenceScheduleState::PendingOutbound {
                     retry_after_ms: None,
                 },
             );
-            scheduled.take_ready();
+            assert_convergence_wake(&mut scheduled, &group_id, 1_100).await;
         }
         assert!(!scheduled.unsettled_rearm_attempts.contains_key(&group_id));
         assert!(!scheduled.retry_attempts.contains_key(&group_id));

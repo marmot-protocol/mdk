@@ -160,7 +160,6 @@
       "short_timeout": 7
     },
     "crates/marmot-app/src/runtime/account_worker/attachments/tests.rs": {
-      "sleep": 1,
       "short_timeout": 1
     },
     "crates/marmot-app/src/runtime/account_worker/attachments/tests/resume.rs": {

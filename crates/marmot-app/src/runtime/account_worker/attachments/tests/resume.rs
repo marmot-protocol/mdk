@@ -1058,41 +1058,35 @@ async fn attachment_resume_validates_ranges_and_restarts_incompatible_responses(
         let result = prepared
             .run_classified(resume_context(&store, &job, dir.path(), &reference))
             .await;
-        if ["oversized", "chunked_oversized"].contains(&case) {
-            assert!(
-                matches!(result, Err(AttachmentDownloadFailure::SizeLimit(_, _))),
-                "size failures must be readmitted by a higher policy cap"
-            );
-        }
-        if [
-            "oversized",
-            "corrupt",
-            "chunked_oversized",
-            "unsafe_redirect",
-        ]
-        .contains(&case)
-        {
-            assert!(
-                matches!(
-                    result,
-                    Err(AttachmentDownloadFailure::Stop(_)
-                        | AttachmentDownloadFailure::SizeLimit(_, _))
-                ) || (case == "unsafe_redirect" && result.is_err())
-                    || (case == "corrupt"
-                        && matches!(result, Err(AttachmentDownloadFailure::Retry(_)))),
-                "{case}"
-            );
-            assert_eq!(
-                partial(&store, &job).is_none(),
-                case != "unsafe_redirect",
-                "retryable redirect failure preserves its valid prefix"
-            );
-        } else {
-            assert_eq!(
+        match case {
+            "oversized" | "chunked_oversized" => {
+                assert!(
+                    matches!(result, Err(AttachmentDownloadFailure::SizeLimit(_, _))),
+                    "{case}"
+                );
+                assert!(partial(&store, &job).is_none());
+            }
+            "corrupt" => {
+                assert!(
+                    matches!(result, Err(AttachmentDownloadFailure::Retry(AppError::MediaDownloadFailed(ref reason))) if reason == "encrypted blob hash does not match media reference")
+                );
+                assert!(partial(&store, &job).is_none());
+            }
+            "unsafe_redirect" => {
+                assert!(
+                    matches!(result, Err(AttachmentDownloadFailure::Retry(AppError::MediaDownloadFailed(ref reason))) if reason.starts_with("unsafe Blossom redirect")),
+                    "{:?}",
+                    result.err()
+                );
+                let part = partial(&store, &job).unwrap();
+                assert!(part.identity == checkpoint_identity(&reference, total));
+                assert_eq!(saved_prefix(&store, dir.path(), &job).unwrap(), saved);
+            }
+            _ => assert_eq!(
                 result.unwrap().plaintext,
                 b"verified bytes from a resumed attachment",
                 "{case}"
-            );
+            ),
         }
         server.await.unwrap();
     }
@@ -1152,16 +1146,37 @@ async fn attachment_resume_without_strong_validator_uses_full_download() {
             let (mut socket, _) = listener.accept().await.unwrap();
             request_headers(&mut socket).await;
             respond(&mut socket, "200 OK", etag, &cipher[..8], cipher.len()).await;
+            drop(socket);
+            let (mut next, _) = listener.accept().await.unwrap();
+            let request = request_headers(&mut next).await;
+            assert!(!request.contains("\r\nrange:"));
+            assert!(!request.contains("\r\nif-range:"));
+            respond(&mut next, "200 OK", etag, &cipher, cipher.len()).await;
         });
         let (dir, client, store, job) = claimed_download(&reference).await;
         let prepared = prepare(&client, reference.clone());
-        assert!(
-            prepared
-                .run_classified(resume_context(&store, &job, dir.path(), &reference))
-                .await
-                .is_err()
-        );
+        let result = prepared
+            .run_classified(resume_context(&store, &job, dir.path(), &reference))
+            .await;
+        assert!(matches!(
+            result,
+            Err(AttachmentDownloadFailure::Retry(
+                AppError::MediaDownloadFailed(_)
+            ))
+        ));
         assert!(partial(&store, &job).is_none());
+        complete(&client, &job, result).unwrap();
+        let due = acquisition_status(&store, &job.reference).due.unwrap();
+        let next = store
+            .app_storage()
+            .claim_attachment_acquisition(&job.reference, due, due + 1200)
+            .unwrap()
+            .unwrap();
+        let full = prepare(&client, reference.clone())
+            .run_classified(resume_context(&store, &next, dir.path(), &reference))
+            .await
+            .unwrap();
+        assert_eq!(full.plaintext, b"requires a strong HTTP validator");
         server.await.unwrap();
     }
 }
@@ -1780,7 +1795,7 @@ async fn attachment_controls_interrupt_http_and_release_capacity_without_publish
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn attachment_body_idle_deadline_releases_global_capacity_and_retries() {
     let (listener, reference, cipher) =
         listener_fixture(&vec![42; 2 * ATTACHMENT_CHECKPOINT_BYTES]).await;
@@ -1796,7 +1811,7 @@ async fn attachment_body_idle_deadline_releases_global_capacity_and_retries() {
         )
         .await;
         let mut byte = [0];
-        let _ = socket.read(&mut byte).await;
+        assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
     });
     let dir = tempfile::tempdir().unwrap();
     let (mut client, store) = client_at(dir.path(), &reference, true).await;
@@ -1804,13 +1819,37 @@ async fn attachment_body_idle_deadline_releases_global_capacity_and_retries() {
     let (http, mut completions) = context();
     let mut admission = Admission::default();
     schedule_through_permit(&client, &shared, &http, &mut admission).await;
+    let app = store.app_storage();
+    let started = std::time::Instant::now();
+    while app.attachment_partial_bytes_for_test().unwrap() != ATTACHMENT_CHECKPOINT_BYTES as u64 {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "first body checkpoint"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        shared.attachment_transfer.available_permits(),
+        crate::runtime::ATTACHMENT_TRANSFER_LIMIT - 1
+    );
+    let start = TokioInstant::now();
     let done = tokio::time::timeout(Duration::from_secs(40), completions.recv())
         .await
         .unwrap()
         .unwrap();
+    assert!((Duration::from_secs(30)..=Duration::from_millis(30_010)).contains(&start.elapsed()));
+    tokio::time::resume();
     let asset = match &done.completion {
         MediaHttpCompletion::Attachment { job, result, .. } => {
-            assert!(matches!(result, Err(AttachmentDownloadFailure::Retry(_))));
+            assert!(
+                matches!(result, Err(AttachmentDownloadFailure::Retry(AppError::MediaDownloadFailed(reason))) if matches!(reason.as_str(), "body idle timeout" | "body transfer failed")),
+                "{:?}",
+                result.as_ref().err()
+            );
+            assert_eq!(
+                partial(&store, job).unwrap().received,
+                ATTACHMENT_CHECKPOINT_BYTES as u64
+            );
             job.reference.clone()
         }
         _ => panic!("attachment completion"),
@@ -1824,8 +1863,10 @@ async fn attachment_body_idle_deadline_releases_global_capacity_and_retries() {
         acquisition_status(&store, &asset).state,
         storage_sqlite::AttachmentAcquisitionState::RetryScheduled
     );
-    server.abort();
-    let _ = server.await;
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
