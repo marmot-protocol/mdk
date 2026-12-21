@@ -209,10 +209,13 @@ mod tests {
 
     #[test]
     fn sync_failure_error_preserves_partial_summary_for_json_and_plain_output() {
+        use nostr::prelude::{FromBech32, PublicKey};
+
         let dir = tempfile::tempdir().unwrap();
         let home = AccountHome::open(dir.path());
         let account = home.create_account("alice").unwrap();
         let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let account_id = account.account_id_hex.clone();
         let failure = SyncFailure::new(
             SyncSummary {
                 messages: vec![ReceivedMessage {
@@ -238,6 +241,8 @@ mod tests {
         let error = sync_failure_error(&app, account, failure);
         let rendered = wn_error_json(&error);
 
+        let npub = rendered["partial"]["npub"].as_str().unwrap();
+        assert_eq!(PublicKey::from_bech32(npub).unwrap().to_hex(), account_id);
         assert_eq!(rendered["code"], "command_failed");
         assert!(rendered.get("cause").is_none());
         assert_eq!(
@@ -295,7 +300,7 @@ mod tests {
                 .as_str()
                 .is_some_and(|message| message.contains("original sync failure"))
         );
-        assert!(rendered["partial"]["npub"].is_null());
+        assert_eq!(rendered["partial"].get("npub"), Some(&Value::Null));
         assert_eq!(error.to_string(), "sync failed");
     }
 

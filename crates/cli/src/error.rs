@@ -1153,6 +1153,7 @@ mod tests {
         )));
 
         assert_eq!(error["code"], "missing_member_inbox_route");
+        assert_eq!(error["message"], "member has no valid Marmot inbox relay");
         assert_eq!(error["account_id"], account);
         assert_eq!(
             error["repair"]["action"],
@@ -1357,10 +1358,20 @@ mod tests {
     #[test]
     fn nip46_errors_have_typed_codes_and_never_echo_bunker_secrets() {
         let secret = "super-secret-bunker-token-9999";
-        let bunker_err = WnError::BunkerArgumentRejected { command: "login" };
+        let uri = format!(
+            "bunker://{}?relay=wss://relay.example&secret={secret}",
+            "ab".repeat(32)
+        );
+        let bunker_err = crate::validate_relay_url(uri).unwrap_err();
+        assert!(matches!(
+            bunker_err,
+            WnError::BunkerArgumentRejected { command: "relay" }
+        ));
         assert!(!bunker_err.to_string().contains(secret));
         let bunker_json = wn_error_json(&bunker_err);
         assert_eq!(bunker_json["code"], "secret_argument_rejected");
+        assert_eq!(bunker_json["command"], "relay");
+        assert!(!bunker_json.to_string().contains(secret));
 
         let invalid_stdin = WnError::InvalidBunkerStdin { command: "login" };
         assert_eq!(

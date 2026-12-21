@@ -2390,7 +2390,10 @@ mod tests {
             ] {
                 assert_eq!(state[flag], false, "{flag}");
             }
-            for row in state["member_actions"].as_array().unwrap() {
+            let rows = state["member_actions"].as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            for (row, id) in rows.iter().zip([&me, &peer, &member]) {
+                assert_eq!(row["member_id"], id.as_str());
                 for flag in ["can_remove", "can_promote", "can_demote"] {
                     assert_eq!(row[flag], false, "{flag}");
                 }
@@ -2477,16 +2480,30 @@ mod tests {
         assert_eq!(member["can_leave"], false);
         assert_eq!(member["requires_self_demote_before_leave"], false);
 
-        group.self_membership = marmot_app::SelfMembership::Removed;
-        let removed = group_management_json(&me, &group, &members, &mls, true);
-        for flag in [
-            "is_self_admin",
-            "can_invite",
-            "can_leave",
-            "requires_self_demote_before_leave",
-            "can_disband",
+        assert_eq!(member["member_actions"][1]["can_promote"], true);
+        assert_eq!(member["member_actions"][1]["can_remove"], true);
+        for membership in [
+            marmot_app::SelfMembership::Removed,
+            marmot_app::SelfMembership::DeviceRemoved,
         ] {
-            assert_eq!(removed[flag], false, "{flag}");
+            group.self_membership = membership;
+            let removed = group_management_json(&me, &group, &members, &mls, true);
+            for flag in [
+                "is_self_admin",
+                "can_invite",
+                "can_leave",
+                "requires_self_demote_before_leave",
+                "can_disband",
+            ] {
+                assert_eq!(removed[flag], false, "{membership:?}: {flag}");
+            }
+            assert_eq!(
+                removed["member_actions"],
+                json!([
+                    {"member_id":me,"is_self":true,"is_admin":true,"can_remove":false,"can_promote":false,"can_demote":false},
+                    {"member_id":peer,"is_self":false,"is_admin":false,"can_remove":false,"can_promote":false,"can_demote":false},
+                ])
+            );
         }
     }
 }

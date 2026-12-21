@@ -1392,9 +1392,9 @@ mod tests {
         for confirmed in [true, false] {
             let value =
                 timeline_message_record_json(record(confirmed), Some(&sender), &mut |_| None);
-            assert_eq!(value["source_message_id"], Value::Null);
+            assert_eq!(value.get("source_message_id"), Some(&Value::Null));
             assert_eq!(value["recipient_confirmed"], confirmed);
-            assert_eq!(value["invalidation_status"], Value::Null);
+            assert_eq!(value.get("invalidation_status"), Some(&Value::Null));
         }
 
         // A withdrawn row keeps its source id but is not delivered, so the
@@ -1403,6 +1403,8 @@ mod tests {
         withdrawn.source_message_id_hex = Some("source-1".to_owned());
         withdrawn.invalidation_status = Some("LosingBranch".to_owned());
         let value = timeline_message_record_json(withdrawn, Some(&sender), &mut |_| None);
+        assert_eq!(value["source_message_id"], "source-1");
+        assert_eq!(value["recipient_confirmed"], false);
         assert_eq!(value["invalidation_status"], "LosingBranch");
     }
 
