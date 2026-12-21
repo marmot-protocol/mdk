@@ -662,9 +662,8 @@ mod tests {
         complete_in_memory_handshake(&mut c3, &mut s3);
         assert_eq!(c3.handshake_kind(), Some(HandshakeKind::Full));
 
-        // Explicit Resumption::disabled() never resumes even across the same ClientConfig.
         let mut unresumed_config = client_config_with_roots(cert.roots);
-        unresumed_config.resumption = rustls::client::Resumption::disabled();
+        unresumed_config.resumption = http1_unresumed_client_config().resumption;
         let unresumed_config = Arc::new(unresumed_config);
 
         let mut u1 = ClientConnection::new(
