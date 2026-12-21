@@ -271,11 +271,10 @@ mod tests {
                 .automatic
         );
         policy.transfer_limit = 0;
-        assert!(
-            kit.set_attachment_download_policy("alice".into(), policy)
-                .await
-                .is_err()
-        );
+        assert!(matches!(
+            kit.set_attachment_download_policy("alice".into(), policy).await,
+            Err(MarmotKitError::InvalidMediaReference { details }) if details == "invalid attachment download policy"
+        ));
         let target = AttachmentLocalTargetFfi {
             message_id_hex: "aa".repeat(32),
             source_message_id_hex: "bb".repeat(32),
@@ -304,11 +303,15 @@ mod tests {
         }
         stream.cancel();
         assert!(stream.next().await.unwrap().is_none());
-        assert!(
-            kit.attachment_transfer_snapshot("alice".into(), "ab".repeat(16), vec![target; 65])
-                .await
-                .is_err()
-        );
+        let snapshot = kit
+            .attachment_transfer_snapshot("alice".into(), "ab".repeat(16), vec![target.clone(); 64])
+            .await
+            .unwrap();
+        assert_eq!(snapshot.items.len(), 64);
+        assert!(matches!(
+            kit.attachment_transfer_snapshot("alice".into(), "ab".repeat(16), vec![target; 65]).await,
+            Err(MarmotKitError::InvalidMediaReference { details }) if details == "too many attachment targets"
+        ));
         let stream = kit
             .subscribe_attachment_transfers("alice".into(), "ab".repeat(16), vec![])
             .await

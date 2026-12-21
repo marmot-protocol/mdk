@@ -32,12 +32,8 @@ mod tests {
         marmot.set_startup_diagnostics_enabled(true).unwrap();
         assert!(marmot.startup_diagnostics_snapshot().unwrap().enabled);
         marmot.set_startup_diagnostics_enabled(false).unwrap();
-        assert!(
-            marmot
-                .startup_diagnostics_snapshot()
-                .unwrap()
-                .events
-                .is_empty()
-        );
+        let revoked = marmot.startup_diagnostics_snapshot().unwrap();
+        assert!(!revoked.enabled);
+        assert!(revoked.events.is_empty());
     }
 }

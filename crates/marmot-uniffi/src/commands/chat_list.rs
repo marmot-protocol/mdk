@@ -635,10 +635,19 @@ mod tests {
     }
 
     async fn chat_list_row_round_trip_body() {
-        let (_relay, _root, kit, relay_url) = support::mock_kit().await;
+        let relay = nostr_sdk::local_relay::LocalRelay::builder()
+            .max_event_size(2 * 1024 * 1024)
+            .build();
+        relay.run().await.unwrap();
+        let relay_url = relay.url().await.to_string();
+        let root = tempfile::tempdir().unwrap();
+        let kit = support::kit(marmot_app::MarmotApp::with_relay(
+            root.path(),
+            relay_url.clone(),
+        ));
         let (account_ref, _) = support::network_identity(&kit, relay_url.clone()).await;
 
-        let (isolated_account_ref, _) = support::network_identity(&kit, relay_url).await;
+        let (isolated_account_ref, _) = support::network_identity(&kit, relay_url.clone()).await;
         let isolated_group =
             support::create_group(&kit, &isolated_account_ref, "Isolated row", Vec::new()).await;
 
@@ -719,6 +728,8 @@ mod tests {
         assert_eq!(row.group_id_hex, expected.group_id_hex);
         assert_eq!(row.title, expected.title);
         assert_eq!(row.archived, expected.archived);
+        assert_eq!(row.unread_count, 0);
+        assert!(!row.has_unread);
         assert_eq!(row.unread_count, expected.unread_count);
         assert_eq!(row.has_unread, expected.has_unread);
         assert_eq!(row.pinned, expected.pinned);
@@ -732,6 +743,67 @@ mod tests {
         );
         assert_eq!(row.lifecycle_state, expected.lifecycle_state);
         assert_eq!(row.activity_sort_at, expected.activity_sort_at);
+
+        let (peer, _) = support::network_identity(&kit, relay_url).await;
+        let events = kit.subscribe_events();
+        kit.start().await.expect("start relay delivery");
+        let shared = support::create_group(&kit, &peer, "Shared", vec![account_ref.clone()]).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let crate::conversions::MarmotEventFfi::GroupJoined {
+                    account_id_hex,
+                    group_id_hex,
+                    ..
+                } = events.next().await.expect("event stream open")
+                    && account_id_hex == account_ref
+                    && group_id_hex == shared
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("receive peer invite");
+        kit.accept_group_invite(account_ref.clone(), shared.clone())
+            .await
+            .expect("accept peer invite");
+        let baseline = kit
+            .initialize_chat_read_state(account_ref.clone(), shared.clone())
+            .unwrap()
+            .expect("open shared chat");
+        assert_eq!(baseline.unread_count, 0);
+        assert!(!baseline.has_unread);
+        kit.send_text(peer, shared.clone(), "one unread message".into())
+            .await
+            .expect("send from peer");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let crate::conversions::MarmotEventFfi::MessageReceived { received } =
+                    events.next().await.expect("event stream open")
+                    && received.account_id_hex == account_ref
+                    && received.message.group_id_hex == shared
+                    && received.message.plaintext == "one unread message"
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("receive peer message");
+        let keyed = kit
+            .chat_list_row(account_ref.clone(), shared.clone())
+            .unwrap()
+            .expect("shared row");
+        assert_eq!(keyed.unread_count, 1);
+        assert!(keyed.has_unread);
+        let listed = kit
+            .chat_list(account_ref.clone(), true)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.group_id_hex == shared)
+            .expect("shared row in list");
+        assert_eq!(listed.unread_count, 1);
+        assert!(listed.has_unread);
 
         kit.shutdown_and_close()
             .await

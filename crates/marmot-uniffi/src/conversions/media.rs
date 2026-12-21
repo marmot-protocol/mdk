@@ -942,16 +942,34 @@ mod tests {
 
     #[test]
     fn rejection_kind_ffi_round_trips_and_displays_stable_labels() {
-        for kind in [
-            MediaAttachmentRejectionKind::InvalidStructure,
-            MediaAttachmentRejectionKind::UnsupportedFormat,
-            MediaAttachmentRejectionKind::MissingField,
-            MediaAttachmentRejectionKind::DuplicateField,
-            MediaAttachmentRejectionKind::MalformedField,
+        use MediaAttachmentRejectionKind as Native;
+        use MediaAttachmentRejectionKindFfi as Host;
+        for (kind, ffi, label) in [
+            (
+                Native::InvalidStructure,
+                Host::InvalidStructure,
+                "invalid_structure",
+            ),
+            (
+                Native::UnsupportedFormat,
+                Host::UnsupportedFormat,
+                "unsupported_format",
+            ),
+            (Native::MissingField, Host::MissingField, "missing_field"),
+            (
+                Native::DuplicateField,
+                Host::DuplicateField,
+                "duplicate_field",
+            ),
+            (
+                Native::MalformedField,
+                Host::MalformedField,
+                "malformed_field",
+            ),
         ] {
-            let ffi = MediaAttachmentRejectionKindFfi::from(kind);
-            assert_eq!(MediaAttachmentRejectionKind::from(ffi), kind);
-            assert_eq!(ffi.to_string(), kind.as_str());
+            assert_eq!(Host::from(kind), ffi);
+            assert_eq!(Native::from(ffi), kind);
+            assert_eq!(ffi.to_string(), label);
         }
     }
 }
