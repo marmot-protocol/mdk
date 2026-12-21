@@ -5,7 +5,7 @@ use url::Url;
 
 use super::blossom::{
     build_pinned_media_http_client_with_proxy_for_test, read_limited_blossom_body,
-    vet_profile_fetch_resolved_addresses,
+    validate_profile_image_redirect_with_origins, vet_profile_fetch_resolved_addresses,
 };
 use super::host_safety::{parse_profile_image_fetch_url, validate_profile_image_fetch_url};
 use super::tests::{
@@ -135,7 +135,10 @@ fn profile_image_redirect_validation_allows_cross_domain_public_targets() {
     let current = Url::parse("https://profiles.example/a.png").unwrap();
     let next = Url::parse("https://cdn.other.example/b.png").unwrap();
     assert!(validate_profile_image_fetch_url(&current).is_ok());
-    assert!(validate_profile_image_fetch_url(&next).is_ok());
+    assert_eq!(
+        validate_profile_image_redirect_with_origins(&current, next.as_str(), None).unwrap(),
+        next
+    );
     assert!(
         super::blossom::validate_blossom_redirect_target(&current, &next, false).is_err(),
         "Blossom must keep registrable-domain affinity"
@@ -145,22 +148,29 @@ fn profile_image_redirect_validation_allows_cross_domain_public_targets() {
 #[test]
 fn profile_image_redirect_validation_rejects_unsafe_targets_before_resolve() {
     let safe = Url::parse("https://profiles.example/a.png").unwrap();
-    for bad in [
-        "http://cdn.other.example/b.png",
-        "https://127.0.0.1/b.png",
-        "https://localhost./b.png",
-        "https://dev.localhost./b.png",
-        "https://user@cdn.other.example/b.png",
-        "https://cdn.other.example/b.png#x",
-        "https://cdn.other.example:8443/b.png",
+    for (location, cause) in [
+        ("http://cdn.other.example/b.png", "scheme must be https"),
+        ("https://127.0.0.1/b.png", "public unicast"),
+        ("https://localhost./b.png", "localhost"),
+        ("https://dev.localhost./b.png", "localhost"),
+        ("https://user@cdn.other.example/b.png", "credentials"),
+        ("https://cdn.other.example/b.png#x", "fragment"),
+        ("https://cdn.other.example:8443/b.png", "default HTTPS port"),
+        ("//127.0.0.1/b.png", "public unicast"),
+        ("../b.png#x", "fragment"),
     ] {
-        let parsed = Url::parse(bad).unwrap();
+        let err = validate_profile_image_redirect_with_origins(&safe, location, None).unwrap_err();
         assert!(
-            validate_profile_image_fetch_url(&parsed).is_err(),
-            "redirect target must be rejected: {bad}"
+            matches!(&err, AppError::UnsafeMediaFetch(reason) if reason.contains(cause)),
+            "{location}: {err}"
         );
     }
-    assert!(validate_profile_image_fetch_url(&safe).is_ok());
+    assert_eq!(
+        validate_profile_image_redirect_with_origins(&safe, "../b.png", None)
+            .unwrap()
+            .as_str(),
+        "https://profiles.example/b.png"
+    );
 }
 
 #[test]
@@ -250,25 +260,42 @@ async fn download_profile_image_rejects_redirect_chain_over_limit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn download_profile_image_classifies_unsafe_redirect_before_dial() {
-    let redirecting_server = localhost_url(&spawn_http_response(http_redirect_response(
-        "https://127.0.0.1/avatar.png",
-    )));
+    let current = Url::parse("https://profiles.example/start.png").unwrap();
+    let location = "https://127.0.0.1/avatar.png";
+    assert!(
+        matches!(validate_profile_image_redirect_with_origins(&current, location, None),
+        Err(AppError::UnsafeMediaFetch(reason)) if reason == "address is not a public unicast address")
+    );
+    let redirecting_server = localhost_url(&spawn_http_response(http_redirect_response(location)));
     let url = format!("{redirecting_server}/start.png");
 
     let err = download_profile_image_with_test_loopback(url, 1024)
         .await
         .expect_err("unsafe redirect target must be rejected before its dial");
 
-    assert!(matches!(err, AppError::UnsafeMediaFetch(_)));
+    assert!(
+        matches!(err, AppError::UnsafeMediaFetch(reason) if reason == "address is not a public unicast address")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn download_profile_image_bounds_raw_redirect_before_normalization() {
     let raw_location = format!(
-        "/{}/avatar.png",
+        "/{}avatar.png",
         "../".repeat(ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN)
     );
     assert!(raw_location.len() > ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN);
+    let current = Url::parse("https://profiles.example/start.png").unwrap();
+    assert_eq!(
+        current.join(&raw_location).unwrap().as_str(),
+        "https://profiles.example/avatar.png"
+    );
+    let expected =
+        format!("profile image redirect URL exceeds {ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN} bytes");
+    assert!(
+        matches!(validate_profile_image_redirect_with_origins(&current, &raw_location, None),
+        Err(AppError::UnsafeMediaFetch(reason)) if reason == expected)
+    );
 
     let server = localhost_url(&spawn_http_responses(vec![
         http_redirect_response(&raw_location),
@@ -280,7 +307,7 @@ async fn download_profile_image_bounds_raw_redirect_before_normalization() {
         .await
         .expect_err("raw redirect target must be bounded before URL normalization");
 
-    assert!(matches!(err, AppError::UnsafeMediaFetch(_)));
+    assert!(matches!(err, AppError::UnsafeMediaFetch(reason) if reason == expected));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

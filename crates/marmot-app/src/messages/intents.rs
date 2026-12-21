@@ -1106,7 +1106,8 @@ mod mention_tests {
 
     #[test]
     fn local_admission_preserves_legacy_chat_reply_and_media_wire_identity() {
-        let sender = valid_pubkey_hex();
+        use sha2::Digest;
+        let sender = "2f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4";
         let intents = [
             AppMessageIntent::Chat {
                 content: "same text".into(),
@@ -1134,19 +1135,34 @@ mod mention_tests {
                 }],
             },
         ];
-        for intent in intents {
-            let legacy = build_inner_event(&intent, &sender, 42).unwrap();
-            let admitted = build_inner_event_with_media_reply(&intent, &sender, 42, None).unwrap();
-            assert_eq!(legacy.id, admitted.id);
-            assert_eq!(
-                encode_inner_event(&legacy).unwrap(),
-                encode_inner_event(&admitted).unwrap()
+        let target = "aa".repeat(32);
+        let legacy_tags = [
+            serde_json::json!([]),
+            serde_json::json!([["e", target], ["q", target]]),
+            serde_json::json!([[
+                "imeta",
+                "v 2",
+                format!("ciphertext_sha256 {}", "11".repeat(32)),
+                format!("plaintext_sha256 {}", "22".repeat(32)),
+                format!("nonce {}", "33".repeat(12)),
+                "m image/jpeg",
+                "filename photo.jpg"
+            ]]),
+        ];
+        for (intent, tags) in intents.iter().zip(legacy_tags) {
+            let preimage = format!(r#"[0,"{sender}",42,9,{tags},"same text"]"#);
+            let id = hex::encode(sha2::Sha256::digest(preimage));
+            let wire = format!(
+                r#"{{"id":"{id}","pubkey":"{sender}","created_at":42,"kind":9,"tags":{tags},"content":"same text"}}"#
             );
-            assert_eq!(legacy.content, admitted.content);
-            for event in [legacy, admitted] {
+            for event in [
+                build_inner_event(intent, sender, 42).unwrap(),
+                build_inner_event_with_media_reply(intent, sender, 42, None).unwrap(),
+            ] {
                 event.validate_id().unwrap();
-                let nonces: Vec<_> = event.tags.iter().filter(|tag| tag[0] == "nonce").collect();
-                assert!(nonces.is_empty());
+                assert_eq!(event.id, id);
+                assert!(event.tags.iter().all(|tag| tag[0] != "nonce"));
+                assert_eq!(encode_inner_event(&event).unwrap(), wire.as_bytes());
             }
         }
     }
@@ -1402,6 +1418,13 @@ mod application_tag_tests {
         assert_eq!(event.tags[2], emoji);
     }
 
+    fn assert_payload_error(error: AppError, expected: &str) {
+        let AppError::InvalidAppMessagePayload(reason) = error else {
+            panic!("expected invalid message payload, got {error:?}");
+        };
+        assert_eq!(reason, expected);
+    }
+
     #[test]
     fn reaction_rejects_forged_imeta_tag() {
         let intent = AppMessageIntent::Reaction {
@@ -1410,14 +1433,20 @@ mod application_tag_tests {
             tags: vec![vec!["imeta".into(), "url https://blob/x".into()]],
             attachments: Vec::new(),
         };
-        assert!(build_inner_event(&intent, &sender(), 1).is_err());
+        assert_payload_error(
+            build_inner_event(&intent, &sender(), 1).unwrap_err(),
+            "invalid additional message tag",
+        );
     }
 
     #[test]
     fn message_tag_count_limit() {
         let tag = vec!["effect".to_owned()];
         assert!(validate_message_tags(&vec![tag.clone(); 64]).is_ok());
-        assert!(validate_message_tags(&vec![tag; 65]).is_err());
+        assert_payload_error(
+            validate_message_tags(&vec![tag; 65]).unwrap_err(),
+            "message tags exceed limits",
+        );
     }
 
     #[test]
@@ -1425,15 +1454,31 @@ mod application_tag_tests {
         let at_limit = vec![vec!["t".to_owned(), "x".repeat(16 * 1024 - 1)]];
         assert!(validate_message_tags(&at_limit).is_ok());
         let over_limit = vec![vec!["t".to_owned(), "x".repeat(16 * 1024)]];
-        assert!(validate_message_tags(&over_limit).is_err());
+        assert_payload_error(
+            validate_message_tags(&over_limit).unwrap_err(),
+            "message tags exceed limits",
+        );
     }
 
     #[test]
     fn message_tags_reject_malformed_rows() {
-        assert!(validate_message_tags(&[vec![]]).is_err());
-        assert!(validate_message_tags(&[vec![String::new(), "x".into()]]).is_err());
-        assert!(validate_message_tags(&[vec!["imeta".into(), "forged".into()]]).is_err());
-        assert!(validate_message_tags(&[vec!["q".into(), " ".into()]]).is_err());
-        assert!(validate_message_tags(&[vec!["e".into()]]).is_err());
+        for (row, reason) in [
+            (vec![], "invalid additional message tag"),
+            (
+                vec![String::new(), "x".into()],
+                "invalid additional message tag",
+            ),
+            (
+                vec!["imeta".into(), "forged".into()],
+                "invalid additional message tag",
+            ),
+            (
+                vec!["q".into(), " ".into()],
+                "target message id cannot be empty",
+            ),
+            (vec!["e".into()], "missing message reference"),
+        ] {
+            assert_payload_error(validate_message_tags(&[row]).unwrap_err(), reason);
+        }
     }
 }
