@@ -400,6 +400,45 @@ pub(crate) fn try_open_parsed_pq_welcome_v1(
 }
 
 #[cfg(test)]
+fn test_hpke() -> Hpke<HpkeRustCrypto> {
+    Hpke::<HpkeRustCrypto>::try_new(
+        Mode::Base,
+        KemAlgorithm::XWingDraft06,
+        KdfAlgorithm::HkdfSha384,
+        AeadAlgorithm::ChaCha20Poly1305,
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn test_wrap_keypair(
+    seed: [u8; 32],
+    key_package_ref: Vec<u8>,
+    delivery_kind: u8,
+    created_at: cgka_traits::Timestamp,
+) -> (PqWelcomeWrapTarget, LocalWelcomeWrapKey) {
+    let hpke = test_hpke();
+    let (sk, pk) = hpke.derive_key_pair(&seed).unwrap().into_keys();
+    let wrap_pk = pk.as_slice().to_vec();
+    let target = PqWelcomeWrapTarget {
+        kem_id: NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519,
+        wrap_pk: wrap_pk.clone(),
+        key_package_ref: key_package_ref.clone(),
+        delivery_kind,
+    };
+    let local = LocalWelcomeWrapKey {
+        key_package_ref,
+        kem_id: NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519,
+        wrap_pk,
+        wrap_sk: Zeroizing::new(sk.as_slice().to_vec()),
+        created_at,
+        not_after: None,
+        delivery_kind,
+    };
+    (target, local)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use cgka_traits::ratchet_tree_reference::RatchetTreeLocator;
@@ -410,31 +449,12 @@ mod tests {
         key_package_ref: Vec<u8>,
         delivery_kind: u8,
     ) -> (PqWelcomeWrapTarget, LocalWelcomeWrapKey) {
-        let hpke = Hpke::<HpkeRustCrypto>::try_new(
-            Mode::Base,
-            KemAlgorithm::XWingDraft06,
-            KdfAlgorithm::HkdfSha384,
-            AeadAlgorithm::ChaCha20Poly1305,
-        )
-        .unwrap();
-        let (sk, pk) = hpke.derive_key_pair(&seed).unwrap().into_keys();
-        let wrap_pk = pk.as_slice().to_vec();
-        let target = PqWelcomeWrapTarget {
-            kem_id: NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519,
-            wrap_pk: wrap_pk.clone(),
-            key_package_ref: key_package_ref.clone(),
-            delivery_kind,
-        };
-        let local = LocalWelcomeWrapKey {
+        test_wrap_keypair(
+            seed,
             key_package_ref,
-            kem_id: NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519,
-            wrap_pk,
-            wrap_sk: Zeroizing::new(sk.as_slice().to_vec()),
-            created_at: cgka_traits::Timestamp(1_700_000_000),
-            not_after: None,
             delivery_kind,
-        };
-        (target, local)
+            cgka_traits::Timestamp(1_700_000_000),
+        )
     }
 
     #[test]
@@ -487,13 +507,7 @@ mod tests {
     fn kem_0x647a_matches_draft_ietf_hpke_pq_kat_and_deterministic_open() {
         let ikm_r = hex::decode("c8575d137deab99ac98fb0873048c83c3a1f47ef5b409f609c0ca652f58c83e0")
             .unwrap();
-        let hpke = Hpke::<HpkeRustCrypto>::try_new(
-            Mode::Base,
-            KemAlgorithm::XWingDraft06,
-            KdfAlgorithm::HkdfSha384,
-            AeadAlgorithm::ChaCha20Poly1305,
-        )
-        .unwrap();
+        let hpke = test_hpke();
         let (sk_r, pk_r) = hpke.derive_key_pair(&ikm_r).unwrap().into_keys();
         assert_eq!(
             hex::encode(sk_r.as_slice()),
@@ -678,13 +692,7 @@ mod tests {
         // Decrypted plaintext with non-zero trailing padding byte rejects as Malformed.
         let mut bad_plain = encode_padded_pq_welcome_plain_v1(b"hi", None).unwrap();
         *bad_plain.last_mut().unwrap() = 0x01;
-        let mut hpke = Hpke::<HpkeRustCrypto>::try_new(
-            Mode::Base,
-            KemAlgorithm::XWingDraft06,
-            KdfAlgorithm::HkdfSha384,
-            AeadAlgorithm::ChaCha20Poly1305,
-        )
-        .unwrap();
+        let mut hpke = test_hpke();
         let info = build_pq_welcome_hpke_info(
             NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519,
             PQ_WELCOME_DELIVERY_KIND_PUBLISHED,

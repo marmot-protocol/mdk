@@ -466,6 +466,29 @@ struct DirectoryRelayPlaneState {
 }
 
 impl DirectoryRelayPlaneState {
+    fn finish_subscription_sync(
+        &mut self,
+        desired: HashMap<String, DirectorySubscriptionFilter>,
+        subscriptions_created: usize,
+    ) -> DirectorySubscriptionSyncSummary {
+        let removed = self
+            .active_subscriptions
+            .keys()
+            .filter(|id| !desired.contains_key(*id))
+            .count();
+        self.completed_subscription_syncs += 1;
+        self.subscriptions_removed += removed;
+        self.auth_required
+            .retain(|(id, _)| desired.contains_key(id));
+        self.pending_rebuild.retain(|id| desired.contains_key(id));
+        self.active_subscriptions = desired;
+        DirectorySubscriptionSyncSummary {
+            active_subscriptions: self.active_subscriptions.len(),
+            subscriptions_created,
+            subscriptions_removed: removed,
+        }
+    }
+
     fn alloc_id(&mut self) -> u64 {
         self.next_id = self.next_id.wrapping_add(1);
         self.next_id
@@ -1441,29 +1464,9 @@ impl DirectoryRelayPlane {
         desired: HashMap<String, DirectorySubscriptionFilter>,
         subscriptions_created: usize,
     ) -> Result<DirectorySubscriptionSyncSummary, String> {
-        let mut state = self.lock_state();
-        let removed = state
-            .active_subscriptions
-            .keys()
-            .filter(|id| !desired.contains_key(*id))
-            .count();
-        state.completed_subscription_syncs += 1;
-        state.subscriptions_removed += removed;
-        state.active_subscriptions = desired;
-        let active_ids = state
-            .active_subscriptions
-            .keys()
-            .cloned()
-            .collect::<HashSet<_>>();
-        state
-            .auth_required
-            .retain(|(id, _)| active_ids.contains(id));
-        state.pending_rebuild.retain(|id| active_ids.contains(id));
-        Ok(DirectorySubscriptionSyncSummary {
-            active_subscriptions: state.active_subscriptions.len(),
-            subscriptions_created,
-            subscriptions_removed: removed,
-        })
+        Ok(self
+            .lock_state()
+            .finish_subscription_sync(desired, subscriptions_created))
     }
 
     /// Replace the active directory subscriptions with the supplied
@@ -1481,29 +1484,8 @@ impl DirectoryRelayPlane {
             .keys()
             .filter(|id| !state.active_subscriptions.contains_key(*id))
             .count();
-        let removed = state
-            .active_subscriptions
-            .keys()
-            .filter(|id| !desired.contains_key(*id))
-            .count();
-        state.completed_subscription_syncs += 1;
         state.subscriptions_created += created;
-        state.subscriptions_removed += removed;
-        state.active_subscriptions = desired;
-        let active_ids = state
-            .active_subscriptions
-            .keys()
-            .cloned()
-            .collect::<HashSet<_>>();
-        state
-            .auth_required
-            .retain(|(id, _)| active_ids.contains(id));
-        state.pending_rebuild.retain(|id| active_ids.contains(id));
-        Ok(DirectorySubscriptionSyncSummary {
-            active_subscriptions: state.active_subscriptions.len(),
-            subscriptions_created: created,
-            subscriptions_removed: removed,
-        })
+        Ok(state.finish_subscription_sync(desired, created))
     }
 
     /// Decide whether a live SDK relay event may be forwarded into the
@@ -3246,10 +3228,8 @@ mod tests {
         DirectoryFetchRequest::new(endpoints, queries).unwrap()
     }
 
-    fn profile(keys: &Keys, content: &str) -> Event {
-        EventBuilder::new(Kind::Metadata, content)
-            .finalize(keys)
-            .unwrap()
+    fn signed_event(keys: &Keys, kind: Kind, content: &str) -> Event {
+        EventBuilder::new(kind, content).finalize(keys).unwrap()
     }
 
     async fn strict_fetch(request: DirectoryFetchRequest) -> DirectoryFetchOutcome {
@@ -3394,9 +3374,7 @@ mod tests {
     #[tokio::test]
     async fn a_brief_read_shares_its_deadline_with_dial_and_later_queries() {
         let keys = Keys::generate();
-        let note = EventBuilder::new(Kind::from(4_u16), "second request")
-            .finalize(&keys)
-            .unwrap();
+        let note = signed_event(&keys, Kind::from(4_u16), "second request");
         let (endpoint, server) = spawn_query_relay(
             vec![note.clone()],
             QueryRelayEnd::DelayedHandshakeThenStalled,
@@ -3436,9 +3414,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_settling_read_stops_waiting_for_a_stalled_relay_after_an_answer() {
         let keys = Keys::generate();
-        let note = EventBuilder::new(Kind::from(1_u16), "healthy")
-            .finalize(&keys)
-            .unwrap();
+        let note = signed_event(&keys, Kind::from(1_u16), "healthy");
         for (stored, settles) in [(vec![note.clone()], true), (Vec::new(), false)] {
             let (healthy, healthy_server) = spawn_query_relay(stored, QueryRelayEnd::Eose).await;
             let (stalled, stalled_server) =
@@ -3614,9 +3590,7 @@ mod tests {
                     .unwrap()
             })
             .collect::<Vec<_>>();
-        let wanted = EventBuilder::new(Kind::from(1), "wanted")
-            .finalize(&keys)
-            .unwrap();
+        let wanted = signed_event(&keys, Kind::from(1), "wanted");
         stored.push(wanted.clone());
         let (relay, server) = spawn_query_relay(stored, QueryRelayEnd::Eose).await;
         let fetched = timeout(
@@ -3688,9 +3662,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_public_fetch_a_relay_cut_short_is_incomplete() {
         let keys = Keys::generate();
-        let event = EventBuilder::new(Kind::from(1), "kept")
-            .finalize(&keys)
-            .unwrap();
+        let event = signed_event(&keys, Kind::from(1), "kept");
         // `auth` too: the relay may hold events back from an anonymous read.
         for end in [QueryRelayEnd::More, QueryRelayEnd::Auth] {
             let (relay, server) = spawn_query_relay(vec![event.clone()], end).await;
@@ -3724,7 +3696,7 @@ mod tests {
 
     async fn assert_anonymous_profiles_after_optional_auth_challenge(with_completion: bool) {
         let keys = Keys::generate();
-        let profile = profile(&keys, r#"{"name":"jack"}"#);
+        let profile = signed_event(&keys, Kind::Metadata, r#"{"name":"jack"}"#);
         let expected_id = profile.id.to_hex();
         let fetcher = NostrSdkDirectoryRelayFetcher::standalone();
         // Pin the anonymous policy independently of AUTH/event scheduling.
@@ -3773,8 +3745,8 @@ mod tests {
         use tokio::sync::mpsc;
         let (listener, endpoint) = loopback_listener().await;
         let keys = Keys::generate();
-        let newer = profile(&keys, r#"{"name":"new"}"#);
-        let older = profile(&keys, r#"{"name":"old"}"#);
+        let newer = signed_event(&keys, Kind::Metadata, r#"{"name":"new"}"#);
+        let older = signed_event(&keys, Kind::Metadata, r#"{"name":"old"}"#);
         let expected = [older.id.to_hex(), newer.id.to_hex()];
         let (seen, mut requests) = mpsc::unbounded_channel();
         let (closed, mut disconnects) = mpsc::unbounded_channel();
@@ -3886,11 +3858,7 @@ mod tests {
     }
 
     fn relay_lists(keys: &Keys) -> [Event; 2] {
-        [10002_u16, 10050].map(|kind| {
-            EventBuilder::new(Kind::from(kind), "")
-                .finalize(keys)
-                .unwrap()
-        })
+        [10002_u16, 10050].map(|kind| signed_event(keys, Kind::from(kind), ""))
     }
 
     struct PlainPoolTestRelay {
@@ -3920,7 +3888,7 @@ mod tests {
     }
 
     async fn spawn_plain_pool_relay(
-        events_by_kind: HashMap<u64, nostr_sdk::prelude::Event>,
+        events_by_kind: HashMap<u64, Event>,
         drop_conn0_after_reqs: Option<(usize, oneshot::Receiver<()>)>,
         on_req: impl Fn(usize, usize) -> PlainPoolRelayAction + Send + Sync + 'static,
     ) -> PlainPoolTestRelay {
@@ -4014,7 +3982,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plain_directory_fetch_reuses_idle_socket_redials_on_close_and_closes_on_shutdown() {
         let keys = Keys::generate();
-        let profile = profile(&keys, r#"{"name":"alice"}"#);
+        let profile = signed_event(&keys, Kind::Metadata, r#"{"name":"alice"}"#);
         let expected_id = profile.id.to_hex();
         let (drop_conn0_tx, drop_conn0_rx) = oneshot::channel::<()>();
         let mut relay = spawn_plain_pool_relay(
@@ -4081,7 +4049,7 @@ mod tests {
     #[tokio::test]
     async fn plain_directory_fetch_idle_reaper_closes_socket_after_ttl() {
         let keys = Keys::generate();
-        let profile = profile(&keys, r#"{"name":"ttl"}"#);
+        let profile = signed_event(&keys, Kind::Metadata, r#"{"name":"ttl"}"#);
         let mut relay = spawn_plain_pool_relay(HashMap::from([(0, profile)]), None, |_, _| {
             PlainPoolRelayAction::Answer
         })
@@ -4214,9 +4182,7 @@ mod tests {
         let mut events_by_kind = HashMap::new();
         let mut expected_ids = Vec::new();
         for kind in kinds {
-            let ev = EventBuilder::new(Kind::from(kind), "")
-                .finalize(&keys)
-                .unwrap();
+            let ev = signed_event(&keys, Kind::from(kind), "");
             expected_ids.push(ev.id.to_hex());
             events_by_kind.insert(u64::from(kind), ev);
         }
@@ -4314,7 +4280,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plain_directory_fetch_silent_reused_relay_does_not_redial() {
         let keys = Keys::generate();
-        let profile = profile(&keys, r#"{"name":"silent"}"#);
+        let profile = signed_event(&keys, Kind::Metadata, r#"{"name":"silent"}"#);
         let events_by_kind = HashMap::from([(0, profile)]);
 
         // Connection 0 answers warmup (reqs == 1), then stays open and silent
@@ -4422,7 +4388,7 @@ mod tests {
     async fn plain_directory_fetch_warm_relay_reads_while_cold_relay_handshake_stalls() {
         let keys = Keys::generate();
         let pubkey_hex = keys.public_key().to_hex();
-        let profile = profile(&keys, r#"{"name":"warm"}"#);
+        let profile = signed_event(&keys, Kind::Metadata, r#"{"name":"warm"}"#);
         let expected_id = profile.id.to_hex();
 
         let mut warm_relay = spawn_plain_pool_relay(HashMap::from([(0, profile)]), None, |_, _| {
@@ -4494,7 +4460,7 @@ mod tests {
     async fn plain_directory_fetch_stalled_redial_respects_query_deadline() {
         let keys = Keys::generate();
         let pubkey_hex = keys.public_key().to_hex();
-        let profile = profile(&keys, r#"{"name":"fast"}"#);
+        let profile = signed_event(&keys, Kind::Metadata, r#"{"name":"fast"}"#);
         let expected_id = profile.id.to_hex();
 
         let mut healthy_relay =
@@ -4934,6 +4900,9 @@ mod tests {
                 let _ = send_frames(&mut socket, [json!(["AUTH", "connect-challenge"])]).await;
             }
             while let Some(request) = next_text_frame(&mut socket).await {
+                if request[0].as_str() == Some("REQ") {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
                 let replies = match (request[0].as_str(), script) {
                     (Some("AUTH"), InspectionRelay::RefusesAuthOnConnect { .. }) => {
                         refused = true;
@@ -4943,7 +4912,6 @@ mod tests {
                         replies
                     }
                     (Some("REQ"), InspectionRelay::RefusesAuthOnConnect { closes_inbox }) => {
-                        counted.fetch_add(1, Ordering::SeqCst);
                         if request[2]["kinds"][0] == 1059 {
                             if !closes_inbox {
                                 continue;
@@ -4961,7 +4929,6 @@ mod tests {
                         vec![json!(["OK", request[1]["id"], true, ""])]
                     }
                     (Some("REQ"), InspectionRelay::AuthHintAfterAuthentication) => {
-                        counted.fetch_add(1, Ordering::SeqCst);
                         if authenticated {
                             vec![json!(["EOSE", request[1], ["auth"]])]
                         } else {
@@ -4973,7 +4940,6 @@ mod tests {
                         }
                     }
                     (Some("REQ"), InspectionRelay::RepeatsChallenge) => {
-                        counted.fetch_add(1, Ordering::SeqCst);
                         if authenticated {
                             vec![json!(["AUTH", "second-challenge"])]
                         } else {
@@ -4986,7 +4952,6 @@ mod tests {
                     (Some("REQ"), InspectionRelay::WrappedAuthRequired { challenge })
                         if !authenticated =>
                     {
-                        counted.fetch_add(1, Ordering::SeqCst);
                         let mut replies = vec![json!([
                             "CLOSED",
                             request[1],
@@ -4998,11 +4963,9 @@ mod tests {
                         replies
                     }
                     (Some("REQ"), InspectionRelay::SaysHint(hint)) => {
-                        counted.fetch_add(1, Ordering::SeqCst);
                         vec![json!(["EOSE", request[1], [hint]])]
                     }
                     (Some("REQ"), script) => {
-                        counted.fetch_add(1, Ordering::SeqCst);
                         if let InspectionRelay::Slow { eose, .. } = script {
                             tokio::time::sleep(eose).await;
                         }
@@ -5189,7 +5152,7 @@ mod tests {
 
     #[derive(Debug)]
     struct InspectionTestSigner {
-        keys: nostr::prelude::Keys,
+        keys: Keys,
         calls: std::sync::atomic::AtomicUsize,
         rejects: bool,
     }
@@ -5269,8 +5232,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn signed_inspection_requests_one_signature_when_the_relay_challenges_again() {
-        use std::sync::atomic::Ordering;
-
         let (endpoint, requests, server) =
             spawn_inspection_relay(InspectionRelay::RepeatsChallenge).await;
         let signer = Arc::new(InspectionTestSigner {
@@ -5287,8 +5248,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn inbox_inspection_checks_auth_hints_for_external_signers_only() {
-        use std::sync::atomic::Ordering;
-
         for (external, expected) in [
             (false, Ok(Vec::new())),
             (true, Err(DirectoryInspectionError::AuthenticationRequired)),
@@ -5425,9 +5384,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_directory_read_stopped_by_an_unreadable_frame_fails() {
         let keys = Keys::generate();
-        let relays = EventBuilder::new(Kind::RelayList, "")
-            .finalize(&keys)
-            .unwrap();
+        let relays = signed_event(&keys, Kind::RelayList, "");
         let stored = vec![
             json!({"id": "not an event"}),
             serde_json::to_value(&relays).unwrap(),
@@ -5455,9 +5412,7 @@ mod tests {
                 serde_json::to_value(note.finalize(&keys).unwrap()).unwrap()
             })
             .collect::<Vec<_>>();
-        let relays = EventBuilder::new(Kind::RelayList, "")
-            .finalize(&keys)
-            .unwrap();
+        let relays = signed_event(&keys, Kind::RelayList, "");
         stored.push(serde_json::to_value(&relays).unwrap());
         let (endpoint, _, server) = spawn_filter_limited_relay(3, stored).await;
         let request = author_request(vec![endpoint], &keys.public_key().to_hex(), &[10002], 1);
@@ -5516,9 +5471,7 @@ mod tests {
                 break candidate;
             }
         };
-        let event = EventBuilder::new(Kind::TextNote, "shared")
-            .finalize(&author)
-            .unwrap();
+        let event = signed_event(&author, Kind::TextNote, "shared");
         let (endpoint, filter_counts, server) =
             spawn_filter_limited_relay(3, vec![serde_json::to_value(&event).unwrap()]).await;
         let author = author_hex;
@@ -5603,9 +5556,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn strict_directory_fetch_does_not_count_a_relay_that_withholds_events() {
         let keys = Keys::generate();
-        let note = EventBuilder::new(Kind::TextNote, "kept")
-            .finalize(&keys)
-            .unwrap();
+        let note = signed_event(&keys, Kind::TextNote, "kept");
         for end in [QueryRelayEnd::More, QueryRelayEnd::Auth] {
             // Only the withholding relay holds the note, so it survives only if
             // that relay's partial page is kept.
@@ -5638,10 +5589,10 @@ mod tests {
         let expected = Keys::generate();
         let wrong = Keys::generate();
         let query = DirectoryEventQuery::new(0, vec![expected.public_key().to_hex()], 1);
-        let valid = profile(&expected, r#"{"name":"agent"}"#);
+        let valid = signed_event(&expected, Kind::Metadata, r#"{"name":"agent"}"#);
         assert!(validated_directory_event(&valid, &query).is_some());
 
-        let wrong_author = profile(&wrong, r#"{"name":"other"}"#);
+        let wrong_author = signed_event(&wrong, Kind::Metadata, r#"{"name":"other"}"#);
         assert!(validated_directory_event(&wrong_author, &query).is_none());
 
         let mut tampered = serde_json::to_value(&valid).unwrap();
@@ -5662,11 +5613,7 @@ mod tests {
         client.add_relay(url.clone()).await.unwrap();
         client.connect_relay(url.clone()).await.unwrap();
         client
-            .send_event(
-                &EventBuilder::new(Kind::Metadata, "{}")
-                    .finalize(&keys)
-                    .unwrap(),
-            )
+            .send_event(&signed_event(&keys, Kind::Metadata, "{}"))
             .await
             .unwrap();
         let request = DirectoryFetchRequest::new(
@@ -5766,8 +5713,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn strict_directory_invalid_signature_frame_keeps_valid_records_but_not_absence_proof() {
         let keys = Keys::generate();
-        let valid = profile(&keys, r#"{"name":"ok"}"#);
-        let mut forged = serde_json::to_value(profile(&keys, r#"{"name":"forged"}"#)).unwrap();
+        let valid = signed_event(&keys, Kind::Metadata, r#"{"name":"ok"}"#);
+        let mut forged =
+            serde_json::to_value(signed_event(&keys, Kind::Metadata, r#"{"name":"forged"}"#))
+                .unwrap();
         forged["content"] = Value::String(r#"{"name":"tampered"}"#.to_owned());
 
         let query = DirectoryEventQuery::new(0, vec![keys.public_key().to_hex()], 4);

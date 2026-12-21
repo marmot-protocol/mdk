@@ -356,18 +356,29 @@ mod tests {
         assert_eq!(event.id, expected.compute_id().to_hex());
     }
 
+    fn group_event(created_at: u64, tags: Vec<Vec<String>>) -> NostrTransportEvent {
+        NostrTransportEvent::new_unsigned_at(
+            "22".repeat(32),
+            KIND_MARMOT_GROUP_MESSAGE,
+            tags,
+            "encrypted body".into(),
+            created_at,
+        )
+    }
+
+    fn gift_wrap_event(tags: Vec<Vec<String>>) -> NostrTransportEvent {
+        NostrTransportEvent::new_unsigned_at(
+            "44".repeat(32),
+            KIND_NIP59_GIFT_WRAP,
+            tags,
+            "gift wrap body".into(),
+            1_700_000_001,
+        )
+    }
+
     #[test]
     fn kind_445_event_maps_to_group_transport_message() {
-        let mut event = NostrTransportEvent {
-            id: String::new(),
-            pubkey: "22".repeat(32),
-            created_at: 1_700_000_000,
-            kind: KIND_MARMOT_GROUP_MESSAGE,
-            tags: vec![vec!["h".into(), "aa".repeat(32)]],
-            content: "encrypted body".into(),
-            sig: None,
-        };
-        event.id = event.computed_id();
+        let event = group_event(1_700_000_000, vec![vec!["h".into(), "aa".repeat(32)]]);
 
         let msg = event.to_transport_message().expect("event maps");
 
@@ -395,19 +406,7 @@ mod tests {
     #[test]
     fn kind_445_exact_tag_shape_table() {
         let route = "aa".repeat(32);
-        let valid = |tags: Vec<Vec<String>>| {
-            let mut event = NostrTransportEvent {
-                id: String::new(),
-                pubkey: "22".repeat(32),
-                created_at: 1_700_000_000,
-                kind: KIND_MARMOT_GROUP_MESSAGE,
-                tags,
-                content: "encrypted body".into(),
-                sig: None,
-            };
-            event.id = event.computed_id();
-            event
-        };
+        let valid = |tags| group_event(1_700_000_000, tags);
 
         for tags in [
             vec![vec!["h".into(), route.clone()]],
@@ -534,16 +533,7 @@ mod tests {
 
     #[test]
     fn kind_1059_route_mapping_defers_signature_verification_to_peeling() {
-        let mut event = NostrTransportEvent {
-            id: String::new(),
-            pubkey: "44".repeat(32),
-            created_at: 1_700_000_001,
-            kind: KIND_NIP59_GIFT_WRAP,
-            tags: vec![vec!["p".into(), "55".repeat(32)]],
-            content: "gift wrap body".into(),
-            sig: None,
-        };
-        event.id = event.computed_id();
+        let event = gift_wrap_event(vec![vec!["p".into(), "55".repeat(32)]]);
 
         let msg = event
             .to_transport_message()
@@ -561,15 +551,8 @@ mod tests {
     fn route_mapping_rejects_forged_event_id() {
         // #351 — `TransportMessage.id` keys routing/telemetry/forensics, so a
         // self-reported id that does not match the event hash fails closed.
-        let event = NostrTransportEvent {
-            id: "33".repeat(32),
-            pubkey: "22".repeat(32),
-            created_at: 1_700_000_000,
-            kind: KIND_MARMOT_GROUP_MESSAGE,
-            tags: vec![vec!["h".into(), "aa".repeat(32)]],
-            content: "encrypted body".into(),
-            sig: None,
-        };
+        let mut event = group_event(1_700_000_000, vec![vec!["h".into(), "aa".repeat(32)]]);
+        event.id = "33".repeat(32);
         assert_ne!(event.id, event.computed_id());
 
         assert!(matches!(
@@ -582,19 +565,10 @@ mod tests {
     fn route_mapping_rejects_duplicate_recipient_tags() {
         // #336 — gift-wrap `p` extraction is strict single-tag, matching the
         // kind-445 `h` path; a multi-`p` wrap is rejected, not first-matched.
-        let mut event = NostrTransportEvent {
-            id: String::new(),
-            pubkey: "44".repeat(32),
-            created_at: 1_700_000_001,
-            kind: KIND_NIP59_GIFT_WRAP,
-            tags: vec![
-                vec!["p".into(), "55".repeat(32)],
-                vec!["p".into(), "66".repeat(32)],
-            ],
-            content: "gift wrap body".into(),
-            sig: None,
-        };
-        event.id = event.computed_id();
+        let event = gift_wrap_event(vec![
+            vec!["p".into(), "55".repeat(32)],
+            vec!["p".into(), "66".repeat(32)],
+        ]);
 
         assert!(matches!(
             event.to_transport_message(),
@@ -607,16 +581,7 @@ mod tests {
         // The `h` tag is the hex of the 32-byte nostr_group_id
         // (spec/transports/nostr.md); a short route id must be rejected at the
         // boundary, not passed through into the transport envelope.
-        let mut event = NostrTransportEvent {
-            id: String::new(),
-            pubkey: "22".repeat(32),
-            created_at: 1_700_000_000,
-            kind: KIND_MARMOT_GROUP_MESSAGE,
-            tags: vec![vec!["h".into(), "aa55".into()]],
-            content: "encrypted body".into(),
-            sig: None,
-        };
-        event.id = event.computed_id();
+        let event = group_event(1_700_000_000, vec![vec!["h".into(), "aa55".into()]]);
 
         assert!(matches!(
             event.to_transport_message(),
@@ -629,47 +594,23 @@ mod tests {
         // A valueless `["p"]` next to `["p", <valid>]` must not collapse into
         // "exactly one value" — duplicate occurrences are rejected regardless
         // of whether each carries a value. Same contract for `h`.
-        let mut gift_wrap = NostrTransportEvent {
-            id: String::new(),
-            pubkey: "44".repeat(32),
-            created_at: 1_700_000_001,
-            kind: KIND_NIP59_GIFT_WRAP,
-            tags: vec![vec!["p".into()], vec!["p".into(), "55".repeat(32)]],
-            content: "gift wrap body".into(),
-            sig: None,
-        };
-        gift_wrap.id = gift_wrap.computed_id();
+        let gift_wrap = gift_wrap_event(vec![vec!["p".into()], vec!["p".into(), "55".repeat(32)]]);
         assert!(matches!(
             gift_wrap.to_transport_message(),
             Err(NostrPeelerError::Malformed(_))
         ));
 
-        let mut group = NostrTransportEvent {
-            id: String::new(),
-            pubkey: "22".repeat(32),
-            created_at: 1_700_000_000,
-            kind: KIND_MARMOT_GROUP_MESSAGE,
-            tags: vec![vec!["h".into()], vec!["h".into(), "aa".repeat(32)]],
-            content: "encrypted body".into(),
-            sig: None,
-        };
-        group.id = group.computed_id();
+        let group = group_event(
+            1_700_000_000,
+            vec![vec!["h".into()], vec!["h".into(), "aa".repeat(32)]],
+        );
         assert!(matches!(
             group.to_transport_message(),
             Err(NostrPeelerError::Malformed(_))
         ));
 
         // A single matching tag with no value is malformed, not missing.
-        let mut valueless = NostrTransportEvent {
-            id: String::new(),
-            pubkey: "44".repeat(32),
-            created_at: 1_700_000_001,
-            kind: KIND_NIP59_GIFT_WRAP,
-            tags: vec![vec!["p".into()]],
-            content: "gift wrap body".into(),
-            sig: None,
-        };
-        valueless.id = valueless.computed_id();
+        let valueless = gift_wrap_event(vec![vec!["p".into()]]);
         assert!(matches!(
             valueless.to_transport_message(),
             Err(NostrPeelerError::Malformed(_))
@@ -710,16 +651,7 @@ mod tests {
         assert!(kp_dto.to_verified_nostr_event().is_ok());
 
         // Event IDs, pubkeys, NIP-59 `p` tags, and kind-445 `h` tags remain exact 32-byte values.
-        let mut group = NostrTransportEvent {
-            id: String::new(),
-            pubkey: "22".repeat(32),
-            created_at: 1_700_000_002,
-            kind: KIND_MARMOT_GROUP_MESSAGE,
-            tags: vec![vec!["h".into(), "aa".repeat(32)]],
-            content: "encrypted body".into(),
-            sig: None,
-        };
-        group.id = group.computed_id();
+        let group = group_event(1_700_000_002, vec![vec!["h".into(), "aa".repeat(32)]]);
         assert!(group.to_transport_message().is_ok());
 
         let bad_id_event = NostrTransportEvent {
@@ -746,16 +678,7 @@ mod tests {
             Err(NostrPeelerError::Malformed(_))
         ));
 
-        let mut bad_h = NostrTransportEvent {
-            id: String::new(),
-            pubkey: "22".repeat(32),
-            created_at: 1_700_000_002,
-            kind: KIND_MARMOT_GROUP_MESSAGE,
-            tags: vec![vec!["h".into(), "aa".repeat(48)]],
-            content: "encrypted body".into(),
-            sig: None,
-        };
-        bad_h.id = bad_h.computed_id();
+        let bad_h = group_event(1_700_000_002, vec![vec!["h".into(), "aa".repeat(48)]]);
         assert!(matches!(
             bad_h.to_transport_message(),
             Err(NostrPeelerError::Malformed(_))
