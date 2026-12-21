@@ -358,13 +358,18 @@ mod tests {
     #[test]
     fn unfollow_removes_only_that_accounts_p_tags() {
         let mut tags = tags_with_metadata();
-        tags.push(tag(&["p", &id(2).to_uppercase()]));
-        let tags = edit_follow_list_tags(tags, &id(2), false).expect("changed");
+        let target = id(0xab);
+        let uppercase = target.to_ascii_uppercase();
+        assert_ne!(target, uppercase);
+        tags.insert(2, tag(&["p", &target, "", "carol"]));
+        tags.push(tag(&["p", &uppercase]));
+        let tags = edit_follow_list_tags(tags, &target, false).expect("changed");
         assert_eq!(
             tags,
             vec![
                 tag(&["p", &id(1), "wss://one.example", "alice"]),
                 tag(&["t", "nostr"]),
+                tag(&["p", &id(2), "", "bob"]),
                 tag(&["custom"]),
             ]
         );

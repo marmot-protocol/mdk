@@ -3281,26 +3281,34 @@ mod tests {
             .account_relay_health(&account.label, &CheckSnapshot::default())
             .unwrap();
         let promoted_row = h2.rows.iter().find(|r| r.url == promoted).unwrap();
+        assert!(promoted_row.roles.contains(&RelayRole::Inbox));
         assert_eq!(promoted_row.state, RelayHealthState::Unchecked);
         assert_eq!(promoted_row.last_healthy_unix, None);
 
         let demoted_row = h2.rows.iter().find(|r| r.url == demoted).unwrap();
+        assert!(!demoted_row.roles.contains(&RelayRole::Inbox));
         assert_eq!(demoted_row.state, RelayHealthState::Unchecked);
         assert_eq!(demoted_row.fault, None);
 
         // Phase 3: because Phase 2 pruned obsolete `(promoted, Nip65)` and
         // `(demoted, Inbox)` observations from SQLite, switching back to
         // Phase 1 must NOT resurrect old observations or failure streaks.
+        let mut phase3 = phase1;
+        phase3.inbox.created_at = 3_000;
+        phase3.nip65.created_at = 3_000;
+        phase3.refresh();
         app.directory()
-            .remember_directory_relay_lists(&account.account_id_hex, &phase1)
+            .remember_directory_relay_lists(&account.account_id_hex, &phase3)
             .unwrap();
         let h3 = app
             .account_relay_health(&account.label, &CheckSnapshot::default())
             .unwrap();
         let restored_promoted = h3.rows.iter().find(|r| r.url == promoted).unwrap();
+        assert!(!restored_promoted.roles.contains(&RelayRole::Inbox));
         assert_eq!(restored_promoted.state, RelayHealthState::Unchecked);
         assert_eq!(restored_promoted.last_healthy_unix, None);
         let restored_demoted = h3.rows.iter().find(|r| r.url == demoted).unwrap();
+        assert!(restored_demoted.roles.contains(&RelayRole::Inbox));
         assert_eq!(restored_demoted.state, RelayHealthState::Unchecked);
         assert_eq!(restored_demoted.fault, None);
     }
@@ -3827,18 +3835,27 @@ mod tests {
             5_000,
         );
         assert!(stale.is_empty());
-        let warn_bucket = notice_only
-            .warnings
-            .iter()
-            .find(|w| w.kind == RelayEventLimitTooSmall && w.severity == Warning)
-            .unwrap();
-        let notice_bucket = notice_only
-            .warnings
-            .iter()
-            .find(|w| w.kind == RelayEventLimitTooSmall && w.severity == Notice)
-            .unwrap();
-        assert!(!warn_bucket.dismissed);
-        assert!(notice_bucket.dismissed);
+        fn buckets(
+            health: &AccountRelayHealth,
+        ) -> Vec<(RelayWarningKind, RelayWarningSeverity, &[String], bool)> {
+            health
+                .warnings
+                .iter()
+                .map(|w| (w.kind, w.severity, w.relays.as_slice(), w.dismissed))
+                .collect()
+        }
+        let relay_a = std::slice::from_ref(&a);
+        let relay_b = std::slice::from_ref(&b);
+        let expected = |restricted, limit_warning, limit_notice| {
+            [
+                (InboxRelayRestrictsSenders, Warning, relay_a, restricted),
+                (RelayEventLimitTooSmall, Warning, relay_a, limit_warning),
+                (RelayRequiresHighPow, Warning, relay_a, false),
+                (RelayEventLimitTooSmall, Notice, relay_b, limit_notice),
+                (RelayRequiresHighPow, Notice, relay_b, false),
+            ]
+        };
+        assert_eq!(buckets(&notice_only), expected(false, false, true));
 
         // Both Warning and Notice buckets can be dismissed simultaneously.
         let (both_dismissed, stale) = account_relay_health_with_dismissals(
@@ -3850,13 +3867,7 @@ mod tests {
             5_000,
         );
         assert!(stale.is_empty());
-        assert!(
-            both_dismissed
-                .warnings
-                .iter()
-                .filter(|w| w.kind == RelayEventLimitTooSmall)
-                .all(|w| w.dismissed)
-        );
+        assert_eq!(buckets(&both_dismissed), expected(false, true, true));
 
         // Severity escalation on same relay `b`: limit drops 256 KiB -> 64 KiB
         // and PoW rises 18 -> 24 bits -> both Notice dismissals auto-resurface
@@ -3888,11 +3899,12 @@ mod tests {
         assert_eq!(stale.len(), 2);
         assert!(stale.contains(&dismiss_limit_notice));
         assert!(stale.contains(&dismiss_pow_notice));
-        assert!(
-            escalated
-                .warnings
-                .iter()
-                .all(|w| !w.dismissed && w.severity == Warning)
+        assert_eq!(
+            buckets(&escalated),
+            [
+                (RelayEventLimitTooSmall, Warning, relay_b, false),
+                (RelayRequiresHighPow, Warning, relay_b, false),
+            ]
         );
 
         // Cold start with expired NIP-11 cache (`Unknown`): stored NIP-11
@@ -3951,15 +3963,7 @@ mod tests {
             5_500,
         );
         assert!(stale.is_empty());
-        assert!(
-            recovered
-                .warnings
-                .iter()
-                .filter(|w| w.relays == vec![a.clone()]
-                    && matches!(w.kind, RelayEventLimitTooSmall | InboxRelayRestrictsSenders))
-                .all(|w| w.dismissed),
-            "warnings on relay A must stay dismissed after Available -> Unavailable -> Available"
-        );
+        assert_eq!(buckets(&recovered), expected(true, true, false));
 
         // Once fresh `Available` NIP-11 proves all relays clean, stale snoozes prune.
         let (cleared, stale) = account_relay_health_with_dismissals(
