@@ -1132,6 +1132,7 @@ mod tests {
         assert_eq!(snap.spread.sample_count(), 10);
         // p50 sits among the fast 5ms samples; p100 reaches the 2000ms laggard.
         assert_eq!(snap.spread.approx_percentile_ms(0.5), Some(5));
+        assert_eq!(snap.spread.approx_percentile_ms(0.95), Some(2000));
         assert_eq!(snap.spread.approx_percentile_ms(1.0), Some(2000));
     }
 

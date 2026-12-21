@@ -1672,22 +1672,27 @@ async fn resolve_relay_labels_maps_observed_indices_to_endpoints() {
     assert_eq!(resolution.label_for(RelayIndex(2)), None);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn deduplicated_delivery_path_does_not_record_spread() {
     // The relay pool delivers one deduplicated `Event` per message, so the
     // delivery path must never feed cross-relay spread; otherwise the metric
     // would only ever see the first relay's copy.
     let adapter = NostrTransportAdapter::new(Arc::new(FakeRelayClient::default()));
-    let transport_group_id = vec![0xC3; 32];
-
-    adapter
-        .handle_relay_event(relay_event(
-            TransportEndpoint("wss://group.example".into()),
+    let account = MemberId::new(vec![0xA1; 32]);
+    let group = standard_group(0xB2, 0xC3);
+    let event = |byte| {
+        relay_event(
+            group.endpoints[0].clone(),
             "group-sub",
-            group_event("11", &transport_group_id),
-        ))
-        .await
-        .expect("relay event handled");
+            group_event(byte, &group.transport_group_id),
+        )
+    };
+    assert_eq!(adapter.handle_relay_event(event("11")).await.unwrap(), 0);
+    assert_eq!(adapter.delivery_spread().await.observed, 0);
+
+    activate_replay(&adapter, &account, &group, None).await;
+    assert_eq!(adapter.handle_relay_event(event("12")).await.unwrap(), 1);
+    assert_eq!(receive(&adapter).await.group_id_hint, Some(group.group_id));
 
     let spread = adapter.delivery_spread().await;
     assert_eq!(spread.observed, 0, "delivery path must not feed spread");
@@ -3077,6 +3082,22 @@ async fn cancelled_sync_drain_retries_unsubscribe_and_metrics_converge() {
         .await
         .expect("activation succeeds");
 
+    let old_b_event = |byte| {
+        relay_event(
+            old_group_b.endpoints[0].clone(),
+            "old-group-b-sub",
+            group_event(byte, &old_group_b.transport_group_id),
+        )
+    };
+    assert_eq!(
+        adapter.handle_relay_event(old_b_event("23")).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        receive(&adapter).await.group_id_hint.as_ref(),
+        Some(&old_group_b.group_id)
+    );
+
     relay.block_on_call.store(2, Ordering::SeqCst);
     let adapter_for_sync = adapter.clone();
     let sync_account_id = account_id.clone();
@@ -3112,11 +3133,7 @@ async fn cancelled_sync_drain_retries_unsubscribe_and_metrics_converge() {
         .await
         .expect("old group-a relay event handled");
     let old_b_delivered = adapter
-        .handle_relay_event(relay_event(
-            endpoint.clone(),
-            "old-group-b-sub",
-            group_event("26", &old_group_b.transport_group_id),
-        ))
+        .handle_relay_event(old_b_event("26"))
         .await
         .expect("old group-b relay event handled");
     let new_delivered = adapter
@@ -3601,14 +3618,21 @@ async fn recovery_account_inbox() {
             .await
             .unwrap();
     }
-    assert!(
-        relay
-            .subscriptions
-            .lock()
-            .unwrap()
+    let issued = relay.take_issued_subscriptions();
+    assert_eq!(issued.len(), 2);
+    let inbox_id = |account: &MemberId| {
+        issued
             .iter()
-            .all(|subscription| matches!(subscription, NostrSubscription::AccountInbox { .. }))
-    );
+            .find(|subscription| {
+                matches!(subscription,
+                    NostrSubscription::AccountInbox { account_id, .. } if account_id == account
+                )
+            })
+            .expect("each account issued its own inbox")
+            .subscription_id()
+    };
+    let receiver_inbox = inbox_id(&receiver_id);
+    assert!(receiver_inbox != inbox_id(&sender_id));
     let body = GroupRecoveryMessage {
         group_id: GroupId::new(vec![7; 16]),
         request_id: [8; 32],
@@ -3641,7 +3665,7 @@ async fn recovery_account_inbox() {
     );
     assert_eq!(
         adapter
-            .handle_relay_event(relay_event(endpoint, "ordinary-inbox", event))
+            .handle_relay_event(relay_event(endpoint, receiver_inbox, event))
             .await
             .unwrap(),
         1
@@ -4239,10 +4263,11 @@ async fn source_change_wakes_owner() {
         .unwrap();
     let mut changes = adapter.replay_changes(&account).await.unwrap();
     let before = *changes.borrow_and_update();
+    let joined = sync_fixture_group(0xE3);
     adapter
         .sync_account_groups(sync_request(
             account.clone(),
-            vec![group, sync_fixture_group(0xE3)],
+            vec![group.clone(), joined.clone()],
             Some(Timestamp(floor + 100)),
         ))
         .await
@@ -4257,6 +4282,13 @@ async fn source_change_wakes_owner() {
         "membership changes wake the owner with a new source generation"
     );
     let status = adapter.take_replay_status(&account).await;
+    for expected in [group, joined] {
+        assert!(status.sources().any(|source| {
+            source
+                .group_routes()
+                .any(|route| route.as_slice() == expected.transport_group_id)
+        }));
+    }
     assert!(status.sources().all(|source| !source.admitted()));
     assert!(
         status.loss.is_none(),
@@ -4657,14 +4689,18 @@ async fn cancelled_epoch_keeps_owner_fence() {
     drop(metadata);
     drop(after);
 
+    let status = adapter.take_replay_status(&account).await;
+    assert!(status.sources().any(|source| {
+        source.id() == id
+            && source
+                .group_routes()
+                .any(|route| route.as_slice() == group.transport_group_id)
+    }));
     assert!(
-        adapter
-            .take_replay_status(&account)
-            .await
-            .sources()
-            .all(|source| !source.admitted()),
+        status.sources().all(|source| !source.admitted()),
         "the cut source waits for the recovery runner"
     );
+    drop(status);
     assert_no_delivery(&adapter).await;
     assert_replay_idle(&adapter, &account).await;
 }

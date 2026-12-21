@@ -780,6 +780,15 @@ async fn overflow_beyond_the_req_limit_is_refused_once_and_not_retried() {
 // (c) Reconnect storm
 // ---------------------------------------------------------------------------
 
+fn accepted_ids(stats: &LimitStats, connection: usize) -> HashSet<&str> {
+    stats
+        .req_log
+        .iter()
+        .filter(|req| req.connection == connection && req.outcome == ReqOutcome::Accepted)
+        .map(|req| req.subscription_id.as_str())
+        .collect()
+}
+
 async fn reconnect_storm(
     config: LimitConfig,
     group_count: usize,
@@ -792,6 +801,17 @@ async fn reconnect_storm(
     let expected = live_reqs(group_count).min(limit);
     let first = fx.wait_quiet().await;
     assert_eq!(first.active_now(), expected);
+    let live_ids = accepted_ids(&first, first.connections.len() - 1);
+    assert_eq!(live_ids.len(), expected);
+    assert_eq!(first.distinct_req_ids(), live_reqs(group_count));
+    assert_eq!(
+        first
+            .rejections
+            .get(reason::TOO_MANY_SUBSCRIPTIONS)
+            .copied()
+            .unwrap_or(0),
+        live_reqs(group_count) - expected
+    );
     let mut rounds = Vec::new();
     for round in 0..drops {
         let before = fx.limit.stats();
@@ -808,6 +828,10 @@ async fn reconnect_storm(
         let after = fx.wait_quiet().await;
         let connection = after.connections.len() - 1;
         let reqs = after.reqs_on_connection(connection);
+        assert!(
+            accepted_ids(&after, connection) == live_ids,
+            "round {round}: accepted ids changed"
+        );
         assert_eq!(after.open_connections(), 1, "round {round}");
         assert_eq!(after.active_now(), expected, "round {round}: no growth");
         assert_eq!(
@@ -1633,7 +1657,10 @@ async fn permanently_refused_inbox_is_not_resent_in_a_loop() {
         let fx = Fixture::with_fast_reconnect(config).await;
         let url = fx.limit.url();
         fx.activate_groups(&url, groups(20, &url)).await;
-        fx.wait_quiet().await;
+        let first = fx.wait_quiet().await;
+        assert_eq!(inbox_reqs(&first, None), 1);
+        let batches = accepted_ids(&first, first.connections.len() - 1);
+        assert_eq!(batches.len(), live_reqs(20) - 1);
         let window = Instant::now();
         tokio::time::sleep(STORM_WINDOW).await;
         let idle = inbox_reqs(&fx.limit.stats(), Some(window));
@@ -1643,12 +1670,17 @@ async fn permanently_refused_inbox_is_not_resent_in_a_loop() {
             let before = fx.limit.stats();
             let connections_before = before.connections.len();
             fx.limit.drop_all_connections();
-            fx.limit
-                .wait_for(SETTLE_TIMEOUT, |s| {
-                    s.connections.len() > connections_before && s.active_now() >= live_reqs(20) - 1
-                })
-                .await;
+            assert!(
+                fx.limit
+                    .wait_for(SETTLE_TIMEOUT, |s| {
+                        s.connections.len() > connections_before && s.active_now() >= batches.len()
+                    })
+                    .await,
+                "reconnect must restore the group batch"
+            );
             let after = fx.wait_quiet().await;
+            assert_eq!(after.active_now(), batches.len());
+            assert!(accepted_ids(&after, after.connections.len() - 1) == batches);
             per_reconnect.push(inbox_reqs(&after, None) - inbox_reqs(&before, None));
         }
 
@@ -2588,6 +2620,26 @@ async fn a_group_sync_resends_only_the_changed_family() {
     let live = 1 + 2 * FAMILY_BATCHES;
     assert_eq!(before.active_now(), live);
 
+    let retained_ids = fx
+        .adapter
+        .take_replay_status(&fx.account)
+        .await
+        .sources()
+        .filter(|source| source.since() == 1_600_000_000)
+        .map(|source| SubscriptionId::new(source.id()))
+        .collect::<HashSet<_>>();
+    assert_eq!(retained_ids.len(), FAMILY_BATCHES);
+    let initial = accepted_ids(&before, 0);
+    assert!(retained_ids.iter().all(|id| initial.contains(id.as_str())));
+    let event = EventBuilder::new(Kind::MlsGroupMessage, "joined")
+        .tags([Tag::custom(
+            "h",
+            [hex::encode(&joined[0].transport_group_id)],
+        )])
+        .finalize(&Keys::generate())
+        .unwrap();
+    fx.database.save_event(&event).await.unwrap();
+
     fx.adapter
         .sync_account_groups(TransportGroupSync {
             since,
@@ -2609,6 +2661,21 @@ async fn a_group_sync_resends_only_the_changed_family() {
         "and only its old batches close"
     );
     assert_eq!(after.active_now(), live);
+    let relay = fx.sdk.client().relay(url.as_str()).await.unwrap().unwrap();
+    let subscriptions = relay.subscriptions().await;
+    assert!(retained_ids.iter().all(|id| subscriptions.contains_key(id)));
+    assert!(
+        after.req_log[before.req_log.len()..]
+            .iter()
+            .all(|req| !initial.contains(req.subscription_id.as_str()))
+    );
+    let delivery = tokio::time::timeout(SETTLE_TIMEOUT, fx.adapter.receive())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(delivery.group_id_hint == Some(group_id(ROUTES)));
+    assert!(delivery.message.id.as_slice() == event.id.as_bytes());
     assert!(
         after.peak_active() <= live + FAMILY_BATCHES,
         "the repack holds the changed family's batches twice, no other"
