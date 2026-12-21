@@ -649,6 +649,11 @@ struct ValidatedPagination {
     /// Inclusive upper bound for a `Before` cursor (see
     /// [`TimelinePagination::before_inclusive`]); ignored for other directions.
     inclusive: bool,
+    /// Internal flag set by [`select_multi_hop_canonical_timeline_rows_tx`]
+    /// when a hop falls strictly on the requested side of a directional cursor
+    /// (`HopCursorRelation::AllRows`) so [`timeline_query_sql`] keeps
+    /// `direction`'s sort order without requiring a per-hop cursor tuple.
+    unbounded_hop_scan: bool,
     limit: usize,
 }
 
@@ -3472,27 +3477,44 @@ fn synchronize_read_marker_tx(tx: &Connection, row: &TimelineRow) -> StorageResu
     let target_group_hex = target_group_storage
         .as_deref()
         .unwrap_or(row.group_id_hex.as_str());
-    tx.execute_cached(
-        "UPDATE conversation_read_state
-         SET last_read_timeline_at = ?3,
-             last_read_order_class = ?4,
-             last_read_order_primary = ?5,
-             last_read_order_phase = ?6,
-             last_read_order_at = ?7,
-             updated_at = ?8
-         WHERE group_id_hex = ?1 AND last_read_message_id_hex = ?2",
-        params![
-            target_group_hex,
-            &row.message_id_hex,
-            u64_to_i64(row.timeline_at)?,
-            i64::from(effective_order_class),
-            u64_to_i64(order_primary)?,
-            i64::from(order_phase),
-            u64_to_i64(order_at)?,
-            u64_to_i64(unix_now_seconds())?
-        ],
-    )
-    .storage()?;
+    let changed = tx
+        .execute_cached(
+            "UPDATE conversation_read_state
+             SET last_read_timeline_at = ?3,
+                 last_read_order_class = ?4,
+                 last_read_order_primary = ?5,
+                 last_read_order_phase = ?6,
+                 last_read_order_at = ?7,
+                 updated_at = ?8
+             WHERE group_id_hex = ?1
+               AND last_read_message_id_hex = ?2
+               AND (last_read_timeline_at IS NOT ?3
+                    OR last_read_order_class IS NOT ?4
+                    OR last_read_order_primary IS NOT ?5
+                    OR last_read_order_phase IS NOT ?6
+                    OR last_read_order_at IS NOT ?7)",
+            params![
+                target_group_hex,
+                &row.message_id_hex,
+                u64_to_i64(row.timeline_at)?,
+                i64::from(effective_order_class),
+                u64_to_i64(order_primary)?,
+                i64::from(order_phase),
+                u64_to_i64(order_at)?,
+                u64_to_i64(unix_now_seconds())?
+            ],
+        )
+        .storage()?;
+    if changed > 0 {
+        // Reordering the read marker (for example, reconciling a pending local
+        // send from class 2 into authenticated epoch order) can move previously
+        // read rows strictly after the marker, so unread membership must rebuild.
+        tx.execute_cached(
+            "DELETE FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1",
+            params![target_group_hex],
+        )
+        .storage()?;
+    }
     Ok(())
 }
 
@@ -4683,6 +4705,21 @@ fn select_timeline_rows_tx(
     group_chain: Option<&[String]>,
     origins_json: Option<String>,
 ) -> StorageResult<Vec<TimelineMessageRecord>> {
+    if canonical_group_order
+        && query.group_id_hex.is_some()
+        && origins_json.is_none()
+        && let Some(chain) = group_chain.filter(|chain| {
+            chain.len() > 1 && chain.len() <= crate::app::reinit_lineage::MAX_DISJOINT_HOP_CHAIN_LEN
+        })
+    {
+        return select_multi_hop_canonical_timeline_rows_tx(
+            conn,
+            query,
+            pagination,
+            hide_blocked,
+            chain,
+        );
+    }
     // Account-wide search responses stamp `group_id_hex` to the lineage head
     // before leaving `timeline_page`, while SQL compares raw `timeline.group_id_hex`
     // in `(timeline_at, message_id_hex, group_id_hex) < / > (...)`. Resolve any
@@ -4742,6 +4779,94 @@ fn select_timeline_rows_tx(
         .storage()
 }
 
+/// Query a multi-hop `ReInit` lineage hop-by-hop in canonical order by
+/// delegating each hop to [`timeline_query_sql`] with a single-hop chain
+/// (`WHERE timeline.group_id_hex = ?`), so SQLite uses
+/// `idx_message_timeline_group_canonical_order` with zero `USE TEMP B-TREE FOR
+/// ORDER BY` and stops once `limit + 1` rows are collected.
+fn select_multi_hop_canonical_timeline_rows_tx(
+    conn: &Connection,
+    query: &TimelineMessageQuery,
+    pagination: &ValidatedPagination,
+    hide_blocked: bool,
+    chain: &[String],
+) -> StorageResult<Vec<TimelineMessageRecord>> {
+    let ascending = matches!(pagination.direction, CursorDirection::After);
+    let cursor = match pagination.direction {
+        CursorDirection::None => None,
+        CursorDirection::Before | CursorDirection::After => {
+            let key = pagination
+                .cursor_order
+                .as_ref()
+                .ok_or(StorageError::TimelineCursorExpired)?;
+            // Validate all SQLite integer bounds up front so cursors whose hop
+            // classification returns `Skip`/`AllRows` cannot bypass validation.
+            let _ = canonical_cursor_params(key)?;
+            Some(key)
+        }
+    };
+    let target_count = pagination.limit.saturating_add(1);
+    let mut rows = Vec::with_capacity(target_count.min(MAX_TIMELINE_LIMIT + 1));
+    let _span = tracing::debug_span!(
+        target: "storage_sqlite::app::timeline",
+        "timeline_select",
+        method = "message_timeline"
+    )
+    .entered();
+
+    for step in 0..chain.len() {
+        let hop_idx = if ascending {
+            step
+        } else {
+            chain.len() - 1 - step
+        };
+        let remaining = target_count.saturating_sub(rows.len());
+        if remaining == 0 {
+            break;
+        }
+        let local_cursor = if let Some(key) = cursor {
+            match crate::app::reinit_lineage::hop_cursor_relation(hop_idx, key.0, ascending) {
+                crate::app::reinit_lineage::HopCursorRelation::Skip => continue,
+                crate::app::reinit_lineage::HopCursorRelation::AllRows => None,
+                crate::app::reinit_lineage::HopCursorRelation::WithinHop { local_class } => {
+                    Some((local_class, key.1, key.2, key.3, key.4, key.5.clone()))
+                }
+            }
+        } else {
+            None
+        };
+
+        let hop_pagination = ValidatedPagination {
+            direction: pagination.direction,
+            cursor_order: local_cursor.clone(),
+            inclusive: pagination.inclusive,
+            unbounded_hop_scan: local_cursor.is_none(),
+            // `timeline_query_sql` binds `LIMIT (limit + 1)`, so passing
+            // `remaining - 1` requests at most `remaining` rows from this hop.
+            limit: remaining - 1,
+            ..Default::default()
+        };
+        let (sql, params) = timeline_query_sql(
+            query,
+            &hop_pagination,
+            true,
+            hide_blocked,
+            Some(std::slice::from_ref(&chain[hop_idx])),
+            None,
+            None,
+        )?;
+        let mut stmt = conn.prepare_cached(&sql).storage()?;
+        let hop_rows = stmt
+            .query_map(params_from_iter(params.iter()), timeline_record_from_row)
+            .storage()?
+            .collect::<Result<Vec<_>, _>>()
+            .storage()?;
+        rows.extend(hop_rows);
+    }
+
+    Ok(rows)
+}
+
 fn timeline_order_cursor_tx(
     tx: &Connection,
     group_id_hex: &str,
@@ -4757,42 +4882,46 @@ fn timeline_order_cursor_tx(
             crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, canonical.as_ref())?;
         &owned_chain
     };
-    let (group_clause, hop_order, values) =
-        latest_hop_lookup(chain, "group_id_hex", &[message_id_hex]);
-    let row = tx
-        .prepare_cached(&format!(
-            "SELECT group_id_hex, source_message_id_hex, source_epoch, invalidation_status,
-                    kind, timeline_at, message_id_hex, timeline_order_seq
-             FROM visible_message_timeline
-             WHERE {group_clause} AND message_id_hex = ?
-             {hop_order}
-             LIMIT 1"
-        ))
-        .storage()?
-        .query_row(params_from_iter(values.iter()), |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, i64>(7)?,
-            ))
-        })
-        .optional()
-        .storage()?;
+    let mut found = None;
+    for (hop_idx, hop_group) in chain.iter().enumerate().rev() {
+        let row = tx
+            .query_row_cached(
+                "SELECT source_message_id_hex, source_epoch, invalidation_status,
+                        kind, timeline_at, message_id_hex, timeline_order_seq
+                 FROM visible_message_timeline
+                 WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+                params![hop_group, message_id_hex],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .storage()?;
+        if let Some(row) = row {
+            found = Some((hop_idx, row));
+            break;
+        }
+    }
     let Some((
-        row_group_id_hex,
-        source_message_id_hex,
-        source_epoch,
-        invalidation_status,
-        kind,
-        timeline_at,
-        message_id_hex,
-        order_seq,
-    )) = row
+        hop_idx,
+        (
+            source_message_id_hex,
+            source_epoch,
+            invalidation_status,
+            kind,
+            timeline_at,
+            message_id_hex,
+            order_seq,
+        ),
+    )) = found
     else {
         return Err(StorageError::TimelineCursorExpired);
     };
@@ -4812,10 +4941,6 @@ fn timeline_order_cursor_tx(
     let hop_offset = if chain.len() <= 1 {
         0
     } else {
-        let hop_idx = chain
-            .iter()
-            .position(|g| g == &row_group_id_hex)
-            .unwrap_or(0);
         crate::app::reinit_lineage::hop_class_offset(hop_idx)
     };
     Ok((
@@ -4870,6 +4995,7 @@ fn validate_pagination(pagination: &TimelinePagination) -> StorageResult<Validat
         cursor_origin_group_id_hex: None,
         cursor_order: None,
         inclusive: pagination.before_inclusive,
+        unbounded_hop_scan: false,
         limit: timeline_page_limit(pagination),
     })
 }
@@ -5074,6 +5200,8 @@ fn timeline_query_sql(
                     pagination.cursor_message_id_hex.clone().unwrap_or_default(),
                 ));
             }
+            (CursorDirection::Before | CursorDirection::After, None)
+                if pagination.unbounded_hop_scan => {}
             (CursorDirection::Before | CursorDirection::After, None) => {
                 return Err(StorageError::TimelineCursorExpired);
             }

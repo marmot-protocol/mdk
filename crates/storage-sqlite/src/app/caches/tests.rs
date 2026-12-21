@@ -972,7 +972,10 @@ fn upgrading_chat_list_v5_to_v6_clears_phantom_group_system_unreads() {
         .unwrap();
 
     app.install_caches(&context()).unwrap();
-    assert_eq!(installed_version(&store, CHAT_LIST.name), Some(6));
+    assert_eq!(
+        installed_version(&store, CHAT_LIST.name),
+        Some(CHAT_LIST.version)
+    );
 
     let direct_row = app.chat_list_row(&direct_chat).unwrap().unwrap();
     assert_eq!(direct_row.unread_count, 0);
@@ -990,5 +993,85 @@ fn upgrading_chat_list_v5_to_v6_clears_phantom_group_system_unreads() {
     assert_eq!(
         named_row.first_unread_message_id_hex.as_deref(),
         Some("sys-named")
+    );
+}
+
+#[test]
+fn upgrading_chat_list_v6_to_v7_repairs_stale_pending_reconcile_unread() {
+    let store = fresh();
+    let app = store.app_storage();
+    let group_hex = "99".repeat(16);
+
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO account_groups(group_id_hex, endpoint, profile_name, member_count, self_membership, updated_at)
+             VALUES (?1, '', 'Team', 3, 'member', 100)",
+            [&group_hex],
+        )
+        .unwrap();
+
+    // Seed confirmed local send P (epoch 5) and later remote message M (epoch 10).
+    let mut confirmed_p = event(&group_hex, "pending-p", CHAT, 100, "local", Vec::new());
+    confirmed_p.direction = "sent".into();
+    confirmed_p.sender = "aa".into();
+    confirmed_p.source_epoch = Some(5);
+    confirmed_p.source_message_id_hex = Some("src-p".into());
+    app.record_app_event(&confirmed_p).unwrap();
+
+    let mut remote_m = event(&group_hex, "remote-m", CHAT, 200, "remote", Vec::new());
+    remote_m.sender = "bb".into();
+    remote_m.source_epoch = Some(10);
+    remote_m.source_message_id_hex = Some("src-m".into());
+    app.record_app_event(&remote_m).unwrap();
+
+    app.initialize_chat_read_state("aa", &group_hex, &no_mentions)
+        .unwrap();
+
+    // Simulate a pre-fix v6 database where P was the read marker while pending,
+    // M arrived before P reconciled, and P's reconciliation updated the marker
+    // to epoch 5 while leaving `chat_list_rows` at zero unread, empty
+    // `chat_list_unread_messages`, and `chat_list_unread_ready_groups` marked ready.
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(&format!(
+            "UPDATE cache_schema_versions SET version = 6 WHERE cache = 'chat_list';
+             UPDATE conversation_read_state
+             SET last_read_message_id_hex = 'pending-p',
+                 last_read_timeline_at = 100,
+                 last_read_order_class = 1,
+                 last_read_order_primary = 5,
+                 last_read_order_phase = 1,
+                 last_read_order_at = 100
+             WHERE group_id_hex = '{group_hex}';
+             DELETE FROM chat_list_unread_messages WHERE group_id_hex = '{group_hex}';
+             DELETE FROM chat_list_unread_dirty_messages WHERE group_id_hex = '{group_hex}';
+             UPDATE chat_list_rows
+             SET unread_count = 0,
+                 unread_mention_count = 0,
+                 first_unread_message_id_hex = NULL,
+                 last_read_message_id_hex = 'pending-p',
+                 last_read_timeline_at = 100
+             WHERE group_id_hex = '{group_hex}';
+             INSERT OR IGNORE INTO chat_list_unread_ready_groups (group_id_hex)
+             VALUES ('{group_hex}');"
+        ))
+        .unwrap();
+
+    // Upgrading v6 -> v7 rebuilds the chat-list cache once so the fast path
+    // observes the true unread message `remote-m` instead of stale zero unread.
+    app.install_caches(&context()).unwrap();
+    assert_eq!(installed_version(&store, CHAT_LIST.name), Some(7));
+
+    let ensured = app
+        .ensure_chat_read_state_initialized("aa", &group_hex, &no_mentions)
+        .unwrap()
+        .expect("upgraded chat row");
+    assert_eq!(ensured.unread_count, 1);
+    assert_eq!(
+        ensured.first_unread_message_id_hex.as_deref(),
+        Some("remote-m")
     );
 }

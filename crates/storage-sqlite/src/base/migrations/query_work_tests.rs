@@ -1138,3 +1138,376 @@ fn retention_scan_unread_check_query_work() {
         assert!(scan.expired_rows);
     }
 }
+
+/// Multi-hop PQ `ReInit` timeline and conversation-window reads query each hop
+/// individually via `idx_message_timeline_group_canonical_order` with zero
+/// `USE TEMP B-TREE FOR ORDER BY`, keeping VM work flat (`O(limit)`) as lineage
+/// history grows sixteenfold across hops (mdk#4624).
+#[test]
+fn reinit_multihop_timeline_and_conversation_window_query_work() {
+    use crate::{
+        ConversationOpenAnchorOutcome, ConversationOpenQuery, ConversationOpenTarget,
+        ConversationWindowQuery, TimelineMessageQuery, TimelinePagination,
+    };
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static TRACED_SQL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    fn capture_sql(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(stmt, _) = event {
+            let sql = stmt
+                .expanded_sql()
+                .unwrap_or_else(|| stmt.sql().into_owned());
+            TRACED_SQL.with_borrow_mut(|sqls| {
+                sqls.push(sql);
+            });
+        }
+    }
+
+    let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+    let g1 = "11".repeat(16);
+    let g2 = "22".repeat(16);
+    let g3 = "33".repeat(16);
+    let no_mentions = |_: &str, _: &[Vec<String>]| false;
+
+    let mut previous = None;
+    for count in [256_i64, 4_096_i64] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+        {
+            let conn = store.lock().unwrap();
+            for (g, ts) in [(&g1, 100), (&g2, 200), (&g3, 300)] {
+                conn.execute(
+                    "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                     VALUES (?1, 'fixture', 'member', ?2)",
+                    rusqlite::params![g, ts],
+                )
+                .unwrap();
+            }
+            conn.execute_batch(&format!(
+                "INSERT INTO app_group_reinit_continuity
+                 (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+                 VALUES
+                    ('{g1}', '{g2}', 5000, 32, 200),
+                    ('{g2}', '{g3}', 5000, 32, 300);"
+            ))
+            .unwrap();
+            for (hop_idx, g) in [&g1, &g2, &g3].into_iter().enumerate() {
+                let prefix = match hop_idx {
+                    0 => "a",
+                    1 => "b",
+                    _ => "c",
+                };
+                conn.execute(
+                    "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < ?1)
+                     INSERT INTO app_events(group_id_hex, message_id_hex, source_message_id_hex,
+                         source_epoch, direction, sender, plaintext, kind, tags_json, recorded_at, received_at)
+                     SELECT ?2, printf(?3 || '%063x', x), printf('s' || ?3 || '%062x', x),
+                         x, 'received', 'sender', 'hello', 9, '[]', x, x FROM n",
+                    rusqlite::params![count, g, prefix],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO message_timeline(group_id_hex, message_id_hex, source_message_id_hex,
+                         source_epoch, direction, sender, plaintext, kind, tags_json, timeline_at,
+                         received_at, reactions_json)
+                     SELECT group_id_hex, message_id_hex, source_message_id_hex, source_epoch,
+                         direction, sender, plaintext, kind, tags_json, recorded_at, received_at,
+                         '{\"by_emoji\":{},\"user_reactions\":[]}'
+                     FROM app_events WHERE group_id_hex = ?1",
+                    [g],
+                )
+                .unwrap();
+            }
+        }
+        app.initialize_chat_read_state("local", &g3, &no_mentions)
+            .unwrap();
+
+        // Capture every executed SQL statement on the smaller fixture and verify
+        // EXPLAIN QUERY PLAN has zero temp B-tree sorts on message_timeline.
+        if count == 256 {
+            let assert_no_temp_btree = |label: &str, action: &dyn Fn()| {
+                TRACED_SQL.with_borrow_mut(Vec::clear);
+                store
+                    .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(capture_sql))
+                    .unwrap();
+                action();
+                store
+                    .trace_queries_for_test(TraceEventCodes::empty(), None)
+                    .unwrap();
+                let sqls = TRACED_SQL.with_borrow(Clone::clone);
+                let conn = store.lock().unwrap();
+                let mut saw_canonical_index = false;
+                for sql in sqls {
+                    if !sql.contains("visible_message_timeline")
+                        && !sql.contains("message_timeline")
+                    {
+                        continue;
+                    }
+                    let mut stmt = conn
+                        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                        .unwrap_or_else(|err| panic!("{label}: EXPLAIN failed for {sql}: {err}"));
+                    let details: Vec<String> = stmt
+                        .query_map([], |row| row.get::<_, String>(3))
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap();
+                    if details
+                        .iter()
+                        .any(|d| d.contains("idx_message_timeline_group_canonical_order"))
+                    {
+                        saw_canonical_index = true;
+                    }
+                    assert!(
+                        !details.iter().any(|d| d.contains("TEMP B-TREE")),
+                        "{label}: multi-hop query forced TEMP B-TREE sort!\nSQL: {sql}\nPLAN: {details:#?}"
+                    );
+                }
+                assert!(
+                    saw_canonical_index,
+                    "{label}: expected idx_message_timeline_group_canonical_order in query plan"
+                );
+            };
+
+            let boundary_g3 = format!("c{:063x}", 10);
+            let boundary_g1 = format!("a{:063x}", count - 5);
+            assert_no_temp_btree("timeline_latest", &|| {
+                let page = app
+                    .message_timeline(TimelineMessageQuery {
+                        group_id_hex: Some(g3.clone()),
+                        pagination: TimelinePagination {
+                            limit: Some(50),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .unwrap();
+                assert_eq!(page.messages.len(), 50);
+                assert!(page.has_more_before);
+            });
+            assert_no_temp_btree("timeline_before_cross_hop", &|| {
+                let page = app
+                    .message_timeline(TimelineMessageQuery {
+                        group_id_hex: Some(g3.clone()),
+                        pagination: TimelinePagination {
+                            before: Some(10),
+                            before_message_id: Some(boundary_g3.clone()),
+                            limit: Some(50),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .unwrap();
+                assert_eq!(page.messages.len(), 50);
+                assert!(page.has_more_before);
+            });
+            assert_no_temp_btree("timeline_after_cross_hop", &|| {
+                let page = app
+                    .message_timeline(TimelineMessageQuery {
+                        group_id_hex: Some(g3.clone()),
+                        pagination: TimelinePagination {
+                            after: Some(u64::try_from(count - 5).unwrap()),
+                            after_message_id: Some(boundary_g1.clone()),
+                            limit: Some(50),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .unwrap();
+                assert_eq!(page.messages.len(), 50);
+                assert!(page.has_more_after);
+            });
+            assert_no_temp_btree("conversation_window_latest", &|| {
+                let snap = app
+                    .conversation_window(
+                        &g3,
+                        ConversationWindowQuery {
+                            opening: ConversationOpenQuery {
+                                target: ConversationOpenTarget::Latest,
+                                limit: 50,
+                            },
+                            before_anchor: None,
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(snap.page.messages.len(), 50);
+                assert!(snap.page.has_more_before);
+            });
+            // Also verify Anchor recovery (neighbor_key) when anchor row at hop boundary is deleted!
+            let anchor_target = format!("c{:063x}", 1);
+            let anchor_snap = app
+                .conversation_window(
+                    &g3,
+                    ConversationWindowQuery {
+                        opening: ConversationOpenQuery {
+                            target: ConversationOpenTarget::Message(anchor_target.clone()),
+                            limit: 10,
+                        },
+                        before_anchor: Some(5),
+                    },
+                )
+                .unwrap();
+            let anchor = anchor_snap.anchors[5].clone();
+            store
+                .lock()
+                .unwrap()
+                .execute(
+                    "DELETE FROM message_timeline WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+                    rusqlite::params![&g3, &anchor_target],
+                )
+                .unwrap();
+            app.refresh_chat_list_row("local", &g3, &no_mentions)
+                .unwrap();
+            let expected_recovered = format!("c{:063x}", 2);
+            assert_no_temp_btree("conversation_window_anchor_recovery", &|| {
+                let snap = app
+                    .conversation_window(
+                        &g3,
+                        ConversationWindowQuery {
+                            opening: ConversationOpenQuery {
+                                target: ConversationOpenTarget::Anchor(anchor.clone()),
+                                limit: 10,
+                            },
+                            before_anchor: Some(5),
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(snap.page.messages.len(), 10);
+                assert_eq!(
+                    snap.anchor,
+                    ConversationOpenAnchorOutcome::RecoveredNext { index: 5 }
+                );
+                assert_eq!(snap.page.messages[5].message_id_hex, expected_recovered);
+            });
+        }
+
+        // Measure VM steps across 16x history growth (256 -> 4,096 rows per hop).
+        let (latest_page, latest_steps) = measure(&store, || {
+            app.message_timeline(TimelineMessageQuery {
+                group_id_hex: Some(g3.clone()),
+                pagination: TimelinePagination {
+                    limit: Some(50),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap()
+        });
+        assert_eq!(latest_page.messages.len(), 50);
+        assert!(latest_page.has_more_before);
+
+        let cross_cursor = format!("c{:063x}", 10);
+        let (before_page, before_steps) = measure(&store, || {
+            app.message_timeline(TimelineMessageQuery {
+                group_id_hex: Some(g3.clone()),
+                pagination: TimelinePagination {
+                    before: Some(10),
+                    before_message_id: Some(cross_cursor.clone()),
+                    limit: Some(50),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap()
+        });
+        assert_eq!(before_page.messages.len(), 50);
+        assert!(before_page.has_more_before);
+
+        let after_cursor = format!("a{:063x}", count - 5);
+        let (after_page, after_steps) = measure(&store, || {
+            app.message_timeline(TimelineMessageQuery {
+                group_id_hex: Some(g3.clone()),
+                pagination: TimelinePagination {
+                    after: Some(u64::try_from(count - 5).unwrap()),
+                    after_message_id: Some(after_cursor.clone()),
+                    limit: Some(50),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap()
+        });
+        assert_eq!(after_page.messages.len(), 50);
+        assert!(after_page.has_more_after);
+
+        let (window_snap, window_steps) = measure(&store, || {
+            app.conversation_window(
+                &g3,
+                ConversationWindowQuery {
+                    opening: ConversationOpenQuery {
+                        target: ConversationOpenTarget::Latest,
+                        limit: 50,
+                    },
+                    before_anchor: None,
+                },
+            )
+            .unwrap()
+        });
+        assert_eq!(window_snap.page.messages.len(), 50);
+        assert!(window_snap.page.has_more_before);
+
+        // Sparse exact-row refresh (`message_timeline_for_rows`) must stay on
+        // the `(group_id_hex, message_id_hex)` point-lookup path rather than
+        // scanning the full canonical index per hop.
+        let sparse_keys = [
+            (g3.clone(), 0u32, format!("a{:063x}", 1)),
+            (g3.clone(), 1u32, format!("b{:063x}", 1)),
+            (g3.clone(), 2u32, format!("c{:063x}", 2)),
+        ];
+        let (sparse_rows, sparse_steps) = measure(&store, || {
+            app.message_timeline_for_rows(
+                TimelineMessageQuery {
+                    group_id_hex: Some(g3.clone()),
+                    ..Default::default()
+                },
+                &sparse_keys,
+            )
+            .unwrap()
+        });
+        assert_eq!(sparse_rows.len(), 3);
+
+        let steps = (
+            latest_steps,
+            before_steps,
+            after_steps,
+            window_steps,
+            sparse_steps,
+        );
+        if let Some(prev) = previous.replace(steps) {
+            // B-tree depth grows by at most ~1 level on 16x rows; linear full-lineage
+            // scan + temp B-tree sort would grow >10x. Allow a small logarithmic slack.
+            assert!(
+                steps.0 <= prev.0 + 400,
+                "multi-hop timeline latest grew from {} to {}",
+                prev.0,
+                steps.0
+            );
+            assert!(
+                steps.1 <= prev.1 + 400,
+                "multi-hop timeline before grew from {} to {}",
+                prev.1,
+                steps.1
+            );
+            assert!(
+                steps.2 <= prev.2 + 400,
+                "multi-hop timeline after grew from {} to {}",
+                prev.2,
+                steps.2
+            );
+            assert!(
+                steps.3 <= prev.3 + 400,
+                "multi-hop conversation_window grew from {} to {}",
+                prev.3,
+                steps.3
+            );
+            assert!(
+                steps.4 <= prev.4 + 400,
+                "multi-hop message_timeline_for_rows grew from {} to {}",
+                prev.4,
+                steps.4
+            );
+        }
+    }
+}

@@ -102,6 +102,13 @@ pub enum ChatPinError {
 /// Predicate deciding whether a timeline message (by plaintext + tag set)
 /// mentions the local account. Injected by the caller so the storage layer
 /// stays free of nostr/NIP parsing.
+///
+/// Storage methods that reuse a ready unread projection (`ensure_chat_list_rows`,
+/// `sync_chat_list_row`, `ensure_chat_read_state_initialized`, and delta checkpoints)
+/// treat this predicate as an account-scoped deterministic function of the
+/// store's local account; callers changing the classifier must run
+/// `initialize_chat_read_state`, `refresh_chat_list_row`, or
+/// `refresh_chat_list_rows` to force reclassification.
 pub type MentionClassifier<'a> = dyn Fn(&str, &[Vec<String>]) -> bool + 'a;
 
 /// Cheap per-account unread aggregate computed directly from the materialized
@@ -1141,6 +1148,15 @@ impl SqliteAppStorage {
         })
     }
 
+    /// Establish the durable unread baseline for `group_id_hex` (resolved to
+    /// its canonical `ReInit` lineage head), rebuild its chat-list row with
+    /// `mention_classifier`, and return the resulting `ChatListRow`.
+    ///
+    /// Always rebuilds with the supplied `mention_classifier` so callers that
+    /// change mention rules reclassify cleanly. Callers with a fixed
+    /// account-scoped classifier (such as `MarmotApp`) can call
+    /// [`Self::ensure_chat_read_state_initialized`] to short-circuit on the
+    /// read-only connection when already initialized and aligned.
     pub fn initialize_chat_read_state(
         &self,
         local_account_id_hex: &str,
@@ -1149,24 +1165,52 @@ impl SqliteAppStorage {
     ) -> StorageResult<Option<ChatListRow>> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
         let group_id_hex = group_id_hex.as_ref();
-        self.connection.with_transaction(|| {
-            let conn = self.lock()?;
+        self.with_immediate_tx(|conn| {
             let head_hex =
-                crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, group_id_hex)?;
-            let Some(group) = account_group_tx(&conn, &head_hex)? else {
+                crate::app::reinit_lineage::resolve_reinit_head_hex_tx(conn, group_id_hex)?;
+            let Some(group) = account_group_tx(conn, &head_hex)? else {
                 return Ok(None);
             };
-            if read_state_tx(&conn, &head_hex)?.is_none() {
-                insert_initial_read_state_tx(&conn, &head_hex, false)?;
+            if read_state_tx(conn, &head_hex)?.is_none() {
+                insert_initial_read_state_tx(conn, &head_hex, false)?;
             }
             rebuild_chat_list_row_for_group_tx(
-                &conn,
+                conn,
                 local_account_id_hex,
                 group,
                 mention_classifier,
             )?;
-            chat_list_row_tx(&conn, &head_hex)
+            chat_list_row_tx(conn, &head_hex)
         })
+    }
+
+    /// Ensure the durable unread baseline for `group_id_hex` (resolved to its
+    /// canonical `ReInit` lineage head) is initialized and return its
+    /// `ChatListRow`.
+    ///
+    /// When `conversation_read_state` is already initialized and the head's
+    /// unread projection is ready, clean across its lineage chain, and
+    /// structurally aligned with `account_groups` and `chat_list_unread_messages`,
+    /// this short-circuits on the read-only connection and reuses the stored
+    /// account-scoped unread summary (matching `sync_chat_list_row` and
+    /// `ensure_chat_list_rows`) without taking a write transaction or
+    /// re-running `mention_classifier`. Use [`Self::initialize_chat_read_state`]
+    /// or [`Self::refresh_chat_list_row`] to force a full rebuild under a
+    /// different classifier.
+    pub fn ensure_chat_read_state_initialized(
+        &self,
+        local_account_id_hex: &str,
+        group_id_hex: &str,
+        mention_classifier: &MentionClassifier<'_>,
+    ) -> StorageResult<Option<ChatListRow>> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        let group_id_hex = group_id_hex.as_ref();
+        if let Some(row) = self.connection.with_deferred_read_only(|conn| {
+            read_aligned_initialized_chat_list_row_tx(conn, group_id_hex)
+        })? {
+            return Ok(row);
+        }
+        self.initialize_chat_read_state(local_account_id_hex, group_id_hex, mention_classifier)
     }
 
     /// Set or clear the durable manual-unread reminder without moving the
@@ -1497,6 +1541,162 @@ pub(crate) fn invalidate_chain_head_unread_readiness_if_unprojected_tx(
     Ok(())
 }
 
+/// Policy knobs for [`aligned_unread_projection_tx`], shared across
+/// `opening_read_state_tx`, `materialize_chat_list_row_for_canonical_group_tx`,
+/// and `read_aligned_initialized_chat_list_row_tx`.
+#[derive(Clone, Copy)]
+pub(crate) struct AlignedUnreadCheck {
+    /// Require every hop in a multi-hop stitched chain to have an
+    /// `account_groups` row. Reuse/short-circuit optimizations enable this so
+    /// incomplete lineages fall back to a rebuild; `opening_read_state_tx`
+    /// leaves it off because unprojected-hop writes already clear
+    /// `chat_list_unread_ready_groups` and `refresh_chat_list_row_tx` must be
+    /// able to satisfy a subsequent `capture_tx` even before the predecessor is
+    /// projected.
+    pub(crate) require_all_hops_projected: bool,
+    /// Require `chat_list_rows.updated_at >= conversation_read_state.updated_at`
+    /// when a `conversation_read_state` row exists. Reuse/short-circuit
+    /// optimizations enable this so an in-place `conversation_read_state` write
+    /// with unchanged marker columns still triggers a rebuild;
+    /// `opening_read_state_tx` leaves it off so backwards wall-clock jumps
+    /// never invalidate structurally aligned durable markers.
+    pub(crate) require_updated_at_monotonic: bool,
+    /// Require a `conversation_read_state` row to already exist.
+    pub(crate) require_initialized: bool,
+}
+
+/// Verified ready, clean, and structurally aligned unread projection for a
+/// canonical lineage head.
+pub(crate) struct AlignedUnreadProjection {
+    pub(crate) initialized: bool,
+    pub(crate) last_read_message_id_hex: Option<String>,
+    pub(crate) last_read_timeline_at: Option<u64>,
+    pub(crate) manually_marked_unread: bool,
+    pub(crate) unread: UnreadSummary,
+}
+
+/// Shared single-source readiness and structural-alignment check for a
+/// canonical lineage head's unread projection.
+///
+/// Returns `Ok(Some(..))` only when `head_hex` is marked ready in
+/// `chat_list_unread_ready_groups`, has no pending dirty markers across
+/// `chain`, has a `chat_list_rows` entry whose read markers agree with
+/// `conversation_read_state`, and whose unread counters agree with the first
+/// indexed entry in `chat_list_unread_messages`.
+pub(crate) fn aligned_unread_projection_tx(
+    conn: &Connection,
+    head_hex: &str,
+    chain: &[String],
+    check: AlignedUnreadCheck,
+) -> StorageResult<Option<AlignedUnreadProjection>> {
+    if !projection_has_rows_tx(
+        conn,
+        "SELECT EXISTS(SELECT 1 FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1)",
+        params![head_hex],
+    )? {
+        return Ok(None);
+    }
+    if check.require_all_hops_projected
+        && chain.len() > 1
+        && !all_chain_hops_have_account_group_tx(conn, chain)?
+    {
+        return Ok(None);
+    }
+    let dirty_absent = if chain.len() <= 1 {
+        conn.query_row_cached(
+            "SELECT NOT EXISTS(SELECT 1 FROM chat_list_unread_dirty_messages WHERE group_id_hex = ?1)",
+            params![head_hex],
+            |row| row.get::<_, bool>(0),
+        )
+        .storage()?
+    } else {
+        let placeholders = in_placeholders(chain.len());
+        conn.prepare_cached(&format!(
+            "SELECT NOT EXISTS(SELECT 1 FROM chat_list_unread_dirty_messages WHERE group_id_hex IN ({placeholders}))"
+        ))
+        .storage()?
+        .query_row(
+            rusqlite::params_from_iter(chain.iter().map(String::as_str)),
+            |row| row.get::<_, bool>(0),
+        )
+        .storage()?
+    };
+    if !dirty_absent {
+        return Ok(None);
+    }
+    const READ_STATE_SQL: &str =
+        "SELECT s.group_id_hex IS NOT NULL, s.last_read_message_id_hex, s.last_read_timeline_at,
+                COALESCE(s.manually_marked_unread, 0), r.unread_count, r.unread_mention_count,
+                r.first_unread_message_id_hex,
+                r.last_read_message_id_hex IS s.last_read_message_id_hex
+                AND r.last_read_timeline_at IS s.last_read_timeline_at
+                AND r.manually_marked_unread = COALESCE(s.manually_marked_unread, 0),
+                s.group_id_hex IS NULL OR r.updated_at >= s.updated_at
+         FROM chat_list_rows AS r
+         LEFT JOIN conversation_read_state AS s USING(group_id_hex)
+         WHERE r.group_id_hex = ?1";
+    let state = conn
+        .query_row_cached(READ_STATE_SQL, params![head_hex], |row| {
+            Ok((
+                row.get::<_, bool>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, bool>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, bool>(7)?,
+                row.get::<_, bool>(8)?,
+            ))
+        })
+        .optional()
+        .storage()?;
+    let Some((
+        initialized,
+        last_id,
+        last_at,
+        manual,
+        count,
+        mentions,
+        first_id,
+        markers_aligned,
+        updated_at_aligned,
+    )) = state
+    else {
+        return Ok(None);
+    };
+    if (check.require_initialized && !initialized)
+        || !markers_aligned
+        || (check.require_updated_at_monotonic && !updated_at_aligned)
+    {
+        return Ok(None);
+    }
+    // The indexed unread membership is maintained with the counters. This keyed
+    // check detects incomplete composition without counting/scanning that set.
+    const FIRST_UNREAD_SQL: &str =
+        "SELECT message_id_hex FROM chat_list_unread_messages WHERE group_id_hex = ?1
+         ORDER BY timeline_order_class, timeline_order_primary, timeline_order_phase,
+                  timeline_order_at, message_id_hex LIMIT 1";
+    let indexed_first: Option<String> = conn
+        .query_row_cached(FIRST_UNREAD_SQL, params![head_hex], |row| row.get(0))
+        .optional()
+        .storage()?;
+    if first_id != indexed_first || (count > 0) != first_id.is_some() || mentions > count {
+        return Ok(None);
+    }
+    Ok(Some(AlignedUnreadProjection {
+        initialized,
+        last_read_message_id_hex: last_id,
+        last_read_timeline_at: last_at.map(i64_to_u64).transpose()?,
+        manually_marked_unread: manual,
+        unread: UnreadSummary {
+            count: i64_to_u64(count)?,
+            mention_count: i64_to_u64(mentions)?,
+            first_message_id: first_id,
+        },
+    }))
+}
+
 /// Write-only chat-list row materialization for a resolved canonical group ID.
 ///
 /// When `reuse_ready_unread` is true, a non-superseded group that still holds a
@@ -1524,79 +1724,21 @@ fn materialize_chat_list_row_for_canonical_group_tx(
             tx,
             &group.group_id_hex,
         )?
-        && projection_has_rows_tx(
-            tx,
-            "SELECT EXISTS(SELECT 1 FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1)",
-            params![&group.group_id_hex],
-        )?
     {
         let chain =
             crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, &group.group_id_hex)?;
-        // Timeline insert/update/delete triggers only record dirty markers in
-        // `chat_list_unread_dirty_messages` for hops that exist in
-        // `account_groups`. Skip unread reuse whenever any hop in the stitched
-        // chain lacks an `account_groups` row so messages recorded on that hop
-        // cannot appear in the preview while leaving `unread_count` stale.
-        let all_hops_have_account_group =
-            chain.len() <= 1 || all_chain_hops_have_account_group_tx(tx, &chain)?;
-        let has_dirty_unread = if !all_hops_have_account_group {
-            true
-        } else if chain.len() <= 1 {
-            projection_has_rows_tx(
-                tx,
-                "SELECT EXISTS(SELECT 1 FROM chat_list_unread_dirty_messages WHERE group_id_hex = ?1)",
-                params![&group.group_id_hex],
-            )?
-        } else {
-            let placeholders = in_placeholders(chain.len());
-            tx.prepare_cached(&format!(
-                "SELECT EXISTS(SELECT 1 FROM chat_list_unread_dirty_messages WHERE group_id_hex IN ({placeholders}))"
-            ))
-            .storage()?
-            .query_row(
-                rusqlite::params_from_iter(chain.iter().map(String::as_str)),
-                |row| row.get::<_, i64>(0),
-            )
-            .storage()?
-                != 0
-        };
-        if !has_dirty_unread
-            && let Some(stored_unread) = tx
-                .query_row_cached(
-                    "SELECT row.unread_count, row.unread_mention_count, row.first_unread_message_id_hex
-                     FROM chat_list_rows AS row
-                     LEFT JOIN conversation_read_state AS read_state
-                       ON read_state.group_id_hex = row.group_id_hex
-                     WHERE row.group_id_hex = ?1
-                       AND (
-                           (
-                               read_state.group_id_hex IS NULL
-                               AND row.last_read_message_id_hex IS NULL
-                               AND row.last_read_timeline_at IS NULL
-                               AND row.manually_marked_unread = 0
-                           )
-                           OR (
-                               read_state.group_id_hex IS NOT NULL
-                               AND row.last_read_message_id_hex IS read_state.last_read_message_id_hex
-                               AND row.last_read_timeline_at IS read_state.last_read_timeline_at
-                               AND row.manually_marked_unread IS read_state.manually_marked_unread
-                               AND row.updated_at >= read_state.updated_at
-                           )
-                       )",
-                    params![&group.group_id_hex],
-                    |row| {
-                        Ok(UnreadSummary {
-                            count: row.get::<_, i64>(0)?.try_into().unwrap_or_default(),
-                            mention_count: row.get::<_, i64>(1)?.try_into().unwrap_or_default(),
-                            first_message_id: row.get(2)?,
-                        })
-                    },
-                )
-                .optional()
-                .storage()?
-        {
+        if let Some(aligned) = aligned_unread_projection_tx(
+            tx,
+            &group.group_id_hex,
+            &chain,
+            AlignedUnreadCheck {
+                require_all_hops_projected: true,
+                require_updated_at_monotonic: true,
+                require_initialized: false,
+            },
+        )? {
             let read_state = read_state_tx(tx, &group.group_id_hex)?;
-            write_chat_list_row_for_group_tx(tx, &group, stored_unread, read_state.as_ref())?;
+            write_chat_list_row_for_group_tx(tx, &group, aligned.unread, read_state.as_ref())?;
             return Ok(true);
         }
     }
@@ -1604,7 +1746,48 @@ fn materialize_chat_list_row_for_canonical_group_tx(
     Ok(true)
 }
 
-fn refresh_chat_list_row_tx(
+/// Return `Some(None)` when `group_id_hex` has no authoritative `account_groups`
+/// row, `Some(Some(row))` when `conversation_read_state` is already initialized,
+/// ready, clean across its lineage chain, and structurally aligned with both
+/// `account_groups` and `chat_list_unread_messages`, or `None` when the RW
+/// initialize/rebuild path must run.
+fn read_aligned_initialized_chat_list_row_tx(
+    conn: &Connection,
+    group_id_hex: &str,
+) -> StorageResult<Option<Option<ChatListRow>>> {
+    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group_id_hex)?;
+    let head_hex = chain.last().map(String::as_str).unwrap_or(group_id_hex);
+    let Some(group) = account_group_tx(conn, head_hex)? else {
+        return Ok(Some(None));
+    };
+    let Some(_aligned) = aligned_unread_projection_tx(
+        conn,
+        head_hex,
+        &chain,
+        AlignedUnreadCheck {
+            require_all_hops_projected: true,
+            require_updated_at_monotonic: true,
+            require_initialized: true,
+        },
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(row) = chat_list_row_tx(conn, head_hex)? else {
+        return Ok(None);
+    };
+    let aligned = row.archived == group.archived
+        && row.pending_confirmation == group.pending_confirmation
+        && row.title == chat_title(&group)
+        && row.group_name == group.profile_name
+        && row.avatar_url == group.avatar_url
+        && row.avatar == group.avatar
+        && row.conversation_created_at == group.conversation_created_at
+        && row.self_membership == group.self_membership;
+    Ok(aligned.then_some(Some(row)))
+}
+
+pub(crate) fn refresh_chat_list_row_tx(
     tx: &Connection,
     local_account_id_hex: &str,
     group_id_hex: &str,
@@ -3016,10 +3199,10 @@ fn is_chat_text(kind: u64) -> bool {
 }
 
 #[derive(Clone, Debug)]
-struct UnreadSummary {
-    count: u64,
-    mention_count: u64,
-    first_message_id: Option<String>,
+pub(crate) struct UnreadSummary {
+    pub(crate) count: u64,
+    pub(crate) mention_count: u64,
+    pub(crate) first_message_id: Option<String>,
 }
 
 struct UnreadMembership {
@@ -3314,7 +3497,10 @@ fn unread_membership_for_message_in_hop_tx(
         "SELECT {ORIGINAL_PLAINTEXT_SQL}, tags_json, kind, timeline_order_class,
                 timeline_order_primary, timeline_order_phase, timeline_order_at
          FROM message_timeline
-         WHERE group_id_hex = ?1 AND sender NOT IN (SELECT public_key FROM user_blocks) AND sender != ?2 AND message_id_hex = ?3
+         WHERE group_id_hex = ?1
+           AND sender NOT IN (SELECT public_key FROM user_blocks) AND sender != ?2
+           AND group_id_hex NOT IN (SELECT group_id_hex FROM blocked_pending_invites)
+           AND message_id_hex = ?3
            AND {activity_filter} AND deleted = 0
            AND invalidation_status IS NULL AND {NOT_IMPORTED_SQL}
            AND {NOT_AGENT_THREAD_WORDS_SQL} AND {where_sql}"
@@ -3363,7 +3549,11 @@ fn rebuild_unread_membership_tx(
         });
     }
     let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, group_id_hex)?;
-    // Derive count + first-unread id + mention_count in chronological hop order.
+    // Derive count + first-unread id + mention_count across the lineage chain.
+    // Track `first_unread` by the exact same `(class, primary, phase, at, id)`
+    // sort key `FIRST_UNREAD_SQL` uses on `chat_list_unread_messages` so chains
+    // exceeding `MAX_DISJOINT_HOP_CHAIN_LEN` (where saturated hop offsets collide)
+    // can never disagree between rebuild and readiness alignment checks.
     let order_sql = "timeline_order_class ASC,
               timeline_order_primary ASC,
               timeline_order_phase ASC,
@@ -3372,7 +3562,7 @@ fn rebuild_unread_membership_tx(
     let activity_filter = chat_list_activity_filter_sql("message_timeline.");
     let mut count: u64 = 0;
     let mut mention_count: u64 = 0;
-    let mut first_message_id: Option<String> = None;
+    let mut first_unread: Option<(i64, i64, i64, i64, String)> = None;
     let mut seen_message_ids = HashSet::new();
     for (hop_idx, hop_g) in chain.iter().enumerate() {
         let Some((where_sql, marker_params)) =
@@ -3391,6 +3581,7 @@ fn rebuild_unread_membership_tx(
                AND deleted = 0
                AND invalidation_status IS NULL
                AND sender NOT IN (SELECT public_key FROM user_blocks) AND sender != ?2
+               AND group_id_hex NOT IN (SELECT group_id_hex FROM blocked_pending_invites)
                AND {NOT_IMPORTED_SQL}
                AND {NOT_AGENT_THREAD_WORDS_SQL}
                AND {where_sql}
@@ -3417,8 +3608,26 @@ fn rebuild_unread_membership_tx(
             if !seen_message_ids.insert(message_id_hex.clone()) {
                 continue;
             }
-            if first_message_id.is_none() {
-                first_message_id = Some(message_id_hex.clone());
+            let candidate_key = (
+                timeline_order_class,
+                timeline_order_primary,
+                timeline_order_phase,
+                timeline_order_at,
+                message_id_hex.as_str(),
+            );
+            if first_unread
+                .as_ref()
+                .is_none_or(|(class, primary, phase, at, id)| {
+                    candidate_key < (*class, *primary, *phase, *at, id.as_str())
+                })
+            {
+                first_unread = Some((
+                    timeline_order_class,
+                    timeline_order_primary,
+                    timeline_order_phase,
+                    timeline_order_at,
+                    message_id_hex.clone(),
+                ));
             }
             count += 1;
             let tags = crate::tags_from_json(tags_json).unwrap_or_default();
@@ -3448,7 +3657,7 @@ fn rebuild_unread_membership_tx(
     Ok(UnreadSummary {
         count,
         mention_count,
-        first_message_id,
+        first_message_id: first_unread.map(|(_, _, _, _, id)| id),
     })
 }
 

@@ -5048,7 +5048,11 @@ impl MarmotApp {
         let mut row = self
             .account_storage(&account.label)?
             .app_storage()
-            .initialize_chat_read_state(&account.account_id_hex, group_id_hex, &classifier)?;
+            .ensure_chat_read_state_initialized(
+                &account.account_id_hex,
+                group_id_hex,
+                &classifier,
+            )?;
         self.hydrate_chat_list_row(row.as_mut());
         Ok(row)
     }

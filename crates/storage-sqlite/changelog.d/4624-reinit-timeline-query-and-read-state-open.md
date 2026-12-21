@@ -1,0 +1,3 @@
+### Fixed
+
+- Query multi-hop post-quantum `ReInit` lineage timelines and anchor-recovery lookups hop-by-hop with `WHERE group_id_hex = ?` (for chains up to 64 disjoint hops) so SQLite uses `idx_message_timeline_group_canonical_order` without a full-lineage temp B-tree sort, add `ensure_chat_read_state_initialized` to short-circuit on the read-only connection when the group's read state and chat-list row are already initialized and aligned via a shared readiness predicate (while preserving reclassification in `initialize_chat_read_state`), and add `conversation_account_snapshot_or_refresh` to repair and capture `ReadStateNotReady` conversation snapshots atomically in one transaction (`#4624`).

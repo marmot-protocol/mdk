@@ -54,6 +54,52 @@ impl SqliteAppStorage {
         self.connection
             .with_deferred_read_only(|conn| capture_tx(conn, group, query))
     }
+
+    /// Read the conversation account snapshot on the read-only connection,
+    /// falling back to one RW transaction on `ReadStateNotReady` that re-checks
+    /// readiness first (skipping a rebuild if a concurrent writer already
+    /// refreshed the row) and otherwise refreshes and captures atomically in
+    /// that same transaction so concurrent ingests cannot re-dirty between them.
+    ///
+    /// If the repair succeeds but the subsequent capture returns an open error
+    /// (for example `MessageNotFound` on a deleted notification target), the
+    /// repaired chat-list projection still commits rather than rolling back.
+    pub fn conversation_account_snapshot_or_refresh(
+        &self,
+        local_account_id_hex: &str,
+        group: &str,
+        query: ConversationWindowQuery,
+        mention_classifier: &crate::app::chat_list::MentionClassifier<'_>,
+    ) -> Result<ConversationAccountSnapshot, ConversationOpenError> {
+        let group = canonical_group_id_hex(group);
+        let group = group.as_ref();
+        opening::validate_window_query(&query)?;
+        let _ = hex::decode(group)
+            .map_err(|_| StorageError::Serialization("invalid conversation group id".into()))?;
+        match self
+            .connection
+            .with_deferred_read_only(|conn| capture_tx(conn, group, query.clone()))
+        {
+            Err(ConversationOpenError::ReadStateNotReady) => {
+                let outcome: StorageResult<
+                    Result<ConversationAccountSnapshot, ConversationOpenError>,
+                > = self.with_immediate_tx(|conn| match capture_tx(conn, group, query.clone()) {
+                    Err(ConversationOpenError::ReadStateNotReady) => {
+                        crate::app::chat_list::refresh_chat_list_row_tx(
+                            conn,
+                            local_account_id_hex,
+                            group,
+                            mention_classifier,
+                        )?;
+                        Ok(capture_tx(conn, group, query))
+                    }
+                    result => Ok(result),
+                });
+                outcome?
+            }
+            result => result,
+        }
+    }
 }
 
 fn capture_tx(

@@ -6458,3 +6458,437 @@ fn message_origin_group_id_hex_resolves_origin_across_multihop_chain_and_app_eve
         None
     );
 }
+
+#[test]
+fn reinit_three_hop_pagination_handles_exact_boundaries_and_empty_or_blocked_middle_hop() {
+    let account = SqliteAccountStorage::in_memory().unwrap();
+    let app = account.app_storage();
+    let g1 = "11".repeat(16);
+    let g2 = "22".repeat(16);
+    let g3 = "33".repeat(16);
+    account
+        .lock()
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO app_group_reinit_continuity
+             (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+             VALUES
+                ('{g1}', '{g2}', 5, 32, 200),
+                ('{g2}', '{g3}', 2, 32, 300);"
+        ))
+        .unwrap();
+
+    // Block bob so g2's only message is hidden from visible_message_timeline.
+    app.adopt_block_list(
+        &crate::StoredBlockList {
+            event_id: "block-bob".into(),
+            event_created_at: 10,
+            ..Default::default()
+        },
+        &[("bob".into(), true)],
+        10,
+        "local",
+        &no_mentions,
+    )
+    .unwrap();
+
+    for (group, id, sender, epoch, at) in [
+        (&g2, "g2-blocked", "bob", 1_u64, 200_u64),
+        (&g3, "g3-1", "alice", 1, 300),
+        (&g3, "g3-2", "alice", 2, 310),
+    ] {
+        let mut ev = chat(id, sender, at, id);
+        ev.group_id_hex.clone_from(group);
+        ev.source_epoch = Some(epoch);
+        ev.source_message_id_hex = Some(format!("src-{id}"));
+        app.record_app_event(&ev).unwrap();
+    }
+
+    // With g1 empty and g2 containing only a blocked row, filling g3's exact 2 rows has no earlier visible rows.
+    let no_earlier = app
+        .message_timeline(TimelineMessageQuery {
+            group_id_hex: Some(g3.clone()),
+            pagination: TimelinePagination {
+                limit: Some(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ids(&no_earlier), ["g3-1", "g3-2"]);
+    assert!(!no_earlier.has_more_before);
+
+    // Add 2 visible rows to g1; latest limit=2 fills g3 exactly and must probe past blocked g2 into g1.
+    for (id, epoch, at) in [("g1-1", 1_u64, 100_u64), ("g1-2", 2, 110)] {
+        let mut ev = chat(id, "alice", at, id);
+        ev.group_id_hex.clone_from(&g1);
+        ev.source_epoch = Some(epoch);
+        ev.source_message_id_hex = Some(format!("src-{id}"));
+        app.record_app_event(&ev).unwrap();
+    }
+
+    let exact_boundary = app
+        .message_timeline(TimelineMessageQuery {
+            group_id_hex: Some(g3.clone()),
+            pagination: TimelinePagination {
+                limit: Some(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ids(&exact_boundary), ["g3-1", "g3-2"]);
+    assert!(exact_boundary.has_more_before);
+
+    // Exclusive Before at g3-1 must skip blocked g2 and return [g1-1, g1-2] with has_more_before=false.
+    let before_exclusive = app
+        .message_timeline(TimelineMessageQuery {
+            group_id_hex: Some(g3.clone()),
+            pagination: TimelinePagination {
+                before: Some(300),
+                before_message_id: Some("g3-1".to_owned()),
+                limit: Some(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ids(&before_exclusive), ["g1-1", "g1-2"]);
+    assert!(!before_exclusive.has_more_before);
+
+    // Inclusive Before at g3-1 with limit=2 must return [g1-2, g3-1] with has_more_before=true.
+    let before_inclusive = app
+        .message_timeline(TimelineMessageQuery {
+            group_id_hex: Some(g3.clone()),
+            pagination: TimelinePagination {
+                before: Some(300),
+                before_message_id: Some("g3-1".to_owned()),
+                before_inclusive: true,
+                limit: Some(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ids(&before_inclusive), ["g1-2", "g3-1"]);
+    assert!(before_inclusive.has_more_before);
+
+    // After g1-2 with limit=1 must skip blocked g2, return [g3-1], and set has_more_after=true.
+    let after_boundary = app
+        .message_timeline(TimelineMessageQuery {
+            group_id_hex: Some(g3.clone()),
+            pagination: TimelinePagination {
+                after: Some(110),
+                after_message_id: Some("g1-2".to_owned()),
+                limit: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ids(&after_boundary), ["g3-1"]);
+    assert!(after_boundary.has_more_after);
+
+    // After g1-2 with limit=2 fills g3 exactly and has_more_after=false.
+    let after_exact = app
+        .message_timeline(TimelineMessageQuery {
+            group_id_hex: Some(g3),
+            pagination: TimelinePagination {
+                after: Some(110),
+                after_message_id: Some("g1-2".to_owned()),
+                limit: Some(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ids(&after_exact), ["g3-1", "g3-2"]);
+    assert!(!after_exact.has_more_after);
+}
+
+#[test]
+fn multihop_hop_by_hop_matches_case_query_across_pages_ties_and_empty_hops() {
+    let account = SqliteAccountStorage::in_memory().unwrap();
+    let app = account.app_storage();
+    let hops: Vec<String> = (0..5u8)
+        .map(|i| format!("{:02x}", i + 0x40).repeat(16))
+        .collect();
+    {
+        let conn = account.lock().unwrap();
+        for pair in hops.windows(2) {
+            conn.execute(
+                "INSERT INTO app_group_reinit_continuity
+                 (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+                 VALUES (?1, ?2, 4, 32, 200)",
+                params![&pair[0], &pair[1]],
+            )
+            .unwrap();
+        }
+    }
+
+    // Leave hops[1] and hops[3] empty; populate hops[0], hops[2], hops[4] across all
+    // three canonical order classes: legacy epochless rows (class 0), exact
+    // timestamp/epoch ties (class 1), and unresolved local sends — both pending and
+    // invalidated rows (class 2).
+    let mut all_ids = Vec::new();
+    for (hop_idx, hop_hex) in [(0usize, &hops[0]), (2, &hops[2]), (4, &hops[4])] {
+        for (id, epoch, at, pending, invalid, expected_local_class) in [
+            (format!("h{hop_idx}-legacy"), None, 80u64, false, false, 0u8),
+            (
+                format!("h{hop_idx}-tie-a"),
+                Some(1u64),
+                100u64,
+                false,
+                false,
+                1,
+            ),
+            (
+                format!("h{hop_idx}-tie-b"),
+                Some(1u64),
+                100u64,
+                false,
+                false,
+                1,
+            ),
+            (
+                format!("h{hop_idx}-ep2"),
+                Some(2u64),
+                90u64,
+                false,
+                false,
+                1,
+            ),
+            (format!("h{hop_idx}-pending"), None, 110u64, true, false, 2),
+            (format!("h{hop_idx}-invalid"), None, 120u64, false, true, 2),
+        ] {
+            let mut ev = chat(&id, "alice", at, &id);
+            ev.group_id_hex = hop_hex.clone();
+            if pending || invalid {
+                ev.direction = "sent".to_owned();
+                ev.source_epoch = None;
+                ev.source_message_id_hex = None;
+            } else {
+                ev.source_epoch = epoch;
+                ev.source_message_id_hex = Some(format!("src-{id}"));
+            }
+            app.record_app_event(&ev).unwrap();
+            if invalid {
+                invalidate(&app, hop_hex, &id, "local_publish_failed");
+            }
+            let local_class: u8 = account
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT timeline_order_class FROM message_timeline WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+                    params![hop_hex, &id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                local_class, expected_local_class,
+                "fixture row {id} should produce canonical local class {expected_local_class}"
+            );
+            all_ids.push(id);
+        }
+    }
+
+    let head = hops.last().unwrap().clone();
+    let conn = account.lock().unwrap();
+    let query = TimelineMessageQuery {
+        group_id_hex: Some(head.clone()),
+        ..Default::default()
+    };
+
+    let run_case = |pagination: &ValidatedPagination| -> Vec<String> {
+        let (sql, params) =
+            timeline_query_sql(&query, pagination, true, true, Some(&hops), None, None).unwrap();
+        let mut stmt = conn.prepare_cached(&sql).unwrap();
+        stmt.query_map(params_from_iter(params.iter()), timeline_record_from_row)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.message_id_hex)
+            .collect()
+    };
+    let run_fast = |pagination: &ValidatedPagination| -> Vec<String> {
+        select_multi_hop_canonical_timeline_rows_tx(&conn, &query, pagination, true, &hops)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.message_id_hex)
+            .collect()
+    };
+
+    // Compare Latest across multiple page sizes.
+    for limit in [1usize, 2, 5, 10, 20] {
+        let pagination = ValidatedPagination {
+            direction: CursorDirection::None,
+            limit,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_fast(&pagination),
+            run_case(&pagination),
+            "Latest mismatch for limit={limit}"
+        );
+    }
+
+    // Compare Before (inclusive & exclusive) and After for every message cursor.
+    for cursor_id in &all_ids {
+        let cursor_order = timeline_order_cursor_tx(&conn, &head, Some(&hops), cursor_id).unwrap();
+        for limit in [1usize, 3, 7, 20] {
+            for (direction, inclusive) in [
+                (CursorDirection::Before, false),
+                (CursorDirection::Before, true),
+                (CursorDirection::After, false),
+            ] {
+                let pagination = ValidatedPagination {
+                    direction,
+                    cursor_order: Some(cursor_order.clone()),
+                    inclusive,
+                    limit,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    run_fast(&pagination),
+                    run_case(&pagination),
+                    "mismatch for cursor={cursor_id} dir={direction:?} inclusive={inclusive} limit={limit}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn reinit_64_hop_fast_path_and_65_hop_case_fallback_paginate_consistently() {
+    for chain_len in [
+        crate::app::reinit_lineage::MAX_DISJOINT_HOP_CHAIN_LEN,
+        crate::app::reinit_lineage::MAX_DISJOINT_HOP_CHAIN_LEN + 1,
+    ] {
+        let account = SqliteAccountStorage::in_memory().unwrap();
+        let app = account.app_storage();
+        let hops: Vec<String> = (0..chain_len).map(|i| format!("{i:032x}")).collect();
+        {
+            let conn = account.lock().unwrap();
+            for (i, pair) in hops.windows(2).enumerate() {
+                conn.execute(
+                    "INSERT INTO app_group_reinit_continuity
+                     (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+                     VALUES (?1, ?2, 5, 32, ?3)",
+                    params![&pair[0], &pair[1], 100 + i as i64],
+                )
+                .unwrap();
+            }
+        }
+
+        // Interleave epochs across the final two hops (`chain_len - 2` gets
+        // epochs 10 & 30; `chain_len - 1` gets epochs 20 & 40):
+        // - At `chain_len == 64` (disjoint offsets 248 vs 252), the hop-by-hop
+        //   fast path keeps strict hop order: [h62-e10, h62-e30, h63-e20, h63-e40].
+        // - At `chain_len == 65` (hops 63 & 64 collide on saturated offset 252),
+        //   the CASE fallback interleaves them by epoch: [h63-e10, h64-e20, h63-e30, h64-e40].
+        let penult = chain_len - 2;
+        let last = chain_len - 1;
+        let seeded = [
+            (0usize, 1u64, 1_001u64),
+            (0, 2, 1_002),
+            (31, 5, 1_005),
+            (31, 6, 1_006),
+            (penult, 10, 1_010),
+            (penult, 30, 1_030),
+            (last, 20, 1_020),
+            (last, 40, 1_040),
+        ];
+        for (hop_idx, epoch, at) in seeded {
+            let id = format!("c{chain_len}-h{hop_idx}-e{epoch}");
+            let mut ev = chat(&id, "alice", at, &id);
+            ev.group_id_hex = hops[hop_idx].clone();
+            ev.source_epoch = Some(epoch);
+            ev.source_message_id_hex = Some(format!("src-{id}"));
+            app.record_app_event(&ev).unwrap();
+        }
+        let expected: Vec<String> =
+            if chain_len <= crate::app::reinit_lineage::MAX_DISJOINT_HOP_CHAIN_LEN {
+                vec![
+                    format!("c{chain_len}-h0-e1"),
+                    format!("c{chain_len}-h0-e2"),
+                    format!("c{chain_len}-h31-e5"),
+                    format!("c{chain_len}-h31-e6"),
+                    format!("c{chain_len}-h{penult}-e10"),
+                    format!("c{chain_len}-h{penult}-e30"),
+                    format!("c{chain_len}-h{last}-e20"),
+                    format!("c{chain_len}-h{last}-e40"),
+                ]
+            } else {
+                vec![
+                    format!("c{chain_len}-h0-e1"),
+                    format!("c{chain_len}-h0-e2"),
+                    format!("c{chain_len}-h31-e5"),
+                    format!("c{chain_len}-h31-e6"),
+                    format!("c{chain_len}-h{penult}-e10"),
+                    format!("c{chain_len}-h{last}-e20"),
+                    format!("c{chain_len}-h{penult}-e30"),
+                    format!("c{chain_len}-h{last}-e40"),
+                ]
+            };
+        let head = hops.last().unwrap().clone();
+
+        // Walk backward in pages of 3 from Latest -> reconstructs full reverse timeline.
+        let mut walked_back = Vec::new();
+        let mut before_cursor: Option<(u64, String)> = None;
+        loop {
+            let page = app
+                .message_timeline(TimelineMessageQuery {
+                    group_id_hex: Some(head.clone()),
+                    pagination: TimelinePagination {
+                        before: before_cursor.as_ref().map(|(at, _)| *at),
+                        before_message_id: before_cursor.as_ref().map(|(_, id)| id.clone()),
+                        limit: Some(3),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(!page.messages.is_empty());
+            let mut batch: Vec<String> = page
+                .messages
+                .iter()
+                .map(|m| m.message_id_hex.clone())
+                .collect();
+            batch.reverse();
+            walked_back.extend(batch);
+            if !page.has_more_before {
+                break;
+            }
+            let oldest = page.messages.first().unwrap();
+            before_cursor = Some((oldest.timeline_at, oldest.message_id_hex.clone()));
+        }
+        walked_back.reverse();
+        assert_eq!(walked_back, expected, "backward walk chain_len={chain_len}");
+
+        // Walk forward in pages of 3 starting After the first message.
+        let mut walked_fwd = vec![expected[0].clone()];
+        let mut after_cursor = (1_001u64, expected[0].clone());
+        loop {
+            let page = app
+                .message_timeline(TimelineMessageQuery {
+                    group_id_hex: Some(head.clone()),
+                    pagination: TimelinePagination {
+                        after: Some(after_cursor.0),
+                        after_message_id: Some(after_cursor.1.clone()),
+                        limit: Some(3),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            walked_fwd.extend(page.messages.iter().map(|m| m.message_id_hex.clone()));
+            if !page.has_more_after {
+                break;
+            }
+            let newest = page.messages.last().unwrap();
+            after_cursor = (newest.timeline_at, newest.message_id_hex.clone());
+        }
+        assert_eq!(walked_fwd, expected, "forward walk chain_len={chain_len}");
+    }
+}

@@ -86,9 +86,15 @@ pub(crate) const TIMELINE: CacheSchema = CacheSchema {
 /// correlated `kind = 1210` `account_groups` predicate (dropping any phantom
 /// group-system unreads on unnamed 2-member direct chats and ineligible ReInit
 /// hops) and re-verify legacy stitched unread membership (mdk#4517).
+///
+/// v6 -> v7 rebuilds existing caches once on upgrade so stale pre-fix unread
+/// summaries (from pending-send read-marker reconciliation before marker-change
+/// invalidation, blocked pending-invite predecessor hops, or >64-hop
+/// first-unread ordering) are repaired before the read-only
+/// `ensure_chat_read_state_initialized` fast path reuses them (mdk#4624).
 pub(crate) const CHAT_LIST: CacheSchema = CacheSchema {
     name: "chat_list",
-    version: 6,
+    version: 7,
     tables: &[
         "chat_list_navigation_meta",
         "chat_list_unread_dirty_messages",

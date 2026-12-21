@@ -28,7 +28,41 @@ pub use storage_sqlite::{
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+const OPEN_NOT_READY_INITIAL_RETRY_DELAY: Duration = Duration::from_millis(15);
+const OPEN_NOT_READY_MAX_RETRY_DELAY: Duration = Duration::from_millis(250);
 const REFRESH_DELAY: Duration = Duration::from_millis(10);
+
+fn next_open_not_ready_retry_delay(current: Duration) -> Duration {
+    current
+        .saturating_mul(2)
+        .min(OPEN_NOT_READY_MAX_RETRY_DELAY)
+}
+
+/// Retry transient `NotReady` during `open_conversation_window` with capped
+/// exponential backoff (`15 ms -> 250 ms`) until opening succeeds, returns a
+/// non-`NotReady` error, or is cancelled by the caller's deadline, shutdown,
+/// or account reset (see `CONVERSATION-WINDOW.md`).
+async fn retry_open_while_not_ready<S, T, F, Fut>(
+    mut state: S,
+    mut attempt: F,
+) -> (S, Result<T, ConversationWindowError>)
+where
+    F: FnMut(S) -> Fut,
+    Fut: std::future::Future<Output = (S, Result<T, ConversationWindowError>)>,
+{
+    let mut retry_delay = OPEN_NOT_READY_INITIAL_RETRY_DELAY;
+    loop {
+        let (next_state, result) = attempt(state).await;
+        state = next_state;
+        match result {
+            Err(ConversationWindowError::NotReady) => {
+                tokio::time::sleep(retry_delay).await;
+                retry_delay = next_open_not_ready_retry_delay(retry_delay);
+            }
+            result => return (state, result),
+        }
+    }
+}
 // Before first authority, a busy worker may enrich the local window later.
 // Bound that display wait, not the lifetime of an established window command.
 const AUTHORITY_WAIT: Duration = Duration::from_millis(50);
@@ -793,20 +827,16 @@ impl Reader {
                         "conversation store replaced".into(),
                     ))));
                 }
-                let read = || app.conversation_account_snapshot(&group, query.clone());
-                let account = match read() {
-                    Err(ConversationOpenError::ReadStateNotReady) => {
-                        // Reuse the keyed durable projection owner. Never hydrate
-                        // MLS or mark read merely to render retained local content.
-                        app.refresh_chat_list_row(
-                            &local,
-                            &group,
-                            &MarmotApp::chat_list_mention_classifier(&local),
-                        )?;
-                        read()
-                    }
-                    result => result,
-                };
+                // Reuse the keyed durable projection owner only when needed,
+                // refreshing and capturing atomically so concurrent ingests
+                // cannot re-dirty between them. Never hydrate MLS or mark read
+                // merely to render retained local content.
+                let account = app.conversation_account_snapshot_or_refresh(
+                    &local,
+                    &group,
+                    query.clone(),
+                    &MarmotApp::chat_list_mention_classifier(&local),
+                );
                 Ok(account)
             })
             .await??;
@@ -982,7 +1012,7 @@ impl MarmotAppRuntime {
                 })
                 .await?;
                 let (ready, worker) = watch::channel(None);
-                let mut reader = Reader {
+                let reader = Reader {
                     telemetry: telemetry.clone(),
                     authority_ready: Some(authority_ready),
                     send_ready: Some(send_ready),
@@ -998,12 +1028,15 @@ impl MarmotAppRuntime {
                     store_epoch: epoch,
                     worker,
                 };
-                loop {
-                    match reader.read_local(&position, revision.clone()).await {
-                        Err(ConversationWindowError::NotReady) => tokio::time::sleep(RETRY_DELAY).await,
-                        result => return result.map(|snapshot| (reader, snapshot, ready)),
-                    }
-                }
+                let ((reader, _, _), snapshot) = retry_open_while_not_ready(
+                    (reader, position.clone(), revision.clone()),
+                    |(mut reader, position, revision)| async move {
+                        let result = reader.read_local(&position, revision.clone()).await;
+                        ((reader, position, revision), result)
+                    },
+                )
+                .await;
+                Ok::<_, ConversationWindowError>((reader, snapshot?, ready))
             };
             let (reader, snapshot, ready) = tokio::select! {
                 biased;

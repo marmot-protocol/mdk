@@ -16,12 +16,63 @@ use std::collections::HashSet;
 /// strict chronological monotonicity across `ReInit` epochs.
 pub(crate) const REINIT_HOP_ORDER_CLASS_STRIDE: u8 = 4;
 
+/// Largest lineage chain length for which every hop receives a distinct
+/// non-overlapping `u8` `order_class` bucket (`0..=63` -> offsets `0..=252`).
+/// Within this bound, all rows in hop `k` sort strictly after all rows in hop
+/// `k - 1`, so canonical paginated queries can scan hop-by-hop with single-hop
+/// index equality (`WHERE group_id_hex = ?`).
+pub(crate) const MAX_DISJOINT_HOP_CHAIN_LEN: usize =
+    (u8::MAX as usize / REINIT_HOP_ORDER_CLASS_STRIDE as usize) + 1;
+
 /// Base `order_class` offset for `hop_idx` in a stitched lineage chain, saturating
 /// cleanly inside `u8` (`<= 252`).
 pub(crate) fn hop_class_offset(hop_idx: usize) -> u8 {
     u8::try_from(hop_idx.saturating_mul(usize::from(REINIT_HOP_ORDER_CLASS_STRIDE)))
         .unwrap_or(252)
         .min(252)
+}
+
+/// How a single hop's canonical `order_class` range (`[4 * hop_idx .. 4 * hop_idx + 4)`)
+/// relates to a lineage-wide effective `cursor_class` in a directional query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HopCursorRelation {
+    /// Every row in this hop falls strictly outside the requested cursor side.
+    Skip,
+    /// Every row in this hop falls strictly inside the requested cursor side.
+    AllRows,
+    /// The cursor falls within this hop's class range; compare against this local class (`0..=3`).
+    WithinHop { local_class: u8 },
+}
+
+/// Classify a hop against `cursor_class` for a `Before` (`after == false`) or
+/// `After` (`after == true`) canonical query when `chain.len() <= MAX_DISJOINT_HOP_CHAIN_LEN`.
+pub(crate) fn hop_cursor_relation(
+    hop_idx: usize,
+    cursor_class: u8,
+    after: bool,
+) -> HopCursorRelation {
+    let hop_start = u16::from(hop_class_offset(hop_idx));
+    let hop_end = hop_start + u16::from(REINIT_HOP_ORDER_CLASS_STRIDE);
+    let cursor = u16::from(cursor_class);
+    if after {
+        if cursor >= hop_end {
+            HopCursorRelation::Skip
+        } else if cursor < hop_start {
+            HopCursorRelation::AllRows
+        } else {
+            HopCursorRelation::WithinHop {
+                local_class: u8::try_from(cursor - hop_start).expect("within stride"),
+            }
+        }
+    } else if cursor < hop_start {
+        HopCursorRelation::Skip
+    } else if cursor >= hop_end {
+        HopCursorRelation::AllRows
+    } else {
+        HopCursorRelation::WithinHop {
+            local_class: u8::try_from(cursor - hop_start).expect("within stride"),
+        }
+    }
 }
 
 pub(crate) fn hop_order_class_expr(
@@ -508,6 +559,56 @@ mod tests {
         assert_eq!(
             (edges[1].old_group_epoch, edges[1].new_ciphersuite),
             (7, 34)
+        );
+    }
+
+    #[test]
+    fn hop_cursor_relation_partitions_disjoint_hops_at_every_boundary() {
+        assert_eq!(MAX_DISJOINT_HOP_CHAIN_LEN, 64);
+        assert_eq!(hop_class_offset(0), 0);
+        assert_eq!(hop_class_offset(62), 248);
+        assert_eq!(hop_class_offset(63), 252);
+        assert!(hop_class_offset(62) + (REINIT_HOP_ORDER_CLASS_STRIDE - 1) < hop_class_offset(63));
+
+        // Hop 0: effective classes [0..=3]
+        assert_eq!(
+            hop_cursor_relation(0, 1, false),
+            HopCursorRelation::WithinHop { local_class: 1 }
+        );
+        assert_eq!(
+            hop_cursor_relation(0, 1, true),
+            HopCursorRelation::WithinHop { local_class: 1 }
+        );
+        assert_eq!(hop_cursor_relation(0, 4, false), HopCursorRelation::AllRows);
+        assert_eq!(hop_cursor_relation(0, 4, true), HopCursorRelation::Skip);
+
+        // Hop 1: effective classes [4..=7]
+        assert_eq!(hop_cursor_relation(1, 3, false), HopCursorRelation::Skip);
+        assert_eq!(hop_cursor_relation(1, 3, true), HopCursorRelation::AllRows);
+        assert_eq!(
+            hop_cursor_relation(1, 5, false),
+            HopCursorRelation::WithinHop { local_class: 1 }
+        );
+        assert_eq!(
+            hop_cursor_relation(1, 5, true),
+            HopCursorRelation::WithinHop { local_class: 1 }
+        );
+        assert_eq!(hop_cursor_relation(1, 8, false), HopCursorRelation::AllRows);
+        assert_eq!(hop_cursor_relation(1, 8, true), HopCursorRelation::Skip);
+
+        // Highest disjoint hop (63): effective classes [252..=255]
+        assert_eq!(hop_cursor_relation(63, 251, false), HopCursorRelation::Skip);
+        assert_eq!(
+            hop_cursor_relation(63, 251, true),
+            HopCursorRelation::AllRows
+        );
+        assert_eq!(
+            hop_cursor_relation(63, 254, false),
+            HopCursorRelation::WithinHop { local_class: 2 }
+        );
+        assert_eq!(
+            hop_cursor_relation(63, 255, true),
+            HopCursorRelation::WithinHop { local_class: 3 }
         );
     }
 }
