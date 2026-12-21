@@ -4,20 +4,7 @@
 //! traffic at a stalled epoch crossing `EPOCH_STALL_BACKFILL_THRESHOLD` — the
 //! arming produces no visible `SyncSummary` content (an undecryptable kind-445
 //! yields `IngestOutcome::TransportDeferred`, no `MarmotAppEvent`). `next_event` must still
-//! RETURN so the worker's post-`next_event`
-//! recovery seam (`refresh_recovery_at_seam`, `runtime/account_worker.rs`) runs. If the
-//! empty-summary guard does not also check `epoch_backfill_pending`, the call
-//! instead `continue`s and blocks on the next `receive()` — for a permanently
-//! stalled group that next visible event may never arrive, so the armed backfill
-//! is never acted on: a liveness gap.
-//!
-//! This drives `AppClient::next_event` directly (the worker's exact call, at
-//! `account_worker.rs`) rather than through the full runtime. The observable is
-//! "did `next_event` return with an empty summary". That is weaker than the
-//! guard it was written for: the convergence a retained undecryptable row
-//! schedules also makes `next_event` return, so this test does not isolate the
-//! `epoch_backfill_pending` branch, and it does not prove the burst armed the
-//! backfill.
+//! return even if no visible message follows the burst.
 
 #![expect(
     clippy::disallowed_methods,
@@ -122,7 +109,7 @@ pub(super) async fn publish_probe(
     created_at: u64,
     envelope: &[u8],
     expected: &str,
-) {
+) -> nostr::prelude::EventId {
     let ephemeral = Keys::generate();
     let signed = EventBuilder::new(Kind::MlsGroupMessage, BASE64_STANDARD.encode(envelope))
         .tags([Tag::custom("h", [nostr_group_id_hex.to_owned()])])
@@ -140,11 +127,9 @@ pub(super) async fn publish_probe(
         )
         .await
         .expect(expected);
+    signed.id
 }
 
-/// A burst of undecryptable live traffic that yields no visible summary
-/// content still makes `next_event` return, so the worker reaches its recovery
-/// seam (`refresh_recovery_at_seam`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn next_event_returns_after_an_undecryptable_live_burst() {
     storage_sqlite::relax_storage_for_test_process();
@@ -156,6 +141,9 @@ async fn next_event_returns_after_an_undecryptable_live_burst() {
     home_bob.create_account("bob").unwrap();
     let bob_id = home_bob.account("bob").unwrap().account_id_hex;
     let app_bob = open_store(&dir_bob, &url);
+    app_bob
+        .set_audit_log_settings(marmot_app::AuditLogSettings { enabled: true })
+        .unwrap();
     publish_bob_key_package(&app_bob).await;
 
     // --- alice: separate store, only creates the group so bob has a live
@@ -172,15 +160,15 @@ async fn next_event_returns_after_an_undecryptable_live_burst() {
     )
     .await;
     let (mut bob, nostr_group_id_hex) = join_bob(&app_bob, &group_id).await;
-
+    let epoch = bob.group_mls_state(&group_id).unwrap().epoch;
+    let mut audit = crate::cursor_persistence::AuditRowTracker::new("Bob audit");
+    audit.new_rows(&app_bob, "bob");
     // Arm the detector with exactly `BACKFILL_THRESHOLD` distinct undecryptable
     // messages at bob's live epoch. Present-dated so they clear any since floor
     // and reach bob's live subscription; distinct markers make distinct event
     // ids, hence distinct undecryptables at the one stalled epoch. None produces
     // a visible `MarmotAppEvent`, so the summary stays empty across all of
-    // them. The convergence a retained row schedules can also force the
-    // return, so this pins the empty summary, not the arm itself. Stamped past the
-    // clock-skew margin after bob's Welcome: traffic within it may be the
+    // them. Traffic within the clock-skew margin after the Welcome may be the
     // group's pre-Welcome history, which is not stall evidence.
     let created_at = test_unix_now_seconds() + cgka_traits::group::PRE_WELCOME_CLOCK_SKEW_SECS;
     publish_burst(
@@ -192,23 +180,35 @@ async fn next_event_returns_after_an_undecryptable_live_burst() {
     )
     .await;
 
-    // The threshold-crossing delivery arms the backfill with an empty summary,
-    // and the convergence a retained row schedules can force the same return,
-    // so this observes only that `next_event` returns rather than blocking on
-    // the next `receive()`.
-    let summary = timeout(NEXT_EVENT_DEADLINE, bob.next_event())
-        .await
-        .expect("next_event must return after the undecryptable burst")
-        .expect("next_event should not error");
-
-    // The undecryptable probes carry no visible content, so an empty summary is
-    // the expected and harmless payload the worker forwards to
-    // `publish_app_runtime_summary`.
-    assert!(
-        summary.joined_groups.is_empty()
-            && summary.messages.is_empty()
-            && summary.events.is_empty(),
-        "the arming deliveries are undecryptable and must not surface visible \
-         summary content",
-    );
+    timeout(NEXT_EVENT_DEADLINE, async {
+        loop {
+            let summary = bob.next_event().await.unwrap();
+            assert!(
+                summary.joined_groups.is_empty()
+                    && summary.messages.is_empty()
+                    && summary.events.is_empty()
+            );
+            let rows = audit.new_rows(&app_bob, "bob");
+            assert!(
+                rows.iter().any(|r| r["kind"]["type"] == "ingest_outcome"),
+                "empty return without live ingress"
+            );
+            if let Some(arm) = rows
+                .iter()
+                .find(|r| r["kind"]["type"] == "epoch_stall_backfill_armed")
+            {
+                assert_eq!(
+                    arm["group_ref"],
+                    marmot_forensics::v5::GroupRef::from_group_id(group_id.as_slice())
+                        .unwrap()
+                        .as_str()
+                );
+                assert_eq!(arm["kind"]["stalled_epoch"], epoch);
+                assert_eq!(arm["kind"]["threshold"], BACKFILL_THRESHOLD);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("next_event must return through the backfill arm");
 }
