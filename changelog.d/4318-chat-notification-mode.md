@@ -8,4 +8,8 @@
 
 ### Changed
 
-- Muted chats now suppress direct mention notifications as well. Clearing a mute or letting it expire restores the configured mode. Pending group invites still notify.
+- Muted chats now suppress direct mention notifications as well. Mutes sync across linked devices. Clearing a mute or letting it expire restores each device's own mode. Pending group invites still notify.
+
+### Fixed
+
+- Reading or changing chat notification settings during account removal can no longer reopen the account's database after the runtime evicts it.

@@ -2349,9 +2349,8 @@ pub(crate) fn notification_event_notifies(event: &MarmotAppEvent) -> bool {
 
 /// Resolve one delivered message into a typed notification candidate.
 ///
-/// Durable whole-chat mute filters ordinary traffic after blocked-sender and
-/// kind checks, while a direct mention of the receiving account remains
-/// eligible for the host's permission, channel, and foreground policy.
+/// An active mute silences every message, including direct mentions.
+/// Otherwise the chat's device-local mode determines which messages qualify.
 fn notification_update_from_message(
     app: &MarmotApp,
     resolver: &mut NotificationResolver,

@@ -362,7 +362,7 @@ mod live_notifications {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn setting_notification_mode_refuses_account_teardown_without_reopening_storage() {
+    async fn chat_notification_settings_refuse_teardown_without_reopening_storage() {
         let (_root, app, account, group) = fixture();
         let runtime = app.runtime();
         let group_hex = hex::encode(group.as_slice());
@@ -372,16 +372,22 @@ mod live_notifications {
         app.drop_account_caches(&account.label);
         assert!(!app.account_storage_cached_for_test(&account.label));
 
-        let result = runtime.set_chat_notification_mode(
-            &account.label,
+        let label = &account.label;
+        let assert_rejected = |result: Result<ChatNotificationSettings, AppError>| {
+            assert!(
+                matches!(&result, Err(AppError::AccountHome(AccountHomeError::UnknownAccount(rejected))) if rejected == label),
+                "expected the chat settings call to reject teardown, got {result:?}"
+            );
+            assert!(!app.account_storage_cached_for_test(label));
+        };
+        assert_rejected(runtime.chat_notification_settings(label, &group_hex));
+        assert_rejected(runtime.set_chat_muted(label, &group_hex, None));
+        assert_rejected(runtime.clear_chat_muted(label, &group_hex));
+        assert_rejected(runtime.set_chat_notification_mode(
+            label,
             &group_hex,
             crate::ChatNotificationMode::DirectMentionsOnly,
-        );
-        assert!(
-            matches!(&result, Err(AppError::AccountHome(AccountHomeError::UnknownAccount(label))) if label == &account.label),
-            "expected the notification mode setter to reject teardown, got {result:?}"
-        );
-        assert!(!app.account_storage_cached_for_test(&account.label));
+        ));
 
         drop(teardown);
         drop(transaction);

@@ -3248,7 +3248,11 @@ fn a_predecessor_event_follows_its_reinit_heads_mode_and_mute() {
             .unwrap();
         assert_eq!(
             storage
-                .stitch_all_pending_reinit_continuity(20)
+                .stitch_all_pending_reinit_continuity(
+                    20,
+                    &account,
+                    &MarmotApp::chat_list_mention_classifier(&account),
+                )
                 .unwrap()
                 .len(),
             1

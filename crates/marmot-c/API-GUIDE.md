@@ -631,7 +631,7 @@ Free the returned group IDs with `marmot_string_list_free`.
 
 ### `marmot_chat_notification_settings`
 
-The conversation's local mute state and notification mode. Free with `marmot_chat_notification_settings_free`.
+Read the conversation's mute state and notification mode. Mutes sync across linked devices. Each device resumes its own mode when the mute ends. After a ReInit, a lookup by an older group ID returns the current group's ID and settings. Free with `marmot_chat_notification_settings_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotchat_notification_settings)
 
@@ -2744,7 +2744,7 @@ A mute suppresses all notifications from the conversation, including direct ment
 
 ### `marmot_set_chat_notification_mode`
 
-Set which messages in a conversation should notify. `mode` is a `MarmotChatNotificationMode` discriminant; out-of-range values return `MARMOT_STATUS_INVALID_ARGUMENT`. MDK applies the mode when it builds notification updates, so an unmuted `DirectMentionsOnly` conversation yields only direct mentions. Free with `marmot_chat_notification_settings_free`.
+Set which messages in a conversation should notify on this device. `mode` is a `MarmotChatNotificationMode` discriminant. Out-of-range values return `MARMOT_STATUS_INVALID_ARGUMENT`. MDK applies the mode when it builds notification updates, so an unmuted `DirectMentionsOnly` conversation yields only direct mentions. Free with `marmot_chat_notification_settings_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotset_chat_notification_mode)
 

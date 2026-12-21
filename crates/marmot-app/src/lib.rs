@@ -5190,18 +5190,9 @@ impl MarmotApp {
         group_id_hex: &str,
         mode: ChatNotificationMode,
     ) -> Result<ChatNotificationSettings, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
-        let group = self
-            .group(&account.label, group_id_hex)?
-            .ok_or_else(|| AppError::UnknownGroup(group_id_hex.to_owned()))?;
-        let settings = self
-            .account_storage(&account.label)?
-            .app_storage()
-            .set_chat_notification_mode(
-                &group.group_id_hex,
-                chat_notification_mode_to_account(mode),
-            )?;
+        let (account, storage, group) = self.chat_notification_target(account_ref, group_id_hex)?;
+        let settings =
+            storage.set_chat_notification_mode(&group, chat_notification_mode_to_account(mode))?;
         Ok(chat_notification_settings_from_account(
             account.label,
             account.account_id_hex,

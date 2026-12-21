@@ -643,7 +643,8 @@ Atomically replace the order of the current pinned set. The input must contain e
 
 **Current.**
 
-Read the current MDK timed/indefinite mute state and notification mode for one chat.
+Read the current mute state and notification mode for one chat. Mutes sync across linked devices. Each device keeps its own notification mode and resumes it when the mute ends.
+After a ReInit, a lookup by an older group ID returns the current group's ID and settings.
 
 ### `Marmot::set_chat_muted`
 
@@ -662,7 +663,7 @@ Clear either a finite or indefinite MDK chat mute.
 
 **Current.**
 
-Set which messages in one chat should notify: `All` (the default) or `DirectMentionsOnly`. An explicit `All` is kept, so a later ReInit cannot bring back an earlier chat's mode. The mode is independent of the mute: muting, unmuting and mute expiry leave it unchanged, and changing it does not move `updated_at_ms`. It is kept on this device only and follows the chat across a ReInit.
+Choose `All` (the default) or `DirectMentionsOnly` for this chat on this device. Changing the mode preserves any active mute and its `updated_at_ms`. The mode follows the chat across a ReInit. Choosing `All` explicitly prevents a later ReInit from restoring an older preference.
 MDK applies the mode on the live stream and in background wake collection. In an unmuted `DirectMentionsOnly` chat, only messages that mention this account directly produce an update (`NotificationUpdateFfi.is_mention = true`). The mode applies to notifications only. Unread counts and pending invites follow their usual rules.
 
 </details>
