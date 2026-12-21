@@ -235,11 +235,13 @@ impl AppClient {
     }
 
     /// Clear `pending_confirmation` on the in-memory row so the enclosing
-    /// projection batch persists it settled.
+    /// projection batch persists it settled, and wake the worker for the push
+    /// share the invitation held.
     fn clear_pending_confirmation_in_batch(&mut self, group_id: &GroupId, chat: &str) {
         if let Some(group) = self.state.groups.get_hex_mut(chat) {
             group.pending_confirmation = false;
             self.mark_group_projection_dirty(group_id);
+            self.push_registration_share_queued = true;
         }
     }
 
@@ -788,6 +790,8 @@ impl AppClient {
         } else if work.apply_owed {
             if let Some(projection) = self.accepted_invitation_projection(&group_id)? {
                 self.set_group_invite_confirmation(&group_id, false, projection.archived)?;
+                // The share held for this invitation is owed now.
+                self.push_registration_share_queued = true;
                 self.invitations_settled.push(group_id.clone());
                 storage.mark_invitation_decision_applied(decision)?;
             } else if group.as_ref().is_none_or(|group| {

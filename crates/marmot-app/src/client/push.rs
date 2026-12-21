@@ -750,6 +750,16 @@ impl AppClient {
         )
     }
 
+    /// Whether the user has yet to answer the invitation to `group_id_hex`.
+    /// Until they accept, the group gets no push gossip from this device: a
+    /// token it shared could wake the device even after it leaves (mdk#4672).
+    fn invitation_unanswered(&self, group_id_hex: &str) -> bool {
+        self.state
+            .groups
+            .get_hex(group_id_hex)
+            .is_some_and(|group| group.pending_confirmation)
+    }
+
     pub(crate) async fn share_push_registration(
         &mut self,
     ) -> Result<notifications::PushRegistrationShareOutcome, AppError> {
@@ -813,6 +823,34 @@ impl AppClient {
                     })
             });
             let has_own_v2_token = own_v2_token_fingerprint.is_some();
+            let own_v1_token_fingerprint = if policy == PushGroupPolicy::Coexistence {
+                self.app
+                    .group_push_tokens(&account.label, &group_id_hex)
+                    .ok()
+                    .and_then(|tokens| {
+                        tokens.into_iter().find_map(|t| {
+                            (t.member_id_hex == account.account_id_hex
+                                && t.leaf_index == ctx.own_leaf_index
+                                && t.platform == retired_registration.platform
+                                && t.server_pubkey_hex == retired_registration.server_pubkey_hex)
+                                .then_some(t.token_fingerprint)
+                        })
+                    })
+            } else {
+                None
+            };
+            let has_own_v1_token = own_v1_token_fingerprint.is_some();
+            // This registration never went to a group whose invitation is
+            // unanswered, so its removal would be the first the group hears of
+            // it. A record an earlier version shared there is still withdrawn.
+            if !has_own_v2_token && !has_own_v1_token && self.invitation_unanswered(&group_id_hex) {
+                let _ = self.app.complete_push_registration_removal(
+                    &account.label,
+                    &group_id_hex,
+                    &retired_registration,
+                )?;
+                continue;
+            }
             let has_server_kem = self
                 .app
                 .push_server_kem_config(&account.label, &retired_registration.server_pubkey_hex)
@@ -946,23 +984,6 @@ impl AppClient {
                 }
             }
 
-            let own_v1_token_fingerprint = if policy == PushGroupPolicy::Coexistence {
-                self.app
-                    .group_push_tokens(&account.label, &group_id_hex)
-                    .ok()
-                    .and_then(|tokens| {
-                        tokens.into_iter().find_map(|t| {
-                            (t.member_id_hex == account.account_id_hex
-                                && t.leaf_index == ctx.own_leaf_index
-                                && t.platform == retired_registration.platform
-                                && t.server_pubkey_hex == retired_registration.server_pubkey_hex)
-                                .then_some(t.token_fingerprint)
-                        })
-                    })
-            } else {
-                None
-            };
-            let has_own_v1_token = own_v1_token_fingerprint.is_some();
             let need_v1_removal = policy == PushGroupPolicy::Coexistence
                 && (has_own_v1_token || (!has_own_v2_token && !has_server_kem));
             let mut v1_done = !need_v1_removal;
@@ -1019,6 +1040,10 @@ impl AppClient {
                 &registration.registration.server_pubkey_hex,
             )?;
             'groups: for group_id_hex in &pending_share_groups {
+                // The queue reads the saved row; a re-invite can be newer.
+                if self.invitation_unanswered(group_id_hex) {
+                    continue;
+                }
                 attempted_groups.insert(group_id_hex.clone());
                 self.app.mark_push_registration_share_attempted(
                     &account.label,
@@ -1642,10 +1667,12 @@ impl AppClient {
         {
             return PushGossipGate::Void;
         }
-        // A queued invite, or one convergence superseded that waits for fresh
-        // KeyPackages, has not added its members yet, and a disband or block
-        // can still be undone.
-        let waiting = self.runtime.leave_in_progress(&group_id).unwrap_or(true)
+        // The user has not answered this group's invitation. A queued invite,
+        // or one convergence superseded that waits for fresh KeyPackages, has
+        // not added its members yet, and a disband or block can still be
+        // undone.
+        let waiting = self.invitation_unanswered(group_id_hex)
+            || self.runtime.leave_in_progress(&group_id).unwrap_or(true)
             || self
                 .runtime
                 .disbanding_in_progress(&group_id)

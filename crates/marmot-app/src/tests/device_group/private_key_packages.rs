@@ -2847,6 +2847,43 @@ pub(in crate::tests) async fn a_shared_decline_keeps_native_leave_work_across_a_
     .await;
 }
 
+/// The phone holds its push registration back from a group whose invitation
+/// is unanswered. An accept made on the laptop releases it there too, and
+/// tells the phone's worker to send it (mdk#4672).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sibling_accept_releases_the_held_push_share() {
+    let (mut devices, _device_group) = tagging_devices().await;
+    let (_bob_dir, alice, _bob_app, mut bob) = prepare_bob(&mut devices).await;
+    devices
+        .phone_app
+        .set_native_push_enabled("alice", true)
+        .unwrap();
+    devices
+        .phone
+        .upsert_and_share_push_registration(
+            PushPlatform::Fcm,
+            "phone-token",
+            &"22".repeat(32),
+            Some("wss://relay.example".to_owned()),
+        )
+        .await
+        .unwrap();
+    let chat = create_chat(&mut bob, "accepted on the laptop", &[&alice]).await;
+    deliver_all(&mut devices.phone, &devices.relay).await;
+    deliver_all(&mut devices.laptop, &devices.relay).await;
+    assert!(pending_invite(&devices.phone, &chat));
+    assert!(!devices.phone.has_pending_push_registration_work());
+    let _ = devices.phone.take_queued_push_registration_share();
+
+    devices.laptop.accept_group_invite(&chat).unwrap();
+    devices.laptop.drive_small_state().await;
+    deliver_all(&mut devices.phone, &devices.relay).await;
+    devices.phone.drive_invitation_decisions().await;
+    assert!(!pending_invite(&devices.phone, &chat));
+    assert!(devices.phone.has_pending_push_registration_work());
+    assert!(devices.phone.take_queued_push_registration_share());
+}
+
 /// The phone deletes an unanswered invitation locally, the user answers it
 /// on the laptop, and the answer reaches the phone while it has no row, so it
 /// is set aside. A newer chat message then brings the chat back on the phone

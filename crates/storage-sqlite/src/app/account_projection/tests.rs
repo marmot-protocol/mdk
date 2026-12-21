@@ -2945,6 +2945,35 @@ fn push_registration_completion_is_version_guarded_and_membership_scoped() {
     assert_eq!(store.pending_push_registration_removals().unwrap().len(), 2);
 }
 
+/// An unanswered invitation's share and join window stay stored but are owed
+/// only once the user accepts (mdk#4672). Until then neither keeps the push
+/// worker running, nor the registration from counting as shared.
+#[test]
+fn an_unanswered_invitation_owes_no_push_gossip_until_accepted() {
+    let invitation = |pending_confirmation| StoredAccountGroup {
+        pending_confirmation,
+        via_welcome_message_id_hex: Some("cc".repeat(32)),
+        ..group("bb", "invited")
+    };
+    let (store, _) =
+        initial_push_registration(vec![group("aa", "accepted"), invitation(true)], "first");
+    assert_eq!(pending_shares(&store, "first", 10), vec!["aa".to_owned()]);
+    assert!(store.has_pending_push_registration_work().unwrap());
+    assert!(complete_share(&store, "aa", "first", 10));
+    assert!(
+        store
+            .mark_push_registration_shared("alice", "first", 10, 11)
+            .unwrap()
+    );
+    assert!(!store.has_pending_push_registration_work().unwrap());
+    assert!(!store.push_gossip_timing_pending(i64::MAX).unwrap());
+
+    save_groups(&store, 16, vec![group("aa", "accepted"), invitation(false)]);
+    assert_eq!(pending_shares(&store, "first", 10), vec!["bb".to_owned()]);
+    assert!(store.has_pending_push_registration_work().unwrap());
+    assert!(store.push_gossip_timing_pending(0).unwrap());
+}
+
 /// Re-queueing republishes a completed share of the label's current revision,
 /// only while native push is on and only for joined groups; another label's
 /// registration in the same database neither joins nor breaks the insert.
