@@ -3,7 +3,7 @@ use super::ContractError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-fn lower_hex(value: &str, lengths: &[usize]) -> bool {
+pub(super) fn lower_hex(value: &str, lengths: &[usize]) -> bool {
     lengths.contains(&value.len())
         && value
             .bytes()
