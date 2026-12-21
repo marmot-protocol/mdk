@@ -2356,31 +2356,30 @@ fn retention_prune_drops_empty_retired_units_and_stale_unreferenced_relays() {
         RecoveryUnitState::Retired
     );
 
-    // 2. A dismissed active retired unit currently waiting out a backoff.
+    // 2. A dismissed unit waiting out a backoff after its spans expire.
     widen(&app, &backoff_route, NOW - 1_000);
-    app.begin_recovery_unit_attempt(&backoff_route, backing_off_relay, None, NOW - 600)
-        .unwrap();
-    settle(
+    let broken = settle(
         &app,
         &backoff_route,
         backing_off_relay,
-        Outcome::NoProgress,
+        Outcome::Refused,
         NOW - 500,
     );
+    assert!(matches!(broken.state, RecoveryUnitState::Broken(_)));
     app.retire_route_park_as_converted(&backoff_route);
-    settle(
+    let waiting = settle(
         &app,
         &backoff_route,
         backing_off_relay,
         Outcome::Unreachable,
         NOW,
     );
+    assert_eq!(waiting.state, RecoveryUnitState::Retired);
+    assert!(waiting.next_attempt_at_seconds > NOW);
     assert!(
-        app.recovery_unit(&backoff_route, backing_off_relay)
+        !app.recovery_unit_spans(&backoff_route, backing_off_relay)
             .unwrap()
-            .unwrap()
-            .next_attempt_at_seconds
-            > 0
+            .is_empty()
     );
 
     // 3. A live active unit on RELAY with in-window coverage.
@@ -2439,10 +2438,15 @@ fn retention_prune_drops_empty_retired_units_and_stale_unreferenced_relays() {
         "unreferenced relay with aged caps must be deleted"
     );
     assert!(
-        app.recovery_unit(&backoff_route, backing_off_relay)
+        app.recovery_unit_spans(&backoff_route, backing_off_relay)
             .unwrap()
-            .is_some(),
-        "retired unit with active backoff wait must be preserved"
+            .is_empty()
+    );
+    let retained = unit(&app, &backoff_route, backing_off_relay);
+    assert_eq!(retained.state, RecoveryUnitState::Retired);
+    assert_eq!(
+        retained.next_attempt_at_seconds,
+        waiting.next_attempt_at_seconds
     );
     assert!(
         app.recovery_relay_health(backing_off_relay)
