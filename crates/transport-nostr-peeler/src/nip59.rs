@@ -1,5 +1,5 @@
 //! The one NIP-59 gift-wrap construction Marmot uses for every outbound wrap.
-use crate::event::{NostrTransportEvent, decode_hex_exact};
+use crate::event::{NostrTransportEvent, decode_hex_array};
 use crate::signer::{MarmotNostrSigner, SdkSigner};
 use cgka_traits::error::PeelerError;
 use nostr::nips::nip13::get_leading_zero_bits;
@@ -169,12 +169,8 @@ pub(crate) async fn extract_verified_rumor_async(
         .nip44_decrypt(&seal.pubkey, &seal.content)
         .await
         .map_err(|_| PeelerError::DecryptFailed)?;
-    let rumor_value: serde_json::Value =
-        serde_json::from_str(&rumor_json).map_err(|_| PeelerError::DecryptFailed)?;
-    if rumor_value
-        .as_object()
-        .is_some_and(|obj| obj.contains_key("sig"))
-    {
+    let has_sig = rumor_json_has_sig_field(&rumor_json).map_err(|_| PeelerError::DecryptFailed)?;
+    if has_sig {
         return Err(PeelerError::Malformed(
             "NIP-59 rumor must not contain a sig field".into(),
         ));
@@ -243,7 +239,7 @@ pub(crate) fn nip13_difficulty(event: &NostrTransportEvent) -> u8 {
     if committed == 0 {
         return 0;
     }
-    let Ok(id_bytes) = decode_hex_exact("event id", &event.id, 32) else {
+    let Ok(id_bytes) = decode_hex_array::<32>(&event.id) else {
         return 0;
     };
     get_leading_zero_bits(id_bytes).min(committed)
@@ -548,10 +544,83 @@ impl Drop for CancellablePowFuture {
     }
 }
 
+/// Check whether `rumor_json` is a valid JSON object containing a top-level
+/// `"sig"` key, without allocating a `serde_json::Value` tree. Non-object and
+/// malformed JSON return `Err`, which callers map to `DecryptFailed`.
+fn rumor_json_has_sig_field(rumor_json: &str) -> Result<bool, serde_json::Error> {
+    struct IsSigKey(bool);
+
+    impl<'de> serde::de::Deserialize<'de> for IsSigKey {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct KeyVisitor;
+
+            impl serde::de::Visitor<'_> for KeyVisitor {
+                type Value = IsSigKey;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object key")
+                }
+
+                fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                    Ok(IsSigKey(value == "sig"))
+                }
+            }
+
+            deserializer.deserialize_str(KeyVisitor)
+        }
+    }
+
+    struct TopLevelSigProbe(bool);
+
+    impl<'de> serde::de::Deserialize<'de> for TopLevelSigProbe {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct ProbeVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for ProbeVisitor {
+                type Value = TopLevelSigProbe;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut has_sig = false;
+                    while let Some(IsSigKey(is_sig)) = map.next_key::<IsSigKey>()? {
+                        has_sig |= is_sig;
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                    Ok(TopLevelSigProbe(has_sig))
+                }
+            }
+
+            deserializer.deserialize_map(ProbeVisitor)
+        }
+    }
+
+    serde_json::from_str::<TopLevelSigProbe>(rumor_json).map(|probe| probe.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn rumor_json_has_sig_field_matches_top_level_key_presence_semantics() {
+        assert!(
+            !rumor_json_has_sig_field(r#"{"kind":444,"content":"{\"sig\":\"nested\"}"}"#).unwrap()
+        );
+        assert!(!rumor_json_has_sig_field(r#"{"nested":{"sig":"nested"}}"#).unwrap());
+        assert!(rumor_json_has_sig_field(r#"{"kind":444,"sig":"abc"}"#).unwrap());
+        assert!(rumor_json_has_sig_field(r#"{"kind":444,"sig":null}"#).unwrap());
+        assert!(rumor_json_has_sig_field(r#"{"kind":444,"\u0073ig":"escaped"}"#).unwrap());
+        assert!(rumor_json_has_sig_field(r#"["sig"]"#).is_err());
+        assert!(rumor_json_has_sig_field(r#"{"sig":"abc", invalid"#).is_err());
+        assert!(rumor_json_has_sig_field(r#"{"kind":444} trailing"#).is_err());
+    }
 
     #[test]
     fn fuzzed_rumor_timestamp_stays_within_nip59_window_and_saturates_at_zero() {

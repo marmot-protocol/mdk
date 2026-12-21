@@ -1,5 +1,5 @@
 use crate::error::to_peeler_error;
-use crate::event::decode_hex_exact;
+use crate::event::decode_hex_array;
 use crate::{
     DEFAULT_EXPORTER_LABEL, EXPIRATION_TAG, GROUP_TAG, KIND_MARMOT_GROUP_MESSAGE,
     NOSTR_GROUP_CONTENT_MIN_LEN, NOSTR_GROUP_KEY_LEN, NostrTransportEvent,
@@ -13,11 +13,10 @@ use cgka_traits::peeler::{GroupMessageMetadata, PreparedGroupMessage, TransportP
 use cgka_traits::transport::{EncryptedPayload, TransportEnvelope, TransportMessage};
 use cgka_traits::types::GroupId;
 use cgka_traits::{EntropySource, OsEntropy, SystemWallClock, WallClock};
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use nostr::prelude::{
-    Event, EventBuilder, FinalizeUnsignedEvent, Keys, Kind, SecretKey, Tag,
-    Timestamp as NostrTimestamp,
+    EventBuilder, FinalizeUnsignedEvent, Keys, Kind, SecretKey, Tag, Timestamp as NostrTimestamp,
 };
 use secp256k1::{All, Secp256k1};
 use std::fmt;
@@ -25,6 +24,7 @@ use std::sync::{Arc, OnceLock};
 use zeroize::Zeroizing;
 
 const NONCE_LEN: usize = 12;
+const AEAD_TAG_LEN: usize = 16;
 const MAX_EPHEMERAL_KEY_DRAWS: usize = 16;
 
 /// Empty AAD for the outer kind-445 ChaCha20-Poly1305 sealing
@@ -122,19 +122,23 @@ impl NostrMlsPeeler {
         self.entropy.fill_bytes(&mut nonce);
         let cipher = ChaCha20Poly1305::new_from_slice(key)
             .map_err(|e| PeelerError::WrapFailed(e.to_string()))?;
-        let ciphertext = cipher
-            .encrypt(
+        // content = base64(nonce || ciphertext || tag), encrypted in place so
+        // the payload is copied once into the framing buffer.
+        let framed_len = NONCE_LEN
+            .checked_add(payload.ciphertext.len())
+            .and_then(|n| n.checked_add(AEAD_TAG_LEN))
+            .ok_or_else(|| PeelerError::WrapFailed("group payload length overflow".into()))?;
+        let mut framed = Vec::with_capacity(framed_len);
+        framed.extend_from_slice(&nonce);
+        framed.extend_from_slice(&payload.ciphertext);
+        let tag = cipher
+            .encrypt_in_place_detached(
                 Nonce::from_slice(&nonce),
-                Payload {
-                    msg: &payload.ciphertext,
-                    aad: GROUP_AAD,
-                },
+                GROUP_AAD,
+                &mut framed[NONCE_LEN..],
             )
             .map_err(|_| PeelerError::WrapFailed("group encryption failed".into()))?;
-        // content = base64(nonce || ciphertext).
-        let mut framed = Vec::with_capacity(NONCE_LEN + ciphertext.len());
-        framed.extend_from_slice(&nonce);
-        framed.extend_from_slice(&ciphertext);
+        framed.extend_from_slice(&tag);
         let content = BASE64_STANDARD.encode(&framed);
 
         // spec/transports/nostr.md:32-34 — the outer kind-445 event MUST be
@@ -169,16 +173,15 @@ impl NostrMlsPeeler {
         let mut aux = Zeroizing::new([0_u8; 32]);
         self.entropy.fill_bytes(&mut aux[..]);
         let sig = ephemeral.sign_schnorr_with_aux_rand(context, id.as_bytes(), &aux);
-        let signed = Event::new(
-            id,
-            unsigned.pubkey,
-            unsigned.created_at,
-            unsigned.kind,
-            unsigned.tags,
-            unsigned.content,
-            sig,
-        );
-        let event = NostrTransportEvent::from_nostr_event(&signed).map_err(to_peeler_error)?;
+        let event = NostrTransportEvent {
+            id: id.to_hex(),
+            pubkey: unsigned.pubkey.to_hex(),
+            created_at: unsigned.created_at.as_secs(),
+            kind: u64::from(unsigned.kind.as_u16()),
+            tags: unsigned.tags.into_iter().map(|tag| tag.to_vec()).collect(),
+            content: unsigned.content,
+            sig: Some(sig.to_string()),
+        };
         event.to_transport_message().map_err(to_peeler_error)
     }
 }
@@ -289,11 +292,10 @@ pub(crate) fn ensure_event_identity_matches(
     event: &NostrTransportEvent,
     msg: &TransportMessage,
 ) -> Result<(), PeelerError> {
-    let event_id = event.computed_id();
-    if !event.id.eq_ignore_ascii_case(&event_id)
-        || decode_hex_exact("event id", &event_id, 32).map_err(to_peeler_error)?
-            != msg.id.as_slice()
-    {
+    let Ok(declared_id) = decode_hex_array::<32>(&event.id) else {
+        return Err(PeelerError::InvalidSignature);
+    };
+    if declared_id.as_slice() != msg.id.as_slice() || declared_id != event.computed_id_bytes() {
         return Err(PeelerError::InvalidSignature);
     }
     Ok(())
