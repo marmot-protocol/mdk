@@ -182,6 +182,12 @@ fn finish_call<T, E>(call: Option<Observation>, result: &Result<T, E>) {
     }
 }
 
+type CipherOp = for<'s> fn(
+    &'s dyn ExternalAccountSigner,
+    &'s PublicKey,
+    &'s str,
+) -> SignerFuture<'s, Result<String, MarmotSignerError>>;
+
 #[derive(Clone)]
 pub(crate) struct RegisteredExternalSigner {
     public_key: PublicKey,
@@ -243,6 +249,46 @@ impl RegisteredExternalSigner {
     pub(crate) fn account_signer(&self) -> AccountSigner {
         AccountSigner::External(self.clone())
     }
+
+    fn call_cipher<'a>(
+        &'a self,
+        public_key: &'a PublicKey,
+        input: &'a str,
+        op: CipherOp,
+    ) -> SignerFuture<'a, Result<String, MarmotSignerError>> {
+        let signer = self.signer();
+        let call = worker_call();
+        Box::pin(async move {
+            let signer = signer?;
+            let result = op(signer.as_ref(), public_key, input).await;
+            finish_call(call, &result);
+            result
+        })
+    }
+
+    fn sign_proof(
+        &self,
+        account_identity: &[u8],
+        proof_event: impl FnOnce() -> Result<UnsignedEvent, String>,
+        sign: impl FnOnce(&dyn ExternalAccountSigner) -> Result<[u8; 64], String>,
+    ) -> Result<[u8; 64], String> {
+        if self.public_key.to_bytes().as_slice() != account_identity {
+            return Err(
+                "request account identity does not match registered external signer".into(),
+            );
+        }
+        let signer = self.signer()?;
+        let call = worker_call();
+        let signature = sign(signer.as_ref());
+        finish_call(call, &signature);
+        let signature = signature?;
+        let proof_event = proof_event()?;
+        let signature_value = Signature::from_slice(&signature).map_err(|err| err.to_string())?;
+        proof_event
+            .add_signature(signature_value)
+            .map_err(|err| err.to_string())?;
+        Ok(signature)
+    }
 }
 
 impl fmt::Debug for RegisteredExternalSigner {
@@ -290,13 +336,7 @@ impl MarmotNostrSigner for RegisteredExternalSigner {
         public_key: &'a PublicKey,
         content: &'a str,
     ) -> SignerFuture<'a, Result<String, MarmotSignerError>> {
-        let signer = self.signer();
-        let call = worker_call();
-        Box::pin(async move {
-            let result = signer?.nip04_encrypt(public_key, content).await;
-            finish_call(call, &result);
-            result
-        })
+        self.call_cipher(public_key, content, |s, k, c| s.nip04_encrypt(k, c))
     }
 
     fn nip04_decrypt<'a>(
@@ -304,12 +344,8 @@ impl MarmotNostrSigner for RegisteredExternalSigner {
         public_key: &'a PublicKey,
         encrypted_content: &'a str,
     ) -> SignerFuture<'a, Result<String, MarmotSignerError>> {
-        let signer = self.signer();
-        let call = worker_call();
-        Box::pin(async move {
-            let result = signer?.nip04_decrypt(public_key, encrypted_content).await;
-            finish_call(call, &result);
-            result
+        self.call_cipher(public_key, encrypted_content, |s, k, c| {
+            s.nip04_decrypt(k, c)
         })
     }
 
@@ -318,13 +354,7 @@ impl MarmotNostrSigner for RegisteredExternalSigner {
         public_key: &'a PublicKey,
         content: &'a str,
     ) -> SignerFuture<'a, Result<String, MarmotSignerError>> {
-        let signer = self.signer();
-        let call = worker_call();
-        Box::pin(async move {
-            let result = signer?.nip44_encrypt(public_key, content).await;
-            finish_call(call, &result);
-            result
-        })
+        self.call_cipher(public_key, content, |s, k, c| s.nip44_encrypt(k, c))
     }
 
     fn nip44_decrypt<'a>(
@@ -332,30 +362,8 @@ impl MarmotNostrSigner for RegisteredExternalSigner {
         public_key: &'a PublicKey,
         payload: &'a str,
     ) -> SignerFuture<'a, Result<String, MarmotSignerError>> {
-        let signer = self.signer();
-        let call = worker_call();
-        Box::pin(async move {
-            let result = signer?.nip44_decrypt(public_key, payload).await;
-            finish_call(call, &result);
-            result
-        })
+        self.call_cipher(public_key, payload, |s, k, c| s.nip44_decrypt(k, c))
     }
-}
-
-fn verify_registered_proof_signature(
-    public_key: &PublicKey,
-    account_identity: &[u8],
-    proof_event: UnsignedEvent,
-    signature: [u8; 64],
-) -> Result<[u8; 64], String> {
-    if public_key.to_bytes().as_slice() != account_identity {
-        return Err("request account identity does not match registered external signer".into());
-    }
-    let signature_value = Signature::from_slice(&signature).map_err(|err| err.to_string())?;
-    proof_event
-        .add_signature(signature_value)
-        .map_err(|err| err.to_string())?;
-    Ok(signature)
 }
 
 impl AccountIdentityProofSigner for RegisteredExternalSigner {
@@ -363,21 +371,10 @@ impl AccountIdentityProofSigner for RegisteredExternalSigner {
         &self,
         request: &AccountIdentityProofRequest,
     ) -> Result<[u8; 64], String> {
-        if self.public_key.to_bytes().as_slice() != request.account_identity.as_slice() {
-            return Err(
-                "request account identity does not match registered external signer".into(),
-            );
-        }
-        let signer = self.signer()?;
-        let call = worker_call();
-        let signature = signer.sign_account_identity_proof(request);
-        finish_call(call, &signature);
-        let signature = signature?;
-        verify_registered_proof_signature(
-            &self.public_key,
+        self.sign_proof(
             &request.account_identity,
-            request.proof_event()?,
-            signature,
+            || request.proof_event(),
+            |signer| signer.sign_account_identity_proof(request),
         )
     }
 }
@@ -387,21 +384,10 @@ impl AccountIdentityProofV3ClassicalSigner for RegisteredExternalSigner {
         &self,
         request: &AccountIdentityProofV3Request,
     ) -> Result<[u8; 64], String> {
-        if self.public_key.to_bytes().as_slice() != request.account_identity.as_slice() {
-            return Err(
-                "request account identity does not match registered external signer".into(),
-            );
-        }
-        let signer = self.signer()?;
-        let call = worker_call();
-        let signature = signer.sign_account_identity_proof_v3(request);
-        finish_call(call, &signature);
-        let signature = signature?;
-        verify_registered_proof_signature(
-            &self.public_key,
+        self.sign_proof(
             &request.account_identity,
-            request.proof_event()?,
-            signature,
+            || request.proof_event(),
+            |signer| signer.sign_account_identity_proof_v3(request),
         )
     }
 }
