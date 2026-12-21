@@ -338,8 +338,13 @@ mod tests {
         s_old.message_id_hex = "msg-old".to_owned();
         app.insert_local_submission(&s_old).unwrap();
 
+        let mut head = submission("shared-tok", 2);
+        head.group_id_hex = g3.clone();
+        head.message_id_hex = "msg-head".to_owned();
+        app.insert_local_submission(&head).unwrap();
+
         let mut s_new = submission("shared-tok", 2);
-        s_new.group_id_hex = g3.clone();
+        s_new.group_id_hex = g2.clone();
         s_new.message_id_hex = "msg-new".to_owned();
         app.insert_local_submission(&s_new).unwrap();
 

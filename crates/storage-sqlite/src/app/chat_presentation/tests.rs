@@ -508,6 +508,10 @@ fn bookkeeping_only_profile_progress_does_not_notify_or_allow_unversioned_rollba
     app.store_chat_presentation(&input, &value("bb", "Same name", 2))
         .unwrap();
     assert_eq!(app.chat_presentation_version().unwrap(), version);
+    assert_eq!(
+        selected_chat(&app),
+        ChatPresentationRead::Ready(Box::new(value("bb", "Same name", 2)))
+    );
     let mut unversioned = value("bb", "Old name", 0);
     unversioned.profile_version = None;
     assert_eq!(
@@ -768,10 +772,22 @@ fn catchup_checkpoint_and_batch_roll_back_together_and_fence_old_workers() {
         )
         .unwrap()
     );
+    let committed = app.chat_presentation_checkpoint().unwrap();
+    assert_eq!(committed.generation, initial.generation + 1);
+    assert!(committed.state == next);
+    let mut advanced = next.clone();
+    advanced.revision = 3;
     assert!(
-        !app.commit_chat_presentation_batch(&initial, &next, &[(first, value("bb", "Old", 1))])
-            .unwrap()
+        !app.commit_chat_presentation_batch(
+            &initial,
+            &advanced,
+            &[(first, value("bb", "Late worker", 3))]
+        )
+        .unwrap()
     );
+    let retained = app.chat_presentation_checkpoint().unwrap();
+    assert_eq!(retained.generation, committed.generation);
+    assert!(retained.state == next);
     assert_eq!(
         selected_chat(&app),
         ChatPresentationRead::Ready(Box::new(value("bb", "Current", 2)))
@@ -1010,20 +1026,22 @@ fn avatar_ownership_does_not_limit_opaque_group_id_length() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let group = "ab".repeat(300);
     seed(&store, &group);
-    let input = store
-        .app_storage()
-        .chat_presentation_input(&group)
-        .unwrap()
-        .unwrap();
+    let app = store.app_storage();
+    let input = app.chat_presentation_input(&group).unwrap().unwrap();
     let mut selected = value("bb", "Group", 1);
     selected.presentation.avatar = SelectedAvatar::RemoteImage {
         url: "https://example.com/avatar.png".into(),
         cache_key: "source".into(),
     };
-    store
-        .app_storage()
-        .store_chat_presentation(&input, &selected)
-        .expect("avatar ownership must not impose a new MLS group ID bound");
+    assert_eq!(
+        app.store_chat_presentation(&input, &selected).unwrap(),
+        ChatPresentationWrite::Applied
+    );
+    let reference = app.chat_avatar_reference(&group).unwrap().unwrap();
+    assert_eq!(
+        app.claim_avatar_acquisition(0).unwrap().unwrap().reference,
+        reference
+    );
 }
 
 #[test]

@@ -797,6 +797,14 @@ mod tests {
         );
 
         let initial_attachment_rowid = attachment_rowid(&storage, &group_id_hex, &attachment.id);
+        storage.lock().unwrap().execute_batch(
+            "CREATE TEMP TRIGGER reject_blob_rewrite BEFORE UPDATE OF plaintext ON message_draft_attachments
+             BEGIN SELECT RAISE(ABORT, 'text edit rewrote attachment bytes'); END;
+             CREATE TEMP TRIGGER reject_blob_delete BEFORE DELETE ON message_draft_attachments
+             BEGIN SELECT RAISE(ABORT, 'text edit deleted attachment row'); END;
+             CREATE TEMP TRIGGER reject_blob_reinsert AFTER INSERT ON message_draft_attachments
+             BEGIN SELECT RAISE(ABORT, 'text edit reinserted attachment bytes'); END;"
+        ).unwrap();
         let text_only_update = app
             .save_message_draft(
                 &group_id_hex,
@@ -805,6 +813,16 @@ mod tests {
                 std::slice::from_ref(&attachment),
             )
             .unwrap();
+        storage
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "DROP TRIGGER reject_blob_rewrite;
+                 DROP TRIGGER reject_blob_delete;
+                 DROP TRIGGER reject_blob_reinsert;",
+            )
+            .unwrap();
+        assert_eq!(text_only_update.content, "updated text");
         assert_eq!(text_only_update.created_at_ms, saved.created_at_ms);
         assert_eq!(text_only_update.media_attachments, vec![attachment.clone()]);
         assert_eq!(

@@ -283,11 +283,36 @@ mod tests {
             .record_invitation_decision("0102", [1; 32], true)
             .unwrap();
         assert_eq!(decline.version, 2);
-        storage.mark_invitation_decisions_sent(&[first]).unwrap();
+        storage
+            .mark_invitation_decisions_sent(&[
+                InvitationDecision {
+                    declined: true,
+                    ..first.clone()
+                },
+                InvitationDecision {
+                    declined: false,
+                    ..decline.clone()
+                },
+                InvitationDecision {
+                    generation: [2; 32],
+                    ..decline.clone()
+                },
+                InvitationDecision {
+                    group_id_hex: "0304".into(),
+                    ..decline.clone()
+                },
+                first,
+            ])
+            .unwrap();
         assert_eq!(
             storage.unsent_invitation_decisions().unwrap().as_slice(),
             std::slice::from_ref(&decline)
         );
+        storage
+            .mark_invitation_decisions_sent(std::slice::from_ref(&decline))
+            .unwrap();
+        assert!(storage.unsent_invitation_decisions().unwrap().is_empty());
+        assert!(storage.invitation_decision_work().unwrap()[0].decline_owed);
         let accepted = InvitationDecision {
             version: 3,
             declined: false,
@@ -349,9 +374,8 @@ mod tests {
             maximum
         );
         assert!(
-            storage
-                .record_invitation_decision("0102", [1; 32], true)
-                .is_err()
+            matches!(storage.record_invitation_decision("0102", [1; 32], true),
+            Err(StorageError::Backend(message)) if message == "invalid or exhausted invitation decision")
         );
         assert_eq!(
             storage.invitation_decision("0102", &[1; 32]).unwrap(),
@@ -378,9 +402,8 @@ mod tests {
             .mark_invitation_decision_applied(&maximum_decline)
             .unwrap();
         assert!(
-            storage
-                .record_invitation_decision("0102", [1; 32], false)
-                .is_err()
+            matches!(storage.record_invitation_decision("0102", [1; 32], false),
+            Err(StorageError::Backend(message)) if message == "invalid or exhausted invitation decision")
         );
         assert_eq!(
             storage

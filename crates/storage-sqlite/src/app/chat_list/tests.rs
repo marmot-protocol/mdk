@@ -3697,8 +3697,8 @@ fn set_group_self_membership_propagates_backend_errors() {
         .app_storage()
         .set_group_self_membership(GROUP, SelfMembership::Removed);
     assert!(
-        result.is_err(),
-        "a failed self_membership projection write must return an error, not silently succeed"
+        matches!(result, Err(StorageError::Backend(ref message)) if message.contains("no such table: account_groups")),
+        "unexpected membership write result: {result:?}"
     );
 }
 
@@ -3888,9 +3888,13 @@ fn pin_validation_and_unarchived_eligibility_are_explicit() {
         Err(ChatPinError::UnknownGroup(_))
     ));
     assert!(matches!(
-        store.set_pinned_chat_order(&["33".to_owned(), "33".to_owned()]),
-        Err(ChatPinError::InvalidOrder(_))
+        store.set_pinned_chat_order(&["11", "22", "33", "33"].map(str::to_owned)),
+        Err(ChatPinError::InvalidOrder(message)) if message.contains("duplicates")
     ));
+    assert_eq!(
+        store.set_chat_pinned("33", true).unwrap().ordered_group_ids,
+        ["33", "22", "11"]
+    );
     assert!(matches!(
         store.set_pinned_chat_order(&["33".to_owned()]),
         Err(ChatPinError::InvalidOrder(_))
@@ -4088,19 +4092,28 @@ fn system_preview_provenance_does_not_trust_member_claims_or_stale_payloads() {
     // must carry the same explicit untrusted verdict as the timeline.
     let preview = refresh_chat(&app).unwrap().last_message.unwrap();
     assert_eq!(preview.group_system.as_ref(), Some(&system));
-    event.message_id_hex = "real".into();
-    event.direction = "system".into();
-    event.source_message_id_hex = None;
-    event.origin_commit_id = Some("commit".into());
-    app.record_app_event(&event).unwrap();
-    refresh_chat(&app);
+    app.record_app_event(&group_system(
+        "real",
+        REMOTE,
+        51,
+        GROUP_SYSTEM_TYPE_MEMBER_ADDED,
+        payload,
+    ))
+    .unwrap();
+    let preview = refresh_chat(&app).unwrap().last_message.unwrap();
+    assert_eq!(preview.message_id_hex, "real");
+    let system = preview.group_system.unwrap();
+    assert_eq!(
+        system.provenance,
+        crate::GroupSystemEventProvenance::AuthenticatedGroupState
+    );
+    assert_eq!(system.subject_account_id_hex.as_deref(), Some("victim"));
     store.lock().unwrap().execute("UPDATE chat_list_rows SET last_message_preview = replace(last_message_preview, 'victim', 'tampered') WHERE group_id_hex = ?1", [GROUP]).unwrap();
-    let system = current_chat(&app)
-        .unwrap()
-        .last_message
-        .unwrap()
-        .group_system
-        .unwrap();
+    let preview = current_chat(&app).unwrap().last_message.unwrap();
+    assert_eq!(preview.message_id_hex, "real");
+    assert_eq!(preview.plaintext, payload.replace("victim", "tampered"));
+    let system = preview.group_system.unwrap();
+    assert!(system.actor_account_id_hex.is_none());
     assert_eq!(
         system.provenance,
         crate::GroupSystemEventProvenance::MemberAuthored
@@ -4657,29 +4670,47 @@ fn imported(
     }
 }
 
+#[track_caller]
+fn import_history(app: &SqliteAppStorage, events: &[crate::ImportedAppEvent]) -> Vec<String> {
+    let outcome = app
+        .import_app_events(GROUP, &SOURCE_SLOT, events, 100)
+        .unwrap();
+    assert_eq!(outcome.imported, events.len());
+    let ids: Vec<_> = outcome
+        .update
+        .messages
+        .into_iter()
+        .map(|message| message.message_id_hex)
+        .collect();
+    assert_eq!(ids.len(), events.len());
+    for event in events {
+        assert!(ids.contains(&event.message_id_hex));
+        let stored = app
+            .timeline_message(GROUP, &event.message_id_hex)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.message_id_hex, event.message_id_hex);
+        assert_eq!(
+            stored.history_import_provenance,
+            Some(crate::HistoryImportProvenance::Device(SOURCE_SLOT))
+        );
+    }
+    ids
+}
+
 #[test]
 fn imported_rows_never_count_as_unread() {
     let app = setup_store().app_storage();
     app.record_app_event(&live("seen", 2, 20)).unwrap();
     read_through(&app, "seen");
 
-    let outcome = app
-        .import_app_events(
-            GROUP,
-            &SOURCE_SLOT,
-            &[
-                imported("before", 1, 10, None),
-                imported("after", 3, 30, None),
-            ],
-            100,
-        )
-        .unwrap();
-    let ids = outcome
-        .update
-        .messages
-        .iter()
-        .map(|message| message.message_id_hex.clone())
-        .collect::<Vec<_>>();
+    let ids = import_history(
+        &app,
+        &[
+            imported("before", 1, 10, None),
+            imported("after", 3, 30, None),
+        ],
+    );
     let row = app
         .refresh_chat_list_row_for_messages(LOCAL, GROUP, &ids, &no_mentions)
         .unwrap()
@@ -4708,10 +4739,9 @@ fn an_import_never_displaces_a_pending_preview() {
     let before = refresh_chat(&app).unwrap();
     assert_eq!(before.last_message.unwrap().message_id_hex, "pending");
 
-    app.import_app_events(GROUP, &SOURCE_SLOT, &[imported("old", 1, 10, None)], 100)
-        .unwrap();
+    let ids = import_history(&app, &[imported("old", 1, 10, None)]);
     for row in [
-        app.refresh_chat_list_row_for_messages(LOCAL, GROUP, &["old".to_owned()], &no_mentions),
+        app.refresh_chat_list_row_for_messages(LOCAL, GROUP, &ids, &no_mentions),
         app.refresh_chat_list_row(LOCAL, GROUP, &no_mentions),
     ] {
         let row = row.unwrap().unwrap();
@@ -4725,8 +4755,7 @@ fn an_import_with_no_read_position_stays_read() {
     let app = setup_store().app_storage();
     initialize_read(&app);
 
-    app.import_app_events(GROUP, &SOURCE_SLOT, &[imported("old", 1, 10, None)], 100)
-        .unwrap();
+    import_history(&app, &[imported("old", 1, 10, None)]);
     let row = refresh_chat(&app).unwrap();
     assert_eq!(row.unread_count, 0);
     assert_eq!(row.last_read_message_id_hex, None);
@@ -5159,7 +5188,7 @@ fn reinit_stitched_chat_list_aggregates_unread_mentions_projection_completeness_
         row.first_unread_message_id_hex.as_deref(),
         Some("g1-mention")
     );
-    assert!(listed_chats(&app).iter().all(|r| r.group_id_hex != g1));
+    assert!(matches!(listed_chats(&app).as_slice(), [successor] if successor.group_id_hex == g2));
 
     app.mark_timeline_message_read(LOCAL, &g2, "g1-mention", &mentions_local)
         .unwrap();
@@ -5275,13 +5304,12 @@ fn reinit_chat_list_ignores_stale_pending_send_and_hydrates_group_system_preview
         row.last_message.as_ref().map(|p| p.message_id_hex.as_str()),
         Some("g1-sys")
     );
-    assert!(
-        row.last_message
-            .as_ref()
-            .and_then(|p| p.group_system.as_ref())
-            .is_some(),
-        "stitched group-system preview from G1 must preserve provenance when hydrated on G2"
+    let system = row.last_message.unwrap().group_system.unwrap();
+    assert_eq!(
+        system.provenance,
+        crate::GroupSystemEventProvenance::AuthenticatedGroupState
     );
+    assert_eq!(system.subject_account_id_hex.as_deref(), Some(REMOTE));
 }
 
 #[test]
