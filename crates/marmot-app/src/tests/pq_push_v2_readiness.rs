@@ -69,9 +69,14 @@ async fn a_push_v2_only_host_creates_0x8011_groups() {
     let (alice, group) = create_dual_proof_group(&alice_dir, &bob_dir, || {
         MarmotAppConfig::white_noise()
             .with_dev_settlement_quiescence_ms(0)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID])
             .with_require_push_v2_only(true)
     })
     .await;
+    assert_eq!(
+        alice.runtime.group_ciphersuite_id(&group).unwrap(),
+        cgka_traits::DEFAULT_CIPHERSUITE_ID
+    );
     let required = required_components(&alice, &group);
     assert!(required.contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID));
     assert!(!required.contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID));

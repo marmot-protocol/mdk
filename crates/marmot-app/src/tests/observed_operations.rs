@@ -77,6 +77,14 @@ async fn an_operation_records_success_or_failure() {
         .update_group_profile(&group, Some("renamed"), None)
         .await
         .unwrap();
+    assert_eq!(
+        recorded(&app, "mdk_group_summary"),
+        rows(&[
+            ("archive", "action", "success"),
+            ("unarchive", "action", "failure"),
+            ("profile_update", "action", "success"),
+        ])
+    );
     client
         .update_group_profile(&unknown, Some("renamed"), None)
         .await
@@ -143,9 +151,22 @@ async fn a_send_records_its_delivery_outcome() {
         .operation
         .expect("eligible fixture members");
 
+    let mut expected = Vec::new();
+    let mut check_send = |outcome| {
+        expected.push(("text", "action", outcome));
+        let sends: Vec<_> = recorded(&app, "mdk_message_action_summary")
+            .into_iter()
+            .filter(|(operation, ..)| operation == "text")
+            .collect();
+        assert_eq!(sends, rows(&expected));
+    };
     let published = client.send(&group, b"published").await.unwrap();
+    assert_eq!(published.accept_disposition, Published);
+    check_send("confirmed");
     relay.fail_publishes_as_unavailable();
     let unknown = client.send(&group, b"no relay took it").await.unwrap();
+    assert_eq!(unknown.accept_disposition, CompletionUnknown);
+    check_send("unknown");
     // A commit no relay took leaves its group resolving that publication, so the engine
     // queues a message sent to the group behind it.
     client
@@ -156,28 +177,13 @@ async fn a_send_records_its_delivery_outcome() {
         .send(&held, b"queued behind the commit")
         .await
         .unwrap();
+    assert_eq!(pending.accept_disposition, AcceptedPending);
+    check_send("pending");
     client
         .send(&GroupId::new(vec![0x5a; 16]), b"no such group")
         .await
         .unwrap_err();
-
-    assert_eq!(
-        [published, unknown, pending].map(|summary| summary.accept_disposition),
-        [Published, CompletionUnknown, AcceptedPending]
-    );
-    let sends: Vec<_> = recorded(&app, "mdk_message_action_summary")
-        .into_iter()
-        .filter(|(operation, ..)| operation == "text")
-        .collect();
-    assert_eq!(
-        sends,
-        rows(&[
-            ("text", "action", "confirmed"),
-            ("text", "action", "unknown"),
-            ("text", "action", "pending"),
-            ("text", "action", "rejected"),
-        ])
-    );
+    check_send("rejected");
 }
 
 /// Welcome redelivery records `confirmed` once the Welcome lands, and `failure` otherwise.
@@ -317,6 +323,13 @@ async fn wake_collection_records_whether_it_reported_an_error() {
         .collect_notifications_after_wake(3_000, NotificationWakeSource::ManualCatchUp)
         .await;
     assert_eq!(quiet.error, None);
+    let schedules = || {
+        recorded(&app, "mdk_notification_summary")
+            .into_iter()
+            .filter(|(operation, ..)| operation == "schedule")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(schedules(), rows(&[("schedule", "attempt", "success")]));
     // A send held in its publish keeps the account's worker busy, so catch-up cannot finish
     // within the wake's budget.
     relay.block_next_publish();
@@ -337,12 +350,8 @@ async fn wake_collection_records_whether_it_reported_an_error() {
     relay.release_publish();
     held.await.unwrap().unwrap();
 
-    let wakes: Vec<_> = recorded(&app, "mdk_notification_summary")
-        .into_iter()
-        .filter(|(operation, ..)| operation == "schedule")
-        .collect();
     assert_eq!(
-        wakes,
+        schedules(),
         rows(&[
             ("schedule", "attempt", "success"),
             ("schedule", "attempt", "failure"),
