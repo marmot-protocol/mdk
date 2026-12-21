@@ -286,6 +286,12 @@ impl OfflineQueue {
         );
     }
 
+    async fn assert_batch_and_shutdown(&self, context: &str) {
+        self.assert_all_published_once_in_order(Duration::from_secs(8), context)
+            .await;
+        self.runtime.shutdown().await;
+    }
+
     /// The number of sends still waiting for a published id.
     fn unpublished(&self) -> usize {
         timeline_rows(&self.app, &self.group_id)
@@ -304,9 +310,8 @@ async fn offline_batch_publishes_after_reconnect(failure: OfflineFailure) {
     queue.relay.allow_publishes();
     queue.reconnect().await;
     queue
-        .assert_all_published_once_in_order(Duration::from_secs(8), &format!("{failure:?}"))
+        .assert_batch_and_shutdown(&format!("{failure:?}"))
         .await;
-    queue.runtime.shutdown().await;
 }
 
 /// Offline dials that never reached a relay all publish on the reconnect wake.
@@ -333,10 +338,7 @@ async fn mixed_offline_failures_all_publish_after_reconnect() {
     queue.send_offline(OfflineFailure::Unavailable).await;
     queue.relay.allow_publishes();
     queue.reconnect().await;
-    queue
-        .assert_all_published_once_in_order(Duration::from_secs(8), "mixed")
-        .await;
-    queue.runtime.shutdown().await;
+    queue.assert_batch_and_shutdown("mixed").await;
 }
 
 /// A long offline period backs the retry clocks off towards an hour, and a cold restart
@@ -349,10 +351,7 @@ async fn long_offline_batch_publishes_after_a_restart_that_reaches_the_relays() 
     queue.send_offline(OfflineFailure::PossiblyExposed).await;
     queue.send_offline(OfflineFailure::PossiblyExposed).await;
     queue.restart_after_long_offline(7, true).await;
-    queue
-        .assert_all_published_once_in_order(Duration::from_secs(8), "online restart")
-        .await;
-    queue.runtime.shutdown().await;
+    queue.assert_batch_and_shutdown("online restart").await;
 }
 
 /// A restart that is still offline spends its startup wake on one failed retry. The
@@ -392,10 +391,7 @@ async fn long_offline_batch_survives_restart_and_publishes_on_reconnect() {
         "without a connectivity edge the batch keeps its backed-off clocks"
     );
     queue.reconnect().await;
-    queue
-        .assert_all_published_once_in_order(Duration::from_secs(8), "after restart")
-        .await;
-    queue.runtime.shutdown().await;
+    queue.assert_batch_and_shutdown("after restart").await;
 }
 
 /// A transport that dies and reopens while the host's network stays up gets no
@@ -412,10 +408,7 @@ async fn offline_batch_publishes_after_a_transport_reopen() {
         .inner
         .relay_plane
         .simulate_notification_consumer_exit_for_test();
-    queue
-        .assert_all_published_once_in_order(Duration::from_secs(8), "transport reopen")
-        .await;
-    queue.runtime.shutdown().await;
+    queue.assert_batch_and_shutdown("transport reopen").await;
 }
 
 /// A connectivity edge that arrives while the relay still fails spends one retry and keeps
@@ -462,10 +455,7 @@ async fn sends_behind_a_quorum_met_send_publish_while_another_relay_stays_down()
         .relay
         .make_endpoints_unavailable(&["wss://relay-b.example"]);
     queue.reconnect().await;
-    queue
-        .assert_all_published_once_in_order(Duration::from_secs(8), "relay b down")
-        .await;
-    queue.runtime.shutdown().await;
+    queue.assert_batch_and_shutdown("relay b down").await;
 }
 
 /// A cold start opens groups only seeded. An edge that lands before a group with retained
