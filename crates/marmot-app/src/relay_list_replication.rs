@@ -183,16 +183,19 @@ impl Replication {
         }
     }
 
-    fn owing(&self) -> Vec<TransportEndpoint> {
+    fn owing(&self) -> impl Iterator<Item = &TransportEndpoint> {
         self.targets
             .iter()
             .filter(|target| !target.owed.is_empty())
-            .map(|target| target.endpoint.clone())
-            .collect()
+            .map(|target| &target.endpoint)
+    }
+
+    fn has_both_lists(&self) -> bool {
+        LIST_KINDS.iter().all(|kind| self.event(*kind).is_some())
     }
 
     fn availability(&self) -> RelayListAvailability {
-        if LIST_KINDS.iter().all(|kind| self.event(*kind).is_some())
+        if self.has_both_lists()
             && self
                 .targets
                 .iter()
@@ -368,11 +371,7 @@ impl MarmotApp {
         let _state = self.relay_list_replication_state();
         Ok(self
             .load_relay_list_replication(label)?
-            .filter(|replication| {
-                LIST_KINDS
-                    .iter()
-                    .all(|kind| replication.event(*kind).is_some())
-            })
+            .filter(Replication::has_both_lists)
             .map(|replication| replication.events))
     }
 
@@ -382,17 +381,14 @@ impl MarmotApp {
         &self,
         label: &str,
     ) -> Result<Option<u64>, AppError> {
-        if self.account_home().account_setup_state(label)?.is_some() {
-            return Ok(None);
-        }
-        if self.account_home().relay_list_replication(label)?.is_none() {
+        if self.account_home().account_setup_state(label)?.is_some()
+            || self.account_home().relay_list_replication(label)?.is_none()
+        {
             return Ok(None);
         }
         Ok(Some(
-            self.relay_list_replication_state()
-                .backoff
-                .get(label)
-                .map_or(0, |(_, next_attempt_at)| *next_attempt_at),
+            self.relay_list_replication_retry_at(label)
+                .unwrap_or_default(),
         ))
     }
 
@@ -430,7 +426,7 @@ impl MarmotApp {
             let Some(replication) = self.load_relay_list_replication(label)? else {
                 return Ok(RelayListAvailability::Untracked);
             };
-            replication.owing()
+            replication.owing().cloned().collect::<Vec<_>>()
         };
         if !owing.is_empty() {
             let read = self.read_relay_lists(account_id_hex, owing).await;
@@ -439,15 +435,15 @@ impl MarmotApp {
                 .map(|replication| replication.resends(&read.finished))
                 .unwrap_or_default();
             if !resends.is_empty() {
-                let resent = resends
-                    .iter()
-                    .flat_map(|request| request.endpoints.clone())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect::<Vec<_>>();
                 match self.resend_relay_lists(&account, &resends).await {
                     // An acknowledgement is not availability: read again.
                     Ok(()) => {
+                        let resent = resends
+                            .iter()
+                            .flat_map(|request| request.endpoints.iter().cloned())
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
                         let read = self.read_relay_lists(account_id_hex, resent).await;
                         self.observe_relay_lists(label, account_id_hex, &read.records)?;
                     }
@@ -467,7 +463,7 @@ impl MarmotApp {
             return Ok(RelayListAvailability::Untracked);
         };
         let availability = replication.availability();
-        let owing = replication.owing().len();
+        let owing = replication.owing().count();
         if owing == 0 && !setup_open {
             self.store_relay_list_replication(label, None)?;
         }

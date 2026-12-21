@@ -77,6 +77,43 @@ impl Fixture {
         }
         storage
     }
+    fn mark_alice_unread(&self) {
+        self.runtime
+            .set_chat_manually_unread("alice", "0000", true)
+            .unwrap();
+    }
+
+    fn assert_not_warmed(&self) {
+        assert!(
+            self.app()
+                .inner
+                .chat_list_projection_warmed
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    fn evict_alice(&self) {
+        self.app()
+            .inner
+            .account_storages
+            .lock()
+            .unwrap()
+            .remove("alice");
+    }
+
+    fn corrupt_bob_record(&self) -> (std::path::PathBuf, Vec<u8>) {
+        let path = self
+            .app()
+            .account_home()
+            .account_dir(&self.bob.label)
+            .join("account.json");
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        (path, original)
+    }
+
     fn signal(&self, account: &AccountSummary) {
         let _ = self.runtime.events.send(MarmotAppEvent::GroupStateUpdated {
             account_id_hex: account.account_id_hex.clone(),
@@ -85,6 +122,20 @@ impl Fixture {
         });
     }
 }
+
+fn set_invitation(storage: &storage_sqlite::SqliteAppStorage, pending: bool, archived: bool) {
+    let mut account = storage.load_account_projection_state("alice", 100).unwrap();
+    account.groups[0].pending_confirmation = pending;
+    account.groups[0].archived = archived;
+    storage
+        .save_account_projection_state(&account, 100, 120)
+        .unwrap();
+}
+
+fn contains(snapshot: &AccountAttentionSnapshot, id: &str) -> bool {
+    snapshot.accounts.iter().any(|a| a.account_id_hex == id)
+}
+
 async fn next(sub: &mut RuntimeAccountAttentionSubscription) -> AccountAttentionSnapshot {
     tokio::time::timeout(Duration::from_secs(10), sub.recv())
         .await
@@ -123,14 +174,7 @@ async fn independent_initial_snapshot_manual_updates_and_cancelled_recv() {
         ready(&sub.snapshot, &f.alice.account_id_hex),
         AccountAttentionTotal::default()
     );
-    assert!(
-        f.app()
-            .inner
-            .chat_list_projection_warmed
-            .lock()
-            .unwrap()
-            .is_empty()
-    );
+    f.assert_not_warmed();
     assert!(matches!(
         store.app_storage().chat_presentation("0000").unwrap(),
         storage_sqlite::ChatPresentationRead::Pending
@@ -140,16 +184,12 @@ async fn independent_initial_snapshot_manual_updates_and_cancelled_recv() {
             .await
             .is_err()
     );
-    f.runtime
-        .set_chat_manually_unread("alice", "0000", true)
-        .unwrap();
+    f.mark_alice_unread();
     let update = next(&mut sub).await;
-    assert!(ready(&update, &f.alice.account_id_hex).has_unread());
-    assert_eq!(ready(&update, &f.alice.account_id_hex).unread_count, 0);
-    assert_eq!(
-        ready(&update, &f.alice.account_id_hex).attention_only_conversations,
-        1
-    );
+    let total = ready(&update, &f.alice.account_id_hex);
+    assert!(total.has_unread());
+    assert_eq!(total.unread_count, 0);
+    assert_eq!(total.attention_only_conversations, 1);
     assert_eq!(
         ready(&update, &f.bob.account_id_hex),
         AccountAttentionTotal::default()
@@ -187,14 +227,7 @@ async fn incomplete_base_rows_are_unavailable_then_retry_without_worker_or_new_e
         storage.chat_presentation("0000").unwrap(),
         storage_sqlite::ChatPresentationRead::Pending
     ));
-    assert!(
-        f.app()
-            .inner
-            .chat_list_projection_warmed
-            .lock()
-            .unwrap()
-            .is_empty()
-    );
+    f.assert_not_warmed();
     f.runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -202,9 +235,7 @@ async fn incomplete_base_rows_are_unavailable_then_retry_without_worker_or_new_e
 async fn account_read_failure_is_not_zero_or_removal_and_recovers_without_notification() {
     let f = Fixture::new();
     let storage = f.seed(&f.alice, 1, true);
-    f.runtime
-        .set_chat_manually_unread("alice", "0000", true)
-        .unwrap();
+    f.mark_alice_unread();
     let mut sub = f.runtime.subscribe_account_attention().await.unwrap();
     assert!(ready(&sub.snapshot, &f.alice.account_id_hex).has_unread());
     storage.close().unwrap();
@@ -220,12 +251,7 @@ async fn account_read_failure_is_not_zero_or_removal_and_recovers_without_notifi
         AccountAttentionTotal::default()
     );
     // Repair the fixture's cached closed handle without an external invalidation.
-    f.app()
-        .inner
-        .account_storages
-        .lock()
-        .unwrap()
-        .remove("alice");
+    f.evict_alice();
     // Continuous traffic for another ready account must not postpone retries.
     let events = f.runtime.events.clone();
     let bob = f.bob.clone();
@@ -265,12 +291,7 @@ async fn event_lag_recovers_effective_invite_archive_and_departure_state() {
         (true, false, SelfMembership::Left),
         (true, false, SelfMembership::Member),
     ] {
-        let mut account = storage.load_account_projection_state("alice", 100).unwrap();
-        account.groups[0].pending_confirmation = pending;
-        account.groups[0].archived = archived;
-        storage
-            .save_account_projection_state(&account, 100, 120)
-            .unwrap();
+        set_invitation(&storage, pending, archived);
         storage
             .set_group_self_membership("0000", membership)
             .unwrap();
@@ -347,9 +368,7 @@ async fn unrelated_account_database_is_not_read_on_another_accounts_update() {
     )
     .unwrap();
 
-    f.runtime
-        .set_chat_manually_unread("alice", "0000", true)
-        .unwrap();
+    f.mark_alice_unread();
     let update = next(&mut sub).await;
     assert!(ready(&update, &f.alice.account_id_hex).has_unread());
     assert_eq!(
@@ -378,25 +397,13 @@ async fn catalog_tracks_creation_sign_out_removal_and_external_accounts_without_
             crate::runtime::GeneratedIdentity::ResumeOrCreate,
         )
         .unwrap();
-    let added = next(&mut sub).await;
-    assert!(
-        added
-            .accounts
-            .iter()
-            .any(|a| a.account_id_hex == new_account.account_id_hex)
-    );
+    assert!(contains(&next(&mut sub).await, &new_account.account_id_hex));
     f.runtime
         .accounts
         .deactivate_account(&f.bob.label)
         .await
         .unwrap();
-    let removed = next(&mut sub).await;
-    assert!(
-        !removed
-            .accounts
-            .iter()
-            .any(|a| a.account_id_hex == f.bob.account_id_hex)
-    );
+    assert!(!contains(&next(&mut sub).await, &f.bob.account_id_hex));
     f.runtime
         .accounts
         .remove_account(&new_account.account_id_hex)
@@ -406,11 +413,7 @@ async fn catalog_tracks_creation_sign_out_removal_and_external_accounts_without_
     let removed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let s = next(&mut sub).await;
-            if !s
-                .accounts
-                .iter()
-                .any(|a| a.account_id_hex == new_account.account_id_hex)
-            {
+            if !contains(&s, &new_account.account_id_hex) {
                 break s;
             }
         }
@@ -425,13 +428,7 @@ async fn catalog_tracks_creation_sign_out_removal_and_external_accounts_without_
         .unwrap();
     // Public AccountHome writes are observed when callers reconcile runtime membership.
     f.runtime.reconcile_accounts().await.unwrap();
-    let added = next(&mut sub).await;
-    assert!(
-        added
-            .accounts
-            .iter()
-            .any(|a| a.account_id_hex == external.account_id_hex)
-    );
+    assert!(contains(&next(&mut sub).await, &external.account_id_hex));
     f.runtime.shutdown_and_close().await.unwrap();
     assert!(sub.recv().await.unwrap().is_none());
 }
@@ -521,13 +518,7 @@ async fn unreadable_catalog_is_explicit_and_retries_all_lost_dirty_work() {
     let f = Fixture::new();
     f.seed(&f.alice, 1, true);
     let mut sub = f.runtime.subscribe_account_attention().await.unwrap();
-    let record = f
-        .app()
-        .account_home()
-        .account_dir(&f.bob.label)
-        .join("account.json");
-    let original = std::fs::read(&record).unwrap();
-    std::fs::write(&record, b"{").unwrap();
+    let (record, original) = f.corrupt_bob_record();
     f.app().inner.presentation_signals.catalog_changed();
     let error = tokio::time::timeout(Duration::from_secs(5), sub.recv())
         .await
@@ -536,9 +527,7 @@ async fn unreadable_catalog_is_explicit_and_retries_all_lost_dirty_work() {
         matches!(error, Err(e) if matches!(&*e, AppError::AccountHome(marmot_account::AccountHomeError::Json(_))))
     );
     // A committed update while catalog reads fail must not lose its retry obligation.
-    f.runtime
-        .set_chat_manually_unread("alice", "0000", true)
-        .unwrap();
+    f.mark_alice_unread();
     tokio::time::sleep(Duration::from_millis(100)).await;
     std::fs::write(&record, original).unwrap();
     let recovered = next(&mut sub).await;
@@ -572,9 +561,7 @@ async fn empty_subscription_closes_on_terminal_storage_close() {
 async fn message_and_mention_totals_change_while_unread_membership_stays_true() {
     let f = Fixture::new();
     let storage = f.seed(&f.alice, 1, true).app_storage();
-    f.runtime
-        .set_chat_manually_unread("alice", "0000", true)
-        .unwrap();
+    f.mark_alice_unread();
     let mut sub = f.runtime.subscribe_account_attention().await.unwrap();
     for i in 1..=3 {
         storage
@@ -625,9 +612,7 @@ async fn message_and_mention_totals_change_while_unread_membership_stays_true() 
 async fn retry_does_not_reenumerate_unrelated_account_records() {
     let f = Fixture::new();
     let storage = f.seed(&f.alice, 1, true);
-    f.runtime
-        .set_chat_manually_unread("alice", "0000", true)
-        .unwrap();
+    f.mark_alice_unread();
     let mut sub = f.runtime.subscribe_account_attention().await.unwrap();
     storage.close().unwrap();
     f.signal(&f.alice);
@@ -636,19 +621,8 @@ async fn retry_does_not_reenumerate_unrelated_account_records() {
         AccountAttentionState::Unavailable(AccountAttentionUnavailable::ReadFailed)
     ));
     // A corrupt, unrelated record would make an unnecessary catalog scan fail.
-    let path = f
-        .app()
-        .account_home()
-        .account_dir("bob")
-        .join("account.json");
-    let original = std::fs::read(&path).unwrap();
-    std::fs::write(&path, b"{").unwrap();
-    f.app()
-        .inner
-        .account_storages
-        .lock()
-        .unwrap()
-        .remove("alice");
+    let (path, original) = f.corrupt_bob_record();
+    f.evict_alice();
     let recovered = next(&mut sub).await;
     assert!(ready(&recovered, &f.alice.account_id_hex).has_unread());
     // The catalog still fails explicitly when its own invalidation arrives.
@@ -764,12 +738,7 @@ async fn pending_invitation_attention_updates_without_an_account_worker() {
         (true, false, 1),
         (false, false, 0),
     ] {
-        let mut account = storage.load_account_projection_state("alice", 100).unwrap();
-        account.groups[0].pending_confirmation = pending;
-        account.groups[0].archived = archived;
-        storage
-            .save_account_projection_state(&account, 100, 120)
-            .unwrap();
+        set_invitation(&storage, pending, archived);
         f.signal(&f.alice);
         let total = ready(&next(&mut sub).await, &f.alice.account_id_hex);
         assert_eq!(total.unread_count, 0);

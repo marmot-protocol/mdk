@@ -91,6 +91,175 @@ impl Drop for ProbeGuard {
     }
 }
 
+fn queue_archive(
+    commands: &WorkerCommands,
+    group: &GroupId,
+    archived: bool,
+) -> oneshot::Receiver<Result<AppGroupRecord, AppError>> {
+    let (respond, response) = oneshot::channel();
+    commands
+        .try_send(AccountWorkerCommand::SetGroupArchived {
+            group_id: group.clone(),
+            archived,
+            respond,
+        })
+        .unwrap();
+
+    response
+}
+
+fn queue_send(
+    commands: &WorkerCommands,
+    group: &GroupId,
+    text: &str,
+) -> oneshot::Receiver<Result<SendSummary, AppError>> {
+    let (respond, response) = oneshot::channel();
+    commands
+        .try_send(AccountWorkerCommand::SendMessage {
+            enqueued_at: PerformanceTimer::start(),
+            queued: None,
+            group_id: group.clone(),
+            payload: text.as_bytes().to_vec(),
+            respond,
+        })
+        .unwrap();
+    response
+}
+
+async fn queue_state_read(
+    commands: &WorkerCommands,
+    group: &GroupId,
+) -> oneshot::Receiver<Result<AppGroupMlsState, AppError>> {
+    let (respond, reply) = ReadReply::unobserved();
+    commands
+        .send(AccountWorkerCommand::GroupMlsState {
+            group_id: group.clone(),
+            respond,
+        })
+        .await
+        .unwrap();
+
+    reply
+}
+
+async fn start_caught_up(app: &MarmotApp) -> crate::MarmotAppRuntime {
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    runtime.catch_up_accounts().await.unwrap();
+
+    runtime
+}
+
+async fn ready_window(
+    runtime: &crate::MarmotAppRuntime,
+    group: &GroupId,
+    wait: Duration,
+) -> (WorkerCommands, crate::RuntimeConversationWindowSubscription) {
+    let commands = runtime.accounts().worker_commands("alice").await.unwrap();
+    let mut window = runtime
+        .open_conversation_window("alice", group, Default::default())
+        .await
+        .unwrap();
+    while window.snapshot.presentation.header.epoch.is_none() {
+        window.snapshot = timeout(wait, window.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    (commands, window)
+}
+
+fn register_probe(
+    alice: &str,
+    barrier: Option<Arc<tokio::sync::Barrier>>,
+    delay: Duration,
+) -> Arc<Probe> {
+    let probe = Arc::new(Probe {
+        observations: Mutex::new(Vec::new()),
+        tail_barrier: Mutex::new(barrier),
+        tail_delay: delay,
+    });
+    PROBES
+        .lock()
+        .unwrap()
+        .insert(alice.to_owned(), probe.clone());
+
+    probe
+}
+
+async fn hold_startup(runtime: &crate::MarmotAppRuntime) -> Arc<tokio::sync::Barrier> {
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    runtime
+        .shared_services()
+        .set_next_startup_sync_barrier(barrier.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    timeout(Duration::from_secs(5), barrier.wait())
+        .await
+        .unwrap();
+
+    barrier
+}
+
+async fn hold_catch_up(
+    runtime: &crate::MarmotAppRuntime,
+    alice: &str,
+    reason: &str,
+) -> (
+    Arc<tokio::sync::Barrier>,
+    tokio::task::JoinHandle<Result<(), AppError>>,
+) {
+    let pin = Arc::new(tokio::sync::Barrier::new(2));
+    runtime
+        .shared_services()
+        .set_next_catch_up_barrier(alice, pin.clone());
+    let catch_up = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.catch_up_accounts().await }
+    });
+    timeout(Duration::from_secs(15), pin.wait())
+        .await
+        .expect(reason);
+
+    (pin, catch_up)
+}
+
+fn before_first_drain(observations: &[Observation]) -> &[Observation] {
+    let first_drain = observations
+        .iter()
+        .position(|event| matches!(event, Observation::Drain(_)))
+        .expect("durable submission drain must be observed");
+
+    &observations[..first_drain]
+}
+
+fn commands_before_drain(observations: &[Observation]) -> Vec<bool> {
+    before_first_drain(observations)
+        .iter()
+        .filter_map(|event| match event {
+            Observation::Command(value) => Some(*value),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+}
+
+fn assert_delivered(app: &MarmotApp, group_id_hex: &str, texts: &[String], phase: &str) {
+    let stored_messages: std::collections::HashSet<String> = app
+        .messages("alice")
+        .unwrap()
+        .into_iter()
+        .filter(|msg| msg.group_id_hex == group_id_hex)
+        .map(|msg| msg.plaintext)
+        .collect();
+    for expected in texts {
+        assert!(
+            stored_messages.contains(expected),
+            "every delivery taken during {phase} must be applied: missing {expected}"
+        );
+    }
+}
+
 /// Both queued commands and confirmed secondary retries precede this durable
 /// send. Overdue local passes must eventually give the durable owner a turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -157,21 +326,8 @@ async fn overdue_secondary_groups_service_durable_send(deferred_count: usize) {
         .unwrap()
         .insert(account.account_id_hex.clone());
     let probe_guard = ProbeGuard(account.account_id_hex.clone());
-    let runtime = crate::MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    runtime.catch_up_accounts().await.unwrap();
-    let commands = runtime.accounts().worker_commands("alice").await.unwrap();
-    let mut window = runtime
-        .open_conversation_window("alice", &groups[0], Default::default())
-        .await
-        .unwrap();
-    while window.snapshot.presentation.header.epoch.is_none() {
-        window.snapshot = timeout(Duration::from_secs(5), window.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
+    let runtime = start_caught_up(&app).await;
+    let (commands, mut window) = ready_window(&runtime, &groups[0], Duration::from_secs(5)).await;
     // Both real persisted 30s fanout cutoffs must expire before the held pass.
     tokio::time::sleep_until(last_seed + Duration::from_secs(31)).await;
     let first_pass = Arc::new(tokio::sync::Barrier::new(2));
@@ -179,15 +335,11 @@ async fn overdue_secondary_groups_service_durable_send(deferred_count: usize) {
         .shared_services()
         .set_next_scheduled_convergence_barrier(first_pass.clone());
     let tail = Arc::new(tokio::sync::Barrier::new(2));
-    let probe = Arc::new(Probe {
-        observations: Mutex::new(Vec::new()),
-        tail_barrier: Mutex::new(Some(tail.clone())),
-        tail_delay: Duration::from_millis(25),
-    });
-    PROBES
-        .lock()
-        .unwrap()
-        .insert(account.account_id_hex.clone(), probe.clone());
+    let probe = register_probe(
+        &account.account_id_hex,
+        Some(tail.clone()),
+        Duration::from_millis(25),
+    );
     HELD_SCHEDULED_CONVERGENCE_ACCOUNTS
         .lock()
         .unwrap()
@@ -204,15 +356,7 @@ async fn overdue_secondary_groups_service_durable_send(deferred_count: usize) {
         .unwrap();
     let mut predecessors = Vec::new();
     for archived in [true, false].into_iter().take(deferred_count) {
-        let (respond, response) = oneshot::channel();
-        commands
-            .try_send(AccountWorkerCommand::SetGroupArchived {
-                group_id: groups[0].clone(),
-                archived,
-                respond,
-            })
-            .unwrap();
-        predecessors.push(response);
+        predecessors.push(queue_archive(&commands, &groups[0], archived));
     }
     // This fences the two mutation commands into the deferred FIFO.
     held_unit_took_queued_commands(&commands).await;
@@ -225,16 +369,7 @@ async fn overdue_secondary_groups_service_durable_send(deferred_count: usize) {
         )
         .await
         .unwrap();
-    let (respond, direct_response) = oneshot::channel();
-    commands
-        .try_send(AccountWorkerCommand::SendMessage {
-            enqueued_at: PerformanceTimer::start(),
-            queued: None,
-            group_id: groups[0].clone(),
-            payload: b"direct and durable overlap".to_vec(),
-            respond,
-        })
-        .unwrap();
+    let direct_response = queue_send(&commands, &groups[0], "direct and durable overlap");
     // Fence the direct command into the deferred FIFO before releasing the
     // pass, so both foreground signals are ready at its secondary retry.
     held_unit_took_queued_commands(&commands).await;
@@ -249,15 +384,7 @@ async fn overdue_secondary_groups_service_durable_send(deferred_count: usize) {
         .into_iter()
         .take(4 - deferred_count)
     {
-        let (respond, response) = oneshot::channel();
-        commands
-            .try_send(AccountWorkerCommand::SetGroupArchived {
-                group_id: groups[0].clone(),
-                archived,
-                respond,
-            })
-            .unwrap();
-        predecessors.push(response);
+        predecessors.push(queue_archive(&commands, &groups[0], archived));
     }
     tail.wait().await;
     // Repeated optional passes must preserve the ordinary 100ms gate-contention backoff.
@@ -309,17 +436,7 @@ async fn overdue_secondary_groups_service_durable_send(deferred_count: usize) {
     for response in predecessors {
         response.await.unwrap().unwrap();
     }
-    let first_drain = observations
-        .iter()
-        .position(|event| matches!(event, Observation::Drain(_)))
-        .unwrap();
-    let prior_commands = observations[..first_drain]
-        .iter()
-        .filter_map(|event| match event {
-            Observation::Command(value) => Some(*value),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    let prior_commands = commands_before_drain(&observations);
     assert_eq!(
         prior_commands,
         vec![true, false, true, false],
@@ -600,14 +717,7 @@ async fn startup_drain_services_commands_before_due_session_maintenance() {
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(relay.clone());
     let runtime = crate::MarmotAppRuntime::new(app);
-    let startup = Arc::new(tokio::sync::Barrier::new(2));
-    runtime
-        .shared_services()
-        .set_next_startup_sync_barrier(startup.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    timeout(Duration::from_secs(5), startup.wait())
-        .await
-        .unwrap();
+    let startup = hold_startup(&runtime).await;
     let commands = runtime.accounts().worker_commands("alice").await.unwrap();
     // Fill the command prefix past the scheduled-work fairness threshold.
     for index in 0..SCHEDULED_FAIRNESS_TURN_LIMIT + 2 {
@@ -684,14 +794,7 @@ async fn startup_handoff_publishes_an_owed_send_before_later_commands() {
     let (_dir, _, relay, app, group, _, _) = setup_continuous_delivery_catch_up_fixture(0).await;
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     let mut updates = runtime.subscribe_events();
-    let barrier = Arc::new(tokio::sync::Barrier::new(2));
-    runtime
-        .shared_services()
-        .set_next_startup_sync_barrier(barrier.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    timeout(Duration::from_secs(5), barrier.wait())
-        .await
-        .unwrap();
+    let barrier = hold_startup(&runtime).await;
 
     // Model a committed outbox row whose wake predates the worker's watch.
     app.admit_local_message(
@@ -706,19 +809,7 @@ async fn startup_handoff_publishes_an_owed_send_before_later_commands() {
     )
     .unwrap();
     let commands = runtime.accounts().worker_commands("alice").await.unwrap();
-    let direct_send = |text: &str| {
-        let (respond, response) = oneshot::channel();
-        commands
-            .try_send(AccountWorkerCommand::SendMessage {
-                enqueued_at: PerformanceTimer::start(),
-                queued: None,
-                group_id: group.clone(),
-                payload: text.as_bytes().to_vec(),
-                respond,
-            })
-            .unwrap();
-        response
-    };
+    let direct_send = |text| queue_send(&commands, &group, text);
     let (entered, release) =
         relay.hold_next_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE);
     let earlier = direct_send("queued before handoff");
@@ -786,14 +877,7 @@ async fn startup_drain_services_a_durable_send_before_going_quiet() {
     }));
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     let mut updates = runtime.subscribe_events();
-    let barrier = Arc::new(tokio::sync::Barrier::new(2));
-    runtime
-        .shared_services()
-        .set_next_startup_sync_barrier(barrier.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    timeout(Duration::from_secs(5), barrier.wait())
-        .await
-        .unwrap();
+    let barrier = hold_startup(&runtime).await;
     let commands = runtime.accounts().worker_commands("alice").await.unwrap();
     let (respond, mut caught_up) = oneshot::channel();
     commands
@@ -911,9 +995,7 @@ async fn startup_drain_services_a_durable_send_before_going_quiet() {
 async fn continuous_deliveries_service_queued_mutation_and_shutdown_between_catch_up_slices() {
     let (_dir, alice, relay, app, group, events, texts) =
         setup_continuous_delivery_catch_up_fixture(160).await;
-    let runtime = crate::MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    runtime.catch_up_accounts().await.unwrap();
+    let runtime = start_caught_up(&app).await;
     assert!(
         app.messages("alice").unwrap().is_empty(),
         "alice must start with 0 stored messages before controlled delivery stream"
@@ -924,17 +1006,12 @@ async fn continuous_deliveries_service_queued_mutation_and_shutdown_between_catc
     // Phase 1: enter catch-up deterministically via the barrier, then stream
     // strictly novel relay events faster than EOSE_QUIET_WAIT (35ms < 100ms)
     // without cycling released event IDs.
-    let entry_pin = Arc::new(tokio::sync::Barrier::new(2));
-    runtime
-        .shared_services()
-        .set_next_catch_up_barrier(&alice, entry_pin.clone());
-    let catch_up = tokio::spawn({
-        let runtime = runtime.clone();
-        async move { runtime.catch_up_accounts().await }
-    });
-    timeout(Duration::from_secs(15), entry_pin.wait())
-        .await
-        .expect("catch-up enters its hold before stream starts");
+    let (entry_pin, catch_up) = hold_catch_up(
+        &runtime,
+        &alice,
+        "catch-up enters its hold before stream starts",
+    )
+    .await;
 
     let first_sent = Arc::new(tokio::sync::Notify::new());
     let first_sent_wait = first_sent.notified();
@@ -1002,34 +1079,18 @@ async fn continuous_deliveries_service_queued_mutation_and_shutdown_between_catc
         .unwrap();
 
     assert!(applied_count >= 2);
-    let stored_messages: std::collections::HashSet<String> = app
-        .messages("alice")
-        .unwrap()
-        .into_iter()
-        .filter(|msg| msg.group_id_hex == group_id_hex)
-        .map(|msg| msg.plaintext)
-        .collect();
-    for expected in &texts[..applied_count] {
-        assert!(
-            stored_messages.contains(expected),
-            "every delivery taken during sliced catch-up must be applied: missing {expected}"
-        );
-    }
+    assert_delivered(
+        &app,
+        &group_id_hex,
+        &texts[..applied_count],
+        "sliced catch-up",
+    );
 
     // Phase 2: shutdown responsiveness during continuous novel catch-up traffic.
     let (tail_endpoint, tail_sub_id) = active_group_subscription(&relay, &group);
     let mut app_events = runtime.subscribe_events();
-    let shutdown_pin = Arc::new(tokio::sync::Barrier::new(2));
-    runtime
-        .shared_services()
-        .set_next_catch_up_barrier(&alice, shutdown_pin.clone());
-    let shutdown_catch_up = tokio::spawn({
-        let runtime = runtime.clone();
-        async move { runtime.catch_up_accounts().await }
-    });
-    timeout(Duration::from_secs(15), shutdown_pin.wait())
-        .await
-        .expect("second catch-up enters");
+    let (shutdown_pin, shutdown_catch_up) =
+        hold_catch_up(&runtime, &alice, "second catch-up enters").await;
     let tail_events = events[applied_count..].to_vec();
     let tail_events_len = tail_events.len();
     let tail_texts: std::collections::HashSet<String> =
@@ -1098,9 +1159,7 @@ async fn continuous_deliveries_service_durable_local_send_mid_catch_up_in_fifo_o
     let (_dir, alice, relay, app, group, events, texts) =
         setup_continuous_delivery_catch_up_fixture(128).await;
     let probe_guard = ProbeGuard(alice.clone());
-    let runtime = crate::MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    runtime.catch_up_accounts().await.unwrap();
+    let runtime = start_caught_up(&app).await;
     assert!(
         app.messages("alice").unwrap().is_empty(),
         "alice must start with 0 stored messages before controlled delivery stream"
@@ -1108,25 +1167,9 @@ async fn continuous_deliveries_service_durable_local_send_mid_catch_up_in_fifo_o
     let (group_endpoint, group_sub_id) = active_group_subscription(&relay, &group);
     let group_id_hex = hex::encode(group.as_slice());
 
-    let commands = runtime.accounts().worker_commands("alice").await.unwrap();
-    let mut window = runtime
-        .open_conversation_window("alice", &group, Default::default())
-        .await
-        .unwrap();
-    while window.snapshot.presentation.header.epoch.is_none() {
-        window.snapshot = timeout(Duration::from_secs(15), window.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
+    let (commands, mut window) = ready_window(&runtime, &group, Duration::from_secs(15)).await;
 
-    let probe = Arc::new(Probe {
-        observations: Mutex::new(Vec::new()),
-        tail_barrier: Mutex::new(None),
-        tail_delay: Duration::ZERO,
-    });
-    PROBES.lock().unwrap().insert(alice.clone(), probe.clone());
+    let probe = register_probe(&alice, None, Duration::ZERO);
 
     // Hold catch-up at entry so we can deterministically queue earlier deferred
     // commands (including a direct same-group send) ahead of the durable send.
@@ -1145,26 +1188,9 @@ async fn continuous_deliveries_service_durable_local_send_mid_catch_up_in_fifo_o
 
     let mut predecessors = Vec::new();
     for archived in [true, false] {
-        let (respond, response) = oneshot::channel();
-        commands
-            .try_send(AccountWorkerCommand::SetGroupArchived {
-                group_id: group.clone(),
-                archived,
-                respond,
-            })
-            .unwrap();
-        predecessors.push(response);
+        predecessors.push(queue_archive(&commands, &group, archived));
     }
-    let (respond, direct_response) = oneshot::channel();
-    commands
-        .try_send(AccountWorkerCommand::SendMessage {
-            enqueued_at: PerformanceTimer::start(),
-            queued: None,
-            group_id: group.clone(),
-            payload: b"direct predecessor ahead of durable".to_vec(),
-            respond,
-        })
-        .unwrap();
+    let direct_response = queue_send(&commands, &group, "direct predecessor ahead of durable");
     // Fence all deferred command predecessors into the catch-up's deferred FIFO
     // before admitting the durable submission.
     held_unit_took_queued_commands(&commands).await;
@@ -1279,17 +1305,7 @@ async fn continuous_deliveries_service_durable_local_send_mid_catch_up_in_fifo_o
     }
 
     // Verify FIFO ordering: earlier deferred commands ran before durable drain.
-    let first_drain = observations
-        .iter()
-        .position(|event| matches!(event, Observation::Drain(_)))
-        .expect("durable submission drain must be observed");
-    let prior_commands: Vec<bool> = observations[..first_drain]
-        .iter()
-        .filter_map(|event| match event {
-            Observation::Command(value) => Some(*value),
-            _ => None,
-        })
-        .collect();
+    let prior_commands = commands_before_drain(&observations);
     assert_eq!(
         prior_commands,
         vec![true, false],
@@ -1335,19 +1351,12 @@ async fn continuous_deliveries_service_durable_local_send_mid_catch_up_in_fifo_o
         .result
         .unwrap();
 
-    let stored_messages: std::collections::HashSet<String> = app
-        .messages("alice")
-        .unwrap()
-        .into_iter()
-        .filter(|msg| msg.group_id_hex == group_id_hex)
-        .map(|msg| msg.plaintext)
-        .collect();
-    for expected in &texts[..total_sent] {
-        assert!(
-            stored_messages.contains(expected),
-            "every delivery taken during mid-drain durable send must be applied: missing {expected}"
-        );
-    }
+    assert_delivered(
+        &app,
+        &group_id_hex,
+        &texts[..total_sent],
+        "mid-drain durable send",
+    );
 
     runtime.shutdown_and_close().await.unwrap();
 }
@@ -1362,39 +1371,11 @@ async fn owed_durable_send_runs_while_newer_commands_keep_the_queue_full() {
     let (_dir, alice, _relay, app, group, _events, _texts) =
         setup_continuous_delivery_catch_up_fixture(1).await;
     let probe_guard = ProbeGuard(alice.clone());
-    let runtime = crate::MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    runtime.catch_up_accounts().await.unwrap();
-    let commands = runtime.accounts().worker_commands("alice").await.unwrap();
-    let mut window = runtime
-        .open_conversation_window("alice", &group, Default::default())
-        .await
-        .unwrap();
-    while window.snapshot.presentation.header.epoch.is_none() {
-        window.snapshot = timeout(Duration::from_secs(15), window.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
-    let probe = Arc::new(Probe {
-        observations: Mutex::new(Vec::new()),
-        tail_barrier: Mutex::new(None),
-        tail_delay: Duration::ZERO,
-    });
-    PROBES.lock().unwrap().insert(alice.clone(), probe.clone());
+    let runtime = start_caught_up(&app).await;
+    let (commands, mut window) = ready_window(&runtime, &group, Duration::from_secs(15)).await;
+    let probe = register_probe(&alice, None, Duration::ZERO);
 
-    let pin = Arc::new(tokio::sync::Barrier::new(2));
-    runtime
-        .shared_services()
-        .set_next_catch_up_barrier(&alice, pin.clone());
-    let catch_up = tokio::spawn({
-        let runtime = runtime.clone();
-        async move { runtime.catch_up_accounts().await }
-    });
-    timeout(Duration::from_secs(15), pin.wait())
-        .await
-        .expect("catch-up enters its hold");
+    let (pin, catch_up) = hold_catch_up(&runtime, &alice, "catch-up enters its hold").await;
     let accepted = runtime
         .submit_text(
             "alice",
@@ -1404,30 +1385,15 @@ async fn owed_durable_send_runs_while_newer_commands_keep_the_queue_full() {
         )
         .await
         .unwrap();
-    let (respond, predecessor) = oneshot::channel();
-    commands
-        .try_send(AccountWorkerCommand::SetGroupArchived {
-            group_id: group.clone(),
-            archived: true,
-            respond,
-        })
-        .unwrap();
-
+    let predecessor = queue_archive(&commands, &group, true);
     // Each reader keeps one read queued, so the worker always finds others
     // waiting when it finishes one.
     let reading = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let (served, mut served_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut readers = Vec::with_capacity(READERS);
     for _ in 0..READERS {
-        let (respond, mut reply) = ReadReply::unobserved();
         // The held catch-up takes queued commands as the lane fills.
-        commands
-            .send(AccountWorkerCommand::GroupMlsState {
-                group_id: group.clone(),
-                respond,
-            })
-            .await
-            .unwrap();
+        let mut reply = queue_state_read(&commands, &group).await;
         readers.push(tokio::spawn({
             let commands = commands.clone();
             let group = group.clone();
@@ -1440,15 +1406,7 @@ async fn owed_durable_send_runs_while_newer_commands_keep_the_queue_full() {
                     if !reading.load(std::sync::atomic::Ordering::Acquire) {
                         return;
                     }
-                    let (respond, next) = ReadReply::unobserved();
-                    commands
-                        .send(AccountWorkerCommand::GroupMlsState {
-                            group_id: group.clone(),
-                            respond,
-                        })
-                        .await
-                        .unwrap();
-                    reply = next;
+                    reply = queue_state_read(&commands, &group).await;
                 }
             }
         }));
@@ -1490,12 +1448,8 @@ async fn owed_durable_send_runs_while_newer_commands_keep_the_queue_full() {
 
     published.expect("the owed durable send publishes while newer reads keep arriving");
     predecessor.await.unwrap().unwrap();
-    let first_drain = observations
-        .iter()
-        .position(|event| matches!(event, Observation::Drain(_)))
-        .expect("the durable drain ran");
     assert!(
-        observations[..first_drain]
+        before_first_drain(&observations)
             .iter()
             .any(|event| matches!(event, Observation::Command(true))),
         "the command queued ahead of the durable send runs first"
@@ -1514,9 +1468,7 @@ async fn parked_media_and_due_durable_send_do_not_spin_catch_up_slices() {
         setup_continuous_delivery_catch_up_fixture(2).await;
     app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
         .unwrap();
-    let runtime = crate::MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    runtime.catch_up_accounts().await.unwrap();
+    let runtime = start_caught_up(&app).await;
     assert!(
         app.messages("alice").unwrap().is_empty(),
         "alice must start with 0 stored messages before controlled delivery stream"
@@ -1573,17 +1525,7 @@ async fn parked_media_and_due_durable_send_do_not_spin_catch_up_slices() {
     // Hold catch-up at entry, seed 1 delivery so Slice 1 does work and yields
     // when the durable send wakes it, then leave the relay quiet so Slice 2
     // runs with parked media + due durable send + quiet relay.
-    let pin = Arc::new(tokio::sync::Barrier::new(2));
-    runtime
-        .shared_services()
-        .set_next_catch_up_barrier(&alice, pin.clone());
-    let catch_up = tokio::spawn({
-        let runtime = runtime.clone();
-        async move { runtime.catch_up_accounts().await }
-    });
-    timeout(Duration::from_secs(15), pin.wait())
-        .await
-        .expect("catch-up enters its hold");
+    let (pin, catch_up) = hold_catch_up(&runtime, &alice, "catch-up enters its hold").await;
 
     let drain_rows_before = crate::client::recorded_v5_rows(&app, "sync_drain").len();
     let published_before = relay.published_events.lock().unwrap().len();

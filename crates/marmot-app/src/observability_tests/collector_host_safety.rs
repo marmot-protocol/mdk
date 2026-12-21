@@ -107,6 +107,17 @@ async fn socks5_pins_dns_fail_closed() {
             Url::parse(&format!("http://pin-only.invalid:{origin}/metrics")).unwrap(),
             vec![format!("127.0.0.1:{origin}").parse().unwrap()],
         );
+        let check_relay = |relay: String, refused: bool| async move {
+            let relays = crate::network_proxy::nostr_builder().build();
+            relays.add_relay(&relay).await.unwrap();
+            let connection = relays
+                .try_connect_relay(&relay)
+                .timeout(Duration::from_secs(5))
+                .await;
+            assert_eq!(connection.is_err(), refused);
+            relays.shutdown().await;
+            directory(relay).await
+        };
         if mode == "partial" || mode == "orphan" {
             assert!(pin.build_client_for_test().is_err());
             clear_proxy_environment();
@@ -114,18 +125,11 @@ async fn socks5_pins_dns_fail_closed() {
                 pin.build_client_for_test().is_err(),
                 "invalid snapshot must stay blocked"
             );
-            let relays = crate::network_proxy::nostr_builder().build();
-            let relay = format!("ws://127.0.0.1:{origin}");
-            relays.add_relay(&relay).await.unwrap();
             assert!(
-                relays
-                    .try_connect_relay(&relay)
-                    .timeout(Duration::from_secs(5))
+                !check_relay(format!("ws://127.0.0.1:{origin}"), true)
                     .await
-                    .is_err()
+                    .complete
             );
-            relays.shutdown().await;
-            assert!(!directory(relay).await.complete);
             return;
         }
         let client = pin
@@ -147,20 +151,12 @@ async fn socks5_pins_dns_fail_closed() {
             "SOCKS must use the validated pin"
         );
 
-        let relays = crate::network_proxy::nostr_builder().build();
         let relay = if mode == "rejected" {
             format!("ws://127.0.0.1:{origin}")
         } else {
             "ws://proxy-dns.invalid".to_owned()
         };
-        relays.add_relay(&relay).await.unwrap();
-        let connection = relays
-            .try_connect_relay(&relay)
-            .timeout(Duration::from_secs(5))
-            .await;
-        assert_eq!(connection.is_err(), mode == "rejected");
-        relays.shutdown().await;
-        let outcome = directory(relay).await;
+        let outcome = check_relay(relay, mode == "rejected").await;
         assert_eq!(outcome.complete, mode != "rejected");
         assert!(outcome.records.is_empty());
 
@@ -169,18 +165,11 @@ async fn socks5_pins_dns_fail_closed() {
         // cleared variables, a reachable origin, and NO_PROXY matching everything.
         let client = pin.build_client_for_test().unwrap();
         assert!(client.post(pin.url().clone()).send().await.is_err());
-        let relay = format!("ws://127.0.0.1:{origin}");
-        let relays = crate::network_proxy::nostr_builder().build();
-        relays.add_relay(&relay).await.unwrap();
         assert!(
-            relays
-                .try_connect_relay(&relay)
-                .timeout(Duration::from_secs(5))
+            !check_relay(format!("ws://127.0.0.1:{origin}"), true)
                 .await
-                .is_err()
+                .complete
         );
-        relays.shutdown().await;
-        assert!(!directory(relay).await.complete);
         return;
     }
 
