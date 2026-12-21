@@ -477,6 +477,15 @@ fn incomplete_fetches_never_confirm_a_row() {
     assert_eq!(fetched_at(&conn, key), (400, true));
 }
 
+fn fetched(event: Event, sources: Vec<TransportEndpoint>, complete: bool) -> Fetched {
+    PublicEventFetch {
+        sources: HashMap::from([(event.id, sources)]),
+        events: vec![event],
+        complete,
+    }
+    .into()
+}
+
 #[test]
 fn share_reference_follows_the_admitted_stream_version() {
     let keys = Keys::generate();
@@ -504,11 +513,7 @@ fn share_reference_follows_the_admitted_stream_version() {
             ]),
         ],
     );
-    let mut fetch = Fetched::from(PublicEventFetch {
-        sources: HashMap::from([(old.id, vec![old_relay])]),
-        events: vec![old],
-        complete: true,
-    });
+    let mut fetch = fetched(old, vec![old_relay], true);
     let bad_source = TransportEndpoint("wss://127.0.0.1".into());
     let private_path = TransportEndpoint("wss://private.example/capability".into());
     let exact = Target::EventId(current.id);
@@ -522,22 +527,16 @@ fn share_reference_follows_the_admitted_stream_version() {
     assert_eq!(exact_copy.target, exact);
     assert_eq!(exact_copy.author_hint, Some(current.pubkey));
     assert_eq!(exact_copy.relay_hints, vec![source.clone()]);
-    fetch.merge(
-        PublicEventFetch {
-            sources: HashMap::from([(
-                current.id,
-                vec![
-                    bad_source,
-                    private_path,
-                    source.clone(),
-                    another_source.clone(),
-                ],
-            )]),
-            events: vec![current.clone()],
-            complete: true,
-        }
-        .into(),
-    );
+    fetch.merge(fetched(
+        current.clone(),
+        vec![
+            bad_source,
+            private_path,
+            source.clone(),
+            another_source.clone(),
+        ],
+        true,
+    ));
     persist_refresh(&conn, &key, &target, &fetch, 100).unwrap();
     assert_eq!(fetched_at(&conn, &key), (100, true));
     let PublicEventPreview::Present {
@@ -554,12 +553,8 @@ fn share_reference_follows_the_admitted_stream_version() {
         vec![TransportEndpoint(announced.into()), source]
     );
 
-    let partial = PublicEventFetch {
-        sources: HashMap::from([(current.id, vec![another_source])]),
-        events: vec![current],
-        complete: false,
-    };
-    persist_refresh(&conn, &key, &target, &partial.into(), 150).unwrap();
+    let partial = fetched(current, vec![another_source], false);
+    persist_refresh(&conn, &key, &target, &partial, 150).unwrap();
     assert_eq!(fetched_at(&conn, &key), (100, true));
     assert_eq!(
         read_row(&conn, &key)
@@ -621,28 +616,27 @@ fn legacy_event_settles_after_a_complete_fetch_and_can_still_gain_public_hints()
     ));
 
     let private = TransportEndpoint("wss://private.example/capability".into());
-    let partial = PublicEventFetch {
-        sources: HashMap::from([(note.id, vec![private])]),
-        events: vec![note.clone()],
-        complete: false,
-    };
-    persist_refresh(&conn, &key, &target, &partial.into(), 3_900).unwrap();
+    let partial = fetched(note.clone(), vec![private], false);
+    persist_refresh(&conn, &key, &target, &partial, 3_900).unwrap();
     let stored = read_row(&conn, &key).unwrap().unwrap();
     assert_eq!(stored.share_reference.as_deref(), Some(""));
 
     let source = TransportEndpoint("wss://source.example".into());
-    let fetch = PublicEventFetch {
-        sources: HashMap::from([(note.id, vec![source.clone()])]),
-        events: vec![note],
-        complete: false,
-    };
-    persist_refresh(&conn, &key, &target, &fetch.into(), 4_000).unwrap();
+    let fetch = fetched(note, vec![source.clone()], false);
+    persist_refresh(&conn, &key, &target, &fetch, 4_000).unwrap();
     let stored = read_row(&conn, &key).unwrap().unwrap();
     assert_eq!(stored.fetched_at, 2_000);
     assert!(!needs_refresh(&target, Some(&stored), u64::MAX));
     let share = parse_reference(&stored.share_reference.unwrap()).unwrap();
     assert_eq!(share.target, target);
     assert_eq!(share.relay_hints, vec![source]);
+}
+
+fn preview_count(conn: &Connection) -> i64 {
+    conn.query_row("SELECT count(*) FROM public_event_previews", [], |row| {
+        row.get(0)
+    })
+    .unwrap()
 }
 
 #[tokio::test]
@@ -676,25 +670,14 @@ async fn rows_round_trip_and_trim_least_recently_used() {
 
     // Rows with a deletion time go last, whatever their age: `event:a` was
     // touched first, yet survives a full budget of newer plain rows.
-    for index in 0..MAX_ENTRIES {
-        write_row(
-            &conn,
-            &format!("event:{index:04}"),
-            &shown_row(&note, None),
-            None,
-            true,
-            300,
-        )
-        .unwrap();
-        trim(&conn, "event:none").unwrap();
-    }
-    let count = |conn: &Connection| -> i64 {
-        conn.query_row("SELECT count(*) FROM public_event_previews", [], |row| {
-            row.get(0)
-        })
-        .unwrap()
+    let insert = |conn: &Connection, key: &str, event: &Event, now| {
+        write_row(conn, key, &shown_row(event, None), None, true, now).unwrap();
+        trim(conn, "event:none").unwrap();
     };
-    assert_eq!(count(&conn), MAX_ENTRIES);
+    for index in 0..MAX_ENTRIES {
+        insert(&conn, &format!("event:{index:04}"), &note, 300);
+    }
+    assert_eq!(preview_count(&conn), MAX_ENTRIES);
     assert!(read_row(&conn, "event:a").unwrap().is_some());
     assert!(read_row(&conn, "event:0000").unwrap().is_none());
 
@@ -717,7 +700,7 @@ async fn rows_round_trip_and_trim_least_recently_used() {
     trim(&conn, "event:z").unwrap();
     write_row(&conn, "event:new", &shown_row(&note, None), None, true, 350).unwrap();
     trim(&conn, "event:new").unwrap();
-    assert_eq!(count(&conn), MAX_ENTRIES);
+    assert_eq!(preview_count(&conn), MAX_ENTRIES);
     assert_eq!(
         read_row(&conn, &key).unwrap().unwrap().row,
         shown_row(&note, None)
@@ -727,16 +710,7 @@ async fn rows_round_trip_and_trim_least_recently_used() {
     // The byte budget evicts too.
     let large = signed(&keys, 1, 10, &"x".repeat(200 * 1024), Vec::new());
     for index in 0..100 {
-        write_row(
-            &conn,
-            &format!("event:large{index}"),
-            &shown_row(&large, None),
-            None,
-            true,
-            400,
-        )
-        .unwrap();
-        trim(&conn, "event:none").unwrap();
+        insert(&conn, &format!("event:large{index}"), &large, 400);
     }
     let total: i64 = conn
         .query_row("SELECT sum(bytes) FROM public_event_previews", [], |row| {
@@ -778,12 +752,7 @@ fn a_cache_full_of_deletion_markers_still_admits_new_previews() {
         Some(PublicEventPreview::Present { .. })
     ));
     assert!(read_row(&conn, "event:0000").unwrap().is_none());
-    let count: i64 = conn
-        .query_row("SELECT count(*) FROM public_event_previews", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(count, MAX_ENTRIES);
+    assert_eq!(preview_count(&conn), MAX_ENTRIES);
 }
 
 #[test]
