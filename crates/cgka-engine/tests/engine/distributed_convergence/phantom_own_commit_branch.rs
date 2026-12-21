@@ -190,42 +190,45 @@ fn own_checkpoint_rejects_parked_sibling_parent() {
 #[test]
 #[ignore = "measurement; run explicitly with --ignored --nocapture"]
 fn phantom_tie_first_message_measurement() {
-    const MAX_ADVANCES: usize = 8;
     let widths = std::env::var("PHANTOM_TIE_PASSIVE_MEMBERS").unwrap_or_else(|_| "0,32".into());
     for width in widths.split(',').map(|width| width.trim().parse().unwrap()) {
-        let PhantomTie {
-            mut x,
-            mut rival,
-            group_id,
-            ..
-        } = phantom_tie(width);
-        let message = send_app(&mut rival, &group_id, b"after the tie");
-        let _ = x.ingest(message);
-        x.drain_events();
-        let started = std::time::Instant::now();
-        let mut failed = 0;
-        let mut delivered_after = None;
-        for advance in 1..=MAX_ADVANCES {
-            if x.advance_convergence_inputs_until_settled(&group_id, u64::MAX)
-                .is_err()
-            {
-                failed += 1;
-            }
-            if x.drain_events().iter().any(|event| {
-                matches!(event, GroupEvent::MessageReceived { payload, .. }
-                    if app_content(payload) == b"after the tie")
-            }) {
-                delivered_after = Some(advance);
-                break;
-            }
-        }
-        eprintln!(
-            "phantom_tie members={} advances_to_first_message={} failed_advances={failed} \
-             elapsed_ms={} epoch={}",
-            width + 2,
-            delivered_after.map_or_else(|| format!("none in {MAX_ADVANCES}"), |n| n.to_string()),
-            started.elapsed().as_millis(),
-            x.epoch(&group_id).unwrap().0,
-        );
+        measure_first_message(width);
     }
+}
+
+#[test]
+fn first_rival_message_arrives_after_the_phantom_tie() {
+    measure_first_message(0);
+}
+
+fn measure_first_message(width: usize) {
+    let PhantomTie {
+        mut x,
+        mut rival,
+        group_id,
+        ..
+    } = phantom_tie(width);
+    x.drain_events();
+    let message = send_app(&mut rival, &group_id, b"after the tie");
+    x.ingest(message).expect("ingest the rival's first message");
+    let started = std::time::Instant::now();
+    let mut advances = 0;
+    while !x.drain_events().iter().any(|event| {
+        matches!(event, GroupEvent::MessageReceived { sender, epoch: EpochId(6), payload, .. }
+            if *sender == rival.self_id() && app_content(payload) == b"after the tie")
+    }) {
+        assert!(
+            advances < 8,
+            "no first message after {advances} advances with {width} passive members"
+        );
+        x.advance_convergence_inputs_until_settled(&group_id, u64::MAX)
+            .unwrap();
+        advances += 1;
+    }
+    eprintln!(
+        "phantom_tie members={} advances_to_first_message={advances} elapsed_ms={} epoch={}",
+        width + 2,
+        started.elapsed().as_millis(),
+        x.epoch(&group_id).unwrap().0,
+    );
 }

@@ -733,7 +733,7 @@ fn an_invite_behind_a_queued_message_never_shows_it_to_the_invitee() {
 fn a_removal_behind_a_queued_message_lets_the_removed_member_read_it() {
     let mut alice = client(b"alice");
     let mut carol = client(b"carol");
-    let mut bob = client(b"bob");
+    let (mut bob, bob_storage) = client_and_storage(b"bob");
     let group_id = three_member_group(&mut alice, &mut carol, &mut bob);
     let epoch = alice.epoch(&group_id).unwrap().0;
     queue_message(&mut alice, &group_id, "sent before the removal");
@@ -749,14 +749,26 @@ fn a_removal_behind_a_queued_message_lets_the_removed_member_read_it() {
     published.take(&mut alice, &group_id, remove);
     published.drain(&mut alice, &group_id);
 
-    let bob_seen = read(&mut bob, &group_id, &published.messages);
-    assert_eq!(
-        bob_seen.first(),
-        Some(&format!("sent before the removal@{epoch}")),
-        "bob reads the message sent while he was a member: {bob_seen:?}"
-    );
     assert_eq!(published.kinds, vec!["message", "commit"]);
     assert!(remove_queued, "the removal waits behind the queued message");
+    let commit = published.messages.pop().unwrap();
+    assert_eq!(
+        read(&mut bob, &group_id, &published.messages),
+        [format!("sent before the removal@{epoch}")]
+    );
+    assert!(!bob_storage.get_group(&group_id).unwrap().removed);
+    assert!(matches!(
+        bob.ingest(commit).unwrap(),
+        IngestOutcome::Buffered { .. }
+    ));
+    bob.converge_stored_openmls_messages_at(&group_id, u64::MAX)
+        .unwrap();
+    assert!(bob_storage.get_group(&group_id).unwrap().removed);
+    let roster = support::committed_roster::checked_committed_roster(&bob, &bob_storage, &group_id);
+    assert_eq!(
+        roster.members,
+        cgka_traits::storage::CommittedMembers::from_ids([alice.self_id(), carol.self_id()])
+    );
 }
 
 /// A message made while a group change waits in the queue is encrypted after
