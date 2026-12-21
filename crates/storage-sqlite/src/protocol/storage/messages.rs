@@ -414,24 +414,17 @@ impl MessageStorage for SqliteAccountStorage {
             return Ok(records);
         }
         let conn = self.lock()?;
-        // Stay below SQLite's variable limit even on conservative builds.
-        for chunk in ids.chunks(500) {
-            let placeholders = vec!["?"; chunk.len()].join(",");
-            let mut statement = conn
-                .prepare(&format!(
-                    "SELECT {MESSAGE_COLUMNS} FROM cgka_messages WHERE id IN ({placeholders})"
-                ))
-                .storage()?;
-            let rows = statement
-                .query_map(
-                    rusqlite::params_from_iter(chunk.iter().map(|id| id.as_slice())),
-                    message_columns,
-                )
-                .storage()?;
-            for row in rows {
-                let record = decode_message_columns(row.storage()?)?;
-                records.insert(record.id.clone(), record);
-            }
+        let mut statement = conn
+            .prepare_cached(&format!(
+                "SELECT {MESSAGE_COLUMNS} FROM cgka_messages WHERE id IN rarray(?1)"
+            ))
+            .storage()?;
+        let rows = statement
+            .query_map([super::message_id_array(ids)], message_columns)
+            .storage()?;
+        for row in rows {
+            let record = decode_message_columns(row.storage()?)?;
+            records.insert(record.id.clone(), record);
         }
         Ok(records)
     }
@@ -3073,10 +3066,10 @@ mod tests {
         }
     }
 
-    /// Batching must cross the SQLite bind limit, return every requested
-    /// row once, and omit missing ids without turning them into errors.
+    /// A large batch must return each stored message once in one query,
+    /// even with duplicates and missing IDs.
     #[test]
-    fn batched_messages_cross_chunks_and_omit_missing_ids() {
+    fn batched_messages_use_one_query_and_omit_missing_ids() {
         use rusqlite::trace::{TraceEvent, TraceEventCodes};
         use std::sync::atomic::{AtomicUsize, Ordering};
         static SELECTS: AtomicUsize = AtomicUsize::new(0);
@@ -3106,12 +3099,17 @@ mod tests {
             .unwrap();
         SELECTS.store(0, Ordering::Relaxed);
         let actual = store.get_messages(&ids).unwrap();
-        assert_eq!(SELECTS.load(Ordering::Relaxed), 3);
+        assert_eq!(SELECTS.load(Ordering::Relaxed), 1);
         assert_eq!(actual, expected);
+        // Rebinding the cached statement must drop the previous batch.
+        let subset = store.get_messages(&ids[..2]).unwrap();
+        assert_eq!(subset.len(), 1);
+        assert_eq!(subset[&ids[0]], expected[&ids[0]]);
+        assert_eq!(SELECTS.load(Ordering::Relaxed), 2);
         assert!(store.get_messages(&[]).unwrap().is_empty());
         assert_eq!(
             SELECTS.load(Ordering::Relaxed),
-            3,
+            2,
             "empty batches issue no query"
         );
         store
