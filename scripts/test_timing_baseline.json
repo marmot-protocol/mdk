@@ -2,9 +2,6 @@
   "version": 1,
   "comment": "Real-time waits in Rust test code, per file. Only decreases are expected; see scripts/check_test_timing_ratchet.py.",
   "files": {
-    "crates/cgka-conformance-simulator/src/app_runtime/process_io.rs": {
-      "sleep": 1
-    },
     "crates/cgka-conformance-simulator/src/app_runtime/strfry_process_scale.rs": {
       "sleep": 2
     },

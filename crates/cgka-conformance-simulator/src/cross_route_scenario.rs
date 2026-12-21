@@ -1038,28 +1038,42 @@ mod tests {
                         ScenarioStep::UpdateGroupData { pending, .. }
                             if pending == "zeta-root" || pending == "alpha-root" =>
                         {
-                            Some(crate::stable_action_id(step_index, step))
+                            Some((pending.as_str(), crate::stable_action_id(step_index, step)))
                         }
                         _ => None,
                     },
                     _ => None,
                 })
-                .collect::<BTreeSet<_>>();
-            let selectors = scenario.steps.iter().filter_map(|step| match step {
-                ScenarioStep::SetRelayEventVisibility { selector, .. } => Some(selector),
+                .collect::<BTreeMap<_, _>>();
+            let mut selectors = scenario.steps.iter().filter_map(|step| match step {
+                ScenarioStep::SetRelayEventVisibility {
+                    selector,
+                    clients,
+                    visible,
+                    relay,
+                } => Some((selector, clients, visible, relay)),
                 _ => None,
             });
-            for selector in selectors {
-                assert!(
-                    selector
-                        .action_id
-                        .as_ref()
-                        .is_some_and(|action_id| publication_actions.contains(action_id)),
-                    "{} has a stale visibility selector: {selector:?}",
+            for (root, peer, expected_visibility) in [
+                ("zeta-root", "alpha", false),
+                ("alpha-root", "yankee", false),
+                ("zeta-root", "alpha", true),
+                ("alpha-root", "yankee", true),
+            ] {
+                let (selector, clients, visible, relay) =
+                    selectors.next().expect("missing visibility step");
+                assert_eq!(relay, "relay:shared");
+                assert_eq!(clients, &[peer, "observer"]);
+                assert_eq!(*visible, expected_visibility);
+                assert_eq!(
+                    selector.action_id.as_ref(),
+                    Some(&publication_actions[root]),
+                    "{}: {root}",
                     scenario.name
                 );
                 assert!(selector.publication.is_none(), "{}", scenario.name);
             }
+            assert!(selectors.next().is_none(), "{}", scenario.name);
         }
     }
 
@@ -1070,8 +1084,16 @@ mod tests {
                 .map(|case_index| {
                     cross_route_restart_permutation_public_scenario(seed, case_index).name
                 })
-                .collect::<BTreeSet<_>>()
+                .collect::<Vec<_>>()
         };
-        assert_eq!(names(0), names(7));
+        let mut expected = CROSS_ROUTE_RESTART_PERMUTATIONS_V1.map(|entry| {
+            format!(
+                "cross-route-restart-permutations/v1/{}-{}",
+                entry.id, entry.client
+            )
+        });
+        assert_eq!(names(0), expected);
+        expected.rotate_left(7);
+        assert_eq!(names(7), expected);
     }
 }

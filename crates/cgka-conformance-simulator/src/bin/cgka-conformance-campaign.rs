@@ -903,6 +903,13 @@ mod tests {
             let case = generate_family_case(family, 42, 3).expect("family case generates");
             assert_eq!(case.seed, 42);
             assert_eq!(case.case_index, 3);
+            let expected_family = match family {
+                "adversarial-reliability/v1" => {
+                    "adversarial-reliability/losing-invite-unrecoverable/v1"
+                }
+                other => other,
+            };
+            assert_eq!(case.family_name, expected_family);
             let legacy_prefix_case = match family {
                 "send-leave/v1" => cgka_conformance_simulator::generate_send_leave_family(42, 4),
                 "convergence-e2e-delivery/v1" => {
@@ -945,6 +952,36 @@ mod tests {
             .pop()
             .expect("prefix contains requested case");
             assert_eq!(case, legacy_prefix_case);
+        }
+
+        for (family, version) in [
+            ("public-app-invite-profile-recovery/v1", "2"),
+            ("public-app-longevity/v1", "2"),
+            ("public-app-longevity-extended/v1", "2"),
+            ("public-app-retained-traffic/v1", "4"),
+            ("public-app-large-group/v1", "2"),
+            ("public-app-stateful-recovery/v1", "2"),
+            ("public-app-backlog-recovery/v1", "2"),
+            ("public-app-admin-churn/v1", "1"),
+            ("public-app-late-join/v1", "1"),
+            ("public-app-send-leave/v1", "4"),
+            ("public-app-admin-handoff/v1", "4"),
+            ("public-app-membership-reentry/v1", "4"),
+            ("public-app-offline-recovery/v1", "4"),
+            ("public-app-recovery-schedules/v1", "2"),
+            ("pq-large-group-pressure/v1", "1"),
+            ("pq-offline-catchup-pressure/v1", "1"),
+        ] {
+            let case = generate_family_case(family, 42, 3).expect("family case generates");
+            assert_eq!(case.family_name, family);
+            assert_eq!(case.generator_version, version, "{family}");
+            assert_eq!((case.seed, case.case_index), (42, 3));
+            let name = format!("{family}/case-3");
+            if family.starts_with("pq-") {
+                assert!(case.scenario.name.starts_with(&format!("{name}/")));
+            } else {
+                assert_eq!(case.scenario.name, name);
+            }
         }
     }
 
