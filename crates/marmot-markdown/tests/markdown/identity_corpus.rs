@@ -12,7 +12,7 @@ include!(concat!(
     "/../marmot-app/tests/support/identity_reference_vectors.rs"
 ));
 
-use crate::common::walk_inlines;
+use crate::common::{assert_inlines, em, image, link, nuri, strike, strong, walk_inlines};
 use marmot_markdown::{Block, Inline, NostrHrp, parse};
 
 fn expected_hrp(name: &str) -> NostrHrp {
@@ -70,25 +70,16 @@ fn markdown_recognition_matches_shared_corpus_baseline() {
 #[test]
 fn nested_entities_are_recognized_too() {
     let entity = format!("nostr:{NPUB}");
-    let cases = [
-        ("emphasis", format!("*{entity}*")),
-        ("strong", format!("**{entity}**")),
-        ("strikethrough", format!("~~{entity}~~")),
-        (
-            "link children",
-            format!("[{entity}](https://example.invalid/x.png)"),
-        ),
-        (
-            "image alt text",
-            format!("![{entity}](https://example.invalid/x.png)"),
-        ),
-    ];
-    for (name, markdown) in cases {
-        let hrps = paragraph_hrps(&markdown);
-        assert_eq!(
-            hrps,
-            vec![NostrHrp::Npub],
-            "entity nested in {name} must still be recognized"
-        );
+    let url = "https://example.invalid/x.png";
+    let child = || vec![nuri(NostrHrp::Npub, NPUB)];
+    for (markdown, wrapper) in [
+        (format!("*{entity}*"), em(child())),
+        (format!("**{entity}**"), strong(child())),
+        (format!("~~{entity}~~"), strike(child())),
+        (format!("[{entity}]({url})"), link(url, None, child())),
+        (format!("![{entity}]({url})"), image(url, None, child())),
+    ] {
+        assert_inlines(&markdown, &[wrapper]);
+        assert_eq!(paragraph_hrps(&markdown), [NostrHrp::Npub], "{markdown}");
     }
 }

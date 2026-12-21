@@ -63,13 +63,6 @@ impl RefMap {
     pub(crate) fn len(&self) -> usize {
         self.inner.as_ref().map_or(0, HashMap::len)
     }
-
-    #[cfg(test)]
-    pub(crate) fn set(&mut self, key: String, value: LinkRef) {
-        self.inner
-            .get_or_insert_with(HashMap::new)
-            .insert(key, value);
-    }
 }
 
 /// Zero-allocation raw inline text handle: either a direct slice of `input` or
@@ -2148,51 +2141,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ref_map_growth_upsert_and_unicode_keys() {
+    fn ref_map_growth_keeps_first_definition_and_unicode_keys() {
         let mut m = RefMap::default();
         assert!(m.get("").is_none() && m.is_empty());
-        let keys: Vec<String> = (0..512usize).map(|i| format!("k{i:04}")).collect();
-        for key in &keys {
-            m.set(
-                key.clone(),
+        let keys = || {
+            (0..512)
+                .map(|i| format!("k{i:04}"))
+                .chain(["", "日本語", "café", "αβ"].map(String::from))
+        };
+        for key in keys() {
+            let dest = format!("/{key}");
+            m.insert_if_absent(
+                key,
                 LinkRef {
-                    dest: key.clone(),
+                    dest,
                     title: Some("original".into()),
                 },
             );
         }
-        assert_eq!(m.len(), keys.len());
-        for key in &keys {
-            let v = m.get(key).expect("present");
-            assert_eq!(v.dest, *key);
-            assert_eq!(v.title.as_deref(), Some("original"));
-            m.set(
+        assert_eq!(m.len(), 516);
+        for key in keys() {
+            m.insert_if_absent(
                 key.clone(),
                 LinkRef {
-                    dest: key.clone(),
+                    dest: "/replacement".into(),
                     title: None,
                 },
             );
+            let value = m
+                .get(&key)
+                .expect("first definition survives growth and duplicates");
+            assert_eq!(value.dest, format!("/{key}"));
+            assert_eq!(value.title.as_deref(), Some("original"));
         }
-        assert_eq!(m.len(), keys.len());
-        for key in &keys {
-            let v = m.get(key).expect("present");
-            assert_eq!(v.dest, *key);
-            assert!(v.title.is_none());
-        }
-        for key in ["", "日本語", "café", "αβ"] {
-            m.set(
-                key.to_owned(),
-                LinkRef {
-                    dest: key.to_owned(),
-                    title: Some("Unicode or empty".into()),
-                },
-            );
-            let v = m.get(key).expect("present");
-            assert_eq!(v.dest, key);
-            assert_eq!(v.title.as_deref(), Some("Unicode or empty"));
-        }
-        assert_eq!(m.len(), keys.len() + 4);
+        assert_eq!(m.len(), 516);
         assert!(m.get("not present").is_none());
     }
 }
