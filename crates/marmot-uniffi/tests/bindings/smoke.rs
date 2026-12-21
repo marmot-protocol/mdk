@@ -769,10 +769,42 @@ async fn notification_binding_methods_are_public_and_validate_missing_accounts()
         .await
         .expect("empty wake collection should be valid");
     assert!(collected.notifications.is_empty());
-    let _subscription = kit
+    let _candidate_subscription = kit
         .subscribe_notifications()
         .await
-        .expect("empty notification subscription should be valid");
+        .expect("empty candidate-only notification subscription should be valid");
+    let subscription = kit
+        .subscribe_notification_events()
+        .await
+        .expect("empty ordered notification subscription should be valid");
+    let catch_up_id_1 = kit
+        .catch_up_accounts_with_id()
+        .await
+        .expect("empty catch-up should succeed");
+    assert!(catch_up_id_1 >= 1);
+    let event = tokio::time::timeout(std::time::Duration::from_secs(5), subscription.next_event())
+        .await
+        .expect("drain marker must arrive promptly")
+        .expect("subscription must remain open");
+    assert!(matches!(
+        event,
+        marmot_uniffi::NotificationSubscriptionEventFfi::DrainedThrough { catch_up_id }
+            if catch_up_id == catch_up_id_1
+    ));
+    let catch_up_id_2 = kit
+        .catch_up_accounts_with_id()
+        .await
+        .expect("second catch-up should succeed");
+    assert!(catch_up_id_2 > catch_up_id_1);
+    let event2 = tokio::time::timeout(std::time::Duration::from_secs(5), subscription.next_event())
+        .await
+        .expect("second drain marker must arrive promptly")
+        .expect("subscription must remain open");
+    assert!(matches!(
+        event2,
+        marmot_uniffi::NotificationSubscriptionEventFfi::DrainedThrough { catch_up_id }
+            if catch_up_id == catch_up_id_2
+    ));
 }
 
 #[tokio::test]

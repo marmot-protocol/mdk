@@ -362,7 +362,7 @@ async fn name_phone(devices: &mut Devices, group: &GroupId, label: &str) {
 
 /// Capture the existing account worker's actual host notifications.
 fn device_group_events(client: &mut AppClient) -> Vec<crate::MarmotAppEvent> {
-    let (events, mut received) = tokio::sync::broadcast::channel(16);
+    let (events, mut received) = crate::runtime::RuntimeEventSender::channel(16);
     let account_id_hex = hex::encode(client.runtime.self_id().as_slice());
     let label = client.state.label.clone();
     crate::runtime::account_worker::publish_device_group_changes(

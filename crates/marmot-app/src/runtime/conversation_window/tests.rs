@@ -1322,6 +1322,7 @@ async fn production_reconnect_backoff_keeps_conversation_captures_retryable() {
         .await
         .unwrap()
         .unwrap()
+        .result
         .unwrap();
     let recovered = sub
         .window_handle()

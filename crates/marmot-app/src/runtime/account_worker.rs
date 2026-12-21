@@ -50,7 +50,7 @@ use super::conversation_window::{
     CapturedConversation, ConversationWindowError, capture_conversation,
 };
 use super::{
-    MarmotAppEvent, RuntimeAccountError, RuntimeGroupEvent, RuntimeLifecycle,
+    MarmotAppEvent, RuntimeAccountError, RuntimeEventSender, RuntimeGroupEvent, RuntimeLifecycle,
     RuntimeMessageReceived, RuntimeProjectionUpdate, RuntimeSharedServices,
     runtime_shutdown_requested, wait_for_runtime_shutdown,
 };
@@ -395,7 +395,7 @@ pub(crate) struct AccountWorkerRuntime {
     pub(crate) account_label: String,
     pub(crate) account_id_hex: String,
     pub(crate) relay_plane: MarmotRelayPlane,
-    pub(crate) events: broadcast::Sender<MarmotAppEvent>,
+    pub(crate) events: RuntimeEventSender,
     pub(crate) lifecycle: RuntimeLifecycle,
     pub(crate) shared: RuntimeSharedServices,
     /// Fired once when the device group unlinks this device and the worker
@@ -424,9 +424,15 @@ pub(crate) enum GroupCreationRequest {
     },
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct AccountCatchUpOutcome {
+    pub(crate) start_seq: u64,
+    pub(crate) result: Result<(), AccountCatchUpFailure>,
+}
+
 pub(crate) enum AccountWorkerCommand {
     CatchUp {
-        respond: oneshot::Sender<Result<(), AccountCatchUpFailure>>,
+        respond: oneshot::Sender<AccountCatchUpOutcome>,
     },
     /// The host observed usable connectivity after an outage. Interrupt
     /// transport-failure backoff for already-durable convergence work; this
@@ -437,8 +443,8 @@ pub(crate) enum AccountWorkerCommand {
     /// Startup-coalesced catch-up response held in the same FIFO as deferred
     /// mutations so later live reads cannot bypass those mutations.
     StartupCatchUpResult {
-        result: Result<(), AccountCatchUpFailure>,
-        respond: oneshot::Sender<Result<(), AccountCatchUpFailure>>,
+        outcome: AccountCatchUpOutcome,
+        respond: oneshot::Sender<AccountCatchUpOutcome>,
     },
     RepairFullHistory {
         respond: oneshot::Sender<Result<(), AccountCatchUpFailure>>,
@@ -1241,7 +1247,7 @@ enum DeferredStartupCommand {
     Command(Box<QueuedCommand>),
     /// A `CatchUp` coalesced onto the initial catch-up, fulfilled with its
     /// result at this position in the sequence.
-    CatchUp(oneshot::Sender<Result<(), AccountCatchUpFailure>>),
+    CatchUp(oneshot::Sender<AccountCatchUpOutcome>),
 }
 
 /// While sync owns the live client, these mutations have not started. The
@@ -1681,6 +1687,7 @@ async fn run_app_runtime_account_worker(
     let mut local_submission_due = true;
     let mut local_submission_retry_at = TokioInstant::now();
     let sync_started_at = Instant::now();
+    let startup_start_seq = shared.catch_up_sequence.begin_pass();
     let mut startup_explicit_shutdown = false;
     let publish_startup_summary = |client: &mut AppClient, summary: &SyncSummary| {
         publish_app_runtime_summary_with_v5_at(
@@ -1851,7 +1858,7 @@ async fn run_app_runtime_account_worker(
         return;
     }
     let mut active_catch_up = match &catch_up_result {
-        None => Some(ActiveCatchUp::startup(sync_started_at)),
+        None => Some(ActiveCatchUp::startup(sync_started_at, startup_start_seq)),
         Some(result) => {
             wake_retained_sends_after_transport_start(
                 &mut client,
@@ -1906,7 +1913,10 @@ async fn run_app_runtime_account_worker(
                 DeferredStartupCommand::CatchUp(respond) => {
                     QueuedCommand::unobserved(match &catch_up_result {
                         Some(result) => AccountWorkerCommand::StartupCatchUpResult {
-                            result: result.clone(),
+                            outcome: AccountCatchUpOutcome {
+                                start_seq: startup_start_seq,
+                                result: result.clone(),
+                            },
                             respond,
                         },
                         None => AccountWorkerCommand::CatchUp { respond },
@@ -2962,6 +2972,8 @@ async fn run_app_runtime_account_worker(
                                         }
                                         None => FrozenStartupCatchUpReuse::FullCatchUp,
                                     };
+                                    // A reused drain includes startup events, even when
+                                    // new deliveries require another slice.
                                     let active = match reuse {
                                         FrozenStartupCatchUpReuse::SatisfiedByStartup => {
                                             shared.observer.performance().record_runtime(
@@ -2970,19 +2982,25 @@ async fn run_app_runtime_account_worker(
                                                 TelemetryOutcome::Success,
                                             );
                                             publish.account_changes(&mut client);
-                                            let _ = reply(respond, Ok(()), &client);
+                                            let outcome = AccountCatchUpOutcome {
+                                                start_seq: startup_start_seq,
+                                                result: Ok(()),
+                                            };
+                                            let _ = reply(respond, outcome, &client);
                                             None
                                         }
                                         FrozenStartupCatchUpReuse::DrainWithoutReactivation => Some(
                                             ActiveCatchUp::start_reusing_activation(
                                                 respond,
                                                 shared.observer.performance(),
+                                                startup_start_seq,
                                             ),
                                         ),
                                         FrozenStartupCatchUpReuse::FullCatchUp => Some(
                                             ActiveCatchUp::start(
                                                 respond,
                                                 shared.observer.performance(),
+                                                shared.catch_up_sequence.begin_pass(),
                                             ),
                                         ),
                                     };
@@ -5169,7 +5187,8 @@ struct AccountWorkerCatchUpContext<'a> {
 /// ordinary drain slices (mdk#2356). Responders are never answered until a
 /// slice reaches quiescence, overflow, or failure.
 struct ActiveCatchUp {
-    responders: Vec<oneshot::Sender<Result<(), AccountCatchUpFailure>>>,
+    responders: Vec<oneshot::Sender<AccountCatchUpOutcome>>,
+    start_seq: u64,
     started_at: Instant,
     observation: Option<marmot_observability::Observation>,
     activated: bool,
@@ -5179,11 +5198,13 @@ struct ActiveCatchUp {
 
 impl ActiveCatchUp {
     fn start(
-        respond: oneshot::Sender<Result<(), AccountCatchUpFailure>>,
+        respond: oneshot::Sender<AccountCatchUpOutcome>,
         telemetry: &marmot_observability::PerformanceRecorder,
+        start_seq: u64,
     ) -> Self {
         Self {
             responders: vec![respond],
+            start_seq,
             started_at: Instant::now(),
             observation: Some(telemetry.observe(RuntimeOp::WorkerCatchUp)),
             activated: false,
@@ -5193,18 +5214,20 @@ impl ActiveCatchUp {
     }
 
     fn start_reusing_activation(
-        respond: oneshot::Sender<Result<(), AccountCatchUpFailure>>,
+        respond: oneshot::Sender<AccountCatchUpOutcome>,
         telemetry: &marmot_observability::PerformanceRecorder,
+        start_seq: u64,
     ) -> Self {
         Self {
             activated: true,
-            ..Self::start(respond, telemetry)
+            ..Self::start(respond, telemetry, start_seq)
         }
     }
 
-    fn startup(started_at: Instant) -> Self {
+    fn startup(started_at: Instant, start_seq: u64) -> Self {
         Self {
             responders: Vec::new(),
+            start_seq,
             started_at,
             observation: None,
             activated: true,
@@ -5215,7 +5238,7 @@ impl ActiveCatchUp {
 
     fn coalesce(
         &mut self,
-        respond: oneshot::Sender<Result<(), AccountCatchUpFailure>>,
+        respond: oneshot::Sender<AccountCatchUpOutcome>,
         telemetry: &marmot_observability::PerformanceRecorder,
     ) {
         telemetry.record_runtime(
@@ -5544,9 +5567,13 @@ async fn run_account_worker_catch_up_slice(
     // A job that parked or reopened recovery debt announces it before the
     // caller, who may re-read the notices at once, gets its answer.
     context.publish.account_changes(client);
+    let outcome = AccountCatchUpOutcome {
+        start_seq: active.start_seq,
+        result,
+    };
     if !active.startup || !client.device_unlinked() {
         for respond in active.responders {
-            let _ = reply(respond, result.clone(), client);
+            let _ = reply(respond, outcome.clone(), client);
         }
     }
     if active.startup {
@@ -5557,7 +5584,7 @@ async fn run_account_worker_catch_up_slice(
                 Some(match command {
                     AccountWorkerCommand::CatchUp { respond } => {
                         AccountWorkerCommand::StartupCatchUpResult {
-                            result: result.clone(),
+                            outcome: outcome.clone(),
                             respond,
                         }
                     }
@@ -5575,7 +5602,7 @@ async fn run_account_worker_catch_up_slice(
     }
     CatchUpSliceOutcome {
         active: None,
-        startup_finished: active.startup.then_some(result.is_ok()),
+        startup_finished: active.startup.then_some(retry_after_response),
         local_submission_woke,
         worker_stopped,
     }
@@ -6439,7 +6466,7 @@ pub(crate) async fn startup_hydration_confirm_rejoin_defers_for_test(
     welcome_id: &cgka_traits::MessageId,
     token: &[u8],
 ) -> bool {
-    let (events, _) = broadcast::channel(16);
+    let (events, _) = RuntimeEventSender::channel(16);
     let mut deferred = Vec::new();
     let mut setup = None;
     let (respond, _rx) = oneshot::channel();
@@ -7868,14 +7895,14 @@ fn acknowledge_hydration(
 
 #[derive(Clone, Copy)]
 struct WorkerEvents<'a> {
-    events: &'a broadcast::Sender<MarmotAppEvent>,
+    events: &'a RuntimeEventSender,
     account_id_hex: &'a str,
     account_label: &'a str,
 }
 
 impl<'a> WorkerEvents<'a> {
     fn new(
-        events: &'a broadcast::Sender<MarmotAppEvent>,
+        events: &'a RuntimeEventSender,
         account_id_hex: &'a str,
         account_label: &'a str,
     ) -> Self {
@@ -8396,9 +8423,9 @@ fn account_worker_command_future<'a>(
                 true
             })
         }
-        AccountWorkerCommand::StartupCatchUpResult { result, respond } => {
+        AccountWorkerCommand::StartupCatchUpResult { outcome, respond } => {
             crate::client::boxed(move || async move {
-                let _ = reply(respond, result, client);
+                let _ = reply(respond, outcome, client);
                 true
             })
         }
@@ -8503,6 +8530,7 @@ fn account_worker_command_future<'a>(
             })
         }
         AccountWorkerCommand::CatchUp { respond } => crate::client::boxed(move || async move {
+            let start_seq = shared.catch_up_sequence.begin_pass();
             let sync_started_at = Instant::now();
             let result = match client.sync_automatically_with_partial_progress().await {
                 Ok(summary) => {
@@ -8537,7 +8565,7 @@ fn account_worker_command_future<'a>(
                     .map(AccountCatchUpFailure::classification),
             );
             let retry_after_response = result.is_ok();
-            let _ = reply(respond, result, client);
+            let _ = reply(respond, AccountCatchUpOutcome { start_seq, result }, client);
             if retry_after_response {
                 client
                     .retry_pending_push_registration_shares_best_effort()
@@ -11567,18 +11595,14 @@ impl RuntimeSummaryPublication {
 /// Broadcast committed projection progress without retaining snapshots. Only
 /// bounded aggregate counts remain for the existing v5 publication outcome.
 struct ProjectionPublicationProgress {
-    events: broadcast::Sender<MarmotAppEvent>,
+    events: RuntimeEventSender,
     account_id_hex: String,
     account_label: String,
     publication: std::sync::Mutex<RuntimeSummaryPublication>,
 }
 
 impl ProjectionPublicationProgress {
-    fn new(
-        events: broadcast::Sender<MarmotAppEvent>,
-        account_id_hex: &str,
-        account_label: &str,
-    ) -> Self {
+    fn new(events: RuntimeEventSender, account_id_hex: &str, account_label: &str) -> Self {
         Self {
             events,
             account_id_hex: account_id_hex.to_owned(),
@@ -11605,7 +11629,7 @@ impl ProjectionPublicationProgress {
 
 fn publish_app_runtime_summary(
     at: Emit<'_>,
-    events: &broadcast::Sender<MarmotAppEvent>,
+    events: &RuntimeEventSender,
     account_id_hex: &str,
     account_label: &str,
     summary: &SyncSummary,
@@ -11718,7 +11742,7 @@ fn record_runtime_publication(
 fn publish_app_runtime_summary_with_v5_at(
     unpublished: Option<Unpublished>,
     client: &mut AppClient,
-    events: &broadcast::Sender<MarmotAppEvent>,
+    events: &RuntimeEventSender,
     account_id_hex: &str,
     account_label: &str,
     summary: &SyncSummary,
@@ -11738,7 +11762,7 @@ fn publish_app_runtime_summary_with_v5_at(
 
 pub(super) fn publish_app_runtime_projection_update(
     at: Emit<'_>,
-    events: &broadcast::Sender<MarmotAppEvent>,
+    events: &RuntimeEventSender,
     account_id_hex: &str,
     account_label: &str,
     update: AppProjectionUpdate,
@@ -11756,7 +11780,7 @@ pub(super) fn publish_app_runtime_projection_update(
 
 fn publish_created_group(
     at: Emit<'_>,
-    events: &broadcast::Sender<MarmotAppEvent>,
+    events: &RuntimeEventSender,
     account_id_hex: &str,
     account_label: &str,
     created: &CanonicalCreatedGroup,
@@ -11792,7 +11816,7 @@ fn publish_created_group(
 /// its chat reports its new state (mdk#3566).
 fn publish_settled_invitations(
     client: &mut AppClient,
-    events: &broadcast::Sender<MarmotAppEvent>,
+    events: &RuntimeEventSender,
     account_id_hex: &str,
     account_label: &str,
 ) {
@@ -11818,7 +11842,7 @@ fn publish_settled_invitations(
 async fn serve_runner_turn(
     turn: RunnerTurn,
     client: &mut AppClient,
-    events: &broadcast::Sender<MarmotAppEvent>,
+    events: &RuntimeEventSender,
     account_id_hex: &str,
     account_label: &str,
     maintenance_due_dirty: &mut bool,
@@ -11867,7 +11891,7 @@ fn publish_settled_recovery_copies(client: &mut AppClient, publish: WorkerEvents
 /// reconnect, maintenance and every command and delivery announce them.
 pub(crate) fn publish_device_group_changes(
     client: &mut AppClient,
-    events: &broadcast::Sender<MarmotAppEvent>,
+    events: &RuntimeEventSender,
     account_id_hex: &str,
     account_label: &str,
 ) {
@@ -11928,7 +11952,7 @@ pub(crate) fn publish_device_group_changes(
 
 fn drive_pairing_with_notifications<'a>(
     client: &'a mut AppClient,
-    events: &'a broadcast::Sender<MarmotAppEvent>,
+    events: &'a RuntimeEventSender,
     account_id_hex: &'a str,
     account_label: &'a str,
 ) -> impl Future<Output = ()> + 'a {
@@ -11949,7 +11973,7 @@ fn drive_pairing_with_notifications<'a>(
 /// client publishes its own once it resumes A.
 fn take_read_state_of_dropped_client(
     client: &mut AppClient,
-    events: &broadcast::Sender<MarmotAppEvent>,
+    events: &RuntimeEventSender,
     account_id_hex: &str,
     account_label: &str,
 ) -> Option<Box<crate::client::read_state::ReadStateSlot>> {
@@ -11977,7 +12001,7 @@ fn take_read_state_of_dropped_client(
 /// device-group seams after.
 fn publish_device_link_activity_change(
     client: &mut AppClient,
-    events: &broadcast::Sender<MarmotAppEvent>,
+    events: &RuntimeEventSender,
     account_id_hex: &str,
     account_label: &str,
 ) {
@@ -12004,7 +12028,7 @@ fn publish_device_link_activity_change(
 /// reconciliation rather than lose the announcement.
 fn publish_relay_health_change(
     client: &mut AppClient,
-    events: &broadcast::Sender<MarmotAppEvent>,
+    events: &RuntimeEventSender,
     account_id_hex: &str,
     account_label: &str,
     relay_check_state: &watch::Sender<crate::relay_health::CheckSnapshot>,
@@ -12123,7 +12147,7 @@ fn publish_relay_check_state(
 /// seams as [`publish_device_group_changes`].
 fn publish_sign_in_changes(
     client: &mut AppClient,
-    events: &broadcast::Sender<MarmotAppEvent>,
+    events: &RuntimeEventSender,
     account_id_hex: &str,
     account_label: &str,
 ) {
@@ -12161,7 +12185,7 @@ fn publish_sign_in_changes(
 
 pub(crate) fn publish_app_runtime_group_state_updated(
     at: Emit<'_>,
-    events: &broadcast::Sender<MarmotAppEvent>,
+    events: &RuntimeEventSender,
     account_id_hex: &str,
     account_label: &str,
     group_id: &GroupId,
@@ -12281,7 +12305,7 @@ pub(crate) enum Unpublished {
 
 /// Send one host event from the account worker, publishing A first at a
 /// quiescent point; whether any subscriber received it.
-fn emit(at: Emit<'_>, events: &broadcast::Sender<MarmotAppEvent>, event: MarmotAppEvent) -> bool {
+fn emit(at: Emit<'_>, events: &RuntimeEventSender, event: MarmotAppEvent) -> bool {
     if let Emit::Quiescent(client) = at {
         client.publish_read_state();
     }
@@ -12416,7 +12440,7 @@ mod tests {
                 recipient_hex: "cd".repeat(32),
                 recorded_at: 1,
             });
-        let (events, mut received) = broadcast::channel(16);
+        let (events, mut received) = RuntimeEventSender::channel(16);
         WorkerEvents::new(&events, "alice-id", "alice")
             .publish_client_pending_projection_updates(&mut client);
         let mut announced = Vec::new();
@@ -13052,7 +13076,7 @@ mod tests {
             .operation
             .expect("eligible fixture members");
         let epoch = client.runtime.group_record(&group_id).unwrap().epoch;
-        let (events, mut received) = broadcast::channel(16);
+        let (events, mut received) = RuntimeEventSender::channel(16);
         let worker_events = WorkerEvents::new(&events, &account.account_id_hex, "alice");
         worker_events.publish_client_pending_projection_updates(&mut client);
         while received.try_recv().is_ok() {}
@@ -13167,7 +13191,7 @@ mod tests {
                 .unwrap()
         };
         arm(epoch);
-        let (events, mut received) = broadcast::channel(16);
+        let (events, mut received) = RuntimeEventSender::channel(16);
         let publish = |client: &mut AppClient| {
             WorkerEvents::new(&events, &account.account_id_hex, "alice")
                 .publish_client_pending_projection_updates(client);
@@ -13238,7 +13262,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (app, _) = alice_app(&dir);
         let mut client = app.client("alice").await.unwrap();
-        let (events, _) = broadcast::channel(16);
+        let (events, _) = RuntimeEventSender::channel(16);
         let mut deferred = Vec::new();
         let mut setup = None;
         let id = cgka_traits::MessageId::new(vec![0x75; 32]);
@@ -13376,7 +13400,7 @@ mod tests {
         let welcome_id = cgka_traits::MessageId::new(hex::decode(&offer.welcome_id_hex).unwrap());
         let token = hex::decode(&offer.local_state_token).unwrap();
 
-        let (events, _) = broadcast::channel(16);
+        let (events, _) = RuntimeEventSender::channel(16);
         let shared = RuntimeSharedServices::default();
         let mut scheduled_convergence = ScheduledConvergence::new(Duration::ZERO);
         let unit = WorkerUnitGauge::default();
@@ -13872,7 +13896,7 @@ mod tests {
         let shared = RuntimeSharedServices::default();
         let startup = Arc::new(tokio::sync::Barrier::new(2));
         shared.set_next_startup_sync_barrier(startup.clone());
-        let (events, _) = broadcast::channel(8);
+        let (events, _) = RuntimeEventSender::channel(8);
         let (ready, readiness) = oneshot::channel();
         let (shutdown, shutdown_rx) = oneshot::channel();
         let (read_state_tx, read_state) = crate::client::read_state::read_state_channel();
@@ -14280,7 +14304,7 @@ mod tests {
         // seam that publishes a summary publishes it. Without this fan-out the
         // signal would stop inside the client — the silent failure the
         // escalation exists to end.
-        let (events, mut subscriber) = broadcast::channel(4);
+        let (events, mut subscriber) = RuntimeEventSender::channel(4);
         let summary = SyncSummary {
             epoch_stall_escalations: vec![crate::EpochStallEscalation {
                 group_id: test_group_id(3),
@@ -14319,7 +14343,7 @@ mod tests {
 
     #[test]
     fn summary_publication_reports_no_subscriber_without_relabeling_app_commit() {
-        let (events, receiver) = broadcast::channel(4);
+        let (events, receiver) = RuntimeEventSender::channel(4);
         drop(receiver);
         let summary = SyncSummary {
             epoch_stall_escalations: vec![crate::EpochStallEscalation {
@@ -14601,7 +14625,7 @@ mod tests {
         .unwrap();
         assert!(client.has_pending_push_registration_work());
         let shared = RuntimeSharedServices::default();
-        let (events, _) = broadcast::channel(8);
+        let (events, _) = RuntimeEventSender::channel(8);
         let (commands, mut received) = test_worker_channel(2);
         let mut scheduled = ScheduledRetry::new(RetryWork::PushRegistration);
         relay.block_next_publish();

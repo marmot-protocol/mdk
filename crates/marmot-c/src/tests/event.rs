@@ -448,3 +448,65 @@ fn device_link_activity_change_carries_only_its_account_and_frees_deeply() {
     }
     assert_eq!(audit::live_allocations(), before);
 }
+
+#[test]
+fn notification_subscription_event_deep_frees_both_variants() {
+    use crate::commands::marmot_notification_subscription_event_free;
+    use crate::types::notification::MarmotNotificationSubscriptionEvent;
+    use marmot_uniffi::conversions::{
+        NotificationSubscriptionEventFfi, NotificationTrafficClassFfi, NotificationTriggerFfi,
+        NotificationUpdateFfi, NotificationUserFfi,
+    };
+
+    let _guard = audit::test_lock();
+    let start = audit::live_allocations();
+
+    let drained = MarmotNotificationSubscriptionEvent::from(
+        NotificationSubscriptionEventFfi::DrainedThrough { catch_up_id: 9 },
+    );
+    assert!(matches!(
+        drained,
+        MarmotNotificationSubscriptionEvent::DrainedThrough { catch_up_id: 9 }
+    ));
+    unsafe { marmot_notification_subscription_event_free(boxed(drained)) };
+
+    let candidate =
+        MarmotNotificationSubscriptionEvent::from(NotificationSubscriptionEventFfi::Notification {
+            update: NotificationUpdateFfi {
+                notification_key: "nk".into(),
+                conversation_key: "ck".into(),
+                trigger: NotificationTriggerFfi::NewMessage,
+                traffic_class: NotificationTrafficClassFfi::Standard,
+                account_ref: "alice".into(),
+                account_id_hex: "aa".repeat(32),
+                group_id_hex: "bb".repeat(16),
+                group_name: Some("Group".into()),
+                is_dm: false,
+                is_mention: false,
+                message_id_hex: Some("cc".repeat(32)),
+                sender: NotificationUserFfi {
+                    account_id_hex: "dd".repeat(32),
+                    display_name: Some("Sender".into()),
+                    picture_url: None,
+                },
+                receiver: NotificationUserFfi {
+                    account_id_hex: "aa".repeat(32),
+                    display_name: Some("Alice".into()),
+                    picture_url: None,
+                },
+                preview_text: Some("hello".into()),
+                sticker: None,
+                reaction_emoji: None,
+                reacted_to_preview: None,
+                timestamp_ms: 1_700_000_000_000,
+                is_from_self: false,
+            },
+        });
+    assert!(matches!(
+        candidate,
+        MarmotNotificationSubscriptionEvent::Notification { .. }
+    ));
+    unsafe { marmot_notification_subscription_event_free(boxed(candidate)) };
+
+    assert_eq!(audit::live_allocations(), start);
+}

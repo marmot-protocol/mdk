@@ -183,6 +183,9 @@ group's relays stay the same.
   registration. Callback item pointers are borrowed and valid only for
   the duration of the call; `user_data` must outlive every possible
   callback invocation (clear/free do not wait for a running callback).
+- To end a wake after catch-up, open [the notification event stream](API-GUIDE.md#marmot_subscribe_notification_events)
+  before catch-up. Read only with `marmot_notifications_subscription_next_event` and wait for the exact ID from
+  `marmot_catch_up_accounts_with_id`. Keep a deadline because incomplete drains can leave the marker unavailable.
 - Free every subscription handle before the client that created it, and never free an object while another call uses
   it.
 

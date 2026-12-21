@@ -189,7 +189,7 @@ use crate::TimelineMessageChange;
 
 #[derive(Clone)]
 pub struct MarmotAppRuntime {
-    pub(crate) events: broadcast::Sender<MarmotAppEvent>,
+    pub(crate) events: RuntimeEventSender,
     /// The listener every notification wake of a wake-collection runtime
     /// (`CursorPersistence::Frozen`) drains; `None` for any other runtime,
     /// whose wakes each listen for themselves. See `WakeNotificationListener`.
@@ -253,7 +253,7 @@ impl ShutdownTestStall {
 #[derive(Clone)]
 pub struct AccountManager {
     app: MarmotApp,
-    events: broadcast::Sender<MarmotAppEvent>,
+    events: RuntimeEventSender,
     shared: RuntimeSharedServices,
     workers: Arc<Mutex<HashMap<String, ManagedAccountWorker>>>,
     worker_reapers: Arc<StdMutex<Vec<TrackedWorkerReaper>>>,
@@ -267,6 +267,152 @@ pub struct AccountManager {
     reconcile_invocations: Arc<std::sync::atomic::AtomicU64>,
     invite_catch_up_tasks: Arc<StdMutex<InviteCatchUpTasks>>,
     nip46_adoption_owner: Arc<()>,
+}
+
+#[derive(Clone)]
+pub(crate) struct RuntimeEventSender {
+    events: broadcast::Sender<MarmotAppEvent>,
+    notification_events: broadcast::Sender<NotificationInput>,
+}
+
+#[derive(Clone)]
+enum NotificationInput {
+    Event(Box<MarmotAppEvent>),
+    CatchUpCompleted(u64),
+}
+
+impl RuntimeEventSender {
+    pub(crate) fn channel(capacity: usize) -> (Self, broadcast::Receiver<MarmotAppEvent>) {
+        let (events, receiver) = broadcast::channel(capacity);
+        let (notification_events, _) = broadcast::channel(capacity);
+        (
+            Self {
+                events,
+                notification_events,
+            },
+            receiver,
+        )
+    }
+
+    pub(crate) fn send(
+        &self,
+        event: MarmotAppEvent,
+    ) -> Result<usize, broadcast::error::SendError<()>> {
+        // Skip the clone when nobody has opted in. A subscriber registers
+        // under the catch-up sequence lock before any pass it can certify
+        // begins, so every event from such a pass sees the new receiver.
+        let notification_readers = if self.notification_events.receiver_count() == 0 {
+            0
+        } else {
+            self.notification_events
+                .send(NotificationInput::Event(Box::new(event.clone())))
+                .unwrap_or_default()
+        };
+        match self.events.send(event) {
+            Ok(readers) => Ok(readers + notification_readers),
+            Err(_) if notification_readers > 0 => Ok(notification_readers),
+            Err(_) => Err(broadcast::error::SendError(())),
+        }
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<MarmotAppEvent> {
+        self.events.subscribe()
+    }
+
+    #[cfg(test)]
+    fn receiver_count(&self) -> usize {
+        self.events.receiver_count()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.events.is_empty() && self.notification_events.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct CatchUpSequenceState {
+    last_completed: u64,
+    last_started: u64,
+    /// Bounded `(catch_up_id, start_seq)` ledger for recently published
+    /// completions, kept sorted by `catch_up_id`.
+    completed_start_seqs: std::collections::VecDeque<(u64, u64)>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct CatchUpSequenceTracker(Arc<StdMutex<CatchUpSequenceState>>);
+
+impl CatchUpSequenceTracker {
+    const RETAINED_COMPLETIONS: usize = RUNTIME_EVENT_CAPACITY * 2;
+
+    pub(crate) fn begin_pass(&self) -> u64 {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.last_started = state
+            .last_started
+            .checked_add(1)
+            .expect("catch-up start sequence overflow");
+        state.last_started
+    }
+
+    pub(crate) fn publish_completed(&self, events: &RuntimeEventSender, start_seq: u64) -> u64 {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.last_completed = state
+            .last_completed
+            .checked_add(1)
+            .expect("catch-up id overflow");
+        let catch_up_id = state.last_completed;
+        state
+            .completed_start_seqs
+            .push_back((catch_up_id, start_seq));
+        while state.completed_start_seqs.len() > Self::RETAINED_COMPLETIONS {
+            state.completed_start_seqs.pop_front();
+        }
+        let _ = events
+            .notification_events
+            .send(NotificationInput::CatchUpCompleted(catch_up_id));
+        catch_up_id
+    }
+
+    fn subscribe_with_baseline<T>(
+        &self,
+        event_sender: &broadcast::Sender<T>,
+    ) -> (broadcast::Receiver<T>, u64, u64) {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            event_sender.subscribe(),
+            state.last_completed,
+            state.last_started,
+        )
+    }
+
+    pub(crate) fn lag_watermarks(&self) -> (u64, u64) {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.last_completed, state.last_started)
+    }
+
+    pub(crate) fn start_seq_for(&self, catch_up_id: u64) -> Option<u64> {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .completed_start_seqs
+            .binary_search_by_key(&catch_up_id, |(id, _)| *id)
+            .ok()
+            .map(|idx| state.completed_start_seqs[idx].1)
+    }
 }
 
 #[derive(Default)]
@@ -504,6 +650,8 @@ pub(crate) struct LiveReceiptFaultTarget {
 
 #[derive(Clone)]
 pub struct RuntimeSharedServices {
+    /// Orders worker drains, subscription attachment and completion markers.
+    catch_up_sequence: CatchUpSequenceTracker,
     /// Every production runtime points at the same process capacity. The
     /// indirection permits explicit isolation of capacity-sensitive fixtures.
     recovery_credits: Arc<StdMutex<Arc<account_worker::recovery_credits::RecoveryCreditPool>>>,
@@ -638,6 +786,7 @@ impl MessageSubscriptionSeenIds {
 impl Default for RuntimeSharedServices {
     fn default() -> Self {
         Self {
+            catch_up_sequence: CatchUpSequenceTracker::default(),
             recovery_credits: Arc::new(StdMutex::new(
                 account_worker::recovery_credits::shared_recovery_credit_pool(),
             )),
@@ -759,6 +908,7 @@ impl RuntimeSharedServices {
             audit_retention.clone(),
         );
         Self {
+            catch_up_sequence: CatchUpSequenceTracker::default(),
             recovery_credits: Arc::new(StdMutex::new(
                 account_worker::recovery_credits::shared_recovery_credit_pool(),
             )),
@@ -1981,7 +2131,7 @@ pub enum MarmotAppEvent {
 
 impl MarmotAppRuntime {
     pub fn new(app: MarmotApp) -> Self {
-        let (events, _) = broadcast::channel(RUNTIME_EVENT_CAPACITY);
+        let (events, _) = RuntimeEventSender::channel(RUNTIME_EVENT_CAPACITY);
         let wake_listener = (app.cursor_persistence() == crate::CursorPersistence::Frozen)
             .then(|| Arc::new(Mutex::new(WakeNotificationListener::new(&events))));
         let shared = RuntimeSharedServices::for_app(&app);
@@ -2248,9 +2398,7 @@ impl MarmotAppRuntime {
     }
 
     pub async fn catch_up_accounts(&self) -> Result<(), AppError> {
-        let result = self.accounts.catch_up_accounts().await.map(|_| ());
-        self.spawn_moderation_report_retries();
-        result
+        self.catch_up_accounts_reporting().await.map(|_| ())
     }
 
     /// Notify every running account worker that the host has observed usable
@@ -2369,6 +2517,8 @@ impl MarmotAppRuntime {
                 }
             }
 
+            // A live delivery can arrive after this catch-up pass. Keep receiving
+            // throughout the wake budget because the triggering event is unknown.
             let notifications = listener.collect(&self.accounts.app, remaining).await;
             BackgroundNotificationCollection {
                 status: if notifications.is_empty() {
@@ -7744,6 +7894,10 @@ impl MarmotAppRuntime {
 pub struct CatchUpAccountsSummary {
     /// Number of running account workers that received a catch-up command.
     pub accounts_considered: usize,
+    /// Monotonically increasing identifier assigned after every running account
+    /// worker answered this pass (mdk#3863). The opt-in notification stream can
+    /// report [`crate::NotificationSubscriptionEvent::DrainedThrough`] for this ID.
+    pub catch_up_id: u64,
 }
 
 fn is_transient_account_catch_up_error(error: &AppError) -> bool {
@@ -7770,6 +7924,7 @@ fn is_transient_account_catch_up_error(error: &AppError) -> bool {
 async fn run_account_catch_up_pass(
     commands: Vec<WorkerCommands>,
     response_wait: Duration,
+    earliest_start_seq: &mut Option<u64>,
 ) -> Vec<(WorkerCommands, Result<(), AppError>)> {
     let mut responses = Vec::with_capacity(commands.len());
     let mut outcomes = Vec::with_capacity(commands.len());
@@ -7787,8 +7942,15 @@ async fn run_account_catch_up_pass(
     }
     for (command, response) in responses {
         let outcome = match timeout(response_wait, response).await {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(failure))) => Err(AppError::AccountCatchUp(failure)),
+            Ok(Ok(outcome)) => {
+                // A failed attempt can also have published a partial result.
+                *earliest_start_seq = Some(
+                    earliest_start_seq
+                        .unwrap_or(outcome.start_seq)
+                        .min(outcome.start_seq),
+                );
+                outcome.result.map_err(AppError::AccountCatchUp)
+            }
             Ok(Err(_)) => Err(AppError::TransportClosed),
             Err(_) => Err(AppError::AccountCatchUp(AccountCatchUpFailure::new(
                 "account worker catch-up timed out".into(),
@@ -7807,13 +7969,16 @@ async fn catch_up_account_commands_with_retry(
     commands: Vec<WorkerCommands>,
     response_wait: Duration,
     retry_delays: &[Duration],
-) -> Result<(), AppError> {
+) -> Result<Option<u64>, AppError> {
     let mut pending_commands = commands;
     let mut retry_delays = retry_delays.iter();
+    let mut earliest_start_seq = None;
     let mut first_terminal_error = None;
 
     loop {
-        let outcomes = run_account_catch_up_pass(pending_commands, response_wait).await;
+        let outcomes =
+            run_account_catch_up_pass(pending_commands, response_wait, &mut earliest_start_seq)
+                .await;
         let mut retry_commands = Vec::new();
         let mut first_retryable_error = None;
         for (command, outcome) in outcomes {
@@ -7831,7 +7996,7 @@ async fn catch_up_account_commands_with_retry(
         }
 
         if retry_commands.is_empty() {
-            return first_terminal_error.map_or(Ok(()), Err);
+            return first_terminal_error.map_or(Ok(earliest_start_seq), Err);
         }
         let Some(retry_delay) = retry_delays.next() else {
             return Err(first_terminal_error
@@ -7913,7 +8078,7 @@ impl AccountManager {
 impl AccountManager {
     fn new(
         app: MarmotApp,
-        events: broadcast::Sender<MarmotAppEvent>,
+        events: RuntimeEventSender,
         shared: RuntimeSharedServices,
         setup: onboarding::SetupState,
     ) -> Self {
@@ -7937,6 +8102,47 @@ impl AccountManager {
             })),
             nip46_adoption_owner: Arc::new(()),
         }
+    }
+
+    /// Attach a broadcast receiver and read `(last_completed, last_started)`
+    /// under the same guard that serializes catch-up start and marker
+    /// publication. Any pass already completed (`<= last_completed`) or already
+    /// in flight (`<= last_started`) when the receiver attached may have
+    /// published candidates before attachment, so the subscription withholds
+    /// its `DrainedThrough` marker; passes that start after attachment are
+    /// reported normally.
+    fn subscribe_notifications_with_catch_up_baseline(
+        &self,
+    ) -> (broadcast::Receiver<NotificationInput>, u64, u64) {
+        self.shared
+            .catch_up_sequence
+            .subscribe_with_baseline(&self.events.notification_events)
+    }
+
+    pub(crate) fn catch_up_sequence_tracker(&self) -> CatchUpSequenceTracker {
+        self.shared.catch_up_sequence.clone()
+    }
+
+    fn publish_catch_up_completed_for(&self, start_seq: u64) -> u64 {
+        self.shared
+            .catch_up_sequence
+            .publish_completed(&self.events, start_seq)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_catch_up_pass_for_test(&self) -> u64 {
+        self.shared.catch_up_sequence.begin_pass()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_catch_up_completed_for_test(&self, start_seq: u64) -> u64 {
+        self.publish_catch_up_completed_for(start_seq)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_catch_up_completed(&self) -> u64 {
+        let start_seq = self.shared.catch_up_sequence.begin_pass();
+        self.publish_catch_up_completed_for(start_seq)
     }
 
     #[cfg(test)]
@@ -9149,14 +9355,17 @@ impl AccountManager {
         let started_at = Instant::now();
         let result = async {
             self.shared.lifecycle().ensure_running()?;
+            let pass_start_seq = self.shared.catch_up_sequence.begin_pass();
             let reconcile_result = self.reconcile().await;
             let commands = self.running_account_commands().await;
             let accounts_considered = commands.len();
-            let catch_up_result = self.catch_up_account_commands(commands).await;
-            catch_up_result?;
+            let worker_start_seq = self.catch_up_account_commands(commands).await?;
             reconcile_result?;
+            let earliest_start_seq = pass_start_seq.min(worker_start_seq.unwrap_or(pass_start_seq));
+            let catch_up_id = self.publish_catch_up_completed_for(earliest_start_seq);
             Ok(CatchUpAccountsSummary {
                 accounts_considered,
+                catch_up_id,
             })
         }
         .await;
@@ -9214,7 +9423,7 @@ impl AccountManager {
     async fn catch_up_account_commands(
         &self,
         commands: Vec<WorkerCommands>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Option<u64>, AppError> {
         self.shared.lifecycle().ensure_running()?;
         catch_up_account_commands_with_retry(
             commands,
@@ -11105,7 +11314,7 @@ struct WakeNotificationListener {
 }
 
 impl WakeNotificationListener {
-    fn new(events: &broadcast::Sender<MarmotAppEvent>) -> Self {
+    fn new(events: &RuntimeEventSender) -> Self {
         // Read before subscribing, so the receiver misses nothing newer.
         let recovery_watermark = notifications::unix_now_seconds();
         Self {

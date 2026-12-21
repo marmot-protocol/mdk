@@ -258,6 +258,7 @@ pub use crate::handles::marmot_message_draft_revision_includes_chat_list_version
                 ) => "out_list",
                 ("GroupStateSubscription", "snapshot") => "out_record",
                 (_, "next_update") => "out_update",
+                (_, "next_event") => "out_event",
                 _ => "out",
             };
             let args = self.stream_arguments(method)?;
@@ -267,7 +268,7 @@ pub use crate::handles::marmot_message_draft_revision_includes_chat_list_version
             );
             params.push_str(&args.params);
             let mut call = format!("sub.inner.{op}({})", args.values);
-            let delivery = if matches!(op, "next" | "next_update") {
+            let delivery = if matches!(op, "next" | "next_update" | "next_event") {
                 ensure!(
                     optional && method.is_async() && method.arguments().is_empty(),
                     "unsupported {name}::{op} read"
