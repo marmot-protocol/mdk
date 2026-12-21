@@ -991,6 +991,13 @@ impl StorageProvider for FlakyGroupRecordStorage {
 
     forward_provider!();
 
+    fn group_write_generation(
+        &self,
+        group_id: &GroupId,
+    ) -> Option<cgka_traits::storage::GroupWriteGeneration> {
+        self.inner.group_write_generation(group_id)
+    }
+
     fn mls_storage_failure(
         &self,
         error: &cgka_traits::storage::MlsStorageError<Self>,
@@ -1755,20 +1762,35 @@ fn retry_keeps_group_quarantined_when_still_unhealthy() {
 }
 
 /// A retry that fails *after* hydration wrote the epoch entry must leave none
-/// behind. `live_group_ids` filters on entry presence, so a surviving entry
-/// projects a still-quarantined group as healthy and the account maintenance
-/// sweep reaches it. The open-time path clears the entry inside
-/// `quarantine_stored_group_on_hydrate`; the retry arm has to clear it itself,
-/// because it deliberately skips that path's quarantine event.
+/// behind.
 #[test]
 fn failed_retry_clears_the_epoch_entry_hydration_already_wrote() {
     let storage = FlakyGroupRecordStorage::in_memory();
     let mut initial = build_engine(storage.clone());
     let group_id = create_confirmed_group(&mut initial);
+    let epoch = initial.epoch(&group_id).unwrap();
+    assert_eq!(
+        initial.epoch_state(&group_id),
+        Some(cgka_traits::EpochState::Stable { epoch })
+    );
+    let stable = initial.group_change_generations([&group_id]);
+    let writes = storage.group_write_generation(&group_id).unwrap();
     drop(initial);
 
-    storage.set_fail_get_group(true);
     let mut reopened = build_engine(storage.clone());
+    assert_eq!(reopened.epoch_state(&group_id), None);
+    let empty = reopened.group_change_generations([&group_id]);
+    assert_eq!(
+        storage.group_write_generation(&group_id).unwrap().state,
+        writes.state
+    );
+    assert!(empty[0].hydrated.unchanged_since(&stable[0].hydrated));
+    assert!(
+        !empty[0].state.unchanged_since(&stable[0].state),
+        "the state stamp must distinguish a stable epoch from no entry"
+    );
+
+    storage.set_fail_get_group(true);
     reopened
         .hydrate_all_stored_groups()
         .expect("hydration quarantines the unreadable group");
@@ -1778,6 +1800,12 @@ fn failed_retry_clears_the_epoch_entry_hydration_already_wrote() {
     // entry before failing on the disband-request probe that follows it.
     storage.set_fail_get_group(false);
     assert!(reopened.live_group_ids().unwrap().is_empty());
+    let quarantine = [(
+        group_id.clone(),
+        GroupHydrationQuarantineReason::GroupRecordLoadFailed,
+    )];
+    assert_eq!(reopened.quarantined_groups(), quarantine);
+    let before = reopened.group_change_generations([&group_id]);
     storage.set_fail_disband_request(true);
     assert!(
         !reopened
@@ -1786,9 +1814,12 @@ fn failed_retry_clears_the_epoch_entry_hydration_already_wrote() {
     );
     storage.set_fail_disband_request(false);
 
-    assert_eq!(reopened.quarantined_groups().len(), 1);
+    assert_eq!(reopened.quarantined_groups(), quarantine);
+    assert!(reopened.live_group_ids().unwrap().is_empty());
     assert!(
-        reopened.live_group_ids().unwrap().is_empty(),
+        reopened.group_change_generations([&group_id])[0]
+            .state
+            .unchanged_since(&before[0].state),
         "a group that stayed quarantined must hold no epoch entry"
     );
 }

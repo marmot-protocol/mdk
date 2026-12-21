@@ -1109,7 +1109,10 @@ fn rejoin_sibling_authority_scope() {
 
 #[test]
 fn member_recovery_fail_releases() {
-    let (mut admin, _, mut target, _, group_id, target_storage) = member_recovery_fixture();
+    use cgka_traits::maintenance::GroupEvolutionPhase;
+    use cgka_traits::storage::MaintenanceStorage;
+
+    let (mut admin, storage, mut target, _, group_id, target_storage) = member_recovery_fixture();
     let before = admin
         .group_recovery_source(
             &group_id,
@@ -1142,23 +1145,41 @@ fn member_recovery_fail_releases() {
         target.own_recovery_key_hash(&group_id).unwrap()
     );
     let fresh = target.fresh_key_package().unwrap();
-    let SendResult::GroupEvolution { pending, .. } = admin
-        .send(SendIntent::RecoverMembers {
-            group_id: group_id.clone(),
-            members: vec![signed_member_recovery(
-                &target_storage,
-                &group_id,
-                &admin.self_id(),
-                &target.self_id(),
-                source,
-                fresh,
-            )],
-        })
-        .unwrap()
+    let intent = SendIntent::RecoverMembers {
+        group_id: group_id.clone(),
+        members: vec![signed_member_recovery(
+            &target_storage,
+            &group_id,
+            &admin.self_id(),
+            &target.self_id(),
+            source,
+            fresh,
+        )],
+    };
+    let SendResult::GroupEvolution { msg, pending, .. } = admin.send(intent.clone()).unwrap()
     else {
         panic!("recovery after ordinary leaf update")
     };
+    let staged = storage.list_group_evolutions_for_group(&group_id).unwrap();
+    let [recovery] = staged.as_slice() else {
+        panic!("expected one staged recovery")
+    };
+    assert_eq!(recovery.phase, GroupEvolutionPhase::Prepared);
+    assert_eq!(recovery.signed_message_id.as_ref(), Some(&msg.id));
+    assert_eq!(recovery.pending_ref, Some(pending));
     admin.publish_failed(pending).unwrap();
+    assert!(
+        storage
+            .list_group_evolutions_for_group(&group_id)
+            .unwrap()
+            .is_empty()
+    );
+
+    let SendResult::GroupEvolution { pending: retry, .. } = admin.send(intent).unwrap() else {
+        panic!("the same grant must be usable after rollback")
+    };
+    assert_ne!(retry, pending);
+    admin.confirm_published(retry).unwrap();
 }
 
 #[test]
@@ -7645,6 +7666,11 @@ fn a_genuinely_dead_reopened_row_terminalizes_again_after_the_join() {
     let dead_app = post_eviction_app_message(&mut alice, &group_id, b"dead-era");
     bob.ingest(dead_app.clone()).unwrap();
     seed_legacy_refused_row(&bob_storage, &group_id, &dead_app);
+    let dead_content = content_id(&dead_app);
+    assert!(matches!(
+        bob_storage.get_message(&dead_content),
+        Err(cgka_traits::storage::StorageError::NotFound)
+    ));
 
     // A row from BELOW the eviction era — the shape a `PeelDeferred` row
     // retired at removal leaves, stamped `EpochId(0)`. The re-open's epoch
@@ -7677,14 +7703,13 @@ fn a_genuinely_dead_reopened_row_terminalizes_again_after_the_join() {
         alice.epoch(&group_id).unwrap(),
         "precondition: the re-open ran and the live commit among these rows applied"
     );
-    let state = bob_storage.get_message(&dead_app.id).unwrap().state;
-    assert!(
-        !matches!(
-            state,
-            MessageState::Created | MessageState::Retryable | MessageState::PeelDeferred
-        ),
-        "a dead row must re-terminalize through ordinary ingest rather than \
-         stay retained forever; got {state:?}"
+    assert_eq!(
+        bob_storage.get_message(&dead_content).unwrap().state,
+        MessageState::Failed
+    );
+    assert_eq!(
+        bob_storage.get_message(&dead_app.id).unwrap().state,
+        MessageState::Failed
     );
     assert_eq!(
         bob_storage.get_message(&below_era.id).unwrap().state,
@@ -7692,6 +7717,10 @@ fn a_genuinely_dead_reopened_row_terminalizes_again_after_the_join() {
         "a row stamped below the discarded copy's epoch is outside the eviction \
          era the re-open exists for and must be left alone"
     );
+    assert!(matches!(
+        bob_storage.get_message(&content_id(&below_era)),
+        Err(cgka_traits::storage::StorageError::NotFound)
+    ));
 }
 
 /// The re-open is bounded to a copy that was actually evicted.
@@ -7746,6 +7775,11 @@ fn a_reopened_eviction_era_commit_is_not_treated_as_a_rival() {
     let routed_era = routed_self_update(&mut alice, &group_id);
     bob.ingest(routed_era.clone()).unwrap();
     seed_legacy_refused_row(&bob_storage, &group_id, &routed_era);
+    let era_content = content_id(&routed_era);
+    assert!(matches!(
+        bob_storage.get_message(&era_content),
+        Err(cgka_traits::storage::StorageError::NotFound)
+    ));
 
     let (rejoin_welcome, routed_later) =
         readd_bob_then_commit_ahead_of_the_welcome(&mut alice, &mut bob, &group_id);
@@ -7758,6 +7792,14 @@ fn a_reopened_eviction_era_commit_is_not_treated_as_a_rival() {
         .converge_stored_openmls_messages_at(&group_id, 1_000_000)
         .unwrap();
 
+    assert_eq!(
+        bob_storage.get_message(&era_content).unwrap().state,
+        MessageState::Failed
+    );
+    assert_eq!(
+        bob_storage.get_message(&routed_era.id).unwrap().state,
+        MessageState::Processed
+    );
     assert!(
         !bob_storage.get_group(&group_id).unwrap().unrecoverable,
         "a re-opened eviction-era commit must not halt the group the Welcome repaired"
