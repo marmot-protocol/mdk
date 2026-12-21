@@ -249,7 +249,7 @@ async fn read_backs_past_the_hourly_cap_are_not_sent() {
     let adapter = sdk_account_adapter(&plane, &account_id);
     let message = frozen(&commit);
     let endpoints = [endpoint];
-    for _ in 0..READ_BACK_REQS_PER_RELAY_HOUR {
+    for _ in 0..8 {
         assert_eq!(
             read(&adapter, &account_id, &message, &endpoints).await,
             [Found]
@@ -268,7 +268,7 @@ async fn read_backs_past_the_hourly_cap_are_not_sent() {
         .iter()
         .filter(|frame| frame[0] == "REQ")
         .count();
-    assert_eq!(requests, READ_BACK_REQS_PER_RELAY_HOUR);
+    assert_eq!(requests, 8);
 
     let other_id = account();
     let other = sdk_account_adapter(&plane, &other_id);

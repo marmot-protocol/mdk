@@ -3664,42 +3664,6 @@ impl Drop for AbortTaskOnDrop {
     }
 }
 
-#[cfg(test)]
-async fn run_relay_notification_consumer(
-    mut receiver: RelayNotificationStream,
-    adapter: NostrTransportAdapter,
-) -> RelayNotificationConsumerOutcome {
-    loop {
-        match receiver.next().await {
-            Some(NotificationUpdate::Notification(notification)) => {
-                let should_shutdown =
-                    handle_relay_notification(notification, &adapter, None, &|reason| {
-                        transport_nostr_adapter::sdk_subscription_refusal(reason, None)
-                    })
-                    .await;
-                if should_shutdown {
-                    return RelayNotificationConsumerOutcome::new(
-                        receiver,
-                        RelayNotificationConsumerExit::Shutdown,
-                    );
-                }
-            }
-            Some(NotificationUpdate::Lagged { skipped }) => {
-                return RelayNotificationConsumerOutcome::new(
-                    receiver,
-                    RelayNotificationConsumerExit::Lagged(skipped),
-                );
-            }
-            None => {
-                return RelayNotificationConsumerOutcome::new(
-                    receiver,
-                    RelayNotificationConsumerExit::Closed,
-                );
-            }
-        }
-    }
-}
-
 /// Keep reading the SDK receiver while account delivery or telemetry awaits.
 /// The bounded queue is an event lane; a full queue becomes a typed gap before
 /// the reader can block, and the watch control lane advances independently.
