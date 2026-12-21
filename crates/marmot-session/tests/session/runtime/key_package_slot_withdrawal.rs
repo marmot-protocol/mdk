@@ -155,8 +155,18 @@ async fn a_refused_second_withdrawal_keeps_the_first_one() {
     runtime.withdraw_key_package_slot().await.unwrap();
     let withdrawn = slot_lifecycle(&runtime);
 
+    let first = withdrawn.slot_withdrawn_at.unwrap();
+    account.wall.set(first.0 + 60);
     publisher.refuse.store(true, Ordering::Relaxed);
-    runtime.withdraw_key_package_slot().await.unwrap_err();
+    let error = runtime.withdraw_key_package_slot().await.unwrap_err();
+    assert!(matches!(error, AccountError::KeyPackage(ref failure)
+        if failure.message == "no KeyPackage relay accepted the slot withdrawal"
+            && !failure.externally_exposed), "{error:?}");
+    let attempts = publisher.withdrawals();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].created_at, first);
+    assert_eq!(attempts[1].created_at, account.wall.now());
+    assert_eq!(attempts[1].slot_id, withdrawn.stable_slot_id);
     assert_eq!(slot_lifecycle(&runtime), withdrawn);
 
     // The first withdrawal still stands: this runtime publishes nothing.

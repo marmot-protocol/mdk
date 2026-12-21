@@ -168,6 +168,7 @@ mod ratchet_tree_delivery_tests {
         alice_wall: Arc<TestWallClock>,
         bob: RtdRuntime,
         bob_adapter: RecordingAdapter,
+        carol_id: MemberId,
         carol_kp: cgka_traits::engine::KeyPackage,
         uploader: Arc<ScriptedRatchetTreeUploader>,
     }
@@ -290,6 +291,7 @@ mod ratchet_tree_delivery_tests {
                 alice_wall,
                 bob,
                 bob_adapter,
+                carol_id,
                 carol_kp,
                 uploader,
             }
@@ -365,7 +367,16 @@ mod ratchet_tree_delivery_tests {
 
         // Advance convergence so Carol's queued Invite drains and upgrades to Blossom.
         f.alice_clock.advance_ms(60_000);
-        f.alice.advance_convergence(&f.group_id).await.unwrap();
+        let before = f.alice_adapter.publishes().len();
+        let drained = f.alice.advance_convergence(&f.group_id).await.unwrap();
+        assert_one_confirmation(&drained.pending);
+        let members = f.alice.members(&f.group_id).unwrap();
+        assert!(members.iter().any(|member| member.id == f.carol_id));
+        assert!(!members.iter().any(|member| member.id == f.bob.self_id()));
+        assert!(f.alice_adapter.publishes()[before..].iter().any(|request| matches!(
+            &request.message.envelope,
+            TransportEnvelope::Welcome { recipient } if recipient == &f.carol_id
+        )));
         assert!(
             !f.alice.has_queued_outbound_intents(&f.group_id).unwrap(),
             "queued Invite should drain and confirm after SelfRemove settles"
@@ -546,6 +557,7 @@ mod ratchet_tree_delivery_tests {
             &hex::encode(f.alice.session().self_id().as_slice()),
             b"queued behind invite",
         );
+        let app_id = MarmotAppEvent::decode(&app_payload).unwrap().id;
         f.alice
             .send(SendIntent::AppMessage {
                 group_id: f.group_id.clone(),
@@ -568,16 +580,6 @@ mod ratchet_tree_delivery_tests {
             publishes_before,
             "unknown-limit relay must not receive an inline fallback commit"
         );
-        let delay_1 = f
-            .alice
-            .queued_ratchet_tree_upload_retry_delay_ms(&f.group_id)
-            .unwrap()
-            .expect("backoff delay must be armed after failed Blossom upload");
-        assert!(
-            delay_1 >= 5_000,
-            "first backoff delay should be >= 5000ms, got {delay_1}ms"
-        );
-
         // Calling advance_convergence repeatedly inside the backoff window
         // must send ZERO additional Blossom PUTs.
         for _ in 0..3 {
@@ -589,21 +591,23 @@ mod ratchet_tree_delivery_tests {
             "repeated drains inside backoff window must not spam Blossom PUTs"
         );
 
-        // Advance wall clock past each backoff window through attempts 2..MAX.
         let mut now_secs = RTD_START_SECS;
         let mut retired_reason: Option<String> = None;
-        for expected_attempt in 2..=QUEUED_RATCHET_TREE_UPLOAD_MAX_ATTEMPTS {
+        for (index, base_ms) in [5_000, 10_000, 20_000, 40_000].into_iter().enumerate() {
             let delay_ms = f
                 .alice
                 .queued_ratchet_tree_upload_retry_delay_ms(&f.group_id)
                 .unwrap()
                 .expect("backoff delay must stay armed before retirement");
+            assert!((base_ms..base_ms + base_ms / 4).contains(&delay_ms),
+                "expected {base_ms}ms plus less than 25% jitter, got {delay_ms}ms");
             now_secs = now_secs.saturating_add(delay_ms.div_ceil(1_000).saturating_add(1));
             f.alice_wall.set(now_secs);
             let effects = f.alice.advance_convergence(&f.group_id).await.unwrap();
-            assert_eq!(f.uploader.attempts(), expected_attempt as usize);
+            assert_eq!(f.uploader.attempts(), index + 2);
             for event in &effects.events {
                 if let GroupEvent::QueuedIntentRefused { reason, .. } = event {
+                    assert_eq!(f.uploader.attempts(), 5);
                     retired_reason = Some(reason.clone());
                 }
             }
@@ -623,15 +627,16 @@ mod ratchet_tree_delivery_tests {
         );
 
         // Follow-up AppMessage behind the retired Invite now drains and publishes!
-        f.alice.advance_convergence(&f.group_id).await.unwrap();
+        let sent = f.alice.advance_convergence(&f.group_id).await.unwrap();
         assert!(
             !f.alice.has_queued_outbound_intents(&f.group_id).unwrap(),
             "queued AppMessage behind retired Invite must drain cleanly"
         );
-        assert!(
-            f.alice_adapter.publishes().len() > publishes_before,
-            "follow-up AppMessage must publish once the blocked Invite is retired"
-        );
+        let publishes = f.alice_adapter.publishes();
+        let [request] = &publishes[publishes_before..] else {
+            panic!("expected only the queued AppMessage to publish");
+        };
+        assert_drained_publication(&sent, &f.group_id, &app_id, &request.message.id);
     }
 
     struct StallOnceSealer {
