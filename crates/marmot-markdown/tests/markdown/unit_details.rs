@@ -3,7 +3,9 @@
 use marmot_markdown::{Block, Inline, parse};
 
 use crate::common;
-use common::{list_items, paragraph, paragraph_inlines, quote_parts, t};
+use common::{
+    assert_blocks, code, inline_paragraph, list_items, paragraph, paragraph_inlines, quote_parts, t,
+};
 
 fn details_only(md: &str) -> (bool, Vec<Inline>, Vec<Block>, Vec<u8>) {
     let doc = parse(md);
@@ -178,37 +180,37 @@ fn compact_inline_stays_literal() {
 
 #[test]
 fn escaped_and_entity_and_code_stay_literal() {
-    let doc = parse("\\<details>\n");
-    assert!(!matches!(doc.blocks[0], Block::Details { .. }));
-    let doc = parse("&lt;details&gt;\nsummary\n&lt;/details&gt;");
-    assert!(
-        !doc.blocks
-            .iter()
-            .any(|b| matches!(b, Block::Details { .. }))
+    assert_blocks("\\<details>\n", &[paragraph("<details>")]);
+    let literal = [paragraph("<details>\nsummary\n</details>")];
+    assert_blocks("\\<details>\nsummary\n</details>", &literal);
+    assert_blocks("&lt;details&gt;\nsummary\n&lt;/details&gt;", &literal);
+    assert_blocks(
+        "`<details>`\n",
+        &[inline_paragraph(vec![code("<details>")])],
     );
-    let doc = parse("`<details>`\n");
-    let inlines = paragraph_inlines(&doc.blocks[0]);
-    assert!(matches!(inlines[0], Inline::Code(_)));
 }
 
 #[test]
 fn unmatched_and_malformed_fallback() {
-    let doc = parse("<details>\nhello\n");
-    assert_eq!(doc.blocks[0], paragraph("<details>"));
-    assert_eq!(doc.blocks[1], paragraph("hello"));
-    let doc = parse("<details>\nhello\n</details foo>");
-    assert!(
-        !doc.blocks
-            .iter()
-            .any(|b| matches!(b, Block::Details { .. }))
+    assert_blocks(
+        "<details>\nhello\n",
+        &[paragraph("<details>"), paragraph("hello")],
     );
-    let doc = parse("<detailsx>\nhello\n</details>");
-    assert!(!matches!(doc.blocks[0], Block::Details { .. }));
-    let doc = parse("<details>\n<summary\nhello\n</details>");
-    assert!(
-        !doc.blocks
-            .iter()
-            .any(|b| matches!(b, Block::Details { .. }))
+    assert_blocks(
+        "<details>\nhello\n</details foo>",
+        &[paragraph("<details>"), paragraph("hello\n</details foo>")],
+    );
+    assert_blocks(
+        "<detailsx>\nhello\n</details>",
+        &[paragraph("<detailsx>\nhello\n</details>")],
+    );
+    assert_blocks(
+        "<details>\n<summary\nhello\n</details>",
+        &[
+            paragraph("<details>"),
+            paragraph("<summary\nhello"),
+            paragraph("</details>"),
+        ],
     );
 }
 
@@ -241,19 +243,20 @@ fn source_gaps_after_summary_and_not_after_close() {
 
 #[test]
 fn shared_and_forward_references() {
-    let doc = parse("[lab]: /url\n\n<details>\n<summary>[lab]</summary>\nsee [lab]\n</details>");
-    let Block::Details { summary, body, .. } = &doc.blocks[0] else {
-        panic!("details");
-    };
-    assert!(matches!(
-        summary[0],
-        Inline::Link { ref dest, .. } if dest == "/url"
-    ));
-    let inlines = paragraph_inlines(&body[0]);
-    assert!(matches!(
-        inlines[1],
-        Inline::Link { ref dest, .. } if dest == "/url"
-    ));
+    for md in [
+        "[lab]: /url\n\n<details>\n<summary>[lab]</summary>\nsee [lab]\n</details>",
+        "<details>\n<summary>[lab]</summary>\nsee [lab]\n</details>\n\n[lab]: /url",
+    ] {
+        let (_, summary, body, _) = details_only(md);
+        let link = Inline::Link {
+            dest: "/url".into(),
+            title: None,
+            children: vec![t("lab")],
+            classification: marmot_markdown::LinkDestinationKind::Relative,
+        };
+        assert_eq!(summary.as_slice(), std::slice::from_ref(&link), "{md}");
+        assert_eq!(body, [inline_paragraph(vec![t("see "), link])], "{md}");
+    }
 }
 
 #[test]

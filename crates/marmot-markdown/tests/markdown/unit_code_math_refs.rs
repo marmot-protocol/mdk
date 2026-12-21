@@ -79,9 +79,11 @@ fn fenced_info_string_strips_control_characters() {
 
 #[test]
 fn fenced_close_must_be_at_least_as_long() {
-    // Opening `~~~~` (4) cannot be closed by `~~~` (3).
-    let input = "~~~~\n~~~\nfoo\n~~~~";
-    assert_eq!(parse_blocks(input), vec![fenced("", "~~~\nfoo\n")]);
+    assert_blocks("~~~~\n~~~\nfoo\n~~~~", &[fenced("", "~~~\nfoo\n")]);
+    assert_blocks(
+        "~~~~\n~~~\nfoo\n~~~~~\nbar",
+        &[fenced("", "~~~\nfoo\n"), paragraph("bar")],
+    );
 }
 
 #[test]
