@@ -176,6 +176,39 @@ fn container_plan_covers_network_restart_disk_and_contention_without_shell() {
     ] {
         assert!(plan.faults.contains_key(barrier), "{barrier}");
     }
+    let restart = command(fault_commands(&plan, "relay-restart"), "restart_relay_host");
+    assert_eq!(restart.program, "docker");
+    assert_eq!(
+        restart.args,
+        ["restart", "marmot-campaign-test-{resource_token}-relay"]
+    );
+    assert_eq!(restart.success_exit_codes, [0]);
+    let fill = command(fault_commands(&plan, "disk-full"), "fill_participant_disk");
+    assert_eq!(fill.program, "docker");
+    assert_eq!(
+        fill.args,
+        [
+            "exec",
+            "{run_token}-participant-2bd806c97f0e00af",
+            "fallocate",
+            "-l",
+            "1024",
+            "/campaign/participants/participant-2bd806c97f0e00af/.disk-pressure"
+        ]
+    );
+    assert_eq!(fill.success_exit_codes, [0]);
+    let release = command(
+        fault_commands(&plan, "disk-release"),
+        "release_participant_disk",
+    );
+    assert_eq!(release.program, "rm");
+    assert_eq!(
+        release.args,
+        [
+            "-f",
+            "{host_run_root}/participants/participant-2bd806c97f0e00af/.disk-pressure"
+        ]
+    );
     let contention = &fault_commands(&plan, "database-contention")[0];
     let timeout_index = contention
         .args
@@ -505,29 +538,56 @@ fn release_mixed_build_validation_requires_distinct_builds_and_images() {
 #[test]
 fn faults_sharing_a_barrier_keep_distinct_compensation_boundaries() {
     let (_root, mut manifest) = container_manifest();
-    manifest.faults = vec![
-        ScheduledFaultV1 {
-            at_barrier: "shared".into(),
-            action: DistributedFaultV1::NetworkShape {
-                participant: "alice".into(),
-                latency_ms: 10,
-                jitter_ms: 0,
-                loss_basis_points: 0,
-                bandwidth_kbit: 1000,
-            },
-        },
-        ScheduledFaultV1 {
-            at_barrier: "shared".into(),
-            action: DistributedFaultV1::FillDisk {
-                participant: "bob".into(),
-                bytes: 1024,
-            },
-        },
-    ];
+    manifest.faults = ["alice", "bob"]
+        .map(|participant| {
+            crate::scheduled(
+                "shared",
+                DistributedFaultV1::NetworkPartition {
+                    participant: participant.into(),
+                    peer: FaultPeerV1::Relay,
+                },
+            )
+        })
+        .into();
     let plan = build_execution_plan(&manifest).unwrap();
-    assert_eq!(plan.faults["shared"].len(), 2);
-    assert_eq!(plan.faults["shared"][0].manifest_index, 0);
-    assert_eq!(plan.faults["shared"][1].manifest_index, 1);
+    let faults = &plan.faults["shared"];
+    assert_eq!(faults.len(), 2);
+    for (index, token) in ["2bd806c97f0e00af", "81b637d8fcd2c6da"].iter().enumerate() {
+        let fault = &faults[index];
+        assert_eq!(fault.manifest_index, index);
+        let network = format!("container:{{run_token}}-participant-{token}");
+        for operation in fault.commands.iter().chain(&fault.rollbacks) {
+            assert!(
+                has_pair(&operation.args, "--network", &network),
+                "{operation:?}"
+            );
+        }
+        for (activate, heal, direction) in [
+            (
+                "activate_inbound_partition",
+                "heal_inbound_network_partition",
+                "INPUT",
+            ),
+            (
+                "activate_outbound_partition",
+                "heal_outbound_network_partition",
+                "OUTPUT",
+            ),
+        ] {
+            let apply = command(&fault.commands, activate);
+            let undo = command(&fault.rollbacks, heal);
+            assert!(has_pair(&apply.args, "-I", direction));
+            assert!(has_pair(&undo.args, "-D", direction));
+            let chain = apply.args.last().unwrap();
+            assert!(has_pair(&apply.args, "-j", chain));
+            assert!(has_pair(&undo.args, "-j", chain));
+            assert!(has_pair(
+                &command(&fault.rollbacks, "remove_network_partition_chain").args,
+                "-X",
+                chain
+            ));
+        }
+    }
 }
 
 #[cfg(unix)]

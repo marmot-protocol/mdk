@@ -44,17 +44,18 @@ fn workflow_artifact_retention_matches_lane_policy() {
     );
     let nightly_retention = CampaignLaneConfigV1::builtin(CampaignLaneV1::Nightly)
         .budgets
-        .artifact_retention_days
-        .to_string();
+        .artifact_retention_days;
+    let nightly = serde_yaml_ng::from_str(nightly).unwrap();
+    let hardening = serde_yaml_ng::from_str(hardening).unwrap();
     assert_artifact_retention(
-        nightly,
-        "name: cgka-conformance-simulator-nightly-reports",
-        &nightly_retention,
+        job_steps(&nightly, "simulator-nightly"),
+        "cgka-conformance-simulator-nightly-reports",
+        nightly_retention.into(),
     );
     assert_artifact_retention(
-        nightly,
-        "name: cgka-rolling-upgrade-pq-container-evidence",
-        &nightly_retention,
+        job_steps(&nightly, "rolling-upgrade-pq-containers"),
+        "cgka-rolling-upgrade-pq-container-evidence",
+        nightly_retention.into(),
     );
 
     let weekly = CampaignLaneConfigV1::builtin(CampaignLaneV1::WeeklyManual)
@@ -64,9 +65,9 @@ fn workflow_artifact_retention_matches_lane_policy() {
         .budgets
         .artifact_retention_days;
     assert_artifact_retention(
-        hardening,
-        "name: convergence-hardening-${{ github.run_id }}",
-        &format!("${{{{ inputs.lane == 'release_hardening' && {release} || {weekly} }}}}"),
+        job_steps(&hardening, "hardening"),
+        "convergence-hardening-${{ github.run_id }}",
+        format!("${{{{ inputs.lane == 'release_hardening' && {release} || {weekly} }}}}").into(),
     );
 }
 
@@ -75,71 +76,110 @@ fn scheduled_workflows_collect_and_enforce_lane_observations() {
     let nightly = include_str!("../../../../.github/workflows/simulator-nightly.yml");
     let hardening = include_str!("../../../../.github/workflows/convergence-hardening.yml");
 
-    for (workflow, lane, evidence_dir) in [
-        (nightly, "nightly", "target/cgka-nightly-lane-evidence"),
+    let nightly: serde_yaml_ng::Value = serde_yaml_ng::from_str(nightly).unwrap();
+    let hardening: serde_yaml_ng::Value = serde_yaml_ng::from_str(hardening).unwrap();
+    for (workflow, job, lane, label, timeout, evidence_dir) in [
         (
-            hardening,
-            "weekly_manual",
+            &nightly,
+            "simulator-nightly",
+            CampaignLaneV1::Nightly,
+            "nightly lane",
+            165,
+            "target/cgka-nightly-lane-evidence",
+        ),
+        (
+            &nightly,
+            "rolling-upgrade-pq-containers",
+            CampaignLaneV1::Nightly,
+            "rolling-upgrade PQ container",
+            95,
+            "target/cgka-nightly-lane-evidence",
+        ),
+        (
+            &hardening,
+            "hardening",
+            CampaignLaneV1::WeeklyManual,
+            "weekly/manual lane",
+            360,
             "target/cgka-hardening-lane-evidence",
         ),
         (
-            hardening,
-            "release_hardening",
+            &hardening,
+            "hardening",
+            CampaignLaneV1::ReleaseHardening,
+            "release-hardening lane",
+            360,
             "target/cgka-hardening-lane-evidence",
         ),
     ] {
-        assert!(workflow.contains("observe-step"));
-        assert!(workflow.contains("collect-observation"));
-        assert!(workflow.contains(&format!("check-budget {lane}")));
-        assert!(workflow.contains("observed-usage.v1.json"));
-        assert!(workflow.contains("budget-evaluation.v1.json"));
-        assert!(workflow.contains(evidence_dir));
-        assert!(workflow.contains("tool: cargo-nextest@0.9.132"));
-        assert!(workflow.contains("CARGO_PROFILE_DEV_DEBUG: \"0\""));
-        assert!(workflow.contains("CARGO_PROFILE_TEST_DEBUG: \"0\""));
-    }
-    assert!(nightly.contains("timeout-minutes: 165"));
-    assert!(hardening.contains("timeout-minutes: 360"));
-    let rolling_pq_job = nightly
-        .split_once("\n  rolling-upgrade-pq-containers:\n")
-        .expect("rolling-upgrade-pq-containers job")
-        .1
-        .split_once("\n  relay-runtime-offline-replay:\n")
-        .expect("relay-runtime-offline-replay job")
-        .0;
-    for contract in [
-        "observe-step",
-        "collect-observation",
-        "check-budget nightly",
-        "observed-usage.v1.json",
-        "budget-evaluation.v1.json",
-    ] {
+        let steps = job_steps(workflow, job);
+        let env = &workflow["env"];
         assert!(
-            rolling_pq_job.contains(contract),
-            "rolling-upgrade-pq-containers must retain lane budget enforcement: {contract}"
+            env["CGKA_LANE_EVIDENCE_DIR"]
+                .as_str()
+                .unwrap()
+                .ends_with(evidence_dir)
         );
-    }
-    for (lane, job_timeout_minutes) in [
-        (CampaignLaneV1::Nightly, 165),
-        (CampaignLaneV1::WeeklyManual, 360),
-        (CampaignLaneV1::ReleaseHardening, 360),
-    ] {
-        let wall_budget_minutes = CampaignLaneConfigV1::builtin(lane)
-            .budgets
-            .max_wall_clock_seconds
-            / 60;
+        assert_eq!(env["CARGO_PROFILE_DEV_DEBUG"], "0");
+        assert_eq!(env["CARGO_PROFILE_TEST_DEBUG"], "0");
         assert!(
-            wall_budget_minutes < job_timeout_minutes,
-            "{lane} wall budget must leave evidence-collection headroom below the job timeout"
+            steps
+                .iter()
+                .any(|step| step["with"]["tool"] == "cargo-nextest@0.9.132")
         );
+        assert!(
+            steps
+                .iter()
+                .filter_map(|step| step["run"].as_str())
+                .any(|run| run.lines().any(|line| line.trim() == r"observe-step \"))
+        );
+        let collect = step_run(steps, &format!("Collect {label} observation"));
+        assert!(
+            collect
+                .lines()
+                .any(|line| line.trim() == r"collect-observation \")
+        );
+        assert!(
+            collect
+                .trim_end()
+                .ends_with(r#"--output "$CGKA_LANE_EVIDENCE_DIR/observed-usage.v1.json""#)
+        );
+        let budget_label = label.trim_end_matches(" lane");
+        let enforce = step_run(steps, &format!("Enforce {budget_label} lane budget"));
+        assert!(
+            enforce.lines().any(|line| line.trim()
+                == format!(
+                    r#"check-budget {lane} "$CGKA_LANE_EVIDENCE_DIR/observed-usage.v1.json" \"#
+                )),
+            "{job}: {lane}"
+        );
+        assert!(
+            enforce
+                .trim_end()
+                .ends_with(r#"--output "$CGKA_LANE_EVIDENCE_DIR/budget-evaluation.v1.json""#)
+        );
+        let minutes = workflow["jobs"][job]["timeout-minutes"].as_u64().unwrap();
+        assert_eq!(minutes, timeout, "{job}");
+        if job == "rolling-upgrade-pq-containers" {
+            let limits = steps
+                .iter()
+                .filter_map(|step| step["timeout-minutes"].as_u64());
+            assert!(limits.clone().eq([30, 30, 15]));
+            assert!(limits.sum::<u64>() < minutes);
+        } else {
+            assert!(
+                CampaignLaneConfigV1::builtin(lane)
+                    .budgets
+                    .max_wall_clock_seconds
+                    < minutes * 60,
+                "{lane} needs evidence-collection headroom"
+            );
+        }
     }
-    let release_collection = hardening
-        .split_once("- name: Collect release-hardening lane observation")
-        .expect("release collection step")
-        .1
-        .split_once("- name: Enforce release-hardening lane budget")
-        .expect("release enforcement step")
-        .0;
+    let release_collection = step_run(
+        job_steps(&hardening, "hardening"),
+        "Collect release-hardening lane observation",
+    );
     assert!(
         release_collection.contains("--artifact-root target/cgka-distributed-container-evidence")
     );
@@ -219,9 +259,6 @@ fn release_workflow_builds_exact_ancestor_image_and_verifies_one_bundle() {
         "docker image inspect --format '{{.Id}}' marmot-conformance:local",
         "docker image inspect --format '{{.Id}}' marmot-conformance:baseline",
         "materialize-release-campaign",
-        "assemble-release-evidence",
-        "release-claims/cross-route-mixed-build.v1.json",
-        "check-evidence \"$bundle\"",
     ] {
         assert!(
             hardening.contains(contract),
@@ -230,19 +267,68 @@ fn release_workflow_builds_exact_ancestor_image_and_verifies_one_bundle() {
     }
     assert!(!hardening.contains("inputs.distributed_manifest"));
     assert!(hardening.contains("if [[ -f \"$DISTRIBUTED_MANIFEST\" ]]"));
+    let workflow = serde_yaml_ng::from_str(hardening).unwrap();
+    let script = step_run(
+        job_steps(&workflow, "hardening"),
+        "Assemble and verify release-hardening evidence bundle",
+    );
+    let mut lines = script
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    assert_eq!(
+        lines.next(),
+        Some(r#"bundle="$CGKA_LANE_EVIDENCE_DIR/release-bundle/convergence-evidence.v1.json""#)
+    );
+    let runner =
+        r"cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \";
+    assert_eq!(lines.next(), Some(runner));
+    assert_eq!(lines.next(), Some(r"assemble-release-evidence \"));
+    assert!(
+        lines
+            .next()
+            .unwrap()
+            .ends_with(r"release-claims/cross-route-mixed-build.v1.json \")
+    );
+    assert_eq!(
+        lines.find(|line| !line.ends_with('\\')),
+        Some(r#"--output "$bundle""#)
+    );
+    assert_eq!(lines.next(), Some(runner));
+    assert_eq!(lines.next(), Some(r#"check-evidence "$bundle""#));
 }
 
-fn assert_artifact_retention(workflow: &str, artifact_name: &str, expected: &str) {
-    let artifact_step = workflow
-        .split_once(artifact_name)
-        .unwrap_or_else(|| panic!("workflow is missing artifact {artifact_name}"))
-        .1
-        .split("\n\n")
-        .next()
-        .expect("artifact upload step has content");
+fn job_steps<'a>(workflow: &'a serde_yaml_ng::Value, job: &str) -> &'a [serde_yaml_ng::Value] {
+    workflow["jobs"][job]["steps"].as_sequence().unwrap()
+}
+
+fn step_run<'a>(steps: &'a [serde_yaml_ng::Value], name: &str) -> &'a str {
+    steps
+        .iter()
+        .find(|step| step["name"] == name)
+        .unwrap_or_else(|| panic!("missing step: {name}"))["run"]
+        .as_str()
+        .unwrap()
+}
+
+fn assert_artifact_retention(
+    steps: &[serde_yaml_ng::Value],
+    artifact_name: &str,
+    expected: serde_yaml_ng::Value,
+) {
+    let upload = steps
+        .iter()
+        .find(|step| step["with"]["name"] == artifact_name)
+        .unwrap_or_else(|| panic!("missing artifact {artifact_name}"));
     assert!(
-        artifact_step.contains(&format!("retention-days: {expected}")),
-        "artifact {artifact_name} retention does not match lane policy {expected}"
+        upload["uses"]
+            .as_str()
+            .unwrap()
+            .starts_with("actions/upload-artifact@")
+    );
+    assert_eq!(
+        upload["with"]["retention-days"], expected,
+        "{artifact_name}"
     );
 }
 
@@ -377,6 +463,11 @@ fn nightly_wall_clock_budget_regression() {
 fn budget_evaluation_reports_every_exceeded_dimension() {
     let mut config = CampaignLaneConfigV1::builtin(CampaignLaneV1::Nightly);
     config.budgets.max_flake_rate_basis_points = 0;
+    config.budgets.max_wall_clock_seconds = 10;
+    config.budgets.max_cpu_seconds = 20;
+    config.budgets.max_peak_rss_bytes = 30;
+    config.budgets.max_disk_bytes = 40;
+    config.budgets.max_artifact_bytes = 50;
     config.budgets.max_flake_retries = 0;
     let evaluation = config.evaluate(CampaignLaneObservationV1 {
         wall_clock_seconds: config.budgets.max_wall_clock_seconds + 1,
@@ -389,7 +480,20 @@ fn budget_evaluation_reports_every_exceeded_dimension() {
         flake_retries: 1,
     });
     assert!(!evaluation.passed);
-    assert_eq!(evaluation.violations.len(), 7);
+    let mut violations = evaluation.violations;
+    violations.sort_unstable();
+    assert_eq!(
+        violations,
+        [
+            "artifact_bytes:51>50",
+            "cpu_seconds:21>20",
+            "disk_bytes:41>40",
+            "flake_rate_basis_points:10000>0",
+            "flake_retries:1>0",
+            "peak_rss_bytes:31>30",
+            "wall_clock_seconds:11>10",
+        ]
+    );
 }
 
 const CLI: &str = env!("CARGO_BIN_EXE_cgka-distributed-campaign");
@@ -431,10 +535,21 @@ fn observer_and_collector_cli_write_private_machine_checkable_evidence() {
     let root = tempfile::tempdir().unwrap();
     let steps = root.path().join("steps");
     let observed_step = steps.join("observer-smoke.json");
-    let observer = observe("observer-smoke", &observed_step, &["lane", "nightly"]);
+    let observer = Command::new(CLI)
+        .args(["observe-step", "--name", "observer-smoke", "--output"])
+        .arg(&observed_step)
+        .args([
+            "--",
+            "printf",
+            "%s\n",
+            r#"{"type":"suite","event":"ok","passed":7,"failed":0,"ignored":2,"measured":0}"#,
+        ])
+        .output()
+        .unwrap();
     assert_success(&observer, "observer");
     let observed: CampaignLaneStepObservationV1 =
         serde_json::from_slice(&std::fs::read(&observed_step).unwrap()).unwrap();
+    assert_eq!(observed.executed_cases, 7);
     assert!(observed.succeeded());
     assert!(observed.user_cpu_us.is_some());
     assert!(observed.system_cpu_us.is_some());
@@ -447,24 +562,12 @@ fn observer_and_collector_cli_write_private_machine_checkable_evidence() {
     std::fs::write(artifact.join("report.json"), b"report").unwrap();
     std::fs::write(disk.join("work.bin"), b"working-data").unwrap();
 
-    let config = CampaignLaneConfigV1::builtin(CampaignLaneV1::Nightly);
-    let mut completed = observed;
-    completed.name = "completed-cases".into();
-    completed.executed_cases = config.contents.minimum_executed_cases;
-    completed
-        .write_private(&steps.join("completed.json"))
-        .unwrap();
-    std::fs::remove_file(observed_step).unwrap();
-
     let usage = root.path().join("observed-usage.v1.json");
     let collected = collect(&steps, &artifact, &disk, &usage);
     assert_success(&collected, "collector");
     let observation: CampaignLaneObservationV1 =
         serde_json::from_slice(&std::fs::read(&usage).unwrap()).unwrap();
-    assert_eq!(
-        observation.executed_cases,
-        config.contents.minimum_executed_cases
-    );
+    assert_eq!(observation.executed_cases, 7);
     assert_eq!(observation.artifact_bytes, 6);
     assert_eq!(observation.disk_bytes, 12);
 
@@ -479,7 +582,7 @@ fn observer_and_collector_cli_write_private_machine_checkable_evidence() {
     assert_success(&checked, "budget check");
 
     #[cfg(unix)]
-    for path in [steps.join("completed.json"), usage, evaluation] {
+    for path in [observed_step, usage, evaluation] {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             std::fs::metadata(path).unwrap().permissions().mode() & 0o777,

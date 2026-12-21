@@ -643,6 +643,34 @@ mod tests {
         assert_eq!(stats.flake_retries(), 5);
     }
 
+    fn write_step(
+        steps: &Path,
+        name: &str,
+        wall: u64,
+        user: u64,
+        system: u64,
+        rss: u64,
+        cases: u64,
+    ) {
+        CampaignLaneStepObservationV1 {
+            schema_version: "1".into(),
+            name: name.into(),
+            wall_clock_us: wall,
+            user_cpu_us: Some(user),
+            system_cpu_us: Some(system),
+            peak_rss_bytes: Some(rss),
+            filesystem_block_write_lower_bound_bytes: Some(0),
+            executed_cases: cases,
+            flaky_cases: 0,
+            flake_retries: 0,
+            exit_code: Some(0),
+            signal: None,
+            unavailable_process_fields: Vec::new(),
+        }
+        .write_private(&steps.join(format!("{name}.json")))
+        .unwrap();
+    }
+
     #[test]
     fn aggregate_uses_sum_for_cpu_and_wall_but_max_for_rss() {
         let root = tempfile::tempdir().unwrap();
@@ -651,28 +679,9 @@ mod tests {
         let artifact = root.path().join("artifact");
         fs_private::create_dir_all_private(&artifact).unwrap();
         fs_private::write_private(&artifact.join("report.json"), b"1234").unwrap();
-        for (name, wall, cpu, rss, cases) in [
-            ("first", 1_500_000, 800_000, 12, 3),
-            ("second", 500_001, 500_001, 20, 4),
-        ] {
-            CampaignLaneStepObservationV1 {
-                schema_version: "1".into(),
-                name: name.into(),
-                wall_clock_us: wall,
-                user_cpu_us: Some(cpu),
-                system_cpu_us: Some(0),
-                peak_rss_bytes: Some(rss),
-                filesystem_block_write_lower_bound_bytes: Some(0),
-                executed_cases: cases,
-                flaky_cases: 0,
-                flake_retries: 0,
-                exit_code: Some(0),
-                signal: None,
-                unavailable_process_fields: Vec::new(),
-            }
-            .write_private(&steps.join(format!("{name}.json")))
-            .unwrap();
-        }
+        write_step(&steps, "first", 1_500_000, 400_000, 200_000, 15, 2);
+        write_step(&steps, "second", 300_000, 200_000, 50_000, 20, 1);
+        write_step(&steps, "third", 200_001, 100_000, 50_001, 12, 4);
         let collected = collect_lane_observation(
             &steps,
             std::slice::from_ref(&artifact),
@@ -691,11 +700,21 @@ mod tests {
     #[test]
     fn missing_artifact_root_contributes_zero_but_missing_disk_root_fails() {
         let root = tempfile::tempdir().unwrap();
+        let steps = root.path().join("steps");
+        write_step(&steps, "completed", 100, 50, 25, 12, 1);
+        let disk = root.path().join("work.bin");
+        fs_private::write_private(&disk, b"work").unwrap();
         let missing = root.path().join("missing");
-        assert_eq!(
-            measure_roots(std::slice::from_ref(&missing), true).unwrap(),
-            0
-        );
-        assert!(measure_roots(&[missing], false).is_err());
+        let collected = collect_lane_observation(
+            &steps,
+            std::slice::from_ref(&missing),
+            std::slice::from_ref(&disk),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(collected.observation.artifact_bytes, 0);
+        assert_eq!(collected.observation.disk_bytes, 4);
+        let error = collect_lane_observation(&steps, &[disk], &[missing], &[]).unwrap_err();
+        assert_eq!(error.code, "lane_observation_root");
     }
 }
