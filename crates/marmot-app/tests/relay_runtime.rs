@@ -14210,120 +14210,259 @@ async fn invite_members_returns_before_blocked_welcome() {
     runtime.shutdown().await;
 }
 
-/// mdk#1803: group reads bypass queued mutations during Welcome fanout: they
-/// answer from the read state published before the fanout (mdk#3273 PR 4).
-/// After the queued mutation completes, fresh reads observe its result.
+/// mdk#1803, mdk#3273 PR 4, mdk#3466, mdk#4309: while startup holds the worker
+/// with deferred invite and remove mutations queued in FIFO order, group reads
+/// answer from the published read state before either mutation runs. Once
+/// startup releases, the invite's Welcome wave runs detached on the invitee's
+/// inbox relay without blocking the queued removal on the group relay, and
+/// after the Welcome releases the invitee joins and catches up through the
+/// removal commit under the shipped post-quantum default (`0x0020`).
 #[cfg(marmot_app_feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn invite_deferred_during_startup_keeps_projection_reads_off_welcome_fanout() {
-    // Classical pin: under `0x0020` a removal queued behind the invite can
-    // commit before the invite's Welcome goes out, about 2 runs in 6
-    // (mdk#4309). Lift the pin once that race is fixed.
-    let classical = || {
-        MarmotAppConfig::white_noise()
-            .with_allow_loopback_relay_endpoints(true)
-            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID])
-    };
+async fn startup_deferred_invite_lets_queued_remove_proceed_during_welcome_fanout() {
+    use std::future::Future;
+    use std::task::Poll;
+
+    storage_sqlite::relax_storage_for_test_process();
     let dir = tempfile::tempdir().unwrap();
-    let (relay, gate, app, url) = blocking_app_with_config(&dir, Kind::GiftWrap, classical()).await;
+    let (group_relay, group_url) = mock_relay().await;
+    let welcome_gate = BlockNextEvents::new(Kind::GiftWrap);
+    let welcome_relay = app_relay_builder()
+        .write_policy(welcome_gate.clone())
+        .build();
+    welcome_relay.run().await.unwrap();
+    let welcome_url = welcome_relay.url().await.to_string();
+    let config = || MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+
+    let app = MarmotApp::with_relay_and_config(dir.path(), group_url.clone(), config());
     let runtime = MarmotAppRuntime::new(app);
+    let (alice, bob) = create_pair(&runtime, &group_url).await;
+    let carol = create_network_ready_identity(
+        &runtime,
+        AccountSetupRequest {
+            inbox_relays: vec![endpoint(&welcome_url)],
+            ..relay_setup(&group_url)
+        },
+    )
+    .await;
     let InviteGroup {
         alice_id,
         bob_id,
         carol_id,
         group_id,
         ..
-    } = InviteGroup::new(&runtime, &url, "startup-deferred invite before welcome").await;
+    } = InviteGroup::from_accounts(
+        &runtime,
+        "startup-deferred invite before welcome",
+        alice,
+        bob,
+        carol,
+    )
+    .await;
     runtime.shutdown().await;
 
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        url,
-        classical().with_dev_startup_hydration_batch_delay_ms(3_000),
-    );
+    let app = MarmotApp::with_relay_and_config(dir.path(), group_url, config());
     let runtime = MarmotAppRuntime::new(app);
     runtime.reconcile_accounts().await.unwrap();
-
-    gate.arm(1);
-    let invite_runtime = runtime.clone();
-    let invite_alice_id = alice_id.clone();
-    let invite_group_id = group_id.clone();
-    let invite_carol_id = carol_id.clone();
-    let invite = tokio::spawn(async move {
-        invite_runtime
-            .invite_members(
-                &invite_alice_id,
-                &invite_group_id,
-                std::slice::from_ref(&invite_carol_id),
-            )
-            .await
-    });
-    sleep(Duration::from_millis(50)).await;
-    let remove_runtime = runtime.clone();
-    let remove_alice_id = alice_id.clone();
-    let remove_group_id = group_id.clone();
-    let remove_bob_id = bob_id.clone();
-    let remove = tokio::spawn(async move {
-        remove_runtime
-            .remove_members(
-                &remove_alice_id,
-                &remove_group_id,
-                std::slice::from_ref(&remove_bob_id),
-            )
-            .await
-    });
-    timeout(Duration::from_secs(30), invite)
+    for account_id in [&alice_id, &bob_id, &carol_id] {
+        timeout(
+            Duration::from_secs(10),
+            marmot_app::worker_fences::worker_startup_finished(&runtime, account_id),
+        )
         .await
-        .expect("startup-deferred invite must return after hydration")
-        .expect("startup-deferred invite task should not panic")
+        .expect("reopened account worker should finish startup")
         .unwrap();
+    }
 
-    timeout(Duration::from_secs(5), gate.wait_for_blocked(1))
+    let startup = Arc::new(tokio::sync::Barrier::new(2));
+    runtime
+        .shared_services()
+        .set_next_startup_sync_barrier(startup.clone());
+    runtime.restart_account(&alice_id).await.unwrap();
+    timeout(Duration::from_secs(5), startup.wait())
         .await
-        .expect("the invite Welcome should still be blocked after the deferred invite returns");
-    let read_runtime = runtime.clone();
-    let read_alice_id = alice_id.clone();
-    let read_group_id = group_id.clone();
-    let read = tokio::spawn(async move {
-        read_runtime
-            .group_members(&read_alice_id, &read_group_id)
-            .await
-    });
-    let members = timeout(Duration::from_secs(1), read)
-        .await
-        .expect("a group read must bypass the startup-deferred remove")
-        .expect("read task should not panic")
-        .expect("published members should remain readable");
+        .expect("restarted worker must hold startup sync");
+
+    welcome_gate.arm(1);
+    let mut invite = Box::pin(tokio::task::unconstrained(runtime.invite_members(
+        &alice_id,
+        &group_id,
+        std::slice::from_ref(&carol_id),
+    )));
+    assert!(
+        std::future::poll_fn(|cx| Poll::Ready(invite.as_mut().poll(cx).is_pending())).await,
+        "invite must stay deferred while startup sync is held"
+    );
+    timeout(
+        Duration::from_secs(5),
+        marmot_app::worker_fences::startup_sync_took_queued_commands(&runtime, &alice_id),
+    )
+    .await
+    .expect("startup sync must take the deferred invite before remove is queued")
+    .unwrap();
+
+    let mut remove = Box::pin(tokio::task::unconstrained(runtime.remove_members(
+        &alice_id,
+        &group_id,
+        std::slice::from_ref(&bob_id),
+    )));
+    assert!(
+        std::future::poll_fn(|cx| Poll::Ready(remove.as_mut().poll(cx).is_pending())).await,
+        "remove must stay deferred while startup sync is held"
+    );
+    timeout(
+        Duration::from_secs(5),
+        marmot_app::worker_fences::startup_sync_took_queued_commands(&runtime, &alice_id),
+    )
+    .await
+    .expect("startup sync must take the deferred remove in FIFO order")
+    .unwrap();
+
+    let members = timeout(
+        Duration::from_secs(2),
+        runtime.group_members(&alice_id, &group_id),
+    )
+    .await
+    .expect("a group read must bypass held startup and queued mutations")
+    .expect("published members should remain readable");
     assert!(
         members.iter().any(|member| member.member_id_hex == bob_id),
         "the published read state must retain the member whose removal is still queued"
     );
     assert!(
-        !remove.is_finished(),
-        "removal must wait for Welcome fanout"
+        members
+            .iter()
+            .all(|member| member.member_id_hex != carol_id),
+        "the published read state must not show the invitee whose invite is still queued"
     );
+    let epoch_before = timeout(
+        Duration::from_secs(2),
+        runtime.group_mls_state(&alice_id, &group_id),
+    )
+    .await
+    .expect("MLS state read must bypass held startup and queued mutations")
+    .expect("published MLS state should remain readable")
+    .epoch;
 
     let mut events = runtime.subscribe();
-    gate.release();
+    timeout(Duration::from_secs(5), startup.wait())
+        .await
+        .expect("startup sync barrier should release");
+    let invite_result = timeout(Duration::from_secs(30), invite)
+        .await
+        .expect("startup-deferred invite must return after startup sync")
+        .unwrap();
+    assert!(
+        invite_result.operation.is_some(),
+        "startup-deferred invite should commit for Carol"
+    );
+
+    timeout(Duration::from_secs(5), welcome_gate.wait_for_blocked(1))
+        .await
+        .expect("the invite Welcome should be held on Carol's inbox relay");
+    // Detached Welcome waves (#3466): holding Carol's Welcome on her inbox
+    // relay must not block the queued removal on the group relay.
     timeout(Duration::from_secs(10), remove)
         .await
-        .expect("deferred remove should run after Welcome fanout")
-        .expect("deferred remove task should not panic")
-        .expect("deferred remove should succeed");
+        .expect("queued remove must proceed while Welcome fanout is held")
+        .expect("startup-deferred remove should succeed");
     let members = timeout(
         Duration::from_secs(5),
         runtime.group_members(&alice_id, &group_id),
     )
     .await
-    .expect("read should run after the earlier deferred remove")
+    .expect("read should succeed after remove commits")
     .expect("group members should remain readable");
     assert!(
-        members.iter().all(|member| member.member_id_hex != bob_id),
-        "read must observe the earlier startup-deferred remove"
+        members
+            .iter()
+            .any(|member| member.member_id_hex == carol_id),
+        "read must observe the invited member"
     );
+    assert!(
+        members.iter().all(|member| member.member_id_hex != bob_id),
+        "read must observe the queued remove while Welcome fanout is still held"
+    );
+    let alice_epoch_after_remove = timeout(
+        Duration::from_secs(5),
+        runtime.group_mls_state(&alice_id, &group_id),
+    )
+    .await
+    .expect("MLS state read should succeed after remove commits")
+    .expect("group MLS state should remain readable")
+    .epoch;
+    assert_eq!(
+        alice_epoch_after_remove,
+        epoch_before.saturating_add(2),
+        "invite and remove must advance Alice by two epochs"
+    );
+
+    welcome_gate.release();
+    timeout(Duration::from_secs(10), runtime.drain_in_flight_work())
+        .await
+        .expect("detached Welcome wave should settle after relay unblocks")
+        .unwrap();
     wait_for_group_join(&mut events, &carol_id, &group_id).await;
+    accept_group_invite_retrying_busy(&runtime, &carol_id, &group_id)
+        .await
+        .unwrap();
+    // Require Carol to observe Bob's removal commit after joining: if Bob's
+    // removal had committed before the invite, Carol's Welcome would already
+    // exclude Bob and she would never emit `GroupMemberLeavesRemoved`.
+    let bob_member = cgka_traits::MemberId::new(hex::decode(&bob_id).unwrap());
+    wait_for_event_within(&mut events, Duration::from_secs(10), |event| {
+        matches!(
+            event,
+            MarmotAppEvent::GroupEvent(event)
+                if event.account_id_hex == carol_id
+                    && matches!(
+                        &event.event,
+                        cgka_traits::engine::GroupEvent::GroupMemberLeavesRemoved {
+                            group_id: updated,
+                            epoch,
+                            departed_members,
+                            ..
+                        } if updated == &group_id
+                            && *epoch == cgka_traits::EpochId(alice_epoch_after_remove)
+                            && departed_members.contains(&bob_member)
+                    )
+        )
+    })
+    .await;
+    let carol_epoch = timeout(
+        Duration::from_secs(5),
+        runtime.group_mls_state(&carol_id, &group_id),
+    )
+    .await
+    .expect("Carol's MLS state should be readable after catching up")
+    .expect("Carol's MLS state should exist")
+    .epoch;
+    assert_eq!(
+        carol_epoch, alice_epoch_after_remove,
+        "Carol must reach the post-removal epoch after observing the removal commit"
+    );
+    let carol_members = timeout(
+        Duration::from_secs(5),
+        runtime.group_members(&carol_id, &group_id),
+    )
+    .await
+    .expect("Carol's group members should remain readable after catching up")
+    .expect("Carol's members should exist");
+    assert!(
+        carol_members
+            .iter()
+            .any(|member| member.member_id_hex == carol_id),
+        "Carol's roster must include Carol"
+    );
+    assert!(
+        carol_members
+            .iter()
+            .all(|member| member.member_id_hex != bob_id),
+        "Carol's roster must exclude Bob after catching up through the removal commit"
+    );
     runtime.shutdown().await;
-    drop(relay);
+    drop(welcome_relay);
+    drop(group_relay);
 }
 
 /// mdk#1451: an injected local-projection failure after confirm must not fail
