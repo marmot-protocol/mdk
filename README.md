@@ -173,7 +173,7 @@ nix --extra-experimental-features 'nix-command flakes' develop
 ```
 
 The FHS shell provides Clang, pkg-config, nextest, cargo-audit, cargo-hakari,
-cargo-llvm-cov, cbindgen, valgrind, Python with uv, Tamarin, Java for TLC and rustup.
+cargo-llvm-cov, cbindgen, valgrind, Python, Tamarin, Java for TLC and rustup.
 Rustup reads the toolchain and required components from
 [`rust-toolchain.toml`](rust-toolchain.toml). Cargo keeps its usual `target/`
 output directory; entering the shell deletes it once it passes 50 GB (set
