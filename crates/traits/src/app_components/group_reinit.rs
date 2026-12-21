@@ -329,7 +329,15 @@ mod tests {
             content
         );
         let sign_content = reinit_leaf_proof_sign_content(&content).unwrap();
-        assert_eq!(sign_content[0], REINIT_LEAF_PROOF_SIGN_LABEL.len() as u8);
-        assert!(sign_content[1..].starts_with(REINIT_LEAF_PROOF_SIGN_LABEL));
+        let expected = [
+            b"\x1aMLS 1.0 MarmotReInitLeafV1\x40\x78\x10".as_slice(),
+            &[0xaa; 16],
+            &[0, 0, 0, 2, 0x20],
+            &[0xbb; 32],
+            &[0x40, 0x40],
+            &[0xcc; 64],
+        ]
+        .concat();
+        assert_eq!(sign_content, expected);
     }
 }

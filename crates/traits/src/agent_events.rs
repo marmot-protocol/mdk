@@ -601,7 +601,7 @@ mod tests {
 
     #[test]
     fn only_an_agents_comment_under_its_own_item_is_its_own_thread_comment() {
-        let agent = id('9');
+        let agent = id('a');
         let comment = |root_kind: &str, root_author: &str| {
             vec![
                 tag(&["E", &id('d'), "", root_author]),
@@ -621,6 +621,13 @@ mod tests {
         assert!(!own(1111, "1201", &agent, &id('8')));
         assert!(!own(1111, "9", &agent, &agent));
         assert!(!own(9, "1201", &agent, &agent));
+        let mut nested = comment("1201", &agent);
+        nested[3] = tag(&["e", &id('c'), "", &id('8')]);
+        nested[4] = tag(&["k", "1111"]);
+        assert!(is_agent_own_thread_comment(1111, &nested, &agent));
+        nested[1] = tag(&["K", "9"]);
+        nested[4] = tag(&["k", "1201"]);
+        assert!(!is_agent_own_thread_comment(1111, &nested, &agent));
         // Without `E` the root is found by walking parents, and may be chat.
         let mut rootless = comment("1201", &agent);
         rootless.remove(0);

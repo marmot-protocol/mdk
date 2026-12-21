@@ -585,7 +585,9 @@ mod tests {
         assert!(!s.can_ingest());
         let s = s.confirm_publish().unwrap();
         assert_eq!(s.name(), "Merging");
-        let s = s.merge_to_stable(EpochId(1)).unwrap();
+        let confirmed = s.epoch();
+        assert_eq!(confirmed, EpochId(1));
+        let s = s.merge_to_stable(confirmed).unwrap();
         assert_eq!(s, EpochState::stable(EpochId(1)));
     }
 
