@@ -48,6 +48,16 @@ impl Marmot {
         Ok(())
     }
 
+    /// Catch up running accounts and return the ID tracked by the opt-in
+    /// notification subscription.
+    pub async fn catch_up_accounts_with_id(&self) -> Result<u64, MarmotKitError> {
+        Ok(self
+            .runtime
+            .catch_up_accounts_reporting()
+            .await?
+            .catch_up_id)
+    }
+
     /// Interrupt retry backoff for durable outbound work after the host has
     /// observed usable connectivity. This is a scheduling signal only; it does
     /// not recreate application events or weaken exact-replay guarantees.

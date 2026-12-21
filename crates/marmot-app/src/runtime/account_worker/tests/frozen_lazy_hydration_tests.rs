@@ -1178,6 +1178,9 @@ async fn frozen_startup_reuse_drains_newly_joined_group_without_reactivation() {
         .await
         .unwrap();
 
+    // This subscription missed startup. Its first marker must cover the
+    // fresh drain, even though the reused one also drains a new route.
+    let mut late = frozen_runtime.subscribe_notification_events().unwrap();
     // First CatchUp drains the newly subscribed Group D route WITHOUT tearing
     // down and reinstalling the live account activation.
     frozen_runtime.catch_up_accounts().await.unwrap();
@@ -1202,7 +1205,21 @@ async fn frozen_startup_reuse_drains_newly_joined_group_without_reactivation() {
     );
 
     // Second CatchUp still forces a fresh Frozen activation and drain.
-    frozen_runtime.catch_up_accounts().await.unwrap();
+    let fresh = frozen_runtime.catch_up_accounts_reporting().await.unwrap();
+    let first_marker = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let crate::NotificationSubscriptionEvent::DrainedThrough { catch_up_id } = late
+                .recv_event()
+                .await
+                .expect("open notification subscription")
+            {
+                break catch_up_id;
+            }
+        }
+    })
+    .await
+    .expect("fresh drain completes");
+    assert_eq!(first_marker, fresh.catch_up_id);
     let after_second = frozen_runtime
         .shared_services()
         .app_performance_telemetry()

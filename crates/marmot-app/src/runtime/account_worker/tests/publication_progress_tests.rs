@@ -4,7 +4,7 @@ use super::*;
 /// projection snapshots and distinguishes a closed subscriber set.
 #[test]
 fn projection_progress_counts_broadcast_results_without_buffering_snapshots() {
-    let (events, mut receiver) = broadcast::channel(4);
+    let (events, mut receiver) = RuntimeEventSender::channel(4);
     let progress = ProjectionPublicationProgress::new(events, "account", "label");
     let update = AppProjectionUpdate {
         group_id_hex: "group".into(),

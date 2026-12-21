@@ -883,6 +883,7 @@ async fn startup_drain_services_a_durable_send_before_going_quiet() {
             .await
             .expect("catch-up did not settle once the relay went quiet")
             .unwrap()
+            .result
             .unwrap();
         timeout(Duration::from_secs(5), network_settled)
             .await
@@ -1331,6 +1332,7 @@ async fn continuous_deliveries_service_durable_local_send_mid_catch_up_in_fifo_o
         .await
         .expect("catch-up completes once deliveries go quiet")
         .unwrap()
+        .result
         .unwrap();
 
     let stored_messages: std::collections::HashSet<String> = app

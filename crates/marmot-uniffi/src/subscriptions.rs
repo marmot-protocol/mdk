@@ -30,8 +30,8 @@ use crate::MarmotKitError;
 mod relay_liveness;
 use crate::conversions::{
     AppGroupRecordFfi, AppMessageRecordFfi, ChatListRowFfi, ChatListSubscriptionUpdateFfi,
-    MarmotEventFfi, MessageUpdateFfi, NotificationUpdateFfi, TimelineMessageRecordFfi,
-    TimelinePageFfi, TimelineSubscriptionUpdateFfi, UserSearchUpdateFfi,
+    MarmotEventFfi, MessageUpdateFfi, NotificationSubscriptionEventFfi, NotificationUpdateFfi,
+    TimelineMessageRecordFfi, TimelinePageFfi, TimelineSubscriptionUpdateFfi, UserSearchUpdateFfi,
 };
 pub use relay_liveness::RelayLivenessSubscription;
 
@@ -375,10 +375,29 @@ impl NotificationsSubscription {
 #[marmot_uniffi_macros::on_tokio_runtime]
 #[uniffi::export]
 impl NotificationsSubscription {
+    /// Await the next local-notification candidate, skipping catch-up drain
+    /// markers.
+    ///
+    /// `next` and `next_event` consume the same underlying stream and must not
+    /// be mixed for the lifetime of one subscription.
     #[marmot_uniffi_macros::receive]
     pub async fn next(&self) -> Option<NotificationUpdateFfi> {
         let mut inner = self.inner.lock().await;
         inner.recv().await.map(Into::into)
+    }
+
+    /// Await the next notification candidate or catch-up drain marker. Match
+    /// the exact ID from `catch_up_accounts_with_id` on the same runtime.
+    /// Markers are withheld when a pass used a worker drain that the subscription
+    /// could not fully observe or when projection failed. Keep a bounded wake
+    /// timer for cases where the matching marker does not arrive.
+    ///
+    /// Open with `Marmot::subscribe_notification_events` and read exclusively
+    /// with `next_event` (or Swift's `nextEventCancellable()`) to receive markers.
+    #[marmot_uniffi_macros::receive]
+    pub async fn next_event(&self) -> Option<NotificationSubscriptionEventFfi> {
+        let mut inner = self.inner.lock().await;
+        inner.recv_event().await.map(Into::into)
     }
 }
 
