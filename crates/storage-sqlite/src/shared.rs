@@ -2194,27 +2194,26 @@ mod tests {
     #[test]
     fn public_directory_users_capped_bounds_result_and_scopes_follows() {
         let storage = SqliteSharedStorage::in_memory().unwrap();
-        for (i, prefix) in ["01", "02", "03"].iter().enumerate() {
-            storage
-                .put_public_directory_user(&PublicDirectoryUserRecord {
-                    npub: format!("npub{i}"),
-                    ..directory_user(prefix, &["ff"])
-                })
-                .unwrap();
+        let users = [
+            directory_user("01", &["ff", "aa"]),
+            directory_user("02", &["bb"]),
+            directory_user("03", &["cc"]),
+        ];
+        for user in users.iter().rev() {
+            storage.put_public_directory_user(user).unwrap();
         }
-
-        // Uncapped path returns every user with its follows.
-        assert_eq!(storage.public_directory_users().unwrap().len(), 3);
-
-        // Capped at 2: only the two lowest-ordered users, each with its follows.
-        let capped = storage.public_directory_users_capped(2).unwrap();
-        assert_eq!(capped.len(), 2);
-        assert_eq!(capped[0].account_id_hex, "01".repeat(32));
-        assert_eq!(capped[1].account_id_hex, "02".repeat(32));
+        assert_eq!(storage.public_directory_users().unwrap(), users);
+        assert_eq!(storage.lock().unwrap().execute(
+            "UPDATE directory_user_follows SET follow_account_id_hex = x'ff' WHERE account_id_hex = ?1",
+            [&users[2].account_id_hex],
+        ).unwrap(), 1);
         assert!(
-            capped
-                .iter()
-                .all(|user| user.follows == vec!["ff".repeat(32)])
+            matches!(storage.public_directory_users(), Err(StorageError::Backend(reason))
+            if reason == "shared store invalid column type at index 1: Blob")
+        );
+        assert_eq!(
+            storage.public_directory_users_capped(2).unwrap(),
+            &users[..2]
         );
     }
 

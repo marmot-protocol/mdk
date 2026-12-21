@@ -998,6 +998,7 @@ mod tests {
     fn group_wipe_condemns_blobs_preserving_delete_keys_and_clears_custody() {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let mut unreleased = sample_blob(0x43);
+        unreleased.upload_secret_key = [0x73; 32];
         let attempted =
             RatchetTreeLocator::canonical_blossom_v1("https://b1.example", &[0x43; 32]).unwrap();
         unreleased.attempted_locators = vec![attempted.clone()];
@@ -1022,6 +1023,7 @@ mod tests {
             .condemn_group_ratchet_tree_blobs(&released.group_id, "group_wiped", 1_700_000_500)
             .unwrap();
         let condemned = stored_blob(&store, 0x43);
+        assert_eq!(condemned.upload_secret_key, unreleased.upload_secret_key);
         assert_eq!(condemned.state, OutboundRatchetTreeBlobState::Condemned);
         assert!(condemned.ciphertext.is_empty());
         assert_eq!(condemned.locators, vec![attempted]);
@@ -1029,6 +1031,8 @@ mod tests {
 
         // Released blobs retain their 30-day R8 custody even across group forget/wipe.
         let still_released = stored_blob(&store, 0x44);
+        assert_eq!(still_released.upload_secret_key, released.upload_secret_key);
+        assert_eq!(still_released.available_until, released.available_until);
         assert_eq!(still_released.state, OutboundRatchetTreeBlobState::Released);
         assert_eq!(still_released.locators, vec![loc]);
         assert!(

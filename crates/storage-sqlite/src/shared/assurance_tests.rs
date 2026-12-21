@@ -232,6 +232,7 @@ fn endpoint_neutralization_rolls_back_when_ledger_insert_fails() {
     conn.execute_batch("CREATE TRIGGER reject BEFORE INSERT ON shared_schema_migrations BEGIN SELECT RAISE(ABORT, 'private trigger payload'); END").unwrap();
     let before = snapshot(&conn, &["relay_telemetry_settings", "audit_log_settings"]);
     let error = run_all(&mut conn).unwrap_err();
+    assert!(matches!(&error, StorageError::Backend(reason) if reason.contains("1811")));
     assert!(!format!("{error} {error:?}").contains("private trigger payload"));
     assert_eq!(
         snapshot(&conn, &["relay_telemetry_settings", "audit_log_settings"]),

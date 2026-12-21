@@ -270,17 +270,15 @@ mod tests {
     #[test]
     fn reinit_lineage_rejects_cycles_self_edges_and_conflicts() {
         let store = SqliteAccountStorage::in_memory().unwrap();
-        store
-            .record_group_reinit_lineage(&edge(1, 2, 4, 0x0021, 100))
-            .unwrap();
-        store
-            .record_group_reinit_lineage(&edge(2, 3, 7, 0x0022, 200))
-            .unwrap();
+        let first = edge(1, 2, 4, 0x0021, 100);
+        let second = edge(2, 3, 7, 0x0022, 200);
+        store.record_group_reinit_lineage(&first).unwrap();
+        store.record_group_reinit_lineage(&second).unwrap();
 
         // Self edge rejected
         assert!(matches!(
             store.record_group_reinit_lineage(&edge(4, 4, 1, 0x0001, 10)),
-            Err(StorageError::Backend(_))
+            Err(StorageError::Backend(reason)) if reason == "reinit lineage self-edge rejected"
         ));
         // Conflicting successor for existing predecessor rejected
         assert!(matches!(
@@ -300,7 +298,11 @@ mod tests {
         // Cycle G3 -> G1 rejected
         assert!(matches!(
             store.record_group_reinit_lineage(&edge(3, 1, 9, 0x0001, 300)),
-            Err(StorageError::Backend(_))
+            Err(StorageError::Backend(reason)) if reason == "reinit lineage cycle rejected"
         ));
+        assert_eq!(
+            store.list_group_reinit_lineage().unwrap(),
+            vec![first, second]
+        );
     }
 }

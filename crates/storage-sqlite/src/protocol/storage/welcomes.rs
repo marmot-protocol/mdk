@@ -103,12 +103,18 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let welcome = pending_welcome(1);
         store.put_welcome(&welcome).unwrap();
-        assert_eq!(store.list_welcomes().unwrap(), vec![welcome.clone()]);
+        let sibling = pending_welcome(2);
+        store.put_welcome(&sibling).unwrap();
+        assert_eq!(
+            store.list_welcomes().unwrap(),
+            vec![welcome.clone(), sibling.clone()]
+        );
         assert_eq!(store.take_welcome(&mid(1)).unwrap(), welcome);
         assert!(matches!(
             store.take_welcome(&mid(1)),
             Err(StorageError::NotFound)
         ));
+        assert_eq!(store.take_welcome(&mid(2)).unwrap(), sibling);
     }
 
     #[test]
@@ -134,8 +140,10 @@ mod tests {
         let welcome = pending_welcome(2);
         store.put_welcome(&welcome).unwrap();
         insert_corrupt_welcome(&store);
+        let later = pending_welcome(3);
+        store.put_welcome(&later).unwrap();
 
-        assert_eq!(store.list_welcomes().unwrap(), vec![welcome]);
+        assert_eq!(store.list_welcomes().unwrap(), vec![welcome, later]);
     }
 
     #[test]

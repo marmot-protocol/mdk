@@ -230,20 +230,38 @@ mod tests {
         set_state(&writer, 1);
         let b = store.group_replay_state_fingerprint(&group_id).unwrap();
         assert!(a != b);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                for i in 0..100 {
-                    set_state(&writer, i % 2);
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let mut committed = false;
+        {
+            let mut conn = store.lock().unwrap();
+            conn.flush_prepared_statement_cache();
+            conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                if matches!(
+                    ctx.action,
+                    AuthAction::Read {
+                        table_name: "cgka_group_snapshots",
+                        ..
+                    }
+                ) && !committed
+                {
+                    set_state(&writer, 0);
+                    committed = true;
                 }
-            });
-            for _ in 0..200 {
-                let observed = store.group_replay_state_fingerprint(&group_id).unwrap();
-                assert!(
-                    observed == a || observed == b,
-                    "fingerprint mixed two committed states"
-                );
-            }
-        });
+                Authorization::Allow
+            }))
+            .unwrap();
+        }
+        let during = store.group_replay_state_fingerprint(&group_id).unwrap();
+        store
+            .lock()
+            .unwrap()
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
+        assert!(during == b, "fingerprint mixed two committed states");
+        assert!(
+            store.group_replay_state_fingerprint(&group_id).unwrap() == a,
+            "writer must commit during the retained snapshot read"
+        );
     }
 
     #[test]
@@ -526,8 +544,6 @@ mod tests {
                 .unwrap();
             store.create_group_snapshot(&g0.id, anchors[1]).unwrap();
 
-            store.put_group(&sample_group(gid(1), 1, 2)).unwrap();
-            write_state(&store, &mls_group_id, b"epoch-1");
             for n in 0..history {
                 let message =
                     sample_message(MessageId::new(n.to_be_bytes().to_vec()), g0.id.clone(), 1);
@@ -549,6 +565,8 @@ mod tests {
             let queued = store.list_queued_outbound_intents(&g0.id).unwrap();
 
             for (anchor, previous) in anchors.into_iter().zip(&mut steps_by_anchor) {
+                store.put_group(&sample_group(gid(1), 1, 2)).unwrap();
+                write_state(&store, &mls_group_id, b"epoch-1");
                 let ((), steps) = measure(&store, || {
                     store
                         .rollback_group_state_keeping_live_records(&g0.id, anchor)
