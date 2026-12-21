@@ -58,3 +58,22 @@ pub use collector_host_safety::{CONNECT_TIMEOUT, REQUEST_TIMEOUT, resolve_with_f
 pub use product_analytics::fixtures::test_product_collector;
 #[cfg(any(test, feature = "test-support"))]
 pub use product_analytics::fixtures::{FakeClock, configured, grant};
+
+#[cfg(test)]
+fn run_isolated_test(marker: &str, name: &str) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(marker, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("test result: ok. 1 passed"),
+        "the isolated test {name} must actually execute"
+    );
+}

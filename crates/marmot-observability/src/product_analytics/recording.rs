@@ -118,11 +118,9 @@ impl ProductAnalytics {
         {
             return;
         }
-        let mut s = self.lock();
-        if !permit.valid() || !Self::enabled(&s) {
+        let Some(mut s) = self.observation_state(Some(permit), None) else {
             return;
-        }
-        self.advance(&mut s);
+        };
         self.accumulate(
             &mut s,
             ProductFamily::Onboarding.as_str(),

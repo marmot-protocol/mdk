@@ -55,6 +55,60 @@ fn runtime_config() -> RelayTelemetryRuntimeConfig {
     }
 }
 
+fn exporter(plane: &MarmotRelayPlane) -> RelayTelemetryExporter {
+    RelayTelemetryExporter::new(
+        plane,
+        RelayTelemetryExportConfig::enabled("https://otlp.example/v1/metrics")
+            .with_runtime_config(runtime_config()),
+        crate::product_analytics::test_permit(),
+    )
+    .expect("opted-in exporter")
+}
+
+fn single_point<'a>(batch: &'a RelayTelemetryExportBatch, name: &str) -> &'a ExportMetricPoint {
+    let mut points = batch.points.iter().filter(|point| point.name == name);
+    let point = points.next().unwrap_or_else(|| panic!("missing {name}"));
+    assert!(points.next().is_none(), "multiple points for {name}");
+    point
+}
+
+fn assert_population_value(
+    batch: &RelayTelemetryExportBatch,
+    name: &str,
+    value: ExportMetricValue,
+) {
+    let point = single_point(batch, name);
+    assert_eq!(point.value, value, "source value for {name}");
+    assert_eq!(point.relay, None);
+    assert_eq!(point.failure, None);
+}
+
+fn population_counter(batch: &RelayTelemetryExportBatch, name: &str) -> u64 {
+    let point = batch
+        .points
+        .iter()
+        .find(|point| point.name == name)
+        .unwrap_or_else(|| panic!("missing {name}"));
+    assert!(point.relay.is_none(), "{name} must not carry a relay label");
+    assert!(
+        point.failure.is_none(),
+        "{name} must not carry a failure classification"
+    );
+    match point.value {
+        ExportMetricValue::Counter(value) => value,
+        ref other => panic!("{name} should be a counter, got {other:?}"),
+    }
+}
+
+fn histogram(count: u64, sum_ms: u64) -> ExportMetricValue {
+    ExportMetricValue::Histogram(ExportHistogram {
+        bounds_ms: vec![50],
+        bucket_counts: vec![count],
+        overflow_count: 0,
+        sum_ms,
+    })
+}
+
 #[test]
 fn build_export_batch_labels_only_resolved_relays() {
     let rollup = RelayTelemetryRollup {
@@ -98,24 +152,8 @@ fn build_export_batch_labels_only_resolved_relays() {
         .collect();
     assert_eq!(relay_points.len(), 5, "unresolved relays add no series");
     for (name, value) in [
-        (
-            metric_names::FIRST_EVENT_LATENCY,
-            ExportMetricValue::Histogram(ExportHistogram {
-                bounds_ms: vec![50],
-                bucket_counts: vec![2],
-                overflow_count: 0,
-                sum_ms: 100,
-            }),
-        ),
-        (
-            metric_names::EOSE_LATENCY,
-            ExportMetricValue::Histogram(ExportHistogram {
-                bounds_ms: vec![50],
-                bucket_counts: vec![1],
-                overflow_count: 0,
-                sum_ms: 50,
-            }),
-        ),
+        (metric_names::FIRST_EVENT_LATENCY, histogram(2, 100)),
+        (metric_names::EOSE_LATENCY, histogram(1, 50)),
         (metric_names::DELIVERY_COUNT, ExportMetricValue::Counter(4)),
         (metric_names::REDUNDANT_COUNT, ExportMetricValue::Counter(1)),
         (
@@ -137,13 +175,7 @@ fn build_export_batch_labels_only_resolved_relays() {
     assert!(batch.points.iter().any(|point| {
         point.name == metric_names::CROSS_RELAY_SPREAD
             && point.relay.is_none()
-            && point.value
-                == ExportMetricValue::Histogram(ExportHistogram {
-                    bounds_ms: vec![50],
-                    bucket_counts: vec![5],
-                    overflow_count: 0,
-                    sum_ms: 250,
-                })
+            && point.value == histogram(5, 250)
     }));
     for (name, value) in [
         (metric_names::CONNECTION_ATTEMPTS, 4),
@@ -151,14 +183,9 @@ fn build_export_batch_labels_only_resolved_relays() {
         (metric_names::PUBLISH_ATTEMPTS, 2),
         (metric_names::PUBLISH_SUCCESSES, 2),
     ] {
-        let points: Vec<_> = batch
-            .points
-            .iter()
-            .filter(|point| point.name == name)
-            .collect();
-        assert_eq!(points.len(), 1, "population series for {name}");
-        assert_eq!(points[0].value, ExportMetricValue::Counter(value));
-        assert_eq!(points[0].failure, None);
+        let point = single_point(&batch, name);
+        assert_eq!(point.value, ExportMetricValue::Counter(value));
+        assert_eq!(point.failure, None);
     }
     // No publish/connection/population point ever carries a relay label.
     assert!(
@@ -232,25 +259,9 @@ fn build_export_batch_folds_in_engine_metrics_when_present() {
             metric_names::OBSERVED_REORG_RATE,
             ExportMetricValue::Gauge(0.25),
         ),
-        (
-            metric_names::REORG_LATENESS,
-            ExportMetricValue::Histogram(ExportHistogram {
-                bounds_ms: vec![50],
-                bucket_counts: vec![1],
-                overflow_count: 0,
-                sum_ms: 50,
-            }),
-        ),
+        (metric_names::REORG_LATENESS, histogram(1, 50)),
     ] {
-        let points: Vec<_> = batch
-            .points
-            .iter()
-            .filter(|point| point.name == name)
-            .collect();
-        assert_eq!(points.len(), 1, "one optional engine series for {name}");
-        assert_eq!(points[0].value, value, "engine source value for {name}");
-        assert_eq!(points[0].relay, None);
-        assert_eq!(points[0].failure, None);
+        assert_population_value(&batch, name, value);
     }
 }
 
@@ -325,15 +336,10 @@ fn build_export_batch_includes_unlabeled_activation_group_sync_and_read_back_cou
         (metric_names::READ_BACK_REQUESTS, 7),
         (metric_names::READ_BACK_FOUND, 4),
     ] {
-        let matching: Vec<_> = batch
-            .points
-            .iter()
-            .filter(|point| point.name == name)
-            .collect();
-        assert_eq!(matching.len(), 1, "{name} is one device-wide point");
-        assert!(matching[0].relay.is_none());
-        assert!(matching[0].failure.is_none());
-        assert_eq!(matching[0].value, ExportMetricValue::Counter(value));
+        let point = single_point(&batch, name);
+        assert!(point.relay.is_none());
+        assert!(point.failure.is_none());
+        assert_eq!(point.value, ExportMetricValue::Counter(value));
     }
 }
 
@@ -362,84 +368,26 @@ fn relay_batch_omits_app_performance() {
 #[cfg(feature = "app-performance-telemetry")]
 #[test]
 fn build_export_batch_appends_unlabeled_app_performance_metrics() {
+    use metric_names::*;
+    let operation = |successes, failures, samples| AppPerformanceOperationSnapshot {
+        attempts: successes + failures,
+        successes,
+        failures,
+        duration_ms: hist(samples),
+        ..Default::default()
+    };
     let mut app_performance = AppPerformanceSnapshot {
-        app_start: AppPerformanceOperationSnapshot {
-            attempts: 3,
-            successes: 2,
-            failures: 1,
-            failure_classifications: Vec::new(),
-            duration_ms: hist(2),
-        },
-        group_invite_engine_publish: AppPerformanceOperationSnapshot {
-            attempts: 1,
-            successes: 1,
-            failures: 0,
-            failure_classifications: Vec::new(),
-            duration_ms: hist(4),
-        },
-        group_details_read: AppPerformanceOperationSnapshot {
-            attempts: 2,
-            successes: 2,
-            failures: 0,
-            failure_classifications: Vec::new(),
-            duration_ms: hist(1),
-        },
-        group_conversation_snapshot_read: AppPerformanceOperationSnapshot {
-            attempts: 4,
-            successes: 3,
-            failures: 1,
-            failure_classifications: Vec::new(),
-            duration_ms: hist(2),
-        },
-        chat_list_row_read: AppPerformanceOperationSnapshot {
-            attempts: 3,
-            successes: 3,
-            failures: 0,
-            failure_classifications: Vec::new(),
-            duration_ms: hist(1),
-        },
-        group_roster_read: AppPerformanceOperationSnapshot {
-            attempts: 1,
-            successes: 1,
-            failures: 0,
-            failure_classifications: Vec::new(),
-            duration_ms: hist(1),
-        },
-        group_accept_invite: AppPerformanceOperationSnapshot {
-            attempts: 2,
-            successes: 1,
-            failures: 1,
-            failure_classifications: Vec::new(),
-            duration_ms: hist(3),
-        },
-        media_download_body_transfer: AppPerformanceOperationSnapshot {
-            attempts: 2,
-            successes: 1,
-            failures: 1,
-            failure_classifications: Vec::new(),
-            duration_ms: hist(8),
-        },
-        host_splash_ready: AppPerformanceOperationSnapshot {
-            attempts: 1,
-            successes: 1,
-            failures: 0,
-            failure_classifications: Vec::new(),
-            duration_ms: hist(5),
-        },
-        account_transport_activation: AppPerformanceOperationSnapshot {
-            attempts: 1,
-            successes: 1,
-            failures: 0,
-            failure_classifications: Vec::new(),
-            duration_ms: hist(2),
-        },
-        account_subscription_registration: AppPerformanceOperationSnapshot {
-            attempts: 1,
-            successes: 0,
-            failures: 1,
-            failure_classifications: Vec::new(),
-            duration_ms: hist(3),
-        },
+        app_start: operation(2, 1, 2),
+        group_invite_engine_publish: operation(1, 0, 4),
+        group_details_read: operation(2, 0, 1),
+        group_conversation_snapshot_read: operation(3, 1, 2),
+        chat_list_row_read: operation(3, 0, 1),
+        group_roster_read: operation(1, 0, 1),
+        group_accept_invite: operation(1, 1, 3),
+        media_download_body_transfer: operation(1, 1, 8),
+        host_splash_ready: operation(1, 0, 5),
+        account_transport_activation: operation(1, 0, 2),
+        account_subscription_registration: operation(0, 1, 3),
         account_sync: AppPerformanceOperationSnapshot {
             attempts: 3,
             successes: 0,
@@ -459,200 +407,192 @@ fn build_export_batch_appends_unlabeled_app_performance_metrics() {
     };
     // These stages previously checked only point presence. Distinct source
     // values catch a mapper that substitutes a sibling stage's snapshot.
-    let stage_expectations: Vec<_> = [
+    let stage_expectations = [
         (
             &mut app_performance.group_create_queue_wait,
             [
-                metric_names::APP_GROUP_CREATE_QUEUE_WAIT_DURATION,
-                metric_names::APP_GROUP_CREATE_QUEUE_WAIT_ATTEMPTS,
-                metric_names::APP_GROUP_CREATE_QUEUE_WAIT_SUCCESSES,
-                metric_names::APP_GROUP_CREATE_QUEUE_WAIT_FAILURES,
+                APP_GROUP_CREATE_QUEUE_WAIT_DURATION,
+                APP_GROUP_CREATE_QUEUE_WAIT_ATTEMPTS,
+                APP_GROUP_CREATE_QUEUE_WAIT_SUCCESSES,
+                APP_GROUP_CREATE_QUEUE_WAIT_FAILURES,
             ],
             11_u64,
         ),
         (
             &mut app_performance.group_create_key_package_lookup,
             [
-                metric_names::APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_DURATION,
-                metric_names::APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_ATTEMPTS,
-                metric_names::APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_SUCCESSES,
-                metric_names::APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_FAILURES,
+                APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_DURATION,
+                APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_ATTEMPTS,
+                APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_SUCCESSES,
+                APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_FAILURES,
             ],
             12_u64,
         ),
         (
             &mut app_performance.group_create_image_upload,
             [
-                metric_names::APP_GROUP_CREATE_IMAGE_UPLOAD_DURATION,
-                metric_names::APP_GROUP_CREATE_IMAGE_UPLOAD_ATTEMPTS,
-                metric_names::APP_GROUP_CREATE_IMAGE_UPLOAD_SUCCESSES,
-                metric_names::APP_GROUP_CREATE_IMAGE_UPLOAD_FAILURES,
+                APP_GROUP_CREATE_IMAGE_UPLOAD_DURATION,
+                APP_GROUP_CREATE_IMAGE_UPLOAD_ATTEMPTS,
+                APP_GROUP_CREATE_IMAGE_UPLOAD_SUCCESSES,
+                APP_GROUP_CREATE_IMAGE_UPLOAD_FAILURES,
             ],
             13_u64,
         ),
         (
             &mut app_performance.group_create_mls_prepare_persist,
             [
-                metric_names::APP_GROUP_CREATE_MLS_PREPARE_PERSIST_DURATION,
-                metric_names::APP_GROUP_CREATE_MLS_PREPARE_PERSIST_ATTEMPTS,
-                metric_names::APP_GROUP_CREATE_MLS_PREPARE_PERSIST_SUCCESSES,
-                metric_names::APP_GROUP_CREATE_MLS_PREPARE_PERSIST_FAILURES,
+                APP_GROUP_CREATE_MLS_PREPARE_PERSIST_DURATION,
+                APP_GROUP_CREATE_MLS_PREPARE_PERSIST_ATTEMPTS,
+                APP_GROUP_CREATE_MLS_PREPARE_PERSIST_SUCCESSES,
+                APP_GROUP_CREATE_MLS_PREPARE_PERSIST_FAILURES,
             ],
             14_u64,
         ),
         (
             &mut app_performance.group_create_welcome_publish,
             [
-                metric_names::APP_GROUP_CREATE_WELCOME_PUBLISH_DURATION,
-                metric_names::APP_GROUP_CREATE_WELCOME_PUBLISH_ATTEMPTS,
-                metric_names::APP_GROUP_CREATE_WELCOME_PUBLISH_SUCCESSES,
-                metric_names::APP_GROUP_CREATE_WELCOME_PUBLISH_FAILURES,
+                APP_GROUP_CREATE_WELCOME_PUBLISH_DURATION,
+                APP_GROUP_CREATE_WELCOME_PUBLISH_ATTEMPTS,
+                APP_GROUP_CREATE_WELCOME_PUBLISH_SUCCESSES,
+                APP_GROUP_CREATE_WELCOME_PUBLISH_FAILURES,
             ],
             15_u64,
         ),
         (
             &mut app_performance.group_create_local_projection_save,
             [
-                metric_names::APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_DURATION,
-                metric_names::APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_ATTEMPTS,
-                metric_names::APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_SUCCESSES,
-                metric_names::APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_FAILURES,
+                APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_DURATION,
+                APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_ATTEMPTS,
+                APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_SUCCESSES,
+                APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_FAILURES,
             ],
             16_u64,
         ),
         (
             &mut app_performance.group_create_subscription_refresh,
             [
-                metric_names::APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_DURATION,
-                metric_names::APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_ATTEMPTS,
-                metric_names::APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_SUCCESSES,
-                metric_names::APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_FAILURES,
+                APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_DURATION,
+                APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_ATTEMPTS,
+                APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_SUCCESSES,
+                APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_FAILURES,
             ],
             17_u64,
         ),
         (
             &mut app_performance.group_create_post_mutation_catch_up,
             [
-                metric_names::APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_DURATION,
-                metric_names::APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_ATTEMPTS,
-                metric_names::APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_SUCCESSES,
-                metric_names::APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_FAILURES,
+                APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_DURATION,
+                APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_ATTEMPTS,
+                APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_SUCCESSES,
+                APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_FAILURES,
             ],
             18_u64,
         ),
         (
             &mut app_performance.group_create_total_caller_latency,
             [
-                metric_names::APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_DURATION,
-                metric_names::APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_ATTEMPTS,
-                metric_names::APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_SUCCESSES,
-                metric_names::APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_FAILURES,
+                APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_DURATION,
+                APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_ATTEMPTS,
+                APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_SUCCESSES,
+                APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_FAILURES,
             ],
             19_u64,
         ),
         (
             &mut app_performance.media_download_queue_wait,
             [
-                metric_names::APP_MEDIA_DOWNLOAD_QUEUE_WAIT_DURATION,
-                metric_names::APP_MEDIA_DOWNLOAD_QUEUE_WAIT_ATTEMPTS,
-                metric_names::APP_MEDIA_DOWNLOAD_QUEUE_WAIT_SUCCESSES,
-                metric_names::APP_MEDIA_DOWNLOAD_QUEUE_WAIT_FAILURES,
+                APP_MEDIA_DOWNLOAD_QUEUE_WAIT_DURATION,
+                APP_MEDIA_DOWNLOAD_QUEUE_WAIT_ATTEMPTS,
+                APP_MEDIA_DOWNLOAD_QUEUE_WAIT_SUCCESSES,
+                APP_MEDIA_DOWNLOAD_QUEUE_WAIT_FAILURES,
             ],
             20_u64,
         ),
         (
             &mut app_performance.media_download_preparation,
             [
-                metric_names::APP_MEDIA_DOWNLOAD_PREPARATION_DURATION,
-                metric_names::APP_MEDIA_DOWNLOAD_PREPARATION_ATTEMPTS,
-                metric_names::APP_MEDIA_DOWNLOAD_PREPARATION_SUCCESSES,
-                metric_names::APP_MEDIA_DOWNLOAD_PREPARATION_FAILURES,
+                APP_MEDIA_DOWNLOAD_PREPARATION_DURATION,
+                APP_MEDIA_DOWNLOAD_PREPARATION_ATTEMPTS,
+                APP_MEDIA_DOWNLOAD_PREPARATION_SUCCESSES,
+                APP_MEDIA_DOWNLOAD_PREPARATION_FAILURES,
             ],
             21_u64,
         ),
         (
             &mut app_performance.media_download_host_setup,
             [
-                metric_names::APP_MEDIA_DOWNLOAD_HOST_SETUP_DURATION,
-                metric_names::APP_MEDIA_DOWNLOAD_HOST_SETUP_ATTEMPTS,
-                metric_names::APP_MEDIA_DOWNLOAD_HOST_SETUP_SUCCESSES,
-                metric_names::APP_MEDIA_DOWNLOAD_HOST_SETUP_FAILURES,
+                APP_MEDIA_DOWNLOAD_HOST_SETUP_DURATION,
+                APP_MEDIA_DOWNLOAD_HOST_SETUP_ATTEMPTS,
+                APP_MEDIA_DOWNLOAD_HOST_SETUP_SUCCESSES,
+                APP_MEDIA_DOWNLOAD_HOST_SETUP_FAILURES,
             ],
             22_u64,
         ),
         (
             &mut app_performance.media_download_response_headers,
             [
-                metric_names::APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_DURATION,
-                metric_names::APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_ATTEMPTS,
-                metric_names::APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_SUCCESSES,
-                metric_names::APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_FAILURES,
+                APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_DURATION,
+                APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_ATTEMPTS,
+                APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_SUCCESSES,
+                APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_FAILURES,
             ],
             23_u64,
         ),
         (
             &mut app_performance.media_download_first_byte,
             [
-                metric_names::APP_MEDIA_DOWNLOAD_FIRST_BYTE_DURATION,
-                metric_names::APP_MEDIA_DOWNLOAD_FIRST_BYTE_ATTEMPTS,
-                metric_names::APP_MEDIA_DOWNLOAD_FIRST_BYTE_SUCCESSES,
-                metric_names::APP_MEDIA_DOWNLOAD_FIRST_BYTE_FAILURES,
+                APP_MEDIA_DOWNLOAD_FIRST_BYTE_DURATION,
+                APP_MEDIA_DOWNLOAD_FIRST_BYTE_ATTEMPTS,
+                APP_MEDIA_DOWNLOAD_FIRST_BYTE_SUCCESSES,
+                APP_MEDIA_DOWNLOAD_FIRST_BYTE_FAILURES,
             ],
             24_u64,
         ),
         (
             &mut app_performance.media_download_locator_failover,
             [
-                metric_names::APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_DURATION,
-                metric_names::APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_ATTEMPTS,
-                metric_names::APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_SUCCESSES,
-                metric_names::APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_FAILURES,
+                APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_DURATION,
+                APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_ATTEMPTS,
+                APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_SUCCESSES,
+                APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_FAILURES,
             ],
             25_u64,
         ),
         (
             &mut app_performance.media_download_ciphertext_verify,
             [
-                metric_names::APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_DURATION,
-                metric_names::APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_ATTEMPTS,
-                metric_names::APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_SUCCESSES,
-                metric_names::APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_FAILURES,
+                APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_DURATION,
+                APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_ATTEMPTS,
+                APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_SUCCESSES,
+                APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_FAILURES,
             ],
             26_u64,
         ),
         (
             &mut app_performance.media_download_decrypt,
             [
-                metric_names::APP_MEDIA_DOWNLOAD_DECRYPT_DURATION,
-                metric_names::APP_MEDIA_DOWNLOAD_DECRYPT_ATTEMPTS,
-                metric_names::APP_MEDIA_DOWNLOAD_DECRYPT_SUCCESSES,
-                metric_names::APP_MEDIA_DOWNLOAD_DECRYPT_FAILURES,
+                APP_MEDIA_DOWNLOAD_DECRYPT_DURATION,
+                APP_MEDIA_DOWNLOAD_DECRYPT_ATTEMPTS,
+                APP_MEDIA_DOWNLOAD_DECRYPT_SUCCESSES,
+                APP_MEDIA_DOWNLOAD_DECRYPT_FAILURES,
             ],
             27_u64,
         ),
         (
             &mut app_performance.media_download_plaintext_verify,
             [
-                metric_names::APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_DURATION,
-                metric_names::APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_ATTEMPTS,
-                metric_names::APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_SUCCESSES,
-                metric_names::APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_FAILURES,
+                APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_DURATION,
+                APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_ATTEMPTS,
+                APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_SUCCESSES,
+                APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_FAILURES,
             ],
             28_u64,
         ),
     ]
-    .into_iter()
     .map(|(source, names, seed)| {
-        *source = AppPerformanceOperationSnapshot {
-            attempts: seed * 3,
-            successes: seed * 2,
-            failures: seed,
-            failure_classifications: Vec::new(),
-            duration_ms: hist(seed),
-        };
+        *source = operation(seed * 2, seed, seed);
         (names, seed)
-    })
-    .collect();
+    });
     let batch = build_export_batch_with_app_performance(
         &RelayTelemetryRollup::default(),
         &RelayLabelResolution::default(),
@@ -662,25 +602,12 @@ fn build_export_batch_appends_unlabeled_app_performance_metrics() {
     assert!(batch.points.iter().all(|point| point.relay.is_none()));
     for (names, seed) in stage_expectations {
         for (name, expected) in names.into_iter().zip([
-            ExportMetricValue::Histogram(ExportHistogram {
-                bounds_ms: vec![50],
-                bucket_counts: vec![seed],
-                overflow_count: 0,
-                sum_ms: seed * 50,
-            }),
+            histogram(seed, seed * 50),
             ExportMetricValue::Counter(seed * 3),
             ExportMetricValue::Counter(seed * 2),
             ExportMetricValue::Counter(seed),
         ]) {
-            let points: Vec<_> = batch
-                .points
-                .iter()
-                .filter(|point| point.name == name)
-                .collect();
-            assert_eq!(points.len(), 1, "one stage series for {name}");
-            assert_eq!(points[0].value, expected, "stage source value for {name}");
-            assert_eq!(points[0].relay, None);
-            assert_eq!(points[0].failure, None);
+            assert_population_value(&batch, name, expected);
         }
     }
     let sync_failure = batch
@@ -705,70 +632,32 @@ fn build_export_batch_appends_unlabeled_app_performance_metrics() {
     assert!(sync_failures.iter().any(|point| point.failure
         == Some(SyncFailureClassification::UNKNOWN)
         && point.value == ExportMetricValue::Counter(2)));
+    let assert_counter = |name, count| {
+        assert!(
+            batch.points.iter().any(|point| {
+                point.name == name
+                    && point.relay.is_none()
+                    && point.value == ExportMetricValue::Counter(count)
+            }),
+            "missing counter {name} = {count}"
+        );
+    };
+    assert_counter(APP_START_ATTEMPTS, 3);
+    assert_counter(APP_START_SUCCESSES, 2);
+    assert_counter(APP_HOST_SPLASH_READY_ATTEMPTS, 1);
+    assert_counter(APP_ACCOUNT_TRANSPORT_ACTIVATION_SUCCESSES, 1);
+    assert_counter(APP_ACCOUNT_SUBSCRIPTION_REGISTRATION_FAILURES, 1);
     assert!(batch.points.iter().any(|point| {
-        point.name == metric_names::APP_START_ATTEMPTS
-            && point.value == ExportMetricValue::Counter(3)
+        point.name == APP_HOST_SPLASH_READY_DURATION && point.value == histogram(5, 250)
     }));
-    assert!(batch.points.iter().any(|point| {
-        point.name == metric_names::APP_START_SUCCESSES
-            && point.value == ExportMetricValue::Counter(2)
-    }));
-    assert!(batch.points.iter().any(|point| {
-        point.name == metric_names::APP_HOST_SPLASH_READY_ATTEMPTS
-            && point.value == ExportMetricValue::Counter(1)
-    }));
-    assert!(batch.points.iter().any(|point| {
-        point.name == metric_names::APP_ACCOUNT_TRANSPORT_ACTIVATION_SUCCESSES
-            && point.value == ExportMetricValue::Counter(1)
-    }));
-    assert!(batch.points.iter().any(|point| {
-        point.name == metric_names::APP_ACCOUNT_SUBSCRIPTION_REGISTRATION_FAILURES
-            && point.value == ExportMetricValue::Counter(1)
-    }));
-    assert!(batch.points.iter().any(|point| {
-        point.name == metric_names::APP_HOST_SPLASH_READY_DURATION
-            && point.value
-                == ExportMetricValue::Histogram(ExportHistogram {
-                    bounds_ms: vec![50],
-                    bucket_counts: vec![5],
-                    overflow_count: 0,
-                    sum_ms: 250,
-                })
-    }));
-    assert!(batch.points.iter().any(|point| {
-        point.name == metric_names::APP_START_FAILURES
-            && point.value == ExportMetricValue::Counter(1)
-    }));
-    assert!(batch.points.iter().any(|point| {
-        point.name == metric_names::APP_GROUP_INVITE_ENGINE_PUBLISH_ATTEMPTS
-            && point.value == ExportMetricValue::Counter(1)
-    }));
-    assert!(batch.points.iter().any(|point| {
-        point.name == metric_names::APP_GROUP_DETAILS_READ_ATTEMPTS
-            && point.value == ExportMetricValue::Counter(2)
-    }));
-    assert!(batch.points.iter().any(|point| {
-        point.name == metric_names::APP_GROUP_CONVERSATION_SNAPSHOT_READ_ATTEMPTS
-            && point.value == ExportMetricValue::Counter(4)
-    }));
-    assert!(batch.points.iter().any(|point| {
-        point.name == metric_names::APP_CHAT_LIST_ROW_READ_ATTEMPTS
-            && point.value == ExportMetricValue::Counter(3)
-    }));
-    assert!(batch.points.iter().any(|point| {
-        point.name == metric_names::APP_SQLCIPHER_MIGRATION_PROBE_RUNS
-            && point.relay.is_none()
-            && point.value == ExportMetricValue::Counter(7)
-    }));
-    assert!(batch.points.iter().any(|point| {
-        point.name == metric_names::APP_SQLCIPHER_MIGRATION_PROBE_SKIPS
-            && point.relay.is_none()
-            && point.value == ExportMetricValue::Counter(42)
-    }));
-    assert!(batch.points.iter().any(|point| {
-        point.name == metric_names::APP_GROUP_ROSTER_READ_ATTEMPTS
-            && point.value == ExportMetricValue::Counter(1)
-    }));
+    assert_counter(APP_START_FAILURES, 1);
+    assert_counter(APP_GROUP_INVITE_ENGINE_PUBLISH_ATTEMPTS, 1);
+    assert_counter(APP_GROUP_DETAILS_READ_ATTEMPTS, 2);
+    assert_counter(APP_GROUP_CONVERSATION_SNAPSHOT_READ_ATTEMPTS, 4);
+    assert_counter(APP_CHAT_LIST_ROW_READ_ATTEMPTS, 3);
+    assert_counter(APP_SQLCIPHER_MIGRATION_PROBE_RUNS, 7);
+    assert_counter(APP_SQLCIPHER_MIGRATION_PROBE_SKIPS, 42);
+    assert_counter(APP_GROUP_ROSTER_READ_ATTEMPTS, 1);
     // The accept-invite phase is population-level like every other
     // app-performance point: all four metrics exist and carry no relay label.
     for metric_name in [
@@ -785,14 +674,8 @@ fn build_export_batch_appends_unlabeled_app_performance_metrics() {
             "missing unlabeled accept-invite telemetry export {metric_name}",
         );
     }
-    assert!(batch.points.iter().any(|point| {
-        point.name == metric_names::APP_GROUP_ACCEPT_INVITE_ATTEMPTS
-            && point.value == ExportMetricValue::Counter(2)
-    }));
-    assert!(batch.points.iter().any(|point| {
-        point.name == metric_names::APP_GROUP_ACCEPT_INVITE_FAILURES
-            && point.value == ExportMetricValue::Counter(1)
-    }));
+    assert_counter(APP_GROUP_ACCEPT_INVITE_ATTEMPTS, 2);
+    assert_counter(APP_GROUP_ACCEPT_INVITE_FAILURES, 1);
     // The preexisting body-transfer sample keeps the same population-only
     // contract as the other media stages above.
     for name in [
@@ -808,10 +691,7 @@ fn build_export_batch_appends_unlabeled_app_performance_metrics() {
             "missing unlabeled media telemetry export {name}",
         );
     }
-    assert!(batch.points.iter().any(|point| {
-        point.name == metric_names::APP_MEDIA_DOWNLOAD_BODY_TRANSFER_ATTEMPTS
-            && point.value == ExportMetricValue::Counter(2)
-    }));
+    assert_counter(APP_MEDIA_DOWNLOAD_BODY_TRANSFER_ATTEMPTS, 2);
 
     let duration = batch
         .points
@@ -865,13 +745,7 @@ async fn telemetry_exporter_is_gated_and_builds_population_only_batch() {
         );
     }
 
-    let exporter = RelayTelemetryExporter::new(
-        &relay_plane,
-        RelayTelemetryExportConfig::enabled("https://otlp.example/v1/metrics")
-            .with_runtime_config(runtime_config()),
-        crate::product_analytics::test_permit(),
-    )
-    .expect("opted-in exporter is constructed");
+    let exporter = exporter(&relay_plane);
     let batch = exporter.build_batch(None).await;
 
     // No relay traffic yet: population points only, no relay labels leak.
@@ -898,62 +772,27 @@ async fn telemetry_exporter_is_gated_and_builds_population_only_batch() {
 
 #[test]
 fn collection_period_subtracts_history_and_detects_resets_against_previous_sample() {
-    let exporter = RelayTelemetryExporter::new(
-        &MarmotRelayPlane::full_history(),
-        RelayTelemetryExportConfig::enabled("https://otlp.example/v1/metrics")
-            .with_runtime_config(runtime_config()),
-        crate::product_analytics::test_permit(),
-    )
-    .unwrap();
+    let exporter = exporter(&MarmotRelayPlane::full_history());
+    use ExportMetricPoint as Point;
+    use ExportMetricValue::{Counter, Gauge, Histogram};
+    use metric_names::*;
     let batch = |total, redundant, buckets: Vec<u64>, sum| RelayTelemetryExportBatch {
         points: vec![
-            ExportMetricPoint {
-                name: metric_names::SETTLES,
-                relay: None,
-                failure: None,
-                value: ExportMetricValue::Counter(total),
-            },
-            ExportMetricPoint {
-                name: metric_names::POST_SETTLE_REORGS,
-                relay: None,
-                failure: None,
-                value: ExportMetricValue::Counter(redundant),
-            },
-            ExportMetricPoint {
-                name: metric_names::OBSERVED_REORG_RATE,
-                relay: None,
-                failure: None,
-                value: ExportMetricValue::Gauge(0.99),
-            },
-            ExportMetricPoint {
-                name: metric_names::DELIVERY_COUNT,
-                relay: None,
-                failure: None,
-                value: ExportMetricValue::Counter(total),
-            },
-            ExportMetricPoint {
-                name: metric_names::REDUNDANT_COUNT,
-                relay: None,
-                failure: None,
-                value: ExportMetricValue::Counter(redundant),
-            },
-            ExportMetricPoint {
-                name: metric_names::FIRST_DELIVERER_RATE,
-                relay: None,
-                failure: None,
-                value: ExportMetricValue::Gauge(0.99),
-            },
-            ExportMetricPoint {
-                name: metric_names::CROSS_RELAY_SPREAD,
-                relay: None,
-                failure: None,
-                value: ExportMetricValue::Histogram(ExportHistogram {
+            Point::population(SETTLES, Counter(total)),
+            Point::population(POST_SETTLE_REORGS, Counter(redundant)),
+            Point::population(OBSERVED_REORG_RATE, Gauge(0.99)),
+            Point::population(DELIVERY_COUNT, Counter(total)),
+            Point::population(REDUNDANT_COUNT, Counter(redundant)),
+            Point::population(FIRST_DELIVERER_RATE, Gauge(0.99)),
+            Point::population(
+                CROSS_RELAY_SPREAD,
+                Histogram(ExportHistogram {
                     bounds_ms: vec![10, 20],
                     bucket_counts: buckets,
                     overflow_count: 0,
                     sum_ms: sum,
                 }),
-            },
+            ),
         ],
     };
     let no_app_histograms = std::collections::BTreeSet::new();
@@ -994,12 +833,10 @@ fn collection_period_subtracts_history_and_detects_resets_against_previous_sampl
     assert_eq!(reset.points[2].value, ExportMetricValue::Gauge(0.0));
     assert_eq!(reset.points[3].value, ExportMetricValue::Counter(0));
     let mut next = batch(16, 6, vec![3, 5], 120);
-    next.points.push(ExportMetricPoint {
-        name: "new_series",
-        relay: None,
-        failure: None,
-        value: ExportMetricValue::Counter(3),
-    });
+    next.points.push(ExportMetricPoint::population(
+        "new_series",
+        ExportMetricValue::Counter(3),
+    ));
     let (next, _) = exporter.since_baseline(next, &Default::default(), &no_app_histograms);
     assert_eq!(
         next.points.last().unwrap().value,
@@ -1011,38 +848,20 @@ fn collection_period_subtracts_history_and_detects_resets_against_previous_sampl
 
 #[test]
 fn late_cumulative_sources_start_at_zero_and_retain_their_baseline_when_absent() {
-    let exporter = RelayTelemetryExporter::new(
-        &MarmotRelayPlane::full_history(),
-        RelayTelemetryExportConfig::enabled("https://otlp.example/v1/metrics")
-            .with_runtime_config(runtime_config()),
-        crate::product_analytics::test_permit(),
-    )
-    .unwrap();
+    let exporter = exporter(&MarmotRelayPlane::full_history());
     let batch = |count| RelayTelemetryExportBatch {
         points: vec![
-            ExportMetricPoint {
-                name: "late_counter",
-                relay: None,
-                failure: None,
-                value: ExportMetricValue::Counter(count),
-            },
-            ExportMetricPoint {
-                name: "late_histogram",
-                relay: None,
-                failure: None,
-                value: ExportMetricValue::Histogram(ExportHistogram {
+            ExportMetricPoint::population("late_counter", ExportMetricValue::Counter(count)),
+            ExportMetricPoint::population(
+                "late_histogram",
+                ExportMetricValue::Histogram(ExportHistogram {
                     bounds_ms: vec![10],
                     bucket_counts: vec![count],
                     overflow_count: count,
                     sum_ms: count * 30,
                 }),
-            },
-            ExportMetricPoint {
-                name: "late_gauge",
-                relay: None,
-                failure: None,
-                value: ExportMetricValue::Gauge(12.0),
-            },
+            ),
+            ExportMetricPoint::population("late_gauge", ExportMetricValue::Gauge(12.0)),
         ],
     };
     let empty = || RelayTelemetryExportBatch { points: vec![] };
@@ -1145,14 +964,9 @@ fn message_journey_metric_export() {
         assert_eq!(operation.duration_ms.sum_ms, 180);
         for suffix in ["duration_ms", "attempts", "successes", "failures"] {
             let name = format!("app_{name}_{suffix}");
-            let points = batch
-                .points
-                .iter()
-                .filter(|point| point.name == name)
-                .collect::<Vec<_>>();
-            assert_eq!(points.len(), 1, "{name} must be exported exactly once");
-            assert!(points[0].relay.is_none() && points[0].failure.is_none());
-            match (suffix, &points[0].value) {
+            let point = single_point(&batch, &name);
+            assert!(point.relay.is_none() && point.failure.is_none());
+            match (suffix, &point.value) {
                 ("duration_ms", ExportMetricValue::Histogram(histogram)) => {
                     assert_eq!(histogram.sum_ms, 180, "{name}");
                     assert_eq!(
@@ -1182,13 +996,7 @@ fn runtime_metrics_keep_first_observation_and_export_live_gauges_without_labels(
         AppPerformanceTelemetry, RuntimePerformanceOperation as Op, runtime::Outcome,
     };
     let telemetry = AppPerformanceTelemetry::default();
-    let exporter = RelayTelemetryExporter::new(
-        &MarmotRelayPlane::full_history(),
-        RelayTelemetryExportConfig::enabled("https://otlp.example/v1/metrics")
-            .with_runtime_config(runtime_config()),
-        crate::product_analytics::test_permit(),
-    )
-    .unwrap();
+    let exporter = exporter(&MarmotRelayPlane::full_history());
     let batch = || {
         build_export_batch_with_app_performance(
             &RelayTelemetryRollup::default(),
@@ -1260,13 +1068,7 @@ async fn account_publish_counters_round_trip_as_unlabeled_cumulative_sums() {
     use transport_nostr::test_support::{AccountPublishFixture, PublishScript};
 
     let fixture = AccountPublishFixture::activate().await;
-    let exporter = RelayTelemetryExporter::new(
-        &fixture.plane,
-        RelayTelemetryExportConfig::enabled("https://otlp.example/v1/metrics")
-            .with_runtime_config(runtime_config()),
-        crate::product_analytics::test_permit(),
-    )
-    .expect("opted-in exporter");
+    let exporter = exporter(&fixture.plane);
     let expected = [
         (metric_names::PUBLISH_ATTEMPTS, 3),
         (metric_names::PUBLISH_SUCCESSES, 1),
@@ -1301,17 +1103,7 @@ async fn account_publish_counters_round_trip_as_unlabeled_cumulative_sums() {
     fixture.cancel_in_flight().await;
     let batch = exporter.build_batch(None).await;
     for (name, count) in expected {
-        let point = batch
-            .points
-            .iter()
-            .find(|point| point.name == name)
-            .unwrap_or_else(|| panic!("missing {name}"));
-        assert!(point.relay.is_none(), "{name} must not carry a relay label");
-        assert!(
-            point.failure.is_none(),
-            "{name} must not carry a failure classification"
-        );
-        assert_eq!(point.value, ExportMetricValue::Counter(count), "{name}");
+        assert_eq!(population_counter(&batch, name), count, "{name}");
     }
 
     #[cfg(feature = "otlp-export")]
@@ -1368,30 +1160,9 @@ async fn account_activation_counters_reach_the_export_batch() {
     use transport_nostr::test_support::AccountPublishFixture;
 
     let fixture = AccountPublishFixture::activate().await;
-    let exporter = RelayTelemetryExporter::new(
-        &fixture.plane,
-        RelayTelemetryExportConfig::enabled("https://otlp.example/v1/metrics")
-            .with_runtime_config(runtime_config()),
-        crate::product_analytics::test_permit(),
-    )
-    .expect("opted-in exporter");
+    let exporter = exporter(&fixture.plane);
     let batch = exporter.build_batch(None).await;
-    let counter = |name: &str| {
-        let point = batch
-            .points
-            .iter()
-            .find(|point| point.name == name)
-            .unwrap_or_else(|| panic!("missing {name}"));
-        assert!(point.relay.is_none(), "{name} must not carry a relay label");
-        assert!(
-            point.failure.is_none(),
-            "{name} must not carry a failure classification"
-        );
-        match point.value {
-            ExportMetricValue::Counter(value) => value,
-            ref other => panic!("{name} should be a counter, got {other:?}"),
-        }
-    };
+    let counter = |name| population_counter(&batch, name);
     assert_eq!(counter(metric_names::ACCOUNT_ACTIVATIONS_FULL), 1);
     assert_eq!(counter(metric_names::ACCOUNT_ACTIVATIONS_DEGRADED), 0);
     assert_eq!(counter(metric_names::ACCOUNT_ACTIVATIONS_FAILED), 0);
@@ -1498,10 +1269,9 @@ fn host_stages_use_registry() {
         );
         let names = operation.metric_names();
         for (name, expected) in names[..7].iter().zip([5, 5, 1, 1, 1, 1, 1]) {
-            let points: Vec<_> = batch.points.iter().filter(|p| p.name == *name).collect();
-            assert_eq!(points.len(), 1);
-            assert!(points[0].relay.is_none() && points[0].failure.is_none());
-            assert_eq!(points[0].value, ExportMetricValue::Counter(expected));
+            let point = single_point(&batch, name);
+            assert!(point.relay.is_none() && point.failure.is_none());
+            assert_eq!(point.value, ExportMetricValue::Counter(expected));
         }
         let histogram = batch.points.iter().find(|p| p.name == names[7]).unwrap();
         assert!(histogram.relay.is_none() && histogram.failure.is_none());
@@ -1544,13 +1314,7 @@ async fn collection_period_histogram_sums_ignore_pre_consent_fractions() {
         if prior_us != 0 {
             record(prior_us);
         }
-        let exporter = RelayTelemetryExporter::new(
-            &MarmotRelayPlane::full_history(),
-            RelayTelemetryExportConfig::enabled("https://otlp.example/v1/metrics")
-                .with_runtime_config(runtime_config()),
-            crate::product_analytics::test_permit(),
-        )
-        .unwrap();
+        let exporter = exporter(&MarmotRelayPlane::full_history());
         let no_app_histograms = std::collections::BTreeSet::new();
         let (snapshot, sums) = telemetry.snapshot_for_export();
         let batch = exporter
@@ -1600,13 +1364,7 @@ async fn precise_collection_period_handles_resets_and_absence() {
     use crate::{AppPerformanceOperation, AppPerformanceTelemetry};
     use std::time::Duration;
 
-    let exporter = RelayTelemetryExporter::new(
-        &MarmotRelayPlane::full_history(),
-        RelayTelemetryExportConfig::enabled("https://otlp.example/v1/metrics")
-            .with_runtime_config(runtime_config()),
-        crate::product_analytics::test_permit(),
-    )
-    .unwrap();
+    let exporter = exporter(&MarmotRelayPlane::full_history());
     let mut period_start = None;
     let mut telemetry = AppPerformanceTelemetry::default();
     // Step 1 replaces the source with a lower precise sum, which starts a new
