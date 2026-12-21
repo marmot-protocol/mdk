@@ -392,9 +392,12 @@ mod tests {
         assert!(content.len() <= MAX_HISTORY_DELIVERY_CONTENT_BYTES);
         assert_eq!(HistoryDelivery::decode(&content).unwrap(), largest);
 
-        let mut overlong = content;
-        overlong.push_str(&" ".repeat(MAX_HISTORY_DELIVERY_CONTENT_BYTES));
-        assert!(HistoryDelivery::decode(&overlong).is_err());
+        let overlong = delivery(MAX_CHAT_ID_BYTES, 24_000).encode();
+        assert!(overlong.len() > MAX_HISTORY_DELIVERY_CONTENT_BYTES);
+        assert!(matches!(
+            HistoryDelivery::decode(&overlong),
+            Err(AppError::DeviceGroupRefused("history_delivery_format"))
+        ));
     }
 
     #[test]

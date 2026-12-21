@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use super::previews::{observed_relay, publish_to};
 use marmot_account::{AccountHome, AccountSummary};
+use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
 use nostr_directory::DirectoryCache;
 use tokio::time::timeout;
 
@@ -27,14 +29,15 @@ fn searcher(relay: impl Into<String>) -> (tempfile::TempDir, AccountSummary, Mar
     (dir, account, app)
 }
 
-fn with_seed(seed: &str) -> (tempfile::TempDir, AccountSummary, MarmotApp) {
+fn with_seed(seed: &str, relay: &str) -> (tempfile::TempDir, AccountSummary, MarmotApp) {
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
     let account = home.create_account("alice").unwrap();
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
-        "wss://relay.invalid",
+        relay,
         crate::MarmotAppConfig::white_noise()
+            .with_allow_loopback_relay_endpoints(true)
             .with_directory_search_fallback_seeds(vec![seed.to_owned()])
             .with_open_ranking_provider(None, Vec::new()),
     );
@@ -565,20 +568,90 @@ async fn radius_two_expands_through_cached_follow_edges_without_a_relay() {
 /// edges do not expire.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unanswered_contact_list_is_not_cached_as_following_nobody() {
-    let friend = format!("{:064x}", 71);
-    let (_dir, account, app) = searcher("wss://relay.invalid");
+    let keys = Keys::generate();
+    let friend = keys.public_key().to_hex();
+    let stranger = Keys::generate().public_key();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (dir, account, app) = searcher(format!("ws://{}", listener.local_addr().unwrap()));
     let cache = app.directory_cache_for_account(&account).unwrap();
-
     remember_follow(&cache, &account, &friend);
 
-    // Radius 2 makes the traversal ask for the friend's contact list. The
-    // relay is unreachable, so nothing comes back for them.
-    search(&app, &account, "needle", (2, 2)).await;
+    // Drop the socket after the contact request, before EOSE.
+    let disconnect = async {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        while let Some(frame) = socket.next().await {
+            if let Message::Text(text) = frame.unwrap() {
+                let request: serde_json::Value = serde_json::from_str(&text).unwrap();
+                if request[0] == "REQ" {
+                    assert_eq!(request[2]["kinds"], serde_json::json!([3]));
+                    assert_eq!(request[2]["authors"], serde_json::json!([friend]));
+                    return;
+                }
+            }
+        }
+        panic!("connection closed before the contact request");
+    };
+    let ((), failed) = timeout(Duration::from_secs(5), async {
+        tokio::join!(disconnect, search(&app, &account, "needle", (2, 2)))
+    })
+    .await
+    .expect("search must finish after disconnect");
+    assert_eq!(
+        failed.last().unwrap().trigger,
+        SearchUpdateTrigger::SearchCompleted
+    );
+    assert_eq!(cache.search_graph_follows_for_test(&friend).unwrap(), None);
+    drop(cache);
+    app.close_storage().unwrap();
+
+    let (relay, mut requests) = observed_relay().await;
+    let app = MarmotApp::with_relay(dir.path(), relay.url().await.to_string());
+    let cache = app.directory_cache_for_account(&account).unwrap();
+    cache_match(&cache, &stranger.to_hex(), unix_now());
+    let mut asked_for_friend = || {
+        let mut asked = false;
+        while let Ok(filter) = requests.try_recv() {
+            asked |= filter
+                .kinds
+                .is_some_and(|kinds| kinds.contains(&Kind::ContactList))
+                && filter
+                    .authors
+                    .is_some_and(|authors| authors.contains(&keys.public_key()));
+        }
+        asked
+    };
+    let updates = search(&app, &account, "needle", (2, 2)).await;
+    assert!(asked_for_friend());
+    assert!(
+        updates
+            .iter()
+            .any(|u| u.trigger == SearchUpdateTrigger::RadiusCompleted { radius: 1 })
+    );
 
     assert_eq!(
         cache.search_graph_follows_for_test(&friend).unwrap(),
         None,
         "an unanswered contact list must stay re-fetchable"
+    );
+    let contacts = EventBuilder::new(Kind::ContactList, "")
+        .tags([Tag::public_key(stranger)])
+        .finalize(&keys)
+        .unwrap();
+    publish_to(relay.url().await, &[&contacts]).await;
+    let updates = search(&app, &account, "needle", (2, 2)).await;
+    assert!(asked_for_friend());
+    assert_eq!(
+        cache.search_graph_follows_for_test(&friend).unwrap(),
+        Some(vec![stranger.to_hex()])
+    );
+    assert!(
+        updates
+            .iter()
+            .flat_map(|u| u.new_results.iter().chain(&u.updated_results))
+            .any(|r| r.account_id_hex == stranger.to_hex() && r.radius == 2)
     );
 }
 
@@ -681,18 +754,25 @@ async fn a_profile_only_on_its_authors_write_relay_is_still_found() {
 /// reported off-graph rather than dressed up as follows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_graph_falls_back_to_the_configured_seed_and_says_so() {
-    let seed = format!("{:064x}", 91);
-    let stranger = format!("{:064x}", 92);
-    let (_dir, account, app) = with_seed(&seed);
+    let seed = Keys::generate().public_key().to_hex();
+    let keys = Keys::generate();
+    let stranger = keys.public_key().to_hex();
+    let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+    let profile = EventBuilder::new(Kind::Metadata, r#"{"name":"needle"}"#)
+        .finalize(&keys)
+        .unwrap();
+    publish_to(relay.url().await, &[&profile]).await;
+    let (_dir, account, app) = with_seed(&seed, &relay.url().await.to_string());
     let cache = app.directory_cache_for_account(&account).unwrap();
-    let now = unix_now();
-
-    // Alice follows nobody. The seed follows someone worth finding.
     graph_follow(&cache, &seed, std::slice::from_ref(&stranger));
-    cache_match(&cache, &stranger, now);
-
-    let updates = search(&app, &account, "needle", (0, 2)).await;
-
+    let updates = search(&app, &account, "needle", (2, 2)).await;
+    assert!(
+        updates.iter().any(|u| u.trigger
+            == SearchUpdateTrigger::RadiusStarted {
+                radius: OFF_GRAPH_SEARCH_RADIUS
+            }),
+        "{updates:?}"
+    );
     let matched = updates
         .iter()
         .flat_map(|update| &update.new_results)
@@ -711,7 +791,7 @@ async fn a_searcher_with_follows_never_reaches_the_fallback_seed() {
     let friend = format!("{:064x}", 93);
     let seed = format!("{:064x}", 94);
     let seeded_stranger = format!("{:064x}", 95);
-    let (_dir, account, app) = with_seed(&seed);
+    let (_dir, account, app) = with_seed(&seed, "wss://relay.invalid");
     let cache = app.directory_cache_for_account(&account).unwrap();
     let now = unix_now();
 

@@ -2917,6 +2917,10 @@ mod avatar_url_tests {
         // Clearing the avatar must produce non-empty, decodable bytes.
         let data = absent.to_app_component_data().unwrap();
         assert!(!data.data.is_empty());
+        assert_eq!(
+            decode_group_avatar_url_v1(&data.data).unwrap(),
+            GroupAvatarUrlV1::default()
+        );
         assert!(!AppGroupAvatarUrlComponent::from_bytes(&data.data).present);
     }
 
@@ -3091,10 +3095,10 @@ mod inner_tag_tests {
     #[test]
     fn inner_tags_are_not_policed() {
         for name in ["h", "p", "relays", "expiration", "e", "k"] {
-            assert!(
-                decode_with_tags(vec![vec![name.to_string(), "ab".repeat(32)]]).is_some(),
-                "inner tag {name} must pass through as application content"
-            );
+            let tags = vec![vec![name.to_string(), "ab".repeat(32)]];
+            let message =
+                decode_with_tags(tags.clone()).expect("inner tags are application content");
+            assert_eq!(message.tags, tags, "lost inner tag {name}");
         }
     }
 
