@@ -11,6 +11,7 @@
     reason = "tests load OpenMLS state directly to assert what the engine persisted"
 )]
 
+use crate::support::{group_request, route_group_message};
 use crate::support::{pad32, selfremove_registry};
 
 use cgka_engine::canonicalization::DroppedMessageReason;
@@ -45,8 +46,8 @@ use tls_codec::{Deserialize as _, Serialize as _};
 
 use crate::capabilities::fixtures::{
     builder, confirm_legacy_group, create_legacy_group, current, current_builder,
-    current_with_storage, found_group, group_request, legacy, legacy_builder, legacy_with_storage,
-    load_group_and_signer, memory, mock_peeler, publish, publish_invite, routed,
+    current_with_storage, found_group, legacy, legacy_builder, legacy_with_storage,
+    load_group_and_signer, memory, mock_peeler, publish, publish_invite,
 };
 use crate::support::raw_inbox::join_raw;
 
@@ -1191,7 +1192,7 @@ fn non_admin_commit_allowlist_accepts_self_remove_only_commit() {
         SendResult::Proposal { msg } => msg,
         other => panic!("expected SelfRemove proposal, got {other:?}"),
     };
-    let routed = routed(proposal, &group_id);
+    let routed = route_group_message(proposal, &group_id);
     // Alice ingests bob's SelfRemove and schedules the deferred auto-commit.
     let outcome = alice.ingest(routed).unwrap();
     assert!(matches!(outcome, IngestOutcome::Processed));
@@ -1260,7 +1261,7 @@ fn own_selfremove_echo_is_ignored_without_auto_commit() {
     // Bob ingests his own proposal (e.g. transport echo). The OwnEcho
     // path takes precedence (we filter via sent_message_ids before MLS
     // sees it). No commit should be produced.
-    let routed = routed(proposal, &group_id);
+    let routed = route_group_message(proposal, &group_id);
     let outcome = bob.ingest(routed).unwrap();
     assert!(
         matches!(

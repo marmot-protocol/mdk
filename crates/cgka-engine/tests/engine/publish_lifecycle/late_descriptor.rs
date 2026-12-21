@@ -53,14 +53,7 @@ fn assert_failed_descriptor_retry(disband: bool) {
     let identity = b"late-descriptor-native";
     let mut alice = current_client(identity, storage.clone(), &clock);
     let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "late descriptor".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("late descriptor", vec![]))
         .unwrap();
     assert!(
         matches!(created, SendResult::FoundingGroupCreated { ref welcomes } if welcomes.is_empty())

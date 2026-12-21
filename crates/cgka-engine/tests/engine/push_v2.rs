@@ -11,8 +11,9 @@
 )]
 
 use crate::capabilities::fixtures::{
-    builder, create_legacy_group, found_group, group_request, memory, publish, read_signer,
+    builder, create_legacy_group, found_group, memory, publish, read_signer,
 };
+use crate::support::group_request;
 use crate::support::raw_inbox::{join_raw, raw_welcome_message, seal_and_bind};
 use crate::support::{FixedClock, MockPeeler, sha256_id};
 use cgka_engine::canonicalization::ConvergenceStatus;
@@ -215,6 +216,32 @@ fn commit_and_converge(
     }
 }
 
+#[track_caller]
+fn self_update(
+    sender: &mut Engine<SqliteAccountStorage>,
+    peers: &mut [&mut Engine<SqliteAccountStorage>],
+    gid: &GroupId,
+) {
+    commit_and_converge(
+        sender,
+        peers,
+        gid,
+        SendIntent::SelfUpdate {
+            group_id: gid.clone(),
+        },
+    );
+}
+
+#[track_caller]
+fn group_route(engine: &Engine<SqliteAccountStorage>, gid: &GroupId) -> Vec<u8> {
+    engine
+        .group_context(gid)
+        .unwrap()
+        .transport_group_id()
+        .unwrap()
+        .to_vec()
+}
+
 fn leaf_index_of(storage: &SqliteAccountStorage, gid: &GroupId) -> u32 {
     load_mls_group(storage, gid).own_leaf_index().u32()
 }
@@ -361,14 +388,7 @@ fn founding_welcome_preservation_upgrade_and_verification_matrix() {
     assert!(!alice.group_all_leaves_advertise_push_v2(&gid_a).unwrap());
 
     // Bob performs post-join SelfUpdate -> installs fresh non-zero LeafNode[0x8013].
-    commit_and_converge(
-        &mut bob,
-        &mut [&mut alice, &mut carol],
-        &gid_a,
-        SendIntent::SelfUpdate {
-            group_id: gid_a.clone(),
-        },
-    );
+    self_update(&mut bob, &mut [&mut alice, &mut carol], &gid_a);
     assert!(
         bob.own_leaf_missing_app_components(&gid_a)
             .unwrap()
@@ -400,56 +420,6 @@ fn founding_welcome_preservation_upgrade_and_verification_matrix() {
         )
         .unwrap();
     let bob_member_id: [u8; 32] = bob.self_id().as_slice().try_into().unwrap();
-    let verified_tok = alice
-        .verify_push_record_v2(
-            &gid_a,
-            &PushRecordV2VerificationInput {
-                member_id: bob_member_id,
-                leaf_index: bob_leaf,
-                leaf_instance_id: bob_inst,
-                platform: PUSH_PLATFORM_FCM_BYTE,
-                server_pubkey: server_pk,
-                token_fingerprint: fp,
-                owner_ts: 1_700_000_000_123,
-                payload: PushSignedRecordV2Payload::Token {
-                    relay_hint: Some("  wss://relay.example  "),
-                    encrypted_token: &enc_token,
-                },
-            },
-            &signed_tok.owner_sig,
-        )
-        .unwrap()
-        .expect("token record verifies");
-    assert_eq!(verified_tok.record_digest_v2, signed_tok.record_digest_v2);
-    assert_eq!(verified_tok.leaf_sig_key_hash, signed_tok.leaf_sig_key_hash);
-
-    // Trimmed relay_hint does NOT verify against raw un-trimmed signed bytes.
-    assert!(
-        alice
-            .verify_push_record_v2(
-                &gid_a,
-                &PushRecordV2VerificationInput {
-                    member_id: bob_member_id,
-                    leaf_index: bob_leaf,
-                    leaf_instance_id: bob_inst,
-                    platform: PUSH_PLATFORM_FCM_BYTE,
-                    server_pubkey: server_pk,
-                    token_fingerprint: fp,
-                    owner_ts: 1_700_000_000_123,
-                    payload: PushSignedRecordV2Payload::Token {
-                        relay_hint: Some("wss://relay.example"),
-                        encrypted_token: &enc_token,
-                    },
-                },
-                &signed_tok.owner_sig,
-            )
-            .unwrap()
-            .is_none()
-    );
-
-    // Negative verification matrix: wrong member_id, wrong instance_id, wrong leaf_index, blank leaf, wrong group, tampered sig.
-    let mut wrong_sig = signed_tok.owner_sig.clone();
-    wrong_sig[0] ^= 0xff;
     let tok_input = PushRecordV2VerificationInput {
         member_id: bob_member_id,
         leaf_index: bob_leaf,
@@ -463,51 +433,71 @@ fn founding_welcome_preservation_upgrade_and_verification_matrix() {
             encrypted_token: &enc_token,
         },
     };
+    let verified_tok = alice
+        .verify_push_record_v2(&gid_a, &tok_input, &signed_tok.owner_sig)
+        .unwrap()
+        .expect("token record verifies");
+    assert_eq!(verified_tok.record_digest_v2, signed_tok.record_digest_v2);
+    assert_eq!(verified_tok.leaf_sig_key_hash, signed_tok.leaf_sig_key_hash);
+
+    // Trimmed relay_hint does NOT verify against raw un-trimmed signed bytes.
+    assert!(
+        alice
+            .verify_push_record_v2(
+                &gid_a,
+                &PushRecordV2VerificationInput {
+                    payload: PushSignedRecordV2Payload::Token {
+                        relay_hint: Some("wss://relay.example"),
+                        encrypted_token: &enc_token,
+                    },
+                    ..tok_input.clone()
+                },
+                &signed_tok.owner_sig,
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    // Negative verification matrix: wrong member_id, wrong instance_id, wrong leaf_index, blank leaf, wrong group, tampered sig.
+    let mut wrong_sig = signed_tok.owner_sig.clone();
+    wrong_sig[0] ^= 0xff;
     assert!(
         alice
             .verify_push_record_v2(&gid_a, &tok_input, &wrong_sig)
             .unwrap()
             .is_none()
     );
-    assert!(
-        alice
-            .verify_push_record_v2(
-                &gid_a,
-                &PushRecordV2VerificationInput {
-                    member_id: alice.self_id().as_slice().try_into().unwrap(),
-                    ..tok_input.clone()
-                },
-                &signed_tok.owner_sig,
-            )
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        alice
-            .verify_push_record_v2(
-                &gid_a,
-                &PushRecordV2VerificationInput {
-                    leaf_index: 99,
-                    ..tok_input.clone()
-                },
-                &signed_tok.owner_sig,
-            )
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        alice
-            .verify_push_record_v2(
-                &gid_a,
-                &PushRecordV2VerificationInput {
-                    leaf_instance_id: alice_inst_a,
-                    ..tok_input.clone()
-                },
-                &signed_tok.owner_sig,
-            )
-            .unwrap()
-            .is_none()
-    );
+    for (case, invalid) in [
+        (
+            "wrong member_id",
+            PushRecordV2VerificationInput {
+                member_id: alice.self_id().as_slice().try_into().unwrap(),
+                ..tok_input.clone()
+            },
+        ),
+        (
+            "wrong leaf_index",
+            PushRecordV2VerificationInput {
+                leaf_index: 99,
+                ..tok_input.clone()
+            },
+        ),
+        (
+            "wrong leaf_instance_id",
+            PushRecordV2VerificationInput {
+                leaf_instance_id: alice_inst_a,
+                ..tok_input.clone()
+            },
+        ),
+    ] {
+        assert!(
+            alice
+                .verify_push_record_v2(&gid_a, &invalid, &signed_tok.owner_sig)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"))
+                .is_none(),
+            "{case} must fail verification"
+        );
+    }
     assert!(
         alice
             .verify_push_record_v2(&gid_b, &tok_input, &signed_tok.owner_sig)
@@ -517,14 +507,7 @@ fn founding_welcome_preservation_upgrade_and_verification_matrix() {
     );
 
     // Ordinary subsequent SelfUpdate and Commit UpdatePath preserve LeafNode[0x8013].
-    commit_and_converge(
-        &mut bob,
-        &mut [&mut alice, &mut carol],
-        &gid_a,
-        SendIntent::SelfUpdate {
-            group_id: gid_a.clone(),
-        },
-    );
+    self_update(&mut bob, &mut [&mut alice, &mut carol], &gid_a);
     assert_eq!(bob.own_leaf_instance_id(&gid_a).unwrap(), Some(bob_inst));
 
     commit_and_converge(
@@ -554,14 +537,7 @@ fn founding_welcome_preservation_upgrade_and_verification_matrix() {
             .unwrap()
             .contains(LEAF_INSTANCE_COMPONENT_ID)
     );
-    commit_and_converge(
-        &mut carol,
-        &mut [&mut alice, &mut bob],
-        &gid_a,
-        SendIntent::SelfUpdate {
-            group_id: gid_a.clone(),
-        },
-    );
+    self_update(&mut carol, &mut [&mut alice, &mut bob], &gid_a);
     assert!(carol.own_leaf_instance_id(&gid_a).unwrap().is_some());
     assert!(
         carol
@@ -638,14 +614,7 @@ fn removal_and_readd_at_same_leaf_index_reusing_last_resort_kp_isolates_records(
     join_raw(&mut bob, sealed.remove(0)).unwrap();
     join_raw(&mut carol, sealed.remove(0)).unwrap();
 
-    commit_and_converge(
-        &mut bob,
-        &mut [&mut alice, &mut carol],
-        &gid,
-        SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        },
-    );
+    self_update(&mut bob, &mut [&mut alice, &mut carol], &gid);
     let bob_leaf_1 = leaf_index_of(&bob_storage, &gid);
     let bob_inst_1 = bob.own_leaf_instance_id(&gid).unwrap().unwrap();
     let server_pk = [0x44_u8; 32];
@@ -769,14 +738,7 @@ fn removal_and_readd_at_same_leaf_index_reusing_last_resort_kp_isolates_records(
     );
 
     // After post-join SelfUpdate: fresh 0x8013 installed; old record still rejected; new record accepted!
-    commit_and_converge(
-        &mut bob,
-        &mut [&mut alice, &mut carol],
-        &gid,
-        SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        },
-    );
+    self_update(&mut bob, &mut [&mut alice, &mut carol], &gid);
     let bob_inst_2 = bob.own_leaf_instance_id(&gid).unwrap().unwrap();
     assert_ne!(bob_inst_2, bob_inst_1);
     assert!(
@@ -1025,12 +987,7 @@ fn group_context_0x8013_prohibition_and_non_fork_tolerance() {
         .propose_group_context_extensions(&provider, gce_exts, &gce_signer_ref)
         .unwrap();
     let prop_bytes = bad_prop_msg.tls_serialize_detached().unwrap();
-    let route = alice
-        .group_context(&gid)
-        .unwrap()
-        .transport_group_id()
-        .unwrap()
-        .to_vec();
+    let route = group_route(&alice, &gid);
     let prop_outcome = bob
         .ingest(push_message(prop_bytes, route, "bad-gce-proposal"))
         .unwrap();
@@ -1082,12 +1039,7 @@ fn group_context_0xf2e3_never_required_across_create_welcome_proposal_and_commit
     join_raw(&mut bob, sealed.remove(0)).unwrap();
     assert!(alice.group_all_leaves_advertise_push_v2(&gid).unwrap());
     assert!(bob.group_all_leaves_advertise_push_v2(&gid).unwrap());
-    let route = alice
-        .group_context(&gid)
-        .unwrap()
-        .transport_group_id()
-        .unwrap()
-        .to_vec();
+    let route = group_route(&alice, &gid);
 
     // Load Alice's raw MlsGroup handle and build GroupContext extensions requiring 0xf2e3.
     let mut raw_alice = load_mls_group(&alice_storage, &gid);
@@ -1289,12 +1241,7 @@ fn group_context_0xf2e3_never_required_across_create_welcome_proposal_and_commit
         .propose_group_context_extensions(&leg_ok_prov, bad_leg_exts, &leg_ok_signer_ref)
         .unwrap();
     let bad_leg_bytes = bad_leg_prop.tls_serialize_detached().unwrap();
-    let leg_route = leg_alice_ok
-        .group_context(&leg_gid)
-        .unwrap()
-        .transport_group_id()
-        .unwrap()
-        .to_vec();
+    let leg_route = group_route(&leg_alice_ok, &leg_gid);
     let leg_prop_outcome = leg_bob_ok
         .ingest(push_message(bad_leg_bytes, leg_route, "bad-leg-f2e3-gce"))
         .unwrap();

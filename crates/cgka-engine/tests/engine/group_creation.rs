@@ -11,6 +11,7 @@
 )]
 
 use crate::support;
+use crate::support::group_request;
 use crate::support::{MockPeeler, app_payload_for, hash_id, pad32, selfremove_registry};
 use cgka_engine::account_identity_proof::{
     ACCOUNT_IDENTITY_PROOF_EXTENSION_TYPE, account_identity_proof_component,
@@ -498,20 +499,6 @@ fn build_client_on_storage(
         .feature_registry(registry)
         .build()
         .expect("build engine")
-}
-
-pub(super) fn group_request(
-    name: &str,
-    members: Vec<cgka_traits::engine::KeyPackage>,
-) -> CreateGroupRequest {
-    CreateGroupRequest {
-        name: name.into(),
-        description: String::new(),
-        members,
-        required_features: vec![],
-        app_components: vec![],
-        initial_admins: vec![],
-    }
 }
 
 pub(super) fn stage_legacy_group(

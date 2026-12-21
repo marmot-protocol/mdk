@@ -237,6 +237,17 @@ pub fn encode_admin_policy_for_test(admins: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
+pub fn group_request(name: impl Into<String>, members: Vec<KeyPackage>) -> CreateGroupRequest {
+    CreateGroupRequest {
+        name: name.into(),
+        description: String::new(),
+        members,
+        required_features: vec![],
+        app_components: vec![],
+        initial_admins: vec![],
+    }
+}
+
 pub fn create_with_welcomes(
     creator: &mut Engine<SqliteAccountStorage>,
     name: &str,
@@ -245,12 +256,8 @@ pub fn create_with_welcomes(
 ) -> (GroupId, Vec<TransportMessage>) {
     let (group_id, create) = creator
         .create_group(CreateGroupRequest {
-            name: name.into(),
-            description: String::new(),
-            members,
-            required_features: vec![],
-            app_components: vec![],
             initial_admins,
+            ..group_request(name, members)
         })
         .unwrap();
     let (pending, welcomes) = match create {
@@ -313,6 +320,7 @@ pub fn route_group_message(msg: TransportMessage, group_id: &GroupId) -> Transpo
     }
 }
 
+#[track_caller]
 pub fn evolution(
     result: SendResult,
 ) -> (TransportMessage, cgka_traits::engine_state::PendingStateRef) {

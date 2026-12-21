@@ -11,6 +11,7 @@
 )]
 
 use crate::support;
+use crate::support::group_request;
 use crate::support::raw_inbox::{raw_unseal, raw_welcome_message};
 use crate::support::{FixedClock, MockPeeler, pad32, sha256_id};
 use cgka_engine::DEFAULT_CIPHERSUITE;
@@ -75,9 +76,7 @@ fn client_builder(
     storage: SqliteAccountStorage,
     clock: FixedClock,
 ) -> EngineBuilder<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
-        .identity(pad32(seed))
-        .account_identity_proof_signer(support::proof_signer(seed))
+    support::signed_builder(storage, seed)
         .protocol_profile(ProtocolProfile::Current)
         .maintenance_sources(Arc::new(clock), Arc::new(OsEntropy))
         .peeler(Box::new(PEELER))
@@ -98,17 +97,6 @@ fn build_client_with_suite(
 
 fn build_client(seed: &[u8]) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
     build_client_with_suite(seed, DEFAULT_CIPHERSUITE)
-}
-
-fn group_request(name: &str, members: Vec<KeyPackage>) -> CreateGroupRequest {
-    CreateGroupRequest {
-        name: name.into(),
-        description: String::new(),
-        members,
-        required_features: vec![],
-        app_components: vec![],
-        initial_admins: vec![],
-    }
 }
 
 fn device_signer(storage: &SqliteAccountStorage, member: &MemberId) -> SignatureKeyPair {
@@ -247,6 +235,50 @@ fn commit_treeless_add_and_export_blob(
         tree_key,
         blob,
         reference,
+    }
+}
+
+impl ExternalTreeAddArtifacts {
+    fn welcome(
+        &self,
+        tag: &[u8],
+        sender: MemberId,
+        recipient: MemberId,
+        created_at: Timestamp,
+    ) -> (TransportMessage, PeeledMessage) {
+        peeled_external_welcome(
+            tag,
+            sender,
+            recipient,
+            self.welcome_bytes.clone(),
+            created_at,
+            None,
+            Some(self.reference.clone()),
+        )
+    }
+
+    #[track_caller]
+    fn inspect_key(
+        &self,
+        bob: &Engine<SqliteAccountStorage>,
+        gid: &GroupId,
+        msg: &TransportMessage,
+        peeled: &PeeledMessage,
+        expected: &str,
+    ) -> RatchetTreeBlobKey {
+        match bob
+            .inspect_welcome_for_ratchet_tree_fetch(msg, peeled)
+            .unwrap()
+        {
+            RatchetTreeFetchInspection::Ready {
+                group_id, tree_key, ..
+            } => {
+                assert_eq!(&group_id, gid);
+                assert_eq!(tree_key, self.tree_key);
+                tree_key
+            }
+            other => panic!("{expected}, got {other:?}"),
+        }
     }
 }
 
@@ -497,30 +529,15 @@ fn non_consuming_prefetch_exporter_parity_and_join_classical() {
         &[&non_last_resort_bytes],
         DEFAULT_CIPHERSUITE,
     );
-    let (msg, peeled) = peeled_external_welcome(
+    let (msg, peeled) = artifacts.welcome(
         b"honest-0001",
         alice.self_id(),
         bob.self_id(),
-        artifacts.welcome_bytes.clone(),
         Timestamp(APP_TIME),
-        None,
-        Some(artifacts.reference.clone()),
     );
 
     // Pre-fetch inspection twice: derives matching tree_key AND leaves non-last-resort KP untouched.
-    let key1 = match bob
-        .inspect_welcome_for_ratchet_tree_fetch(&msg, &peeled)
-        .unwrap()
-    {
-        RatchetTreeFetchInspection::Ready {
-            group_id, tree_key, ..
-        } => {
-            assert_eq!(group_id, gid);
-            assert_eq!(tree_key, artifacts.tree_key);
-            tree_key
-        }
-        other => panic!("expected Ready, got {other:?}"),
-    };
+    let key1 = artifacts.inspect_key(&bob, &gid, &msg, &peeled, "expected Ready");
     let present: Option<KeyPackageBundle> =
         OpenMlsStorageProvider::key_package(bob_storage.mls_storage(), &non_last_resort_ref)
             .unwrap();
@@ -567,28 +584,19 @@ fn non_consuming_prefetch_exporter_parity_and_join_pq_0x0020() {
     let bob_kp = bob.fresh_key_package_for_ciphersuite(suite).unwrap();
     let artifacts =
         commit_treeless_add_and_export_blob(&alice_storage, &gid, &[bob_kp.bytes()], suite);
-    let (msg, peeled) = peeled_external_welcome(
+    let (msg, peeled) = artifacts.welcome(
         b"honest-pq",
         alice.self_id(),
         bob.self_id(),
-        artifacts.welcome_bytes.clone(),
         Timestamp(APP_TIME),
-        None,
-        Some(artifacts.reference.clone()),
     );
-    let inspected_key = match bob
-        .inspect_welcome_for_ratchet_tree_fetch(&msg, &peeled)
-        .unwrap()
-    {
-        RatchetTreeFetchInspection::Ready {
-            group_id, tree_key, ..
-        } => {
-            assert_eq!(group_id, gid);
-            assert_eq!(tree_key, artifacts.tree_key);
-            tree_key
-        }
-        other => panic!("expected Ready on 0x0020 PQ Welcome, got {other:?}"),
-    };
+    let inspected_key = artifacts.inspect_key(
+        &bob,
+        &gid,
+        &msg,
+        &peeled,
+        "expected Ready on 0x0020 PQ Welcome",
+    );
     let tree_bytes =
         decrypt_and_verify_ratchet_tree_blob(&artifacts.blob, &artifacts.reference, &inspected_key)
             .unwrap();
@@ -1236,14 +1244,11 @@ fn prepared_rejoin_retire_and_reject_delivery_preserve_honest_redelivery_and_0xf
         &[bob_kp2.bytes()],
         DEFAULT_CIPHERSUITE,
     );
-    let (offer1_msg, offer1_peeled) = peeled_external_welcome(
+    let (offer1_msg, offer1_peeled) = add_bob2.welcome(
         b"offer-1",
         alice.self_id(),
         bob.self_id(),
-        add_bob2.welcome_bytes.clone(),
         Timestamp(APP_TIME + 1),
-        None,
-        Some(add_bob2.reference.clone()),
     );
     let offer1_err = bob
         .ingest_unsealed_with_ratchet_tree(
@@ -1280,14 +1285,11 @@ fn prepared_rejoin_retire_and_reject_delivery_preserve_honest_redelivery_and_0xf
     // test `reject_delivery_only`: marks ONLY `offer1b.id` so a third honest carrier joins!
     rec.unrecoverable = false;
     bob_storage.put_group(&rec).unwrap();
-    let (offer1b_msg, offer1b_peeled) = peeled_external_welcome(
+    let (offer1b_msg, offer1b_peeled) = add_bob2.welcome(
         b"offer-1b",
         alice.self_id(),
         bob.self_id(),
-        add_bob2.welcome_bytes.clone(),
         Timestamp(APP_TIME + 1),
-        None,
-        Some(add_bob2.reference.clone()),
     );
     assert_eq!(
         bob.ingest_unsealed_with_ratchet_tree(
@@ -1347,14 +1349,11 @@ fn prepared_rejoin_retire_and_reject_delivery_preserve_honest_redelivery_and_0xf
         &[bob_kp3.bytes()],
         DEFAULT_CIPHERSUITE,
     );
-    let (offer3_msg, offer3_peeled) = peeled_external_welcome(
+    let (offer3_msg, offer3_peeled) = add_bob3.welcome(
         b"offer-3-seen",
         alice.self_id(),
         bob.self_id(),
-        add_bob3.welcome_bytes.clone(),
         Timestamp(APP_TIME + 3),
-        None,
-        Some(add_bob3.reference.clone()),
     );
     assert_eq!(
         bob.ingest_unsealed_with_ratchet_tree(

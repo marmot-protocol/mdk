@@ -11,12 +11,13 @@
     reason = "tests read stored records and OpenMLS state directly to assert what the engine persisted"
 )]
 
+use crate::fault_storage::open_observer;
+use cgka_engine::Engine;
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::wire_format::{
     DEFAULT_MAX_PAST_EPOCHS, DEFAULT_MAXIMUM_FORWARD_DISTANCE, DEFAULT_OUT_OF_ORDER_TOLERANCE,
     PURE_PLAINTEXT_WIRE_FORMAT_POLICY, join_config,
 };
-use cgka_engine::{Engine, EngineBuilder};
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendResult};
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::group_context::GroupContextSnapshot;
@@ -28,15 +29,13 @@ use openmls::prelude::SenderRatchetConfiguration;
 use storage_sqlite::{SqlCipherKey, SqliteAccountStorage};
 
 use crate::support;
-use support::{MockPeeler, hash_id, pad32, proof_signer};
+use support::{MockPeeler, group_request, hash_id, pad32};
 
 const PEELER: MockPeeler = MockPeeler::with_source("sqlite-smoke");
 
 fn build_client(storage: SqliteAccountStorage, identity: &[u8]) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
+    support::signed_builder(storage, identity)
         .legacy_compatibility_profile()
-        .identity(pad32(identity))
-        .account_identity_proof_signer(proof_signer(identity))
         .feature_registry(FeatureRegistry::new())
         .peeler(Box::new(PEELER))
         .build()
@@ -69,12 +68,8 @@ fn create_group_confirm_and_reopen_with_encrypted_sqlite_storage() {
     let bob_key_package = bob.fresh_key_package().expect("bob key package");
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
-            name: "sqlite-backed".into(),
             description: "engine integration smoke".into(),
-            members: vec![bob_key_package],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
+            ..group_request("sqlite-backed", vec![bob_key_package])
         })
         .expect("create group");
 
@@ -88,13 +83,7 @@ fn create_group_confirm_and_reopen_with_encrypted_sqlite_storage() {
     // Fault the actual new admission write inside the founding confirmation,
     // after its earlier MLS and group writes, through an independent connection.
     let before = alice_inspection.get_group(&group_id).unwrap();
-    let fault = rusqlite::Connection::open(&alice_path).unwrap();
-    storage_sqlite::open_hardened_sqlcipher(
-        &fault,
-        &key,
-        storage_sqlite::SqlCipherHardening::live_cache(),
-    )
-    .unwrap();
+    let fault = open_observer(&alice_path, &key);
     fault.execute_batch("CREATE TRIGGER refuse_invitation_admission BEFORE INSERT ON cgka_invitation_admissions BEGIN SELECT RAISE(ABORT, 'invitation admission fault'); END;").unwrap();
     let error = alice.confirm_published(pending).unwrap_err();
     assert!(error.to_string().contains("invitation admission fault"));
@@ -163,14 +152,10 @@ fn hydration_migrates_and_persists_existing_sender_ratchet_policy() {
 
     let bob_key_package = bob.fresh_key_package().expect("bob key package");
     let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "sender-ratchet-migration".into(),
-            description: String::new(),
-            members: vec![bob_key_package],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request(
+            "sender-ratchet-migration",
+            vec![bob_key_package],
+        ))
         .expect("create group");
     let pending = match result {
         SendResult::GroupCreated { pending, .. } => pending,
@@ -302,9 +287,7 @@ fn safe_exports_keep_their_source_and_puncturing_across_reopen() {
     const COMPONENT: u16 = GROUP_PROFILE_COMPONENT_ID;
     const OTHER: u16 = GROUP_ADMIN_POLICY_COMPONENT_ID;
     fn build(storage: SqliteAccountStorage) -> Engine<SqliteAccountStorage> {
-        EngineBuilder::new(storage)
-            .identity(pad32(b"safe-export-source"))
-            .account_identity_proof_signer(proof_signer(b"safe-export-source"))
+        support::signed_builder(storage, b"safe-export-source")
             .peeler(Box::new(PEELER))
             .build()
             .unwrap()
@@ -358,14 +341,7 @@ fn safe_exports_keep_their_source_and_puncturing_across_reopen() {
     let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let mut alice = build(storage.clone());
     let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "safe exporter".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("safe exporter", vec![]))
         .unwrap();
     assert!(
         matches!(created, SendResult::FoundingGroupCreated { welcomes } if welcomes.is_empty())
@@ -502,9 +478,7 @@ fn local_forget_commits_before_dropping_pending_work_and_survives_reopen() {
     use cgka_traits::storage::{OutboundIntentStorage, StorageError};
     use cgka_traits::{EngineError, GroupId};
     fn build(storage: SqliteAccountStorage) -> Engine<SqliteAccountStorage> {
-        EngineBuilder::new(storage)
-            .identity(pad32(b"forget-local"))
-            .account_identity_proof_signer(proof_signer(b"forget-local"))
+        support::signed_builder(storage, b"forget-local")
             .supported_app_components(
                 default_group_components()
                     .into_iter()
@@ -589,13 +563,7 @@ fn local_forget_commits_before_dropping_pending_work_and_survives_reopen() {
     );
     // A real second connection aborts the durable delete. No mock decides
     // whether the engine's pending references or emitted events survive it.
-    let fault = rusqlite::Connection::open(&path).unwrap();
-    storage_sqlite::open_hardened_sqlcipher(
-        &fault,
-        &key,
-        storage_sqlite::SqlCipherHardening::live_cache(),
-    )
-    .unwrap();
+    let fault = open_observer(&path, &key);
     assert_eq!(
         fault
             .query_row(
@@ -749,14 +717,7 @@ fn an_offer_left_out_on_a_failed_load_leaves_the_listing_incomplete() {
     let inspection = store.clone();
     let mut alice = build_client(store, b"alice-rejoin-offers");
     let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "offers".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("offers", vec![]))
         .expect("create group");
     let SendResult::GroupCreated { pending, .. } = result else {
         panic!("expected group creation, got {result:?}");
@@ -791,13 +752,7 @@ fn an_offer_left_out_on_a_failed_load_leaves_the_listing_incomplete() {
         token
     );
 
-    let fault = rusqlite::Connection::open(&path).unwrap();
-    storage_sqlite::open_hardened_sqlcipher(
-        &fault,
-        &key,
-        storage_sqlite::SqlCipherHardening::live_cache(),
-    )
-    .unwrap();
+    let fault = open_observer(&path, &key);
     let group_key =
         serde_json::to_vec(&openmls::group::GroupId::from_slice(group_id.as_slice())).unwrap();
     let context: Vec<u8> = fault

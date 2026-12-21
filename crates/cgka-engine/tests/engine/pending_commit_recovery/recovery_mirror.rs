@@ -1,6 +1,8 @@
 //! Orphan recovery must not retire its repair signal before its mirror is durable.
 
 use super::*;
+use crate::fault_storage::open_observer;
+use crate::support::pad32;
 use cgka_traits::engine::GroupHydrationQuarantineReason;
 use cgka_traits::error::EngineError;
 use cgka_traits::group::{Group, Member};
@@ -11,13 +13,6 @@ use cgka_traits::storage::{
 use cgka_traits::types::GroupId;
 use openmls::prelude::{BasicCredential, MlsGroup};
 use rusqlite::{Connection, types::Value};
-use storage_sqlite::{SqlCipherHardening, open_hardened_sqlcipher};
-
-fn observer(path: &std::path::Path, key: &SqlCipherKey) -> Connection {
-    let connection = Connection::open(path).unwrap();
-    open_hardened_sqlcipher(&connection, key, SqlCipherHardening::live_cache()).unwrap();
-    connection
-}
 
 fn member_ids(members: &[Member]) -> Vec<Vec<u8>> {
     let mut ids: Vec<_> = members.iter().map(|m| m.id.as_slice().to_vec()).collect();
@@ -196,14 +191,10 @@ fn orphan_recovery_mirror_failure_remains_retryable() {
                 b"carol-recovery-mirror",
             );
             let (id, result) = alice
-                .create_group(CreateGroupRequest {
-                    name: "recovery mirror".into(),
-                    description: "".into(),
-                    members: vec![bob.fresh_key_package().unwrap()],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                })
+                .create_group(group_request(
+                    "recovery mirror",
+                    vec![bob.fresh_key_package().unwrap()],
+                ))
                 .unwrap();
             group_id = id;
             let SendResult::GroupCreated { pending, .. } = result else {
@@ -243,7 +234,7 @@ fn orphan_recovery_mirror_failure_remains_retryable() {
         }
 
         let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
-        let observer = observer(&path, &key);
+        let observer = open_observer(&path, &key);
         let before = durable_state(&storage, &observer, &group_id, &welcome_id);
         report("before hydrate", &before);
         assert_eq!(before.group.epoch, EpochId(1));
@@ -347,7 +338,7 @@ fn orphan_recovery_mirror_failure_remains_retryable() {
         drop(observer);
 
         let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
-        let observer = self::observer(&path, &key);
+        let observer = open_observer(&path, &key);
         let mut alice = build_client(storage.clone(), b"alice-recovery-mirror");
         alice.hydrate_all_stored_groups().unwrap();
         let reopened = durable_state(&storage, &observer, &group_id, &welcome_id);

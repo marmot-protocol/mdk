@@ -7,10 +7,11 @@
 )]
 
 use crate::support;
+use crate::support::group_request;
 use crate::support::raw_inbox::{raw_unseal, raw_welcome_message};
-use crate::support::{FixedClock, MockPeeler, pad32, sha256_id};
+use crate::support::{FixedClock, MockPeeler, sha256_id};
 use cgka_engine::DEFAULT_CIPHERSUITE;
-use cgka_engine::engine::{AuditedIngest, Engine, EngineBuilder};
+use cgka_engine::engine::{AuditedIngest, Engine};
 use cgka_engine::private_key_packages::SiblingWelcome;
 use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
 use cgka_traits::Timestamp;
@@ -18,9 +19,7 @@ use cgka_traits::app_components::{
     DeviceSlotId, GROUP_ADMIN_POLICY_COMPONENT_ID, encode_quic_varint,
 };
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
-use cgka_traits::engine::{
-    CgkaEngine as _, CreateGroupRequest, GroupEvent, SendIntent, SendResult,
-};
+use cgka_traits::engine::{CgkaEngine as _, GroupEvent, SendIntent, SendResult};
 use cgka_traits::error::EngineError;
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::ingest::{
@@ -82,9 +81,7 @@ fn build_client_with_clock(
     storage: SqliteAccountStorage,
     clock: FixedClock,
 ) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
-        .identity(pad32(seed))
-        .account_identity_proof_signer(support::proof_signer(seed))
+    support::signed_builder(storage, seed)
         .protocol_profile(ProtocolProfile::Current)
         .maintenance_sources(Arc::new(clock), Arc::new(OsEntropy))
         .peeler(Box::new(PEELER))
@@ -345,14 +342,7 @@ fn found_group_with(
         .map(|member| member.fresh_key_package().unwrap())
         .collect();
     let (group_id, created) = founder
-        .create_group(CreateGroupRequest {
-            name: name.into(),
-            description: String::new(),
-            members: member_kps,
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request(name, member_kps))
         .unwrap();
     let welcomes = match created {
         SendResult::FoundingGroupCreated { welcomes } => welcomes,
@@ -427,6 +417,7 @@ fn key_package_ref_of_bytes(kp_bytes: &[u8]) -> KeyPackageRef {
         .unwrap()
 }
 
+#[track_caller]
 fn assert_refusal_marks_only_delivery_and_preserves_kp(
     storage: &SqliteAccountStorage,
     refused_delivery_id: &MessageId,
@@ -662,6 +653,42 @@ fn join_and_ingest_succeed_with_supplied_ratchet_tree_and_keep_inline_outbound()
     );
 }
 
+#[track_caller]
+fn assert_join_refusal(
+    bob: &mut Engine<SqliteAccountStorage>,
+    storage: &SqliteAccountStorage,
+    msg: &TransportMessage,
+    welcome: &[u8],
+    peeled: PeeledMessage,
+    tree: Option<&[u8]>,
+    kp_count: usize,
+) {
+    let result = bob.join_welcome_with_ratchet_tree(msg.clone(), peeled, tree);
+    assert!(
+        matches!(result, Err(EngineError::InvalidWelcome)),
+        "expected InvalidWelcome, got {result:?}"
+    );
+    assert_refusal_marks_only_delivery_and_preserves_kp(storage, &msg.id, welcome, kp_count);
+}
+
+#[track_caller]
+fn assert_ingest_refusal(
+    bob: &mut Engine<SqliteAccountStorage>,
+    storage: &SqliteAccountStorage,
+    msg: TransportMessage,
+    welcome: &[u8],
+    tree: Option<&[u8]>,
+) {
+    assert_eq!(
+        bob.ingest_unsealed_with_ratchet_tree(msg.clone(), Ok(raw_unseal(&msg)), tree)
+            .unwrap(),
+        IngestOutcome::Ignored {
+            category: InputRejectionCategory::InvalidEncoding
+        }
+    );
+    assert_refusal_marks_only_delivery_and_preserves_kp(storage, &msg.id, welcome, 1);
+}
+
 #[test]
 fn r1_dual_tree_sources_refused_without_marking_content_or_consuming_key_package() {
     let (mut alice, alice_storage) = build_client(b"alice-dual-r1");
@@ -676,40 +703,25 @@ fn r1_dual_tree_sources_refused_without_marking_content_or_consuming_key_package
     let alice_tree_bytes = stored_tree(&alice_storage, &gid);
 
     // 1) Direct join with dual tree sources must refuse (must NOT silently prefer inline).
-    assert!(matches!(
-        bob.join_welcome_with_ratchet_tree(
-            inline_msg_direct.clone(),
-            raw_unseal(&inline_msg_direct),
-            Some(&alice_tree_bytes),
-        ),
-        Err(EngineError::InvalidWelcome)
-    ));
-    assert_refusal_marks_only_delivery_and_preserves_kp(
+    assert_join_refusal(
+        &mut bob,
         &bob_storage,
-        &inline_msg_direct.id,
+        &inline_msg_direct,
         &inline_welcome_bytes,
+        raw_unseal(&inline_msg_direct),
+        Some(&alice_tree_bytes),
         1,
     );
     assert!(bob.live_group_ids().unwrap().is_empty());
 
     // 2) Ingest path with dual tree sources must also refuse cleanly without marking content.
     let inline_msg_ingest = delivery(b"dual-ingest", &inline_welcome_bytes, bob_id.clone());
-    assert_eq!(
-        bob.ingest_unsealed_with_ratchet_tree(
-            inline_msg_ingest.clone(),
-            Ok(raw_unseal(&inline_msg_ingest)),
-            Some(&alice_tree_bytes),
-        )
-        .unwrap(),
-        IngestOutcome::Ignored {
-            category: InputRejectionCategory::InvalidEncoding
-        }
-    );
-    assert_refusal_marks_only_delivery_and_preserves_kp(
+    assert_ingest_refusal(
+        &mut bob,
         &bob_storage,
-        &inline_msg_ingest.id,
+        inline_msg_ingest,
         &inline_welcome_bytes,
-        1,
+        Some(&alice_tree_bytes),
     );
     assert!(bob.live_group_ids().unwrap().is_empty());
 
@@ -739,40 +751,25 @@ fn r1_missing_tree_sources_refused_without_marking_content_or_consuming_key_pack
 
     // 1) Direct join on tree-less Welcome with `None` must refuse.
     let missing_direct = delivery(b"missing-direct", &add.welcome_bytes, bob_id.clone());
-    assert!(matches!(
-        bob.join_welcome_with_ratchet_tree(
-            missing_direct.clone(),
-            raw_unseal(&missing_direct),
-            None
-        ),
-        Err(EngineError::InvalidWelcome)
-    ));
-    assert_refusal_marks_only_delivery_and_preserves_kp(
+    assert_join_refusal(
+        &mut bob,
         &bob_storage,
-        &missing_direct.id,
+        &missing_direct,
         &add.welcome_bytes,
+        raw_unseal(&missing_direct),
+        None,
         1,
     );
     assert!(bob.live_group_ids().unwrap().is_empty());
 
     // 2) Ingest path on tree-less Welcome with `None` must refuse.
     let missing_ingest = delivery(b"missing-ingest", &add.welcome_bytes, bob_id.clone());
-    assert_eq!(
-        bob.ingest_unsealed_with_ratchet_tree(
-            missing_ingest.clone(),
-            Ok(raw_unseal(&missing_ingest)),
-            None,
-        )
-        .unwrap(),
-        IngestOutcome::Ignored {
-            category: InputRejectionCategory::InvalidEncoding
-        }
-    );
-    assert_refusal_marks_only_delivery_and_preserves_kp(
+    assert_ingest_refusal(
+        &mut bob,
         &bob_storage,
-        &missing_ingest.id,
+        missing_ingest,
         &add.welcome_bytes,
-        1,
+        None,
     );
     assert!(bob.live_group_ids().unwrap().is_empty());
 
@@ -841,22 +838,12 @@ fn r3_malformed_and_mismatched_supplied_trees_refused_and_honest_redelivery_join
 
     // Also exercise an ingest-path refusal with the tampered tree under a distinct delivery id.
     let tampered_ingest = delivery(b"tampered-ingest", &add.welcome_bytes, bob_id.clone());
-    assert_eq!(
-        bob.ingest_unsealed_with_ratchet_tree(
-            tampered_ingest.clone(),
-            Ok(raw_unseal(&tampered_ingest)),
-            Some(&tamper_ratchet_tree(&add.ratchet_tree_bytes)),
-        )
-        .unwrap(),
-        IngestOutcome::Ignored {
-            category: InputRejectionCategory::InvalidEncoding
-        }
-    );
-    assert_refusal_marks_only_delivery_and_preserves_kp(
+    assert_ingest_refusal(
+        &mut bob,
         &bob_storage,
-        &tampered_ingest.id,
+        tampered_ingest,
         &add.welcome_bytes,
-        1,
+        Some(&tamper_ratchet_tree(&add.ratchet_tree_bytes)),
     );
 
     // Honest redelivery with the exact matching tree joins cleanly.
@@ -901,18 +888,13 @@ fn r4_supplied_tree_reset_date_and_sender_refusals_isolate_delivery_only() {
 
     // 1) Missing authenticated timestamp.
     let no_time_msg = delivery(b"no-time", &readd.welcome_bytes, bob_id.clone());
-    assert!(matches!(
-        bob.join_welcome_with_ratchet_tree(
-            no_time_msg.clone(),
-            raw_unseal(&no_time_msg),
-            Some(&readd.ratchet_tree_bytes),
-        ),
-        Err(EngineError::InvalidWelcome)
-    ));
-    assert_refusal_marks_only_delivery_and_preserves_kp(
+    assert_join_refusal(
+        &mut bob,
         &bob_storage,
-        &no_time_msg.id,
+        &no_time_msg,
         &readd.welcome_bytes,
+        raw_unseal(&no_time_msg),
+        Some(&readd.ratchet_tree_bytes),
         kp_count,
     );
 
@@ -925,18 +907,13 @@ fn r4_supplied_tree_reset_date_and_sender_refusals_isolate_delivery_only() {
             alice.self_id(),
             Timestamp(ts),
         );
-        assert!(matches!(
-            bob.join_welcome_with_ratchet_tree(
-                stale_msg.clone(),
-                seals.unseal(&stale_msg),
-                Some(&readd.ratchet_tree_bytes),
-            ),
-            Err(EngineError::InvalidWelcome)
-        ));
-        assert_refusal_marks_only_delivery_and_preserves_kp(
+        assert_join_refusal(
+            &mut bob,
             &bob_storage,
-            &stale_msg.id,
+            &stale_msg,
             &readd.welcome_bytes,
+            seals.unseal(&stale_msg),
+            Some(&readd.ratchet_tree_bytes),
             kp_count,
         );
     }
@@ -949,18 +926,13 @@ fn r4_supplied_tree_reset_date_and_sender_refusals_isolate_delivery_only() {
         carol.self_id(),
         Timestamp(1_001),
     );
-    assert!(matches!(
-        bob.join_welcome_with_ratchet_tree(
-            spoofed_sender_msg.clone(),
-            seals.unseal(&spoofed_sender_msg),
-            Some(&readd.ratchet_tree_bytes),
-        ),
-        Err(EngineError::InvalidWelcome)
-    ));
-    assert_refusal_marks_only_delivery_and_preserves_kp(
+    assert_join_refusal(
+        &mut bob,
         &bob_storage,
-        &spoofed_sender_msg.id,
+        &spoofed_sender_msg,
         &readd.welcome_bytes,
+        seals.unseal(&spoofed_sender_msg),
+        Some(&readd.ratchet_tree_bytes),
         kp_count,
     );
     assert!(bob.live_group_ids().unwrap().is_empty());

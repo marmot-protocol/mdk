@@ -6,9 +6,10 @@
 )]
 
 use super::group_creation::{
-    found_group, group_request, publish_invite, publish_legacy_group, stage_legacy_group,
+    found_group, publish_invite, publish_legacy_group, stage_legacy_group,
 };
 use crate::support;
+use crate::support::group_request;
 use crate::support::{
     MockPeeler, app_payload_for, commit_and_confirm, encode_admin_policy_for_test, hash_id, pad32,
     selfremove_registry,

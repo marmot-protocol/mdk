@@ -18,11 +18,11 @@
     reason = "tests read stored records and OpenMLS state directly to assert what the engine persisted"
 )]
 
-use crate::support::{MockPeeler, pad32, selfremove_registry};
+use crate::support::{MockPeeler, selfremove_registry};
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::{ConvergenceClock, Engine, EngineBuilder};
 use cgka_traits::engine::{
-    CgkaEngine, CreateGroupRequest, GroupEvent, KeyPackage, OutboundWelcome, SendIntent, SendResult,
+    CgkaEngine, GroupEvent, KeyPackage, OutboundWelcome, SendIntent, SendResult,
 };
 use cgka_traits::engine_state::PendingStateRef;
 
@@ -33,7 +33,7 @@ use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::types::{EpochId, GroupId, MessageId};
 use storage_sqlite::{SqlCipherKey, SqliteAccountStorage};
 use support::committed_roster::checked_committed_roster;
-use support::proof_signer;
+use support::group_request;
 use support::raw_inbox::{join_raw, seal_and_bind};
 
 const PEELER: MockPeeler = MockPeeler::with_source("pending-commit-recovery");
@@ -45,10 +45,8 @@ fn client_builder(
     storage: SqliteAccountStorage,
     identity: &[u8],
 ) -> EngineBuilder<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
+    support::signed_builder(storage, identity)
         .legacy_compatibility_profile()
-        .identity(pad32(identity))
-        .account_identity_proof_signer(proof_signer(identity))
         .peeler(Box::new(PEELER))
 }
 
@@ -64,16 +62,7 @@ fn stage_group(
     name: &str,
     members: Vec<KeyPackage>,
 ) -> (GroupId, PendingStateRef, Vec<OutboundWelcome>) {
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: name.into(),
-            description: String::new(),
-            members,
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
+    let (group_id, create) = alice.create_group(group_request(name, members)).unwrap();
     match create {
         SendResult::GroupCreated { pending, welcomes } => (group_id, pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),

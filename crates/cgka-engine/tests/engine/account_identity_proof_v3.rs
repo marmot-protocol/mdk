@@ -27,6 +27,7 @@
 )]
 
 use crate::support;
+use crate::support::group_request;
 use crate::support::{FixedClock, MockPeeler, pad32, sha256_id};
 use cgka_engine::ReInitAccountProofTransition;
 use cgka_engine::account_identity_proof::account_identity_proof_component;
@@ -104,8 +105,8 @@ const PQ_SUITE_U16: u16 = 0x0020;
 const OPTIONAL_TEST_COMPONENT: AppComponentId = 0x8004;
 use crate::multi_suite::PQ_SUITE;
 use crate::multi_suite::{
-    found_and_join, group_request, load_mls_group, parse_mls_key_package, publish_self_update,
-    reinit_components, routed_group,
+    found_and_join, load_mls_group, parse_mls_key_package, publish_self_update, reinit_components,
+    routed_group,
 };
 
 const PEELER: MockPeeler = MockPeeler::DEFAULT.with_id(sha256_id);
