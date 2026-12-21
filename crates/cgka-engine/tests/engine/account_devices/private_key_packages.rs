@@ -27,11 +27,29 @@ const NOW: u64 = 1_000;
 const SLOT: [u8; 32] = [7; 32];
 const OTHER_SLOT: [u8; 32] = [8; 32];
 
-fn private_key_packages(device: &Device) -> Vec<KeyPackage> {
+fn issue(
+    device: &mut Device,
+    slot: &[u8; 32],
+    count: usize,
+    request: Option<&MessageId>,
+    now: u64,
+) -> usize {
     device
         .engine
-        .issued_private_key_packages()
+        .issue_private_key_packages(slot, count, request, now)
         .unwrap()
+}
+
+fn issued_records(device: &Device) -> Vec<cgka_traits::storage::IssuedPrivateKeyPackage> {
+    device.engine.issued_private_key_packages().unwrap()
+}
+
+fn stored_keys(device: &Device) -> usize {
+    device.storage.stored_key_package_bundles().unwrap().len()
+}
+
+fn private_key_packages(device: &Device) -> Vec<KeyPackage> {
+    issued_records(device)
         .into_iter()
         .map(|record| current(record.key_package))
         .collect()
@@ -81,23 +99,32 @@ fn failed_private_issuance_preserves_keys_and_stock_through_reopen_and_retry() {
         open_hardened_sqlcipher(&connection, &key, SqlCipherHardening::live_cache()).unwrap();
         connection
     };
+    let build_phone = |storage| {
+        build_device(
+            storage,
+            b"alice",
+            &[ACCOUNT_DEVICES_COMPONENT_ID],
+            Box::new(MockPeeler),
+            None,
+        )
+    };
+    let close = |phone: Device, observer: rusqlite::Connection| {
+        let Device { engine, storage } = phone;
+        drop(engine);
+        drop(observer);
+        storage.close().unwrap();
+    };
+    let assert_only_public = |phone: &Device, public: &KeyPackage| {
+        assert_eq!(
+            durably_owned_key_packages(&phone.storage, ProtocolProfile::Current).unwrap(),
+            std::slice::from_ref(public)
+        );
+    };
     let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
-    let mut phone = build_device(
-        storage,
-        b"alice",
-        &[ACCOUNT_DEVICES_COMPONENT_ID],
-        Box::new(MockPeeler),
-        None,
-    );
+    let mut phone = build_phone(storage);
     let public = phone.engine.fresh_key_package().unwrap();
-    assert_eq!(
-        phone
-            .engine
-            .issue_private_key_packages(&SLOT, 2, None, NOW)
-            .unwrap(),
-        2
-    );
-    let before_issued = phone.engine.issued_private_key_packages().unwrap();
+    assert_eq!(issue(&mut phone, &SLOT, 2, None, NOW), 2);
+    let before_issued = issued_records(&phone);
     assert_eq!(before_issued.len(), 2);
     let references = before_issued
         .iter()
@@ -107,21 +134,18 @@ fn failed_private_issuance_preserves_keys_and_stock_through_reopen_and_retry() {
         .engine
         .set_private_key_package_hand_offs_queued(&references, true)
         .unwrap();
-    let before_issued = phone.engine.issued_private_key_packages().unwrap();
+    let before_issued = issued_records(&phone);
     assert!(
         before_issued
             .iter()
             .all(|record| record.counted && record.hand_off_queued)
     );
     assert_eq!(private_key_package_stock(&before_issued, &SLOT, NOW), 2);
-    assert_eq!(
-        durably_owned_key_packages(&phone.storage, ProtocolProfile::Current).unwrap(),
-        vec![public.clone()]
-    );
+    assert_only_public(&phone, &public);
     let observer = open_observer();
     let before = private_durable_rows(&observer);
     assert_eq!(before.1.len(), 2);
-    assert_eq!(phone.storage.stored_key_package_bundles().unwrap().len(), 3);
+    assert_eq!(stored_keys(&phone), 3);
     // These predicates establish the actual failure position inside the
     // transaction: two old records uncounted, one new row, and two new bundles.
     observer.execute_batch(
@@ -144,60 +168,28 @@ fn failed_private_issuance_preserves_keys_and_stock_through_reopen_and_retry() {
         private_durable_rows(&observer) == before,
         "failed issuance must restore every issued and OpenMLS row"
     );
+    assert_eq!(issued_records(&phone), before_issued);
     assert_eq!(
-        phone.engine.issued_private_key_packages().unwrap(),
-        before_issued
-    );
-    assert_eq!(
-        private_key_package_stock(
-            &phone.engine.issued_private_key_packages().unwrap(),
-            &SLOT,
-            NOW + 1
-        ),
+        private_key_package_stock(&issued_records(&phone), &SLOT, NOW + 1),
         2
     );
-    assert_eq!(
-        durably_owned_key_packages(&phone.storage, ProtocolProfile::Current).unwrap(),
-        vec![public.clone()]
-    );
+    assert_only_public(&phone, &public);
 
-    let Device { engine, storage } = phone;
-    drop(engine);
-    drop(observer);
-    storage.close().unwrap();
-    drop(storage);
+    close(phone, observer);
     let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let observer = open_observer();
     assert!(
         private_durable_rows(&observer) == before,
         "failed issuance must remain rolled back after a physical reopen"
     );
-    let mut phone = build_device(
-        storage,
-        b"alice",
-        &[ACCOUNT_DEVICES_COMPONENT_ID],
-        Box::new(MockPeeler),
-        None,
-    );
-    assert_eq!(
-        phone.engine.issued_private_key_packages().unwrap(),
-        before_issued
-    );
-    assert_eq!(
-        durably_owned_key_packages(&phone.storage, ProtocolProfile::Current).unwrap(),
-        vec![public.clone()]
-    );
+    let mut phone = build_phone(storage);
+    assert_eq!(issued_records(&phone), before_issued);
+    assert_only_public(&phone, &public);
     observer
         .execute_batch("DROP TRIGGER fail_second_private_issue")
         .unwrap();
-    assert_eq!(
-        phone
-            .engine
-            .issue_private_key_packages(&SLOT, 2, Some(&request), NOW + 1)
-            .unwrap(),
-        2
-    );
-    let answered = phone.engine.issued_private_key_packages().unwrap();
+    assert_eq!(issue(&mut phone, &SLOT, 2, Some(&request), NOW + 1), 2);
+    let answered = issued_records(&phone);
     assert_eq!(answered.len(), 4);
     for record in &before_issued {
         let mut expected = record.clone();
@@ -218,69 +210,35 @@ fn failed_private_issuance_preserves_keys_and_stock_through_reopen_and_retry() {
             && !record.hand_off_queued)
     );
     assert_eq!(private_key_package_stock(&answered, &SLOT, NOW + 1), 2);
-    assert_eq!(phone.storage.stored_key_package_bundles().unwrap().len(), 5);
-    assert_eq!(
-        durably_owned_key_packages(&phone.storage, ProtocolProfile::Current).unwrap(),
-        vec![public.clone()]
-    );
+    assert_eq!(stored_keys(&phone), 5);
+    assert_only_public(&phone, &public);
     let after = private_durable_rows(&observer);
 
-    let Device { engine, storage } = phone;
-    drop(engine);
-    drop(observer);
-    storage.close().unwrap();
-    drop(storage);
+    close(phone, observer);
     let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let observer = open_observer();
     assert!(
         private_durable_rows(&observer) == after,
         "the healed retry persists every key and record together"
     );
-    let mut phone = build_device(
-        storage,
-        b"alice",
-        &[ACCOUNT_DEVICES_COMPONENT_ID],
-        Box::new(MockPeeler),
-        None,
-    );
-    assert_eq!(
-        phone.engine.issued_private_key_packages().unwrap(),
-        answered
-    );
-    assert_eq!(
-        phone
-            .engine
-            .issue_private_key_packages(&SLOT, 2, Some(&request), NOW + 1)
-            .unwrap(),
-        0
-    );
+    let mut phone = build_phone(storage);
+    assert_eq!(issued_records(&phone), answered);
+    assert_eq!(issue(&mut phone, &SLOT, 2, Some(&request), NOW + 1), 0);
     assert!(
         private_durable_rows(&observer) == after,
         "the completed request stays single-use after reopen"
     );
-    assert_eq!(
-        durably_owned_key_packages(&phone.storage, ProtocolProfile::Current).unwrap(),
-        vec![public]
-    );
-    let Device { engine, storage } = phone;
-    drop(engine);
-    drop(observer);
-    storage.close().unwrap();
+    assert_only_public(&phone, &public);
+    close(phone, observer);
 }
 
 #[test]
 fn private_key_packages_keep_their_keys_and_stay_out_of_the_inventory() {
     let mut phone = device(b"alice", true);
     let public = phone.engine.fresh_key_package().unwrap();
-    assert_eq!(
-        phone
-            .engine
-            .issue_private_key_packages(&SLOT, 3, None, NOW)
-            .unwrap(),
-        3
-    );
+    assert_eq!(issue(&mut phone, &SLOT, 3, None, NOW), 3);
 
-    let issued = phone.engine.issued_private_key_packages().unwrap();
+    let issued = issued_records(&phone);
     assert_eq!(issued.len(), 3);
     for record in &issued {
         let metadata = key_package_metadata(&current(record.key_package.clone())).unwrap();
@@ -301,7 +259,7 @@ fn private_key_packages_keep_their_keys_and_stay_out_of_the_inventory() {
         assert!(record.counted && !record.hand_off_queued);
         assert_eq!(record.issued_at, NOW);
     }
-    assert_eq!(phone.storage.stored_key_package_bundles().unwrap().len(), 4);
+    assert_eq!(stored_keys(&phone), 4);
     let owned = durably_owned_key_packages(&phone.storage, ProtocolProfile::Current).unwrap();
     assert_eq!(owned, vec![public]);
 
@@ -309,14 +267,13 @@ fn private_key_packages_keep_their_keys_and_stay_out_of_the_inventory() {
         .engine
         .set_private_key_package_hand_offs_queued(&[issued[0].key_package_ref.clone()], true)
         .unwrap();
-    let queued: Vec<_> = phone
-        .engine
-        .issued_private_key_packages()
-        .unwrap()
-        .into_iter()
-        .map(|record| record.hand_off_queued)
-        .collect();
-    assert_eq!(queued.iter().filter(|queued| **queued).count(), 1);
+    assert_eq!(
+        issued_records(&phone)
+            .iter()
+            .filter(|record| record.hand_off_queued)
+            .count(),
+        1
+    );
 
     // Nothing has expired a second before `not_after`; everything has at it.
     // OpenMLS stamps each lifetime from real time, so a batch that crosses a
@@ -343,45 +300,21 @@ fn private_key_packages_keep_their_keys_and_stay_out_of_the_inventory() {
                 .count()
         );
     }
-    assert!(
-        phone
-            .engine
-            .issued_private_key_packages()
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(phone.storage.stored_key_package_bundles().unwrap().len(), 1);
+    assert!(issued_records(&phone).is_empty());
+    assert_eq!(stored_keys(&phone), 1);
 }
 
 #[test]
 fn a_request_stops_earlier_records_counting_and_is_answered_once() {
     let mut phone = device(b"alice", true);
-    phone
-        .engine
-        .issue_private_key_packages(&SLOT, 4, None, NOW)
-        .unwrap();
-    phone
-        .engine
-        .issue_private_key_packages(&OTHER_SLOT, 1, None, NOW)
-        .unwrap();
-    let stock = |phone: &Device, slot| {
-        private_key_package_stock(
-            &phone.engine.issued_private_key_packages().unwrap(),
-            slot,
-            NOW,
-        )
-    };
+    issue(&mut phone, &SLOT, 4, None, NOW);
+    issue(&mut phone, &OTHER_SLOT, 1, None, NOW);
+    let stock = |phone: &Device, slot| private_key_package_stock(&issued_records(phone), slot, NOW);
     assert_eq!(stock(&phone, &SLOT), 4);
 
     let request = MessageId::new(vec![1; 32]);
     for answered in [2, 0] {
-        assert_eq!(
-            phone
-                .engine
-                .issue_private_key_packages(&SLOT, 2, Some(&request), NOW)
-                .unwrap(),
-            answered
-        );
+        assert_eq!(issue(&mut phone, &SLOT, 2, Some(&request), NOW), answered);
         assert_eq!(stock(&phone, &SLOT), 2);
         assert_eq!(private_key_packages(&phone).len(), 7);
     }
@@ -389,7 +322,7 @@ fn a_request_stops_earlier_records_counting_and_is_answered_once() {
 
     // Past halfway, a counted record no longer counts. Lifetimes come from
     // the wall clock, so take the latest halfway.
-    let issued = phone.engine.issued_private_key_packages().unwrap();
+    let issued = issued_records(&phone);
     let halfway = issued
         .iter()
         .map(|record| {
@@ -408,7 +341,7 @@ fn a_request_stops_earlier_records_counting_and_is_answered_once() {
         6
     );
     assert_eq!(stock(&phone, &OTHER_SLOT), 1);
-    assert_eq!(phone.storage.stored_key_package_bundles().unwrap().len(), 1);
+    assert_eq!(stored_keys(&phone), 1);
 }
 
 /// Repeated requests never delete a key the sibling may still hold. Issuing
@@ -432,21 +365,15 @@ fn repeated_requests_keep_earlier_keys_up_to_the_cap() {
             )
             .unwrap();
         assert_eq!(issued, want);
-        first.get_or_insert_with(|| phone.engine.issued_private_key_packages().unwrap());
+        first.get_or_insert_with(|| issued_records(&phone));
     }
-    let newest: Vec<_> = phone
-        .engine
-        .issued_private_key_packages()
-        .unwrap()
+    let newest: Vec<_> = issued_records(&phone)
         .into_iter()
         .filter(|record| record.issued_at == NOW + (cap / want - 1) as u64)
         .map(|record| record.key_package_ref)
         .collect();
     assert_eq!(newest.len(), want);
-    let every: Vec<_> = phone
-        .engine
-        .issued_private_key_packages()
-        .unwrap()
+    let every: Vec<_> = issued_records(&phone)
         .into_iter()
         .map(|record| record.key_package_ref)
         .collect();
@@ -456,20 +383,11 @@ fn repeated_requests_keep_earlier_keys_up_to_the_cap() {
         .unwrap();
 
     let at_cap = MessageId::new(vec![0xee; 32]);
-    let answered = phone
-        .engine
-        .issue_private_key_packages(&SLOT, want, Some(&at_cap), NOW + 10)
-        .unwrap();
+    let answered = issue(&mut phone, &SLOT, want, Some(&at_cap), NOW + 10);
     assert_eq!(answered, want);
-    assert_eq!(
-        phone
-            .engine
-            .issue_private_key_packages(&SLOT, want, Some(&at_cap), NOW + 11)
-            .unwrap(),
-        0
-    );
+    assert_eq!(issue(&mut phone, &SLOT, want, Some(&at_cap), NOW + 11), 0);
 
-    let issued = phone.engine.issued_private_key_packages().unwrap();
+    let issued = issued_records(&phone);
     assert_eq!(issued.len(), cap);
     for record in &issued {
         let again = newest.contains(&record.key_package_ref);
@@ -484,10 +402,7 @@ fn repeated_requests_keep_earlier_keys_up_to_the_cap() {
                 .any(|kept| kept.key_package_ref == record.key_package_ref && !kept.counted)
         );
     }
-    assert_eq!(
-        phone.storage.stored_key_package_bundles().unwrap().len(),
-        cap
-    );
+    assert_eq!(stored_keys(&phone), cap);
 }
 
 /// When this client's capabilities change, what it issued before stops
@@ -495,10 +410,7 @@ fn repeated_requests_keep_earlier_keys_up_to_the_cap() {
 #[test]
 fn outdated_private_key_packages_stop_counting() {
     let mut phone = device(b"alice", false);
-    phone
-        .engine
-        .issue_private_key_packages(&SLOT, 3, None, NOW)
-        .unwrap();
+    issue(&mut phone, &SLOT, 3, None, NOW);
     assert_eq!(
         phone
             .engine
@@ -508,23 +420,21 @@ fn outdated_private_key_packages_stop_counting() {
     );
 
     // The same device, now advertising account-devices too.
-    let mut supported: Vec<_> = default_group_components().into_iter().collect();
-    supported.push(ACCOUNT_DEVICES_COMPONENT_ID);
-    let mut engine = EngineBuilder::new(phone.storage.clone())
-        .identity(pad32(b"alice"))
-        .account_identity_proof_signer(proof_signer(b"alice"))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(registry())
-        .supported_app_components(supported)
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let mut engine = device_builder(
+        &phone.storage,
+        b"alice",
+        &[ACCOUNT_DEVICES_COMPONENT_ID],
+        Box::new(MockPeeler),
+        None,
+    )
+    .build()
+    .unwrap();
     assert_eq!(engine.uncount_outdated_private_key_packages().unwrap(), 3);
     assert_eq!(
         private_key_package_stock(&engine.issued_private_key_packages().unwrap(), &SLOT, NOW),
         0
     );
-    assert_eq!(phone.storage.stored_key_package_bundles().unwrap().len(), 3);
+    assert_eq!(stored_keys(&phone), 3);
     engine
         .issue_private_key_packages(&SLOT, 2, None, NOW)
         .unwrap();
@@ -538,10 +448,7 @@ fn outdated_private_key_packages_stop_counting() {
 fn an_ordinary_welcome_never_consumes_a_private_key_package() {
     let mut phone = device(b"alice", true);
     let mut bob = device(b"bob", true);
-    phone
-        .engine
-        .issue_private_key_packages(&SLOT, 1, None, NOW)
-        .unwrap();
+    issue(&mut phone, &SLOT, 1, None, NOW);
     let private = private_key_packages(&phone).remove(0);
     let (_, welcomes) = create(&mut bob, vec![private], vec![]).unwrap();
 
@@ -549,8 +456,8 @@ fn an_ordinary_welcome_never_consumes_a_private_key_package() {
         join_outcome(&mut phone, &welcomes[0]),
         refused(InputRejectionCategory::NotAddressedToThisDevice)
     );
-    assert_eq!(phone.engine.issued_private_key_packages().unwrap().len(), 1);
-    assert_eq!(phone.storage.stored_key_package_bundles().unwrap().len(), 1);
+    assert_eq!(issued_records(&phone).len(), 1);
+    assert_eq!(stored_keys(&phone), 1);
 }
 
 fn sibling_welcome(
@@ -590,11 +497,8 @@ fn join_sibling(
 fn a_sibling_welcome_joins_with_the_private_key_package_issued_to_its_sender() {
     let mut phone = device(b"alice", true);
     let mut laptop = device(b"alice", true);
-    laptop
-        .engine
-        .issue_private_key_packages(&SLOT, 2, None, NOW)
-        .unwrap();
-    let issued = laptop.engine.issued_private_key_packages().unwrap();
+    issue(&mut laptop, &SLOT, 2, None, NOW);
+    let issued = issued_records(&laptop);
     let private = current(issued[0].key_package.clone());
     let reference = issued[0].key_package_ref.clone();
     let (gid, welcomes) = create(&mut phone, vec![private.clone()], vec![]).unwrap();
@@ -621,14 +525,8 @@ fn a_sibling_welcome_joins_with_the_private_key_package_issued_to_its_sender() {
             Settled(refused(InputRejectionCategory::NotAddressedToThisDevice))
         );
     }
-    assert_eq!(
-        laptop.engine.issued_private_key_packages().unwrap().len(),
-        2
-    );
-    assert_eq!(
-        laptop.storage.stored_key_package_bundles().unwrap().len(),
-        2
-    );
+    assert_eq!(issued_records(&laptop).len(), 2);
+    assert_eq!(stored_keys(&laptop), 2);
 
     // It forwards a confirmation and an inviter that is no valid account key,
     // which the join reports without (mdk#3546).
@@ -674,13 +572,10 @@ fn a_sibling_welcome_joins_with_the_private_key_package_issued_to_its_sender() {
             }
         )]
     );
-    let left = laptop.engine.issued_private_key_packages().unwrap();
+    let left = issued_records(&laptop);
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].key_package_ref, issued[1].key_package_ref);
-    assert_eq!(
-        laptop.storage.stored_key_package_bundles().unwrap().len(),
-        1
-    );
+    assert_eq!(stored_keys(&laptop), 1);
 
     // The same Welcome in another message is a duplicate, and another chat's
     // Welcome for the used KeyPackage finds no key.
@@ -701,8 +596,7 @@ fn a_sibling_welcome_joins_with_the_private_key_package_issued_to_its_sender() {
     // A sibling Welcome for a published KeyPackage consumes nothing; its
     // delivery still joins.
     let public = laptop.engine.fresh_key_package().unwrap();
-    let public_ref =
-        hex::decode(key_package_metadata(&public).unwrap().key_package_ref_hex).unwrap();
+    let public_ref = device_roster::key_package_ref(&public);
     let (other, welcomes) = create(&mut phone, vec![public], vec![]).unwrap();
     assert_eq!(
         join_sibling(
@@ -729,25 +623,10 @@ fn remove_and_add_back(
 ) -> (TransportMessage, TransportMessage) {
     let remove = send_commit(
         phone,
-        SendIntent::RemoveOwnAccountDevices {
-            group_id: gid.clone(),
-            leaf_signature_keys: vec![signature_key(laptop, gid)],
-        },
+        remove_own_devices(gid, vec![signature_key(laptop, gid)]),
         gid,
     );
-    let SendResult::GroupEvolution {
-        welcomes, pending, ..
-    } = phone
-        .engine
-        .send(SendIntent::Invite {
-            group_id: gid.clone(),
-            key_packages: vec![key_package],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    else {
-        panic!("expected GroupEvolution")
-    };
+    let (_, welcomes, pending) = phone.stage_evolution(invite(gid, key_package));
     let welcomes = seal_and_bind(&mut phone.engine, &welcomes);
     phone.engine.confirm_published(pending).unwrap();
     (remove, welcomes.into_iter().next().unwrap())
@@ -781,18 +660,35 @@ fn assert_held_wrote_nothing(
             .is_empty()
     );
     assert!(
-        laptop
-            .engine
-            .issued_private_key_packages()
-            .unwrap()
+        issued_records(laptop)
             .iter()
             .any(|issued| issued.key_package_ref == welcome.key_package_ref)
     );
-    assert_eq!(
-        laptop.storage.stored_key_package_bundles().unwrap().len(),
-        keys
-    );
+    assert_eq!(stored_keys(laptop), keys);
     assert_eq!(&laptop.engine.group_record(gid).unwrap(), before);
+}
+
+fn sibling_reinvite(
+    expected_first_join: Option<SiblingWelcomeJoin>,
+) -> (Device, Device, GroupId, TransportMessage, SiblingWelcome) {
+    let mut phone = device(b"alice", true);
+    let mut laptop = device(b"alice", true);
+    issue(&mut laptop, &SLOT, 2, None, NOW);
+    let issued = issued_records(&laptop);
+    let private = |index: usize| current(issued[index].key_package.clone());
+    let (gid, welcomes) = create(&mut phone, vec![private(0)], vec![]).unwrap();
+    let joined = join_sibling(
+        &mut laptop,
+        b"first",
+        &sibling_welcome(&welcomes[0], SLOT, &issued[0].key_package_ref),
+    );
+    if let Some(expected) = expected_first_join {
+        assert_eq!(joined, expected);
+    }
+
+    let (remove, welcome) = remove_and_add_back(&mut phone, &laptop, &gid, private(1));
+    let sibling = sibling_welcome(&welcome, SLOT, &issued[1].key_package_ref);
+    (phone, laptop, gid, remove, sibling)
 }
 
 /// A sibling Welcome back into a chat whose copy the laptop still holds
@@ -802,32 +698,12 @@ fn assert_held_wrote_nothing(
 /// KeyPackage, and another carrier of it is a duplicate.
 #[test]
 fn a_sibling_welcome_into_a_chat_still_held_waits_for_its_removal() {
-    let mut phone = device(b"alice", true);
-    let mut laptop = device(b"alice", true);
-    laptop
-        .engine
-        .issue_private_key_packages(&SLOT, 2, None, NOW)
-        .unwrap();
-    let issued = laptop.engine.issued_private_key_packages().unwrap();
-    let private = |index: usize| current(issued[index].key_package.clone());
-    let (gid, welcomes) = create(&mut phone, vec![private(0)], vec![]).unwrap();
-    assert_eq!(
-        join_sibling(
-            &mut laptop,
-            b"first",
-            &sibling_welcome(&welcomes[0], SLOT, &issued[0].key_package_ref)
-        ),
-        Settled(IngestOutcome::Processed)
-    );
-
-    let (remove, welcome) = remove_and_add_back(&mut phone, &laptop, &gid, private(1));
+    let (phone, mut laptop, gid, remove, mut sibling) =
+        sibling_reinvite(Some(Settled(IngestOutcome::Processed)));
     let original = phone.storage.invitation_admission(&gid).unwrap().unwrap();
-    let sibling = SiblingWelcome {
-        invitation_generation: Some(original.generation),
-        ..sibling_welcome(&welcome, SLOT, &issued[1].key_package_ref)
-    };
+    sibling.invitation_generation = Some(original.generation);
     let before = laptop.engine.group_record(&gid).unwrap();
-    let keys = laptop.storage.stored_key_package_bundles().unwrap().len();
+    let keys = stored_keys(&laptop);
     for _ in 0..2 {
         assert_eq!(
             join_sibling(&mut laptop, b"held", &sibling),
@@ -867,13 +743,7 @@ fn a_sibling_welcome_into_a_chat_still_held_waits_for_its_removal() {
         laptop.engine.epoch(&gid).unwrap(),
         phone.engine.epoch(&gid).unwrap()
     );
-    assert!(
-        laptop
-            .engine
-            .issued_private_key_packages()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(issued_records(&laptop).is_empty());
     assert_eq!(
         join_sibling(&mut laptop, b"another carrier", &sibling),
         Settled(refused(InputRejectionCategory::Duplicate))
@@ -884,22 +754,7 @@ fn a_sibling_welcome_into_a_chat_still_held_waits_for_its_removal() {
 /// Welcome too: it joins as the repair, as any valid Welcome does.
 #[test]
 fn a_held_sibling_welcome_joins_a_chat_whose_copy_is_unrecoverable() {
-    let mut phone = device(b"alice", true);
-    let mut laptop = device(b"alice", true);
-    laptop
-        .engine
-        .issue_private_key_packages(&SLOT, 2, None, NOW)
-        .unwrap();
-    let issued = laptop.engine.issued_private_key_packages().unwrap();
-    let private = |index: usize| current(issued[index].key_package.clone());
-    let (gid, welcomes) = create(&mut phone, vec![private(0)], vec![]).unwrap();
-    join_sibling(
-        &mut laptop,
-        b"first",
-        &sibling_welcome(&welcomes[0], SLOT, &issued[0].key_package_ref),
-    );
-    let (_, welcome) = remove_and_add_back(&mut phone, &laptop, &gid, private(1));
-    let sibling = sibling_welcome(&welcome, SLOT, &issued[1].key_package_ref);
+    let (phone, mut laptop, gid, _, sibling) = sibling_reinvite(None);
     assert_eq!(
         join_sibling(&mut laptop, b"held", &sibling),
         SiblingWelcomeJoin::Held {
@@ -928,22 +783,7 @@ fn a_held_sibling_welcome_joins_a_chat_whose_copy_is_unrecoverable() {
 /// carrier dated after the forget joins.
 #[test]
 fn a_sibling_welcome_carried_before_a_forget_joins_from_a_later_carrier() {
-    let mut phone = device(b"alice", true);
-    let mut laptop = device(b"alice", true);
-    laptop
-        .engine
-        .issue_private_key_packages(&SLOT, 2, None, NOW)
-        .unwrap();
-    let issued = laptop.engine.issued_private_key_packages().unwrap();
-    let private = |index: usize| current(issued[index].key_package.clone());
-    let (gid, welcomes) = create(&mut phone, vec![private(0)], vec![]).unwrap();
-    join_sibling(
-        &mut laptop,
-        b"first",
-        &sibling_welcome(&welcomes[0], SLOT, &issued[0].key_package_ref),
-    );
-    let (_, welcome) = remove_and_add_back(&mut phone, &laptop, &gid, private(1));
-    let sibling = sibling_welcome(&welcome, SLOT, &issued[1].key_package_ref);
+    let (phone, mut laptop, gid, _, sibling) = sibling_reinvite(None);
     assert!(laptop.engine.forget_group_local(&gid).unwrap());
     let cutoff = laptop
         .storage
@@ -959,10 +799,7 @@ fn a_sibling_welcome_carried_before_a_forget_joins_from_a_later_carrier() {
         Settled(refused(InputRejectionCategory::InvalidEncoding))
     );
     assert!(
-        laptop
-            .engine
-            .issued_private_key_packages()
-            .unwrap()
+        issued_records(&laptop)
             .iter()
             .any(|issued| issued.key_package_ref == sibling.key_package_ref)
     );
@@ -987,11 +824,8 @@ fn a_sibling_welcome_carried_before_a_forget_joins_from_a_later_carrier() {
 fn a_sibling_welcome_another_account_authored_forwards_nothing() {
     let mut bob = device(b"bob", true);
     let mut laptop = device(b"alice", true);
-    laptop
-        .engine
-        .issue_private_key_packages(&SLOT, 1, None, NOW)
-        .unwrap();
-    let issued = laptop.engine.issued_private_key_packages().unwrap();
+    issue(&mut laptop, &SLOT, 1, None, NOW);
+    let issued = issued_records(&laptop);
     let (gid, welcomes) = create(
         &mut bob,
         vec![current(issued[0].key_package.clone())],
@@ -1051,12 +885,9 @@ fn a_sibling_welcome_decodes_only_its_exact_encoding() {
     assert_eq!(SiblingWelcome::decode(&inherited_bytes).unwrap(), inherited);
     let mut inherited_trailing = inherited_bytes.clone();
     inherited_trailing.push(0);
-    assert!(
-        matches!(SiblingWelcome::decode(&inherited_trailing), Err(EngineError::Serialize(reason)) if reason == "invalid sibling Welcome")
-    );
-    assert!(
-        matches!(SiblingWelcome::decode(&inherited_bytes[..96]), Err(EngineError::Serialize(reason)) if reason == "invalid sibling Welcome")
-    );
+    for refused in [&inherited_trailing, &inherited_bytes[..96]] {
+        assert_serialize_error(SiblingWelcome::decode(refused), "invalid sibling Welcome");
+    }
 
     // Version 3 carries what the sender's copy says about its invitation
     // (mdk#3546): an inviter beside an inherited generation, or, for a copy
@@ -1128,51 +959,38 @@ fn a_sibling_welcome_decodes_only_its_exact_encoding() {
         assert_serialize_error(SiblingWelcome::decode(refused), "invalid sibling Welcome");
     }
     let not_welcome = not_a_welcome(&mut laptop);
-    for (refused, reason) in [
-        (
-            SiblingWelcome {
-                key_package_ref: vec![],
-                ..sibling.clone()
-            },
+    for key_package_ref in [vec![], vec![1; 65]] {
+        let refused = SiblingWelcome {
+            key_package_ref,
+            ..sibling.clone()
+        };
+        assert_serialize_error(
+            refused.encode(),
             "sibling Welcome: a KeyPackageRef is 1 to 64 bytes",
-        ),
-        (
-            SiblingWelcome {
-                key_package_ref: vec![1; 65],
-                ..sibling.clone()
-            },
-            "sibling Welcome: a KeyPackageRef is 1 to 64 bytes",
-        ),
-        (
-            SiblingWelcome {
-                welcome: [sibling.welcome.as_slice(), &[0]].concat(),
-                ..sibling.clone()
-            },
-            "sibling Welcome: not one mls_welcome MLSMessage",
-        ),
-        (
-            SiblingWelcome {
-                welcome: not_welcome.clone(),
-                ..sibling.clone()
-            },
-            "sibling Welcome: not one mls_welcome MLSMessage",
-        ),
-        (
-            SiblingWelcome {
-                relays: vec![String::new()],
-                ..sibling.clone()
-            },
-            "sibling Welcome: a relay URL is 1 to 512 bytes",
-        ),
-        (
-            SiblingWelcome {
-                relays: vec!["w".repeat(513)],
-                ..sibling.clone()
-            },
-            "sibling Welcome: a relay URL is 1 to 512 bytes",
-        ),
+        );
+    }
+    for welcome in [
+        [sibling.welcome.as_slice(), &[0]].concat(),
+        not_welcome.clone(),
     ] {
-        assert_serialize_error(refused.encode(), reason);
+        let refused = SiblingWelcome {
+            welcome,
+            ..sibling.clone()
+        };
+        assert_serialize_error(
+            refused.encode(),
+            "sibling Welcome: not one mls_welcome MLSMessage",
+        );
+    }
+    for relay in [String::new(), "w".repeat(513)] {
+        let refused = SiblingWelcome {
+            relays: vec![relay],
+            ..sibling.clone()
+        };
+        assert_serialize_error(
+            refused.encode(),
+            "sibling Welcome: a relay URL is 1 to 512 bytes",
+        );
     }
 
     // Build framing independently of the bounded encoder, using actual MLS
@@ -1219,17 +1037,14 @@ fn a_sibling_welcome_decodes_only_its_exact_encoding() {
             boundary
         );
     }
+    let with_relays = |relays: &[Vec<u8>]| wire(&sibling.key_package_ref, &sibling.welcome, relays);
     for refused in [
         wire(&[], &sibling.welcome, &relays),
         wire(&[1; 65], &sibling.welcome, &relays),
         wire(&sibling.key_package_ref, &not_welcome, &relays),
-        wire(&sibling.key_package_ref, &sibling.welcome, &[vec![]]),
-        wire(
-            &sibling.key_package_ref,
-            &sibling.welcome,
-            &[vec![b'w'; 513]],
-        ),
-        wire(&sibling.key_package_ref, &sibling.welcome, &[vec![0xff]]),
+        with_relays(&[vec![]]),
+        with_relays(&[vec![b'w'; 513]]),
+        with_relays(&[vec![0xff]]),
     ] {
         assert_serialize_error(SiblingWelcome::decode(&refused), "invalid sibling Welcome");
     }
@@ -1239,12 +1054,8 @@ fn a_sibling_welcome_decodes_only_its_exact_encoding() {
     let max_relays: Vec<Vec<u8>> = (0..cgka_traits::app_components::NOSTR_ROUTING_MAX_RELAYS)
         .map(|i| format!("wss://relay-{i}.example").into_bytes())
         .collect();
-    let max_decoded = SiblingWelcome::decode(&wire(
-        &sibling.key_package_ref,
-        &sibling.welcome,
-        &max_relays,
-    ))
-    .expect("16 relays is the allowed maximum");
+    let max_decoded = SiblingWelcome::decode(&with_relays(&max_relays))
+        .expect("16 relays is the allowed maximum");
     assert_eq!(
         max_decoded.relays.len(),
         cgka_traits::app_components::NOSTR_ROUTING_MAX_RELAYS
@@ -1252,11 +1063,7 @@ fn a_sibling_welcome_decodes_only_its_exact_encoding() {
     let mut too_many_relays = max_relays;
     too_many_relays.push(b"wss://relay-overflow.example".to_vec());
     assert_serialize_error(
-        SiblingWelcome::decode(&wire(
-            &sibling.key_package_ref,
-            &sibling.welcome,
-            &too_many_relays,
-        )),
+        SiblingWelcome::decode(&with_relays(&too_many_relays)),
         "invalid sibling Welcome",
     );
 }
@@ -1271,10 +1078,7 @@ fn a_hand_off_round_trips_and_takes_no_untagged_key_package() {
     let mut phone = device(b"alice", true);
     let mut bob = device(b"bob", true);
     let phone_public = phone.engine.fresh_key_package().unwrap();
-    phone
-        .engine
-        .issue_private_key_packages(&SLOT, 2, None, NOW)
-        .unwrap();
+    issue(&mut phone, &SLOT, 2, None, NOW);
     let key_packages = private_key_packages(&phone);
     let hand_off = PrivateKeyPackageHandOff {
         from: OTHER_SLOT,
@@ -1368,19 +1172,12 @@ fn a_hand_off_round_trips_and_takes_no_untagged_key_package() {
 #[test]
 fn a_hand_off_takes_key_packages_tagged_as_its_sender() {
     use super::device_roster::{phone_and_laptop, roster_of, slot};
-    use super::device_tag::{hold_slot, set_own_key};
+    use super::device_tag::set_own_key;
 
     let (mut phone, mut laptop, gid) = phone_and_laptop();
-    hold_slot(&laptop, slot(2));
-    laptop
-        .engine
-        .set_device_tag_group(Some(gid.clone()))
-        .unwrap();
+    select_tag_slot(&mut laptop, &gid, 2);
     set_own_key(&mut laptop, slot(2), &gid, &mut [&mut phone]);
-    laptop
-        .engine
-        .issue_private_key_packages(&slot(1), 2, None, NOW)
-        .unwrap();
+    issue(&mut laptop, &slot(1), 2, None, NOW);
     let laptop_public = laptop.engine.fresh_key_package().unwrap();
     let roster = roster_of(&phone, &gid);
     let alice = phone.engine.self_id();
@@ -1433,26 +1230,16 @@ fn a_siblings_device_group_leaf_tells_whether_its_key_packages_could_serve_a_cha
         DEVICE_ROSTER_COMPONENT_ID, GROUP_MESSAGE_RETENTION_COMPONENT_ID,
         NOSTR_ROUTING_COMPONENT_ID,
     };
-    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut supported: Vec<_> = default_group_components().into_iter().collect();
-    supported.extend([
-        ACCOUNT_DEVICES_COMPONENT_ID,
-        DEVICE_ROSTER_COMPONENT_ID,
-        NOSTR_ROUTING_COMPONENT_ID,
-        GROUP_MESSAGE_RETENTION_COMPONENT_ID,
-    ]);
-    let phone = Device {
-        engine: EngineBuilder::new(storage.clone())
-            .identity(pad32(b"alice"))
-            .account_identity_proof_signer(proof_signer(b"alice"))
-            .protocol_profile(ProtocolProfile::Current)
-            .feature_registry(registry())
-            .supported_app_components(supported)
-            .peeler(Box::new(MockPeeler))
-            .build()
-            .unwrap(),
-        storage,
-    };
+    let phone = device_advertising(
+        b"alice",
+        &[
+            ACCOUNT_DEVICES_COMPONENT_ID,
+            DEVICE_ROSTER_COMPONENT_ID,
+            NOSTR_ROUTING_COMPONENT_ID,
+            GROUP_MESSAGE_RETENTION_COMPONENT_ID,
+        ],
+        Box::new(MockPeeler),
+    );
     // The laptop's client does not support message retention.
     let (phone, others, device_group) = tag_devices(vec![phone, roster_device(b"alice")]);
     let laptop = &others[0];
@@ -1460,12 +1247,8 @@ fn a_siblings_device_group_leaf_tells_whether_its_key_packages_could_serve_a_cha
         phone
             .engine
             .create_key_package_requirements(&CreateGroupRequest {
-                name: "chat".into(),
-                description: String::new(),
-                members: Vec::new(),
-                required_features: Vec::new(),
                 app_components: components,
-                initial_admins: Vec::new(),
+                ..group_request("chat", vec![])
             })
             .unwrap()
     };

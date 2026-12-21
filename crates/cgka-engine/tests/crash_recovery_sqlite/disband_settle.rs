@@ -8,7 +8,6 @@ use cgka_traits::group::ProtocolProfile;
 use cgka_traits::storage::{
     CommittedMembers, CommittedRosterStorage, DisbandCandidateStorage, DisbandTombstoneStorage,
 };
-use openmls::prelude::MlsGroup;
 
 /// Selects this module's child; the crash point alone is shared with other cases.
 pub(super) const SCENARIO_ENV: &str = "MDK_CGKA_CRASH_DISBAND_SETTLE";
@@ -54,18 +53,12 @@ fn kill_between_a_disbands_apply_and_its_settle_keeps_the_disbands_roster() {
         let group = found_and_join(&mut alice, &mut bob);
         let joined = storage.committed_roster(&group).unwrap().unwrap();
         assert_eq!(joined.members.ids().len(), 2);
-        let payload = app_payload_for(&alice, b"sent before the disband");
-        let SendResult::ApplicationMessage { msg: late, .. } = alice
-            .send(SendIntent::AppMessage {
-                expected_epoch: None,
-                only_to_members: None,
-                group_id: group.clone(),
-                payload,
-            })
-            .unwrap()
-        else {
-            panic!("application send")
-        };
+        let late = send_application(
+            &mut alice,
+            &group,
+            b"sent before the disband",
+            "application send",
+        );
         let disband = published_disband(&mut alice, &clock, &group);
         bob.buffer_openmls_convergence_message_at(&group, disband, 1_000)
             .unwrap();
@@ -75,12 +68,7 @@ fn kill_between_a_disbands_apply_and_its_settle_keeps_the_disbands_roster() {
 
     spawn_crash_child(&database, POINT, &[(SCENARIO_ENV, "1")]).kill_when_ready();
     let storage = SqliteAccountStorage::open_encrypted(&database, &SqlCipherKey::raw(KEY)).unwrap();
-    let merged = MlsGroup::load(
-        storage.mls_storage(),
-        &openmls::group::GroupId::from_slice(group.as_slice()),
-    )
-    .unwrap()
-    .unwrap();
+    let merged = load_mls(&storage, &group);
     assert_eq!(merged.members().count(), 1, "the apply merged the disband");
     drop(merged);
     assert!(storage.disband_tombstone(&group).unwrap().is_none());

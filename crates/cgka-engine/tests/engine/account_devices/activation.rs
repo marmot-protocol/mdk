@@ -62,10 +62,24 @@ fn assert_activation_refused(
 /// Alice (admin) and Bob (not an admin) in a group that does not require
 /// 0x800d; both advertise it unless `bob_advertises` is false.
 fn eligible_group(bob_advertises: bool) -> (Device, Device, GroupId) {
+    two_member_chat(
+        device(b"alice", true),
+        device(b"bob", bob_advertises),
+        false,
+    )
+}
+
+fn two_admin_group() -> (Device, Device, GroupId) {
     let mut alice = device(b"alice", true);
-    let mut bob = device(b"bob", bob_advertises);
+    let mut bob = device(b"bob", true);
     let bob_kp = bob.engine.fresh_key_package().unwrap();
-    let gid = found_group(&mut alice, vec![bob_kp], false, &mut [&mut bob]);
+    let gid = found_group_with_admins(
+        &mut alice,
+        vec![bob_kp],
+        false,
+        vec![bob.engine.self_id()],
+        &mut [&mut bob],
+    );
     (alice, bob, gid)
 }
 
@@ -139,15 +153,7 @@ fn a_leaf_carrying_account_devices_data_refuses_before_staging() {
     // whose leaf carries one can join.
     let mut carol = device(b"carol", true);
     let carol_kp = key_package_with_account_devices_data(&mut carol, true, false);
-    let invite = send_commit(
-        &mut alice,
-        SendIntent::Invite {
-            group_id: gid.clone(),
-            key_packages: vec![carol_kp],
-            initial_admins: vec![],
-        },
-        &gid,
-    );
+    let invite = send_commit(&mut alice, invite(&gid, carol_kp), &gid);
     assert_accepted(&mut bob, &invite, &gid);
 
     let epoch = alice.engine.epoch(&gid).unwrap().0;
@@ -186,18 +192,7 @@ fn an_account_over_the_leaf_limit_refuses_before_staging() {
 #[test]
 fn activation_removes_a_group_context_entry_left_under_the_id() {
     let (mut alice, mut bob, gid) = eligible_group(true);
-    let write = send_commit(
-        &mut alice,
-        SendIntent::UpdateAppComponents {
-            group_id: gid.clone(),
-            updates: vec![AppComponentData {
-                component_id: ACCOUNT_DEVICES_COMPONENT_ID,
-                data: vec![1],
-            }],
-        },
-        &gid,
-    );
-    assert_accepted(&mut bob, &write, &gid);
+    write_account_devices(&mut alice, &mut bob, &gid);
     assert_eq!(refusal(&alice, &gid), None);
 
     let commit = send_commit(&mut alice, enable(&gid), &gid);
@@ -222,16 +217,7 @@ fn activation_removes_a_group_context_entry_left_under_the_id() {
 /// committed on top of the activation.
 #[test]
 fn a_pending_add_of_an_unsupported_device_stays_out_of_the_activation() {
-    let mut alice = device(b"alice", true);
-    let mut bob = device(b"bob", true);
-    let bob_kp = bob.engine.fresh_key_package().unwrap();
-    let gid = found_group_with_admins(
-        &mut alice,
-        vec![bob_kp],
-        false,
-        vec![bob.engine.self_id()],
-        &mut [&mut bob],
-    );
+    let (mut alice, mut bob, gid) = two_admin_group();
 
     let dave_kp = device(b"dave", false).engine.fresh_key_package().unwrap();
     let crypto = new_crypto();
@@ -285,13 +271,7 @@ pub(super) fn queued_intents(device: &Device, gid: &GroupId) -> Vec<SendIntent> 
 #[test]
 fn an_activation_the_current_state_refuses_is_not_queued() {
     let (mut alice, mut bob, gid) = eligible_group(false);
-    let update = send_commit(
-        &mut bob,
-        SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        },
-        &gid,
-    );
+    let update = send_commit(&mut bob, self_update(&gid), &gid);
     buffer_unsettled(&mut alice, &update);
 
     let result = alice.engine.send(enable(&gid));
@@ -307,9 +287,7 @@ fn an_activation_the_current_state_refuses_is_not_queued() {
     );
     assert!(queued_intents(&alice, &gid).is_empty());
     // The group was waiting: another intent is queued, not sent.
-    let other = alice.engine.send(SendIntent::SelfUpdate {
-        group_id: gid.clone(),
-    });
+    let other = alice.engine.send(self_update(&gid));
     assert!(matches!(other, Ok(SendResult::Queued { .. })), "{other:?}");
 }
 
@@ -319,16 +297,7 @@ fn an_activation_the_current_state_refuses_is_not_queued() {
 /// goes out.
 #[test]
 fn a_queued_activation_refused_on_the_settled_state_is_retired() {
-    let mut alice = device(b"alice", true);
-    let mut bob = device(b"bob", true);
-    let bob_kp = bob.engine.fresh_key_package().unwrap();
-    let gid = found_group_with_admins(
-        &mut alice,
-        vec![bob_kp],
-        false,
-        vec![bob.engine.self_id()],
-        &mut [&mut bob],
-    );
+    let (mut alice, mut bob, gid) = two_admin_group();
 
     let bobs = send_commit(&mut bob, enable(&gid), &gid);
     buffer_unsettled(&mut alice, &bobs);
@@ -337,9 +306,7 @@ fn a_queued_activation_refused_on_the_settled_state_is_retired() {
         matches!(queued, Ok(SendResult::Queued { .. })),
         "{queued:?}"
     );
-    let queued = alice.engine.send(SendIntent::SelfUpdate {
-        group_id: gid.clone(),
-    });
+    let queued = alice.engine.send(self_update(&gid));
     assert!(
         matches!(queued, Ok(SendResult::Queued { .. })),
         "{queued:?}"

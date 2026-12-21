@@ -174,45 +174,34 @@ impl<S: StorageProvider> Engine<S> {
             outcome,
             reason,
         };
+        let without_reissue = |outcome, reason| Ok(Some((report(outcome, reason), None)));
 
         let group = self.stored_group_record(&record.group_id)?;
         let Some(group) = group else {
-            return Ok(Some((
-                report(
-                    SupersededIntentOutcome::NotMember,
-                    "the group no longer exists on this device",
-                ),
-                None,
-            )));
+            return without_reissue(
+                SupersededIntentOutcome::NotMember,
+                "the group no longer exists on this device",
+            );
         };
         if group.is_terminal() {
-            return Ok(Some((
-                report(
-                    SupersededIntentOutcome::NotMember,
-                    "this device is no longer a member of the group",
-                ),
-                None,
-            )));
+            return without_reissue(
+                SupersededIntentOutcome::NotMember,
+                "this device is no longer a member of the group",
+            );
         }
         if record.reissue_attempts >= MAX_OWN_COMMIT_REISSUE_ATTEMPTS {
-            return Ok(Some((
-                report(
-                    SupersededIntentOutcome::Abandoned,
-                    "the change lost more concurrent commits than the engine retries",
-                ),
-                None,
-            )));
+            return without_reissue(
+                SupersededIntentOutcome::Abandoned,
+                "the change lost more concurrent commits than the engine retries",
+            );
         }
 
         let intent = match &record.intent {
             SendIntent::Invite { .. } => {
-                return Ok(Some((
-                    report(
-                        SupersededIntentOutcome::ReinviteRequired,
-                        "the invite's KeyPackages were consumed by the parked Welcome; re-invite with fresh material",
-                    ),
-                    None,
-                )));
+                return without_reissue(
+                    SupersededIntentOutcome::ReinviteRequired,
+                    "the invite's KeyPackages were consumed by the parked Welcome; re-invite with fresh material",
+                );
             }
             SendIntent::RemoveMembers { group_id, members } => {
                 let remaining = members
@@ -221,13 +210,10 @@ impl<S: StorageProvider> Engine<S> {
                     .cloned()
                     .collect::<Vec<_>>();
                 if remaining.is_empty() {
-                    return Ok(Some((
-                        report(
-                            SupersededIntentOutcome::AlreadySatisfied,
-                            "the winning branch already removed every requested member",
-                        ),
-                        None,
-                    )));
+                    return without_reissue(
+                        SupersededIntentOutcome::AlreadySatisfied,
+                        "the winning branch already removed every requested member",
+                    );
                 }
                 SendIntent::RemoveMembers {
                     group_id: group_id.clone(),
@@ -244,13 +230,10 @@ impl<S: StorageProvider> Engine<S> {
                     description: baseline_description,
                 } = &record.baseline
                 else {
-                    return Ok(Some((
-                        report(
-                            SupersededIntentOutcome::Conflict,
-                            "the profile edit carried no authoring baseline to compare against",
-                        ),
-                        None,
-                    )));
+                    return without_reissue(
+                        SupersededIntentOutcome::Conflict,
+                        "the profile edit carried no authoring baseline to compare against",
+                    );
                 };
                 let (current_name, current_description) = self
                     .with_mls_group(group_id, crate::app_components::group_profile_of_group)?
@@ -259,13 +242,10 @@ impl<S: StorageProvider> Engine<S> {
                 let description_untouched =
                     description.is_none() || current_description == *baseline_description;
                 if !(name_untouched && description_untouched) {
-                    return Ok(Some((
-                        report(
-                            SupersededIntentOutcome::Conflict,
-                            "the winning branch changed the same profile field; its value stands",
-                        ),
-                        None,
-                    )));
+                    return without_reissue(
+                        SupersededIntentOutcome::Conflict,
+                        "the winning branch changed the same profile field; its value stands",
+                    );
                 }
                 record.intent.clone()
             }
@@ -288,13 +268,10 @@ impl<S: StorageProvider> Engine<S> {
                     return Ok(None);
                 }
                 let OwnCommitBaseline::AppComponents { components } = &record.baseline else {
-                    return Ok(Some((
-                        report(
-                            SupersededIntentOutcome::Conflict,
-                            "the component update carried no authoring baseline to compare against",
-                        ),
-                        None,
-                    )));
+                    return without_reissue(
+                        SupersededIntentOutcome::Conflict,
+                        "the component update carried no authoring baseline to compare against",
+                    );
                 };
                 let untouched = self.with_mls_group(group_id, |mls_group| {
                     Ok(updates.iter().all(|update| {
@@ -312,13 +289,10 @@ impl<S: StorageProvider> Engine<S> {
                     }))
                 })?;
                 if !untouched {
-                    return Ok(Some((
-                        report(
-                            SupersededIntentOutcome::Conflict,
-                            "the winning branch changed the same component; its value stands",
-                        ),
-                        None,
-                    )));
+                    return without_reissue(
+                        SupersededIntentOutcome::Conflict,
+                        "the winning branch changed the same component; its value stands",
+                    );
                 }
                 record.intent.clone()
             }
@@ -341,13 +315,10 @@ impl<S: StorageProvider> Engine<S> {
                     ))
                 })?;
                 if current.as_ref() != Some(&**expected) {
-                    return Ok(Some((
-                        report(
-                            SupersededIntentOutcome::Conflict,
-                            "the winning branch changed the same device entry; its value stands",
-                        ),
-                        None,
-                    )));
+                    return without_reissue(
+                        SupersededIntentOutcome::Conflict,
+                        "the winning branch changed the same device entry; its value stands",
+                    );
                 }
                 record.intent.clone()
             }
@@ -359,13 +330,10 @@ impl<S: StorageProvider> Engine<S> {
                     Ok(crate::app_components::account_entry_of_group(mls_group))
                 })?;
                 if current.as_ref() != Some(&**expected) {
-                    return Ok(Some((
-                        report(
-                            SupersededIntentOutcome::Conflict,
-                            "the winning branch changed the account entry; its value stands",
-                        ),
-                        None,
-                    )));
+                    return without_reissue(
+                        SupersededIntentOutcome::Conflict,
+                        "the winning branch changed the account entry; its value stands",
+                    );
                 }
                 record.intent.clone()
             }
@@ -384,13 +352,10 @@ impl<S: StorageProvider> Engine<S> {
                 ),
                 Some(queued),
             ))),
-            Err(EngineError::QueuedOutboundAtCapacity { .. }) => Ok(Some((
-                report(
-                    SupersededIntentOutcome::Abandoned,
-                    "the group's outbound queue is full",
-                ),
-                None,
-            ))),
+            Err(EngineError::QueuedOutboundAtCapacity { .. }) => without_reissue(
+                SupersededIntentOutcome::Abandoned,
+                "the group's outbound queue is full",
+            ),
             Err(error) => Err(error),
         }
     }

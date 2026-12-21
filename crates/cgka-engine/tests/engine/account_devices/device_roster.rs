@@ -66,22 +66,17 @@ fn build_roster_device(
     peeler: Box<dyn TransportPeeler>,
     recorder: Option<Box<dyn marmot_forensics::ForensicRecorder>>,
 ) -> Device {
-    let mut supported: Vec<_> = default_group_components().into_iter().collect();
-    supported.extend([
-        ACCOUNT_DEVICES_COMPONENT_ID,
-        DEVICE_ROSTER_COMPONENT_ID,
-        NOSTR_ROUTING_COMPONENT_ID,
-    ]);
-    let mut builder = EngineBuilder::new(storage.clone())
-        .identity(pad32(account))
-        .account_identity_proof_signer(proof_signer(account))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(registry())
-        .supported_app_components(supported)
-        .peeler(peeler);
-    if let Some(clock) = clock {
-        builder = builder.convergence_clock(std::sync::Arc::new(clock.clone()));
-    }
+    let mut builder = device_builder(
+        &storage,
+        account,
+        &[
+            ACCOUNT_DEVICES_COMPONENT_ID,
+            DEVICE_ROSTER_COMPONENT_ID,
+            NOSTR_ROUTING_COMPONENT_ID,
+        ],
+        peeler,
+        clock,
+    );
     if let Some(recorder) = recorder {
         builder = builder.recorder(recorder);
     }
@@ -146,13 +141,7 @@ pub(super) fn update_bytes(operations: Vec<DeviceRosterOperationV1>) -> Vec<u8> 
 }
 
 pub(super) fn roster_update(gid: &GroupId, operations: Vec<DeviceRosterOperationV1>) -> SendIntent {
-    SendIntent::UpdateAppComponents {
-        group_id: gid.clone(),
-        updates: vec![AppComponentData {
-            component_id: DEVICE_ROSTER_COMPONENT_ID,
-            data: update_bytes(operations),
-        }],
-    }
+    component_update(gid, DEVICE_ROSTER_COMPONENT_ID, update_bytes(operations))
 }
 
 fn roster_bytes_of(device: &Device, gid: &GroupId) -> Option<Vec<u8>> {
@@ -220,10 +209,7 @@ pub(super) fn found_device_group(
             None,
         )
         .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("current-profile founding group")
-    };
-    let welcomes = seal_and_bind(&mut creator.engine, &welcomes);
+    let welcomes = creator.seal_founding(created);
     assert_joins(first, &welcomes[0], &gid, creator);
     for index in 0..rest.len() {
         let (joined, waiting) = rest.split_at_mut(index);
@@ -235,22 +221,15 @@ pub(super) fn found_device_group(
             announced_entry(initial, &joiner_slot, &key_package),
         )]);
         expect_link_welcome(joiner, &gid, creator, &key_package);
-        let SendResult::GroupEvolution {
-            msg,
-            welcomes,
-            pending,
-        } = creator
-            .engine
-            .send(SendIntent::LinkDevice {
+        let (msg, welcomes, pending) = creator.expect_evolution(
+            SendIntent::LinkDevice {
                 group_id: gid.clone(),
                 key_package,
                 roster_update,
                 deliver_until: NO_WELCOME_DEADLINE,
-            })
-            .unwrap()
-        else {
-            panic!("a link is a group evolution")
-        };
+            },
+            "a link is a group evolution",
+        );
         let welcomes = seal_and_bind(&mut creator.engine, &welcomes);
         creator.engine.confirm_published(pending).unwrap();
         let commit = route_to_group(&msg, &gid);
@@ -269,8 +248,12 @@ fn founding_roster(
     initial: &DeviceRosterV1,
     joiners: usize,
 ) -> (DeviceRosterV1, Vec<DeviceSlotId>) {
-    let slots: Vec<DeviceSlotId> = initial.devices.keys().copied().collect();
-    let joiner_slots = slots[slots.len() - joiners..].to_vec();
+    let joiner_slots: Vec<_> = initial
+        .devices
+        .keys()
+        .skip(initial.devices.len() - joiners)
+        .copied()
+        .collect();
     let mut founding = initial.clone();
     for joiner_slot in &joiner_slots {
         founding.devices.remove(joiner_slot);
@@ -311,15 +294,7 @@ pub(super) fn leaf_signature_key(key_package: &KeyPackage) -> Vec<u8> {
 
 /// Whether `device` holds any OpenMLS state for `gid`.
 fn holds_mls_state(device: &Device, gid: &GroupId) -> bool {
-    let crypto = new_crypto();
-    let provider =
-        EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, device.storage.mls_storage());
-    MlsGroup::load(
-        provider.storage(),
-        &openmls::group::GroupId::from_slice(gid.as_slice()),
-    )
-    .expect("load MLS group")
-    .is_some()
+    stored_mls_group(device, gid).is_some()
 }
 
 /// A device-group id no other founding in this test process uses.
@@ -341,12 +316,8 @@ pub(super) fn device_group_request(
     key_packages: Vec<KeyPackage>,
 ) -> CreateGroupRequest {
     CreateGroupRequest {
-        name: String::new(),
-        description: String::new(),
-        members: key_packages,
-        required_features: vec![],
         app_components: vec![roster_component(initial)],
-        initial_admins: vec![],
+        ..group_request("", key_packages)
     }
 }
 
@@ -385,7 +356,10 @@ pub(super) fn create_under(
 }
 
 pub(super) fn phone_and_laptop() -> (Device, Device, GroupId) {
-    let mut phone = roster_device(b"alice");
+    with_laptop(roster_device(b"alice"))
+}
+
+fn with_laptop(mut phone: Device) -> (Device, Device, GroupId) {
     let mut laptop = roster_device(b"alice");
     let gid = found_device_group(
         &mut phone,
@@ -393,6 +367,10 @@ pub(super) fn phone_and_laptop() -> (Device, Device, GroupId) {
         &mut [&mut laptop],
     );
     (phone, laptop, gid)
+}
+
+pub(super) fn roster_chat() -> (Device, Device, GroupId) {
+    two_member_chat(roster_device(b"alice"), roster_device(b"bob"), true)
 }
 
 fn roster_error(result: Result<SendResult, EngineError>) -> String {
@@ -436,10 +414,7 @@ fn a_device_group_is_created_under_the_id_its_link_chose() {
     let (gid, created) =
         create_under(&mut phone, &initial, vec![key_package.clone()], &chosen).unwrap();
     assert_eq!(gid, chosen);
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("current-profile founding group")
-    };
-    let welcomes = seal_and_bind(&mut phone.engine, &welcomes);
+    let welcomes = phone.seal_founding(created);
     expect_link_welcome(&mut laptop, &chosen, &phone, &key_package);
     assert_joins(&mut laptop, &welcomes[0], &chosen, &phone);
     let mut expected = initial.clone();
@@ -500,14 +475,7 @@ fn a_device_groups_founding_add_sets_exactly_its_one_devices_entry() {
         ),
         (
             "a chat",
-            CreateGroupRequest {
-                name: String::new(),
-                description: String::new(),
-                members: vec![key_package.clone()],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            },
+            group_request("", vec![key_package.clone()]),
             Some(sets_laptop(&key_package)),
             needs_founding_add,
         ),
@@ -592,10 +560,7 @@ fn a_device_groups_founding_add_sets_exactly_its_one_devices_entry() {
             None,
         )
         .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("current-profile founding group")
-    };
-    let welcomes = seal_and_bind(&mut phone.engine, &welcomes);
+    let welcomes = phone.seal_founding(created);
     expect_link_welcome(&mut laptop, &gid, &phone, &key_package);
     assert_joins(&mut laptop, &welcomes[0], &gid, &phone);
 }
@@ -787,6 +752,17 @@ fn the_committer_refuses_a_roster_update_that_breaks_the_roster() {
     assert_eq!(roster_of(&phone, &gid), founded);
 }
 
+fn roster_parts(update: Vec<u8>, state: Vec<u8>) -> Parts {
+    Parts {
+        app_data: vec![AppDataUpdateProposal::update(
+            DEVICE_ROSTER_COMPONENT_ID,
+            update,
+        )],
+        app_data_state: vec![(DEVICE_ROSTER_COMPONENT_ID, state)],
+        ..Parts::default()
+    }
+}
+
 /// A member that resolves a roster update its own way, for example by taking
 /// the update's bytes as the new state, computes a different GroupContext
 /// from every other member's, so its Commit never becomes an edge.
@@ -801,22 +777,8 @@ fn receivers_apply_the_update_to_the_parents_roster() {
         slot(2),
         relabelled.clone(),
     )];
-    let update = update_bytes(operations.clone());
-    let commit_with = |state: Vec<u8>| {
-        craft(
-            &phone,
-            &gid,
-            Parts {
-                app_data: vec![AppDataUpdateProposal::update(
-                    DEVICE_ROSTER_COMPONENT_ID,
-                    update.clone(),
-                )],
-                app_data_state: vec![(DEVICE_ROSTER_COMPONENT_ID, state)],
-                ..Parts::default()
-            },
-        )
-        .1
-    };
+    let update = update_bytes(operations);
+    let commit_with = |state| craft(&phone, &gid, roster_parts(update.clone(), state)).1;
 
     let whole_replacement = commit_with(update.clone());
     assert_rejected_on_replay(&mut laptop, &whole_replacement, &gid);
@@ -837,17 +799,10 @@ fn receivers_reject_a_roster_update_that_breaks_the_roster() {
     let (_, crafted) = craft(
         &phone,
         &gid,
-        Parts {
-            app_data: vec![AppDataUpdateProposal::update(
-                DEVICE_ROSTER_COMPONENT_ID,
-                removes_absent.clone(),
-            )],
-            app_data_state: vec![(
-                DEVICE_ROSTER_COMPONENT_ID,
-                roster_bytes_of(&phone, &gid).unwrap(),
-            )],
-            ..Parts::default()
-        },
+        roster_parts(
+            removes_absent.clone(),
+            roster_bytes_of(&phone, &gid).unwrap(),
+        ),
     );
     assert_rejected_on_replay(&mut laptop, &crafted, &gid);
     let removes_roster = crafted_commit(
@@ -905,12 +860,7 @@ fn receivers_hold_a_device_group_commit_to_key_binding() {
                 Parts {
                     adds,
                     removes,
-                    app_data: vec![AppDataUpdateProposal::update(
-                        DEVICE_ROSTER_COMPONENT_ID,
-                        update,
-                    )],
-                    app_data_state: vec![(DEVICE_ROSTER_COMPONENT_ID, state)],
-                    ..Parts::default()
+                    ..roster_parts(update, state)
                 },
             )
             .1
@@ -926,29 +876,25 @@ fn receivers_hold_a_device_group_commit_to_key_binding() {
             },
         )
     };
+    let add_tablet = |key| {
+        let entry = DeviceEntryV1 {
+            tag_signature_key: key,
+            ..bound.clone()
+        };
+        commit(vec![set(3, entry)], vec![key_package.clone()], vec![])
+    };
+    let change_laptop = |key| {
+        set(
+            2,
+            DeviceEntryV1 {
+                tag_signature_key: key,
+                ..laptop_entry.clone()
+            },
+        )
+    };
     let refused = [
-        commit(
-            vec![set(
-                3,
-                DeviceEntryV1 {
-                    tag_signature_key: None,
-                    ..bound.clone()
-                },
-            )],
-            vec![key_package.clone()],
-            vec![],
-        ),
-        commit(
-            vec![set(
-                3,
-                DeviceEntryV1 {
-                    tag_signature_key: other_key.clone(),
-                    ..bound.clone()
-                },
-            )],
-            vec![key_package.clone()],
-            vec![],
-        ),
+        add_tablet(None),
+        add_tablet(other_key.clone()),
         commit(
             vec![set(
                 3,
@@ -960,28 +906,8 @@ fn receivers_hold_a_device_group_commit_to_key_binding() {
             vec![],
             vec![],
         ),
-        commit(
-            vec![set(
-                2,
-                DeviceEntryV1 {
-                    tag_signature_key: other_key.clone(),
-                    ..laptop_entry.clone()
-                },
-            )],
-            vec![],
-            vec![],
-        ),
-        commit(
-            vec![set(
-                2,
-                DeviceEntryV1 {
-                    tag_signature_key: None,
-                    ..laptop_entry.clone()
-                },
-            )],
-            vec![],
-            vec![],
-        ),
+        commit(vec![change_laptop(other_key.clone())], vec![], vec![]),
+        commit(vec![change_laptop(None)], vec![], vec![]),
         commit(
             vec![DeviceRosterOperationV1::RemoveDevice(slot(2))],
             vec![],
@@ -1003,16 +929,7 @@ fn receivers_hold_a_device_group_commit_to_key_binding() {
         &phone,
         &gid,
         DEVICE_ROSTER_COMPONENT_ID,
-        AppDataUpdateOperation::Update(
-            update_bytes(vec![set(
-                2,
-                DeviceEntryV1 {
-                    tag_signature_key: other_key,
-                    ..laptop_entry
-                },
-            )])
-            .into(),
-        ),
+        AppDataUpdateOperation::Update(update_bytes(vec![change_laptop(other_key)]).into()),
     );
     assert_rejected_at_ingest(&mut laptop, &standalone);
 
@@ -1136,11 +1053,7 @@ fn a_device_group_holds_only_its_accounts_devices() {
     let (mut phone, mut laptop, gid) = phone_and_laptop();
     let error = phone
         .engine
-        .send(SendIntent::Invite {
-            group_id: gid.clone(),
-            key_packages: vec![bob_kp.clone()],
-            initial_admins: vec![],
-        })
+        .send(invite(&gid, bob_kp.clone()))
         .expect_err("inviting another account into a device group is refused");
     // The sender refuses every Invite into a device group; a receiver
     // rejects another account's leaf in one.
@@ -1162,10 +1075,7 @@ fn a_device_group_holds_only_its_accounts_devices() {
 fn a_group_requires_the_roster_from_creation_or_never() {
     // An ordinary group whose members all support the roster cannot start
     // requiring it.
-    let mut alice = roster_device(b"alice");
-    let mut bob = roster_device(b"bob");
-    let bob_kp = bob.engine.fresh_key_package().unwrap();
-    let gid = found_group(&mut alice, vec![bob_kp], true, &mut [&mut bob]);
+    let (mut alice, mut bob, gid) = roster_chat();
     assert!(!requires_roster(&alice, &gid));
     let mut ids = required(&alice.engine, &gid);
     ids.insert(DEVICE_ROSTER_COMPONENT_ID);
@@ -1196,12 +1106,7 @@ fn a_group_requires_the_roster_from_creation_or_never() {
     let crafted = crafted_commit(&alice, &gid, vec![], activation, None);
     assert_rejected_on_replay(&mut bob, &crafted, &gid);
     for proposal in [
-        standalone_app_data_update(
-            &alice,
-            &gid,
-            APP_COMPONENTS_COMPONENT_ID,
-            AppDataUpdateOperation::Update(encode_components_list(&ids.ids).into()),
-        ),
+        standalone_required_list(&alice, &gid, &ids),
         standalone_required_list_extensions(&alice, &gid, &ids),
     ] {
         assert_rejected_at_ingest(&mut bob, &proposal);
@@ -1231,12 +1136,7 @@ fn a_group_requires_the_roster_from_creation_or_never() {
     );
     assert_rejected_on_replay(&mut laptop, &crafted, &gid);
     for proposal in [
-        standalone_app_data_update(
-            &phone,
-            &gid,
-            APP_COMPONENTS_COMPONENT_ID,
-            AppDataUpdateOperation::Update(encode_components_list(&ids.ids).into()),
-        ),
+        standalone_required_list(&phone, &gid, &ids),
         standalone_required_list_extensions(&phone, &gid, &ids),
         // Nor drops its roster, or keeps requiring it with bytes that aren't
         // a roster. No Commit could carry either, so neither is admitted.
@@ -1268,19 +1168,10 @@ fn a_group_requires_the_roster_from_creation_or_never() {
 /// an update replaces them whole and nobody parses them.
 #[test]
 fn roster_bytes_are_unknown_data_in_other_groups() {
-    let mut alice = roster_device(b"alice");
-    let mut bob = roster_device(b"bob");
-    let bob_kp = bob.engine.fresh_key_package().unwrap();
-    let gid = found_group(&mut alice, vec![bob_kp], true, &mut [&mut bob]);
+    let (mut alice, mut bob, gid) = roster_chat();
     let commit = send_commit(
         &mut alice,
-        SendIntent::UpdateAppComponents {
-            group_id: gid.clone(),
-            updates: vec![AppComponentData {
-                component_id: DEVICE_ROSTER_COMPONENT_ID,
-                data: vec![0xff, 0x00],
-            }],
-        },
+        component_update(&gid, DEVICE_ROSTER_COMPONENT_ID, vec![0xff, 0x00]),
         &gid,
     );
     assert_accepted(&mut bob, &commit, &gid);
@@ -1292,14 +1183,7 @@ fn roster_bytes_are_unknown_data_in_other_groups() {
     let error = alice
         .engine
         .create_group_with_optional_app_components(
-            CreateGroupRequest {
-                name: String::new(),
-                description: String::new(),
-                members: vec![carol_kp],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            },
+            group_request("", vec![carol_kp]),
             vec![roster_component(&roster(&[(1, "Phone")]))],
         )
         .expect_err("an optional roster is refused");
@@ -1347,13 +1231,7 @@ fn refused_replacement(events: &[GroupEvent]) -> bool {
 #[test]
 fn a_queued_device_entry_replacement_never_lands_on_a_changed_entry() {
     let clock = ManualConvergenceClock::new(1_000_000, now_wall_ms());
-    let mut phone = clocked_roster_device(b"alice", &clock);
-    let mut laptop = roster_device(b"alice");
-    let gid = found_device_group(
-        &mut phone,
-        &roster(&[(1, "Phone"), (2, "Laptop")]),
-        &mut [&mut laptop],
-    );
+    let (mut phone, mut laptop, gid) = with_laptop(clocked_roster_device(b"alice", &clock));
     let rename = replace(&laptop, &gid, 2, "Mine");
     let laptop_rename = send_commit(&mut laptop, rename, &gid);
     buffer_unsettled(&mut phone, &laptop_rename);
@@ -1375,11 +1253,7 @@ fn a_queued_device_entry_replacement_never_lands_on_a_changed_entry() {
     assert!(refused_replacement(&phone.engine.drain_events()));
     assert_eq!(roster_of(&phone, &gid).devices[&slot(2)].label, "Mine");
 
-    let SendResult::GroupEvolution { pending, .. } =
-        phone.engine.send(replace(&phone, &gid, 2, "Work")).unwrap()
-    else {
-        panic!("expected GroupEvolution")
-    };
+    let (_, _, pending) = phone.stage_evolution(replace(&phone, &gid, 2, "Work"));
     phone.engine.confirm_published(pending).unwrap();
     assert_eq!(roster_of(&phone, &gid).devices[&slot(2)].label, "Work");
 }
@@ -1390,13 +1264,7 @@ fn a_queued_device_entry_replacement_never_lands_on_a_changed_entry() {
 #[test]
 fn a_device_entry_replacement_never_lands_on_an_entry_its_send_changed() {
     let clock = ManualConvergenceClock::new(1_000_000, now_wall_ms());
-    let mut phone = clocked_roster_device(b"alice", &clock);
-    let mut laptop = roster_device(b"alice");
-    let gid = found_device_group(
-        &mut phone,
-        &roster(&[(1, "Phone"), (2, "Laptop")]),
-        &mut [&mut laptop],
-    );
+    let (mut phone, mut laptop, gid) = with_laptop(clocked_roster_device(b"alice", &clock));
     let read_at = phone.engine.epoch(&gid).unwrap();
     let rename = replace(&laptop, &gid, 2, "Mine");
     let laptop_rename = send_commit(&mut laptop, rename, &gid);
@@ -1435,13 +1303,7 @@ fn a_device_entry_replacement_never_lands_on_a_rival_branch_at_the_same_epoch() 
     );
     let rename = replace(&laptop, &gid, 2, "Mine");
     let laptop_rename = send_commit(&mut laptop, rename, &gid);
-    let tablet_update = send_commit(
-        &mut tablet,
-        SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        },
-        &gid,
-    );
+    let tablet_update = send_commit(&mut tablet, self_update(&gid), &gid);
     buffer_unsettled(&mut phone, &tablet_update);
     clock.advance_ms(30_000);
     phone.engine.advance_convergence_inputs(&gid).unwrap();
@@ -1487,13 +1349,7 @@ fn race_roster_commits(
     by_phone: impl FnOnce(&Device, &GroupId) -> SendIntent,
     by_laptop: impl FnOnce(&Device, &GroupId) -> SendIntent,
 ) -> (Device, Device, GroupId, SupersededIntentReport) {
-    let mut phone = roster_device(b"alice");
-    let mut laptop = roster_device(b"alice");
-    let gid = found_device_group(
-        &mut phone,
-        &roster(&[(1, "Phone"), (2, "Laptop")]),
-        &mut [&mut laptop],
-    );
+    let (phone, laptop, gid) = phone_and_laptop();
     race_prepared_roster_commits(phone, laptop, gid, by_phone, by_laptop)
 }
 
@@ -1544,6 +1400,17 @@ fn race_prepared_roster_commits(
     }
 }
 
+fn publish_reissued(loser: &mut Device, gid: &GroupId, expectation: &str) {
+    let drained = loser
+        .engine
+        .converge_and_drain_queued_outbound_intents(gid, 2_000_000)
+        .unwrap();
+    let [SendResult::GroupEvolution { pending, .. }] = drained.as_slice() else {
+        panic!("{expectation}: {drained:?}")
+    };
+    loser.engine.confirm_published(*pending).unwrap();
+}
+
 /// A superseded replacement is re-issued when the winning branch left its
 /// entry alone, even though the winner changed the roster.
 #[test]
@@ -1553,14 +1420,7 @@ fn a_superseded_device_entry_replacement_is_reissued_when_the_winner_left_its_en
     assert_eq!(report.outcome, SupersededIntentOutcome::Reissued);
     assert_eq!(queued_intents(&loser, &gid).len(), 1);
 
-    let drained = loser
-        .engine
-        .converge_and_drain_queued_outbound_intents(&gid, 2_000_000)
-        .unwrap();
-    let [SendResult::GroupEvolution { pending, .. }] = drained.as_slice() else {
-        panic!("the re-issued replacement is prepared: {drained:?}")
-    };
-    loser.engine.confirm_published(*pending).unwrap();
+    publish_reissued(&mut loser, &gid, "the re-issued replacement is prepared");
     let devices = roster_of(&loser, &gid).devices;
     assert_eq!(devices[&slot(1)].label, "By phone");
     assert_eq!(devices[&slot(2)].label, "By laptop");
@@ -1611,14 +1471,7 @@ fn a_superseded_moved_status_is_reissued_when_its_old_entry_is_unchanged() {
         panic!("the lost status is queued exactly once: {queued:?}")
     };
     assert!(matches!(intent, SendIntent::MarkDeviceGroupMoved { .. }));
-    let drained = loser
-        .engine
-        .converge_and_drain_queued_outbound_intents(&gid, 2_000_000)
-        .unwrap();
-    let [SendResult::GroupEvolution { pending, .. }] = drained.as_slice() else {
-        panic!("the reissued moved status is prepared: {drained:?}")
-    };
-    loser.engine.confirm_published(*pending).unwrap();
+    publish_reissued(&mut loser, &gid, "the reissued moved status is prepared");
     let mut expected = before;
     for entry in expected.devices.values_mut() {
         entry.status = DeviceStatusV1::Moved;
@@ -1664,13 +1517,7 @@ fn account(writer: u8, key: u8) -> AccountEntryV1 {
 /// new account entry, and every device entry stays as it was.
 #[test]
 fn an_account_entry_replacement_sets_only_the_account_entry() {
-    let mut phone = roster_device(b"alice");
-    let mut laptop = roster_device(b"alice");
-    let gid = found_device_group(
-        &mut phone,
-        &roster(&[(1, "Phone"), (2, "Laptop")]),
-        &mut [&mut laptop],
-    );
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     let devices = roster_of(&laptop, &gid).devices;
     assert_eq!(roster_of(&laptop, &gid).account, AccountEntryV1::default());
 
@@ -1692,13 +1539,7 @@ fn an_account_entry_replacement_sets_only_the_account_entry() {
 #[test]
 fn an_account_entry_replacement_is_refused_rather_than_queued() {
     let clock = ManualConvergenceClock::new(1_000_000, now_wall_ms());
-    let mut phone = clocked_roster_device(b"alice", &clock);
-    let mut laptop = roster_device(b"alice");
-    let gid = found_device_group(
-        &mut phone,
-        &roster(&[(1, "Phone"), (2, "Laptop")]),
-        &mut [&mut laptop],
-    );
+    let (mut phone, mut laptop, gid) = with_laptop(clocked_roster_device(b"alice", &clock));
     let by_laptop = set_account(&laptop, &gid, 2, 7);
     let laptop_commit = send_commit(&mut laptop, by_laptop, &gid);
     buffer_unsettled(&mut phone, &laptop_commit);
@@ -1720,11 +1561,7 @@ fn an_account_entry_replacement_is_refused_rather_than_queued() {
         "{stale:?}"
     );
 
-    let SendResult::GroupEvolution { pending, .. } =
-        phone.engine.send(set_account(&phone, &gid, 1, 8)).unwrap()
-    else {
-        panic!("expected GroupEvolution")
-    };
+    let (_, _, pending) = phone.stage_evolution(set_account(&phone, &gid, 1, 8));
     phone.engine.confirm_published(pending).unwrap();
     assert_eq!(roster_of(&phone, &gid).account, account(1, 8));
 }
@@ -1733,21 +1570,8 @@ fn an_account_entry_replacement_is_refused_rather_than_queued() {
 /// queue is refused the same way, and the waiting intent is kept (mdk#2842).
 #[test]
 fn an_account_entry_replacement_behind_a_queued_intent_is_refused() {
-    let mut phone = roster_device(b"alice");
-    let mut laptop = roster_device(b"alice");
-    let gid = found_device_group(
-        &mut phone,
-        &roster(&[(1, "Phone"), (2, "Laptop")]),
-        &mut [&mut laptop],
-    );
-    queue(
-        &phone,
-        &gid,
-        b"waiting",
-        SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        },
-    );
+    let (mut phone, _laptop, gid) = phone_and_laptop();
+    queue(&phone, &gid, b"waiting", self_update(&gid));
 
     let refused = phone.engine.send(set_account(&phone, &gid, 1, 8));
     assert!(
@@ -1763,13 +1587,7 @@ fn an_account_entry_replacement_behind_a_queued_intent_is_refused() {
 #[test]
 fn an_account_entry_replacement_never_lands_on_an_entry_its_send_changed() {
     let clock = ManualConvergenceClock::new(1_000_000, now_wall_ms());
-    let mut phone = clocked_roster_device(b"alice", &clock);
-    let mut laptop = roster_device(b"alice");
-    let gid = found_device_group(
-        &mut phone,
-        &roster(&[(1, "Phone"), (2, "Laptop")]),
-        &mut [&mut laptop],
-    );
+    let (mut phone, mut laptop, gid) = with_laptop(clocked_roster_device(b"alice", &clock));
     let by_laptop = set_account(&laptop, &gid, 2, 7);
     let laptop_commit = send_commit(&mut laptop, by_laptop, &gid);
     buffer_unsettled(&mut phone, &laptop_commit);
@@ -1798,14 +1616,7 @@ fn a_superseded_account_entry_replacement_is_reissued_when_the_winner_left_it_al
     assert_eq!(report.kind, SupersededIntentKind::AppComponents);
     assert_eq!(report.outcome, SupersededIntentOutcome::Reissued);
 
-    let drained = loser
-        .engine
-        .converge_and_drain_queued_outbound_intents(&gid, 2_000_000)
-        .unwrap();
-    let [SendResult::GroupEvolution { pending, .. }] = drained.as_slice() else {
-        panic!("the re-issued change is prepared: {drained:?}")
-    };
-    loser.engine.confirm_published(*pending).unwrap();
+    publish_reissued(&mut loser, &gid, "the re-issued change is prepared");
     let roster = roster_of(&loser, &gid);
     assert_eq!(roster.account, account(1, 7));
     assert_eq!(roster.devices[&slot(2)].label, "By laptop");

@@ -46,8 +46,8 @@ use cgka_traits::app_components::{
 use cgka_traits::engine::{
     GroupEvent, GroupStateChange, OutboundWelcome, SendResult, WelcomeMetadata,
 };
-use cgka_traits::engine_state::{EpochState, InvalidTransition, StagedCommitHandle};
-use cgka_traits::error::EngineError;
+use cgka_traits::engine_state::InvalidTransition;
+use cgka_traits::error::EngineError::{self, ReInitAuthorizationFailed};
 use cgka_traits::group::{
     AcceptedReInitWelcome, Group, GroupReInitLineage, GroupReInitLineageEdge, ProtocolProfile,
     ReInitOldLeafKey, ReInitTombstone, ReceivedReInitOffer, RedactedSecretBlob,
@@ -670,6 +670,34 @@ pub(crate) fn delete_local_reinit_offers_for_group<S: StorageProvider>(
     Ok(())
 }
 
+fn reject_reinit_device_group(group: &MlsGroup) -> Result<(), EngineError> {
+    if group_requires_device_roster(group)? {
+        return Err(ReInitAuthorizationFailed(
+            "reinit_disallowed_on_device_group",
+        ));
+    }
+    Ok(())
+}
+
+fn require_reinit_upgrade(group: &MlsGroup, target: Ciphersuite) -> Result<(), EngineError> {
+    if !is_allowed_reinit_upgrade(group.ciphersuite(), target) {
+        return Err(ReInitAuthorizationFailed(
+            "reinit_ciphersuite_not_allowed_upgrade",
+        ));
+    }
+    Ok(())
+}
+
+fn reinit_origin(reinit: &ReInitProposal) -> Result<GroupReInitOriginV1, EngineError> {
+    let origin_bytes = reinit
+        .extensions()
+        .app_data_dictionary()
+        .and_then(|d| d.dictionary().get(&GROUP_REINIT_COMPONENT_ID))
+        .ok_or_else(|| EngineError::Serialize("ReInit extensions missing 0x8010 origin".into()))?;
+    decode_group_reinit_origin_v1(origin_bytes)
+        .map_err(|e| EngineError::Serialize(format!("invalid ReInit 0x8010 origin: {e}")))
+}
+
 /// Required extensions & proposals carried from `G_old` plus `0x0006` & `0x0008`.
 fn expected_required_capabilities_sets(
     old_group: &MlsGroup,
@@ -746,11 +774,7 @@ pub(crate) fn validate_reinit_proposal_against_parent(
     parent: &MlsGroup,
     reinit: &ReInitProposal,
 ) -> Result<GroupReInitOriginV1, EngineError> {
-    if group_requires_device_roster(parent)? {
-        return Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_disallowed_on_device_group",
-        ));
-    }
+    reject_reinit_device_group(parent)?;
     let new_gid_bytes = reinit.group_id().as_slice();
     if new_gid_bytes.is_empty() || new_gid_bytes.len() > 255 {
         return Err(EngineError::Serialize(
@@ -758,7 +782,7 @@ pub(crate) fn validate_reinit_proposal_against_parent(
         ));
     }
     if reinit.group_id() == parent.group_id() {
-        return Err(EngineError::ReInitAuthorizationFailed(
+        return Err(ReInitAuthorizationFailed(
             "reinit_new_group_id_not_distinct",
         ));
     }
@@ -766,15 +790,11 @@ pub(crate) fn validate_reinit_proposal_against_parent(
         < protocol_version_u16(parent.public_group().group_context().protocol_version())
         || reinit.version() != ProtocolVersion::Mls10
     {
-        return Err(EngineError::ReInitAuthorizationFailed(
+        return Err(ReInitAuthorizationFailed(
             "reinit_version_downgrade_or_unsupported",
         ));
     }
-    if !is_allowed_reinit_upgrade(parent.ciphersuite(), reinit.ciphersuite()) {
-        return Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_ciphersuite_not_allowed_upgrade",
-        ));
-    }
+    require_reinit_upgrade(parent, reinit.ciphersuite())?;
 
     let new_exts = reinit.extensions();
     let (parent_profile, old_proofs) =
@@ -787,12 +807,12 @@ pub(crate) fn validate_reinit_proposal_against_parent(
     let (new_profile, new_proofs) =
         crate::account_identity_proof::required_account_proofs_of_group_extensions(new_exts)?;
     if parent_profile == ProtocolProfile::Current && old_proofs.v3 && !new_proofs.v3 {
-        return Err(EngineError::ReInitAuthorizationFailed(
+        return Err(ReInitAuthorizationFailed(
             "reinit_cannot_drop_account_identity_proof_v3",
         ));
     }
     if new_profile != parent_profile {
-        return Err(EngineError::ReInitAuthorizationFailed(
+        return Err(ReInitAuthorizationFailed(
             "reinit_cannot_change_protocol_profile",
         ));
     }
@@ -803,12 +823,10 @@ pub(crate) fn validate_reinit_proposal_against_parent(
     )?;
     let old_required = required_app_components_of_group(parent)?;
     if new_required.contains(DEVICE_ROSTER_COMPONENT_ID) {
-        return Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_cannot_add_device_roster",
-        ));
+        return Err(ReInitAuthorizationFailed("reinit_cannot_add_device_roster"));
     }
     if !new_required.contains(GROUP_REINIT_COMPONENT_ID) {
-        return Err(EngineError::ReInitAuthorizationFailed(
+        return Err(ReInitAuthorizationFailed(
             "reinit_extensions_must_require_0x8010",
         ));
     }
@@ -820,7 +838,7 @@ pub(crate) fn validate_reinit_proposal_against_parent(
             {
                 continue;
             }
-            return Err(EngineError::ReInitAuthorizationFailed(
+            return Err(ReInitAuthorizationFailed(
                 "reinit_drops_carried_required_component",
             ));
         }
@@ -837,20 +855,15 @@ pub(crate) fn validate_reinit_proposal_against_parent(
         })?
         .dictionary();
     if new_dict.contains(&DEVICE_ROSTER_COMPONENT_ID) {
-        return Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_cannot_add_device_roster",
-        ));
+        return Err(ReInitAuthorizationFailed("reinit_cannot_add_device_roster"));
     }
 
-    let mut all_component_ids = BTreeSet::new();
-    if let Some(old_dict) = old_dict {
-        for entry in old_dict.entries() {
-            all_component_ids.insert(entry.id());
-        }
-    }
-    for entry in new_dict.entries() {
-        all_component_ids.insert(entry.id());
-    }
+    let all_component_ids: BTreeSet<_> = old_dict
+        .into_iter()
+        .flat_map(|d| d.entries())
+        .chain(new_dict.entries())
+        .map(|entry| entry.id())
+        .collect();
     for id in all_component_ids {
         match id {
             APP_COMPONENTS_COMPONENT_ID | GROUP_REINIT_COMPONENT_ID => {}
@@ -858,7 +871,7 @@ pub(crate) fn validate_reinit_proposal_against_parent(
                 let old_bytes = old_dict.and_then(|d| d.get(&id));
                 let new_bytes = new_dict.get(&id);
                 if old_bytes.is_some() != new_bytes.is_some() {
-                    return Err(EngineError::ReInitAuthorizationFailed(
+                    return Err(ReInitAuthorizationFailed(
                         "reinit_routing_component_presence_mismatch",
                     ));
                 }
@@ -868,7 +881,7 @@ pub(crate) fn validate_reinit_proposal_against_parent(
                     let new_routing = decode_nostr_routing_v1(new_b)
                         .map_err(|e| EngineError::Serialize(format!("new 0x8004 invalid: {e}")))?;
                     if new_routing.nostr_group_id == old_routing.nostr_group_id {
-                        return Err(EngineError::ReInitAuthorizationFailed(
+                        return Err(ReInitAuthorizationFailed(
                             "reinit_must_rotate_nostr_group_id",
                         ));
                     }
@@ -884,7 +897,7 @@ pub(crate) fn validate_reinit_proposal_against_parent(
                 if old_bytes != new_bytes
                     || new_required.contains(other) != old_required.contains(other)
                 {
-                    return Err(EngineError::ReInitAuthorizationFailed(
+                    return Err(ReInitAuthorizationFailed(
                         "reinit_must_preserve_carried_components",
                     ));
                 }
@@ -898,25 +911,21 @@ pub(crate) fn validate_reinit_proposal_against_parent(
                 && *id == ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
             && !old_required.contains(*id)
         {
-            return Err(EngineError::ReInitAuthorizationFailed(
+            return Err(ReInitAuthorizationFailed(
                 "reinit_cannot_require_new_unrelated_components",
             ));
         }
     }
 
-    let origin_bytes = new_dict
-        .get(&GROUP_REINIT_COMPONENT_ID)
-        .ok_or_else(|| EngineError::Serialize("ReInit extensions missing 0x8010 origin".into()))?;
-    let origin = decode_group_reinit_origin_v1(origin_bytes)
-        .map_err(|e| EngineError::Serialize(format!("invalid ReInit 0x8010 origin: {e}")))?;
+    let origin = reinit_origin(reinit)?;
     if origin.old_group_id != parent.group_id().as_slice() {
-        return Err(EngineError::ReInitAuthorizationFailed(
+        return Err(ReInitAuthorizationFailed(
             "reinit_origin_old_group_id_mismatch",
         ));
     }
     let expected_old_epoch = parent.epoch().as_u64().saturating_add(1);
     if origin.old_group_epoch != expected_old_epoch {
-        return Err(EngineError::ReInitAuthorizationFailed(
+        return Err(ReInitAuthorizationFailed(
             "reinit_origin_old_group_epoch_mismatch",
         ));
     }
@@ -939,7 +948,7 @@ pub(crate) fn validate_reinit_proposal_against_parent(
             .iter()
             .all(|prop| reinit_req_caps.proposal_types().contains(prop))
     {
-        return Err(EngineError::ReInitAuthorizationFailed(
+        return Err(ReInitAuthorizationFailed(
             "reinit_extensions_drop_required_capabilities",
         ));
     }
@@ -952,20 +961,16 @@ pub(crate) fn validate_reinit_proposal_against_parent(
             .credential_types()
             .iter()
             .all(|cred| caps.credentials().contains(cred))
+            || !leaf_meets_reinit_capabilities(
+                leaf,
+                reinit.version(),
+                reinit.ciphersuite(),
+                &req_extensions,
+                &req_proposals,
+                &new_required.ids,
+            )?
         {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_leaf_missing_required_capabilities",
-            ));
-        }
-        if !leaf_meets_reinit_capabilities(
-            leaf,
-            reinit.version(),
-            reinit.ciphersuite(),
-            &req_extensions,
-            &req_proposals,
-            &new_required.ids,
-        )? {
-            return Err(EngineError::ReInitAuthorizationFailed(
+            return Err(ReInitAuthorizationFailed(
                 "reinit_leaf_missing_required_capabilities",
             ));
         }
@@ -980,7 +985,7 @@ pub(crate) fn validate_reinit_proposal_against_parent(
             )
             .is_err()
         {
-            return Err(EngineError::ReInitAuthorizationFailed(
+            return Err(ReInitAuthorizationFailed(
                 "reinit_leaf_missing_required_account_proof",
             ));
         }
@@ -1088,13 +1093,7 @@ pub(crate) fn build_reinit_candidate_from_staged(
     actor: MemberId,
     old_creator_leaf_index: u32,
 ) -> Result<ReInitCandidate, EngineError> {
-    let origin_bytes = reinit
-        .extensions()
-        .app_data_dictionary()
-        .and_then(|d| d.dictionary().get(&GROUP_REINIT_COMPONENT_ID))
-        .ok_or_else(|| EngineError::Serialize("ReInit extensions missing 0x8010 origin".into()))?;
-    let origin = decode_group_reinit_origin_v1(origin_bytes)
-        .map_err(|e| EngineError::Serialize(format!("invalid ReInit 0x8010 origin: {e}")))?;
+    let origin = reinit_origin(reinit)?;
 
     let proposal_tls = reinit
         .tls_serialize_detached()
@@ -1202,40 +1201,31 @@ fn validate_reinit_offer_key_package(
         target_required_components,
     } = ctx;
     let old_group_id = GroupId::new(mls_group.group_id().as_slice().to_vec());
-    if group_requires_device_roster(mls_group)? {
-        return Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_disallowed_on_device_group",
-        ));
-    }
-    let Some(target_suite) = Ciphersuite::try_from(offer.target_ciphersuite).ok() else {
-        return Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_offer_unknown_ciphersuite",
-        ));
-    };
+    reject_reinit_device_group(mls_group)?;
+    let target_suite = Ciphersuite::try_from(offer.target_ciphersuite)
+        .map_err(|_| ReInitAuthorizationFailed("reinit_offer_unknown_ciphersuite"))?;
     if !is_allowed_reinit_upgrade(mls_group.ciphersuite(), target_suite) {
-        return Err(EngineError::ReInitAuthorizationFailed(
+        return Err(ReInitAuthorizationFailed(
             "reinit_offer_ciphersuite_not_allowed_upgrade",
         ));
     }
     if offer.sender_leaf_index != sender_leaf_index {
-        return Err(EngineError::ReInitAuthorizationFailed(
+        return Err(ReInitAuthorizationFailed(
             "reinit_offer_sender_leaf_index_mismatch",
         ));
     }
     let incarnation_start = leaf_incarnation_start(group_record, sender_leaf_index);
     if offer.sending_epoch < incarnation_start || offer.sending_epoch > mls_group.epoch().as_u64() {
-        return Err(EngineError::ReInitAuthorizationFailed(
+        return Err(ReInitAuthorizationFailed(
             "reinit_offer_outside_leaf_incarnation",
         ));
     }
     let Some(current_old_leaf) = mls_group.member_at(LeafNodeIndex::new(sender_leaf_index)) else {
-        return Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_offer_sender_leaf_blank",
-        ));
+        return Err(ReInitAuthorizationFailed("reinit_offer_sender_leaf_blank"));
     };
     let current_old_member = crate::identity::validated_member_id(&current_old_leaf.credential)?;
     if &current_old_member != sender_id {
-        return Err(EngineError::ReInitAuthorizationFailed(
+        return Err(ReInitAuthorizationFailed(
             "reinit_offer_sender_identity_mismatch",
         ));
     }
@@ -1248,12 +1238,12 @@ fn validate_reinit_offer_key_package(
     )?;
 
     if parsed_kp.ciphersuite() != target_suite {
-        return Err(EngineError::ReInitAuthorizationFailed(
+        return Err(ReInitAuthorizationFailed(
             "reinit_offer_ciphersuite_mismatch",
         ));
     }
     if parsed_kp.last_resort() {
-        return Err(EngineError::ReInitAuthorizationFailed(
+        return Err(ReInitAuthorizationFailed(
             "reinit_offer_cannot_be_last_resort",
         ));
     }
@@ -1287,7 +1277,7 @@ fn validate_reinit_offer_key_package(
     let leaf = parsed_kp.leaf_node();
     let kp_member_id = crate::identity::validated_member_id_of_leaf(leaf)?;
     if &kp_member_id != sender_id {
-        return Err(EngineError::ReInitAuthorizationFailed(
+        return Err(ReInitAuthorizationFailed(
             "reinit_offer_leaf_identity_mismatch",
         ));
     }
@@ -1318,7 +1308,7 @@ fn validate_reinit_offer_key_package(
         &req_proposals,
         &required_components,
     )? {
-        return Err(EngineError::ReInitAuthorizationFailed(
+        return Err(ReInitAuthorizationFailed(
             "reinit_offer_missing_required_capabilities",
         ));
     }
@@ -1456,9 +1446,7 @@ fn select_and_validate_reinit_offer<'a>(
 
     if !allow_account_proof_fallback {
         let Some(chosen) = candidates.pop() else {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_missing_valid_leaf_offer",
-            ));
+            return Err(ReInitAuthorizationFailed("reinit_missing_valid_leaf_offer"));
         };
         let parsed_kp = validate(chosen, target_required_components)?;
         return Ok((chosen, parsed_kp));
@@ -1475,9 +1463,7 @@ fn select_and_validate_reinit_offer<'a>(
                 let proof_only_mismatch = matches!(
                     err,
                     EngineError::InvalidAccountIdentityProof(_)
-                        | EngineError::ReInitAuthorizationFailed(
-                            "reinit_offer_missing_required_capabilities"
-                        )
+                        | ReInitAuthorizationFailed("reinit_offer_missing_required_capabilities")
                 ) && validate(chosen, None).is_ok();
                 if !proof_only_mismatch {
                     return Err(err);
@@ -1486,9 +1472,7 @@ fn select_and_validate_reinit_offer<'a>(
             }
         }
     }
-    Err(last_err.unwrap_or(EngineError::ReInitAuthorizationFailed(
-        "reinit_missing_valid_leaf_offer",
-    )))
+    Err(last_err.unwrap_or(ReInitAuthorizationFailed("reinit_missing_valid_leaf_offer")))
 }
 
 pub(crate) fn record_valid_reinit_offer_in_group(
@@ -1518,9 +1502,7 @@ pub(crate) fn record_valid_reinit_offer_in_group(
     let kp_ref = key_package_ref(&parsed_kp)?.as_slice().to_vec();
     let old_leaf = mls_group
         .member_at(LeafNodeIndex::new(sender_leaf_index))
-        .ok_or(EngineError::ReInitAuthorizationFailed(
-            "reinit_offer_sender_leaf_blank",
-        ))?;
+        .ok_or(ReInitAuthorizationFailed("reinit_offer_sender_leaf_blank"))?;
 
     let candidate = ReceivedReInitOffer {
         sender_leaf_index,
@@ -1560,36 +1542,25 @@ pub(crate) fn validate_inbound_reinit_request_event(
     sender_id: &MemberId,
     event: &MarmotAppEvent,
 ) -> Result<ReInitKeyPackageRequestV1, EngineError> {
-    if group_requires_device_roster(mls_group)? {
-        return Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_disallowed_on_device_group",
-        ));
-    }
+    reject_reinit_device_group(mls_group)?;
     let Some(sender_member) = mls_group.member_at(LeafNodeIndex::new(sender_leaf_index)) else {
-        return Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_request_sender_blank",
-        ));
+        return Err(ReInitAuthorizationFailed("reinit_request_sender_blank"));
     };
     let leaf_member_id = crate::identity::validated_member_id(&sender_member.credential)?;
     if &leaf_member_id != sender_id {
-        return Err(EngineError::ReInitAuthorizationFailed(
+        return Err(ReInitAuthorizationFailed(
             "reinit_request_sender_identity_mismatch",
         ));
     }
     let group_id = GroupId::new(mls_group.group_id().as_slice().to_vec());
     if crate::app_components::require_admin(mls_group, &group_id, sender_id).is_err() {
-        return Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_request_sender_not_admin",
-        ));
+        return Err(ReInitAuthorizationFailed("reinit_request_sender_not_admin"));
     }
     let req = ReInitKeyPackageRequestV1::decode(&event.content)?;
-    let Some(target_suite) = Ciphersuite::try_from(req.target_ciphersuite).ok() else {
-        return Err(EngineError::ReInitAuthorizationFailed(
-            "reinit_request_unknown_ciphersuite",
-        ));
-    };
+    let target_suite = Ciphersuite::try_from(req.target_ciphersuite)
+        .map_err(|_| ReInitAuthorizationFailed("reinit_request_unknown_ciphersuite"))?;
     if !is_allowed_reinit_upgrade(mls_group.ciphersuite(), target_suite) {
-        return Err(EngineError::ReInitAuthorizationFailed(
+        return Err(ReInitAuthorizationFailed(
             "reinit_request_ciphersuite_not_allowed_upgrade",
         ));
     }
@@ -1744,6 +1715,33 @@ pub(crate) fn verify_staged_reinit_welcome_tree<'a>(
 }
 
 impl<S: StorageProvider> Engine<S> {
+    fn reinit_source_group(&self, group_id: &GroupId) -> Result<Group, EngineError> {
+        self.ensure_group_live(group_id)?;
+        let group = self.live_group_record(group_id)?;
+        if group.reinitialized.is_some() {
+            return Err(EngineError::UnknownGroup(group_id.clone()));
+        }
+        Ok(group)
+    }
+
+    fn require_reinit_idle(&self, group_id: &GroupId, to: &'static str) -> Result<(), EngineError> {
+        if self.disbanding_in_progress(group_id)? {
+            return Err(EngineError::InvalidTransition(InvalidTransition {
+                from: "Disbanding",
+                to,
+                reason: "disband requested or awaiting convergence",
+            }));
+        }
+        if self.reinitializing_in_progress(group_id)? {
+            return Err(EngineError::InvalidTransition(InvalidTransition {
+                from: "Reinitializing",
+                to,
+                reason: "reinit already in progress",
+            }));
+        }
+        Ok(())
+    }
+
     pub(crate) fn reinit_request_pending(&self, group_id: &GroupId) -> Result<bool, EngineError> {
         let Some(maintenance) = self.storage.maintenance_storage() else {
             return Ok(false);
@@ -1830,22 +1828,10 @@ impl<S: StorageProvider> Engine<S> {
         group_id: &GroupId,
         target_ciphersuite: Ciphersuite,
     ) -> Result<ReInitReadiness, EngineError> {
-        self.ensure_group_live(group_id)?;
-        let group = self.live_group_record(group_id)?;
-        if group.reinitialized.is_some() {
-            return Err(EngineError::UnknownGroup(group_id.clone()));
-        }
+        let group = self.reinit_source_group(group_id)?;
         let mls_group = self.load_mls_group(group_id)?;
-        if group_requires_device_roster(&mls_group)? {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_disallowed_on_device_group",
-            ));
-        }
-        if !is_allowed_reinit_upgrade(mls_group.ciphersuite(), target_ciphersuite) {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_ciphersuite_not_allowed_upgrade",
-            ));
-        }
+        reject_reinit_device_group(&mls_group)?;
+        require_reinit_upgrade(&mls_group, target_ciphersuite)?;
         let own_leaf_index = mls_group.own_leaf_index().u32();
         let (req_extensions, req_proposals) = expected_required_capabilities_sets(&mls_group);
         let mut required_components = required_app_components_of_group(&mls_group)?.ids;
@@ -1914,52 +1900,17 @@ impl<S: StorageProvider> Engine<S> {
         request_id: Option<String>,
     ) -> Result<SendResult, EngineError> {
         let group_id = group_id.clone();
-        self.ensure_group_live(&group_id)?;
-        let group = self.live_group_record(&group_id)?;
-        if group.reinitialized.is_some() {
-            return Err(EngineError::UnknownGroup(group_id));
-        }
-        if self.disbanding_in_progress(&group_id)? {
-            return Err(EngineError::InvalidTransition(InvalidTransition {
-                from: "Disbanding",
-                to: "ReInitRequest",
-                reason: "disband requested or awaiting convergence",
-            }));
-        }
-        if self.reinitializing_in_progress(&group_id)? {
-            return Err(EngineError::InvalidTransition(InvalidTransition {
-                from: "Reinitializing",
-                to: "ReInitRequest",
-                reason: "reinit already in progress",
-            }));
-        }
-        if let Some(state) = self.epoch_manager.state(&group_id)
-            && !matches!(state, EpochState::Stable { .. })
-        {
-            return Err(EngineError::InvalidTransition(InvalidTransition {
-                from: state.name(),
-                to: "ReInitRequest",
-                reason: "reinit request requires Stable",
-            }));
-        }
+        self.reinit_source_group(&group_id)?;
+        self.require_reinit_idle(&group_id, "ReInitRequest")?;
+        self.require_stable_epoch(&group_id, "ReInitRequest", "reinit request requires Stable")?;
         let mls_group = self.load_mls_group(&group_id)?;
-        if group_requires_device_roster(&mls_group)? {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_disallowed_on_device_group",
-            ));
-        }
+        reject_reinit_device_group(&mls_group)?;
         if crate::app_components::require_admin(&mls_group, &group_id, self.identity.self_id())
             .is_err()
         {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_request_sender_not_admin",
-            ));
+            return Err(ReInitAuthorizationFailed("reinit_request_sender_not_admin"));
         }
-        if !is_allowed_reinit_upgrade(mls_group.ciphersuite(), target_ciphersuite) {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_ciphersuite_not_allowed_upgrade",
-            ));
-        }
+        require_reinit_upgrade(&mls_group, target_ciphersuite)?;
         self.ensure_ciphersuite_supported(target_ciphersuite)?;
 
         let request_id = match request_id {
@@ -1983,7 +1934,7 @@ impl<S: StorageProvider> Engine<S> {
         let payload = event
             .encode()
             .map_err(|e| EngineError::Serialize(format!("encode kind 462 event: {e}")))?;
-        self.send_validated_internal_app_message(group_id, payload)
+        self.do_send_app_message(group_id, payload, None, None)
     }
 
     /// Process a received valid `kind 462` request inside `G_old` and prepare (without sending)
@@ -2012,17 +1963,12 @@ impl<S: StorageProvider> Engine<S> {
         event: &MarmotAppEvent,
         mark_answered_immediately: bool,
     ) -> Result<Option<(ReInitOfferPlan, IssuedPrivateKeyPackage)>, EngineError> {
-        self.ensure_group_live(group_id)?;
-        let group = self.live_group_record(group_id)?;
-        if group.reinitialized.is_some() {
-            return Err(EngineError::UnknownGroup(group_id.clone()));
-        }
+        self.reinit_source_group(group_id)?;
         let mls_group = self.load_mls_group(group_id)?;
         let req =
             validate_inbound_reinit_request_event(&mls_group, sender_leaf_index, sender_id, event)?;
-        let target_suite = Ciphersuite::try_from(req.target_ciphersuite).map_err(|_| {
-            EngineError::ReInitAuthorizationFailed("reinit_request_unknown_ciphersuite")
-        })?;
+        let target_suite = Ciphersuite::try_from(req.target_ciphersuite)
+            .map_err(|_| ReInitAuthorizationFailed("reinit_request_unknown_ciphersuite"))?;
         if !self.is_ciphersuite_supported(target_suite) {
             return Ok(None);
         }
@@ -2205,9 +2151,7 @@ impl<S: StorageProvider> Engine<S> {
         // Mint one fresh single-use non-last-resort C_new KeyPackage carrying LeafNode[0x8010].
         let old_signer_kp = self.signer_key_pair_for_ciphersuite(mls_group.ciphersuite())?;
         if old_signer_kp.public() != own_pk_old.as_slice() {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_own_leaf_key_mismatch",
-            ));
+            return Err(ReInitAuthorizationFailed("reinit_own_leaf_key_mismatch"));
         }
         let new_kp_signer = self.signer_key_pair_for_ciphersuite(target_suite)?;
         let proof_content = ReInitLeafProofContentV1 {
@@ -2338,17 +2282,9 @@ impl<S: StorageProvider> Engine<S> {
         answered_offer: Option<&IssuedPrivateKeyPackage>,
     ) -> Result<SendResult, EngineError> {
         let group_id = group_id.clone();
-        self.ensure_group_live(&group_id)?;
-        let group = self.live_group_record(&group_id)?;
-        if group.reinitialized.is_some() {
-            return Err(EngineError::UnknownGroup(group_id));
-        }
+        let group = self.reinit_source_group(&group_id)?;
         let mls_group = self.load_mls_group(&group_id)?;
-        if group_requires_device_roster(&mls_group)? {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_disallowed_on_device_group",
-            ));
-        }
+        reject_reinit_device_group(&mls_group)?;
         // Validate offer syntax + self binding before encrypting.
         let offer = ReInitKeyPackageOfferV1::decode_base64(&offer_content_base64)?;
         let now_secs = self.wall_clock.now().0;
@@ -2388,20 +2324,8 @@ impl<S: StorageProvider> Engine<S> {
         sender_id: &MemberId,
         event: &MarmotAppEvent,
     ) -> Result<Option<SendResult>, EngineError> {
-        self.ensure_group_live(group_id)?;
-        let group = self.live_group_record(group_id)?;
-        if group.reinitialized.is_some() {
-            return Err(EngineError::UnknownGroup(group_id.clone()));
-        }
-        if let Some(state) = self.epoch_manager.state(group_id)
-            && !matches!(state, EpochState::Stable { .. })
-        {
-            return Err(EngineError::InvalidTransition(InvalidTransition {
-                from: state.name(),
-                to: "send",
-                reason: "send requires Stable",
-            }));
-        }
+        self.reinit_source_group(group_id)?;
+        self.require_stable_epoch(group_id, "send", "send requires Stable")?;
         let mls_group = self.load_mls_group(group_id)?;
         if crate::maintenance::replay_rotation_required(
             self.storage.as_ref(),
@@ -2433,11 +2357,7 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     fn ensure_reinit_stageable(&self, group_id: &GroupId) -> Result<Group, EngineError> {
-        self.ensure_group_live(group_id)?;
-        let group = self.live_group_record(group_id)?;
-        if group.reinitialized.is_some() {
-            return Err(EngineError::UnknownGroup(group_id.clone()));
-        }
+        let group = self.reinit_source_group(group_id)?;
         if group.removed {
             return Err(EngineError::InvalidTransition(InvalidTransition {
                 from: "Removed",
@@ -2445,29 +2365,8 @@ impl<S: StorageProvider> Engine<S> {
                 reason: "local group copy is marked removed (self-evicted)",
             }));
         }
-        if self.disbanding_in_progress(group_id)? {
-            return Err(EngineError::InvalidTransition(InvalidTransition {
-                from: "Disbanding",
-                to: "ReInit",
-                reason: "disband requested or awaiting convergence",
-            }));
-        }
-        if self.reinitializing_in_progress(group_id)? {
-            return Err(EngineError::InvalidTransition(InvalidTransition {
-                from: "Reinitializing",
-                to: "ReInit",
-                reason: "reinit already in progress",
-            }));
-        }
-        if let Some(state) = self.epoch_manager.state(group_id)
-            && !matches!(state, EpochState::Stable { .. })
-        {
-            return Err(EngineError::InvalidTransition(InvalidTransition {
-                from: state.name(),
-                to: "ReInit",
-                reason: "reinit commit requires Stable",
-            }));
-        }
+        self.require_reinit_idle(group_id, "ReInit")?;
+        self.require_stable_epoch(group_id, "ReInit", "reinit commit requires Stable")?;
         Ok(group)
     }
 
@@ -2504,7 +2403,7 @@ impl<S: StorageProvider> Engine<S> {
             // This device, or a leaf's every offer, lacks a valid `0x8011`.
             Err(
                 EngineError::InvalidAccountIdentityProof(_)
-                | EngineError::ReInitAuthorizationFailed(
+                | ReInitAuthorizationFailed(
                     "reinit_creator_missing_required_account_proof"
                     | "reinit_offer_missing_required_capabilities",
                 ),
@@ -2568,7 +2467,6 @@ impl<S: StorageProvider> Engine<S> {
         let target_u16 = u16::from(target_ciphersuite);
         let own_leaf_index = mls_group.own_leaf_index().u32();
         let source_epoch = EpochId(mls_group.epoch().as_u64());
-        let new_epoch = EpochId(source_epoch.0.saturating_add(1));
 
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, self.storage.mls_storage());
         self.epoch_manager.ensure_pending_space()?;
@@ -2593,25 +2491,14 @@ impl<S: StorageProvider> Engine<S> {
             mls_group.own_leaf_index(),
         )?;
         if staged.update_path_leaf_node().is_some() {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_commit_must_have_no_path",
-            ));
+            return Err(ReInitAuthorizationFailed("reinit_commit_must_have_no_path"));
         }
 
         let commit_bytes = commit_out
             .tls_serialize_detached()
             .map_err(|e| EngineError::Serialize(format!("reinit commit serialize: {e:?}")))?;
         let commit_digest = Sha256::digest(&commit_bytes).into();
-        let wrapped = self
-            .peeler
-            .wrap_group_message(
-                &EncryptedPayload {
-                    ciphertext: commit_bytes.clone(),
-                    aad: vec![],
-                },
-                &pre_commit_ctx,
-            )
-            .map_err(EngineError::Peeler)?;
+        let (wrapped, commit_bytes) = self.wrap_commit_bytes(commit_bytes, &pre_commit_ctx)?;
         let commit_msg =
             crate::message_processor::route_wrapped_group_message(wrapped, &pre_commit_ctx);
         let content_commit_id = crate::message_processor::content_dedup_id(&commit_bytes);
@@ -2625,15 +2512,8 @@ impl<S: StorageProvider> Engine<S> {
             own_leaf_index,
         )?;
 
-        let staged_handle = StagedCommitHandle::from_bytes(group_id.as_slice().to_vec());
-        let prepared_pending = self.epoch_manager.prepare_pending(
-            group_id.clone(),
-            source_epoch,
-            new_epoch,
-            staged_handle,
-            PendingKind::ReInit,
-            self.current_audit_context.clone(),
-        )?;
+        let prepared_pending =
+            self.prepare_commit_publication(&group_id, source_epoch, PendingKind::ReInit)?;
         let pending_ref = prepared_pending.pending_ref();
         let requested_at_ms = self.wall_clock.now_ms();
         let request = ReInitRequest {
@@ -2658,13 +2538,13 @@ impl<S: StorageProvider> Engine<S> {
                     EngineError::Backend("maintenance storage unavailable".into())
                 })?;
                 let mut state = load_or_default_maintenance(maintenance, &group_id)?;
-                state.reinit_request = Some(request.clone());
+                state.reinit_request = Some(request);
                 if !state
                     .reinit_candidates
                     .iter()
                     .any(|existing| existing.commit_id == candidate.commit_id)
                 {
-                    state.reinit_candidates.push(candidate.clone());
+                    state.reinit_candidates.push(candidate);
                 }
                 maintenance.put_group_maintenance(&state)?;
                 Ok(())
@@ -2715,23 +2595,13 @@ impl<S: StorageProvider> Engine<S> {
                 reason: "group is not active",
             }));
         }
-        if group_requires_device_roster(&mls_group)? {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_disallowed_on_device_group",
-            ));
-        }
+        reject_reinit_device_group(&mls_group)?;
         if crate::app_components::require_admin(&mls_group, &group_id, self.identity.self_id())
             .is_err()
         {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_sender_not_admin",
-            ));
+            return Err(ReInitAuthorizationFailed("reinit_sender_not_admin"));
         }
-        if !is_allowed_reinit_upgrade(mls_group.ciphersuite(), target_ciphersuite) {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_ciphersuite_not_allowed_upgrade",
-            ));
-        }
+        require_reinit_upgrade(&mls_group, target_ciphersuite)?;
         self.ensure_ciphersuite_supported(target_ciphersuite)?;
 
         let mut new_required = required_app_components_of_group(&mls_group)?;
@@ -2740,7 +2610,7 @@ impl<S: StorageProvider> Engine<S> {
             ReInitAccountProofTransition::Preserve => {}
             ReInitAccountProofTransition::RequireV3AndKeepV2 => {
                 if !new_required.contains(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID) {
-                    return Err(EngineError::ReInitAuthorizationFailed(
+                    return Err(ReInitAuthorizationFailed(
                         "reinit_cannot_readd_account_identity_proof_v2",
                     ));
                 }
@@ -2761,7 +2631,7 @@ impl<S: StorageProvider> Engine<S> {
             v3: new_required.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
         };
         if !creator_proofs.satisfies(target_proofs) {
-            return Err(EngineError::ReInitAuthorizationFailed(
+            return Err(ReInitAuthorizationFailed(
                 "reinit_creator_missing_required_account_proof",
             ));
         }
@@ -2806,7 +2676,7 @@ impl<S: StorageProvider> Engine<S> {
         let chosen_new_group_id = match new_group_id {
             Some(gid) => {
                 if gid == group_id {
-                    return Err(EngineError::ReInitAuthorizationFailed(
+                    return Err(ReInitAuthorizationFailed(
                         "reinit_new_group_id_not_distinct",
                     ));
                 }
@@ -2847,11 +2717,8 @@ impl<S: StorageProvider> Engine<S> {
             APP_COMPONENTS_COMPONENT_ID,
             encode_components_list(&new_required.ids),
         );
-        if let Some(old_routing_bytes) = new_dict
-            .get(&NOSTR_ROUTING_COMPONENT_ID)
-            .map(|b| b.to_vec())
-        {
-            let old_routing = decode_nostr_routing_v1(&old_routing_bytes)
+        if let Some(old_routing_bytes) = new_dict.get(&NOSTR_ROUTING_COMPONENT_ID) {
+            let old_routing = decode_nostr_routing_v1(old_routing_bytes)
                 .map_err(|e| EngineError::Serialize(format!("decode 0x8004: {e}")))?;
             let mut new_route = [0u8; 32];
             fill_random(&mut new_route);
@@ -2929,6 +2796,20 @@ impl<S: StorageProvider> Engine<S> {
             .map_err(|e| EngineError::Backend(format!("reinit commit stage: {e:?}")))
     }
 
+    fn clear_stale_reinit(
+        &mut self,
+        group_id: &GroupId,
+        tombstone: Option<&ReInitTombstone>,
+    ) -> Result<(), EngineError> {
+        clear_reinit_staging_in_storage(self.storage.as_ref(), group_id, true, true)?;
+        if let Some(guards) = self.reinit_guard_groups.as_mut()
+            && tombstone.is_none_or(|t| t.resumption_psk_erased)
+        {
+            guards.remove(group_id);
+        }
+        self.reevaluate_deferred_reinit_welcomes(group_id)
+    }
+
     /// Settle `G_old` into terminal `Reinitialized` once bounded convergence selects
     /// a validated `ReInit` Commit, or clear stale `ReInit` state if another branch won.
     pub(crate) fn settle_reinit_after_convergence(
@@ -2943,8 +2824,8 @@ impl<S: StorageProvider> Engine<S> {
         let Some(state) = maintenance.group_maintenance(group_id)? else {
             return Ok(false);
         };
-        let candidates = state.reinit_candidates.clone();
-        let active_request = state.reinit_request.clone();
+        let candidates = state.reinit_candidates;
+        let active_request = state.reinit_request;
         if candidates.is_empty() {
             if active_request.is_some()
                 && let Some(group) = self.stored_group_record(group_id).ok().flatten()
@@ -2955,16 +2836,7 @@ impl<S: StorageProvider> Engine<S> {
                         .and_then(|req| req.last_prepared_epoch)
                         .is_some_and(|ep| group.epoch > ep))
             {
-                clear_reinit_staging_in_storage(self.storage.as_ref(), group_id, true, true)?;
-                if let Some(guards) = self.reinit_guard_groups.as_mut()
-                    && group
-                        .reinitialized
-                        .as_ref()
-                        .is_none_or(|t| t.resumption_psk_erased)
-                {
-                    guards.remove(group_id);
-                }
-                self.reevaluate_deferred_reinit_welcomes(group_id)?;
+                self.clear_stale_reinit(group_id, group.reinitialized.as_ref())?;
             }
             return Ok(false);
         }
@@ -2972,16 +2844,7 @@ impl<S: StorageProvider> Engine<S> {
         if let Ok(group) = self.live_group_record(group_id)
             && (group.reinitialized.is_some() || group.disbanded.is_some())
         {
-            clear_reinit_staging_in_storage(self.storage.as_ref(), group_id, true, true)?;
-            if let Some(guards) = self.reinit_guard_groups.as_mut()
-                && group
-                    .reinitialized
-                    .as_ref()
-                    .is_none_or(|t| t.resumption_psk_erased)
-            {
-                guards.remove(group_id);
-            }
-            self.reevaluate_deferred_reinit_welcomes(group_id)?;
+            self.clear_stale_reinit(group_id, group.reinitialized.as_ref())?;
             return Ok(false);
         }
 
@@ -2990,7 +2853,7 @@ impl<S: StorageProvider> Engine<S> {
         let selected_epoch = mls_group.epoch().as_u64();
         let mls_inactive = !mls_group.is_active();
 
-        let winning = candidates.iter().find(|candidate| {
+        let winning = candidates.into_iter().find(|candidate| {
             let expected_epoch = candidate.source_epoch.0.saturating_add(1);
             if !mls_inactive || selected_epoch != expected_epoch {
                 return false;
@@ -3005,12 +2868,8 @@ impl<S: StorageProvider> Engine<S> {
             }
         });
 
-        let Some(winner) = winning.cloned() else {
-            clear_reinit_staging_in_storage(self.storage.as_ref(), group_id, true, true)?;
-            if let Some(guards) = self.reinit_guard_groups.as_mut() {
-                guards.remove(group_id);
-            }
-            self.reevaluate_deferred_reinit_welcomes(group_id)?;
+        let Some(winner) = winning else {
+            self.clear_stale_reinit(group_id, None)?;
             return Ok(false);
         };
 
@@ -3068,12 +2927,12 @@ impl<S: StorageProvider> Engine<S> {
             new_group_id: winner.new_group_id.clone(),
             new_version: winner.new_version,
             new_ciphersuite: winner.new_ciphersuite,
-            new_extensions_tls: winner.new_extensions_tls.clone(),
+            new_extensions_tls: winner.new_extensions_tls,
             primary_creator: winner.actor.clone(),
             old_creator_leaf_index: winner.old_creator_leaf_index,
-            primary_creator_signature_key: winner.primary_creator_signature_key.clone(),
+            primary_creator_signature_key: winner.primary_creator_signature_key,
             local_was_committer_leaf: winner.local_was_committer_leaf,
-            old_leaf_keys: winner.old_leaf_keys.clone(),
+            old_leaf_keys: winner.old_leaf_keys,
             former_members: winner.former_members.clone(),
             origin_commit_id: final_origin_commit_id.clone(),
             commit_digest: winner.commit_digest,
@@ -3131,14 +2990,14 @@ impl<S: StorageProvider> Engine<S> {
 
                 let mut group = self.live_group_record_in(storage, group_id)?;
                 group.epoch = old_group_epoch;
-                group.members = winner.former_members.clone();
+                group.members = winner.former_members;
                 group.removed = false;
                 group.unrecoverable = false;
                 group.reinit_offers.clear();
-                group.reinitialized = Some(tombstone.clone());
+                group.reinitialized = Some(tombstone);
                 storage.put_group_with_roster(
                     &group,
-                    &cgka_traits::storage::CommittedMembers::of_members(&winner.former_members),
+                    &cgka_traits::storage::CommittedMembers::of_members(&group.members),
                 )?;
                 Ok(retired_deferred_rows)
             },
@@ -3432,9 +3291,7 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<PreparedReInitPhase2<S>, EngineError> {
         let plan = match self.plan_reinit_phase2(old_group_id)? {
             ReInitPhase2Start::Created(_) => {
-                return Err(EngineError::ReInitAuthorizationFailed(
-                    "reinit_phase2_already_created",
-                ));
+                return Err(ReInitAuthorizationFailed("reinit_phase2_already_created"));
             }
             ReInitPhase2Start::Plan(plan) => plan,
         };
@@ -3637,9 +3494,7 @@ impl<S: StorageProvider> Engine<S> {
             .get(old_group_id)
             .is_some_and(|in_flight| in_flight.strong_count() > 0)
         {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_phase2_in_flight",
-            ));
+            return Err(ReInitAuthorizationFailed("reinit_phase2_in_flight"));
         }
         let old_group = match self.live_group_record(old_group_id) {
             Ok(group) => group,
@@ -3648,17 +3503,14 @@ impl<S: StorageProvider> Engine<S> {
             }
             Err(err) => return Err(err),
         };
-        let tombstone =
-            old_group
-                .reinitialized
-                .clone()
-                .ok_or(EngineError::ReInitAuthorizationFailed(
-                    "old_group_not_reinitialized",
-                ))?;
+        let tombstone = old_group
+            .reinitialized
+            .as_ref()
+            .ok_or(ReInitAuthorizationFailed("old_group_not_reinitialized"))?;
         if !tombstone.local_was_committer_leaf
             || tombstone.primary_creator != *self.identity.self_id()
         {
-            return Err(EngineError::ReInitAuthorizationFailed(
+            return Err(ReInitAuthorizationFailed(
                 "reinit_phase2_only_primary_creator",
             ));
         }
@@ -3699,18 +3551,16 @@ impl<S: StorageProvider> Engine<S> {
                 }
                 return Ok(ReInitPhase2Start::Created(ReInitPhase2Output {
                     old_group_id: old_group_id.clone(),
-                    new_group_id: tombstone.new_group_id,
+                    new_group_id: tombstone.new_group_id.clone(),
                     new_ciphersuite,
                     welcomes,
                     external_ratchet_tree: lineage.epoch1_external_ratchet_tree,
                 }));
             }
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_resumption_psk_erased",
-            ));
+            return Err(ReInitAuthorizationFailed("reinit_resumption_psk_erased"));
         }
         let Some(staged_offers) = tombstone.staged_creator_offers.clone() else {
-            return Err(EngineError::ReInitAuthorizationFailed(
+            return Err(ReInitAuthorizationFailed(
                 "reinit_missing_staged_creator_offers",
             ));
         };
@@ -3719,7 +3569,7 @@ impl<S: StorageProvider> Engine<S> {
         self.ensure_ciphersuite_supported(new_ciphersuite)?;
         let new_signer_kp = self.signer_key_pair_for_ciphersuite(new_ciphersuite)?;
         if new_signer_kp.public() != tombstone.primary_creator_signature_key.as_slice() {
-            return Err(EngineError::ReInitAuthorizationFailed(
+            return Err(ReInitAuthorizationFailed(
                 "reinit_phase2_creator_key_mismatch",
             ));
         }
@@ -3730,7 +3580,7 @@ impl<S: StorageProvider> Engine<S> {
             .filter(|entry| entry.old_leaf_index != tombstone.old_creator_leaf_index)
             .count();
         if staged_offers.len() != expected_non_creator_count {
-            return Err(EngineError::ReInitAuthorizationFailed(
+            return Err(ReInitAuthorizationFailed(
                 "reinit_phase2_offer_count_mismatch",
             ));
         }
@@ -3747,7 +3597,7 @@ impl<S: StorageProvider> Engine<S> {
         let info_blob = tombstone
             .openmls_reinit_info
             .as_ref()
-            .ok_or(EngineError::ReInitAuthorizationFailed("reinit_psk_missing"))?;
+            .ok_or(ReInitAuthorizationFailed("reinit_psk_missing"))?;
         let reinit_info: ReInitInfo = serde_json::from_slice(info_blob.as_slice())
             .map_err(|e| EngineError::Serialize(format!("decode ReInitInfo: {e}")))?;
 
@@ -3960,9 +3810,7 @@ impl<S: StorageProvider> Engine<S> {
         let Some(tomb) = old_group.reinitialized.as_mut().filter(|tomb| {
             !tomb.resumption_psk_erased && !tomb.dismissed && tomb.openmls_reinit_info.is_some()
         }) else {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_resumption_psk_erased",
-            ));
+            return Err(ReInitAuthorizationFailed("reinit_resumption_psk_erased"));
         };
         // Erase `resumption_psk_secret`, creator staging secrets and unused
         // local `G_old` offers in the transaction that creates `G_new`.
@@ -4162,9 +4010,7 @@ impl<S: StorageProvider> Engine<S> {
             Err(err) => return Err(err),
         };
         let Some(tomb) = group.reinitialized.as_mut() else {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "old_group_not_reinitialized",
-            ));
+            return Err(ReInitAuthorizationFailed("old_group_not_reinitialized"));
         };
         tomb.dismissed = true;
         self.storage
@@ -4187,7 +4033,7 @@ impl<S: StorageProvider> Engine<S> {
         pending: cgka_traits::welcome::PendingWelcome,
         now_secs: u64,
     ) -> Result<bool, EngineError> {
-        let Some(deferred) = pending.reinit_deferred.clone() else {
+        let Some(deferred) = pending.reinit_deferred else {
             return Ok(false);
         };
         if now_secs > deferred.key_package_not_after || deferred.unsealed_welcome_bytes.is_empty() {
@@ -4202,15 +4048,15 @@ impl<S: StorageProvider> Engine<S> {
         };
         let peeled = cgka_traits::ingest::PeeledMessage {
             id: welcome_msg.id.clone(),
-            group_id: Some(pending.group_id.clone()),
-            sender: deferred.sender.clone(),
+            group_id: Some(pending.group_id),
+            sender: deferred.sender,
             content: cgka_traits::ingest::PeeledContent::Welcome {
                 created_at: deferred.created_at,
-                bytes: deferred.unsealed_welcome_bytes.clone(),
-                key_package_event_id: deferred.key_package_event_id.clone(),
-                key_package_ref: deferred.key_package_ref.clone(),
+                bytes: deferred.unsealed_welcome_bytes,
+                key_package_event_id: deferred.key_package_event_id,
+                key_package_ref: deferred.key_package_ref,
                 ratchet_tree_reference: None,
-                pq_welcome: deferred.pq_welcome.clone(),
+                pq_welcome: deferred.pq_welcome,
             },
             origin: welcome_msg.clone(),
         };
@@ -4283,9 +4129,6 @@ impl<S: StorageProvider> Engine<S> {
         let welcomes = self.storage.list_welcomes()?;
         let mut joined = 0usize;
         for pending in welcomes {
-            if pending.reinit_deferred.is_none() {
-                continue;
-            }
             if self.reevaluate_one_deferred_reinit_welcome(pending, now_secs)? {
                 joined = joined.saturating_add(1);
             }
@@ -4310,14 +4153,6 @@ impl<S: StorageProvider> Engine<S> {
             let _ = self.reevaluate_one_deferred_reinit_welcome(pending, now_secs)?;
         }
         Ok(())
-    }
-
-    fn send_validated_internal_app_message(
-        &mut self,
-        group_id: GroupId,
-        payload: Vec<u8>,
-    ) -> Result<SendResult, EngineError> {
-        self.do_send_app_message(group_id, payload, None, None)
     }
 
     pub(crate) fn record_reinit_accepted_welcome_in(
@@ -4381,11 +4216,7 @@ pub(crate) fn validate_outbound_reinit_app_event(
         .map(|_| ());
     }
     if app_event.kind == KIND_REINIT_KEY_PACKAGE_OFFER {
-        if group_requires_device_roster(mls_group)? {
-            return Err(EngineError::ReInitAuthorizationFailed(
-                "reinit_disallowed_on_device_group",
-            ));
-        }
+        reject_reinit_device_group(mls_group)?;
         ReInitKeyPackageOfferV1::decode_base64(&app_event.content)?;
     }
     Ok(())
