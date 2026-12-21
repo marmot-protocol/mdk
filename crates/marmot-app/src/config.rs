@@ -723,7 +723,22 @@ mod tests {
             MarmotDeployment::white_noise().open_ranking
         );
 
-        let disabled = default.clone().with_open_ranking_provider(None, Vec::new());
+        let custom = default.clone().with_open_ranking_provider(
+            Some(" https://rank.example/search ".into()),
+            vec![
+                " wss://one.example ".into(),
+                " ".into(),
+                "wss://two.example".into(),
+            ],
+        );
+        assert_eq!(
+            custom.deployment.open_ranking,
+            Some(OpenRankingProvider {
+                search_endpoint: "https://rank.example/search".into(),
+                profile_relays: vec!["wss://one.example".into(), "wss://two.example".into()],
+            })
+        );
+        let disabled = custom.with_open_ranking_provider(None, vec!["wss://one.example".into()]);
         assert_eq!(disabled.deployment.open_ranking, None);
         let no_relays =
             default.with_open_ranking_provider(Some("https://rank.example".to_owned()), Vec::new());

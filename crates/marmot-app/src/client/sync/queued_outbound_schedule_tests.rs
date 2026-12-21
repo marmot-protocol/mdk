@@ -312,12 +312,13 @@ async fn publication_barrier_rejects_unhydrated_inventory() {
             .unhydrated_group_ids()
             .contains(&group)
     );
+    let error = reopened
+        .runtime
+        .queued_outbound_intents_blocked_by_fanouts(&group)
+        .expect_err("hidden fanouts must not certify an unhydrated group safe");
     assert!(
-        reopened
-            .runtime
-            .queued_outbound_intents_blocked_by_fanouts(&group)
-            .is_err(),
-        "hidden fanouts must not certify an unhydrated group safe"
+        matches!(error.as_engine_error(), Some(cgka_traits::EngineError::GroupNotHydrated(id)) if id == &group),
+        "{error:?}"
     );
     reopened
         .runtime
