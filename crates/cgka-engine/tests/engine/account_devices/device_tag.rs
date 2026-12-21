@@ -556,7 +556,6 @@ fn a_founder_tags_its_founding_leaf_from_the_roster_it_founds() {
 
     // A founder whose key sits in another entry founds an untagged leaf.
     let mut tablet = roster_device(b"carol");
-    let mut watch = roster_device(b"carol");
     hold_slot(&tablet, slot(1));
     let mut misplaced = roster(&[(1, "Tablet"), (2, "Watch")]);
     misplaced
@@ -564,9 +563,21 @@ fn a_founder_tags_its_founding_leaf_from_the_roster_it_founds() {
         .get_mut(&slot(2))
         .unwrap()
         .tag_signature_key = Some(tablet.engine.own_signature_key());
-    let gid = found_device_group(&mut tablet, &misplaced, &mut [&mut watch]);
+    let (gid, _) = tablet
+        .engine
+        .create_group(super::device_roster::device_group_request(
+            &misplaced,
+            vec![],
+        ))
+        .unwrap();
+    let actual = roster_of(&tablet, &gid);
+    assert_eq!(actual, misplaced);
+    let group = load_group(&tablet, &gid);
+    let extensions = group.own_leaf_node().unwrap().extensions();
+    let dictionary = extensions.app_data_dictionary().unwrap().dictionary();
+    assert!(dictionary.get(&DEVICE_TAG_COMPONENT_ID).is_none());
     assert_eq!(
-        own_leaf_claim(&tablet, &gid, &misplaced),
+        own_leaf_claim(&tablet, &gid, &actual),
         DeviceTagClaim::Unclaimed
     );
 }

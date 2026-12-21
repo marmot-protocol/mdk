@@ -30,6 +30,7 @@ fn a_group_requires_account_devices_when_every_founder_advertises_it() {
     let carol_kp = carol.engine.fresh_key_package().unwrap();
     let (gid, welcomes) = create(&mut alice, vec![bob_kp.clone(), carol_kp], vec![]).unwrap();
     assert!(requires_account_devices(&alice.engine, &gid));
+    assert_eq!(welcomes.len(), 2);
     for (joiner, welcome) in [&mut bob, &mut carol].into_iter().zip(&welcomes) {
         assert_joins(joiner, welcome, &gid, &alice);
         assert!(requires_account_devices(&joiner.engine, &gid));

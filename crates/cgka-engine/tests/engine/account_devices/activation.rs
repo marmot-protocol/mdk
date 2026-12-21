@@ -232,7 +232,17 @@ fn a_pending_add_of_an_unsupported_device_stays_out_of_the_activation() {
         )
         .expect("raw OpenMLS builds the proposal");
     let proposal = group_transport(proposal, &gid, "standalone-add");
-    alice.engine.ingest(proposal).unwrap();
+    let id = proposal.id.clone();
+    assert_eq!(
+        alice.engine.ingest(proposal).unwrap(),
+        IngestOutcome::Processed
+    );
+    let retained = alice.storage.get_message(&id).unwrap();
+    assert_eq!(retained.group_id, gid);
+    assert_eq!(retained.epoch, alice.engine.epoch(&gid).unwrap());
+    assert_eq!(retained.state, cgka_traits::message::MessageState::Created);
+    let stored = StoredMessagePayload::decode(&retained.payload).unwrap();
+    assert_eq!(sha256_id(&stored.as_openmls_wire().unwrap().payload), id);
 
     assert_eq!(refusal(&alice, &gid), None);
     let members_before = alice.engine.group_record(&gid).unwrap().members.len();
