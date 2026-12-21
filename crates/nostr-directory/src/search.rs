@@ -1547,6 +1547,7 @@ pub fn sort_user_search_results(results: &mut [UserDirectorySearchResult]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::fixture::{CacheResources, Samples};
     use crate::ids::npub_for_account_id_lossy;
     use crate::{AccountRelayListStatus, MatchQuality, MatchedField};
 
@@ -1680,20 +1681,103 @@ mod tests {
         assert_eq!(followed.total_result_count, 1);
     }
 
+    impl DirectoryObserver for CacheResources {
+        type Observation = Samples;
+        fn begin(
+            &self,
+            family: ObservedFamily,
+            operation: &str,
+            unit: ObservedUnit,
+        ) -> Option<Samples> {
+            matches!(
+                (family, operation, unit),
+                (ObservedFamily::Directory, "profile", ObservedUnit::Attempt)
+            )
+            .then(|| self.samples.clone())
+        }
+    }
+
+    impl DirectoryObservation for Samples {
+        fn counts_only(self) -> Self {
+            self
+        }
+        fn count(&self, _: &str, _: ObservedUnit, _: u64) {}
+        fn directory_sample(&self, outcome: &str, source: &str, count: u64) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((outcome.into(), source.into(), count));
+        }
+        fn finish(self, _: &str) {}
+        fn discard(self) {}
+    }
+
     /// The tally exists to answer one question -- do the caches earn their
     /// keep -- so it has to attribute each resolution to the tier that actually
     /// produced it, and count the people no tier could resolve.
-    #[test]
-    fn the_tally_attributes_each_profile_to_the_tier_that_resolved_it() {
-        let mut tally = SearchTally::default();
+    #[tokio::test]
+    async fn the_tally_attributes_each_profile_to_the_tier_that_resolved_it() {
+        let directory = crate::cache::fixture::in_memory();
+        let cache = &directory.resources.cache;
+        let root = directory.resources.account.account_id_hex.clone();
+        let follow = "11".repeat(32);
+        let hit = "22".repeat(32);
+        let mut searcher = record_named(&root, "searcher");
+        searcher.follows = vec![follow.clone()];
+        searcher.follows_created_at = 100;
+        cache.put(&searcher).unwrap();
+        cache.put(&record_named(&follow, "friend")).unwrap();
+        cache.put(&record_named(&hit, "matching profile")).unwrap();
+        let mut search = directory
+            .search_users(UserSearchParams {
+                searcher_account_id_hex: root,
+                query: "matching profile".into(),
+                radius_start: 0,
+                radius_end: 1,
+                radius_one_seeds: vec![],
+            })
+            .await
+            .unwrap();
+        let mut found = Vec::new();
+        let mut completed = false;
+        while let Some(update) = search.next_update().await {
+            match update.trigger {
+                SearchUpdateTrigger::Error { message } => panic!("{message}"),
+                SearchUpdateTrigger::RadiusTimeout { radius } => panic!("timeout at {radius}"),
+                SearchUpdateTrigger::SearchCompleted => completed = true,
+                _ => (),
+            }
+            found.extend(
+                update
+                    .new_results
+                    .into_iter()
+                    .map(|record| record.account_id_hex),
+            );
+        }
+        assert!(completed);
+        assert_eq!(found, [hit]);
+        let mut samples = directory.resources.samples.0.lock().unwrap();
+        samples.sort_unstable();
+        assert_eq!(
+            *samples,
+            [
+                ("empty".into(), "network".into(), 0),
+                ("success".into(), "cache".into(), 3),
+                ("success".into(), "network".into(), 0),
+            ]
+        );
 
+        let mut tally = SearchTally::default();
         tally.resolved_from_cache(3);
-        tally.resolved_from_relays(2);
-        tally.resolved_from_write_relays(1);
-        tally.resolved_from_open_ranking(5);
-        tally.unresolved(4);
-        // A second layer accumulates rather than replacing.
-        tally.resolved_from_cache(1);
+        let mut graph = SearchTally::default();
+        graph.resolved_from_cache(1);
+        graph.resolved_from_relays(2);
+        graph.resolved_from_write_relays(1);
+        graph.unresolved(4);
+        let mut discovery = SearchTally::default();
+        discovery.resolved_from_open_ranking(5);
+        tally.add(&graph);
+        tally.add(&discovery);
 
         assert_eq!(tally.from_cache, 4);
         assert_eq!(tally.from_relays, 2);

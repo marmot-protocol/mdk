@@ -3483,16 +3483,7 @@ mod tests {
 
         // 2. Downgraded tag (0x8014 stripped from app_components tag) or malformed 0x8014
         //    newer candidate fails closed and NEVER falls back to the older non-0x8014 candidate.
-        let downgraded_tag_record = sign_kp(kp_pq.clone(), now - 10, true);
-        assert!(
-            select_key_packages_from_records(
-                &account,
-                &[old_record.clone(), downgraded_tag_record],
-                freshness,
-                None,
-            )
-            .is_err()
-        );
+        let downgraded_tag_record = sign_kp(kp_pq, now - 10, true);
 
         let mut app_components_with_0x8014: Vec<String> = key_package_metadata(&kp_legacy)
             .unwrap()
@@ -3532,15 +3523,21 @@ mod tests {
                 event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
             }
         };
-        assert!(
-            select_key_packages_from_records(
+        for invalid in [downgraded_tag_record, missing_ext_0x8014_record] {
+            match select_key_packages_from_records(
                 &account,
-                &[old_record, missing_ext_0x8014_record],
+                &[old_record.clone(), invalid],
                 freshness,
                 None,
-            )
-            .is_err()
-        );
+            ) {
+                Err(DirectoryError::InvalidKeyPackageEvent(reason)) => assert_eq!(
+                    reason,
+                    "app_components tag does not exactly match decoded KeyPackage metadata"
+                ),
+                Err(error) => panic!("unexpected rejection: {error}"),
+                Ok(_) => panic!("accepted a mismatched slot"),
+            }
+        }
         // Validly MLS-signed 0x8014 ML-KEM-768 modulus-violation anti-downgrade coverage
         // lives in `crates/marmot-app/src/tests/pq_welcome.rs`.
     }

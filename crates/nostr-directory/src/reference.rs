@@ -482,10 +482,19 @@ mod tests {
 
     #[test]
     fn identity_context_still_rejects_every_non_identity_family() {
-        assert_eq!(
-            decoded(NOTE_EVENT_HRP, ReferenceContext::Identity),
-            Err(ReferenceDecodeError::Malformed)
-        );
+        for raw in [NOTE_EVENT_HRP, NEVENT_EVENT_HRP, NADDR_EVENT_HRP] {
+            for reference in [raw.to_owned(), format!("nostr:{raw}")] {
+                assert!(matches!(
+                    decoded(&reference, ReferenceContext::Event),
+                    Ok(ReferenceTarget::Event(_) | ReferenceTarget::Coordinate(_))
+                ));
+                assert_eq!(
+                    decoded(&reference, ReferenceContext::Identity),
+                    Err(ReferenceDecodeError::Malformed),
+                    "{reference}"
+                );
+            }
+        }
         // Bare hex is an identity family: the same 32 bytes an event context
         // reads as an event id, the identity context reads as a public key.
         assert!(matches!(

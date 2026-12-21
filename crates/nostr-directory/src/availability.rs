@@ -1447,8 +1447,17 @@ mod tests {
 
     #[test]
     fn expired_fence_does_not_restore_stale_ready() {
+        let now = 1_100 + KEY_PACKAGE_FRESHNESS.as_secs();
         assert_eq!(
-            project_with_global_eviction(1_000, 1_000 + KEY_PACKAGE_FRESHNESS.as_secs()),
+            project_with_global_eviction(1_101, now),
+            FollowAvailabilityState::Ready
+        );
+        assert_eq!(
+            project_with_global_eviction(1_100, now),
+            FollowAvailabilityState::Unknown
+        );
+        assert_eq!(
+            project_with_global_eviction(1_000, now),
             FollowAvailabilityState::Unknown
         );
     }

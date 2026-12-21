@@ -281,12 +281,21 @@ mod tests {
 
     #[test]
     fn ranked_pubkeys_are_normalized_deduplicated_and_sorted() {
-        let first = "11".repeat(32);
-        let second = "22".repeat(32);
+        let first = "ab".repeat(32);
+        let second = "11".repeat(32);
+        let third = "22".repeat(32);
         let ranked = validate_ranked_pubkeys(vec![
             SearchResult {
                 pubkey: first.clone(),
                 rank: 0.25,
+            },
+            SearchResult {
+                pubkey: third.clone(),
+                rank: 0.5,
+            },
+            SearchResult {
+                pubkey: first.to_ascii_uppercase(),
+                rank: 0.75,
             },
             SearchResult {
                 pubkey: second.clone(),
@@ -294,7 +303,7 @@ mod tests {
             },
             SearchResult {
                 pubkey: first.clone(),
-                rank: 0.75,
+                rank: 0.125,
             },
         ])
         .unwrap();
@@ -308,6 +317,10 @@ mod tests {
                 },
                 RankedPubkey {
                     account_id_hex: second,
+                    rank: 0.5,
+                },
+                RankedPubkey {
+                    account_id_hex: third,
                     rank: 0.5,
                 },
             ]

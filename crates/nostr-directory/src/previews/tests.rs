@@ -109,37 +109,42 @@ fn references_parse_to_canonical_targets() {
 }
 
 #[test]
-fn authors_route_queries_but_never_change_identity() {
+fn author_hints_do_not_change_event_identity() {
     let keys = Keys::generate();
-    let claimed = Keys::generate().public_key();
+    let claimed = Keys::generate();
     let note = signed(&keys, 1, 10, "hi", Vec::new());
 
     // Bare IDs and `note1` carry no author.
     for raw in [note.id.to_hex(), note.id.to_bech32().unwrap()] {
+        let decoded = decode_reference(&raw, ReferenceContext::Event).unwrap();
+        assert!(decoded.relay_hints.is_empty());
+        assert_eq!(decoded.author_hint, None, "{raw}");
         let parsed = parse_reference(&raw).unwrap();
+        assert_eq!(parsed.routing_author(), None);
         assert!(parsed.relay_hints.is_empty());
-        assert_eq!(parsed.routing_author(), None, "{raw}");
+        assert_eq!(parsed.target, Target::EventId(note.id));
     }
-    // An `nevent` author is kept as a routing hint only: the target and cache
-    // key are the same as for the bare ID, whoever it names.
     let nevent = Nip19Event::new(note.id)
-        .author(claimed)
+        .author(claimed.public_key())
         .to_bech32()
         .unwrap();
+    let decoded = decode_reference(&nevent, ReferenceContext::Event).unwrap();
+    assert_eq!(decoded.author_hint, Some(claimed.public_key()));
     let parsed = parse_reference(&nevent).unwrap();
-    assert_eq!(parsed.routing_author(), Some(claimed));
+    assert_eq!(parsed.routing_author(), decoded.author_hint);
     assert_eq!(parsed.target, Target::EventId(note.id));
     assert_eq!(
         parsed.target.cache_key(),
         format!("event:{}", note.id.to_hex())
     );
     // The author hint never admits the claimed author's own events.
-    let claimed_event = signed(&Keys::generate(), 1, 10, "hi", Vec::new());
+    let claimed_event = signed(&claimed, 1, 10, "hi", Vec::new());
     assert!(!parsed.target.matches(&claimed_event));
     assert!(parsed.target.matches(&note));
-    // An `naddr` routes by its coordinate author.
-    let parsed = parse_reference(&naddr(&coordinate(&keys, 30023, "entry"))).unwrap();
+    let article = coordinate(&keys, 30023, "entry");
+    let parsed = parse_reference(&naddr(&article)).unwrap();
     assert_eq!(parsed.routing_author(), Some(keys.public_key()));
+    assert_eq!(parsed.target, Target::Coordinate(article));
 }
 
 #[test]
@@ -640,10 +645,12 @@ fn legacy_event_settles_after_a_complete_fetch_and_can_still_gain_public_hints()
     assert_eq!(share.relay_hints, vec![source]);
 }
 
-#[test]
-fn rows_round_trip_and_trim_least_recently_used() {
+#[tokio::test]
+async fn rows_round_trip_and_trim_least_recently_used() {
     let keys = Keys::generate();
-    let conn = previews_table();
+    let directory = crate::cache::fixture::in_memory();
+    let cache = &directory.resources.cache;
+    let conn = cache.lock().unwrap();
     let note = signed(&keys, 1, 10, "note", Vec::new());
     write_row(&conn, "event:a", &shown_row(&note, None), None, true, 100).unwrap();
     let stored = read_row(&conn, "event:a").unwrap().unwrap();
@@ -690,6 +697,32 @@ fn rows_round_trip_and_trim_least_recently_used() {
     assert_eq!(count(&conn), MAX_ENTRIES);
     assert!(read_row(&conn, "event:a").unwrap().is_some());
     assert!(read_row(&conn, "event:0000").unwrap().is_none());
+
+    let key = format!("event:{}", note.id.to_hex());
+    write_row(&conn, &key, &shown_row(&note, None), None, true, 200).unwrap();
+    trim(&conn, &key).unwrap();
+    drop(conn);
+    let read = directory
+        .cached_public_event_previews(&directory.resources.account, &[note.id.to_hex()])
+        .unwrap();
+    assert!(matches!(
+        read[0].preview,
+        PublicEventPreview::Present {
+            fetched_at: 200,
+            ..
+        }
+    ));
+    let conn = cache.lock().unwrap();
+    write_row(&conn, "event:z", &shown_row(&note, None), None, true, 250).unwrap();
+    trim(&conn, "event:z").unwrap();
+    write_row(&conn, "event:new", &shown_row(&note, None), None, true, 350).unwrap();
+    trim(&conn, "event:new").unwrap();
+    assert_eq!(count(&conn), MAX_ENTRIES);
+    assert_eq!(
+        read_row(&conn, &key).unwrap().unwrap().row,
+        shown_row(&note, None)
+    );
+    assert!(read_row(&conn, "event:z").unwrap().is_none());
 
     // The byte budget evicts too.
     let large = signed(&keys, 1, 10, &"x".repeat(200 * 1024), Vec::new());
@@ -766,44 +799,6 @@ fn shared_identity_corpus_matches_preview_baseline() {
     }
 }
 
-/// One local account over a real encrypted cache, for tests that need a
-/// `Directory` but no relays.
-#[derive(Clone)]
-struct CacheResources {
-    account: DirectoryAccount,
-    cache: crate::DirectoryCache,
-    shared: storage_sqlite::SqliteSharedStorage,
-}
-
-impl DirectoryResources for CacheResources {
-    fn local_accounts(&self) -> Result<Vec<DirectoryAccount>, DirectoryError> {
-        Ok(vec![self.account.clone()])
-    }
-
-    fn account_id_for_label(&self, _: &str) -> Result<String, DirectoryError> {
-        Ok(self.account.account_id_hex.clone())
-    }
-
-    fn current_caches(&self) -> Result<Vec<crate::DirectoryCache>, DirectoryError> {
-        Ok(vec![self.cache.clone()])
-    }
-
-    fn cache_for_account(
-        &self,
-        _: &DirectoryAccount,
-    ) -> Result<crate::DirectoryCache, DirectoryError> {
-        Ok(self.cache.clone())
-    }
-
-    fn shared_storage(&self) -> Result<storage_sqlite::SqliteSharedStorage, DirectoryError> {
-        Ok(self.shared.clone())
-    }
-
-    fn directory_entry_changed(&self, _: &str) {}
-
-    fn account_key_package_published(&self, _: &str) {}
-}
-
 /// The cached relay-list read takes the cache's SQLite lock. While another
 /// operation holds that lock, the read must wait on a blocking thread, not
 /// park the runtime: on a single-threaded runtime, other tasks keep running
@@ -817,32 +812,7 @@ async fn cached_author_relay_reads_do_not_park_the_runtime() {
     let temp = tempfile::tempdir().unwrap();
     let key = storage_sqlite::SqlCipherKey::raw([0x31; 32]);
     let cache = crate::DirectoryCache::open(temp.path().join("directory.sqlite3"), &key).unwrap();
-    let resources = CacheResources {
-        account: DirectoryAccount {
-            account_id_hex: Keys::generate().public_key().to_hex(),
-            label: "fixture".into(),
-            local_signing: true,
-            active_signing: true,
-        },
-        cache: cache.clone(),
-        shared: storage_sqlite::SqliteSharedStorage::in_memory().unwrap(),
-    };
-    let config = crate::DirectoryConfig {
-        directory_relays: vec![],
-        default_relays: vec![],
-        discovery_indexers: vec![],
-        max_future_skew: Duration::from_secs(60),
-        open_ranking: None,
-        fallback_seeds: vec![],
-        http_builder: Ok,
-        test_clock: None,
-    };
-    let directory = Directory::new(
-        resources,
-        config,
-        transport_nostr::MarmotRelayPlane::full_history(),
-        crate::DirectoryState::default(),
-    );
+    let directory = crate::cache::fixture::directory(cache.clone());
     let author = Keys::generate().public_key();
     let mut lists = crate::AccountRelayListStatus::empty();
     lists.nip65.created_at = 1_000;
