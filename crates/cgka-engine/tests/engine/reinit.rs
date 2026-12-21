@@ -25,10 +25,9 @@ use cgka_traits::MarmotAppEvent;
 use cgka_traits::app_components::{
     ACCOUNT_DEVICES_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID,
     DeviceEntryV1, GROUP_REINIT_COMPONENT_ID, GroupReInitOriginV1, NOSTR_ROUTING_COMPONENT_ID,
-    NostrRoutingV1, REINIT_LEAF_PROOF_SIGN_LABEL, REINIT_MAX_OFFER_LIFETIME_SECS,
-    REINIT_MIN_OFFER_REMAINING_LIFETIME_SECS, ReInitLeafProofV1, SAFE_AAD_COMPONENT_ID,
-    default_group_components, encode_components_list, encode_group_reinit_origin_v1,
-    encode_nostr_routing_v1, encode_reinit_leaf_proof_v1,
+    NostrRoutingV1, REINIT_MAX_OFFER_LIFETIME_SECS, REINIT_MIN_OFFER_REMAINING_LIFETIME_SECS,
+    ReInitLeafProofV1, SAFE_AAD_COMPONENT_ID, default_group_components, encode_components_list,
+    encode_group_reinit_origin_v1, encode_nostr_routing_v1, encode_reinit_leaf_proof_v1,
 };
 
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
@@ -1041,7 +1040,7 @@ fn reinit_carrier_hygiene_rejects_safe_aad_group_info_ordinary_kp_and_app_epheme
     assert!(ReInitKeyPackageOfferV1::decode_binary(&bad_pad).is_err());
 
     let b64 = offer.encode_base64().unwrap();
-    assert!(ReInitKeyPackageOfferV1::decode_base64(&b64).is_ok());
+    assert_eq!(ReInitKeyPackageOfferV1::decode_base64(&b64).unwrap(), offer);
     assert!(ReInitKeyPackageOfferV1::decode_base64(&format!("{b64}\n")).is_err());
 
     // 2. `AppEphemeral[0x8010]` on non-device group rejected as InvalidEncoding.
@@ -1166,7 +1165,9 @@ fn reinit_carrier_hygiene_rejects_safe_aad_group_info_ordinary_kp_and_app_epheme
     let kp_out: openmls::prelude::MlsMessageOut = kp_bundle.key_package().clone().into();
     let kp_wire = cgka_traits::engine::KeyPackage::new(kp_out.tls_serialize_detached().unwrap())
         .with_protocol_profile(ProtocolProfile::Current);
-    assert!(cgka_engine::key_package_metadata(&kp_wire).is_err());
+    assert!(
+        matches!(cgka_engine::key_package_metadata(&kp_wire), Err(EngineError::Serialize(reason)) if reason == "ordinary KeyPackage cannot carry LeafNode 0x8010 reinit proof")
+    );
 
     // 5. Proposal mutating `GroupContext` `0x8010` via AppDataUpdate rejected.
     let (ctx_reinit_prop, _) = raw_alice
@@ -1188,8 +1189,58 @@ fn reinit_carrier_hygiene_rejects_safe_aad_group_info_ordinary_kp_and_app_epheme
             ..
         }
     ));
-    let _ = REINIT_LEAF_PROOF_SIGN_LABEL;
-    let _ = alice.reinit_readiness(&gid, PQ_SUITE);
+    let readiness = alice.reinit_readiness(&gid, PQ_SUITE).unwrap();
+    assert_eq!(readiness.total_leaves, 2);
+    assert_eq!(readiness.offer_required_leaves, 1);
+    assert_eq!(readiness.offer_ready_leaves, 0);
+    assert!(!readiness.all_offers_ready);
+
+    let (mut carol, _) = build_client_with_registry(
+        b"reinit-carol",
+        reinit_components(),
+        app_ephemeral_registry(),
+        FixedClock::at(now_secs),
+    );
+    let carol_kp = super::parse_mls_key_package(&carol.fresh_key_package().unwrap());
+    for forbidden in [true, false] {
+        let mut dictionary = AppDataDictionary::new();
+        if forbidden {
+            dictionary.insert(GROUP_REINIT_COMPONENT_ID, vec![1, 2, 3]);
+        }
+        let bundle = raw_alice
+            .commit_builder()
+            .consume_proposal_store(false)
+            .propose_adds(std::iter::once(carol_kp.clone()))
+            .load_psks(alice_provider.storage())
+            .unwrap()
+            .create_group_info_with_extensions(vec![Extension::AppDataDictionary(
+                AppDataDictionaryExtension::new(dictionary),
+            )])
+            .unwrap()
+            .build(alice_provider.crypto(), &alice_signer, |_| true)
+            .unwrap()
+            .stage_commit(&alice_provider)
+            .unwrap();
+        let bytes = bundle
+            .into_welcome_msg()
+            .unwrap()
+            .tls_serialize_detached()
+            .unwrap();
+        raw_alice
+            .clear_pending_commit(alice_provider.storage())
+            .unwrap();
+        let wire =
+            support::raw_inbox::raw_welcome_message(sha256_id(&bytes), bytes, carol.self_id());
+        let result = join_raw(&mut carol, wire);
+        if forbidden {
+            assert!(
+                matches!(result, Err(EngineError::InvalidWelcome)),
+                "{result:?}"
+            );
+        } else {
+            assert_eq!(result.unwrap(), gid);
+        }
+    }
 }
 
 #[test]

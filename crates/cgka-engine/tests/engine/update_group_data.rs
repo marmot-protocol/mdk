@@ -665,20 +665,21 @@ fn inbound_commit_cannot_unrequire_current_admin_policy() {
     );
     join_raw(&mut bob, welcomes.remove(0)).unwrap();
 
+    let mut required = alice
+        .group_record(&gid)
+        .unwrap()
+        .required_capabilities
+        .app_components
+        .ids;
+    assert!(required.remove(&GROUP_ADMIN_POLICY_COMPONENT_ID));
+    assert!(required.contains(&GROUP_LIFECYCLE_COMPONENT_ID));
     let malicious = raw_app_data_commit(
         &alice_storage,
         &alice.self_id(),
         &gid,
         vec![AppDataUpdateProposal::update(
             APP_COMPONENTS_COMPONENT_ID,
-            encode_components_list(
-                &[
-                    GROUP_PROFILE_COMPONENT_ID,
-                    ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
-                ]
-                .into_iter()
-                .collect(),
-            ),
+            encode_components_list(&required),
         )],
     );
     bob.ingest(malicious.clone())
