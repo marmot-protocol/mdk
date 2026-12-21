@@ -403,18 +403,30 @@ mod tests {
         let output = render(&ci, &assignments).unwrap();
         assert!(output.contains("DuplicateIdentity = 10,"));
         assert!(output.contains("UnknownAccount = 11,"));
+        assert!(output.contains(
+            "MarmotKitError::DuplicateIdentity { .. } => MarmotStatus::DuplicateIdentity,"
+        ));
+        assert!(
+            output
+                .contains("MarmotKitError::UnknownAccount { .. } => MarmotStatus::UnknownAccount,")
+        );
 
         let missing = render(&ci, &assignments[..1]).unwrap_err();
-        assert!(missing.to_string().contains("UnknownAccount needs"));
+        assert_eq!(
+            missing.to_string(),
+            "MarmotKitError::UnknownAccount needs a MarmotStatus ABI assignment"
+        );
         assignments[1].1 = 10;
         let duplicate = render(&ci, &assignments).unwrap_err();
-        assert!(duplicate.to_string().contains("must follow 10"));
+        assert_eq!(
+            duplicate.to_string(),
+            "MarmotStatus::UnknownAccount = 10 must follow 10 in increasing ABI order"
+        );
         assignments[1] = ("DuplicateIdentity", 11, "");
         let repeated = render(&ci, &assignments).unwrap_err();
-        assert!(
-            repeated
-                .to_string()
-                .contains("assignment for DuplicateIdentity")
+        assert_eq!(
+            repeated.to_string(),
+            "duplicate or obsolete MarmotStatus assignment for DuplicateIdentity"
         );
     }
 }
