@@ -780,6 +780,8 @@ async fn a_remaining_pass_cut_short_keeps_the_settled_acceptance() {
         tried,
         "no retry before backoff"
     );
+    assert!(runtime.take_prepared_welcome_tasks().is_empty());
+    assert_eq!(inbox_target(&runtime, &welcome, SLOW_INBOX).1, 1);
     wall.set(300_000 + 31);
     runtime.run_due_maintenance().await.unwrap();
     for task in runtime.take_prepared_welcome_tasks() {
@@ -814,10 +816,28 @@ async fn a_late_answer_after_a_failed_first_record_records_the_whole_attempt() {
             run_until_fast_inbox_accepts(&mut runtime, &adapter).await;
         let remaining = completed.take_remaining().unwrap();
         runtime.arm_finish_stage_failure(welcome.clone());
-        assert!(
-            runtime.finish_welcome_publish_task(completed).await.is_err(),
-            "the first pass's record is not saved"
-        );
+        let error = runtime.finish_welcome_publish_task(completed).await.unwrap_err();
+        assert!(matches!(
+            error.as_engine_error(),
+            Some(cgka_traits::EngineError::Storage(
+                cgka_traits::storage::StorageError::Busy(reason)
+            )) if reason == "injected finish-stage failure"
+        ), "{error:?}");
+        for endpoint in [FAST_INBOX, SLOW_INBOX] {
+            assert_eq!(
+                inbox_target(&runtime, &welcome, endpoint),
+                (cgka_traits::TransportFanoutAttemptState::Unattempted, 0)
+            );
+        }
+        let unsaved = delivery_of_id(&runtime, &welcome);
+        assert_eq!(unsaved.state, WelcomeDeliveryState::Sending { last_problem: None });
+        assert_eq!(unsaved.record.attempts, 0);
+        assert_eq!(unsaved.record.last_attempt_at, None);
+        assert_eq!(unsaved.record.accepted_at, None);
+        assert_eq!(unsaved.record.relays, WelcomeRelayCounts::default());
+        let owed = runtime.outstanding_welcome_deliveries().unwrap();
+        assert!(matches!(owed.as_slice(), [(group, message)]
+            if group == &unsaved.record.group_id && message.id == welcome));
         // Only another message's record fails from here.
         runtime.arm_finish_stage_failure(MessageId::new(vec![0; 32]));
         if slow_refuses {

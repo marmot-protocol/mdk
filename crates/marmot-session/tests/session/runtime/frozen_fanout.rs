@@ -2460,20 +2460,16 @@ async fn recovery_heal_race() {
     let mut peers = recovery_peers(0).await;
     exchange_recovery(&mut peers).await;
     advance_recovery(&mut peers.coordinator).await;
-    let first = peers
-        .adapter
-        .publishes()
-        .into_iter()
-        .find(|attempt| is_recovery_welcome(&attempt.message))
-        .unwrap()
-        .message;
+    let first_round = peers.adapter.publishes();
+    let first = first_round.iter().find(|attempt| is_recovery_welcome(&attempt.message)).unwrap();
     peers.wall.set(peers.wall.now().0 + 1_200);
     exchange_recovery(&mut peers).await;
     let bob = peers.recipient.self_id();
-    ingest_recovery_welcome(&mut peers, bob.clone(), first).await;
+    ingest_recovery_welcome(&mut peers, bob.clone(), first.message.clone()).await;
     // Its second grant was already delivered before the first Welcome healed it.
     advance_recovery(&mut peers.coordinator).await;
     let attempts = peers.adapter.publishes();
+    let attempts = &attempts[first_round.len()..];
     let commit = attempts
         .iter()
         .rfind(|attempt| {
@@ -2486,10 +2482,14 @@ async fn recovery_heal_race() {
         .message
         .clone();
     let welcome = attempts
-        .into_iter()
+        .iter()
         .rfind(|attempt| is_recovery_welcome(&attempt.message))
         .unwrap()
-        .message;
+        .message
+        .clone();
+    for id in [&commit.id, &welcome.id] {
+        assert!(!first_round.iter().any(|attempt| &attempt.message.id == id));
+    }
     peers
         .recipient
         .ingest_delivery(&recovery_inbox_delivery(bob, welcome))
@@ -3185,13 +3185,11 @@ async fn detached_fanout_tail_records_real_secondary_failure_for_backoff() {
     let completed = tail.run().await;
     let effects = runtime.finish_outbound_fanout_tail(completed).unwrap();
     assert_eq!(effects.pending_convergence, vec![group.clone()]);
-    assert!(
-        runtime
-            .outbound_fanout_retry_delay_ms(&group)
-            .unwrap()
-            .is_some_and(|delay| delay > 0),
-        "failed secondary relay must enter normal retry backoff"
-    );
+    let slow = TransportEndpoint("wss://fail-slow.example".into());
+    let (fanout, index) = stored_fanout(&runtime, &slow);
+    assert_eq!(fanout.target_status(index), Some(FanoutTargetStatus::RetryableUnavailable));
+    assert_eq!(fanout.target_attempt_count(index), 1);
+    assert_retry_delay(&runtime, &group, Some(5_000));
 }
 
 /// Foreground pressure yielding an already-confirmed secondary retry pass
@@ -3325,6 +3323,9 @@ async fn detached_fanout_tail_terminal_rejection_ends_target_and_retires_fanout(
             .is_empty(),
         "fanout must retire once secondary target ends Failed via TerminalRejected"
     );
+    let slow = TransportEndpoint("wss://policy-refuse-slow.example".into());
+    let report = runtime.undelivered_commit(&group).unwrap().unwrap();
+    assert_eq!(report.refused_endpoints, [refused(&slow, CommitRefusalCause::Rejected)]);
     assert_eq!(
         adapter.publishes().len(),
         2,
