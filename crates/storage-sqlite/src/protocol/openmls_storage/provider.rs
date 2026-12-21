@@ -801,17 +801,55 @@ mod tests {
             .unwrap()
     }
 
+    fn queue_test_proposal(
+        mls: &SqliteOpenMlsStorage,
+        group_id: &TestGroupId,
+        reference: u8,
+        proposal: u8,
+    ) -> TestProposalRef {
+        let proposal_ref = TestProposalRef(vec![reference]);
+        mls.queue_proposal(group_id, &proposal_ref, &TestQueuedProposal(vec![proposal]))
+            .unwrap();
+        proposal_ref
+    }
+
+    fn assert_queue_recovers(mls: &SqliteOpenMlsStorage, group_id: &TestGroupId) {
+        let proposals: Vec<(TestProposalRef, TestQueuedProposal)> =
+            mls.queued_proposals(group_id).unwrap();
+        assert_eq!(proposals, Vec::new());
+
+        let refs: Vec<TestProposalRef> = mls.queued_proposal_refs(group_id).unwrap();
+        assert_eq!(refs, Vec::new());
+    }
+
+    fn assert_corrupt_ref_list_recovers(corrupt_blob: Vec<u8>) {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let mls = &store.openmls;
+        let group_id = TestGroupId(vec![9, 8, 7, 6]);
+        let valid_ref = queue_test_proposal(mls, &group_id, 0x11, 0x22);
+        let group_key = SqliteOpenMlsStorage::group_key(&group_id).unwrap();
+        mls.write_value(
+            PROPOSAL_QUEUE_REFS_LABEL,
+            group_key.clone(),
+            Some(group_key),
+            corrupt_blob,
+        )
+        .unwrap();
+        assert_queue_recovers(mls, &group_id);
+        let proposal_key = serde_json::to_vec(&(&group_id, &valid_ref)).unwrap();
+        let entity: Option<TestQueuedProposal> = mls
+            .read_entity(QUEUED_PROPOSAL_LABEL, proposal_key)
+            .unwrap();
+        assert_eq!(entity, None);
+    }
+
     #[test]
     fn queued_proposals_recovers_from_dangling_refs_by_clearing_queue() {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let mls = &store.openmls;
         let group_id = TestGroupId(vec![1, 2, 3, 4]);
-        let valid_ref = TestProposalRef(vec![0xAA]);
         let dangling_ref = TestProposalRef(vec![0xBB]);
-        let valid_proposal = TestQueuedProposal(vec![0xCC]);
-
-        mls.queue_proposal(&group_id, &valid_ref, &valid_proposal)
-            .unwrap();
+        queue_test_proposal(mls, &group_id, 0xAA, 0xCC);
         let group_key = SqliteOpenMlsStorage::group_key(&group_id).unwrap();
         mls.append_entity(
             PROPOSAL_QUEUE_REFS_LABEL,
@@ -821,12 +859,7 @@ mod tests {
         )
         .unwrap();
 
-        let proposals: Vec<(TestProposalRef, TestQueuedProposal)> =
-            mls.queued_proposals(&group_id).unwrap();
-        assert_eq!(proposals, Vec::new());
-
-        let refs: Vec<TestProposalRef> = mls.queued_proposal_refs(&group_id).unwrap();
-        assert_eq!(refs, Vec::new());
+        assert_queue_recovers(mls, &group_id);
     }
 
     #[test]
@@ -834,12 +867,7 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let mls = &store.openmls;
         let group_id = TestGroupId(vec![9, 8, 7, 6]);
-        let corrupt_ref = TestProposalRef(vec![0xDD]);
-        let proposal = TestQueuedProposal(vec![0xEE]);
-
-        // Enqueue a normal proposal so both the ref list and the entity row exist.
-        mls.queue_proposal(&group_id, &corrupt_ref, &proposal)
-            .unwrap();
+        let corrupt_ref = queue_test_proposal(mls, &group_id, 0xDD, 0xEE);
 
         // Corrupt the QueuedProposal entity in place: overwrite its JSON blob with
         // bytes that cannot deserialize into a TestQueuedProposal. The ref stays
@@ -857,55 +885,15 @@ mod tests {
 
         // queued_proposals() must self-heal (clear the queue) instead of
         // propagating the deserialize error, which would otherwise brick group load.
-        let proposals: Vec<(TestProposalRef, TestQueuedProposal)> =
-            mls.queued_proposals(&group_id).unwrap();
-        assert_eq!(proposals, Vec::new());
-
-        // Both labels are cleared, so a subsequent load starts from a clean queue.
-        let refs: Vec<TestProposalRef> = mls.queued_proposal_refs(&group_id).unwrap();
-        assert_eq!(refs, Vec::new());
+        assert_queue_recovers(mls, &group_id);
     }
 
     #[test]
     fn queued_proposals_recovers_from_corrupt_ref_list_blob_by_clearing_queue() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let mls = &store.openmls;
-        let group_id = TestGroupId(vec![9, 8, 7, 6]);
-        let valid_ref = TestProposalRef(vec![0x11]);
-        let valid_proposal = TestQueuedProposal(vec![0x22]);
-
-        // Persist a real queued proposal so both the ref-list row and the
-        // QueuedProposal entity row exist for this group.
-        mls.queue_proposal(&group_id, &valid_ref, &valid_proposal)
-            .unwrap();
-
         // Overwrite the ProposalQueueRefs row with bytes that are not valid JSON
         // for the persisted list shape (Vec<Vec<u8>>), simulating a truncated or
         // storage-format-skewed blob.
-        let group_key = SqliteOpenMlsStorage::group_key(&group_id).unwrap();
-        mls.write_value(
-            PROPOSAL_QUEUE_REFS_LABEL,
-            group_key.clone(),
-            Some(group_key),
-            b"not-json".to_vec(),
-        )
-        .unwrap();
-
-        // The corrupt ref-list blob would otherwise surface as a serde error;
-        // queued_proposals must recover by clearing the queue instead.
-        let proposals: Vec<(TestProposalRef, TestQueuedProposal)> =
-            mls.queued_proposals(&group_id).unwrap();
-        assert_eq!(proposals, Vec::new());
-
-        // Both the ref list and the queued-proposal entity must be gone.
-        let refs: Vec<TestProposalRef> = mls.queued_proposal_refs(&group_id).unwrap();
-        assert_eq!(refs, Vec::new());
-
-        let proposal_key = serde_json::to_vec(&(&group_id, &valid_ref)).unwrap();
-        let entity: Option<TestQueuedProposal> = mls
-            .read_entity(QUEUED_PROPOSAL_LABEL, proposal_key)
-            .unwrap();
-        assert_eq!(entity, None);
+        assert_corrupt_ref_list_recovers(b"not-json".to_vec());
     }
 
     /// A row in the current v3 encoding whose body cannot decode. The two tests
@@ -934,11 +922,7 @@ mod tests {
             let store = SqliteAccountStorage::in_memory().unwrap();
             let mls = &store.openmls;
             let group_id = TestGroupId(vec![9, 8, 7, 6]);
-            let corrupt_ref = TestProposalRef(vec![0xDD]);
-            let proposal = TestQueuedProposal(vec![0xEE]);
-
-            mls.queue_proposal(&group_id, &corrupt_ref, &proposal)
-                .unwrap();
+            let corrupt_ref = queue_test_proposal(mls, &group_id, 0xDD, 0xEE);
 
             let group_key = SqliteOpenMlsStorage::group_key(&group_id).unwrap();
             let proposal_key = serde_json::to_vec(&(&group_id, &corrupt_ref)).unwrap();
@@ -950,12 +934,7 @@ mod tests {
             )
             .unwrap();
 
-            let proposals: Vec<(TestProposalRef, TestQueuedProposal)> =
-                mls.queued_proposals(&group_id).unwrap();
-            assert_eq!(proposals, Vec::new());
-
-            let refs: Vec<TestProposalRef> = mls.queued_proposal_refs(&group_id).unwrap();
-            assert_eq!(refs, Vec::new());
+            assert_queue_recovers(mls, &group_id);
             let entity: Option<TestQueuedProposal> = mls
                 .read_entity(QUEUED_PROPOSAL_LABEL, proposal_key)
                 .unwrap();
@@ -965,35 +944,7 @@ mod tests {
 
     #[test]
     fn queued_proposals_recovers_from_undecodable_current_encoding_ref_list_by_clearing_queue() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let mls = &store.openmls;
-        let group_id = TestGroupId(vec![9, 8, 7, 6]);
-        let valid_ref = TestProposalRef(vec![0x11]);
-        let valid_proposal = TestQueuedProposal(vec![0x22]);
-
-        mls.queue_proposal(&group_id, &valid_ref, &valid_proposal)
-            .unwrap();
-
-        let group_key = SqliteOpenMlsStorage::group_key(&group_id).unwrap();
-        mls.write_value(
-            PROPOSAL_QUEUE_REFS_LABEL,
-            group_key.clone(),
-            Some(group_key),
-            corrupt_current_encoding_value(),
-        )
-        .unwrap();
-
-        let proposals: Vec<(TestProposalRef, TestQueuedProposal)> =
-            mls.queued_proposals(&group_id).unwrap();
-        assert_eq!(proposals, Vec::new());
-
-        let refs: Vec<TestProposalRef> = mls.queued_proposal_refs(&group_id).unwrap();
-        assert_eq!(refs, Vec::new());
-        let proposal_key = serde_json::to_vec(&(&group_id, &valid_ref)).unwrap();
-        let entity: Option<TestQueuedProposal> = mls
-            .read_entity(QUEUED_PROPOSAL_LABEL, proposal_key)
-            .unwrap();
-        assert_eq!(entity, None);
+        assert_corrupt_ref_list_recovers(corrupt_current_encoding_value());
     }
 
     #[test]
@@ -1006,12 +957,7 @@ mod tests {
             let mls = &store.openmls;
             let group_id = TestGroupId(vec![9, 8, 7, 6]);
 
-            mls.queue_proposal(
-                &group_id,
-                &TestProposalRef(vec![0x11]),
-                &TestQueuedProposal(vec![0x22]),
-            )
-            .unwrap();
+            queue_test_proposal(mls, &group_id, 0x11, 0x22);
             mls.lock()
                 .unwrap()
                 .execute(

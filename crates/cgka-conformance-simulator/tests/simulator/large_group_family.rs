@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 
 use cgka_conformance_simulator::{
-    GeneratedScenarioInputV1, LARGE_GROUP_PRESSURE_FAMILY, LARGE_GROUP_PRESSURE_GENERATOR_VERSION,
-    LARGE_GROUP_PRESSURE_PROFILE_VERSION, ScenarioStep, TraceExpectation, compile_scenario,
-    generate_family_case, generate_large_group_pressure_case, generate_large_group_pressure_family,
-    resolve_scenario_input_bytes, run_scenario_report_with_outcomes,
+    GeneratedScenarioCase, GeneratedScenarioInputV1, LARGE_GROUP_PRESSURE_FAMILY,
+    LARGE_GROUP_PRESSURE_GENERATOR_VERSION, LARGE_GROUP_PRESSURE_PROFILE_VERSION, ScenarioStep,
+    TraceExpectation, compile_scenario, generate_family_case, generate_large_group_pressure_case,
+    generate_large_group_pressure_family, resolve_scenario_input_bytes,
+    run_scenario_report_with_outcomes,
 };
 
 const COMPLETE_PROFILE_CASES: usize = 54;
@@ -266,9 +267,7 @@ fn every_case_carries_whole_group_and_sampled_delivery_oracles() {
     }
 }
 
-#[test]
-fn workload_profile_survives_generated_input_replay_provenance() {
-    let case = generate_large_group_pressure_case(42, 18);
+pub(super) fn assert_workload_provenance(case: GeneratedScenarioCase) {
     let bytes = serde_json::to_vec(&GeneratedScenarioInputV1::new(case.clone())).unwrap();
     let resolved = resolve_scenario_input_bytes(&bytes).expect("generated input resolves");
     assert_eq!(resolved.generated_case.as_ref(), Some(&case));
@@ -282,14 +281,10 @@ fn workload_profile_survives_generated_input_replay_provenance() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn mid_size_application_heavy_canary_passes_strict_oracles() {
-    let case = generate_large_group_pressure_case(2026, 0);
-    assert_eq!(case.scenario.clients.len(), 10);
-    let report =
-        run_scenario_report_with_outcomes(&case.scenario, None, case.expected_outcomes.clone())
-            .await
-            .expect("mid-size large-group canary executes");
+async fn assert_mid_size_canary(case: GeneratedScenarioCase, context: &str) {
+    let report = run_scenario_report_with_outcomes(&case.scenario, None, case.expected_outcomes)
+        .await
+        .expect(context);
     assert!(
         report.expectation_failures.is_empty(),
         "expectation failures: {:#?}",
@@ -300,6 +295,19 @@ async fn mid_size_application_heavy_canary_passes_strict_oracles() {
         "invariant failures: {:#?}",
         report.invariant_failures
     );
+}
+
+#[test]
+fn workload_profile_survives_generated_input_replay_provenance() {
+    let case = generate_large_group_pressure_case(42, 18);
+    assert_workload_provenance(case);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mid_size_application_heavy_canary_passes_strict_oracles() {
+    let case = generate_large_group_pressure_case(2026, 0);
+    assert_eq!(case.scenario.clients.len(), 10);
+    assert_mid_size_canary(case, "mid-size large-group canary executes").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -310,20 +318,7 @@ async fn mid_size_incremental_join_canary_passes_strict_oracles() {
         expectation,
         TraceExpectation::NoPendingWorkExceptRetainedJoinCommit { .. }
     )));
-    let report =
-        run_scenario_report_with_outcomes(&case.scenario, None, case.expected_outcomes.clone())
-            .await
-            .expect("mid-size incremental-join canary executes");
-    assert!(
-        report.expectation_failures.is_empty(),
-        "expectation failures: {:#?}",
-        report.expectation_failures
-    );
-    assert!(
-        report.invariant_failures.is_empty(),
-        "invariant failures: {:#?}",
-        report.invariant_failures
-    );
+    assert_mid_size_canary(case, "mid-size incremental-join canary executes").await;
 }
 
 #[ignore = "six real-engine arms; run explicitly or in a scheduled lane"]
@@ -332,7 +327,7 @@ async fn mid_size_complete_arm_catalog_passes_strict_oracles() {
     for case_index in 0..6 {
         let case = generate_large_group_pressure_case(2026, case_index);
         let report =
-            run_scenario_report_with_outcomes(&case.scenario, None, case.expected_outcomes.clone())
+            run_scenario_report_with_outcomes(&case.scenario, None, case.expected_outcomes)
                 .await
                 .unwrap_or_else(|error| panic!("{}: {error}", case.scenario.name));
         assert!(

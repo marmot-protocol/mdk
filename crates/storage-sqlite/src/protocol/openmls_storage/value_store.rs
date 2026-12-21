@@ -513,14 +513,13 @@ impl SqliteOpenMlsStorage {
         decode_value: impl FnOnce(&[u8]) -> Result<T, SqliteOpenMlsStorageError>,
     ) -> Result<Option<T>, SqliteOpenMlsStorageError> {
         let storage_key = build_key(label.as_bytes(), key.clone());
-        let legacy_storage_key = build_key_legacy(label.as_bytes(), key);
         let conn = self.lock()?;
         let value = match read_value_on_connection(&conn, &storage_key, label)? {
-            Some(value) => Some(value),
             None if self.has_legacy_rows(&conn)? => {
-                read_value_on_connection(&conn, &legacy_storage_key, label)?
+                let legacy = build_key_legacy(label.as_bytes(), key);
+                read_value_on_connection(&conn, &legacy, label)?
             }
-            None => None,
+            value => value,
         };
         value
             .map(|value| decode_value(value.as_slice()))

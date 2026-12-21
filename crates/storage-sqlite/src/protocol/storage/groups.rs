@@ -653,14 +653,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn group_delete_cascades_messages_queued_policy_and_openmls_group_state() {
-        let (store, group) = group_with_dependents();
+    fn write_epoch_zero_state(
+        store: &SqliteAccountStorage,
+        group: &cgka_traits::group::Group,
+    ) -> openmls::group::GroupId {
         let mls_group_id = openmls::group::GroupId::from_slice(group.id.as_slice());
         store
             .mls_storage()
             .write_group_state(&mls_group_id, &TestGroupState(b"epoch-0".to_vec()))
             .unwrap();
+        mls_group_id
+    }
+
+    #[test]
+    fn group_delete_cascades_messages_queued_policy_and_openmls_group_state() {
+        let (store, group) = group_with_dependents();
+        let mls_group_id = write_epoch_zero_state(&store, &group);
         put_route(&store, 0xCC, &group.id, 1);
         record_reconciliation_item(&store, [0xCC; 32], [0xDD; 32]);
 
@@ -695,11 +703,7 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let group = sample_group(gid(1), 0, 1);
         store.put_group(&group).unwrap();
-        let mls_group_id = openmls::group::GroupId::from_slice(group.id.as_slice());
-        store
-            .mls_storage()
-            .write_group_state(&mls_group_id, &TestGroupState(b"epoch-0".to_vec()))
-            .unwrap();
+        let mls_group_id = write_epoch_zero_state(&store, &group);
 
         let result: Result<(), StorageError> = store.with_transaction(|storage| {
             storage.delete_group(&group.id)?;

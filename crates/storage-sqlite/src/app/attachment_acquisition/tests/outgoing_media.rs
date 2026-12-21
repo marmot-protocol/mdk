@@ -176,18 +176,14 @@ fn legacy_promotion_skips_file_backed_uploads() {
 #[test]
 fn a_store_reset_clears_staged_files_and_their_upload_references() {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let media = media(&dir, &store.app_storage());
+    let (store, app, media) = media_store(&dir);
     let (token, id) = staged_send(&store, &media, "reset");
     sql(
         &store,
         "UPDATE chat_presentation_meta SET store_epoch=randomblob(16) WHERE id=1",
     );
     assert_eq!(media.file_state(&id).unwrap(), None);
-    assert_eq!(
-        store.app_storage().attachment_upload_file(&token).unwrap(),
-        None
-    );
+    assert_eq!(app.attachment_upload_file(&token).unwrap(), None);
 }
 
 /// Releasing a staged upload clears its reference and deletes the staged

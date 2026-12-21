@@ -76,16 +76,32 @@ mod tests {
     use cgka_traits::storage::{StorageError, WelcomeStorage};
     use cgka_traits::welcome::PendingWelcome;
 
-    #[test]
-    fn welcome_take_is_one_shot() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let welcome = PendingWelcome {
-            message_id: mid(1),
+    fn pending_welcome(id: u8) -> PendingWelcome {
+        PendingWelcome {
+            message_id: mid(id),
             group_id: gid(1),
             welcome_bytes: vec![1, 2, 3],
             rejoin: None,
             reinit_deferred: None,
-        };
+        }
+    }
+
+    fn insert_corrupt_welcome(store: &SqliteAccountStorage) {
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO cgka_welcomes (message_id, group_id, record)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![mid(1).as_slice(), gid(1).as_slice(), b"not json"],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn welcome_take_is_one_shot() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let welcome = pending_welcome(1);
         store.put_welcome(&welcome).unwrap();
         assert_eq!(store.list_welcomes().unwrap(), vec![welcome.clone()]);
         assert_eq!(store.take_welcome(&mid(1)).unwrap(), welcome);
@@ -98,15 +114,7 @@ mod tests {
     #[test]
     fn take_welcome_retains_row_when_decode_fails() {
         let store = SqliteAccountStorage::in_memory().unwrap();
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO cgka_welcomes (message_id, group_id, record)
-                 VALUES (?1, ?2, ?3)",
-                rusqlite::params![mid(1).as_slice(), gid(1).as_slice(), b"not json"],
-            )
-            .unwrap();
+        insert_corrupt_welcome(&store);
 
         assert!(matches!(
             store.take_welcome(&mid(1)),
@@ -123,23 +131,9 @@ mod tests {
     #[test]
     fn list_welcomes_skips_an_undecodable_row() {
         let store = SqliteAccountStorage::in_memory().unwrap();
-        let welcome = PendingWelcome {
-            message_id: mid(2),
-            group_id: gid(1),
-            welcome_bytes: vec![1, 2, 3],
-            rejoin: None,
-            reinit_deferred: None,
-        };
+        let welcome = pending_welcome(2);
         store.put_welcome(&welcome).unwrap();
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO cgka_welcomes (message_id, group_id, record)
-                 VALUES (?1, ?2, ?3)",
-                rusqlite::params![mid(1).as_slice(), gid(1).as_slice(), b"not json"],
-            )
-            .unwrap();
+        insert_corrupt_welcome(&store);
 
         assert_eq!(store.list_welcomes().unwrap(), vec![welcome]);
     }
@@ -149,13 +143,7 @@ mod tests {
         use cgka_traits::storage::StorageProvider;
 
         let store = SqliteAccountStorage::in_memory().unwrap();
-        let welcome = PendingWelcome {
-            message_id: mid(1),
-            group_id: gid(1),
-            welcome_bytes: vec![1, 2, 3],
-            rejoin: None,
-            reinit_deferred: None,
-        };
+        let welcome = pending_welcome(1);
         store.put_welcome(&welcome).unwrap();
 
         let result: Result<(), StorageError> = store.with_transaction(|storage| {
@@ -178,13 +166,7 @@ mod tests {
 
         let db = SharedDatabase::new();
         let store = db.open();
-        let welcome = PendingWelcome {
-            message_id: mid(1),
-            group_id: gid(1),
-            welcome_bytes: vec![1, 2, 3],
-            rejoin: None,
-            reinit_deferred: None,
-        };
+        let welcome = pending_welcome(1);
         store.put_welcome(&welcome).unwrap();
 
         let blocker = db.hold_write_lock(Release::AfterAFailedAttempt, |_| {});
