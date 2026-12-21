@@ -948,89 +948,78 @@ async fn a_change_whose_announce_debt_cannot_be_recorded_waits_for_its_retry() {
     assert!(!fx.alice.client.has_pending_push_registration_work());
 }
 
-/// mdk#2102: in groups larger than 10 members, join-window push announces must
-/// spread deterministically past the 2-minute base window rather than firing in
-/// a synchronized burst across all joiners at `join_window_counted_ms == 120_000`.
+/// mdk#2102: twelve members spread announces over 1 to 36 seconds after the base window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn large_group_join_window_spreads_announces_past_base_window() {
     // The 10-member invite's Welcome (~130 KB with `0x8011` proofs) is over
     // the 128 KiB unknown-relay floor, so its ratchet tree goes on Blossom.
-    let mut fx = Fixture::with_blossom().await;
-    let relay = fx.relay.clone();
-    let group = fx.group.clone();
+    check_join_spread(Fixture::with_blossom().await, 10, 36_000).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_group_join_window_applies_randomized_jitter_past_base_window() {
+    check_join_spread(Fixture::new().await, 6, 15_000).await;
+}
+
+async fn check_join_spread(mut fx: Fixture, count: usize, max_jitter_ms: i64) {
     let app = fx.alice.client.app.clone();
     let home = app.account_home();
-
-    let mut joiners = Vec::new();
-    for index in 0..10 {
+    let group_hex = fx.group_hex();
+    let mut joiners = Vec::with_capacity(count);
+    for index in 0..count {
         joiners.push(Device::create(&home, &app, &format!("member-{index:02}")).await);
     }
     let invitees: Vec<&str> = joiners
         .iter()
         .map(|device| device.account_id_hex.as_str())
         .collect();
-    fx.alice.invite(&group, &invitees).await;
+    fx.alice.invite(&fx.group, &invitees).await;
 
-    // 12-member group (alice + bob + 10 joiners).
-    let base_ms = i64::try_from(PushAnnounceTiming::default().join_window.as_millis()).unwrap();
-    let mut due_at_base = 0usize;
+    let mut draws = BTreeSet::new();
     for joiner in &mut joiners {
-        joiner.join(&relay, &group).await;
-        finish_post_join_fetch(joiner, &group);
+        joiner.join(&fx.relay, &fx.group).await;
+        finish_post_join_fetch(joiner, &fx.group);
+        joiner.client.test_push_now_ms = Some(notifications::unix_now_ms());
         joiner.can_fetch().await;
-        app.count_push_join_window_time(&joiner.label, base_ms)
-            .unwrap();
-        if joiner.client.has_due_push_announce() {
-            due_at_base += 1;
-        }
-    }
-    assert!(
-        due_at_base < joiners.len(),
-        "expected deterministic large-group spread to hold back joiners past the 120 s base window, but {due_at_base}/{} were due simultaneously",
-        joiners.len()
-    );
-
-    // Advancing past the maximum spread for 12 members (12 * 3 s = 36 s) makes every joiner due.
-    for joiner in &mut joiners {
-        app.count_push_join_window_time(&joiner.label, 36_000)
-            .unwrap();
-        assert!(
-            joiner.client.has_due_push_announce(),
-            "joiner {} must become due once the group-size spread completes",
-            joiner.label
+        draws.insert(
+            gossip_state(joiner, &group_hex)
+                .join_window_jitter_draw
+                .expect("join must persist its jitter draw"),
         );
+        app.count_push_join_window_time(&joiner.label, 60_000)
+            .unwrap();
+        assert!(!joiner.client.has_due_push_announce());
+        app.count_push_join_window_time(&joiner.label, max_jitter_ms)
+            .unwrap();
+        assert!(joiner.client.has_due_push_announce());
     }
-}
-
-/// Even small groups (<= 10 members) apply a randomized post-join jitter window
-/// past the 120 s base window so kind:447 announces do not echo at exact T.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn small_group_join_window_applies_randomized_jitter_past_base_window() {
-    let mut fx = Fixture::new().await;
-    finish_post_join_fetch(&fx.bob, &fx.group);
-    fx.bob.can_fetch().await;
-
-    let base_ms = i64::try_from(PushAnnounceTiming::default().join_window.as_millis()).unwrap();
-    fx.bob
-        .client
-        .app
-        .count_push_join_window_time(&fx.bob.label, base_ms)
-        .unwrap();
     assert!(
-        !fx.bob.client.has_due_push_announce(),
-        "small-group joiner must not announce at exact 120 s base window"
+        draws.len() > 1,
+        "all {count} joiners stored the same jitter draw"
     );
 
-    // Within the 30 s small-group jitter ceiling (1 s..=30 s), the announce comes due.
-    fx.bob
-        .client
-        .app
-        .count_push_join_window_time(&fx.bob.label, 30_000)
-        .unwrap();
-    assert!(
-        fx.bob.client.has_due_push_announce(),
-        "small-group joiner must become due once the 30 s jitter ceiling passes"
-    );
+    // Replay the two endpoints only after checking every original window.
+    for (draw, deadline) in [(0, 61_000), (max_jitter_ms - 1_000, 60_000 + max_jitter_ms)] {
+        let device = joiners.pop().unwrap();
+        assert_eq!(device.raw_connection().execute(
+            "UPDATE group_push_gossip_state SET join_window_counted_ms = 0, join_window_jitter_draw = ?1 WHERE group_id_hex = ?2",
+            rusqlite::params![draw, group_hex],
+        ).unwrap(), 1);
+
+        app.count_push_join_window_time(&device.label, 60_000)
+            .unwrap();
+        assert!(!device.client.has_due_push_announce());
+        app.count_push_join_window_time(&device.label, deadline - 60_001)
+            .unwrap();
+        assert!(!device.client.has_due_push_announce());
+        let now_ms = device.client.test_push_now_ms;
+        let mut device = device.reopen().await;
+        device.client.test_push_now_ms = now_ms;
+        device.can_fetch().await;
+        assert!(!device.client.has_due_push_announce());
+        app.count_push_join_window_time(&device.label, 1).unwrap();
+        assert!(device.client.has_due_push_announce());
+    }
 }
 
 /// Regression for #4666 (failure modes 1 & 3): repeated short mobile foreground
@@ -1293,25 +1282,43 @@ async fn unresponded_announce_retries_with_bounded_backoff_and_cancels_on_repair
         "future retry backoff must not spin 15 s push timing"
     );
 
-    // Reopen Carol and advance across three bounded retry windows (generous
-    // margins past each backoff + jitter tier), asserting one retry per tier
-    // and then silence at the cap (never spamming empty/no-push groups).
-    let mut retry_announces = 0usize;
-    for jump_ms in [5 * 60_000_i64, 20 * 60_000, 60 * 60_000, 120 * 60_000] {
+    for (min, max) in [
+        (120_000, 150_000),
+        (600_000, 750_000),
+        (1_800_000, 2_250_000),
+    ] {
+        let due = gossip_state(&carol, &group_hex)
+            .announce_retry_after_ms
+            .expect("retry scheduled");
+        assert!(
+            (min..=max).contains(&(due - now_ms)),
+            "unexpected retry delay: {} ms",
+            due - now_ms
+        );
         carol = carol.reopen().await;
-        now_ms += jump_ms;
-        carol.client.test_push_now_ms = Some(now_ms);
+        carol.client.test_push_now_ms = Some(due - 1);
         carol.can_fetch().await;
         let before = gossip_sent(&carol);
-        if carol.client.has_pending_push_registration_work() {
-            assert!(!retry(&mut carol).await);
-        }
-        retry_announces += sent_updates(&carol, before).len();
+        assert!(!retry(&mut carol).await);
+        assert!(sent_updates(&carol, before).is_empty());
+        now_ms = due;
+        carol.client.test_push_now_ms = Some(now_ms);
+        assert!(carol.client.has_pending_push_registration_work());
+        assert!(!retry(&mut carol).await);
+        let updates = sent_updates(&carol, before);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(have(&updates[0]), Some(held(&carol, &group_hex)));
     }
     assert_eq!(
-        retry_announces, 3,
-        "unresponded announce must retry at most 3 bounded times and then stop"
+        gossip_state(&carol, &group_hex).announce_retry_after_ms,
+        None
     );
+    carol = carol.reopen().await;
+    carol.client.test_push_now_ms = Some(now_ms + 120 * 60_000);
+    carol.can_fetch().await;
+    let before = gossip_sent(&carol);
+    assert!(!retry(&mut carol).await);
+    assert!(sent_updates(&carol, before).is_empty());
     assert!(!carol.client.push_timing_owed());
     assert!(!carol.client.has_pending_push_registration_work());
 
@@ -1498,9 +1505,14 @@ async fn non_push_peer_does_not_trigger_announce_retry_chains() {
     // bounded retry chain.
     let mut now_ms = notifications::unix_now_ms();
     alice.client.test_push_now_ms = Some(now_ms);
+    let change_from = gossip_sent(&alice);
     alice.register("alice-token-2", &server);
     assert_eq!(alice.share().await.succeeded_groups, 1);
     assert!(!retry(&mut alice).await);
+    let changed = sent_updates(&alice, change_from);
+    assert_eq!(changed.len(), 2);
+    assert_eq!(have(&changed[0]), None);
+    assert_eq!(have(&changed[1]), Some(held(&alice, &group_hex)));
     assert_eq!(
         gossip_state(&alice, &group_hex).announce_retry_after_ms,
         None,
@@ -1512,8 +1524,12 @@ async fn non_push_peer_does_not_trigger_announce_retry_chains() {
     now_ms += 8 * 24 * 60 * 60 * 1_000;
     alice.client.test_push_now_ms = Some(now_ms);
     alice.can_fetch().await;
-    alice.client.note_push_announce_after_send(&group);
+    let periodic_from = gossip_sent(&alice);
+    alice.client.send(&group, b"a week later").await.unwrap();
     assert!(!retry(&mut alice).await);
+    let periodic = sent_updates(&alice, periodic_from);
+    assert_eq!(periodic.len(), 1);
+    assert_eq!(have(&periodic[0]), Some(held(&alice, &group_hex)));
     assert_eq!(
         gossip_state(&alice, &group_hex).announce_retry_after_ms,
         None,

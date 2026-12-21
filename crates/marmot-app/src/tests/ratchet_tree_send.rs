@@ -2258,10 +2258,22 @@ async fn pr5_app_r12_dismiss_expired_invitation_rejects_active_and_invisible_gro
         .expect("active custody row for Dave")
         .clone();
 
-    // Active custody row must NOT be dismissible.
-    alice
-        .dismiss_expired_invitation(&dave_row.custody_id)
-        .expect_err("active custody id must be rejected");
+    let assert_not_found = |err: AppError| {
+        assert!(
+            matches!(
+                err.as_engine_error(),
+                Some(cgka_traits::EngineError::Storage(
+                    cgka_traits::StorageError::NotFound
+                ))
+            ),
+            "{err:?}"
+        );
+    };
+    assert_not_found(
+        alice
+            .dismiss_expired_invitation(&dave_row.custody_id)
+            .unwrap_err(),
+    );
     assert_eq!(
         alice
             .runtime
@@ -2272,10 +2284,11 @@ async fn pr5_app_r12_dismiss_expired_invitation_rejects_active_and_invisible_gro
         cgka_traits::RatchetTreeInviteCustodyState::Active
     );
 
-    // Non-existent custody id must also fail.
-    alice
-        .dismiss_expired_invitation("missing:custody:id")
-        .expect_err("unknown custody id must fail");
+    assert_not_found(
+        alice
+            .dismiss_expired_invitation("missing:custody:id")
+            .unwrap_err(),
+    );
 
     // Advance past available_until -> becomes Expired -> dismissible.
     alice
@@ -2287,6 +2300,35 @@ async fn pr5_app_r12_dismiss_expired_invitation_rejects_active_and_invisible_gro
         expired.iter().any(|n| n.custody_id == dave_row.custody_id),
         "expired notice must surface after available_until"
     );
+    let store = app.account_storage("alice").unwrap().app_storage();
+    let group_hex = hex::encode(gid.as_slice());
+    let trust = storage_sqlite::DeviceGroupTrust::Untrusted;
+    assert!(
+        store
+            .insert_device_group(&storage_sqlite::DeviceGroupRecord {
+                group_id_hex: group_hex.clone(),
+                trust,
+                key_package_ref_hex: None,
+                recorded_at: unix_now_seconds(),
+            })
+            .unwrap()
+    );
+    assert!(alice.expired_invitations(Some(&gid)).unwrap().is_empty());
+    assert_not_found(
+        alice
+            .dismiss_expired_invitation(&dave_row.custody_id)
+            .unwrap_err(),
+    );
+    assert_eq!(
+        alice
+            .runtime
+            .ratchet_tree_invite_custody(&dave_row.custody_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        cgka_traits::RatchetTreeInviteCustodyState::Expired
+    );
+    assert!(store.delete_device_group(&group_hex, trust).unwrap());
     alice
         .dismiss_expired_invitation(&dave_row.custody_id)
         .expect("expired visible notice must dismiss cleanly");
@@ -2805,6 +2847,11 @@ mod sibling_v4_send {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pr5_app_external_sibling_add_and_founding_sibling_selection() {
+        use crate::client::ratchet_tree_receive::RatchetTreeFetchBudgets;
+        let paused = || RatchetTreeFetchBudgets {
+            max_concurrent_fetches: 0,
+            ..Default::default()
+        };
         let Siblings {
             blossom,
             relay,
@@ -2816,46 +2863,75 @@ mod sibling_v4_send {
             mut laptop,
             ..
         } = crate::client::boxed(|| linked_siblings(0x5a)).await;
+        // Force both the gap-fill Add and the founding invite over the inline limit.
+        laptop.runtime.set_ratchet_tree_inline_threshold_bytes(1);
+        phone.set_ratchet_tree_fetch_budgets(paused());
 
         // Create existing large chat on laptop BEFORE tagging/stock so `add_sibling_to_chat` runs later.
         let existing_large_chat = setup_large_capable_group(&mut laptop, &fetcher, 57).await;
 
         // Tag both devices & exchange private KP stock -> triggers gap-fill `add_sibling_to_chat` on `existing_large_chat`.
         exchange_stock(&mut phone, &mut laptop, &relay).await;
-        if let Ok(list) = laptop
-            .runtime
-            .owed_sibling_welcomes(cgka_traits::Timestamp(unix_now_seconds()))
-        {
-            for item in list {
-                if let Ok(sw) = SiblingWelcome::decode(&item.content) {
-                    assert!(
-                        sw.ratchet_tree.is_some(),
-                        "external sibling Add must emit SiblingWelcomeV4"
-                    );
-                }
+        let join_external = async |phone: &mut AppClient, laptop: &AppClient, group: &GroupId| {
+            deliver_all(phone, &relay).await;
+            crate::client::boxed(|| phone.run_due_maintenance())
+                .await
+                .unwrap();
+            assert!(
+                phone.state_group_record(group).is_none(),
+                "phone joined before the external fetch"
+            );
+            let rows = phone
+                .app
+                .account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .list_held_ratchet_tree_welcomes()
+                .unwrap();
+            let [row] = rows.as_slice() else {
+                panic!("expected one held sibling Welcome, got {}", rows.len())
+            };
+            assert_eq!(
+                row.kind,
+                storage_sqlite::HeldRatchetTreeWelcomeKind::Sibling
+            );
+            #[derive(serde::Deserialize)]
+            struct Carrier {
+                content: Vec<u8>,
             }
-        }
-        deliver_all(&mut phone, &relay).await;
-        let _ = crate::client::boxed(|| phone.sync()).await;
-        let _ = crate::client::boxed(|| phone.run_due_maintenance()).await;
-        let _ = phone.drive_ratchet_tree_fetches_for_test().await;
-        assert!(
-            phone.state_group_record(&existing_large_chat).is_some(),
-            "phone must join existing large chat via external SiblingWelcomeV4"
-        );
+            let carrier: Carrier = serde_json::from_str(&row.payload_json).unwrap();
+            let tree = SiblingWelcome::decode(&carrier.content)
+                .unwrap()
+                .ratchet_tree
+                .expect("external sibling Welcome");
+            assert!(
+                laptop
+                    .runtime
+                    .list_outbound_ratchet_tree_blobs(Some(group), None)
+                    .unwrap()
+                    .iter()
+                    .any(|blob| blob.blob_sha256 == tree.blob_sha256)
+            );
+            let before = blossom.state.lock().unwrap().gets.len();
+            phone.set_ratchet_tree_fetch_budgets(RatchetTreeFetchBudgets::default());
+            assert_eq!(
+                phone.drive_ratchet_tree_fetches_for_test().await.unwrap(),
+                1
+            );
+            assert_eq!(
+                blossom.state.lock().unwrap().gets[before..],
+                [hex::encode(tree.blob_sha256)]
+            );
+            assert!(phone.state_group_record(group).is_some());
+        };
+        join_external(&mut phone, &laptop, &existing_large_chat).await;
 
         // Now create a SECOND large group WITH founding sibling stock already exchanged!
         let puts_before_second = blossom.put_count();
+        phone.set_ratchet_tree_fetch_budgets(paused());
         let founding_with_sibling = setup_large_capable_group(&mut laptop, &fetcher, 57).await;
         assert!(blossom.put_count() > puts_before_second);
-        deliver_all(&mut phone, &relay).await;
-        let _ = crate::client::boxed(|| phone.sync()).await;
-        let _ = crate::client::boxed(|| phone.run_due_maintenance()).await;
-        let _ = phone.drive_ratchet_tree_fetches_for_test().await;
-        assert!(
-            phone.state_group_record(&founding_with_sibling).is_some(),
-            "phone must join founding large chat via external SiblingWelcomeV4"
-        );
+        join_external(&mut phone, &laptop, &founding_with_sibling).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
