@@ -1632,16 +1632,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fs4"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e72ed92b67c146290f88e9c89d60ca163ea417a446f61ffd7b72df3e7f1dfd5"
-dependencies = [
- "rustix",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "futures"
 version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3121,7 +3111,6 @@ dependencies = [
  "crc32fast",
  "criterion",
  "fs-private",
- "fs4",
  "futures",
  "hex",
  "hkdf 0.12.4",
@@ -3457,7 +3446,6 @@ name = "media-store"
 version = "0.25.0-dev"
 dependencies = [
  "fs-private",
- "fs4",
  "hex",
  "hkdf 0.12.4",
  "libc",
