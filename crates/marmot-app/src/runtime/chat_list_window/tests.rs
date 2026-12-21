@@ -9,6 +9,7 @@ struct Fixture {
     runtime: MarmotAppRuntime,
     account_id: String,
     store: SqliteAccountStorage,
+    relay: Arc<crate::tests::ScriptedPushRelayClient>,
 }
 impl Fixture {
     fn new(count: usize) -> Self {
@@ -26,8 +27,9 @@ impl Fixture {
         let account = AccountHome::open(dir.path())
             .create_account("alice")
             .unwrap();
+        let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
         let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+            .with_test_relay_client(relay.clone());
         if let Some(base_ms) = clock_base_ms {
             app = app.with_virtual_chat_list_clock(base_ms);
         }
@@ -101,6 +103,7 @@ impl Fixture {
             runtime,
             account_id: account.account_id_hex,
             store,
+            relay,
         }
     }
     async fn open(
@@ -547,10 +550,9 @@ async fn four_views_suppress_invite_and_left_badges_without_erasing_read_intent(
         assert_eq!(sub.snapshot.view, view);
         assert_eq!(ids(&sub.snapshot), expected);
         for row in &sub.snapshot.rows {
-            assert_eq!(
-                row.row.has_unread,
-                !row.row.pending_confirmation && view != ChatListView::Left
-            );
+            let visible = matches!(row.row.group_id_hex.as_str(), "0000" | "0002");
+            assert_eq!(row.row.has_unread, visible);
+            assert_eq!(row.row.manually_marked_unread, visible);
         }
     }
     assert!(
@@ -1375,6 +1377,13 @@ async fn avatar_batches_are_local_bounded_and_update_attached_windows_after_lag(
     );
     f.runtime.clear_avatar_cache("alice").await.unwrap();
     let cleared = next(&mut sub).await;
+    assert_eq!(ids(&cleared), ids(&sub.snapshot));
+    for (before, after) in sub.snapshot.rows.iter().zip(&cleared.rows) {
+        assert_eq!(
+            after.avatar_asset.as_ref().map(|a| &a.target),
+            before.avatar_asset.as_ref().map(|a| &a.target)
+        );
+    }
     assert!(
         cleared
             .rows
@@ -1417,18 +1426,50 @@ async fn avatar_batches_are_local_bounded_and_update_attached_windows_after_lag(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn draft_preview_updates_both_list_contracts_without_reordering_or_network() {
     let f = Fixture::with_base_rows(3, true);
+    f.runtime.reconcile_accounts().await.unwrap();
+    f.runtime
+        .accounts()
+        .wait_for_account_network_startup_to_settle("alice")
+        .await
+        .unwrap();
+    assert!(f.relay.subscription_count() > 0);
+    // History recovery goes on reading relay connections after startup
+    // settles. Pause it and wait until it is idle, so `activity` below can
+    // change only through the drafts.
+    let mut paused_idle = f.app.inner.recovery_runner_paused_idle.subscribe();
+    let _ = paused_idle.borrow_and_update();
+    f.runtime.pause_maintenance("alice").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), paused_idle.changed())
+        .await
+        .expect("paused recovery must go idle before activity is counted")
+        .expect("paused_idle watch stays open");
+    let shows_draft = |preview: &crate::SelectedChatPreview, text: &str| matches!(preview, crate::SelectedChatPreview::Draft(d) if d.text == text);
     let mut window = f.open(ChatListView::Chats, 3).await;
     let mut legacy = f
         .runtime
         .open_presented_chat_list("alice", false)
         .await
         .unwrap();
+    let activity = || {
+        (
+            f.relay.attempted_events().len(),
+            f.relay.subscription_count(),
+            f.relay
+                .connection_reads
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
+    };
+    let baseline = activity();
     let original = window.snapshot.clone();
+    assert_eq!(original.rows.len(), 3);
     let group = original.rows[0].row.group_id_hex.clone();
     f.app
         .save_message_draft("alice", &group, "first draft", None, vec![])
         .unwrap();
-    let changed = next(&mut window).await;
+    let changed = next_where(&mut window, |w| {
+        shows_draft(&w.rows[0].preview, "first draft")
+    })
+    .await;
     assert_eq!(ids(&changed), ids(&original));
     assert_eq!(
         changed.rows[0].row.activity_sort_at,
@@ -1438,15 +1479,21 @@ async fn draft_preview_updates_both_list_contracts_without_reordering_or_network
         changed.rows[0].row.unread_count,
         original.rows[0].row.unread_count
     );
-    assert!(
-        matches!(&changed.rows[0].preview, crate::SelectedChatPreview::Draft(d) if d.text == "first draft")
-    );
-    let update = tokio::time::timeout(Duration::from_secs(5), legacy.recv())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(update.snapshot.rows.iter().any(|r| r.row.group_id_hex == group && matches!(&r.preview, crate::SelectedChatPreview::Draft(d) if d.text == "first draft")));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let update = legacy.recv().await.unwrap().unwrap();
+            if update
+                .snapshot
+                .rows
+                .iter()
+                .any(|r| r.row.group_id_hex == group && shows_draft(&r.preview, "first draft"))
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the presented list must show the draft");
     // Revision protection is shared with the composer, not a second list cache.
     let old = f.app.selected_message_draft("alice", &group).unwrap();
     f.app
@@ -1457,12 +1504,15 @@ async fn draft_preview_updates_both_list_contracts_without_reordering_or_network
             .clear_message_draft_if_revision("alice", &old.revision)
             .is_err()
     );
-    assert!(
-        matches!(&next(&mut window).await.rows[0].preview, crate::SelectedChatPreview::Draft(d) if d.text == "newer edit")
-    );
+    next_where(&mut window, |w| {
+        shows_draft(&w.rows[0].preview, "newer edit")
+    })
+    .await;
     f.app.delete_message_draft("alice", &group).unwrap();
-    let cleared = next(&mut window).await;
-    assert_eq!(cleared.rows[0].preview, original.rows[0].preview);
+    let cleared = next_where(&mut window, |w| {
+        w.rows[0].preview == original.rows[0].preview
+    })
+    .await;
     assert_eq!(ids(&cleared), ids(&original));
     // A one-shot keyed read has exactly the same selection contract.
     f.app
@@ -1474,13 +1524,12 @@ async fn draft_preview_updates_both_list_contracts_without_reordering_or_network
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        matches!(&row.preview, crate::SelectedChatPreview::Draft(d) if d.text == "after reopen")
-    );
+    assert!(shows_draft(&row.preview, "after reopen"));
     drop(window);
     let reopened = f.open(ChatListView::Chats, 3).await;
     assert_eq!(reopened.snapshot.rows[0].preview, row.preview);
     f.runtime.shutdown_and_close().await.unwrap();
+    assert_eq!(activity(), baseline);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1912,35 +1961,36 @@ async fn invalid_queries_fail_before_any_read() {
         MAX_CHAT_LIST_FILTER_GROUP_IDS
             + 1
     ]));
-    assert!(matches!(
-        f.runtime.open_chat_list_window("alice", too_many.clone(), None).await,
-        Err(ChatListWindowError::App(error))
-            if matches!(error.as_ref(), AppError::InvalidChatListQuery(ChatListQueryError::TooManyGroupIds))
-    ));
-    assert!(matches!(
-        f.runtime.chat_list_ids("alice", too_many).await,
-        Err(AppError::InvalidChatListQuery(
-            ChatListQueryError::TooManyGroupIds
-        ))
-    ));
-    assert!(matches!(
-        f.runtime
-            .chat_list_ids(
-                "alice",
-                filtered(ChatListFilter::GroupIds(vec!["zz".into()]))
-            )
-            .await,
-        Err(AppError::Hex(_))
-    ));
-    // Message text scans history: select-all accepts it, a window refuses it.
     let messages = filtered(ChatListFilter::Not(Box::new(ChatListFilter::MessageText(
         "anything".into(),
     ))));
-    assert!(matches!(
-        f.runtime.open_chat_list_window("alice", messages.clone(), None).await,
-        Err(ChatListWindowError::App(error))
-            if matches!(error.as_ref(), AppError::InvalidChatListQuery(ChatListQueryError::MessageTextInWindow))
-    ));
+    for account in ["alice", "absent"] {
+        assert!(matches!(
+            f.runtime.open_chat_list_window(account, too_many.clone(), None).await,
+            Err(ChatListWindowError::App(error))
+                if matches!(error.as_ref(), AppError::InvalidChatListQuery(ChatListQueryError::TooManyGroupIds))
+        ));
+        assert!(matches!(
+            f.runtime.chat_list_ids(account, too_many.clone()).await,
+            Err(AppError::InvalidChatListQuery(
+                ChatListQueryError::TooManyGroupIds
+            ))
+        ));
+        assert!(matches!(
+            f.runtime
+                .chat_list_ids(
+                    account,
+                    filtered(ChatListFilter::GroupIds(vec!["zz".into()]))
+                )
+                .await,
+            Err(AppError::Hex(_))
+        ));
+        assert!(matches!(
+            f.runtime.open_chat_list_window(account, messages.clone(), None).await,
+            Err(ChatListWindowError::App(error))
+                if matches!(error.as_ref(), AppError::InvalidChatListQuery(ChatListQueryError::MessageTextInWindow))
+        ));
+    }
     assert_eq!(
         f.runtime
             .chat_list_ids("alice", messages)
