@@ -838,13 +838,12 @@ impl SqliteSharedStorage {
             }
         } else {
             for ids in account_ids.chunks(crate::SQLITE_BIND_PARAMETER_CHUNK) {
-                let placeholders = std::iter::repeat_n("?", ids.len())
-                    .collect::<Vec<_>>()
-                    .join(",");
+                let placeholders = crate::in_placeholders(ids.len());
                 let sql = format!(
                     "SELECT account_id_hex, npub, profile_json FROM directory_users WHERE account_id_hex IN ({placeholders})"
                 );
-                let mut statement = conn.prepare_cached(&sql).storage()?;
+                // Varying IN-list lengths must not evict cached hot queries.
+                let mut statement = conn.prepare(&sql).storage()?;
                 for row in statement
                     .query_map(params_from_iter(ids), read_row)
                     .storage()?
@@ -874,11 +873,10 @@ impl SqliteSharedStorage {
         let conn = self.lock()?;
         let mut profiles = Vec::new();
         for ids in account_ids.chunks(crate::SQLITE_BIND_PARAMETER_CHUNK) {
-            let placeholders = std::iter::repeat_n("?", ids.len())
-                .collect::<Vec<_>>()
-                .join(",");
+            let placeholders = crate::in_placeholders(ids.len());
+            // Varying IN-list lengths must not evict cached hot queries.
             let mut statement = conn
-                .prepare_cached(&format!(
+                .prepare(&format!(
                     "SELECT account_id_hex, npub, profile_json FROM directory_users
                  WHERE account_id_hex IN ({placeholders})"
                 ))

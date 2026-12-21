@@ -207,16 +207,15 @@ impl SqliteSharedStorage {
         let tx = conn.transaction().storage()?;
         let mut results = Vec::new();
         for chunk in unique.chunks(SQLITE_BIND_PARAMETER_CHUNK) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
+            let placeholders = crate::in_placeholders(chunk.len());
             let sql = format!(
                 "SELECT {SELECT_COLUMNS}
                  FROM relay_nip11_cache
                  WHERE relay_url IN ({placeholders})
                  ORDER BY relay_url"
             );
-            let mut stmt = tx.prepare_cached(&sql).storage()?;
+            // Varying IN-list lengths must not evict cached hot queries.
+            let mut stmt = tx.prepare(&sql).storage()?;
             let rows = stmt
                 .query_map(params_from_iter(chunk), decode_row)
                 .storage()?;

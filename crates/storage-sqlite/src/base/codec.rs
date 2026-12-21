@@ -353,7 +353,15 @@ pub(crate) fn unix_now_seconds() -> u64 {
 
 /// Build a comma-separated placeholder list (`"?, ?, ..."`) for SQL `IN (...)` clauses.
 pub(crate) fn in_placeholders(len: usize) -> String {
-    std::iter::repeat_n("?", len).collect::<Vec<_>>().join(", ")
+    if len == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(len.saturating_mul(3).saturating_sub(2));
+    out.push('?');
+    for _ in 1..len {
+        out.push_str(", ?");
+    }
+    out
 }
 
 /// Current wall-clock seconds since the Unix epoch, saturating at `i64::MAX`.
@@ -494,5 +502,13 @@ mod tests {
             assert_eq!(mapped.to_string(), expected.to_string(), "{name}");
             assert_eq!(mapped.is_transient(), busy, "{name}");
         }
+    }
+
+    #[test]
+    fn in_placeholders_formats_exact_comma_separated_list() {
+        assert_eq!(in_placeholders(0), "");
+        assert_eq!(in_placeholders(1), "?");
+        assert_eq!(in_placeholders(2), "?, ?");
+        assert_eq!(in_placeholders(5), "?, ?, ?, ?, ?");
     }
 }

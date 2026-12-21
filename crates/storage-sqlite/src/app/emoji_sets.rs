@@ -251,7 +251,7 @@ impl SqliteAppStorage {
         self.connection.with_deferred_read_only(|conn| {
             let coordinates = {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT s.coordinate FROM app_emoji_sets s
                          LEFT JOIN app_installed_emoji_sets i ON i.coordinate = s.coordinate
                          WHERE (?1 = 0 OR i.coordinate IS NOT NULL)
@@ -450,7 +450,7 @@ impl SqliteAppStorage {
     pub fn installed_custom_emoji(&self) -> StorageResult<Vec<StoredInstalledEmojiRow>> {
         self.connection.with_read_only(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT e.set_coordinate, s.title, s.author_pubkey_hex, e.shortcode,
                             e.sha256, e.mime, e.width, e.height, e.frames, e.byte_len
                      FROM app_installed_emoji e
@@ -613,7 +613,7 @@ fn emoji_set_tx(conn: &Connection, coordinate: &str) -> StorageResult<Option<Sto
         .map_err(|err| StorageError::Serialization(err.to_string()))?;
     let emoji = {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT shortcode, url FROM app_emoji_set_entries
                  WHERE set_coordinate = ?1 ORDER BY position ASC",
             )
@@ -645,7 +645,7 @@ fn emoji_set_tx(conn: &Connection, coordinate: &str) -> StorageResult<Option<Sto
 
 fn installed_coordinates_tx(conn: &Connection) -> StorageResult<Vec<String>> {
     let mut stmt = conn
-        .prepare("SELECT coordinate FROM app_installed_emoji_sets ORDER BY position ASC")
+        .prepare_cached("SELECT coordinate FROM app_installed_emoji_sets ORDER BY position ASC")
         .storage()?;
     stmt.query_map([], |row| row.get::<_, String>(0))
         .storage()?
@@ -670,7 +670,7 @@ fn installed_sets_tx(
     only: Option<&str>,
 ) -> StorageResult<Vec<StoredInstalledEmojiSet>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT s.coordinate, s.kind, s.author_pubkey_hex, s.identifier, s.event_id_hex,
                     s.created_at, s.title, s.description, s.installed_at,
                     COUNT(e.shortcode), COALESCE(SUM(e.byte_len), 0)
