@@ -1792,6 +1792,27 @@ mod tests {
         }
     }
 
+    #[track_caller]
+    fn assert_closed_source_expired(source: &Path, state_dir: &Path) {
+        assert!(
+            crate::NoopRecorder
+                .expire_file_before(source, u64::MAX, &mut |p| retention::expire_closed_source(
+                    p, state_dir
+                ))
+                .unwrap()
+        );
+    }
+
+    #[track_caller]
+    fn retry_first_batch(worker: &mut LocalAuditDelivery) -> FakeReceiver {
+        let mut sink = FakeReceiver {
+            next: Some(ReceiverResult::Retryable),
+            ..Default::default()
+        };
+        assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Retryable);
+        sink
+    }
+
     #[test]
     fn prepare_survives_restart_and_missing_ack_replays_identical_bodies() {
         let (_dir, active, state_dir, recorder) = setup();
@@ -1971,11 +1992,7 @@ mod tests {
         record(&recorder, "one");
         let original = fs::read(&active).unwrap();
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver {
-            next: Some(ReceiverResult::Retryable),
-            ..Default::default()
-        };
-        assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Retryable);
+        let mut sink = retry_first_batch(&mut worker);
         let first = sink.batches[0].clone();
         assert_eq!(first.bodies.concat(), original);
         drop(worker);
@@ -1999,11 +2016,7 @@ mod tests {
         let (_dir, active, state_dir, recorder) = setup();
         record(&recorder, "one");
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver {
-            next: Some(ReceiverResult::Retryable),
-            ..Default::default()
-        };
-        assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Retryable);
+        let mut sink = retry_first_batch(&mut worker);
         let prepared_end = sink.batches[0].token.end();
         // Rewrite a byte beyond the 192-byte head fingerprint, preserving inode
         // and length. The range digest must catch the change before any send.
@@ -2027,11 +2040,7 @@ mod tests {
         let (_dir, active, state_dir, recorder) = setup();
         record(&recorder, "one");
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver {
-            next: Some(ReceiverResult::Retryable),
-            ..Default::default()
-        };
-        assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Retryable);
+        let mut sink = retry_first_batch(&mut worker);
         let mut file = OpenOptions::new().write(true).open(&active).unwrap();
         file.seek(SeekFrom::Start(1)).unwrap();
         file.write_all(b"X").unwrap();
@@ -2557,19 +2566,22 @@ mod tests {
         assert_eq!(delivered, fresh);
     }
 
+    fn corrupt_segment_preserving_mtime(sealed: &Path) {
+        let original = fs::metadata(sealed).unwrap().modified().unwrap();
+        let mut bytes = fs::read(sealed).unwrap();
+        bytes[1] = b'X';
+        let file = OpenOptions::new().write(true).open(sealed).unwrap();
+        (&file).write_all(&bytes).unwrap();
+        file.set_modified(original).unwrap();
+    }
+
     #[test]
     fn rewrite_that_restores_mtime_is_reread_instead_of_retried_forever() {
         let (_dir, active, state_dir, recorder) = setup();
         let sealed = seal_segments(&recorder, &active, 1, 1).remove(0);
         drop(LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap());
         // As `cp -p` or `rsync -t` would: same name, inode, length and mtime.
-        let original = fs::metadata(&sealed).unwrap().modified().unwrap();
-        let mut bytes = fs::read(&sealed).unwrap();
-        bytes[1] = b'X';
-        let file = OpenOptions::new().write(true).open(&sealed).unwrap();
-        (&file).write_all(&bytes).unwrap();
-        file.set_modified(original).unwrap();
-        drop(file);
+        corrupt_segment_preserving_mtime(&sealed);
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
         let mut sink = FakeReceiver::default();
         assert_ne!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Retryable);
@@ -2593,13 +2605,7 @@ mod tests {
         drop(worker);
         // Let the change-time clock tick past the original write.
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let original = fs::metadata(&sealed).unwrap().modified().unwrap();
-        let mut bytes = fs::read(&sealed).unwrap();
-        bytes[1] = b'X';
-        let file = OpenOptions::new().write(true).open(&sealed).unwrap();
-        (&file).write_all(&bytes).unwrap();
-        file.set_modified(original).unwrap();
-        drop(file);
+        corrupt_segment_preserving_mtime(&sealed);
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
         drain(&mut worker, &mut FakeReceiver::default());
         // The rewrite is a new generation, read from its first byte.
@@ -2695,11 +2701,7 @@ mod tests {
             let (_dir, active, state_dir, recorder) = setup();
             record(&recorder, "one");
             let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-            let mut sink = FakeReceiver {
-                next: Some(ReceiverResult::Retryable),
-                ..Default::default()
-            };
-            assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Retryable);
+            let mut sink = retry_first_batch(&mut worker);
             worker.state.journals[0].blocked = Some(reason.into());
             let mut legacy = serde_json::to_value(&worker.state).unwrap();
             if version == 1 {
@@ -3011,11 +3013,7 @@ mod tests {
         let (_dir, active, state_dir, recorder) = setup();
         record(&recorder, "one");
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver {
-            next: Some(ReceiverResult::Retryable),
-            ..Default::default()
-        };
-        assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Retryable);
+        let mut sink = retry_first_batch(&mut worker);
         recorder.rotate().unwrap();
         assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Gap);
         assert_eq!(worker.gaps()[0].reason, GapReason::MissingSource);
@@ -3044,11 +3042,7 @@ mod tests {
         let (_dir, active, state_dir, recorder) = setup();
         record(&recorder, "one");
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver {
-            next: Some(ReceiverResult::Retryable),
-            ..Default::default()
-        };
-        assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Retryable);
+        let mut sink = retry_first_batch(&mut worker);
         let prepared_end = worker.state.journals[0].prepared.as_ref().unwrap().end;
         let file = OpenOptions::new().write(true).open(&active).unwrap();
         file.set_len(prepared_end - 1).unwrap();
@@ -3246,13 +3240,7 @@ mod tests {
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
         drain(&mut worker, &mut FakeReceiver::default());
         drop(recorder);
-        assert!(
-            crate::NoopRecorder
-                .expire_file_before(&active, u64::MAX, &mut |p| retention::expire_closed_source(
-                    p, &state_dir
-                ))
-                .unwrap()
-        );
+        assert_closed_source_expired(&active, &state_dir);
         assert_eq!(
             worker.prepare_once().unwrap(),
             Preparation::Step(DeliveryStep::Idle)
@@ -3275,15 +3263,7 @@ mod tests {
                 let _ = prepared_batch(&mut worker);
             }
             drop(recorder);
-            assert!(
-                crate::NoopRecorder
-                    .expire_file_before(
-                        &active,
-                        u64::MAX,
-                        &mut |p| retention::expire_closed_source(p, &state_dir)
-                    )
-                    .unwrap()
-            );
+            assert_closed_source_expired(&active, &state_dir);
             // The loss is recorded before the unlink, so discovery finds
             // nothing missing afterwards.
             assert_eq!(
@@ -3442,6 +3422,18 @@ mod tests {
         }
     }
 
+    fn overwrite_segment_head(sealed: &Path) -> u64 {
+        let mut bytes = fs::read(sealed).unwrap();
+        bytes[0] = b' ';
+        fs::OpenOptions::new()
+            .write(true)
+            .open(sealed)
+            .unwrap()
+            .write_all(&bytes)
+            .unwrap();
+        bytes.len() as u64
+    }
+
     #[test]
     fn age_expiry_of_changed_bytes_on_a_known_inode_records_their_loss() {
         let (_dir, active, state_dir, recorder) = setup();
@@ -3449,14 +3441,7 @@ mod tests {
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
         let mut sink = FakeReceiver::default();
         drain(&mut worker, &mut sink);
-        let mut bytes = fs::read(&sealed).unwrap();
-        bytes[0] = b' ';
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&sealed)
-            .unwrap()
-            .write_all(&bytes)
-            .unwrap();
+        let length = overwrite_segment_head(&sealed);
         assert!(retention::expire_closed_source(&sealed, &state_dir).unwrap());
         drain(&mut worker, &mut sink);
         // The delivered generation retires without a gap; the bytes that
@@ -3464,7 +3449,7 @@ mod tests {
         let gaps = worker.gaps();
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].reason, GapReason::ExpiredUndelivered);
-        assert_eq!((gaps[0].start, gaps[0].end), (0, Some(bytes.len() as u64)));
+        assert_eq!((gaps[0].start, gaps[0].end), (0, Some(length)));
     }
 
     #[test]
@@ -3496,14 +3481,7 @@ mod tests {
         let sealed = seal_segments(&recorder, &active, 1, 1).remove(0);
         worker.discover().unwrap();
         let cursor = fs::read(state_dir.join("local-delivery.json")).unwrap();
-        let mut bytes = fs::read(&sealed).unwrap();
-        bytes[0] = b' ';
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&sealed)
-            .unwrap()
-            .write_all(&bytes)
-            .unwrap();
+        overwrite_segment_head(&sealed);
         let error = retention::expire_with(
             &sealed,
             &state_dir,
@@ -3588,13 +3566,7 @@ mod tests {
         };
         assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Split);
         drop(recorder);
-        assert!(
-            crate::NoopRecorder
-                .expire_file_before(&active, u64::MAX, &mut |p| {
-                    retention::expire_closed_source(p, &state_dir)
-                })
-                .unwrap()
-        );
+        assert_closed_source_expired(&active, &state_dir);
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
         let recorder = open_test_recorder(&active);
         record(&recorder, "after-split");
@@ -3686,13 +3658,7 @@ mod tests {
             .join(format!("audit-{TEST_ENGINE_ID}-v5-seg000003.jsonl"));
         fs::rename(&active, &sealed).unwrap();
         let _new = open_test_recorder(&active);
-        assert!(
-            crate::NoopRecorder
-                .expire_file_before(&sealed, u64::MAX, &mut |p| retention::expire_closed_source(
-                    p, &state_dir
-                ))
-                .unwrap()
-        );
+        assert_closed_source_expired(&sealed, &state_dir);
         let before = sink.batches.len();
         drain(&mut worker, &mut sink);
         assert!(worker.gaps().is_empty());
@@ -3730,15 +3696,7 @@ mod tests {
             );
             assert_eq!(source_paths(&active).unwrap().len(), 1);
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
-            assert!(
-                crate::NoopRecorder
-                    .expire_file_before(
-                        &active,
-                        u64::MAX,
-                        &mut |p| retention::expire_closed_source(p, &state_dir)
-                    )
-                    .unwrap()
-            );
+            assert_closed_source_expired(&active, &state_dir);
             assert_eq!(
                 worker.prepare_once().unwrap(),
                 Preparation::Step(DeliveryStep::Idle)
@@ -3810,13 +3768,7 @@ mod tests {
         assert!(!active.exists());
         let sealed = source_paths(&active).unwrap().pop().unwrap();
         assert_eq!(fs::read(&sealed).unwrap(), bytes);
-        assert!(
-            crate::NoopRecorder
-                .expire_file_before(&sealed, u64::MAX, &mut |p| retention::expire_closed_source(
-                    p, &state_dir
-                ))
-                .unwrap()
-        );
+        assert_closed_source_expired(&sealed, &state_dir);
         assert_eq!(
             worker.prepare_once().unwrap(),
             Preparation::Step(DeliveryStep::Idle)
@@ -3847,13 +3799,7 @@ mod tests {
         let sealed = source_paths(&active).unwrap().pop().unwrap();
         assert_eq!(fs::read(&sealed).unwrap(), bytes);
         fs::remove_dir(state_dir.join("local-delivery.json.tmp")).unwrap();
-        assert!(
-            crate::NoopRecorder
-                .expire_file_before(&sealed, u64::MAX, &mut |p| retention::expire_closed_source(
-                    p, &state_dir
-                ))
-                .unwrap()
-        );
+        assert_closed_source_expired(&sealed, &state_dir);
         assert_eq!(
             worker.prepare_once().unwrap(),
             Preparation::Step(DeliveryStep::Idle)

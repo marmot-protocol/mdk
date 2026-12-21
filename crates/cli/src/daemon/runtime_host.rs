@@ -155,6 +155,18 @@ pub(crate) async fn handle_app_runtime_nip46_request(
     Some(crate::command_output_result(cli.json, output))
 }
 
+async fn write_pairing_offer(stream: &mut (impl AsyncWrite + Unpin), uri: String) -> bool {
+    write_stream_response_within(
+        stream,
+        &DaemonStreamResponse::ok(serde_json::json!({
+            "type": "pairing_offer",
+            "uri": uri,
+        })),
+        DAEMON_RESPONSE_WRITE_TIMEOUT,
+    )
+    .await
+}
+
 pub(crate) async fn handle_nip46_pair_connection(
     cli: Box<Cli>,
     stream: &mut UnixStream,
@@ -197,16 +209,7 @@ pub(crate) async fn handle_nip46_pair_connection(
     let result = loop {
         tokio::select! {
             Some(uri) = offer_rx.recv() => {
-                if !write_stream_response_within(
-                    &mut write_half,
-                    &DaemonStreamResponse::ok(serde_json::json!({
-                        "type": "pairing_offer",
-                        "uri": uri,
-                    })),
-                    DAEMON_RESPONSE_WRITE_TIMEOUT,
-                )
-                .await
-                {
+                if !write_pairing_offer(&mut write_half, uri).await {
                     return Ok(());
                 }
             }
@@ -221,16 +224,7 @@ pub(crate) async fn handle_nip46_pair_connection(
         }
     };
     while let Ok(uri) = offer_rx.try_recv() {
-        if !write_stream_response_within(
-            &mut write_half,
-            &DaemonStreamResponse::ok(serde_json::json!({
-                "type": "pairing_offer",
-                "uri": uri,
-            })),
-            DAEMON_RESPONSE_WRITE_TIMEOUT,
-        )
-        .await
-        {
+        if !write_pairing_offer(&mut write_half, uri).await {
             return Ok(());
         }
     }
