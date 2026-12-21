@@ -27,12 +27,7 @@ use cgka_traits::group::ProtocolProfile;
 use cgka_traits::group_recovery::{GroupMemberRecovery, GroupRecoveryBody, GroupRecoveryMessage};
 use cgka_traits::storage::GroupStorage as _;
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; 32];
-    let n = name.len().min(32);
-    out[..n].copy_from_slice(&name[..n]);
-    out
-}
+use super::canonical_scenarios::pad32;
 
 fn retained_topology_for_accounts(entries: &[(&str, &str)], relay_id: &str) -> ScenarioTopologyV2 {
     let accounts = entries

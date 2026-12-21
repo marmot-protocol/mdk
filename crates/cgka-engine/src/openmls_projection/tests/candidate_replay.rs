@@ -569,6 +569,22 @@ fn retained_intent(group_id: &GroupId, id: &[u8]) -> QueuedOutboundIntent {
     }
 }
 
+fn replay(
+    storage: &SqliteAccountStorage,
+    group_id: &GroupId,
+    messages: &[TransportMessage],
+    own: &super::PrevalidatedOwnCommits,
+) -> Result<super::OpenMlsReplayOutput, super::OpenMlsProjectionError> {
+    super::replay_openmls_messages_prevalidated_output(
+        storage,
+        &crate::snapshot_guard::Rewinds::default(),
+        group_id,
+        messages,
+        own,
+        ReplayProfilePolicy::default(),
+    )
+}
+
 /// Survey the observer's graph exactly as the deferred-peel sweep does,
 /// under the rewind allowance the caller wants to give enumeration.
 fn peel(
@@ -821,6 +837,21 @@ fn select_at(
         100_000,
     )
     .unwrap()
+}
+
+fn apply_selected(
+    storage: &SqliteAccountStorage,
+    group_id: &GroupId,
+    selected: &super::CanonicalizationResult,
+    applied_at: Timestamp,
+) -> Result<Vec<super::OpenMlsReplayObservation>, super::OpenMlsProjectionError> {
+    super::apply_openmls_canonicalization_result(
+        storage,
+        group_id,
+        selected,
+        V1_MAX_REWIND_COMMITS,
+        applied_at,
+    )
 }
 
 #[test]
@@ -1264,16 +1295,6 @@ fn replay_transaction_preserves_results_and_restores_after_error_and_panic() {
     let before = replay_state(&storage, &group_id);
     let ledger = storage.list_messages(&group_id, EpochId(0)).unwrap();
     let own = super::PrevalidatedOwnCommits::default();
-    let replay = |messages: &[TransportMessage]| {
-        super::replay_openmls_messages_prevalidated_output(
-            &storage,
-            &crate::snapshot_guard::Rewinds::default(),
-            &group_id,
-            messages,
-            &own,
-            ReplayProfilePolicy::default(),
-        )
-    };
     let check = || {
         assert!(
             replay_state(&storage, &group_id) == before,
@@ -1313,7 +1334,7 @@ fn replay_transaction_preserves_results_and_restores_after_error_and_panic() {
             ReplayProfilePolicy::default(),
         )
         .unwrap();
-        let changed = replay(messages).unwrap();
+        let changed = replay(&storage, &group_id, messages, &own).unwrap();
         assert!(
             previous == changed,
             "transaction changed replay observations"
@@ -1326,7 +1347,7 @@ fn replay_transaction_preserves_results_and_restores_after_error_and_panic() {
     invalid.payload = vec![0xff];
     let messages = [rivals[0].clone(), invalid];
     assert!(matches!(
-        replay(&messages),
+        replay(&storage, &group_id, &messages, &own),
         Err(super::OpenMlsProjectionError::Decode(_))
     ));
     check();
@@ -1334,7 +1355,7 @@ fn replay_transaction_preserves_results_and_restores_after_error_and_panic() {
     storage
         .with_transaction(|_| -> Result<(), super::OpenMlsProjectionError> {
             assert!(matches!(
-                replay(&messages),
+                replay(&storage, &group_id, &messages, &own),
                 Err(super::OpenMlsProjectionError::Decode(_))
             ));
             check();
@@ -1343,7 +1364,9 @@ fn replay_transaction_preserves_results_and_restores_after_error_and_panic() {
         .unwrap();
     let check_caught_panic = || {
         PANIC_AFTER_REPLAY.set(true);
-        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay(&rivals[..1])));
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            replay(&storage, &group_id, &rivals[..1], &own)
+        }));
         assert!(panic.is_err());
         check();
     };
@@ -1358,7 +1381,7 @@ fn replay_transaction_preserves_results_and_restores_after_error_and_panic() {
         .unwrap();
     check();
     // A fresh successful call proves transaction ownership was released.
-    replay(&rivals[..1]).unwrap();
+    replay(&storage, &group_id, &rivals[..1], &own).unwrap();
     check();
 }
 
@@ -1378,14 +1401,7 @@ fn replay_transaction_measurement() {
             let start = std::time::Instant::now();
             for rival in &rivals {
                 let output = if batched {
-                    super::replay_openmls_messages_prevalidated_output(
-                        &storage,
-                        &crate::snapshot_guard::Rewinds::default(),
-                        &group_id,
-                        std::slice::from_ref(rival),
-                        &own,
-                        ReplayProfilePolicy::default(),
-                    )
+                    replay(&storage, &group_id, std::slice::from_ref(rival), &own)
                 } else {
                     super::replay_openmls_messages_probe(
                         &storage,
@@ -1555,14 +1571,8 @@ fn own_checkpoint_apply_parity() {
         selected.accepted_commits,
         [&first, &remote, &last].map(|message| hex::encode(message.id.as_slice()))
     );
-    let observations = super::apply_openmls_canonicalization_result(
-        &storage,
-        &group_id,
-        &selected,
-        V1_MAX_REWIND_COMMITS,
-        Timestamp(1),
-    )
-    .expect("an accepted own/remote/own branch must apply");
+    let observations = apply_selected(&storage, &group_id, &selected, Timestamp(1))
+        .expect("an accepted own/remote/own branch must apply");
     assert_eq!(replay_state(&storage, &group_id).1, expected);
     assert!(
         observations.iter().any(|observation| matches!(
@@ -1610,27 +1620,14 @@ fn own_checkpoint_checks_parent() {
     adopt_branch(&storage, &group_id, &sibling);
     let wrong_parent = replay_state(&storage, &group_id);
     let ledger = storage.list_messages(&group_id, EpochId(0)).unwrap();
-    let replay = super::replay_openmls_messages_prevalidated_output(
-        &storage,
-        &crate::snapshot_guard::Rewinds::default(),
-        &group_id,
-        &[next],
-        &inputs.own_commits,
-        ReplayProfilePolicy::default(),
-    );
+    let replay = replay(&storage, &group_id, &[next], &inputs.own_commits);
     assert!(
         matches!(&replay, Err(super::OpenMlsProjectionError::Replay(reason))
             if reason.starts_with("authenticate own commit parent:")),
         "own checkpoint must authenticate its source parent: {replay:?}"
     );
     assert_eq!(replay_state(&storage, &group_id), wrong_parent);
-    let applied = super::apply_openmls_canonicalization_result(
-        &storage,
-        &group_id,
-        &selected,
-        V1_MAX_REWIND_COMMITS,
-        Timestamp(1),
-    );
+    let applied = apply_selected(&storage, &group_id, &selected, Timestamp(1));
     assert!(
         matches!(&applied, Err(super::OpenMlsProjectionError::Replay(reason))
             if reason.starts_with("authenticate own commit parent:")),
@@ -1697,14 +1694,7 @@ fn check_restored_tip(path: RestorePath, lifecycle: SenderLifecycle, capacity: O
         vec![hex::encode(commit.id.as_slice())]
     );
     let applied_at = Timestamp(1_700_000_000);
-    super::apply_openmls_canonicalization_result(
-        &storage,
-        &group_id,
-        &selected,
-        V1_MAX_REWIND_COMMITS,
-        applied_at,
-    )
-    .unwrap();
+    apply_selected(&storage, &group_id, &selected, applied_at).unwrap();
     assert_eq!(replay_state(&storage, &group_id).1, expected);
     // A scheduler's ordinary completion/failure must not release the durable
     // cryptographic gate for an epoch whose ratchet was restored.
@@ -1896,14 +1886,7 @@ fn check_restored_tip(path: RestorePath, lifecycle: SenderLifecycle, capacity: O
         cgka_traits::ingest::IngestOutcome::Processed
     ));
     let unchanged = select_at(&storage, &group_id, source_epoch + 2);
-    super::apply_openmls_canonicalization_result(
-        &storage,
-        &group_id,
-        &unchanged,
-        V1_MAX_REWIND_COMMITS,
-        Timestamp(1),
-    )
-    .unwrap();
+    apply_selected(&storage, &group_id, &unchanged, Timestamp(1)).unwrap();
     assert_eq!(
         maintenance
             .list_maintenance_obligations_for_group(&group_id)
@@ -2057,27 +2040,14 @@ fn own_private_checkpoint_refused() {
     // A genuine locally confirmed ciphertext is still not authenticated by
     // OpenMLS's OwnPrivateMessage classification. Neither replay seam may
     // turn that classification into permission to restore a checkpoint.
-    let replay = super::replay_openmls_messages_prevalidated_output(
-        &storage,
-        &crate::snapshot_guard::Rewinds::default(),
-        &group_id,
-        &[message],
-        &inputs.own_commits,
-        ReplayProfilePolicy::default(),
-    );
+    let replay = replay(&storage, &group_id, &[message], &inputs.own_commits);
     assert!(matches!(
         replay,
         Err(super::OpenMlsProjectionError::Replay(reason))
             if reason == "own checkpoint requires an authenticated public commit"
     ));
     assert_eq!(replay_state(&storage, &group_id), before);
-    let apply = super::apply_openmls_canonicalization_result(
-        &storage,
-        &group_id,
-        &selected,
-        V1_MAX_REWIND_COMMITS,
-        Timestamp(1),
-    );
+    let apply = apply_selected(&storage, &group_id, &selected, Timestamp(1));
     assert!(matches!(
         apply,
         Err(super::OpenMlsProjectionError::Replay(reason))
@@ -2166,14 +2136,8 @@ fn own_pathless_replay() {
         selected.accepted_commits,
         vec![hex::encode(message.id.as_slice())]
     );
-    super::apply_openmls_canonicalization_result(
-        &storage,
-        &group_id,
-        &selected,
-        V1_MAX_REWIND_COMMITS,
-        Timestamp(1),
-    )
-    .expect("authenticated pathless own commit must apply through its checkpoint");
+    apply_selected(&storage, &group_id, &selected, Timestamp(1))
+        .expect("authenticated pathless own commit must apply through its checkpoint");
     assert_eq!(replay_state(&storage, &group_id).1, expected);
     assert_eq!(
         storage.get_message(&message.id).unwrap().state,
@@ -2326,13 +2290,7 @@ fn a_lost_own_commit_checkpoint_halts_enumeration_and_keeps_the_fork() {
         assert!(result.selected_branch_id.is_none() && result.accepted_commits.is_empty());
         assert!(slot.is_none());
     }
-    let applied = super::apply_openmls_canonicalization_result(
-        &alice_storage,
-        &group_id,
-        &selected,
-        V1_MAX_REWIND_COMMITS,
-        Timestamp(1),
-    );
+    let applied = apply_selected(&alice_storage, &group_id, &selected, Timestamp(1));
     assert!(matches!(
         applied,
         Err(super::OpenMlsProjectionError::MissingOwnCommitCheckpoint)
@@ -2993,13 +2951,11 @@ fn candidate_probe_drops_forbidden_safe_aad_proposal_without_blocking_honest_com
     }));
 
     // Direct replay without a candidate drop sink still fails closed.
-    let direct = super::replay_openmls_messages_prevalidated_output(
+    let direct = replay(
         &bob_storage,
-        &crate::snapshot_guard::Rewinds::default(),
         &group_id,
         std::slice::from_ref(&forbidden_msg),
         &super::PrevalidatedOwnCommits::default(),
-        ReplayProfilePolicy::default(),
     );
     assert!(matches!(
         direct,

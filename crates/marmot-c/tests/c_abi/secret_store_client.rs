@@ -11,8 +11,100 @@ use marmot_c::{
     marmot_client_shutdown,
 };
 
-/// The host's vault, reached through `user_data`.
-static ENTRIES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+pub(super) trait LabelVault {
+    fn entries() -> &'static Mutex<Vec<(String, String)>>;
+
+    unsafe extern "C" fn has(_user_data: *mut c_void, key: *const c_char, out: *mut u8) -> u32 {
+        let key = unsafe { CStr::from_ptr(key) }.to_str().unwrap().to_owned();
+        let present = Self::entries()
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(k, _)| *k == key);
+        unsafe { out.write(u8::from(present)) };
+        MarmotSecretStoreStatus::Ok as u32
+    }
+
+    unsafe extern "C" fn write_secret(
+        _user_data: *mut c_void,
+        label: *const c_char,
+        _account: *const c_char,
+        secret: *const c_char,
+    ) -> u32 {
+        let label = unsafe { CStr::from_ptr(label) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let secret = unsafe { CStr::from_ptr(secret) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        Self::entries().lock().unwrap().push((label, secret));
+        MarmotSecretStoreStatus::Ok as u32
+    }
+
+    unsafe extern "C" fn load_secret(
+        _user_data: *mut c_void,
+        label: *const c_char,
+        _account: *const c_char,
+        out: *mut *mut c_char,
+    ) -> u32 {
+        let label = unsafe { CStr::from_ptr(label) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let found = Self::entries()
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| *k == label)
+            .map(|(_, secret)| secret.clone());
+        let Some(secret) = found else {
+            return MarmotSecretStoreStatus::NotFound as u32;
+        };
+        unsafe { out.write(CString::new(secret).unwrap().into_raw()) };
+        MarmotSecretStoreStatus::Ok as u32
+    }
+
+    unsafe extern "C" fn remove_secret(
+        _user_data: *mut c_void,
+        label: *const c_char,
+        _account: *const c_char,
+    ) -> u32 {
+        let label = unsafe { CStr::from_ptr(label) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        Self::entries().lock().unwrap().retain(|(k, _)| *k != label);
+        MarmotSecretStoreStatus::Ok as u32
+    }
+
+    fn store(
+        user_data: *mut c_void,
+        destroy: unsafe extern "C" fn(*mut c_void),
+    ) -> MarmotSecretStore {
+        MarmotSecretStore {
+            user_data,
+            has_secret_for_label: Some(Self::has),
+            has_secret_for_account_id: Some(Self::has),
+            write_secret: Some(Self::write_secret),
+            load_secret: Some(Self::load_secret),
+            remove_secret: Some(Self::remove_secret),
+            free_secret: Some(free_secret),
+            destroy: Some(destroy),
+        }
+    }
+}
+
+struct ClientVault;
+
+impl LabelVault for ClientVault {
+    fn entries() -> &'static Mutex<Vec<(String, String)>> {
+        static ENTRIES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        &ENTRIES
+    }
+}
+
 static DESTROYED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn poll_until<T>(
@@ -31,67 +123,6 @@ pub(super) fn poll_until<T>(
     }
 }
 
-unsafe extern "C" fn has(_user_data: *mut c_void, key: *const c_char, out: *mut u8) -> u32 {
-    let key = unsafe { CStr::from_ptr(key) }.to_str().unwrap().to_owned();
-    let present = ENTRIES.lock().unwrap().iter().any(|(k, _)| *k == key);
-    unsafe { out.write(u8::from(present)) };
-    MarmotSecretStoreStatus::Ok as u32
-}
-
-unsafe extern "C" fn write_secret(
-    _user_data: *mut c_void,
-    label: *const c_char,
-    _account: *const c_char,
-    secret: *const c_char,
-) -> u32 {
-    let label = unsafe { CStr::from_ptr(label) }
-        .to_str()
-        .unwrap()
-        .to_owned();
-    let secret = unsafe { CStr::from_ptr(secret) }
-        .to_str()
-        .unwrap()
-        .to_owned();
-    ENTRIES.lock().unwrap().push((label, secret));
-    MarmotSecretStoreStatus::Ok as u32
-}
-
-unsafe extern "C" fn load_secret(
-    _user_data: *mut c_void,
-    label: *const c_char,
-    _account: *const c_char,
-    out: *mut *mut c_char,
-) -> u32 {
-    let label = unsafe { CStr::from_ptr(label) }
-        .to_str()
-        .unwrap()
-        .to_owned();
-    let found = ENTRIES
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|(k, _)| *k == label)
-        .map(|(_, secret)| secret.clone());
-    let Some(secret) = found else {
-        return MarmotSecretStoreStatus::NotFound as u32;
-    };
-    unsafe { out.write(CString::new(secret).unwrap().into_raw()) };
-    MarmotSecretStoreStatus::Ok as u32
-}
-
-unsafe extern "C" fn remove_secret(
-    _user_data: *mut c_void,
-    label: *const c_char,
-    _account: *const c_char,
-) -> u32 {
-    let label = unsafe { CStr::from_ptr(label) }
-        .to_str()
-        .unwrap()
-        .to_owned();
-    ENTRIES.lock().unwrap().retain(|(k, _)| *k != label);
-    MarmotSecretStoreStatus::Ok as u32
-}
-
 unsafe extern "C" fn free_secret(_user_data: *mut c_void, secret: *mut c_char) {
     drop(unsafe { CString::from_raw(secret) });
 }
@@ -107,16 +138,7 @@ fn a_host_store_opens_a_client_without_the_platform_keychain() {
     let relay = CString::new("wss://relay.example.org").unwrap();
     let relays = [relay.as_ptr()];
 
-    let store = MarmotSecretStore {
-        user_data: std::ptr::null_mut(),
-        has_secret_for_label: Some(has),
-        has_secret_for_account_id: Some(has),
-        write_secret: Some(write_secret),
-        load_secret: Some(load_secret),
-        remove_secret: Some(remove_secret),
-        free_secret: Some(free_secret),
-        destroy: Some(destroy),
-    };
+    let store = ClientVault::store(std::ptr::null_mut(), destroy);
 
     let mut client: *mut MarmotClient = std::ptr::null_mut();
     let status = unsafe {
@@ -157,16 +179,7 @@ fn a_failure_after_the_vtable_is_accepted_leaves_user_data_to_the_host() {
     // store was taken but before any handle reached the caller.
     let relays = [std::ptr::null()];
 
-    let store = MarmotSecretStore {
-        user_data: std::ptr::null_mut(),
-        has_secret_for_label: Some(has),
-        has_secret_for_account_id: Some(has),
-        write_secret: Some(write_secret),
-        load_secret: Some(load_secret),
-        remove_secret: Some(remove_secret),
-        free_secret: Some(free_secret),
-        destroy: Some(destroy_after_failure),
-    };
+    let store = ClientVault::store(std::ptr::null_mut(), destroy_after_failure);
 
     let mut client: *mut MarmotClient = std::ptr::dangling_mut();
     let status = unsafe {
@@ -231,18 +244,7 @@ fn client_name_constructor_validates_arguments_without_taking_store_ownership() 
         unsafe { &*(data as *const std::sync::atomic::AtomicUsize) }.fetch_add(1, Ordering::SeqCst);
     }
     let destroyed = std::sync::atomic::AtomicUsize::new(0);
-    let store = MarmotSecretStore {
-        user_data: (&destroyed as *const std::sync::atomic::AtomicUsize)
-            .cast_mut()
-            .cast(),
-        has_secret_for_label: Some(has),
-        has_secret_for_account_id: Some(has),
-        write_secret: Some(write_secret),
-        load_secret: Some(load_secret),
-        remove_secret: Some(remove_secret),
-        free_secret: Some(free_secret),
-        destroy: Some(count_destroy),
-    };
+    let store = ClientVault::store((&raw const destroyed).cast_mut().cast(), count_destroy);
     client = std::ptr::dangling_mut();
     let status = unsafe {
         marmot_c::marmot_client_new_with_client_name(
@@ -269,22 +271,20 @@ fn client_name_constructor_validates_arguments_without_taking_store_ownership() 
     );
 }
 
-#[test]
-fn combined_options_validate_before_transferring_store_ownership() {
+fn tracked_store(destroyed: &AtomicBool) -> MarmotSecretStore {
     unsafe extern "C" fn mark_destroyed(data: *mut c_void) {
         unsafe { &*(data as *const AtomicBool) }.store(true, Ordering::SeqCst);
     }
+    ClientVault::store(
+        (destroyed as *const AtomicBool).cast_mut().cast(),
+        mark_destroyed,
+    )
+}
+
+#[test]
+fn combined_options_validate_before_transferring_store_ownership() {
     let destroyed = AtomicBool::new(false);
-    let store = MarmotSecretStore {
-        user_data: (&destroyed as *const AtomicBool).cast_mut().cast(),
-        has_secret_for_label: Some(has),
-        has_secret_for_account_id: Some(has),
-        write_secret: Some(write_secret),
-        load_secret: Some(load_secret),
-        remove_secret: Some(remove_secret),
-        free_secret: Some(free_secret),
-        destroy: Some(mark_destroyed),
-    };
+    let store = tracked_store(&destroyed);
     let name = CString::new("whitenoise").unwrap();
     let root = tempfile::tempdir().unwrap();
     let path = CString::new(root.path().to_str().unwrap()).unwrap();
@@ -356,20 +356,8 @@ fn combined_options_validate_before_transferring_store_ownership() {
 
 #[test]
 fn a_deployment_constructor_opens_with_a_host_store() {
-    unsafe extern "C" fn mark_destroyed(data: *mut c_void) {
-        unsafe { &*(data as *const AtomicBool) }.store(true, Ordering::SeqCst);
-    }
     let destroyed = AtomicBool::new(false);
-    let store = MarmotSecretStore {
-        user_data: (&destroyed as *const AtomicBool).cast_mut().cast(),
-        has_secret_for_label: Some(has),
-        has_secret_for_account_id: Some(has),
-        write_secret: Some(write_secret),
-        load_secret: Some(load_secret),
-        remove_secret: Some(remove_secret),
-        free_secret: Some(free_secret),
-        destroy: Some(mark_destroyed),
-    };
+    let store = tracked_store(&destroyed);
     let root = tempfile::tempdir().unwrap();
     let path = CString::new(root.path().to_str().unwrap()).unwrap();
     let relay = CString::new("ws://127.0.0.1:1").unwrap();
@@ -408,20 +396,8 @@ fn a_deployment_constructor_opens_with_a_host_store() {
 
 #[test]
 fn a_null_deployment_is_rejected_before_the_store_is_taken() {
-    unsafe extern "C" fn mark_destroyed(data: *mut c_void) {
-        unsafe { &*(data as *const AtomicBool) }.store(true, Ordering::SeqCst);
-    }
     let destroyed = AtomicBool::new(false);
-    let store = MarmotSecretStore {
-        user_data: (&destroyed as *const AtomicBool).cast_mut().cast(),
-        has_secret_for_label: Some(has),
-        has_secret_for_account_id: Some(has),
-        write_secret: Some(write_secret),
-        load_secret: Some(load_secret),
-        remove_secret: Some(remove_secret),
-        free_secret: Some(free_secret),
-        destroy: Some(mark_destroyed),
-    };
+    let store = tracked_store(&destroyed);
     let root = tempfile::tempdir().unwrap();
     let path = CString::new(root.path().to_str().unwrap()).unwrap();
     let relay = CString::new("ws://127.0.0.1:1").unwrap();

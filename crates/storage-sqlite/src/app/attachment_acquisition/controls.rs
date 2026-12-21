@@ -371,6 +371,29 @@ impl SqliteAppStorage {
         )
     }
 
+    fn selected_attachment_hop(
+        &self,
+        group: &str,
+        selected: &crate::AttachmentHistoryEntry,
+        index: u32,
+        now: u64,
+    ) -> StorageResult<Option<String>> {
+        // Rows stay keyed by the ReInit hop the message was sent in.
+        let group = self.attachment_message_hop(group, &selected.message_id_hex)?;
+        let current = self.attachment_control_entry(
+            &group,
+            &selected.message_id_hex,
+            &selected.source_message_id_hex,
+            index,
+            now,
+        )?;
+        Ok(current
+            .is_some_and(|entry| {
+                entry.slot == selected.slot && entry.source_epoch == selected.source_epoch
+            })
+            .then_some(group))
+    }
+
     /// Like [`Self::request_automatic_attachment`], carrying a typed
     /// [`crate::PolicyBlockReason`] when runtime/account automatic fetch policy
     /// denies admission.
@@ -388,21 +411,10 @@ impl SqliteAppStorage {
         let index = u32::try_from(selected.attachment_index)
             .map_err(|_| invalid("invalid attachment index"))?;
         self.connection.with_transaction(|| {
-            // Rows stay keyed by the ReInit hop the message was sent in.
-            let group = self.attachment_message_hop(group, &selected.message_id_hex)?;
-            let group = group.as_str();
-            let current = self.attachment_control_entry(
-                group,
-                &selected.message_id_hex,
-                &selected.source_message_id_hex,
-                index,
-                now,
-            )?;
-            if !current.is_some_and(|entry| {
-                entry.slot == selected.slot && entry.source_epoch == selected.source_epoch
-            }) {
+            let Some(group) = self.selected_attachment_hop(group, selected, index, now)? else {
                 return Ok((None, false, false));
-            }
+            };
+            let group = group.as_str();
             self.lock()?.execute("UPDATE attachment_acquisition SET automatic_history=1
                 WHERE group_id_hex=?1 AND message_id_hex=?2 AND source_message_id_hex=?3 AND attachment_index=?4 AND automatic_history=0",
                 params![group,selected.message_id_hex,selected.source_message_id_hex,index]).storage()?;
@@ -645,21 +657,10 @@ impl SqliteAppStorage {
         let index = u32::try_from(selected.attachment_index)
             .map_err(|_| invalid("invalid attachment index"))?;
         self.connection.with_transaction(|| {
-            // Rows stay keyed by the ReInit hop the message was sent in.
-            let group = self.attachment_message_hop(group, &selected.message_id_hex)?;
-            let group = group.as_str();
-            let current = self.attachment_control_entry(
-                group,
-                &selected.message_id_hex,
-                &selected.source_message_id_hex,
-                index,
-                now,
-            )?;
-            if !current.is_some_and(|entry| {
-                entry.slot == selected.slot && entry.source_epoch == selected.source_epoch
-            }) {
+            let Some(group) = self.selected_attachment_hop(group, selected, index, now)? else {
                 return Ok(AttachmentDemand::Unavailable);
-            }
+            };
+            let group = group.as_str();
             let conn = self.lock()?;
             let suppressed: bool = conn
                 .query_row(

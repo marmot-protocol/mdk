@@ -239,104 +239,46 @@ mod tests {
     use super::*;
     use cgka_traits::app_components::RejectedSlotV1;
 
-    fn slot(byte: u8) -> cgka_traits::app_components::DeviceSlotId {
-        [byte; 32]
-    }
-
-    fn key(byte: u8) -> Vec<u8> {
-        vec![byte; 32]
-    }
-
     #[test]
     fn set_rejected_slot_with_key_keeps_existing_removed_slot_key_only() {
-        let s_removed = slot(1);
-        let s_removed_nokey = slot(2);
-        let s_not_me = slot(3);
-        let k1 = key(0x11);
-        let k2 = key(0x22);
-
+        use RejectedSlotReasonV1::{NotMe, Removed};
+        let s_removed = [1; 32];
+        let s_removed_nokey = [2; 32];
+        let s_not_me = [3; 32];
+        let k1 = vec![0x11; 32];
+        let k2 = vec![0x22; 32];
+        let record = |reason, rejected_at, tag_signature_key| RejectedSlotV1 {
+            reason,
+            rejected_at,
+            tag_signature_key,
+        };
         let mut parent = DeviceRosterV1::default();
-        parent.rejected_slots.insert(
-            s_removed,
-            RejectedSlotV1 {
-                reason: RejectedSlotReasonV1::Removed,
-                rejected_at: 10,
-                tag_signature_key: Some(k1.clone()),
-            },
-        );
-        parent.rejected_slots.insert(
-            s_removed_nokey,
-            RejectedSlotV1 {
-                reason: RejectedSlotReasonV1::Removed,
-                rejected_at: 10,
-                tag_signature_key: None,
-            },
-        );
-        parent.rejected_slots.insert(
-            s_not_me,
-            RejectedSlotV1 {
-                reason: RejectedSlotReasonV1::NotMe,
-                rejected_at: 10,
-                tag_signature_key: None,
-            },
-        );
-
-        let empty_added = BTreeSet::new();
-        let empty_resulting = BTreeSet::new();
-
-        // Refreshing an existing Removed record while preserving its exact tag signature key succeeds.
-        let keep_same = [(
-            DeviceRosterOperationV1::SetRejectedSlot(
-                s_removed,
-                RejectedSlotV1 {
-                    reason: RejectedSlotReasonV1::Removed,
-                    rejected_at: 20,
-                    tag_signature_key: Some(k1.clone()),
-                },
-            ),
-            false,
-        )];
-        validate_operations(&parent, &keep_same, &empty_added, &empty_resulting)
-            .expect("preserving existing Removed slot key must succeed");
-
-        // Changing a Removed record's key to a different key is refused.
-        let swap_key = [(
-            DeviceRosterOperationV1::SetRejectedSlot(
-                s_removed,
-                RejectedSlotV1 {
-                    reason: RejectedSlotReasonV1::Removed,
-                    rejected_at: 20,
-                    tag_signature_key: Some(k2),
-                },
-            ),
-            false,
-        )];
-        let err =
-            validate_operations(&parent, &swap_key, &empty_added, &empty_resulting).unwrap_err();
-        assert!(
-            matches!(&err, EngineError::Other(msg) if msg == "commit is invalid: device roster key binding: a removed record keeps only its slot's key"),
-            "unexpected error: {err:?}"
-        );
-
-        // Attaching a key to an existing keyless Removed or NotMe record is also refused.
-        for target_slot in [s_removed_nokey, s_not_me] {
-            let attach_key = [(
-                DeviceRosterOperationV1::SetRejectedSlot(
-                    target_slot,
-                    RejectedSlotV1 {
-                        reason: RejectedSlotReasonV1::Removed,
-                        rejected_at: 20,
-                        tag_signature_key: Some(k1.clone()),
-                    },
-                ),
-                false,
-            )];
-            let err = validate_operations(&parent, &attach_key, &empty_added, &empty_resulting)
-                .unwrap_err();
+        parent.rejected_slots.extend([
+            (s_removed, record(Removed, 10, Some(k1.clone()))),
+            (s_removed_nokey, record(Removed, 10, None)),
+            (s_not_me, record(NotMe, 10, None)),
+        ]);
+        let refresh = |slot, key| {
+            let set =
+                DeviceRosterOperationV1::SetRejectedSlot(slot, record(Removed, 20, Some(key)));
+            validate_operations(&parent, &[(set, false)], &BTreeSet::new(), &BTreeSet::new())
+        };
+        let assert_refused = |err| {
             assert!(
                 matches!(&err, EngineError::Other(msg) if msg == "commit is invalid: device roster key binding: a removed record keeps only its slot's key"),
                 "unexpected error: {err:?}"
             );
+        };
+
+        // Refreshing an existing Removed record while preserving its exact tag signature key succeeds.
+        refresh(s_removed, k1.clone()).expect("preserving existing Removed slot key must succeed");
+
+        // Changing a Removed record's key to a different key is refused.
+        assert_refused(refresh(s_removed, k2).unwrap_err());
+
+        // Attaching a key to an existing keyless Removed or NotMe record is also refused.
+        for target_slot in [s_removed_nokey, s_not_me] {
+            assert_refused(refresh(target_slot, k1.clone()).unwrap_err());
         }
     }
 }

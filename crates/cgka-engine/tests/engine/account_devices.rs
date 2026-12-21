@@ -44,10 +44,12 @@ use cgka_traits::app_components::{
     encode_components_list, encode_group_profile_v1,
 };
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
+use cgka_traits::engine::OutboundWelcome;
 use cgka_traits::engine::{
     CgkaEngine, CommitOrderingPriority, CreateGroupRequest, GroupEvent, KeyPackage, SendIntent,
     SendResult, SiblingKeyPackage,
 };
+use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory, ProposalRejectionCategory};
 use cgka_traits::message::StoredMessagePayload;
@@ -153,6 +155,38 @@ struct Device {
     storage: SqliteAccountStorage,
 }
 
+impl Device {
+    fn stage_evolution(
+        &mut self,
+        intent: SendIntent,
+    ) -> (TransportMessage, Vec<OutboundWelcome>, PendingStateRef) {
+        self.expect_evolution(intent, "expected GroupEvolution")
+    }
+
+    fn expect_evolution(
+        &mut self,
+        intent: SendIntent,
+        expectation: &str,
+    ) -> (TransportMessage, Vec<OutboundWelcome>, PendingStateRef) {
+        let SendResult::GroupEvolution {
+            msg,
+            welcomes,
+            pending,
+        } = self.engine.send(intent).unwrap()
+        else {
+            panic!("{expectation}")
+        };
+        (msg, welcomes, pending)
+    }
+
+    fn seal_founding(&mut self, created: SendResult) -> Vec<TransportMessage> {
+        let SendResult::FoundingGroupCreated { welcomes } = created else {
+            panic!("current-profile founding group")
+        };
+        seal_and_bind(&mut self.engine, &welcomes)
+    }
+}
+
 /// A current-profile device of `account`. Devices built from one label share
 /// the account identity and differ in their MLS signature keys.
 fn device(account: &[u8], advertises_account_devices: bool) -> Device {
@@ -180,13 +214,13 @@ fn manual_convergence_clock() -> ManualConvergenceClock {
     ManualConvergenceClock::new(1_000, wall_ms)
 }
 
-fn build_device(
-    storage: SqliteAccountStorage,
+fn device_builder(
+    storage: &SqliteAccountStorage,
     account: &[u8],
     extra: &[u16],
     peeler: Box<dyn TransportPeeler>,
     clock: Option<&ManualConvergenceClock>,
-) -> Device {
+) -> EngineBuilder<SqliteAccountStorage> {
     let mut supported: Vec<_> = default_group_components().into_iter().collect();
     supported.extend(extra.iter().copied());
     let mut builder = EngineBuilder::new(storage.clone())
@@ -199,7 +233,19 @@ fn build_device(
     if let Some(clock) = clock {
         builder = builder.convergence_clock(std::sync::Arc::new(clock.clone()));
     }
-    let engine = builder.build().unwrap();
+    builder
+}
+
+fn build_device(
+    storage: SqliteAccountStorage,
+    account: &[u8],
+    extra: &[u16],
+    peeler: Box<dyn TransportPeeler>,
+    clock: Option<&ManualConvergenceClock>,
+) -> Device {
+    let engine = device_builder(&storage, account, extra, peeler, clock)
+        .build()
+        .unwrap();
     Device { engine, storage }
 }
 
@@ -293,6 +339,32 @@ fn requires_account_devices(engine: &Engine<SqliteAccountStorage>, gid: &GroupId
     required(engine, gid).contains(ACCOUNT_DEVICES_COMPONENT_ID)
 }
 
+fn assert_welcome_deadline(phone: &Device, id: &MessageId, deadline: Timestamp) {
+    use cgka_engine::engine::OutboundWelcomeStatus;
+    assert!(matches!(
+        phone
+            .engine
+            .outbound_welcome_status(id, Timestamp(deadline.0 - 1))
+            .unwrap(),
+        OutboundWelcomeStatus::Owed { .. }
+    ));
+    assert_eq!(
+        phone.engine.outbound_welcome_status(id, deadline).unwrap(),
+        OutboundWelcomeStatus::PastDeadline
+    );
+}
+
+fn group_request(name: &str, members: Vec<KeyPackage>) -> CreateGroupRequest {
+    CreateGroupRequest {
+        name: name.into(),
+        description: String::new(),
+        members,
+        required_features: vec![],
+        app_components: vec![],
+        initial_admins: vec![],
+    }
+}
+
 /// `creator` founds a group with `members` through the engine alone: no
 /// required feature or component from the host decides whether it requires
 /// 0x800d. Returns the founding Welcomes, one per KeyPackage in order.
@@ -302,17 +374,10 @@ fn create(
     initial_admins: Vec<MemberId>,
 ) -> Result<(GroupId, Vec<TransportMessage>), EngineError> {
     let (gid, created) = creator.engine.create_group(CreateGroupRequest {
-        name: "account-devices".into(),
-        description: String::new(),
-        members,
-        required_features: vec![],
-        app_components: vec![],
         initial_admins,
+        ..group_request("account-devices", members)
     })?;
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("current-profile founding group")
-    };
-    Ok((gid, seal_and_bind(&mut creator.engine, &welcomes)))
+    Ok((gid, creator.seal_founding(created)))
 }
 
 /// `alice` founds a group with `members` and each of `joiners` joins from the
@@ -370,22 +435,46 @@ fn found_group_with_admins(
 
 /// Publish one of `sender`'s commits and return it routed to the group.
 fn send_commit(sender: &mut Device, intent: SendIntent, gid: &GroupId) -> TransportMessage {
-    let SendResult::GroupEvolution { msg, pending, .. } = sender.engine.send(intent).unwrap()
-    else {
-        panic!("expected GroupEvolution")
-    };
-    sender.engine.confirm_published(pending).unwrap();
-    route_to_group(&msg, gid)
+    let result = sender.engine.send(intent).unwrap();
+    publish(sender, result, gid)
+}
+
+fn self_update(gid: &GroupId) -> SendIntent {
+    SendIntent::SelfUpdate {
+        group_id: gid.clone(),
+    }
+}
+
+fn invite(gid: &GroupId, key_package: KeyPackage) -> SendIntent {
+    SendIntent::Invite {
+        group_id: gid.clone(),
+        key_packages: vec![key_package],
+        initial_admins: vec![],
+    }
+}
+
+fn component_update(gid: &GroupId, component_id: u16, data: Vec<u8>) -> SendIntent {
+    SendIntent::UpdateAppComponents {
+        group_id: gid.clone(),
+        updates: vec![AppComponentData { component_id, data }],
+    }
+}
+
+fn write_account_devices(alice: &mut Device, bob: &mut Device, gid: &GroupId) {
+    let write = send_commit(
+        alice,
+        component_update(gid, ACCOUNT_DEVICES_COMPONENT_ID, vec![1]),
+        gid,
+    );
+    assert_accepted(bob, &write, gid);
 }
 
 fn update_required(gid: &GroupId, ids: &AppComponentSet) -> SendIntent {
-    SendIntent::UpdateAppComponents {
-        group_id: gid.clone(),
-        updates: vec![AppComponentData {
-            component_id: APP_COMPONENTS_COMPONENT_ID,
-            data: encode_components_list(&ids.ids),
-        }],
-    }
+    component_update(
+        gid,
+        APP_COMPONENTS_COMPONENT_ID,
+        encode_components_list(&ids.ids),
+    )
 }
 
 fn with_account_devices(mut ids: AppComponentSet) -> AppComponentSet {
@@ -559,7 +648,7 @@ fn device_signer(device: &Device) -> SignatureKeyPair {
     .expect("MLS signer exists")
 }
 
-fn load_group(device: &Device, gid: &GroupId) -> MlsGroup {
+fn stored_mls_group(device: &Device, gid: &GroupId) -> Option<MlsGroup> {
     let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, device.storage.mls_storage());
@@ -568,7 +657,30 @@ fn load_group(device: &Device, gid: &GroupId) -> MlsGroup {
         &openmls::group::GroupId::from_slice(gid.as_slice()),
     )
     .expect("load MLS group")
-    .expect("device is a member")
+}
+
+fn load_group(device: &Device, gid: &GroupId) -> MlsGroup {
+    stored_mls_group(device, gid).expect("device is a member")
+}
+
+/// What `device`'s own leaf in `gid` reads as against `roster`.
+fn own_leaf_claim(
+    device: &Device,
+    gid: &GroupId,
+    roster: &cgka_traits::app_components::DeviceRosterV1,
+) -> cgka_traits::app_components::DeviceTagClaim {
+    cgka_engine::device_tag::device_tag_claim(
+        load_group(device, gid).own_leaf_node().unwrap(),
+        roster,
+    )
+}
+
+fn select_tag_slot(device: &mut Device, gid: &GroupId, n: u8) {
+    device_tag::hold_slot(device, device_roster::slot(n));
+    device
+        .engine
+        .set_device_tag_group(Some(gid.clone()))
+        .unwrap();
 }
 
 fn parse_key_package(kp: &KeyPackage) -> MlsKeyPackage {
@@ -955,6 +1067,19 @@ fn required_list_update(ids: &AppComponentSet) -> AppDataUpdateProposal {
     )
 }
 
+fn standalone_required_list(
+    sender: &Device,
+    gid: &GroupId,
+    ids: &AppComponentSet,
+) -> TransportMessage {
+    standalone_app_data_update(
+        sender,
+        gid,
+        APP_COMPONENTS_COMPONENT_ID,
+        AppDataUpdateOperation::Update(encode_components_list(&ids.ids).into()),
+    )
+}
+
 fn standalone_app_data_update(
     sender: &Device,
     gid: &GroupId,
@@ -1081,18 +1206,7 @@ fn account_devices_data_is_unknown_data_before_activation() {
     let gid = found_group(&mut alice, vec![bob_kp], false, &mut [&mut bob]);
 
     // GroupContext data through the engine's own send path.
-    let write = send_commit(
-        &mut alice,
-        SendIntent::UpdateAppComponents {
-            group_id: gid.clone(),
-            updates: vec![AppComponentData {
-                component_id: ACCOUNT_DEVICES_COMPONENT_ID,
-                data: vec![1],
-            }],
-        },
-        &gid,
-    );
-    assert_accepted(&mut bob, &write, &gid);
+    write_account_devices(&mut alice, &mut bob, &gid);
     assert_eq!(
         bob.engine
             .app_component(&gid, ACCOUNT_DEVICES_COMPONENT_ID)
@@ -1102,15 +1216,7 @@ fn account_devices_data_is_unknown_data_before_activation() {
 
     // KeyPackage-level and leaf data on an invited KeyPackage.
     let carol_kp = key_package_with_account_devices_data(&mut carol, true, true);
-    let invite = send_commit(
-        &mut alice,
-        SendIntent::Invite {
-            group_id: gid.clone(),
-            key_packages: vec![carol_kp],
-            initial_admins: vec![],
-        },
-        &gid,
-    );
+    let invite = send_commit(&mut alice, invite(&gid, carol_kp), &gid);
     assert_accepted(&mut bob, &invite, &gid);
 
     // A standalone AppDataUpdate for it is admitted like any other.
@@ -1131,10 +1237,7 @@ fn account_devices_data_is_unknown_data_before_activation() {
 
 #[test]
 fn upgrade_never_requires_account_devices() {
-    let mut alice = device(b"alice", true);
-    let mut bob = device(b"bob", true);
-    let bob_kp = bob.engine.fresh_key_package().unwrap();
-    let gid = found_group(&mut alice, vec![bob_kp], false, &mut [&mut bob]);
+    let (alice, _bob, gid) = two_member_chat(device(b"alice", true), device(b"bob", true), false);
 
     let upgradeable = alice.engine.upgradeable_capabilities(&gid).unwrap();
     assert!(
@@ -1185,23 +1288,21 @@ fn activation_and_adds_need_every_leaf_to_advertise_account_devices() {
 
     let mut dave = device(b"dave", false);
     let dave_kp = dave.engine.fresh_key_package().unwrap();
-    assert_missing_account_devices(alice.engine.send(SendIntent::Invite {
-        group_id: gid.clone(),
-        key_packages: vec![dave_kp.clone()],
-        initial_admins: vec![],
-    }));
+    assert_missing_account_devices(alice.engine.send(invite(&gid, dave_kp.clone())));
     let crafted = crafted_commit(&alice, &gid, vec![dave_kp], vec![], None);
     assert_rejected_on_replay(&mut carol, &crafted, &gid);
 }
 
 // ── No data ─────────────────────────────────────────────────────────────────
 
-fn requiring_group() -> (Device, Device, GroupId) {
-    let mut alice = device(b"alice", true);
-    let mut bob = device(b"bob", true);
+fn two_member_chat(mut alice: Device, mut bob: Device, require: bool) -> (Device, Device, GroupId) {
     let bob_kp = bob.engine.fresh_key_package().unwrap();
-    let gid = found_group(&mut alice, vec![bob_kp], true, &mut [&mut bob]);
+    let gid = found_group(&mut alice, vec![bob_kp], require, &mut [&mut bob]);
     (alice, bob, gid)
+}
+
+fn requiring_group() -> (Device, Device, GroupId) {
+    two_member_chat(device(b"alice", true), device(b"bob", true), true)
 }
 
 #[test]
@@ -1209,13 +1310,11 @@ fn group_context_data_is_rejected_once_required() {
     let (mut alice, mut bob, gid) = requiring_group();
 
     assert_refused(
-        alice.engine.send(SendIntent::UpdateAppComponents {
-            group_id: gid.clone(),
-            updates: vec![AppComponentData {
-                component_id: ACCOUNT_DEVICES_COMPONENT_ID,
-                data: vec![1],
-            }],
-        }),
+        alice.engine.send(component_update(
+            &gid,
+            ACCOUNT_DEVICES_COMPONENT_ID,
+            vec![1],
+        )),
         "AppDataUpdate targets account-devices",
     );
 
@@ -1261,22 +1360,9 @@ fn group_context_data_is_rejected_once_required() {
 
 #[test]
 fn activation_with_group_context_data_must_remove_it() {
-    let mut alice = device(b"alice", true);
-    let mut bob = device(b"bob", true);
-    let bob_kp = bob.engine.fresh_key_package().unwrap();
-    let gid = found_group(&mut alice, vec![bob_kp], false, &mut [&mut bob]);
-    let write = send_commit(
-        &mut alice,
-        SendIntent::UpdateAppComponents {
-            group_id: gid.clone(),
-            updates: vec![AppComponentData {
-                component_id: ACCOUNT_DEVICES_COMPONENT_ID,
-                data: vec![1],
-            }],
-        },
-        &gid,
-    );
-    assert_accepted(&mut bob, &write, &gid);
+    let (mut alice, mut bob, gid) =
+        two_member_chat(device(b"alice", true), device(b"bob", true), false);
+    write_account_devices(&mut alice, &mut bob, &gid);
 
     let ids = with_account_devices(required(&alice.engine, &gid));
     assert_refused(
@@ -1314,14 +1400,7 @@ fn added_key_package_data_is_rejected_once_required() {
         ),
     ] {
         let kp = key_package_with_account_devices_data(&mut carol, in_leaf, in_key_package);
-        assert_refused(
-            alice.engine.send(SendIntent::Invite {
-                group_id: gid.clone(),
-                key_packages: vec![kp.clone()],
-                initial_admins: vec![],
-            }),
-            reason,
-        );
+        assert_refused(alice.engine.send(invite(&gid, kp.clone())), reason);
         let crafted = crafted_commit(&alice, &gid, vec![kp], vec![], None);
         assert_rejected_on_replay(&mut bob, &crafted, &gid);
     }
@@ -1427,12 +1506,7 @@ fn standalone_proposals_breaking_the_rules_are_rejected_at_ingest() {
             ACCOUNT_DEVICES_COMPONENT_ID,
             AppDataUpdateOperation::Remove,
         ),
-        standalone_app_data_update(
-            &alice,
-            &gid,
-            APP_COMPONENTS_COMPONENT_ID,
-            AppDataUpdateOperation::Update(encode_components_list(&ids.ids).into()),
-        ),
+        standalone_required_list(&alice, &gid, &ids),
         standalone_required_list_extensions(&alice, &gid, &ids),
     ] {
         assert_rejected_at_ingest(&mut bob, &proposal);
@@ -1466,14 +1540,7 @@ fn legacy_groups_are_not_subject_to_the_rules() {
     let bob_kp = bob.engine.fresh_key_package().unwrap();
     let (gid, created) = alice
         .engine
-        .create_group(CreateGroupRequest {
-            name: "legacy".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("legacy", vec![bob_kp]))
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = created else {
         panic!("legacy founding group")
@@ -1849,16 +1916,13 @@ fn traced_priority(
     result: &CanonicalizationResult,
     commit: &TransportMessage,
 ) -> CommitOrderingPriority {
-    let digest: [u8; 32] = Sha256::digest(&commit.payload).into();
-    result
-        .selection_trace
-        .as_ref()
-        .expect("the pass selected among candidates")
-        .candidates
-        .iter()
-        .find(|candidate| candidate.tip_digest == digest)
-        .expect("the commit is a branch tip")
-        .tip_priority
+    traced_priority_of(
+        result
+            .selection_trace
+            .as_ref()
+            .expect("the pass selected among candidates"),
+        commit,
+    )
 }
 
 fn assert_refused_for_authorization(verdict: Result<CommitClass, CommitAuthorityError>) {
@@ -2088,15 +2152,7 @@ fn without_account_devices_own_account_commits_need_an_admin() {
 
     // An admin adding its own device keeps today's `privileged` class.
     let alice_kp = new_sibling_key_package(&mut m.alice, b"alice");
-    let invite = send_commit(
-        &mut m.alice,
-        SendIntent::Invite {
-            group_id: gid.clone(),
-            key_packages: vec![alice_kp],
-            initial_admins: vec![],
-        },
-        &gid,
-    );
+    let invite = send_commit(&mut m.alice, invite(&gid, alice_kp), &gid);
     assert_eq!(
         stamped_priority(&m.alice, &invite),
         CommitOrderingPriority::Privileged
@@ -2114,31 +2170,22 @@ fn without_account_devices_own_account_commits_need_an_admin() {
 fn the_stamp_and_replay_give_every_class_the_same_priority() {
     let clock = manual_convergence_clock();
     let bob_clock = manual_convergence_clock();
-    let alice = build_device(
-        SqliteAccountStorage::in_memory_for_test().unwrap(),
-        b"alice",
-        &[ACCOUNT_DEVICES_COMPONENT_ID],
-        Box::new(PEELER),
-        Some(&clock),
-    );
-    let bob = build_device(
-        SqliteAccountStorage::in_memory_for_test().unwrap(),
-        b"bob",
-        &[ACCOUNT_DEVICES_COMPONENT_ID],
-        Box::new(PEELER),
-        Some(&bob_clock),
-    );
+    let clocked = |account: &[u8], clock| {
+        build_device(
+            SqliteAccountStorage::in_memory_for_test().unwrap(),
+            account,
+            &[ACCOUNT_DEVICES_COMPONENT_ID],
+            Box::new(PEELER),
+            Some(clock),
+        )
+    };
+    let alice = clocked(b"alice", &clock);
+    let bob = clocked(b"bob", &bob_clock);
     let mut m = members_with_initial_devices(true, alice, bob);
     let gid = m.gid.clone();
 
     // Self-update.
-    let commit = send_commit(
-        &mut m.carol,
-        SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        },
-        &gid,
-    );
+    let commit = send_commit(&mut m.carol, self_update(&gid), &gid);
     assert_priorities_with_clocks(
         &m.carol,
         &commit,
@@ -2151,51 +2198,27 @@ fn the_stamp_and_replay_give_every_class_the_same_priority() {
         CommitOrderingPriority::Ordinary,
     );
 
+    let check_invite = |m: &mut Members, kp, expected| {
+        let commit = send_commit(&mut m.alice, invite(&gid, kp), &gid);
+        assert_priorities_with_clocks(
+            &m.alice,
+            &commit,
+            &mut [
+                (&mut m.bob, Some(&bob_clock)),
+                (&mut m.bob_sibling, None),
+                (&mut m.carol, None),
+            ],
+            &gid,
+            expected,
+        );
+    };
     // Same-account, by an admin: alice invites a device of her own.
     let alice_kp = new_sibling_key_package(&mut m.alice, b"alice");
-    let commit = send_commit(
-        &mut m.alice,
-        SendIntent::Invite {
-            group_id: gid.clone(),
-            key_packages: vec![alice_kp],
-            initial_admins: vec![],
-        },
-        &gid,
-    );
-    assert_priorities_with_clocks(
-        &m.alice,
-        &commit,
-        &mut [
-            (&mut m.bob, Some(&bob_clock)),
-            (&mut m.bob_sibling, None),
-            (&mut m.carol, None),
-        ],
-        &gid,
-        CommitOrderingPriority::Ordinary,
-    );
+    check_invite(&mut m, alice_kp, CommitOrderingPriority::Ordinary);
 
     // Admin-required: alice invites dave.
     let dave_kp = device(b"dave", true).engine.fresh_key_package().unwrap();
-    let commit = send_commit(
-        &mut m.alice,
-        SendIntent::Invite {
-            group_id: gid.clone(),
-            key_packages: vec![dave_kp],
-            initial_admins: vec![],
-        },
-        &gid,
-    );
-    assert_priorities_with_clocks(
-        &m.alice,
-        &commit,
-        &mut [
-            (&mut m.bob, Some(&bob_clock)),
-            (&mut m.bob_sibling, None),
-            (&mut m.carol, None),
-        ],
-        &gid,
-        CommitOrderingPriority::Privileged,
-    );
+    check_invite(&mut m, dave_kp, CommitOrderingPriority::Privileged);
 
     // SelfRemove-only: alice commits carol's Leave.
     let SendResult::Proposal { msg } = m
@@ -2409,14 +2432,7 @@ fn an_admins_remove_beats_an_admins_same_account_add() {
         };
 
     let kp = new_sibling_key_package(&mut adder, adder_account);
-    let add = adder
-        .engine
-        .send(SendIntent::Invite {
-            group_id: gid.clone(),
-            key_packages: vec![kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
+    let add = adder.engine.send(invite(&gid, kp)).unwrap();
     let add = publish(&mut adder, add, &gid);
     let remove = remover
         .engine

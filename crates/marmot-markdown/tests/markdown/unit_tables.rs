@@ -58,19 +58,21 @@ fn table_ragged_row_truncated() {
     assert_blocks("| a |\n| - |\n| 1 | 2 | 3 |", &[simple_table(["a"], ["1"])]);
 }
 
+fn assert_table_then_paragraph(input: &str) {
+    assert_blocks(input, &[simple_table(["a"], ["1"]), paragraph("foo")]);
+}
+
 #[test]
 fn table_closed_by_blank_then_paragraph() {
     let input = "| a |\n| - |\n| 1 |\n\nfoo";
-
-    assert_blocks(input, &[simple_table(["a"], ["1"]), paragraph("foo")]);
+    assert_table_then_paragraph(input);
 }
 
 #[test]
 fn table_closed_by_non_row_line() {
     // A line without `|` closes the table.
     let input = "| a |\n| - |\n| 1 |\nfoo";
-
-    assert_blocks(input, &[simple_table(["a"], ["1"]), paragraph("foo")]);
+    assert_table_then_paragraph(input);
 }
 
 #[test]

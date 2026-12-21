@@ -1,23 +1,16 @@
 use std::io::Cursor;
 
-use media_store::{MEDIA_DIRECTORY, MediaStore, PublishOutcome};
+use media_store::{MEDIA_DIRECTORY, PublishOutcome};
 use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::app::avatar_cache::{
     AvatarAvailability, AvatarCacheUsage, AvatarImage, AvatarPublishResult,
 };
-use crate::{DatabaseAvatarBody, SqliteAccountStorage, SqliteMediaCatalog};
+use crate::app::media_catalog::MediaFixture as Fixture;
+use crate::{DatabaseAvatarBody, SqliteAccountStorage};
 
 const NOW: u64 = 1_000;
-
-/// An in-memory account database beside a media root on disk: no test here
-/// reopens the database.
-struct Fixture {
-    _dir: tempfile::TempDir,
-    store: SqliteAccountStorage,
-    media: MediaStore<SqliteMediaCatalog>,
-}
 
 fn body(seed: u8, len: usize) -> Vec<u8> {
     (0..len)
@@ -29,19 +22,7 @@ impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = SqliteAccountStorage::in_memory().unwrap();
-        let media = MediaStore::new(
-            dir.path().join(MEDIA_DIRECTORY),
-            SqliteMediaCatalog::new(store.app_storage()),
-        );
-        Self {
-            _dir: dir,
-            store,
-            media,
-        }
-    }
-
-    fn app(&self) -> SqliteAppStorage {
-        self.store.app_storage()
+        Self::from_store(dir, store)
     }
 
     fn bind(&self, owner: &str) -> AvatarAssetRef {
@@ -130,7 +111,7 @@ impl Fixture {
                 })
                 .unwrap_or(0)
         }
-        walk(&self._dir.path().join(MEDIA_DIRECTORY))
+        walk(&self.dir.path().join(MEDIA_DIRECTORY))
     }
 
     fn sweep(&self) {

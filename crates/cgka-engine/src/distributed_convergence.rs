@@ -3232,69 +3232,37 @@ fn decode_convergence_policy(
 pub(crate) mod tests {
     use std::sync::Arc;
 
+    use crate::engine::test_support::{self, SeedProofSigner};
     use cgka_traits::error::PeelerError;
     use cgka_traits::group_context::GroupContextSnapshot;
-    use cgka_traits::ingest::{PeeledContent, PeeledMessage};
+    use cgka_traits::ingest::PeeledMessage;
     use cgka_traits::peeler::TransportPeeler;
-    use cgka_traits::transport::{
-        EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-    };
+    use cgka_traits::transport::{EncryptedPayload, TransportEnvelope, TransportMessage};
     use cgka_traits::types::MessageId;
     use sha2::{Digest, Sha256};
 
     struct PassthroughPeeler;
 
-    fn hash_id(bytes: &[u8]) -> MessageId {
-        MessageId::new(Sha256::digest(bytes).to_vec())
-    }
-
     impl TransportPeeler for PassthroughPeeler {
         fn peel_group_message(
             &self,
             msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-            _ctx: &GroupContextSnapshot,
+            ctx: &GroupContextSnapshot,
         ) -> Result<PeeledMessage, PeelerError> {
-            Ok(PeeledMessage {
-                id: msg.message.id.clone(),
-                group_id: None,
-                sender: None,
-                content: PeeledContent::MlsMessage {
-                    bytes: msg.message.payload.clone(),
-                },
-                origin: msg.message.clone(),
-            })
+            test_support::PassthroughPeeler.peel_group_message(msg, ctx)
         }
         fn wrap_group_message(
             &self,
             payload: &EncryptedPayload,
             _ctx: &GroupContextSnapshot,
         ) -> Result<TransportMessage, PeelerError> {
-            Ok(TransportMessage {
-                id: hash_id(&payload.ciphertext),
-                payload: payload.ciphertext.clone(),
-                timestamp: Timestamp(0),
-                causal_deps: vec![],
-                source: TransportSource("test".into()),
-                envelope: TransportEnvelope::GroupMessage {
+            Ok(test_support::carried(
+                "test",
+                &payload.ciphertext,
+                TransportEnvelope::GroupMessage {
                     transport_group_id: vec![],
                 },
-            })
-        }
-    }
-
-    struct TestProofSigner(k256::schnorr::SigningKey);
-
-    impl crate::account_identity_proof::AccountIdentityProofSigner for TestProofSigner {
-        fn sign_account_identity_proof(
-            &self,
-            request: &crate::account_identity_proof::AccountIdentityProofRequest,
-        ) -> Result<[u8; 64], String> {
-            use k256::schnorr::signature::hazmat::PrehashSigner;
-            let signature = self
-                .0
-                .sign_prehash(&request.proof_event_id()?)
-                .map_err(|e| e.to_string())?;
-            Ok(signature.to_bytes())
+            ))
         }
     }
 
@@ -3328,7 +3296,7 @@ pub(crate) mod tests {
         crate::EngineBuilder::new(storage)
             .legacy_compatibility_profile()
             .identity(identity)
-            .account_identity_proof_signer(Arc::new(TestProofSigner(key)))
+            .account_identity_proof_signer(Arc::new(SeedProofSigner(key)))
             .peeler(Box::new(PassthroughPeeler))
             .build()
             .unwrap()

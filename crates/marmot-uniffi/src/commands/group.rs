@@ -179,6 +179,34 @@ impl From<marmot_app::AppPreparedGroupImageUpload> for PreparedGroupImageUploadF
     }
 }
 
+async fn invite_group_members(
+    kit: &Marmot,
+    account_ref: &str,
+    group_id_hex: &str,
+    member_refs: &[String],
+    initial_admin_refs: &[String],
+) -> Result<
+    (
+        GroupId,
+        marmot_app::GroupMemberResult<marmot_app::SendSummary>,
+    ),
+    MarmotKitError,
+> {
+    let (group_id, group_id_hex, state) = group_preflight(kit, account_ref, group_id_hex).await?;
+    ensure_group_admin(&state, &group_id_hex)?;
+    let summary = kit
+        .runtime
+        .invite_members_with_initial_admins(
+            account_ref,
+            &group_id,
+            member_refs,
+            initial_admin_refs,
+            marmot_app::MemberResolutionPolicy::Partial,
+        )
+        .await?;
+    Ok((group_id, summary))
+}
+
 pub(crate) async fn group_details_for(
     kit: &Marmot,
     account_ref: &str,
@@ -892,19 +920,14 @@ impl Marmot {
         member_refs: Vec<String>,
         initial_admin_refs: Vec<String>,
     ) -> Result<InviteMembersResultFfi, MarmotKitError> {
-        let (group_id, canonical, state) =
-            group_preflight(self, &account_ref, &group_id_hex).await?;
-        ensure_group_admin(&state, &canonical)?;
-        let summary = self
-            .runtime
-            .invite_members_with_initial_admins(
-                &account_ref,
-                &group_id,
-                &member_refs,
-                &initial_admin_refs,
-                marmot_app::MemberResolutionPolicy::Partial,
-            )
-            .await?;
+        let (_, summary) = invite_group_members(
+            self,
+            &account_ref,
+            &group_id_hex,
+            &member_refs,
+            &initial_admin_refs,
+        )
+        .await?;
         Ok(summary.into())
     }
 
@@ -1623,19 +1646,14 @@ impl Marmot {
         member_refs: Vec<String>,
         initial_admin_refs: Vec<String>,
     ) -> Result<GroupInviteResultFfi, MarmotKitError> {
-        let (group_id, canonical, state) =
-            group_preflight(self, &account_ref, &group_id_hex).await?;
-        ensure_group_admin(&state, &canonical)?;
-        let summary = self
-            .runtime
-            .invite_members_with_initial_admins(
-                &account_ref,
-                &group_id,
-                &member_refs,
-                &initial_admin_refs,
-                marmot_app::MemberResolutionPolicy::Partial,
-            )
-            .await?;
+        let (group_id, summary) = invite_group_members(
+            self,
+            &account_ref,
+            &group_id_hex,
+            &member_refs,
+            &initial_admin_refs,
+        )
+        .await?;
         let details = group_details_for(self, &account_ref, &group_id).await?;
         let account = self.runtime.accounts().resolve(&account_ref)?;
         let management_state = group_management_state_ffi(
@@ -1881,6 +1899,16 @@ mod tests {
 
     use super::*;
 
+    fn white_noise_test_kit(url: &str) -> (tempfile::TempDir, Marmot) {
+        let root = tempfile::tempdir().unwrap();
+        let app = MarmotApp::with_relay_and_config(
+            root.path(),
+            url.to_owned(),
+            marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+        );
+        (root, support::kit(app))
+    }
+
     /// marmot-app's account read-state oracle stays off in a downstream
     /// crate's tests, though this crate links marmot-app with `test-support`
     /// (mdk#3273). marmot-app's
@@ -1890,13 +1918,7 @@ mod tests {
     async fn read_state_oracle_stays_off_in_downstream_tests() {
         let relay = MockRelay::run().await.unwrap();
         let url = relay.url().await.to_string();
-        let root = tempfile::tempdir().unwrap();
-        let app = MarmotApp::with_relay_and_config(
-            root.path(),
-            url.clone(),
-            marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-        );
-        let kit = support::kit(app);
+        let (_root, kit) = white_noise_test_kit(&url);
         let endpoint = TransportEndpoint(url);
         let account = kit
             .runtime
@@ -1922,13 +1944,7 @@ mod tests {
             .build();
         relay.run().await.unwrap();
         let url = relay.url().await.to_string();
-        let root = tempfile::tempdir().unwrap();
-        let app = MarmotApp::with_relay_and_config(
-            root.path(),
-            url.clone(),
-            marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-        );
-        let kit = support::kit(app);
+        let (_root, kit) = white_noise_test_kit(&url);
         let account = support::create_identity(&kit, url)
             .await
             .account

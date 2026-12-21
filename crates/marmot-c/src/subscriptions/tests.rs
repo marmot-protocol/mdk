@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 )]
 #[path = "tests/chat_window.rs"]
 mod chat_window;
+pub(crate) use chat_window::loopback_client;
 #[path = "tests/conversation_window.rs"]
 mod conversation_window;
 
@@ -75,6 +76,28 @@ mod callback_lifetime_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc as sync_channel;
     use std::time::Duration;
+
+    fn finish_callback(
+        rt: &tokio::runtime::Runtime,
+        abort: &tokio::task::AbortHandle,
+    ) -> Result<(), tokio::time::error::Elapsed> {
+        let wait = || {
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !abort.is_finished() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+            })
+        };
+        let finished = wait();
+        if finished.is_err() {
+            abort.abort();
+            let _ = wait();
+        }
+        finished
+    }
 
     struct HeldCallback {
         entered: sync_channel::Sender<(bool, i64)>,
@@ -260,25 +283,7 @@ mod callback_lifetime_tests {
         let terminal_while_held = state.terminals.load(Ordering::SeqCst);
         // No assertion can strand the C callback or reclaim its context early.
         let _ = release_tx.send(());
-        let finished = rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !abort.is_finished() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-        });
-        if finished.is_err() {
-            abort.abort();
-            let _ = rt.block_on(async {
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while !abort.is_finished() {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-            });
-        }
+        let finished = finish_callback(&rt, &abort);
         if !abort.is_finished() {
             std::mem::forget(state);
             panic!("inflight callback did not quiesce after cleanup");
@@ -390,25 +395,7 @@ mod callback_lifetime_tests {
         // receive has returned Pending and cannot complete naturally. clear requests abort.
         core.clear();
         let dropped = dropped_rx.recv_timeout(Duration::from_secs(5));
-        let finished = rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !abort.is_finished() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-        });
-        if finished.is_err() {
-            abort.abort();
-            let _ = rt.block_on(async {
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while !abort.is_finished() {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-            });
-        }
+        let finished = finish_callback(&rt, &abort);
         if !abort.is_finished() {
             std::mem::forget(state);
             panic!("pending callback task did not finish after cleanup");

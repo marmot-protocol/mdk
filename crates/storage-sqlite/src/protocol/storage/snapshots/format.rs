@@ -3,11 +3,11 @@ use super::rows::{
 };
 use crate::base::codec::{SensitiveBytes, serialize_sensitive};
 use crate::protocol::storage::record_codec::{
-    Decoder, MAX_FIELD_LEN, MAX_LIST_ITEMS, decode_group_binary, encode_group,
+    Decoder, MAX_FIELD_LEN, MAX_LIST_ITEMS, decode_group_binary, encode_group, serialization,
 };
 use crate::{deserialize, i64_to_u64, message_state_from_i64, message_state_to_i64, serialize};
 use cgka_traits::message::MessageRecord;
-use cgka_traits::storage::{StorageError, StorageResult};
+use cgka_traits::storage::StorageResult;
 use cgka_traits::types::{EpochId, GroupId, MessageId};
 use serde::de::DeserializeOwned;
 
@@ -431,14 +431,11 @@ impl Decoder<'_> {
     }
 }
 
-fn serialization(message: impl Into<String>) -> StorageError {
-    StorageError::Serialization(message.into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::base::test_support::{gid, sample_group};
+    use cgka_traits::storage::StorageError;
 
     #[test]
     fn state_scoped_v2_golden_bytes_still_decode_and_v3_uses_binary_group() {

@@ -6,8 +6,8 @@ use cgka_engine::canonicalization::CanonicalizationPolicy;
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::engine::{CreateGroupRequest, GroupEvent, KeyPackage, SendIntent};
 use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory};
-use cgka_traits::{EpochId, MessageId, TransportEndpoint, TransportPublishReport};
-use marmot_session::PublishWork;
+use cgka_traits::{EpochId, GroupId, MessageId, TransportEndpoint, TransportPublishReport};
+use marmot_session::{IngestEffects, PublishWork};
 use support::nostr_stack::{CreatedGroup, NostrStackHarness, StackClient};
 
 #[tokio::test]
@@ -29,52 +29,23 @@ async fn nostr_adapter_peeler_and_session_deliver_welcome_and_group_message() {
     assert!(welcome_report.met_required_acks());
     stack.sync_group(&bob, &created.group_id).await;
 
-    let sent = alice
-        .session
-        .send(SendIntent::AppMessage {
-            group_id: created.group_id.clone(),
-            payload: app_payload_for(&alice, b"hello through the nostr stack"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .await
-        .unwrap();
-    let app_message = match &sent.publish[0] {
-        PublishWork::ApplicationMessage { msg, .. } => msg.clone(),
-        other => panic!("expected application message publish work, got {other:?}"),
-    };
-    let app_report = stack
-        .publish_group(&alice, &created.group_id, app_message, 1)
-        .await
-        .unwrap();
-    assert!(app_report.met_required_acks());
+    publish_app_message(
+        &stack,
+        &mut alice,
+        &created.group_id,
+        b"hello through the nostr stack",
+    )
+    .await;
 
     let received = stack
         .deliver_next_to_group_session(&mut bob)
         .await
         .expect("group delivery should reach bob");
-    assert_eq!(received.outcome, IngestOutcome::Processed);
-    let [GroupEvent::MessageReceived { message_id, .. }] = received.effects.events.as_slice()
-    else {
-        panic!("expected exactly one received-message event");
-    };
-    assert_eq!(message_id.as_slice().len(), 32);
-    assert_eq!(
-        received.effects.events,
-        vec![GroupEvent::MessageReceived {
-            authority: None,
-            group_id: created.group_id,
-            message_id: message_id.clone(),
-            epoch: EpochId(1),
-            sender: alice.session.self_id(),
-            sender_leaf_index: Some(0),
-            payload: app_payload_for(&alice, b"hello through the nostr stack"),
-            retention: Some(cgka_traits::AppMessageRetentionDecision::new(
-                1_700_000_000,
-                0,
-            )),
-            encrypted_media_secret: None,
-        }]
+    assert_received(
+        &received,
+        &alice,
+        created.group_id,
+        b"hello through the nostr stack",
     );
 }
 
@@ -117,12 +88,7 @@ async fn group_delivery_requires_synced_group_subscription() {
     )
     .await;
 
-    let app_message = send_app_message(&mut alice, &created.group_id, b"sync gated").await;
-    let report = stack
-        .publish_group(&alice, &created.group_id, app_message, 1)
-        .await
-        .unwrap();
-    assert!(report.met_required_acks());
+    publish_app_message(&stack, &mut alice, &created.group_id, b"sync gated").await;
     let published = stack.take_one_published();
 
     let before_sync = stack
@@ -145,29 +111,7 @@ async fn group_delivery_requires_synced_group_subscription() {
         )
         .await
         .expect("synced group delivery should reach bob");
-    assert_eq!(after_sync.outcome, IngestOutcome::Processed);
-    let [GroupEvent::MessageReceived { message_id, .. }] = after_sync.effects.events.as_slice()
-    else {
-        panic!("expected exactly one received-message event");
-    };
-    assert_eq!(message_id.as_slice().len(), 32);
-    assert_eq!(
-        after_sync.effects.events,
-        vec![GroupEvent::MessageReceived {
-            authority: None,
-            group_id: created.group_id,
-            message_id: message_id.clone(),
-            epoch: EpochId(1),
-            sender: alice.session.self_id(),
-            sender_leaf_index: Some(0),
-            payload: app_payload_for(&alice, b"sync gated"),
-            retention: Some(cgka_traits::AppMessageRetentionDecision::new(
-                1_700_000_000,
-                0,
-            )),
-            encrypted_media_secret: None,
-        }]
-    );
+    assert_received(&after_sync, &alice, created.group_id, b"sync gated");
 }
 
 #[tokio::test]
@@ -185,19 +129,9 @@ async fn duplicate_group_relay_delivery_is_idempotent_at_session_boundary() {
     )
     .await;
     stack.sync_group(&bob, &created.group_id).await;
-    bob.session
-        .set_convergence_policy(CanonicalizationPolicy {
-            settlement_quiescence_ms: 0,
-            ..CanonicalizationPolicy::default()
-        })
-        .expect("convergence policy accepted");
+    settle_immediately(&mut bob);
 
-    let app_message = send_app_message(&mut alice, &created.group_id, b"dedupe me").await;
-    let report = stack
-        .publish_group(&alice, &created.group_id, app_message, 1)
-        .await
-        .unwrap();
-    assert!(report.met_required_acks());
+    publish_app_message(&stack, &mut alice, &created.group_id, b"dedupe me").await;
     let published = stack.take_one_published();
 
     let first = stack
@@ -246,43 +180,7 @@ async fn invite_group_evolution_publishes_commit_and_welcome_through_stack() {
     .await;
     stack.sync_group(&bob, &created.group_id).await;
 
-    let carol_key_package =
-        key_package_with_event_id(carol.session.fresh_key_package().await.unwrap(), 0xC0);
-    let invite = alice
-        .session
-        .send(SendIntent::Invite {
-            group_id: created.group_id.clone(),
-            key_packages: vec![carol_key_package],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let (pending, commit, welcome) = match &invite.publish[0] {
-        PublishWork::GroupEvolution {
-            msg,
-            welcomes,
-            pending,
-        } => (
-            *pending,
-            msg.clone(),
-            support::nostr_stack::seal_and_bind(&mut alice.session, welcomes)
-                .await
-                .remove(0),
-        ),
-        other => panic!("expected group evolution publish work, got {other:?}"),
-    };
-
-    let commit_report = stack
-        .publish_group(&alice, &created.group_id, commit, 1)
-        .await
-        .unwrap();
-    let welcome_report = stack
-        .publish_welcome(&alice, &carol, welcome, 1)
-        .await
-        .unwrap();
-    assert!(commit_report.met_required_acks());
-    assert!(welcome_report.met_required_acks());
-    alice.session.confirm_published(pending).await.unwrap();
+    let welcome_report = invite_carol(&stack, &mut alice, &mut carol, &created.group_id).await;
     assert_eq!(alice.session.epoch(&created.group_id).unwrap(), EpochId(2));
 
     let commit_event = stack.take_next_published();
@@ -297,12 +195,7 @@ async fn invite_group_evolution_publishes_commit_and_welcome_through_stack() {
         .await
         .expect("commit delivery should reach bob");
     assert!(matches!(bob_commit.outcome, IngestOutcome::Buffered { .. }));
-    bob.session
-        .set_convergence_policy(CanonicalizationPolicy {
-            settlement_quiescence_ms: 0,
-            ..CanonicalizationPolicy::default()
-        })
-        .expect("convergence policy accepted");
+    settle_immediately(&mut bob);
     bob.session
         .advance_convergence(&created.group_id)
         .await
@@ -334,19 +227,81 @@ async fn invite_group_evolution_publishes_commit_and_welcome_through_stack() {
     assert_eq!(carol.session.epoch(&created.group_id).unwrap(), EpochId(2));
 }
 
+async fn invite_carol(
+    stack: &NostrStackHarness,
+    alice: &mut StackClient,
+    carol: &mut StackClient,
+    group_id: &GroupId,
+) -> TransportPublishReport {
+    let carol_key_package =
+        key_package_with_event_id(carol.session.fresh_key_package().await.unwrap(), 0xC0);
+    let invite = alice
+        .session
+        .send(SendIntent::Invite {
+            group_id: group_id.clone(),
+            key_packages: vec![carol_key_package],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap();
+    let (pending, commit, welcome) = match &invite.publish[0] {
+        PublishWork::GroupEvolution {
+            msg,
+            welcomes,
+            pending,
+        } => (
+            *pending,
+            msg.clone(),
+            support::nostr_stack::seal_and_bind(&mut alice.session, welcomes)
+                .await
+                .remove(0),
+        ),
+        other => panic!("expected group evolution publish work, got {other:?}"),
+    };
+
+    let commit_report = stack
+        .publish_group(alice, group_id, commit, 1)
+        .await
+        .unwrap();
+    let welcome_report = stack
+        .publish_welcome(alice, carol, welcome, 1)
+        .await
+        .unwrap();
+    assert!(commit_report.met_required_acks());
+    assert!(welcome_report.met_required_acks());
+    alice.session.confirm_published(pending).await.unwrap();
+    welcome_report
+}
+
 async fn create_group_for_bob(alice: &mut StackClient, bob: &mut StackClient) -> CreatedGroup {
+    create_stack_group(
+        alice,
+        bob,
+        0xB0,
+        "nostr-stack".into(),
+        "session adapter peeler integration",
+    )
+    .await
+}
+
+async fn create_stack_group(
+    alice: &mut StackClient,
+    bob: &mut StackClient,
+    marker: u8,
+    name: String,
+    description: &str,
+) -> CreatedGroup {
     let bob_key_package =
-        key_package_with_event_id(bob.session.fresh_key_package().await.unwrap(), 0xB0);
+        key_package_with_event_id(bob.session.fresh_key_package().await.unwrap(), marker);
+    let routing = support::nostr_stack::nostr_routing_component(name.as_bytes());
     let created = alice
         .session
         .create_group(CreateGroupRequest {
-            name: "nostr-stack".into(),
-            description: "session adapter peeler integration".into(),
+            name,
+            description: description.into(),
             members: vec![bob_key_package],
             required_features: vec![],
-            app_components: vec![support::nostr_stack::nostr_routing_component(
-                b"nostr-stack",
-            )],
+            app_components: vec![routing],
             initial_admins: vec![],
         })
         .await
@@ -359,6 +314,51 @@ fn key_package_with_event_id(key_package: KeyPackage, marker: u8) -> KeyPackage 
         key_package.bytes().to_vec(),
         MessageId::new(vec![marker; 32]),
     )
+}
+
+fn assert_received(
+    received: &IngestEffects,
+    alice: &StackClient,
+    group_id: GroupId,
+    payload: &[u8],
+) {
+    assert_eq!(received.outcome, IngestOutcome::Processed);
+    let [GroupEvent::MessageReceived { message_id, .. }] = received.effects.events.as_slice()
+    else {
+        panic!("expected exactly one received-message event");
+    };
+    assert_eq!(message_id.as_slice().len(), 32);
+    assert_eq!(
+        received.effects.events,
+        vec![GroupEvent::MessageReceived {
+            authority: None,
+            group_id,
+            message_id: message_id.clone(),
+            epoch: EpochId(1),
+            sender: alice.session.self_id(),
+            sender_leaf_index: Some(0),
+            payload: app_payload_for(alice, payload),
+            retention: Some(cgka_traits::AppMessageRetentionDecision::new(
+                1_700_000_000,
+                0,
+            )),
+            encrypted_media_secret: None,
+        }]
+    );
+}
+
+async fn publish_app_message(
+    stack: &NostrStackHarness,
+    sender: &mut StackClient,
+    group: &GroupId,
+    payload: &[u8],
+) {
+    let message = send_app_message(sender, group, payload).await;
+    let report = stack
+        .publish_group(sender, group, message, 1)
+        .await
+        .unwrap();
+    assert!(report.met_required_acks());
 }
 
 async fn send_app_message(
@@ -425,6 +425,15 @@ async fn publish_confirm_and_deliver_welcome(
         }]
     );
     welcome_report
+}
+
+fn settle_immediately(bob: &mut StackClient) {
+    bob.session
+        .set_convergence_policy(CanonicalizationPolicy {
+            settlement_quiescence_ms: 0,
+            ..CanonicalizationPolicy::default()
+        })
+        .expect("convergence policy accepted");
 }
 
 fn backup_inbox(label: &str) -> TransportEndpoint {
