@@ -7,8 +7,9 @@ use nostr::event::Event;
 use nostr::nips::nip01::Coordinate;
 use nostr::nips::nip19::{Nip19Coordinate, Nip19Event, ToBech32};
 use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, RelayUrl, Tag, Timestamp};
-use nostr_sdk::local_relay::MockRelay;
-use nostr_sdk::prelude::Client;
+use nostr_sdk::local_relay::{LocalRelay, MockRelay, QueryPolicy, QueryPolicyResult};
+use nostr_sdk::prelude::{Client, Filter};
+use tokio::sync::mpsc;
 
 use crate::{AppError, MarmotApp, MarmotAppConfig, MarmotDeployment};
 use nostr_directory::{
@@ -38,9 +39,35 @@ fn naddr(coordinate: &Coordinate) -> String {
         .unwrap()
 }
 
+#[derive(Debug)]
+struct RecordQueries(mpsc::UnboundedSender<Filter>);
+
+impl QueryPolicy for RecordQueries {
+    fn admit_query<'a>(
+        &'a self,
+        query: &'a mut Filter,
+        _addr: &'a std::net::SocketAddr,
+    ) -> futures::future::BoxFuture<'a, QueryPolicyResult> {
+        let _ = self.0.send(query.clone());
+        Box::pin(async { QueryPolicyResult::Accept })
+    }
+}
+
+pub(super) async fn observed_relay() -> (LocalRelay, mpsc::UnboundedReceiver<Filter>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let relay = LocalRelay::builder()
+        .query_policy(RecordQueries(tx))
+        .build();
+    relay.run().await.unwrap();
+    (relay, rx)
+}
+
 async fn publish(relay: &MockRelay, events: &[&Event]) {
+    publish_to(relay.url().await, events).await;
+}
+
+pub(super) async fn publish_to(url: RelayUrl, events: &[&Event]) {
     let client = Client::default();
-    let url = relay.url().await;
     client.add_relay(url.clone()).await.unwrap();
     client.connect_relay(url).await.unwrap();
     for event in events {
@@ -341,29 +368,56 @@ async fn cached_reads_reject_oversized_batches() {
         runtime.cached_public_event_previews("alice", &references),
         Err(AppError::InvalidPublicEventReferences(_))
     ));
-    let references = vec!["garbage".to_owned(); MAX_PUBLIC_EVENT_REFERENCES];
-    assert!(
-        runtime
-            .cached_public_event_previews("alice", &references)
-            .unwrap()
-            .iter()
-            .all(|read| read.preview == PublicEventPreview::Unsupported)
-    );
+    let references: Vec<_> = (0..MAX_PUBLIC_EVENT_REFERENCES)
+        .map(|i| format!("garbage-{i}"))
+        .collect();
+    let reads = runtime
+        .cached_public_event_previews("alice", &references)
+        .unwrap();
+    assert_eq!(reads.len(), MAX_PUBLIC_EVENT_REFERENCES);
+    for (read, reference) in reads.iter().zip(references) {
+        assert_eq!(read.reference, reference);
+        assert_eq!(read.preview, PublicEventPreview::Unsupported);
+    }
     runtime.shutdown_and_close().await.unwrap();
 }
 
-#[test]
-fn automatic_preview_refresh_drops_sender_supplied_relay_hints() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relays_and_config(
-        dir.path(),
-        vec!["wss://relay.example".to_owned()],
-        crate::MarmotAppConfig::white_noise().with_open_ranking_provider(None, Vec::new()),
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_preview_refresh_drops_sender_supplied_relay_hints() {
+    let (configured, mut requests) = observed_relay().await;
+    let (hint, hinted_requests) = observed_relay().await;
+    let note = signed(
+        &Keys::generate(),
+        1,
+        Timestamp::now().as_secs(),
+        "hint only",
+        vec![],
     );
+    publish_to(hint.url().await, &[&note]).await;
+    let reference = Nip19Event::new(note.id)
+        .relays([hint.url().await])
+        .to_bech32()
+        .unwrap();
+    let dir = alice_home();
+    let endpoint = configured.url().await.to_string();
+    let app = app_with_indexers(dir.path(), vec![endpoint.clone()], vec![]);
     assert_eq!(
         app.directory().public_event_query_relays_for_test(),
-        ["wss://relay.example"]
-            .map(|url| TransportEndpoint(RelayUrl::parse(url).unwrap().to_string()))
+        [TransportEndpoint(endpoint)]
+    );
+    let runtime = app.runtime();
+    assert_eq!(
+        resolve(&runtime, &reference).await.preview,
+        PublicEventPreview::Missing
+    );
+    runtime.shutdown_and_close().await.unwrap();
+    assert!(
+        std::iter::from_fn(|| requests.try_recv().ok())
+            .any(|q| q.ids.is_some_and(|ids| ids.contains(&note.id)))
+    );
+    assert!(
+        hinted_requests.is_empty(),
+        "the sender's relay received a query"
     );
 }
 
@@ -450,17 +504,13 @@ async fn hintless_references_resolve_from_discovery_indexers() {
     runtime.shutdown_and_close().await.unwrap();
 }
 
-/// `nevent` authors and `naddr` coordinates route the supplementary query to
-/// the author's NIP-65 write relays, read from the indexers or the directory
-/// cache. A claimed author only routes: it never admits another event, and
-/// its own deletions do not count.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn authors_route_lookups_to_their_write_relays() {
+async fn automatic_previews_skip_advertised_and_cached_write_relays() {
     let operational = MockRelay::run().await.unwrap();
-    let indexer = MockRelay::run().await.unwrap();
-    let author_relay = MockRelay::run().await.unwrap();
-    let cached_relay = MockRelay::run().await.unwrap();
-    let forger_relay = MockRelay::run().await.unwrap();
+    let (indexer, mut indexer_queries) = observed_relay().await;
+    let (author_relay, author_queries) = observed_relay().await;
+    let (cached_relay, cached_queries) = observed_relay().await;
+    let (forger_relay, forger_queries) = observed_relay().await;
     let (author, cached_author, forger) = (Keys::generate(), Keys::generate(), Keys::generate());
     let base = Timestamp::now().as_secs() - 1_000;
 
@@ -478,29 +528,31 @@ async fn authors_route_lookups_to_their_write_relays() {
         vec![tag(&["e", &borrowed.id.to_hex()])],
     );
     let forger_note = signed(&forger, 1, base + 3, "forger", Vec::new());
-    publish(
-        &indexer,
+    publish_to(
+        indexer.url().await,
         &[
-            &relay_list(&author, base, &url(&author_relay).await),
-            &relay_list(&forger, base, &url(&forger_relay).await),
+            &relay_list(&author, base, &author_relay.url().await.to_string()),
+            &relay_list(&forger, base, &forger_relay.url().await.to_string()),
         ],
     )
     .await;
-    publish(&author_relay, &[&note, &article]).await;
-    publish(&cached_relay, &[&cached_note]).await;
-    publish(&forger_relay, &[&borrowed, &forged_deletion, &forger_note]).await;
+    publish_to(author_relay.url().await, &[&note, &article]).await;
+    publish_to(cached_relay.url().await, &[&cached_note]).await;
+    publish_to(
+        forger_relay.url().await,
+        &[&borrowed, &forged_deletion, &forger_note],
+    )
+    .await;
 
     let dir = alice_home();
     let app = app_with_indexers(
         dir.path(),
         vec![url(&operational).await],
-        vec![url(&indexer).await],
+        vec![indexer.url().await.to_string()],
     );
-    // A cached relay list is used without asking the indexers, which do not
-    // hold this author's list.
     let mut cached = AccountRelayListStatus::empty();
     cached.nip65.created_at = base;
-    cached.nip65.write_relays = vec![url(&cached_relay).await];
+    cached.nip65.write_relays = vec![cached_relay.url().await.to_string()];
     cached.nip65.relays = cached.nip65.write_relays.clone();
     cached.refresh();
     app.directory()
@@ -526,6 +578,30 @@ async fn authors_route_lookups_to_their_write_relays() {
     let reference = nevent_by(absent.id, &forger);
     assert_retryable(&runtime, &reference).await;
     runtime.shutdown_and_close().await.unwrap();
+    let queries: Vec<_> = std::iter::from_fn(|| indexer_queries.try_recv().ok()).collect();
+    for id in [note.id, cached_note.id, borrowed.id, absent.id] {
+        assert!(
+            queries
+                .iter()
+                .any(|q| q.ids.as_ref().is_some_and(|ids| ids.contains(&id))),
+            "indexer missed {id}"
+        );
+    }
+    assert!(
+        queries.iter().any(|query| {
+            let filter = serde_json::to_value(query).unwrap();
+            filter["authors"] == serde_json::json!([author.public_key().to_hex()])
+                && filter["kinds"] == serde_json::json!([30023])
+                && filter["#d"] == serde_json::json!(["entry"])
+        }),
+        "indexer missed the article coordinate"
+    );
+    assert!(author_queries.is_empty(), "queried the advertised relay");
+    assert!(cached_queries.is_empty(), "queried the cached write relay");
+    assert!(
+        forger_queries.is_empty(),
+        "queried the claimed author's relay"
+    );
 }
 
 /// An uncached author's relay list is read from the discovery indexers only,
@@ -557,12 +633,14 @@ async fn uncached_author_relay_lists_come_only_from_indexers() {
     runtime.shutdown_and_close().await.unwrap();
 }
 
-/// A supplementary query that cannot finish confirms nothing and stores no
-/// miss. An author relay list read that does not finish skips the author
-/// route, still asks the indexers, and records no relay list.
+/// An incomplete supplementary query must not persist a miss.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unfinished_supplementary_reads_leave_references_retryable() {
-    let unreachable = "ws://127.0.0.1:1".to_owned();
+    use nostr_sdk::local_relay::LocalRelayBuilderNip42;
+    let restricted = LocalRelay::builder()
+        .nip42(LocalRelayBuilderNip42::read())
+        .build();
+    restricted.run().await.unwrap();
     let operational = MockRelay::run().await.unwrap();
     let indexer = MockRelay::run().await.unwrap();
     let author_relay = MockRelay::run().await.unwrap();
@@ -585,20 +663,31 @@ async fn unfinished_supplementary_reads_leave_references_retryable() {
     let app = app_with_indexers(
         dir.path(),
         vec![url(&operational).await],
-        vec![unreachable.clone()],
+        vec!["ws://127.0.0.1:1".to_owned()],
     );
     let runtime = app.runtime();
     let reference = on_indexer.id.to_hex();
     assert_retryable(&runtime, &reference).await;
     runtime.shutdown_and_close().await.unwrap();
 
-    // One indexer unreachable: the relay list read is partial, so the write
-    // relay is never asked, but the reachable indexer still answers.
+    let app = app_with_indexers(
+        dir.path(),
+        vec![url(&operational).await],
+        vec![url(&indexer).await],
+    );
+    let runtime = app.runtime();
+    assert_eq!(
+        present_json(&resolve(&runtime, &reference).await),
+        on_indexer
+    );
+    runtime.shutdown_and_close().await.unwrap();
+
+    // One indexer requires authentication. The other still answers.
     let dir = alice_home();
     let app = app_with_indexers(
         dir.path(),
         vec![url(&operational).await],
-        vec![unreachable, url(&indexer).await],
+        vec![restricted.url().await.to_string(), url(&indexer).await],
     );
     let runtime = app.runtime();
     let resolved = resolve(&runtime, &nevent_by(on_indexer.id, &author)).await;
@@ -612,6 +701,24 @@ async fn unfinished_supplementary_reads_leave_references_retryable() {
     assert!(
         recorded.is_none_or(|entry| entry.relay_lists.nip65.created_at == 0),
         "a partial read must not record the author's relay list"
+    );
+    publish(&indexer, &[&on_author_relay]).await;
+    assert_eq!(
+        resolve(&runtime, &reference).await.preview,
+        PublicEventPreview::Missing
+    );
+    // Evict the oldest cooldown without sleeping for 30 seconds. The retry
+    // uses the same account, runtime, reference and persistent cache.
+    let directory = app.directory();
+    let key = format!("alice\nevent:{}", on_author_relay.id.to_hex());
+    assert!(directory.public_event_refresh_cooling_down_for_test(&key));
+    for i in 0..256 {
+        directory.start_public_event_refresh_cooldown_for_test(format!("alice\nevent:{i:064x}"));
+    }
+    assert!(!directory.public_event_refresh_cooling_down_for_test(&key));
+    assert_eq!(
+        present_json(&resolve(&runtime, &reference).await),
+        on_author_relay
     );
     runtime.shutdown_and_close().await.unwrap();
 }
@@ -650,11 +757,8 @@ async fn deletions_count_across_every_queried_relay() {
     runtime.shutdown_and_close().await.unwrap();
 }
 
-/// The supplementary query asks every discovery indexer first, then author
-/// write relays in the room left: at most four of them and eight in all,
-/// never an unsafe, duplicate or already-queried endpoint.
 #[test]
-fn supplementary_relays_put_indexers_first_within_the_cap() {
+fn supplementary_relays_count_only_distinct_safe_unqueried_indexers_toward_the_cap() {
     let dir = tempfile::tempdir().unwrap();
     let app = MarmotApp::with_relays_and_config(
         dir.path(),
@@ -673,93 +777,36 @@ fn supplementary_relays_put_indexers_first_within_the_cap() {
     };
     let directory = app.directory();
     let queried = directory.public_event_query_relays_for_test();
-    let plan = |indexers: &[&str], authors: &[&str]| {
+    let plan = |indexers: &[&str]| {
         directory.public_event_supplementary_relays_for_test(
             &queried,
             &endpoints(indexers),
-            endpoints(authors),
+            Vec::new(),
         )
     };
-
-    assert_eq!(
-        plan(
-            &[
-                "wss://index1.example",
-                "wss://relay.example",
-                "ws://127.0.0.1:7777",
-                "wss://index2.example",
-                "wss://index1.example",
-            ],
-            &[
-                "wss://index2.example",
-                "wss://hint.example",
-                "wss://10.0.0.1",
-                "wss://write1.example",
-                "wss://write2.example",
-                "wss://write3.example",
-                "wss://write4.example",
-                "wss://write5.example",
-            ],
-        ),
-        canonical(&[
-            "wss://index1.example",
-            "wss://index2.example",
-            "wss://hint.example",
-            "wss://write1.example",
-            "wss://write2.example",
-            "wss://write3.example",
-        ])
-    );
     let indexers = [
         "wss://index1.example",
         "wss://index2.example",
         "wss://index3.example",
         "wss://index4.example",
         "wss://index5.example",
+        "wss://index6.example",
+        "wss://index7.example",
+        "wss://index8.example",
+        "wss://index9.example",
     ];
-    let writes = [
-        "wss://write1.example",
-        "wss://write2.example",
-        "wss://write3.example",
-        "wss://write4.example",
+    let mut candidates = vec![
+        "wss://INDEX1.example:443",
+        "wss://relay.example/",
+        "ws://127.0.0.1:7777",
+        "wss://10.0.0.1",
+        "wss://index2.example",
+        "wss://index2.example/",
     ];
-    // White Noise's shape: five indexers leave room for three write relays.
-    let mut expected = indexers.to_vec();
-    expected.extend(&writes[..3]);
-    assert_eq!(plan(&indexers, &writes), canonical(&expected));
-    // A full write-relay list never displaces an indexer.
-    let many = [
-        indexers.as_slice(),
-        &[
-            "wss://index6.example",
-            "wss://index7.example",
-            "wss://index8.example",
-            "wss://index9.example",
-        ],
-    ]
-    .concat();
-    assert_eq!(plan(&many, &writes), canonical(&many[..8]));
-    // Neutral deployments pass no indexers: only author relays remain.
-    assert_eq!(plan(&[], &writes), canonical(&writes));
-    assert!(plan(&[], &[]).is_empty());
-    // Relays are compared by identity, not spelling, before either cap: other
-    // spellings of indexers or queried relays never take an author slot, so
-    // the real write relay after them is still asked.
-    let mut duplicates = indexers.to_vec();
-    duplicates.extend(["wss://INDEX1.example:443/", "wss://relay.example/"]);
-    assert_eq!(
-        plan(
-            &duplicates,
-            &[
-                "wss://index1.example/",
-                "wss://Index2.Example",
-                "wss://index3.example:443",
-                "wss://relay.example/",
-                "wss://write1.example",
-            ],
-        ),
-        canonical(&expected[..indexers.len() + 1])
-    );
+    candidates.extend(indexers);
+    assert_eq!(plan(&candidates), canonical(&indexers[..8]));
+    assert_eq!(plan(&indexers[..5]), canonical(&indexers[..5]));
+    assert!(plan(&[]).is_empty());
 }
 
 /// White Noise passes five indexers, which may each hold a different signed

@@ -98,7 +98,8 @@ async fn wait_for_background_rebuild_flag_to_clear(handle: &DirectorySyncHandle)
     .expect("worker should clear queued rebuild flag after dequeuing the rebuild command");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Keep the worker off the queue until the test observes the pending request.
+#[tokio::test(flavor = "current_thread")]
 async fn worker_clears_background_rebuild_flag_when_dequeuing_command() {
     let dir = tempfile::tempdir().unwrap();
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
@@ -106,11 +107,12 @@ async fn worker_clears_background_rebuild_flag_when_dequeuing_command() {
         MarmotRelayPlane::with_subscription_rebuild_lookback(std::time::Duration::from_secs(30));
     let handle = DirectorySyncHandle::spawn_for_test(app.directory(), relay_plane);
 
-    handle.request_rebuild_for_test();
-    wait_for_background_rebuild_flag_to_clear(&handle).await;
-
-    handle.request_rebuild_for_test();
-    wait_for_background_rebuild_flag_to_clear(&handle).await;
+    assert!(!handle.rebuild_queued());
+    for _ in 0..2 {
+        handle.request_rebuild_for_test();
+        assert!(handle.rebuild_queued());
+        wait_for_background_rebuild_flag_to_clear(&handle).await;
+    }
 
     handle.shutdown().await;
 }
@@ -581,15 +583,13 @@ async fn spawn_mock_directory_relay(
                                         filter["kinds"].as_array().is_some_and(|kinds| {
                                             kinds.iter().any(|k| k.as_u64() == Some(0))
                                         });
-                                    let has_target_author =
-                                        filter["authors"].as_array().is_some_and(|authors| {
-                                            authors.iter().any(|a| {
-                                                a.as_str().is_some_and(|hex| {
-                                                    finite_kind0_authors.iter().any(|t| t == hex)
+                                    has_kind_0
+                                        && filter["authors"].as_array().is_some_and(|authors| {
+                                            authors.len() == finite_kind0_authors.len()
+                                                && finite_kind0_authors.iter().all(|target| {
+                                                    authors.iter().any(|a| a == target)
                                                 })
-                                            })
-                                        });
-                                    has_kind_0 && has_target_author
+                                        })
                                 });
                         if is_finite_kind0 {
                             let attempt = server_finite_reqs.fetch_add(1, Ordering::SeqCst) + 1;
@@ -699,7 +699,7 @@ async fn live_directory_lag_burst_converges_without_force_rebuild_storm() {
     let stamp = timestamp() - 120;
     let missed_profile = profile(&missed_keys, stamp, "recovered-via-finite-fetch");
     let relay = spawn_mock_directory_relay(
-        vec![missed_author.clone()],
+        vec![burst_author.clone(), missed_author.clone()],
         vec![serde_json::to_value(&missed_profile).unwrap()],
         0,
     )
@@ -783,21 +783,20 @@ async fn live_directory_lag_recovery_preserves_multi_relay_author_coverage() {
     let a_middle = profile(&author_a_keys, stamp + 10, "a-middle");
     let b_older = profile(&author_b_keys, stamp, "b-older");
 
-    // Relay 1 serves author_a (newest) + author_b (older); relay 2 serves only a
-    // distinct middle version for author_a. Cross-relay limit truncation at 2
-    // would select [a-newest, a-middle] and drop b-older completely.
+    // Each relay has one winner. A global limit of two would still drop
+    // b-older in favor of the two newer versions of author_a's profile.
     let relay_1 = spawn_mock_directory_relay(
         vec![author_a.clone(), author_b.clone()],
-        vec![
-            serde_json::to_value(&a_newest).unwrap(),
-            serde_json::to_value(&b_older).unwrap(),
-        ],
+        vec![serde_json::to_value(&a_newest).unwrap()],
         0,
     )
     .await;
     let relay_2 = spawn_mock_directory_relay(
         vec![author_a.clone(), author_b.clone()],
-        vec![serde_json::to_value(&a_middle).unwrap()],
+        vec![
+            serde_json::to_value(&a_middle).unwrap(),
+            serde_json::to_value(&b_older).unwrap(),
+        ],
         0,
     )
     .await;

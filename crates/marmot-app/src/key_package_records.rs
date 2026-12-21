@@ -648,9 +648,28 @@ mod merge_tests {
 
     #[test]
     fn empty_identity_records_only_merge_by_stable_slot() {
-        let records =
-            merge_key_package_records(vec![record("", "", &[]), record("", "", &["relay"])]);
-        assert_eq!(records.len(), 2);
+        let mut earlier = stable_slot("", "", 1, &[]);
+        earlier.key_package_bytes = 456;
+        let newer = stable_slot("", "", 2, &[]);
+        let other = slot_record("account", "other", "", "", 3, &[]);
+        let relay = stable_slot("", "", 4, &["relay"]);
+        let retained = stable_slot("", "retained-ref", 5, &[]);
+        let records = merge_key_package_records(vec![
+            earlier,
+            newer,
+            other.clone(),
+            relay.clone(),
+            retained.clone(),
+        ]);
+        let mut merged = stable_slot("", "", 2, &[]);
+        merged.key_package_bytes = 456;
+        assert_eq!(records.len(), 4);
+        for expected in [merged, other, relay, retained] {
+            assert!(
+                records.contains(&expected),
+                "missing {expected:?} in {records:?}"
+            );
+        }
     }
 
     #[test]
