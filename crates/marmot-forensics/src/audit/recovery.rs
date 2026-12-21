@@ -449,18 +449,18 @@ pub enum RecoveryRunnerBreak {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::{
-        AuditEventKind, AuditRecord, EpochBackfillExecutionSeam, ForensicRecorder, JsonlRecorder,
-    };
+    use crate::audit::{AuditEventKind, AuditRecord, EpochBackfillExecutionSeam, ForensicRecorder};
     use crate::v5;
 
-    fn producer() -> v5::Producer {
-        v5::Producer {
-            mdk_revision: None,
-            build_profile: v5::BuildProfile::Debug,
-            platform: v5::Platform::Other,
-            host_build: None,
-        }
+    use crate::audit::tests::{V5_SCHEMA, V5_VALIDATOR, assert_enum_catalog, v5_recorder};
+    use serde_json::Value;
+
+    fn checked_row(line: &str) -> Value {
+        let value: Value = serde_json::from_str(line).unwrap();
+        assert!(V5_VALIDATOR.is_valid(&value), "{line}");
+        v5::Record::from_json(line.as_bytes()).unwrap();
+        assert!(!line.contains("wss://"), "relay URLs never reach v5");
+        value
     }
 
     fn started(ids: usize, count: u64, truncated: bool) -> AuditEventKind {
@@ -487,68 +487,50 @@ mod tests {
     }
 
     fn v5_lines(kinds: Vec<AuditEventKind>) -> (tempfile::TempDir, Vec<String>) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = crate::audit::default_v5_jsonl_path(dir.path(), &"11".repeat(16));
-        let recorder =
-            JsonlRecorder::open_v5_with_account_ref(&path, "11".repeat(16), None, producer())
-                .unwrap();
+        let (dir, path, recorder) = v5_recorder();
         for kind in kinds {
             recorder.record(AuditRecord::new(Some("ab".repeat(16)), kind));
         }
         let lines = std::fs::read_to_string(&path)
             .unwrap()
             .lines()
-            .map(str::to_owned)
             .filter(|line| line.contains("\"recovery_") || line.contains("\"transport_cursor"))
+            .map(str::to_owned)
             .collect();
         (dir, lines)
     }
 
+    fn replay(causes: Vec<RecoveryObligationCause>) -> AuditEventKind {
+        let mut row = started(1, 1, false);
+        let AuditEventKind::RecoveryAttemptStarted { causes: field, .. } = &mut row else {
+            unreachable!()
+        };
+        *field = causes;
+        row
+    }
+
     #[test]
     fn subscription_replay_uses_existing_owner_rows_and_sorted_causes() {
-        let mut native = started(1, 1, false);
-        if let AuditEventKind::RecoveryAttemptStarted { causes, .. } = &mut native {
-            *causes = vec![RecoveryObligationCause::SubscriptionReplay];
-        }
-        let mut mixed = native.clone();
-        if let AuditEventKind::RecoveryAttemptStarted { causes, .. } = &mut mixed {
-            *causes = vec![
-                RecoveryObligationCause::NotificationLoss,
-                RecoveryObligationCause::SubscriptionReplay,
-            ];
-        }
-        let mut unsorted = mixed.clone();
-        if let AuditEventKind::RecoveryAttemptStarted { causes, .. } = &mut unsorted {
-            causes.reverse();
-        }
-        let mut duplicate = native.clone();
-        if let AuditEventKind::RecoveryAttemptStarted { causes, .. } = &mut duplicate {
-            causes.push(RecoveryObligationCause::SubscriptionReplay);
-        }
-        let need = AuditEventKind::RecoveryNeedChanged {
+        use RecoveryObligationCause::{NotificationLoss, SubscriptionReplay};
+        let need = |charged| AuditEventKind::RecoveryNeedChanged {
             cause: RecoveryObligationCause::SubscriptionReplay,
             change: RecoveryNeedChange::Recorded,
             obligation_id: "0a".repeat(16),
             obligation_revision: 1,
             bound: None,
             floor_secs: None,
-            charged: None,
+            charged,
         };
-        let mut charged_native = need.clone();
-        if let AuditEventKind::RecoveryNeedChanged { charged, .. } = &mut charged_native {
-            *charged = Some(1);
-        }
         let (_dir, lines) = v5_lines(vec![
-            need,
-            native,
-            mixed,
-            unsorted,
-            duplicate,
-            charged_native,
+            need(None),
+            replay(vec![SubscriptionReplay]),
+            replay(vec![NotificationLoss, SubscriptionReplay]),
+            replay(vec![SubscriptionReplay, NotificationLoss]),
+            replay(vec![SubscriptionReplay, SubscriptionReplay]),
+            need(Some(1)),
         ]);
         assert_eq!(lines.len(), 3);
-        let schema: serde_json::Value = serde_json::from_str(v5::JSON_SCHEMA).unwrap();
-        let validator = jsonschema::validator_for(&schema).unwrap();
+        let validator = &*V5_VALIDATOR;
         for line in lines {
             let value: serde_json::Value = serde_json::from_str(&line).unwrap();
             assert!(validator.is_valid(&value));
@@ -647,15 +629,8 @@ mod tests {
             4,
             "only consistent rows are written: {lines:#?}"
         );
-        let schema: serde_json::Value = serde_json::from_str(v5::JSON_SCHEMA).unwrap();
-        let validator = jsonschema::validator_for(&schema).unwrap();
-        for line in &lines {
-            let value: serde_json::Value = serde_json::from_str(line).unwrap();
-            assert!(validator.is_valid(&value), "{line}");
-            v5::Record::from_json(line.as_bytes()).unwrap();
-            assert!(!line.contains("wss://"), "relay URLs never reach v5");
-        }
-        let event = &serde_json::from_str::<serde_json::Value>(&lines[1]).unwrap()["event"];
+        let rows: Vec<_> = lines.iter().map(|line| checked_row(line)).collect();
+        let event = &rows[1]["event"];
         let outcomes = event["relay_outcomes"].as_array().unwrap();
         assert_eq!(outcomes.len(), 2);
         assert!(outcomes[0]["endpoint_ref"].is_string());
@@ -663,9 +638,7 @@ mod tests {
         assert_eq!(outcomes[0]["refusal_category"], "unclassified");
         assert_eq!(outcomes[1]["failure"], "withheld");
         assert!(
-            serde_json::from_str::<serde_json::Value>(&lines[0]).unwrap()["event"]
-                .get("relay_outcomes")
-                .is_none(),
+            rows[0]["event"].get("relay_outcomes").is_none(),
             "an empty list is omitted"
         );
     }
@@ -686,14 +659,9 @@ mod tests {
             },
         ]);
         assert_eq!(lines.len(), 2);
-        let schema: serde_json::Value = serde_json::from_str(v5::JSON_SCHEMA).unwrap();
-        let validator = jsonschema::validator_for(&schema).unwrap();
         let mut refs = Vec::new();
         for line in &lines {
-            let value: serde_json::Value = serde_json::from_str(line).unwrap();
-            assert!(validator.is_valid(&value), "{line}");
-            v5::Record::from_json(line.as_bytes()).unwrap();
-            assert!(!line.contains("wss://"), "relay URLs never reach v5");
+            let value = checked_row(line);
             assert!(!line.contains(&raw_obligation), "obligation ids are hashed");
             assert!(
                 !line.contains("obligation_id"),
@@ -715,8 +683,7 @@ mod tests {
 
     #[test]
     fn strict_decoder_rejects_inconsistent_recovery_rows_the_schema_accepts() {
-        let schema: serde_json::Value = serde_json::from_str(v5::JSON_SCHEMA).unwrap();
-        let validator = jsonschema::validator_for(&schema).unwrap();
+        let validator = &*V5_VALIDATOR;
         let (_dir, lines) = v5_lines(vec![started(2, 2, false)]);
         let valid: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
         for (pointer, value) in [
@@ -749,11 +716,7 @@ mod tests {
                 follow_up_scheduled,
                 dropped_before: 0,
             };
-        let dir = tempfile::tempdir().unwrap();
-        let path = crate::audit::default_v5_jsonl_path(dir.path(), &"11".repeat(16));
-        let recorder =
-            JsonlRecorder::open_v5_with_account_ref(&path, "11".repeat(16), None, producer())
-                .unwrap();
+        let (_dir, path, recorder) = v5_recorder();
         recorder.record(AuditRecord::new(None, repaired(0, false)));
         // Three outcomes for two awaiting relays, a follow-up scheduled with
         // no failed relay, and a follow-up pass that folded in a lag: all
@@ -772,39 +735,20 @@ mod tests {
             .filter(|line| line.contains("subscription_eose_repaired"))
             .collect::<Vec<_>>();
         assert_eq!(rows.len(), 1, "only the consistent pass is written");
-        let schema: serde_json::Value = serde_json::from_str(v5::JSON_SCHEMA).unwrap();
-        let validator = jsonschema::validator_for(&schema).unwrap();
-        assert!(validator.is_valid(&serde_json::from_str(rows[0]).unwrap()));
+        assert!(V5_VALIDATOR.is_valid(&serde_json::from_str(rows[0]).unwrap()));
         assert!(v5::Record::from_json(rows[0].as_bytes()).is_ok());
         assert!(recorder.health_snapshot().serialization_failures >= 3);
     }
 
     #[test]
     fn v5_schema_tracks_the_recovery_enum_catalogs() {
-        fn names<T: Serialize>(values: &[T]) -> std::collections::BTreeSet<String> {
-            values
-                .iter()
-                .map(|value| {
-                    serde_json::to_value(value)
-                        .unwrap()
-                        .as_str()
-                        .unwrap()
-                        .to_owned()
-                })
-                .collect()
+        fn catalog<T: Serialize>(name: &str, values: &[T]) {
+            assert_enum_catalog(&V5_SCHEMA, name, values);
         }
-        let schema: serde_json::Value = serde_json::from_str(v5::JSON_SCHEMA).unwrap();
-        let defined = |name: &str| {
-            schema["$defs"][name]["enum"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{name} enum"))
-                .iter()
-                .map(|value| value.as_str().unwrap().to_owned())
-                .collect::<std::collections::BTreeSet<_>>()
-        };
         use RecoveryObligationCause as C;
-        assert_eq!(
-            names(&[
+        catalog(
+            "Operational_recoveryObligationCause",
+            &[
                 C::QueueLoss,
                 C::NotificationLoss,
                 C::EpochGap,
@@ -813,54 +757,54 @@ mod tests {
                 C::KnownEvent,
                 C::IncrementalHistory,
                 C::SubscriptionReplay,
-                C::UnprovenHistory
-            ]),
-            defined("Operational_recoveryObligationCause")
+                C::UnprovenHistory,
+            ],
         );
         use RecoveryNeedChange as N;
-        assert_eq!(
-            names(&[
+        catalog(
+            "Operational_recoveryNeedChange",
+            &[
                 N::Recorded,
                 N::Joined,
                 N::Resumed,
                 N::NoticeShown,
                 N::NoticeDismissed,
                 N::Closed,
-                N::ClosedBelowWindow
-            ]),
-            defined("Operational_recoveryNeedChange")
+                N::ClosedBelowWindow,
+            ],
         );
         use RecoveryGoalBound as B;
-        assert_eq!(
-            names(&[B::Floor, B::Unbounded, B::RetainedWindow]),
-            defined("Operational_recoveryGoalBound")
+        catalog(
+            "Operational_recoveryGoalBound",
+            &[B::Floor, B::Unbounded, B::RetainedWindow],
         );
         use RecoveryAttemptScope as S;
-        assert_eq!(
-            names(&[S::History, S::ExactEvent, S::MaintenanceBoundary, S::Mixed]),
-            defined("Operational_recoveryAttemptScope")
+        catalog(
+            "Operational_recoveryAttemptScope",
+            &[S::History, S::ExactEvent, S::MaintenanceBoundary, S::Mixed],
         );
         use RecoveryPassOutcome as O;
-        assert_eq!(
-            names(&[
+        catalog(
+            "Operational_recoveryPassOutcome",
+            &[
                 O::Progressed,
                 O::Quiet,
                 O::Unserved,
                 O::Deadline,
                 O::Cancelled,
                 O::Superseded,
-                O::Failed
-            ]),
-            defined("Operational_recoveryPassOutcome")
+                O::Failed,
+            ],
         );
         use RecoveryScopeProgress as P;
-        assert_eq!(
-            names(&[P::Progressed, P::Quiet, P::Unserved, P::WindowCertified]),
-            defined("Operational_recoveryScopeProgress")
+        catalog(
+            "Operational_recoveryScopeProgress",
+            &[P::Progressed, P::Quiet, P::Unserved, P::WindowCertified],
         );
         use RecoveryObligationVerdict as V;
-        assert_eq!(
-            names(&[
+        catalog(
+            "Operational_recoveryObligationVerdict",
+            &[
                 V::Satisfied,
                 V::Deferred,
                 V::WaitingCapacity,
@@ -868,46 +812,46 @@ mod tests {
                 V::Parked,
                 V::Retired,
                 V::Superseded,
-                V::ClosedBelowWindow
-            ]),
-            defined("Operational_recoveryObligationVerdict")
+                V::ClosedBelowWindow,
+            ],
         );
         use RecoveryNextAttempt as A;
-        assert_eq!(
-            names(&[
+        catalog(
+            "Operational_recoveryNextAttempt",
+            &[
                 A::NotNeeded,
                 A::PacedRetry,
                 A::AfterCapacity,
                 A::AfterCapabilityChange,
                 A::ExplicitRepairOnly,
-                A::NewerRevision
-            ]),
-            defined("Operational_recoveryNextAttempt")
+                A::NewerRevision,
+            ],
         );
-        assert_eq!(
-            names(&[EoseRepairReceiver::Account, EoseRepairReceiver::Shared]),
-            defined("Operational_eoseRepairReceiver")
+        catalog(
+            "Operational_eoseRepairReceiver",
+            &[EoseRepairReceiver::Account, EoseRepairReceiver::Shared],
         );
-        assert_eq!(
-            names(&[
+        catalog(
+            "Operational_eoseRepairTrigger",
+            &[
                 EoseRepairTrigger::NotificationLag,
-                EoseRepairTrigger::FollowUp
-            ]),
-            defined("Operational_eoseRepairTrigger")
+                EoseRepairTrigger::FollowUp,
+            ],
         );
         use TransportCursorTrigger as T;
-        assert_eq!(
-            names(&[
+        catalog(
+            "Operational_transportCursorTrigger",
+            &[
                 T::DrainCheckpoint,
                 T::LivePromotion,
                 T::LossSettled,
-                T::NoticeRetired
-            ]),
-            defined("Operational_transportCursorTrigger")
+                T::NoticeRetired,
+            ],
         );
         use RecoveryRelayFailure as F;
-        assert_eq!(
-            names(&[
+        catalog(
+            "Operational_recoveryRelayFailure",
+            &[
                 F::NegErr,
                 F::NegCapNotice,
                 F::NegentropyUnsupported,
@@ -920,33 +864,33 @@ mod tests {
                 F::UnrequestedEvent,
                 F::Withheld,
                 F::PassLimit,
-                F::LocalError
-            ]),
-            defined("Operational_recoveryRelayFailure")
+                F::LocalError,
+            ],
         );
-        assert_eq!(
-            names(&[RecoveryRunnerRoute::Inbox, RecoveryRunnerRoute::Group]),
-            defined("Operational_recoveryRunnerRoute")
+        catalog(
+            "Operational_recoveryRunnerRoute",
+            &[RecoveryRunnerRoute::Inbox, RecoveryRunnerRoute::Group],
         );
-        assert_eq!(
-            names(&[RecoveryRunnerFetch::Sweep, RecoveryRunnerFetch::Compare]),
-            defined("Operational_recoveryRunnerFetch")
+        catalog(
+            "Operational_recoveryRunnerFetch",
+            &[RecoveryRunnerFetch::Sweep, RecoveryRunnerFetch::Compare],
         );
         use RecoveryRunnerPurpose as RP;
-        assert_eq!(
-            names(&[
+        catalog(
+            "Operational_recoveryRunnerPurpose",
+            &[
                 RP::Recheck,
                 RP::Repair,
                 RP::PostJoinCollection,
                 RP::EpochGapVisit,
                 RP::Fenced,
-                RP::Debt
-            ]),
-            defined("Operational_recoveryRunnerPurpose")
+                RP::Debt,
+            ],
         );
         use RecoveryRunnerOutcome as RO;
-        assert_eq!(
-            names(&[
+        catalog(
+            "Operational_recoveryRunnerOutcome",
+            &[
                 RO::Advanced,
                 RO::NothingOwed,
                 RO::NoProgress,
@@ -954,13 +898,13 @@ mod tests {
                 RO::RateLimited,
                 RO::Refused,
                 RO::Unanswered,
-                RO::LocalFailure
-            ]),
-            defined("Operational_recoveryRunnerOutcome")
+                RO::LocalFailure,
+            ],
         );
         use RecoveryRunnerFetchEnd as E;
-        assert_eq!(
-            names(&[
+        catalog(
+            "Operational_recoveryRunnerFetchEnd",
+            &[
                 E::Finished,
                 E::Deadline,
                 E::Cancelled,
@@ -975,13 +919,13 @@ mod tests {
                 E::TimedOut,
                 E::Disconnected,
                 E::SinkFailed,
-                E::StoreFailed
-            ]),
-            defined("Operational_recoveryRunnerFetchEnd")
+                E::StoreFailed,
+            ],
         );
         use RecoveryRunnerChange as RC;
-        assert_eq!(
-            names(&[
+        catalog(
+            "Operational_recoveryRunnerChange",
+            &[
                 RC::Broken,
                 RC::ProbeFailed,
                 RC::Rearmed,
@@ -992,16 +936,15 @@ mod tests {
                 RC::Suspended,
                 RC::Resumed,
                 RC::RemainderParked,
-                RC::RemainderWidened
-            ]),
-            defined("Operational_recoveryRunnerChange")
+                RC::RemainderWidened,
+            ],
         );
-        assert_eq!(
-            names(&[
+        catalog(
+            "Operational_recoveryRunnerBreak",
+            &[
                 RecoveryRunnerBreak::NoProgress,
-                RecoveryRunnerBreak::Refused
-            ]),
-            defined("Operational_recoveryRunnerBreak")
+                RecoveryRunnerBreak::Refused,
+            ],
         );
     }
 
@@ -1074,14 +1017,9 @@ mod tests {
             notice,
         ]);
         assert_eq!(lines.len(), 4);
-        let schema: serde_json::Value = serde_json::from_str(v5::JSON_SCHEMA).unwrap();
-        let validator = jsonschema::validator_for(&schema).unwrap();
         let mut refs = std::collections::BTreeSet::new();
         for line in &lines {
-            let value: serde_json::Value = serde_json::from_str(line).unwrap();
-            assert!(validator.is_valid(&value), "{line}");
-            v5::Record::from_json(line.as_bytes()).unwrap();
-            assert!(!line.contains("wss://"), "relay URLs never reach v5");
+            let value = checked_row(line);
             assert!(!line.contains(&"0c".repeat(16)), "route tags are hashed");
             assert!(!value["group_ref"].is_null(), "group rows name the group");
             refs.insert(

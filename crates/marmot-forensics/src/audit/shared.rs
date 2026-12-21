@@ -145,7 +145,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
-    use crate::{AuditEventKind, JsonlRecorder};
+    use crate::audit::tests::{health_row, open_v5, recorded_events};
 
     struct DropFlag {
         dropped: Arc<AtomicBool>,
@@ -161,26 +161,6 @@ mod tests {
     impl Drop for DropFlag {
         fn drop(&mut self) {
             self.dropped.store(true, Ordering::SeqCst);
-        }
-    }
-
-    fn health_row() -> AuditRecord {
-        AuditRecord::new(
-            None,
-            AuditEventKind::RecorderHealth {
-                serialization_failures: 0,
-                write_failures: 0,
-                flush_failures: 0,
-            },
-        )
-    }
-
-    fn producer() -> crate::v5::Producer {
-        crate::v5::Producer {
-            mdk_revision: None,
-            build_profile: crate::v5::BuildProfile::Debug,
-            platform: crate::v5::Platform::Other,
-            host_build: None,
         }
     }
 
@@ -239,15 +219,10 @@ mod tests {
     fn clones_record_into_one_session_and_one_sequence() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit-shared-v5.jsonl");
-        let shared = SharedRecorder::new(Box::new(
-            JsonlRecorder::open_v5_with_account_ref(
-                &path,
-                "0123456789abcdef0123456789abcdef".into(),
-                None,
-                producer(),
-            )
-            .unwrap(),
-        ));
+        let shared = SharedRecorder::new(Box::new(open_v5(
+            &path,
+            "0123456789abcdef0123456789abcdef".into(),
+        )));
         let engine = shared.clone();
         let app = shared.clone();
         for _ in 0..3 {
@@ -256,11 +231,7 @@ mod tests {
         }
         drop((engine, app, shared));
 
-        let records: Vec<crate::v5::Record> = std::fs::read_to_string(&path)
-            .unwrap()
-            .lines()
-            .map(|line| crate::v5::Record::from_json(line.as_bytes()).unwrap())
-            .collect();
+        let records = recorded_events(&path);
         let seqs: Vec<u64> = records
             .iter()
             .map(|record| record.fields().seq.get())
@@ -277,15 +248,10 @@ mod tests {
     fn finish_writes_the_stop_row_last_and_silences_surviving_clones() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit-shared-v5.jsonl");
-        let shared = SharedRecorder::new(Box::new(
-            JsonlRecorder::open_v5_with_account_ref(
-                &path,
-                "0123456789abcdef0123456789abcdef".into(),
-                None,
-                producer(),
-            )
-            .unwrap(),
-        ));
+        let shared = SharedRecorder::new(Box::new(open_v5(
+            &path,
+            "0123456789abcdef0123456789abcdef".into(),
+        )));
         let surviving = shared.clone();
         surviving.record(health_row());
 
