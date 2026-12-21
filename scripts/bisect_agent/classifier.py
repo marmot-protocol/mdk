@@ -92,9 +92,8 @@ BARE_METAL_STEP_COMMANDS: dict[str, tuple[str, ...]] = {
 # Steps requiring CI-only fixtures or dynamically installed tools not provisioned on
 # bare-metal Linux (e.g. C header generation needing pinned cbindgen, `Run Tamarin proofs`
 # and `Verify pairing authentication and model controls` needing Tamarin/Maude,
-# `Run real relay CLI E2E` needing Docker relays + `MDK_E2E_REQUIRE_RELAYS=1`,
-# `Verify TLA liveness and counterexample` needing Java/TLC, and `Test consent and both
-# diagnostic exporters` needing `uv`) are intentionally omitted so they classify as
+# `Run real relay CLI E2E` needing Docker relays + `MDK_E2E_REQUIRE_RELAYS=1`, and
+# `Verify TLA liveness and counterexample` needing Java/TLC) are omitted so they classify as
 # `UNREPRODUCIBLE` rather than replaying the wrong command or skipping silently.
 HOSTED_STEP_COMMANDS: dict[str, tuple[str, ...]] = {
     # Rust format
@@ -159,7 +158,7 @@ HOSTED_STEP_COMMANDS: dict[str, tuple[str, ...]] = {
     "Run default-build convergence policy pin tests": ("just", "test-convergence-policy-pin"),
     # C smoke depends on the generated header, which the replay host cannot provision.
     "Alloc-audit tests": ("cargo", "test", "-p", "marmot-c", "--features", "alloc-audit", "--locked"),
-    # Doctests and diagnostic exporters (self-contained Linux steps only)
+    # Each exporter step runs several Cargo commands, so no single command replays it.
     "Run doctests": ("cargo", "test", "--workspace", "--exclude", "cgka-conformance-simulator", "--doc", "--locked"),
     # Build CLI tests (must run WITHOUT test-policy-overrides!)
     "Device linking at production timing": (

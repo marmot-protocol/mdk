@@ -43,7 +43,6 @@
             # Its upstream tests fail in the Nix sandbox; the binary itself works.
             (cargo-llvm-cov.overrideAttrs { doCheck = false; })
             rust-cbindgen
-            uv
             tamarin-prover
             # TLC lifecycle-model checks run the downloaded tla2tools.jar.
             jre_headless
@@ -57,9 +56,6 @@
           export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
           export CARGO_HTTP_CAINFO="$SSL_CERT_FILE"
           export PATH=${pkgs.rustup}/bin:$PATH
-          # Keep uv on Nix's Python rather than downloading an interpreter.
-          export UV_PYTHON_DOWNLOADS=never
-          export UV_PYTHON=${pkgs.python3}/bin/python3
           # Skip openssl-src's serial ~1.5 minute build in dev shells; CI and
           # release builds outside this shell keep the vendored OpenSSL.
           export OPENSSL_NO_VENDOR=1

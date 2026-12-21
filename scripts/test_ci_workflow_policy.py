@@ -725,6 +725,15 @@ class MergeGatePolicyTests(unittest.TestCase):
                     f"{rs_file.relative_to(ROOT)} must not gate tests on pq-ciphersuites-experimental",
                 )
 
+    def test_exporters_run_without_uv_and_include_ignored_observability_tests(self):
+        job = _workflow_job_blocks(".github/workflows/ci.yml")["rust-test-extras"]
+        self.assertNotIn("astral-sh/setup-uv", job)
+        self.assertRegex(
+            job,
+            r"(?m)^ +cargo test -p marmot-observability .* -- --include-ignored$",
+        )
+        self.assertIn("--test relay_telemetry_otlp", job)
+
     def test_relay_e2e_job_and_justfile_run_both_real_relay_tests_in_lockstep(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         justfile = (ROOT / "Justfile").read_text()
