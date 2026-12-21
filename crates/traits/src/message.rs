@@ -2243,8 +2243,7 @@ mod stored_payload_codec_tests {
     /// An expired Welcome keeps its mark across a decode, from the binary
     /// variant 16 and from JSON, with every other field; its mark is the last
     /// byte. Without a mark a Welcome keeps the variant it had, so marking is
-    /// the only change a Welcome's bytes make. A staged Welcome takes no mark,
-    /// and no variant 17 exists.
+    /// the only change a Welcome's bytes make. A staged Welcome takes no mark.
     #[test]
     fn an_expired_welcome_keeps_its_mark_and_every_field() {
         let welcome = transport(TransportEnvelope::Welcome {
@@ -2273,15 +2272,22 @@ mod stored_payload_codec_tests {
                 outbound.encode().unwrap()
             );
         }
-        let mut bad = outbound
+        let mut bad_mark = outbound
             .clone()
             .with_welcome_expiry(Some(WelcomeExpiry::Recorded))
             .encode()
             .unwrap();
-        *bad.last_mut().unwrap() = 3;
-        assert!(StoredMessagePayload::decode(&bad).is_err());
-        bad[7] = 17;
-        assert!(StoredMessagePayload::decode(&bad).is_err(), "no variant 17");
+        *bad_mark.last_mut().unwrap() = 3;
+        assert!(matches!(
+            StoredMessagePayload::decode(&bad_mark),
+            Err(StoredMessagePayloadCodecError::Invalid(reason)) if reason == "unknown Welcome expiry mark 3"
+        ));
+        let mut unknown = outbound.encode().unwrap();
+        unknown[7] = 255;
+        assert!(matches!(
+            StoredMessagePayload::decode(&unknown),
+            Err(StoredMessagePayloadCodecError::Invalid(reason)) if reason == "unknown stored-message payload variant 255"
+        ));
         let staged = StoredMessagePayload::staged_invite_welcome(
             welcome,
             MessageId::new([0x55]),

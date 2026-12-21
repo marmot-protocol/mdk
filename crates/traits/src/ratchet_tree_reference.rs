@@ -792,29 +792,28 @@ mod outbound_tests {
 
     #[test]
     fn state_parsers_roundtrip() {
-        for state in [
-            OutboundRatchetTreeBlobState::PendingUpload,
-            OutboundRatchetTreeBlobState::Uploaded,
-            OutboundRatchetTreeBlobState::Released,
-            OutboundRatchetTreeBlobState::Condemned,
+        use OutboundRatchetTreeBlobState as Blob;
+        use RatchetTreeInviteCustodyState as Custody;
+
+        for (state, stored) in [
+            (Blob::PendingUpload, "pending_upload"),
+            (Blob::Uploaded, "uploaded"),
+            (Blob::Released, "released"),
+            (Blob::Condemned, "condemned"),
         ] {
-            assert_eq!(
-                OutboundRatchetTreeBlobState::parse(state.as_str()).unwrap(),
-                state
-            );
+            assert_eq!(state.as_str(), stored);
+            assert_eq!(Blob::parse(stored), Ok(state));
         }
-        for state in [
-            RatchetTreeInviteCustodyState::Unreleased,
-            RatchetTreeInviteCustodyState::Active,
-            RatchetTreeInviteCustodyState::Joined,
-            RatchetTreeInviteCustodyState::RemovedOrReplaced,
-            RatchetTreeInviteCustodyState::Expired,
-            RatchetTreeInviteCustodyState::Dismissed,
+        for (state, stored) in [
+            (Custody::Unreleased, "unreleased"),
+            (Custody::Active, "active"),
+            (Custody::Joined, "joined"),
+            (Custody::RemovedOrReplaced, "removed_or_replaced"),
+            (Custody::Expired, "expired"),
+            (Custody::Dismissed, "dismissed"),
         ] {
-            assert_eq!(
-                RatchetTreeInviteCustodyState::parse(state.as_str()).unwrap(),
-                state
-            );
+            assert_eq!(state.as_str(), stored);
+            assert_eq!(Custody::parse(stored), Ok(state));
         }
     }
 }

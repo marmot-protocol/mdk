@@ -137,22 +137,23 @@ mod tests {
     }
     #[test]
     fn reports_use_nip56_categories_without_revision_or_explanation_requirements() {
-        for reason in [
-            ReportReason::Nudity,
-            ReportReason::Malware,
-            ReportReason::Profanity,
-            ReportReason::Illegal,
-            ReportReason::Spam,
-            ReportReason::Impersonation,
-            ReportReason::Other,
+        let target = "11".repeat(32);
+        let author = "22".repeat(32);
+        for (reason, category) in [
+            (ReportReason::Nudity, "nudity"),
+            (ReportReason::Malware, "malware"),
+            (ReportReason::Profanity, "profanity"),
+            (ReportReason::Illegal, "illegal"),
+            (ReportReason::Spam, "spam"),
+            (ReportReason::Impersonation, "impersonation"),
+            (ReportReason::Other, "other"),
         ] {
-            let t = tags(&[
-                &["e", &"11".repeat(32), reason.as_str()],
-                &["p", &"22".repeat(32)],
-            ]);
+            assert_eq!(reason.as_str(), category);
+            let t = tags(&[&["e", &target, category], &["p", &author]]);
             let parsed = parse_report(&t, "").unwrap();
             assert_eq!(parsed.reason, reason);
-            assert_eq!(parsed.target, "11".repeat(32));
+            assert_eq!(parsed.target, target);
+            assert_eq!(parsed.author, author);
         }
         assert!(!requires_source_authority(1984));
         assert!(!requires_source_authority(5));

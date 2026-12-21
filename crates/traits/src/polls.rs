@@ -420,16 +420,29 @@ mod tests {
     #[test]
     fn poll_round_trip_and_bounds() {
         let labels = vec!["Tea".to_owned(), "Coffee".to_owned()];
-        let poll = event(
-            MARMOT_APP_EVENT_KIND_POLL,
-            100,
-            poll_tags(100, "Drink?", &labels, PollType::SingleChoice, Some(200)).unwrap(),
-            "Drink?",
+        for poll_type in [PollType::SingleChoice, PollType::MultipleChoice] {
+            let poll = event(
+                MARMOT_APP_EVENT_KIND_POLL,
+                100,
+                poll_tags(100, "Drink?", &labels, poll_type, Some(200)).unwrap(),
+                "Drink?",
+            );
+            let parsed = parse_poll(&poll).unwrap();
+            assert_eq!(parsed.question, "Drink?");
+            assert_eq!(parsed.poll_type, poll_type);
+            assert_eq!(parsed.ends_at, Some(200));
+            assert!(
+                parsed
+                    .options
+                    .iter()
+                    .map(|option| (option.id.as_str(), option.label.as_str()))
+                    .eq([("0", "Tea"), ("1", "Coffee")])
+            );
+        }
+        assert_eq!(
+            poll_tags(100, "Drink?", &labels, PollType::SingleChoice, Some(100)),
+            Err(PollError::InvalidDeadline)
         );
-        let parsed = parse_poll(&poll).unwrap();
-        assert_eq!(parsed.options[1].id, "1");
-        assert_eq!(parsed.ends_at, Some(200));
-        assert!(poll_tags(100, "Drink?", &labels, PollType::SingleChoice, Some(100)).is_err());
     }
 
     #[test]
@@ -527,8 +540,27 @@ mod tests {
             poll_type: PollType::SingleChoice,
             ends_at: Some(200),
         };
-        assert!(validate_poll_response(&poll, 100, 150, &["0".into()]).is_ok());
-        assert!(validate_poll_response(&poll, 100, 150, &["0".into(), "1".into()]).is_err());
-        assert!(validate_poll_response(&poll, 100, 201, &["0".into()]).is_err());
+        let both = ["0".into(), "1".into()];
+        assert_eq!(validate_poll_response(&poll, 100, 150, &both[..1]), Ok(()));
+        assert_eq!(
+            validate_poll_response(&poll, 100, 150, &both),
+            Err(PollError::InvalidSelection)
+        );
+        assert_eq!(validate_poll_response(&poll, 100, 200, &both[..1]), Ok(()));
+        assert_eq!(
+            validate_poll_response(&poll, 100, 201, &both[..1]),
+            Err(PollError::InvalidDeadline)
+        );
+
+        let multiple = PollDefinition {
+            poll_type: PollType::MultipleChoice,
+            ..poll
+        };
+        assert_eq!(validate_poll_response(&multiple, 100, 150, &both), Ok(()));
+        assert_eq!(validate_poll_response(&multiple, 100, 200, &both), Ok(()));
+        assert_eq!(
+            validate_poll_response(&multiple, 100, 201, &both),
+            Err(PollError::InvalidDeadline)
+        );
     }
 }
