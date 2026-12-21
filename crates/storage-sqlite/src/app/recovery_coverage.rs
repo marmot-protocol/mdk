@@ -2676,7 +2676,7 @@ mod tests {
         fn trace_coverage_sql(event: TraceEvent<'_>) {
             if let TraceEvent::Stmt(stmt, _) = event
                 && let Some(expanded) = stmt.expanded_sql()
-                && expanded.contains("FROM account_recovery_coverage")
+                && expanded.contains("account_recovery_coverage")
             {
                 COVERAGE_SQL.with_borrow_mut(|sqls| sqls.push(expanded));
             }
@@ -2721,9 +2721,15 @@ mod tests {
             ranges(&app, &route, RELAY_A),
             vec![(max_ts - 10, max_ts, RecoveryCoverageProof::SweepSlice)]
         );
-        let sqls = COVERAGE_SQL.with_borrow(Clone::clone);
+        let sqls = COVERAGE_SQL.take();
+        let bounds = format!("since_seconds<={max_ts}ANDuntil_seconds>={}", max_ts - 2);
         assert!(
-            sqls.iter().all(|sql| !sql.contains("+ 1")),
+            sqls.iter().any(|sql| sql.trim_start().starts_with("SELECT")
+                && sql.split_whitespace().collect::<String>().contains(&bounds)),
+            "missing touching SELECT with saturated bounds: {sqls:?}"
+        );
+        assert!(
+            sqls.iter().all(|sql| !sql.contains('+')),
             "record_range must not compute `?5 + 1` in SQL where i64::MAX promotes to REAL: {sqls:?}"
         );
     }

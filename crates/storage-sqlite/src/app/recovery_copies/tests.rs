@@ -283,17 +283,23 @@ fn a_rejoin_takes_only_a_groups_routes() {
     let storage = SqliteAccountStorage::in_memory().unwrap();
     let app = storage.app_storage();
     let inbox = [(TransportReconciliationRoute::Inbox, vec![RELAY.to_owned()])];
-    assert!(
-        app.settle_recovery_rejoin(&RecoveryRejoin {
+    let rejection = app
+        .settle_recovery_rejoin(&RecoveryRejoin {
             group_id: GROUP,
             install_epoch: 1,
             routes: &inbox,
             floor_seconds: NOW,
             now_seconds: NOW,
         })
-        .is_err()
-    );
-    assert!(app.record_recovery_copy(&[], 1).is_err());
+        .unwrap_err();
+    for error in [rejection, app.record_recovery_copy(&[], 1).unwrap_err()] {
+        assert!(
+            matches!(error, cgka_traits::storage::StorageError::Serialization(ref message)
+            if message == "invalid recovery coverage"),
+            "{error}"
+        );
+    }
+    assert_eq!(app.recovery_copy(&[]).unwrap(), None);
     assert_eq!(app.recovery_copy(GROUP).unwrap(), None);
 }
 

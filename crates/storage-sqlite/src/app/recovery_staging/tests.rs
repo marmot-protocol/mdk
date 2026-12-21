@@ -176,31 +176,31 @@ fn reads_are_oldest_first_across_routes() {
         &app,
         &a,
         RELAY,
-        &[delivery(9), delivery(3)],
+        &[delivery_at(1, 9), delivery_at(8, 5), delivery_at(7, 3)],
         range(0, 10),
         mark,
     );
-    stage(&app, &b, RELAY, &[delivery(5)], range(0, 10), mark);
+    stage(&app, &b, RELAY, &[delivery_at(4, 5)], range(0, 10), mark);
     let routes = [a.clone(), b.clone()];
     assert_eq!(app.staged_recovery_routes().unwrap(), routes);
     assert_eq!(
         staged_ids(&app.staged_recovery_events(&routes, NOW, 10).unwrap()),
-        vec![3, 5, 9]
+        vec![7, 4, 8, 1]
     );
     assert_eq!(
         staged_ids(&app.staged_recovery_events(&routes, 9, 10).unwrap()),
-        vec![3, 5]
+        vec![7, 4, 8]
     );
     assert_eq!(
         staged_ids(&app.staged_recovery_events(&routes, NOW, 2).unwrap()),
-        vec![3, 5]
+        vec![7, 4]
     );
     assert_eq!(
         staged_ids(
             &app.staged_recovery_events(std::slice::from_ref(&b), NOW, 10)
                 .unwrap()
         ),
-        vec![5]
+        vec![4]
     );
 }
 

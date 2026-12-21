@@ -489,7 +489,8 @@ fn selected_query_work_ignores_other_drafts_and_attachment_blob_size() {
         let store = SqliteAccountStorage::in_memory().unwrap();
         seed(&store);
         let mut media = attachment();
-        media.plaintext = vec![17; if count == 200 { 1024 } else { 8 * 1024 * 1024 }];
+        let size = if count == 200 { 1024 } else { 8 * 1024 * 1024 };
+        media.plaintext = vec![17; size];
         store
             .app_storage()
             .save_message_draft(GROUP, "selected", None, &[media])
@@ -499,10 +500,32 @@ fn selected_query_work_ignores_other_drafts_and_attachment_blob_size() {
             SELECT printf('other-%08d',x),'',0 FROM n;
             INSERT INTO message_drafts(group_id_hex,content,created_at_ms,updated_at_ms)
                 SELECT group_id_hex,'unrelated',0,0 FROM account_groups WHERE group_id_hex != '{GROUP}';")).unwrap();
+        if size > 64 * 1024 {
+            let conn = store.lock().unwrap();
+            // SAFETY: the guard exclusively owns the live connection. The limit
+            // lets SQLite read the length but rejects the full attachment.
+            unsafe {
+                rusqlite::ffi::sqlite3_limit(
+                    conn.handle(),
+                    rusqlite::ffi::SQLITE_LIMIT_LENGTH,
+                    64 * 1024,
+                );
+            }
+            let error = conn
+                .query_row(
+                    "SELECT plaintext FROM message_draft_attachments WHERE group_id_hex = ?1",
+                    [GROUP],
+                    |_| Ok(()),
+                )
+                .unwrap_err();
+            assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::TooBig));
+        }
         let (selected, steps) = measure(&store, || {
             store.app_storage().selected_message_draft(GROUP).unwrap()
         });
-        assert_eq!(selected.draft.unwrap().media_attachments.len(), 1);
+        let attachments = selected.draft.unwrap().media_attachments;
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].plaintext_size, size as u64);
         assert!(steps < 500, "{count} unrelated drafts: {steps} VM steps");
     }
 }

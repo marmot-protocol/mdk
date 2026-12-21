@@ -597,7 +597,7 @@ mod tests {
     #[test]
     fn issuer_batch_reads_only_its_own_unexpired_unused_records() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        let used = received("used", "aa", 0);
+        let used = received("used", "aa", 1);
         let expired = received("expired", "aa", 0);
         let held = received("held", "aa", 10);
         store
@@ -608,6 +608,10 @@ mod tests {
                 received("other", "bb", 0),
             ])
             .unwrap();
+        let before = store.received_private_key_packages_from("aa", 100).unwrap();
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[0], used);
+        assert_eq!(before[1], held);
         assert!(
             store
                 .take_received_private_key_package_exact(&used, 1)

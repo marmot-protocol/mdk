@@ -190,32 +190,50 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("marmot.sqlite");
         let key = SqlCipherKey::raw([7; 32]);
+        let oldest = StashedSiblingWelcome {
+            received_at: 10,
+            ..stashed(3)
+        };
+        let first = StashedSiblingWelcome {
+            received_at: 20,
+            ..stashed(1)
+        };
+        let second = StashedSiblingWelcome {
+            received_at: 20,
+            ..stashed(2)
+        };
         {
             let store = SqliteAccountStorage::open_encrypted(&path, &key)
                 .unwrap()
                 .app_storage();
-            assert!(store.stash_sibling_welcome(&stashed(2)).unwrap());
-            assert!(store.stash_sibling_welcome(&stashed(1)).unwrap());
-            assert!(!store.stash_sibling_welcome(&stashed(1)).unwrap());
+            assert!(store.stash_sibling_welcome(&second).unwrap());
+            assert!(store.stash_sibling_welcome(&first).unwrap());
+            assert!(store.stash_sibling_welcome(&oldest).unwrap());
+            assert!(!store.stash_sibling_welcome(&first).unwrap());
         }
         let store = SqliteAccountStorage::open_encrypted(&path, &key)
             .unwrap()
             .app_storage();
-        assert_eq!(
-            store.stashed_sibling_welcomes().unwrap(),
-            vec![stashed(1), stashed(2)]
-        );
+        let reopened = store.stashed_sibling_welcomes().unwrap();
+        assert_eq!(reopened.len(), 3);
+        assert_eq!(reopened[0], oldest);
+        assert_eq!(reopened[1], first);
+        assert_eq!(reopened[2], second);
         store
-            .delete_stashed_sibling_welcome(&stashed(1).message_id_hex)
+            .delete_stashed_sibling_welcome(&first.message_id_hex)
             .unwrap();
-        assert_eq!(store.stashed_sibling_welcomes().unwrap(), vec![stashed(2)]);
+        assert_eq!(store.stashed_sibling_welcomes().unwrap(), [oldest, second]);
     }
 
     #[test]
     fn a_full_stash_drops_its_oldest_held_welcome_for_a_new_one() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
         for id in 0..MAX_STASHED_SIBLING_WELCOMES {
-            assert!(store.stash_sibling_welcome(&stashed(id)).unwrap());
+            let mut welcome = stashed(id);
+            if id == 3 {
+                welcome.received_at = 6;
+            }
+            assert!(store.stash_sibling_welcome(&welcome).unwrap());
         }
         let chat = "ab".repeat(16);
         for id in [5, 3] {
@@ -228,19 +246,21 @@ mod tests {
         assert!(store.stash_sibling_welcome(&new).unwrap());
         let kept = store.stashed_sibling_welcomes().unwrap();
         assert_eq!(kept.len(), MAX_STASHED_SIBLING_WELCOMES);
-        assert!(!kept.contains(&stashed(3)));
-        let five = kept
-            .iter()
-            .find(|welcome| welcome.message_id_hex == stashed(5).message_id_hex);
-        assert_eq!(
-            five.unwrap().held_group_id_hex.as_deref(),
-            Some(chat.as_str())
+        let oldest_held = stashed(5).message_id_hex;
+        let newer_held = stashed(3).message_id_hex;
+        assert!(
+            !kept
+                .iter()
+                .any(|welcome| welcome.message_id_hex == oldest_held)
         );
+        let survivor = kept
+            .iter()
+            .find(|welcome| welcome.message_id_hex == newer_held)
+            .unwrap();
+        assert_eq!(survivor.held_group_id_hex.as_deref(), Some(chat.as_str()));
         assert!(kept.contains(&new));
 
-        store
-            .delete_stashed_sibling_welcome(&stashed(5).message_id_hex)
-            .unwrap();
+        store.delete_stashed_sibling_welcome(&newer_held).unwrap();
         assert!(store.stash_sibling_welcome(&stashed(1000)).unwrap());
         assert!(!store.stash_sibling_welcome(&stashed(1001)).unwrap());
     }

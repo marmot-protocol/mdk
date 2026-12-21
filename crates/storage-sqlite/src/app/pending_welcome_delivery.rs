@@ -239,7 +239,7 @@ mod tests {
     #[test]
     fn batch_failure_rolls_back_every_welcome_intent() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        let records = vec![
+        let mut records = vec![
             PendingWelcomeDeliveryRecord {
                 size_class: None,
                 message_id_hex: "first".to_owned(),
@@ -256,13 +256,22 @@ mod tests {
             },
         ];
 
-        store
+        let error = store
             .record_pending_welcome_deliveries(&records)
             .expect_err("second row must fail integer conversion");
+        assert!(
+            matches!(error, cgka_traits::storage::StorageError::Serialization(ref message)
+            if message == &format!("value does not fit in sqlite INTEGER: {}", u64::MAX)),
+            "{error}"
+        );
         assert!(
             store.list_pending_welcome_deliveries().unwrap().is_empty(),
             "the first row must roll back with the failed batch"
         );
+
+        records[1].recorded_at = i64::MAX as u64;
+        store.record_pending_welcome_deliveries(&records).unwrap();
+        assert_eq!(store.list_pending_welcome_deliveries().unwrap(), records);
     }
 
     #[test]
@@ -281,28 +290,34 @@ mod tests {
         let records = store.list_pending_welcome_deliveries().unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].message_id_hex, "dd");
+        assert!(store.take_pending_welcome_delivery("dd").unwrap());
+        assert!(!store.take_pending_welcome_delivery("dd").unwrap());
+        assert!(store.list_pending_welcome_deliveries().unwrap().is_empty());
     }
 
     #[test]
     fn list_orders_by_recorded_at() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
         store
-            .record_pending_welcome_delivery("c", "g", "r", 30)
+            .record_pending_welcome_delivery("c", "g", "r", 20)
             .unwrap();
         store
-            .record_pending_welcome_delivery("a", "g", "r", 10)
+            .record_pending_welcome_delivery("a", "g", "r", 30)
             .unwrap();
         store
             .record_pending_welcome_delivery("b", "g", "r", 20)
             .unwrap();
 
+        store
+            .record_pending_welcome_delivery("d", "g", "r", 10)
+            .unwrap();
         let order: Vec<String> = store
             .list_pending_welcome_deliveries()
             .unwrap()
             .into_iter()
             .map(|record| record.message_id_hex)
             .collect();
-        assert_eq!(order, vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]);
+        assert_eq!(order, ["d", "b", "c", "a"]);
     }
 
     #[test]
