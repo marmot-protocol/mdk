@@ -1,17 +1,51 @@
 use marmot_forensics::v5::*;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 
-fn fixtures() -> Vec<Value> {
-    serde_json::from_str(include_str!("fixtures/v5/valid.json")).unwrap()
+fn fixtures() -> &'static [Value] {
+    static FIXTURES: LazyLock<Vec<Value>> =
+        LazyLock::new(|| serde_json::from_str(include_str!("fixtures/v5/valid.json")).unwrap());
+    &FIXTURES
 }
+
 fn fixture(name: &str) -> Value {
-    fixtures().into_iter().find(|f| f["name"] == name).unwrap()["record"].take()
+    fixtures().iter().find(|f| f["name"] == name).unwrap()["record"].clone()
 }
-fn validator() -> jsonschema::Validator {
-    jsonschema::validator_for(&serde_json::from_str(JSON_SCHEMA).unwrap()).unwrap()
+
+fn validator() -> &'static jsonschema::Validator {
+    static VALIDATOR: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
+        jsonschema::validator_for(&serde_json::from_str(JSON_SCHEMA).unwrap()).unwrap()
+    });
+    &VALIDATOR
 }
+
 fn decode(v: &Value) -> Result<Record, ContractError> {
     Record::from_json(&serde_json::to_vec(v).unwrap())
+}
+
+fn assert_accepted(body: &Value) {
+    assert!(validator().is_valid(body), "schema rejected {body}");
+    assert!(decode(body).is_ok(), "Rust rejected {body}");
+}
+
+fn assert_rejected(body: &Value) {
+    assert!(!validator().is_valid(body), "schema accepted {body}");
+    assert!(decode(body).is_err(), "Rust accepted {body}");
+}
+
+fn assert_round_trip(body: &Value) {
+    assert!(validator().is_valid(body));
+    let encoded = decode(body).unwrap().to_json().unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&encoded).unwrap(), *body);
+}
+
+fn assert_semantic_errors(row: &Value, changes: impl IntoIterator<Item = (&'static str, Value)>) {
+    for (field, value) in changes {
+        let mut invalid = row.clone();
+        invalid["event"][field] = value;
+        assert!(validator().is_valid(&invalid));
+        assert!(decode(&invalid).is_err());
+    }
 }
 
 fn historical_eose_row() -> Value {
@@ -35,18 +69,8 @@ fn historical_eose_row() -> Value {
 #[test]
 fn historical_eose_round_trips() {
     let row = historical_eose_row();
-    assert!(validator().is_valid(&row));
-    let record = decode(&row).unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&record.to_json().unwrap()).unwrap(),
-        row
-    );
-    for (field, value) in [("lags", json!(0)), ("failed_relays", json!(2))] {
-        let mut invalid = row.clone();
-        invalid["event"][field] = value;
-        assert!(validator().is_valid(&invalid));
-        assert!(decode(&invalid).is_err());
-    }
+    assert_round_trip(&row);
+    assert_semantic_errors(&row, [("lags", json!(0)), ("failed_relays", json!(2))]);
 }
 
 fn native_reassessment_row() -> Value {
@@ -69,7 +93,6 @@ fn native_reassessment_row() -> Value {
 
 #[test]
 fn native_replay_cause_round_trips_without_history_certification() {
-    let schema = validator();
     for (verdict, next_attempt, progress) in [
         ("satisfied", "not_needed", "progressed"),
         ("deferred", "paced_retry", "unserved"),
@@ -79,29 +102,21 @@ fn native_replay_cause_round_trips_without_history_certification() {
         row["event"]["verdict"] = json!(verdict);
         row["event"]["next_attempt"] = json!(next_attempt);
         row["event"]["progress"] = json!(progress);
-        assert!(schema.is_valid(&row));
-        let record = decode(&row).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&record.to_json().unwrap()).unwrap(),
-            row
-        );
+        assert_round_trip(&row);
     }
-    for (field, value) in [
-        ("scopes_certified", json!(1)),
-        ("verdict", json!("closed_below_window")),
-        ("progress", json!("window_certified")),
-    ] {
-        let mut row = native_reassessment_row();
-        row["event"][field] = value;
-        assert!(schema.is_valid(&row));
-        assert!(decode(&row).is_err());
-    }
+    assert_semantic_errors(
+        &native_reassessment_row(),
+        [
+            ("scopes_certified", json!(1)),
+            ("verdict", json!("closed_below_window")),
+            ("progress", json!("window_certified")),
+        ],
+    );
     // Existing history predicates retain their historical v5 interpretation.
     let mut history = native_reassessment_row();
     history["event"]["cause"] = json!("incremental_history");
     history["event"]["scopes_certified"] = json!(1);
-    assert!(schema.is_valid(&history));
-    assert!(decode(&history).is_ok());
+    assert_accepted(&history);
 }
 
 fn unproven_history_notice_row() -> Value {
@@ -118,23 +133,15 @@ fn unproven_history_notice_row() -> Value {
 
 #[test]
 fn unproven_history_notices_round_trip_without_a_charge_or_goal() {
-    let schema = validator();
     for change in ["notice_shown", "notice_dismissed"] {
         let mut row = unproven_history_notice_row();
         row["event"]["change"] = json!(change);
-        assert!(schema.is_valid(&row));
-        let record = decode(&row).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&record.to_json().unwrap()).unwrap(),
-            row
-        );
+        assert_round_trip(&row);
     }
-    for (field, value) in [("charged", json!(4)), ("bound", json!("unbounded"))] {
-        let mut row = unproven_history_notice_row();
-        row["event"][field] = value;
-        assert!(schema.is_valid(&row));
-        assert!(decode(&row).is_err());
-    }
+    assert_semantic_errors(
+        &unproven_history_notice_row(),
+        [("charged", json!(4)), ("bound", json!("unbounded"))],
+    );
 }
 
 #[test]
@@ -154,7 +161,7 @@ fn all_contract_fixtures_round_trip_through_rust_and_schema() {
         assert!(encoded.len() <= MAX_BODY_BYTES);
         assert_eq!(serde_json::from_slice::<Value>(&encoded).unwrap(), *body);
         assert_eq!(Record::from_json(&encoded).unwrap(), record);
-        kinds.insert(body["event"]["type"].as_str().unwrap().to_owned());
+        kinds.insert(body["event"]["type"].as_str().unwrap());
     }
     let schema: Value = serde_json::from_str(JSON_SCHEMA).unwrap();
     let catalog = schema["$defs"]["Event"]["oneOf"]
@@ -167,7 +174,6 @@ fn all_contract_fixtures_round_trip_through_rust_and_schema() {
             schema["$defs"][name]["properties"]["type"]["const"]
                 .as_str()
                 .unwrap()
-                .to_owned()
         })
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(kinds, catalog);
@@ -185,7 +191,7 @@ fn noncanonical_enum_shapes_are_rejected_by_rust_and_schema() {
         let kind = kind
             .as_str()
             .unwrap_or_else(|| panic!("{} has a non-string basis fixture", f["name"]));
-        basis_kinds.insert(kind.to_owned());
+        basis_kinds.insert(kind);
         for index in 0..=2 {
             let mut body = f["record"].clone();
             *body.pointer_mut("/event/basis/kind").unwrap() = json!(index);
@@ -200,10 +206,7 @@ fn noncanonical_enum_shapes_are_rejected_by_rust_and_schema() {
     }
     assert_eq!(
         basis_kinds,
-        ["founding", "commit", "unavailable"]
-            .map(str::to_owned)
-            .into_iter()
-            .collect()
+        std::collections::BTreeSet::from(["founding", "commit", "unavailable"])
     );
 
     for (name, path, alias) in [
@@ -246,10 +249,10 @@ fn noncanonical_enum_shapes_are_rejected_by_rust_and_schema() {
 #[test]
 fn equivalent_json_representations_remain_valid() {
     let schema = validator();
-    let canonical = serde_json::to_string(&fixture("prepared_founding")).unwrap();
+    let record = fixture("prepared_founding");
+    let canonical = serde_json::to_string(&record).unwrap();
     let escaped = canonical.replacen("\"founding\"", "\"fou\\u006eding\"", 1);
     assert_ne!(escaped, canonical);
-    let record = fixture("prepared_founding");
     let fields = record.as_object().unwrap();
     let reversed_keys = format!(
         "{{{}}}",
@@ -277,20 +280,20 @@ fn equivalent_json_representations_remain_valid() {
 
 #[test]
 fn every_object_field_is_required_and_unknown_fields_are_rejected() {
-    fn mutations(value: &Value, root: &Value, path: &str, out: &mut Vec<(String, Value)>) {
+    fn check(value: &Value, root: &Value, path: &str, name: &Value) {
+        let rejects = |body: &Value, mutation: &str| {
+            assert!(
+                !validator().is_valid(body),
+                "schema accepted missing/unknown field in {name}"
+            );
+            assert!(decode(body).is_err(), "Rust accepted {mutation} in {name}");
+        };
         match value {
             Value::Object(map) => {
                 let mut extra = root.clone();
-                extra
-                    .pointer_mut(path)
-                    .unwrap()
-                    .as_object_mut()
-                    .unwrap()
-                    .insert(
-                        "forbidden_private_detail".into(),
-                        json!("CANARY_PRIVATE_VALUE"),
-                    );
-                out.push((format!("{path}/unknown"), extra));
+                extra.pointer_mut(path).unwrap()["forbidden_private_detail"] =
+                    json!("CANARY_PRIVATE_VALUE");
+                rejects(&extra, &format!("{path}/unknown"));
                 for (key, child) in map {
                     let mut missing = root.clone();
                     missing
@@ -299,34 +302,21 @@ fn every_object_field_is_required_and_unknown_fields_are_rejected() {
                         .as_object_mut()
                         .unwrap()
                         .remove(key);
-                    out.push((format!("{path}/{key} missing"), missing));
-                    mutations(child, root, &format!("{path}/{key}"), out);
+                    let child_path = format!("{path}/{key}");
+                    rejects(&missing, &format!("{child_path} missing"));
+                    check(child, root, &child_path, name);
                 }
             }
             Value::Array(items) => {
                 for (i, child) in items.iter().enumerate() {
-                    mutations(child, root, &format!("{path}/{i}"), out);
+                    check(child, root, &format!("{path}/{i}"), name);
                 }
             }
             _ => {}
         }
     }
-    let schema = validator();
     for f in fixtures() {
-        let mut cases = Vec::new();
-        mutations(&f["record"], &f["record"], "", &mut cases);
-        for (mutation, body) in cases {
-            assert!(
-                !schema.is_valid(&body),
-                "schema accepted missing/unknown field in {}",
-                f["name"]
-            );
-            assert!(
-                decode(&body).is_err(),
-                "Rust accepted {mutation} in {}",
-                f["name"]
-            );
-        }
+        check(&f["record"], &f["record"], "", &f["name"]);
     }
 }
 
@@ -433,10 +423,8 @@ fn forbidden_success_combinations_are_rejected_by_both_layers() {
 /// with no repeats, and the row names its group.
 #[test]
 fn added_leaves_are_sorted_unique_and_group_scoped() {
-    let schema = validator();
     let body = fixture("added_leaves");
-    assert!(schema.is_valid(&body));
-    assert!(decode(&body).is_ok());
+    assert_accepted(&body);
 
     let mut empty = body.clone();
     empty["event"]["members"] = json!([]);
@@ -452,13 +440,11 @@ fn added_leaves_are_sorted_unique_and_group_scoped() {
 
     let mut account_scoped = body;
     account_scoped["group_ref"] = Value::Null;
-    assert!(!schema.is_valid(&account_scoped));
-    assert!(decode(&account_scoped).is_err());
+    assert_rejected(&account_scoped);
 }
 
 #[test]
 fn unwrap_result_reason_sets_are_closed_in_rust_and_schema() {
-    let schema = validator();
     for (fixture_name, reasons) in [
         (
             "unwrap_rejected",
@@ -472,14 +458,7 @@ fn unwrap_result_reason_sets_are_closed_in_rust_and_schema() {
         for reason in reasons {
             let mut body = fixture(fixture_name);
             body["event"]["reason"] = json!(reason);
-            assert!(
-                schema.is_valid(&body),
-                "schema rejected {fixture_name}/{reason}"
-            );
-            assert!(
-                decode(&body).is_ok(),
-                "Rust rejected {fixture_name}/{reason}"
-            );
+            assert_accepted(&body);
         }
     }
 }
@@ -523,23 +502,18 @@ fn semantic_count_and_identity_rules_supplement_json_schema() {
 
 #[test]
 fn incomplete_publication_keeps_discarded_ack_counts_unknown() {
-    let schema = validator();
     let mut body = fixture("publish_finished");
     body["event"]["results_complete"] = json!(false);
     body["event"]["accepted_this_attempt_count"] = Value::Null;
     body["event"]["accepted_total_count"] = Value::Null;
     body["event"]["policy"] = json!("unknown");
     body["event"]["retained_state"] = json!("pending");
-    assert!(schema.is_valid(&body));
-    assert!(decode(&body).is_ok());
-    let mut false_success = body.clone();
-    false_success["event"]["policy"] = json!("met");
-    assert!(!schema.is_valid(&false_success));
-    assert!(decode(&false_success).is_err());
-    let mut false_unmet = body.clone();
-    false_unmet["event"]["policy"] = json!("unmet");
-    assert!(!schema.is_valid(&false_unmet));
-    assert!(decode(&false_unmet).is_err());
+    assert_accepted(&body);
+    for policy in ["met", "unmet"] {
+        let mut invalid = body.clone();
+        invalid["event"]["policy"] = json!(policy);
+        assert_rejected(&invalid);
+    }
     let mut false_complete = body;
     false_complete["event"]["results_complete"] = json!(true);
     assert!(decode(&false_complete).is_err());
@@ -547,39 +521,33 @@ fn incomplete_publication_keeps_discarded_ack_counts_unknown() {
 
 #[test]
 fn opened_baseline_inventory_reports_the_actual_64_group_selection() {
-    let schema = validator();
     let body = fixture("baseline_inventory");
-    assert!(schema.is_valid(&body));
-    assert!(decode(&body).is_ok());
+    assert_accepted(&body);
     let mut enabled = body.clone();
     enabled["event"]["reason"] = json!("audit_enabled");
-    assert!(schema.is_valid(&enabled));
-    assert!(decode(&enabled).is_ok());
-
-    let mut wrong_reason = body.clone();
-    wrong_reason["event"]["reason"] = json!("created");
-    assert!(!schema.is_valid(&wrong_reason));
-    assert!(decode(&wrong_reason).is_err());
-
-    let mut wrong_scope = body.clone();
-    wrong_scope["group_ref"] = fixture("baseline")["group_ref"].clone();
-    assert!(!schema.is_valid(&wrong_scope));
-    assert!(decode(&wrong_scope).is_err());
+    assert_accepted(&enabled);
+    for (path, value) in [
+        ("/event/reason", json!("created")),
+        ("/group_ref", fixture("baseline")["group_ref"].take()),
+    ] {
+        let mut invalid = body.clone();
+        *invalid.pointer_mut(path).unwrap() = value;
+        assert_rejected(&invalid);
+    }
 
     let mut false_selection = body.clone();
     false_selection["event"]["selected_group_count"] = json!(63);
     false_selection["event"]["omitted_by_limit_count"] = json!(2);
     assert!(decode(&false_selection).is_err());
 
-    let mut partial_unknown = body.clone();
-    partial_unknown["event"]["eligible_group_count"] = Value::Null;
-    assert!(!schema.is_valid(&partial_unknown));
-    assert!(decode(&partial_unknown).is_err());
-
-    let mut failed_read_overflow = body;
-    failed_read_overflow["event"]["failed_read_count"] = json!(65);
-    assert!(!schema.is_valid(&failed_read_overflow));
-    assert!(decode(&failed_read_overflow).is_err());
+    for (field, value) in [
+        ("eligible_group_count", Value::Null),
+        ("failed_read_count", json!(65)),
+    ] {
+        let mut invalid = body.clone();
+        invalid["event"][field] = value;
+        assert_rejected(&invalid);
+    }
 }
 
 #[test]
@@ -603,14 +571,12 @@ fn canonical_integer_strings_and_strict_json_boundaries() {
     for text in ["18446744073709551615", "9007199254740993"] {
         let mut v = fixture("observed");
         v["seq"] = json!(text);
-        assert!(schema.is_valid(&v));
-        assert!(decode(&v).is_ok());
+        assert_accepted(&v);
     }
     for text in ["-9223372036854775808", "9223372036854775807", "0"] {
         let mut v = fixture("observed");
         v["wall_time_ms"] = json!(text);
-        assert!(schema.is_valid(&v));
-        assert!(decode(&v).is_ok());
+        assert_accepted(&v);
     }
     for text in [
         "-0",
@@ -621,8 +587,7 @@ fn canonical_integer_strings_and_strict_json_boundaries() {
     ] {
         let mut v = fixture("observed");
         v["wall_time_ms"] = json!(text);
-        assert!(!schema.is_valid(&v));
-        assert!(decode(&v).is_err());
+        assert_rejected(&v);
     }
     let body = serde_json::to_string(&fixture("observed")).unwrap();
     for bad in [
@@ -665,8 +630,7 @@ fn maximum_shapes_fit_and_overflow_is_not_silently_trimmed() {
     let extra = json!({"member_ref":format!("{:064x}", MAX_MEMBERS),"admin":true});
     v["event"]["members"].as_array_mut().unwrap().push(extra);
     v["event"]["member_count"] = json!(MAX_MEMBERS + 1);
-    assert!(!schema.is_valid(&v));
-    assert!(decode(&v).is_err());
+    assert_rejected(&v);
     let mut v = fixture("publish_finished");
     v["event"]["results"] = (0..MAX_ENDPOINTS).map(|i| json!({"endpoint_ref":format!("{i:064x}"),"status":"failed","failure_kind":"retryable_unavailable","rejection_category":"auth-required"})).collect();
     v["event"]["accepted_this_attempt_count"] = json!(0);
@@ -674,8 +638,7 @@ fn maximum_shapes_fit_and_overflow_is_not_silently_trimmed() {
     assert!(schema.is_valid(&v));
     assert!(decode(&v).unwrap().to_json().unwrap().len() < MAX_BODY_BYTES);
     v["event"]["results"].as_array_mut().unwrap().push(json!({"endpoint_ref":"f".repeat(64),"status":"acknowledged","failure_kind":null,"rejection_category":null}));
-    assert!(!schema.is_valid(&v));
-    assert!(decode(&v).is_err());
+    assert_rejected(&v);
 }
 
 #[test]
@@ -684,19 +647,13 @@ fn domain_separated_references_match_portable_vectors() {
         serde_json::from_str(include_str!("fixtures/v5/references.json")).unwrap();
     for v in vectors {
         let bytes = hex::decode(v["input_hex"].as_str().unwrap()).unwrap();
-        let actual = match v["kind"].as_str().unwrap() {
-            "group" => GroupRef::from_group_id(&bytes).unwrap().as_str().to_owned(),
-            "member" => MemberRef::from_member_identity(&bytes)
-                .unwrap()
-                .as_str()
-                .to_owned(),
-            "nostr_event" => NostrEventRef::from_validated_event_id(&bytes.try_into().unwrap())
-                .as_str()
-                .to_owned(),
-            "engine_message" => EngineMessageRef::from_message_id(&bytes)
-                .unwrap()
-                .as_str()
-                .to_owned(),
+        let actual: String = match v["kind"].as_str().unwrap() {
+            "group" => GroupRef::from_group_id(&bytes).unwrap().into(),
+            "member" => MemberRef::from_member_identity(&bytes).unwrap().into(),
+            "nostr_event" => {
+                NostrEventRef::from_validated_event_id(&bytes.try_into().unwrap()).into()
+            }
+            "engine_message" => EngineMessageRef::from_message_id(&bytes).unwrap().into(),
             _ => unreachable!(),
         };
         assert_eq!(actual, v["expected"]);
@@ -729,7 +686,6 @@ fn diagnostics_never_echo_rejected_input() {
 
 #[test]
 fn scalar_encodings_and_count_ranges_agree_with_schema() {
-    let schema = validator();
     for (path, value) in [
         ("/source_ref", json!("A".repeat(32))),
         ("/session_id", json!("0".repeat(31))),
@@ -747,25 +703,16 @@ fn scalar_encodings_and_count_ranges_agree_with_schema() {
     ] {
         let mut body = fixture("observed");
         *body.pointer_mut(path).unwrap() = value;
-        assert!(
-            !schema.is_valid(&body),
-            "schema accepted invalid scalar at {path}"
-        );
-        assert!(
-            decode(&body).is_err(),
-            "Rust accepted invalid scalar at {path}"
-        );
+        assert_rejected(&body);
     }
     for value in [json!(-1), json!(4294967296_u64), json!(1.5), json!("1")] {
         let mut body = fixture("publish_started");
         body["event"]["accepted_before_count"] = value;
-        assert!(!schema.is_valid(&body));
-        assert!(decode(&body).is_err());
+        assert_rejected(&body);
     }
     let mut body = fixture("publish_started");
     body["event"]["accepted_before_count"] = json!(u32::MAX);
-    assert!(schema.is_valid(&body));
-    assert!(decode(&body).is_ok());
+    assert_accepted(&body);
 }
 
 #[test]
@@ -790,7 +737,12 @@ fn publication_endpoint_classifications_match_nostr_owner_contract() {
         Some("auth-required"),
         Some("restricted"),
     ];
-    for status in ["acknowledged", "failed"] {
+    for (status, fixture_name) in [
+        ("acknowledged", "publish_finished"),
+        ("failed", "publish_rejected"),
+    ] {
+        let mut body = fixture(fixture_name);
+        body["event"]["results"][0]["status"] = json!(status);
         for kind in kinds {
             for category in categories {
                 // The source owner accepts duplicate replies before classifying failures.
@@ -811,12 +763,6 @@ fn publication_endpoint_classifications_match_nostr_owner_contract() {
                             Some("pow" | "blocked" | "invalid" | "unsupported" | "restricted"),
                         )
                 );
-                let mut body = fixture(if status == "acknowledged" {
-                    "publish_finished"
-                } else {
-                    "publish_rejected"
-                });
-                body["event"]["results"][0]["status"] = json!(status);
                 body["event"]["results"][0]["failure_kind"] = json!(kind);
                 body["event"]["results"][0]["rejection_category"] = json!(category);
                 assert_eq!(
@@ -836,60 +782,66 @@ fn publication_endpoint_classifications_match_nostr_owner_contract() {
 
 #[test]
 fn lifecycle_and_app_outcome_shapes_reject_false_scope_and_counts() {
-    let schema = validator();
     let mut unknown_partial_count = fixture("app_update_outcome");
     unknown_partial_count["event"]["compute"] = json!("failed");
     unknown_partial_count["event"]["transaction"] = json!("unknown");
     unknown_partial_count["event"]["failure_stage"] = json!("projection");
     unknown_partial_count["event"]["failure_reason"] = json!("projection");
     unknown_partial_count["event"]["affected_group_count"] = Value::Null;
-    assert!(schema.is_valid(&unknown_partial_count));
-    assert!(decode(&unknown_partial_count).is_ok());
+    assert_accepted(&unknown_partial_count);
     let mut computed_but_not_committed = fixture("app_update_outcome");
     computed_but_not_committed["event"]["transaction"] = json!("not_committed");
     computed_but_not_committed["event"]["failure_stage"] = json!("transaction");
     computed_but_not_committed["event"]["failure_reason"] = json!("storage");
-    assert!(schema.is_valid(&computed_but_not_committed));
-    assert!(decode(&computed_but_not_committed).is_ok());
-    let mut cases = Vec::new();
-    let mut group_scoped_start = fixture("recording_started");
-    group_scoped_start["group_ref"] =
-        json!("1e50a718a6a13c6bac32359e1bdadfacb0a3e41845081b0dfdeb197bfb648b10");
-    cases.push(group_scoped_start);
-    let mut missing_limitation = fixture("recording_started");
-    missing_limitation["event"]["limitations"] = json!(["best_effort_local_writes"]);
-    cases.push(missing_limitation);
-    let mut zero_loss = fixture("capture_loss");
-    zero_loss["event"]["write_failed_attempts"] = json!("0");
-    cases.push(zero_loss);
-    let mut app_failure_pair = fixture("app_update_outcome");
-    app_failure_pair["event"]["failure_stage"] = json!("projection");
-    cases.push(app_failure_pair);
-    let mut committed_failure = fixture("app_update_outcome");
-    committed_failure["event"]["compute"] = json!("failed");
-    committed_failure["event"]["failure_stage"] = json!("transaction");
-    committed_failure["event"]["failure_reason"] = json!("storage");
-    cases.push(committed_failure);
-    let mut invented_broadcast = fixture("runtime_publication_outcome");
-    invented_broadcast["event"]["accepted_by_broadcast"] = json!("2");
-    cases.push(invented_broadcast);
-    let mut group_scoped_publication = fixture("runtime_publication_outcome");
-    group_scoped_publication["group_ref"] =
-        json!("1e50a718a6a13c6bac32359e1bdadfacb0a3e41845081b0dfdeb197bfb648b10");
-    cases.push(group_scoped_publication);
-    let mut raw_identifier = fixture("app_update_outcome");
-    raw_identifier["event"]["message_ref"] = json!("wss://private.example");
-    cases.push(raw_identifier);
-    for body in cases {
+    assert_accepted(&computed_but_not_committed);
+    let reject = |body: Value| {
         assert!(decode(&body).is_err(), "Rust accepted invalid {body}");
         // JSON Schema cannot express addition of independent decimal-string
         // counts; the Rust and receiver semantic parsers enforce that case.
         if body["event"]["type"] != "runtime_publication_outcome"
             || body["event"]["accepted_by_broadcast"] != "2"
         {
-            assert!(!schema.is_valid(&body), "schema accepted invalid {body}");
+            assert!(
+                !validator().is_valid(&body),
+                "schema accepted invalid {body}"
+            );
         }
-    }
+    };
+    let scoped = |name| {
+        let mut body = fixture(name);
+        body["group_ref"] =
+            json!("1e50a718a6a13c6bac32359e1bdadfacb0a3e41845081b0dfdeb197bfb648b10");
+        reject(body);
+    };
+    let invalid = |name, field: &str, value| {
+        let mut body = fixture(name);
+        body["event"][field] = value;
+        reject(body);
+    };
+    scoped("recording_started");
+    invalid(
+        "recording_started",
+        "limitations",
+        json!(["best_effort_local_writes"]),
+    );
+    invalid("capture_loss", "write_failed_attempts", json!("0"));
+    invalid("app_update_outcome", "failure_stage", json!("projection"));
+    let mut committed_failure = fixture("app_update_outcome");
+    committed_failure["event"]["compute"] = json!("failed");
+    committed_failure["event"]["failure_stage"] = json!("transaction");
+    committed_failure["event"]["failure_reason"] = json!("storage");
+    reject(committed_failure);
+    invalid(
+        "runtime_publication_outcome",
+        "accepted_by_broadcast",
+        json!("2"),
+    );
+    scoped("runtime_publication_outcome");
+    invalid(
+        "app_update_outcome",
+        "message_ref",
+        json!("wss://private.example"),
+    );
 }
 
 /// A withdrawn Welcome carries an oversized size class exactly when it was
@@ -898,13 +850,18 @@ fn lifecycle_and_app_outcome_shapes_reject_false_scope_and_counts() {
 #[test]
 fn withdrawn_and_size_rows_are_group_scoped_and_pair_size_with_reason() {
     let schema = validator();
-    let mut cases = Vec::new();
-    let mut too_large_without_size = fixture("welcome_withdrawn_too_large");
-    too_large_without_size["event"]["oversized_size_class"] = Value::Null;
-    cases.push(("too large without size", too_large_without_size));
-    let mut superseded_with_size = fixture("welcome_withdrawn_superseded");
-    superseded_with_size["event"]["oversized_size_class"] = json!("under_64_kib");
-    cases.push(("superseded with size", superseded_with_size));
+    let reject = |name: &str, body: &Value| {
+        assert!(decode(body).is_err(), "Rust accepted {name}");
+        assert!(!schema.is_valid(body), "schema accepted {name}");
+    };
+    for (name, size) in [
+        ("welcome_withdrawn_too_large", Value::Null),
+        ("welcome_withdrawn_superseded", json!("under_64_kib")),
+    ] {
+        let mut body = fixture(name);
+        body["event"]["oversized_size_class"] = size;
+        reject(name, &body);
+    }
     for name in [
         "welcome_withdrawn_superseded",
         "welcome_withdrawn_too_large",
@@ -912,10 +869,6 @@ fn withdrawn_and_size_rows_are_group_scoped_and_pair_size_with_reason() {
     ] {
         let mut account_scoped = fixture(name);
         account_scoped["group_ref"] = Value::Null;
-        cases.push((name, account_scoped));
-    }
-    for (name, body) in cases {
-        assert!(decode(&body).is_err(), "Rust accepted {name}");
-        assert!(!schema.is_valid(&body), "schema accepted {name}");
+        reject(name, &account_scoped);
     }
 }

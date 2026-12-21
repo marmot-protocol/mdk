@@ -194,7 +194,7 @@ struct Prepared {
     records: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Journal {
     generation: u64,
     segment: String,
@@ -227,7 +227,7 @@ struct Journal {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SealedEntry(u64, u32, u64, u64, u64, bool, u64, String);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct State {
     version: u8,
     destination: String,
@@ -252,6 +252,33 @@ struct State {
     overflow_floor_change_time: u64,
 }
 
+impl State {
+    fn below_overflow_floor(&self, index: Option<u32>, change_time: u64) -> bool {
+        self.overflow_floor
+            .zip(index)
+            .is_some_and(|(floor, index)| {
+                index <= floor && change_time <= self.overflow_floor_change_time
+            })
+    }
+
+    fn drop_retired(&mut self) -> bool {
+        let named: std::collections::HashSet<_> =
+            self.gaps.iter().map(|gap| gap.generation).collect();
+        let before = self.journals.len();
+        self.journals
+            .retain(|journal| !journal.missing || named.contains(&journal.generation));
+        before != self.journals.len()
+    }
+
+    fn cap_gaps(&mut self) {
+        let excess = self.gaps.len().saturating_sub(MAX_GAPS);
+        if excess > 0 {
+            self.gaps.drain(..excess);
+            self.dropped_gaps = self.dropped_gaps.saturating_add(excess as u64);
+        }
+    }
+}
+
 fn is_zero(value: &u64) -> bool {
     *value == 0
 }
@@ -269,6 +296,16 @@ pub struct LocalAuditDelivery {
 }
 
 impl LocalAuditDelivery {
+    fn from_state(active: PathBuf, state_path: PathBuf, state: State) -> Self {
+        Self {
+            active,
+            state_path,
+            state,
+            fenced: false,
+            state_limit: MAX_STATE_BYTES,
+        }
+    }
+
     pub fn open(
         active: impl AsRef<Path>,
         state_dir: impl AsRef<Path>,
@@ -296,11 +333,7 @@ impl LocalAuditDelivery {
         let state_path = state_dir.as_ref().join("local-delivery.json");
         // Rename is the state commit point. A leftover staging file came from
         // an interrupted pre-commit write and can be discarded on restart.
-        match fs::remove_file(state_path.with_extension("json.tmp")) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+        clear_staging(&state_path)?;
         let state = if state_path.exists() {
             load_state(&state_path, destination, name)?
         } else {
@@ -309,21 +342,10 @@ impl LocalAuditDelivery {
                 destination: destination.into(),
                 source: name.into(),
                 next_generation: 1,
-                journals: Vec::new(),
-                sealed: Vec::new(),
-                gaps: Vec::new(),
-                dropped_gaps: 0,
-                overflow_floor: None,
-                overflow_floor_change_time: 0,
+                ..State::default()
             }
         };
-        let mut delivery = Self {
-            active,
-            state_path,
-            state,
-            fenced: false,
-            state_limit: MAX_STATE_BYTES,
-        };
+        let mut delivery = Self::from_state(active, state_path, state);
         delivery.discover()?;
         if !delivery.state_path.exists() {
             delivery.publish()?;
@@ -334,15 +356,14 @@ impl LocalAuditDelivery {
     /// Filesystem identity of the exact prepared generation; no path re-read
     /// that could accidentally identify a freshly rotated active file instead.
     pub fn prepared_source_identity(&self, token: &DeliveryToken) -> Option<(u64, u64)> {
-        (token.destination == self.state.destination)
-            .then(|| {
-                self.state
-                    .journals
-                    .iter()
-                    .find(|journal| !journal.missing && journal.generation == token.generation)
-                    .map(|journal| (journal.device, journal.inode))
-            })
-            .flatten()
+        if token.destination != self.state.destination {
+            return None;
+        }
+        self.state
+            .journals
+            .iter()
+            .find(|journal| !journal.missing && journal.generation == token.generation)
+            .map(|journal| (journal.device, journal.inode))
     }
 
     pub fn gaps(&self) -> &[DeliveryGap] {
@@ -408,27 +429,12 @@ impl LocalAuditDelivery {
     }
 
     pub fn prepare_once(&mut self) -> io::Result<Preparation> {
-        self.prepare_once_with_after_discover(|| {})
+        self.prepare_inner::<fn()>(None, true)
     }
 
-    fn prepare_once_with_after_discover(
+    fn prepare_inner<F: FnOnce()>(
         &mut self,
-        after_discover: impl FnOnce(),
-    ) -> io::Result<Preparation> {
-        let mut after_discover = Some(after_discover);
-        self.prepare_inner(
-            &mut || {
-                if let Some(hook) = after_discover.take() {
-                    hook();
-                }
-            },
-            true,
-        )
-    }
-
-    fn prepare_inner(
-        &mut self,
-        after_discover: &mut dyn FnMut(),
+        after_discover: Option<F>,
         recheck_heads: bool,
     ) -> io::Result<Preparation> {
         if self.fenced {
@@ -437,7 +443,9 @@ impl LocalAuditDelivery {
         self.refresh()?;
         let old_gap_count = self.state.gaps.len();
         self.discover()?;
-        after_discover();
+        if let Some(hook) = after_discover {
+            hook();
+        }
         if self.state.gaps.len() > old_gap_count {
             return Ok(Preparation::Step(DeliveryStep::Gap));
         }
@@ -468,7 +476,7 @@ impl LocalAuditDelivery {
                     self.state.journals[index].change_time = 0;
                     self.publish()?;
                     if recheck_heads {
-                        return self.prepare_inner(&mut || {}, false);
+                        return self.prepare_inner::<F>(None, false);
                     }
                     source_moved = true;
                     continue;
@@ -476,35 +484,27 @@ impl LocalAuditDelivery {
             };
             self.state.journals[index].observed_len =
                 self.state.journals[index].observed_len.max(len);
-            if let Some(prepared) = self.state.journals[index].prepared.clone() {
-                if len < prepared.end {
-                    self.state.journals[index].observed_len =
-                        self.state.journals[index].observed_len.max(prepared.end);
-                    sync_source(&file)?;
-                    self.record_gap(
-                        index,
-                        prepared.start,
-                        prepared.end,
-                        GapReason::ChangedPreparedRange,
-                    )?;
+            if let Some(prepared) = &self.state.journals[index].prepared {
+                let (start, end) = (prepared.start, prepared.end);
+                let truncated = len < end;
+                if truncated {
+                    let journal = &mut self.state.journals[index];
+                    journal.observed_len = journal.observed_len.max(end);
+                } else {
+                    let bytes = read_range(&mut file, start, end)?;
+                    if digest(&bytes) == prepared.digest {
+                        let bodies = checked_bodies(&bytes)?;
+                        return Ok(Preparation::Batch(self.batch(index, prepared, bodies)));
+                    }
+                }
+                sync_source(&file)?;
+                self.record_gap(index, start, end, GapReason::ChangedPreparedRange)?;
+                if truncated {
                     self.state.journals[index].blocked =
                         Some("source truncated after prepared attempt".into());
                     self.publish()?;
-                    return Ok(Preparation::Step(DeliveryStep::Gap));
                 }
-                let bytes = read_range(&mut file, prepared.start, prepared.end)?;
-                if digest(&bytes) != prepared.digest {
-                    sync_source(&file)?;
-                    self.record_gap(
-                        index,
-                        prepared.start,
-                        prepared.end,
-                        GapReason::ChangedPreparedRange,
-                    )?;
-                    return Ok(Preparation::Step(DeliveryStep::Gap));
-                }
-                let bodies = checked_bodies(&bytes)?;
-                return Ok(Preparation::Batch(self.batch(index, &prepared, bodies)));
+                return Ok(Preparation::Step(DeliveryStep::Gap));
             }
             let start = self.state.journals[index].acknowledged;
             if start >= len {
@@ -513,7 +513,8 @@ impl LocalAuditDelivery {
             file.seek(SeekFrom::Start(start))?;
             let mut position = start;
             let mut bodies = Vec::new();
-            let mut bytes = Vec::new();
+            let mut size = 0;
+            let mut hash = Sha256::new();
             let max_records = self.state.journals[index]
                 .split_records
                 .map_or(MAX_RECORDS, |limit| {
@@ -523,55 +524,50 @@ impl LocalAuditDelivery {
                 let line_start = position;
                 let (line, end, complete, oversized) = read_line(&mut file, position, len)?;
                 position = end;
-                if !complete {
+                let gap = if !complete {
+                    Some(GapReason::TornTail)
+                } else if oversized {
+                    Some(GapReason::OversizedLine)
+                } else if !valid_event(&line) {
+                    Some(GapReason::InvalidRecord)
+                } else {
+                    None
+                };
+                if let Some(reason) = gap {
                     if !bodies.is_empty() {
                         break;
                     }
-                    if self.is_active(index) {
+                    if !complete && self.is_active(index) {
                         return Ok(Preparation::Step(DeliveryStep::WaitingForWriter));
                     }
                     sync_source(&file)?;
-                    self.record_gap(index, line_start, end, GapReason::TornTail)?;
+                    self.record_gap(index, line_start, end, reason)?;
                     return Ok(Preparation::Step(DeliveryStep::Gap));
                 }
-                if oversized {
-                    if !bodies.is_empty() {
-                        break;
-                    }
-                    sync_source(&file)?;
-                    self.record_gap(index, line_start, end, GapReason::OversizedLine)?;
-                    return Ok(Preparation::Step(DeliveryStep::Gap));
-                }
-                if !valid_event(&line) {
-                    if !bodies.is_empty() {
-                        break;
-                    }
-                    sync_source(&file)?;
-                    self.record_gap(index, line_start, end, GapReason::InvalidRecord)?;
-                    return Ok(Preparation::Step(DeliveryStep::Gap));
-                }
-                if bytes.len() + line.len() > MAX_BATCH_BYTES {
+                if size + line.len() > MAX_BATCH_BYTES {
                     break;
                 }
-                bytes.extend_from_slice(&line);
+                size += line.len();
+                hash.update(&line);
                 bodies.push(line);
             }
             if bodies.is_empty() {
                 continue;
             }
-            let end = start + bytes.len() as u64;
+            let end = start + size as u64;
             // The recorder flushes but does not fsync. A local prepared claim
             // must establish that boundary before publication and send.
             sync_source(&file)?;
             let prepared = Prepared {
                 start,
                 end,
-                digest: digest(&bytes),
+                digest: hex::encode(hash.finalize()),
                 records: bodies.len() as u16,
             };
-            self.state.journals[index].prepared = Some(prepared.clone());
+            self.state.journals[index].prepared = Some(prepared);
             self.publish()?;
-            return Ok(Preparation::Batch(self.batch(index, &prepared, bodies)));
+            let prepared = self.state.journals[index].prepared.as_ref().unwrap();
+            return Ok(Preparation::Batch(self.batch(index, prepared, bodies)));
         }
         if source_moved {
             Ok(Preparation::Step(DeliveryStep::Retryable))
@@ -676,7 +672,7 @@ impl LocalAuditDelivery {
         receiver: &mut impl TestAuditReceiver,
         after_discover: impl FnOnce(),
     ) -> io::Result<DeliveryStep> {
-        match self.prepare_once_with_after_discover(after_discover)? {
+        match self.prepare_inner(Some(after_discover), true)? {
             Preparation::Batch(batch) => self.finish(&batch.token, receiver.send(&batch)),
             Preparation::Step(step) => Ok(step),
         }
@@ -711,14 +707,19 @@ impl LocalAuditDelivery {
         // A failed roll restore can leave the recorder appending to the last
         // segment while the active path is absent. Wait for an explicit new
         // active file before treating that segment's tail as sealed.
-        !self.active.exists()
-            && self
-                .state
-                .journals
-                .iter()
-                .filter(|j| !j.missing)
-                .max_by_key(|j| j.generation)
-                .is_some_and(|j| j.generation == self.state.journals[index].generation)
+        self.last_writer() == Some(self.state.journals[index].generation)
+    }
+
+    fn last_writer(&self) -> Option<u64> {
+        if self.active.exists() {
+            return None;
+        }
+        self.state
+            .journals
+            .iter()
+            .filter(|j| !j.missing)
+            .map(|j| j.generation)
+            .max()
     }
 
     fn open_journal(&self, index: usize) -> io::Result<Result<(File, u64), Unopened>> {
@@ -823,7 +824,7 @@ impl LocalAuditDelivery {
                         scan.seen[known] = true;
                         continue;
                     }
-                    None if self.below_overflow_floor(index, change_time) => {
+                    None if self.state.below_overflow_floor(index, change_time) => {
                         identities.insert(identity);
                         continue;
                     }
@@ -860,13 +861,7 @@ impl LocalAuditDelivery {
         // Keep a retired journal only while a recorded gap still names it.
         // Otherwise normal daily expiry accumulates a permanent journal for
         // every file this device has ever uploaded.
-        let gap_generations: std::collections::HashSet<_> =
-            self.state.gaps.iter().map(|gap| gap.generation).collect();
-        let before = self.state.journals.len();
-        self.state
-            .journals
-            .retain(|journal| !journal.missing || gap_generations.contains(&journal.generation));
-        changed |= before != self.state.journals.len();
+        changed |= self.state.drop_retired();
         if let Some(floor) = self.state.overflow_floor
             && lowest_index.is_none_or(|lowest| lowest > floor)
         {
@@ -894,15 +889,6 @@ impl LocalAuditDelivery {
             && compact_index(stem, &self.state.source, journal).is_some()
     }
 
-    fn below_overflow_floor(&self, index: Option<u32>, change_time: u64) -> bool {
-        self.state
-            .overflow_floor
-            .zip(index)
-            .is_some_and(|(floor, index)| {
-                index <= floor && change_time <= self.state.overflow_floor_change_time
-            })
-    }
-
     /// Reconcile one opened source with its journal, or adopt it.
     fn observe(
         &mut self,
@@ -915,15 +901,15 @@ impl LocalAuditDelivery {
         let metadata = file.metadata()?;
         let len = metadata.len();
         let change_time = change_time_ns(&metadata);
-        let fp_len = (len as usize).min(FINGERPRINT_BYTES) as u8;
+        let fp_len = len.min(FINGERPRINT_BYTES as u64) as u8;
         let fp = fingerprint(&mut file, fp_len as usize)?;
         let Some(&known) = scan.by_identity.get(&(device, inode)) else {
             // Empty new files carry no stable prefix or deliverable line.
             // Assign their generation after the first completed write.
-            if len == 0 || self.below_overflow_floor(index, change_time) {
+            if len == 0 || self.state.below_overflow_floor(index, change_time) {
                 return Ok(());
             }
-            return self.adopt(scan, name, device, inode, fp, fp_len, len, change_time);
+            return self.adopt(scan, name, (device, inode), fp, len, change_time);
         };
         let journal = &mut self.state.journals[known];
         let was_blocked = journal.blocked.is_some();
@@ -943,7 +929,7 @@ impl LocalAuditDelivery {
             retire_missing(&mut self.state, known, was_active);
             scan.seen[known] = true;
             scan.by_identity.remove(&(device, inode));
-            return self.adopt(scan, name, device, inode, fp, fp_len, len, change_time);
+            return self.adopt(scan, name, (device, inode), fp, len, change_time);
         }
         let observed_len = journal
             .observed_len
@@ -967,33 +953,25 @@ impl LocalAuditDelivery {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each input is a distinct file identity field of the adopted record"
-    )]
     fn adopt(
         &mut self,
         scan: &mut Scan,
         name: String,
-        device: u64,
-        inode: u64,
+        identity: (u64, u64),
         fingerprint: String,
-        fingerprint_len: u8,
         len: u64,
         change_time: u64,
     ) -> io::Result<()> {
         register_journal(
             &mut self.state,
             name,
-            device,
-            inode,
+            identity,
             fingerprint,
-            fingerprint_len,
             len,
+            change_time,
         )?;
         let index = self.state.journals.len() - 1;
-        self.state.journals[index].change_time = change_time;
-        scan.by_identity.insert((device, inode), index);
+        scan.by_identity.insert(identity, index);
         scan.seen.push(true);
         scan.changed = true;
         Ok(())
@@ -1026,25 +1004,16 @@ impl LocalAuditDelivery {
                 .state
                 .source
                 .strip_suffix(".jsonl")
-                .ok_or_else(|| invalid("invalid recorder name"))?
-                .to_owned();
-            let writer = (!self.active.exists())
-                .then(|| {
-                    self.state
-                        .journals
-                        .iter()
-                        .filter(|j| !j.missing)
-                        .max_by_key(|j| j.generation)
-                        .map(|j| j.generation)
-                })
-                .flatten();
-            let mut candidates: Vec<u32> = self
-                .state
-                .journals
-                .iter()
-                .filter(|j| !j.missing && j.prepared.is_none() && Some(j.generation) != writer)
-                .filter_map(|j| sealed_index(&stem, &j.segment))
-                .collect();
+                .ok_or_else(|| invalid("invalid recorder name"))?;
+            let writer = self.last_writer();
+            let candidate = |j: &Journal| {
+                if j.missing || j.prepared.is_some() || Some(j.generation) == writer {
+                    return None;
+                }
+                sealed_index(stem, &j.segment)
+            };
+            let mut candidates: Vec<u32> =
+                self.state.journals.iter().filter_map(candidate).collect();
             if candidates.is_empty() {
                 return Err(invalid("delivery cursor exceeds size limit"));
             }
@@ -1058,10 +1027,7 @@ impl LocalAuditDelivery {
                     elapsed.as_nanos().try_into().unwrap_or(u64::MAX)
                 });
             self.state.journals.retain(|j| {
-                let shed = !j.missing
-                    && j.prepared.is_none()
-                    && Some(j.generation) != writer
-                    && sealed_index(&stem, &j.segment).is_some_and(|index| index <= floor);
+                let shed = candidate(j).is_some_and(|index| index <= floor);
                 if shed {
                     newest = newest.max(if j.change_time == 0 {
                         now
@@ -1073,7 +1039,7 @@ impl LocalAuditDelivery {
                     lost.push(DeliveryGap {
                         generation: j.generation,
                         segment: j.segment.clone(),
-                        start: j.prepared.as_ref().map_or(j.acknowledged, |p| p.start),
+                        start: j.acknowledged,
                         end: None,
                         reason: GapReason::CursorOverflow,
                     });
@@ -1149,6 +1115,13 @@ fn metadata_identity(_metadata: &fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 
+fn clear_staging(state_path: &Path) -> io::Result<()> {
+    match fs::remove_file(state_path.with_extension("json.tmp")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 fn append_gap(state: &mut State, gap: DeliveryGap) {
     let gaps = &mut state.gaps;
     if let Some(previous) = gaps.last_mut()
@@ -1161,11 +1134,7 @@ fn append_gap(state: &mut State, gap: DeliveryGap) {
     } else {
         gaps.push(gap);
     }
-    let excess = gaps.len().saturating_sub(MAX_GAPS);
-    if excess > 0 {
-        gaps.drain(..excess);
-        state.dropped_gaps = state.dropped_gaps.saturating_add(excess as u64);
-    }
+    state.cap_gaps();
 }
 
 fn retire_missing(state: &mut State, index: usize, was_active: bool) {
@@ -1191,11 +1160,10 @@ fn retire_missing(state: &mut State, index: usize, was_active: bool) {
 fn register_journal(
     state: &mut State,
     segment: String,
-    device: u64,
-    inode: u64,
+    (device, inode): (u64, u64),
     fingerprint: String,
-    fingerprint_len: u8,
     observed_len: u64,
+    change_time: u64,
 ) -> io::Result<()> {
     let generation = state.next_generation;
     state.next_generation = generation
@@ -1207,20 +1175,22 @@ fn register_journal(
         device,
         inode,
         fingerprint,
-        fingerprint_len,
+        fingerprint_len: observed_len.min(FINGERPRINT_BYTES as u64) as u8,
         observed_len,
-        acknowledged: 0,
-        prepared: None,
-        blocked: None,
-        missing: false,
-        split_records: None,
-        split_until: None,
-        change_time: 0,
+        change_time,
+        ..Journal::default()
     });
     Ok(())
 }
 
 fn validate_state(state: &State, active_name: &str) -> io::Result<()> {
+    if state.version != STATE_VERSION
+        || state.destination.is_empty()
+        || state.destination.len() > 256
+        || state.next_generation == 0
+    {
+        return Err(invalid("incompatible delivery cursor"));
+    }
     let mut generations = std::collections::HashSet::new();
     let mut identities = std::collections::HashSet::new();
     let stem = active_name
@@ -1343,20 +1313,8 @@ fn load_state(path: &Path, destination: &str, active_name: &str) -> io::Result<S
     if state.destination != destination || state.source != active_name {
         return Err(invalid("incompatible delivery cursor"));
     }
-    check_header(&state)?;
     validate_state(&state, active_name)?;
     Ok(state)
-}
-
-fn check_header(state: &State) -> io::Result<()> {
-    if state.version != STATE_VERSION
-        || state.destination.is_empty()
-        || state.destination.len() > 256
-        || state.next_generation == 0
-    {
-        return Err(invalid("incompatible delivery cursor"));
-    }
-    Ok(())
 }
 
 /// Parse either cursor version into the in-memory form, where every source,
@@ -1387,8 +1345,7 @@ fn decode_state(bytes: &[u8], fallback_source: &str) -> io::Result<State> {
     let stem = state
         .source
         .strip_suffix(".jsonl")
-        .ok_or_else(|| invalid("corrupt delivery cursor"))?
-        .to_owned();
+        .ok_or_else(|| invalid("corrupt delivery cursor"))?;
     for SealedEntry(generation, index, device, inode, len, delivered, change_time, prefix) in
         std::mem::take(&mut state.sealed)
     {
@@ -1397,28 +1354,20 @@ fn decode_state(bytes: &[u8], fallback_source: &str) -> io::Result<State> {
         }
         state.journals.push(Journal {
             generation,
-            segment: segment_name(&stem, index),
+            segment: segment_name(stem, index),
             device,
             inode,
             fingerprint: prefix,
             fingerprint_len: len.min(FINGERPRINT_BYTES as u64) as u8,
             observed_len: len,
             acknowledged: if delivered { len } else { 0 },
-            prepared: None,
-            blocked: None,
-            missing: false,
-            split_records: None,
-            split_until: None,
             change_time,
+            ..Journal::default()
         });
     }
     state.journals.sort_by_key(|journal| journal.generation);
     // A version 1 cursor kept every gap; cap it before anything is published.
-    let excess = state.gaps.len().saturating_sub(MAX_GAPS);
-    if excess > 0 {
-        state.gaps.drain(..excess);
-        state.dropped_gaps = state.dropped_gaps.saturating_add(excess as u64);
-    }
+    state.cap_gaps();
     Ok(state)
 }
 
@@ -1672,23 +1621,18 @@ fn read_line(file: &mut File, start: u64, limit: u64) -> io::Result<(Vec<u8>, u6
         if count == 0 {
             break;
         }
-        if let Some(index) = buffer[..count].iter().position(|b| *b == b'\n') {
-            let used = index + 1;
-            if !oversized && bytes.len() + used <= MAX_LINE_BYTES {
-                bytes.extend_from_slice(&buffer[..used]);
-            } else {
-                oversized = true;
-            }
-            position += used as u64;
-            file.seek(SeekFrom::Start(position))?;
-            return Ok((bytes, position, true, oversized));
-        }
-        if !oversized && bytes.len() + count <= MAX_LINE_BYTES {
-            bytes.extend_from_slice(&buffer[..count]);
+        let newline = buffer[..count].iter().position(|b| *b == b'\n');
+        let used = newline.map_or(count, |index| index + 1);
+        if !oversized && bytes.len() + used <= MAX_LINE_BYTES {
+            bytes.extend_from_slice(&buffer[..used]);
         } else {
             oversized = true;
         }
-        position += count as u64;
+        position += used as u64;
+        if newline.is_some() {
+            file.seek(SeekFrom::Start(position))?;
+            return Ok((bytes, position, true, oversized));
+        }
     }
     Ok((bytes, position, false, oversized))
 }
@@ -1703,7 +1647,7 @@ fn valid_event(line: &[u8]) -> bool {
 fn checked_bodies(bytes: &[u8]) -> io::Result<Vec<Vec<u8>>> {
     let mut bodies = Vec::new();
     for line in bytes.split_inclusive(|b| *b == b'\n') {
-        if !line.ends_with(b"\n") || !valid_event(line) {
+        if !valid_event(line) {
             return Err(invalid("prepared range contains invalid record"));
         }
         bodies.push(line.to_vec());
@@ -1805,12 +1749,56 @@ mod tests {
 
     #[track_caller]
     fn retry_first_batch(worker: &mut LocalAuditDelivery) -> FakeReceiver {
+        first_attempt(worker, ReceiverResult::Retryable, DeliveryStep::Retryable)
+    }
+
+    fn complete(worker: &mut LocalAuditDelivery, batch: &DeliveryBatch, expected: DeliveryStep) {
+        assert_eq!(
+            worker
+                .finish(&batch.token, ReceiverResult::Complete)
+                .unwrap(),
+            expected
+        );
+    }
+
+    fn assert_step(worker: &mut LocalAuditDelivery, expected: DeliveryStep) {
+        assert_eq!(worker.prepare_once().unwrap(), Preparation::Step(expected));
+    }
+
+    fn open_drained(active: &Path, state_dir: &Path) -> (LocalAuditDelivery, FakeReceiver) {
+        let mut worker = LocalAuditDelivery::open(active, state_dir, "receiver-A").unwrap();
+        let mut sink = FakeReceiver::default();
+        drain(&mut worker, &mut sink);
+        (worker, sink)
+    }
+
+    #[track_caller]
+    fn first_attempt(
+        worker: &mut LocalAuditDelivery,
+        result: ReceiverResult,
+        step: DeliveryStep,
+    ) -> FakeReceiver {
         let mut sink = FakeReceiver {
-            next: Some(ReceiverResult::Retryable),
+            next: Some(result),
             ..Default::default()
         };
-        assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Retryable);
+        assert_eq!(worker.run_once(&mut sink).unwrap(), step);
         sink
+    }
+
+    fn overwrite_byte(path: &Path, offset: u64) -> File {
+        let mut file = OpenOptions::new().write(true).open(path).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(b"X").unwrap();
+        file.sync_all().unwrap();
+        file
+    }
+
+    fn assert_missing(worker: &LocalAuditDelivery, start: u64) {
+        let gap = &worker.gaps()[0];
+        assert_eq!(gap.reason, GapReason::MissingSource);
+        assert_eq!(gap.start, start);
+        assert_eq!(gap.end, None);
     }
 
     #[test]
@@ -1840,34 +1828,16 @@ mod tests {
             receiver.send(&duplicate),
             ReceiverResult::Complete
         ));
-        assert_eq!(
-            worker
-                .finish(&duplicate.token, ReceiverResult::Complete)
-                .unwrap(),
-            DeliveryStep::Accepted
-        );
+        complete(&mut worker, &duplicate, DeliveryStep::Accepted);
         assert_eq!(receiver.batches[0].bodies, receiver.batches[1].bodies);
         assert_eq!(worker.state.journals[0].acknowledged, first.token.end());
-        assert_eq!(
-            worker.prepare_once().unwrap(),
-            Preparation::Step(DeliveryStep::Idle)
-        );
+        assert_step(&mut worker, DeliveryStep::Idle);
         record(&recorder, "two");
         let next = prepared_batch(&mut worker);
         assert_eq!(next.token.generation(), first.token.generation());
-        assert_eq!(
-            worker
-                .finish(&first.token, ReceiverResult::Complete)
-                .unwrap(),
-            DeliveryStep::Stale
-        );
+        complete(&mut worker, &first, DeliveryStep::Stale);
         assert_eq!(worker.state.journals[0].acknowledged, first.token.end());
-        assert_eq!(
-            worker
-                .finish(&next.token, ReceiverResult::Complete)
-                .unwrap(),
-            DeliveryStep::Accepted
-        );
+        complete(&mut worker, &next, DeliveryStep::Accepted);
     }
 
     #[test]
@@ -1877,19 +1847,11 @@ mod tests {
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
         let batch = prepared_batch(&mut worker);
         let originals = batch.bodies.clone();
-        let mut file = OpenOptions::new().write(true).open(&active).unwrap();
-        file.seek(SeekFrom::Start(250)).unwrap();
-        file.write_all(b"X").unwrap();
-        file.sync_all().unwrap();
+        let _file = overwrite_byte(&active, 250);
         let mut receiver = FakeReceiver::default();
         assert!(matches!(receiver.send(&batch), ReceiverResult::Complete));
         assert_eq!(receiver.batches[0].bodies, originals);
-        assert_eq!(
-            worker
-                .finish(&batch.token, ReceiverResult::Complete)
-                .unwrap(),
-            DeliveryStep::Accepted
-        );
+        complete(&mut worker, &batch, DeliveryStep::Accepted);
         assert_eq!(worker.state.journals[0].acknowledged, batch.token.end());
     }
 
@@ -1901,40 +1863,19 @@ mod tests {
         let old = prepared_batch(&mut worker);
         recorder.rotate().unwrap();
         record(&recorder, "new");
-        assert_eq!(
-            worker.prepare_once().unwrap(),
-            Preparation::Step(DeliveryStep::Gap)
-        );
+        assert_step(&mut worker, DeliveryStep::Gap);
         let current = prepared_batch(&mut worker);
         assert_ne!(old.token.generation(), current.token.generation());
-        assert_eq!(
-            worker.finish(&old.token, ReceiverResult::Complete).unwrap(),
-            DeliveryStep::Stale
-        );
+        complete(&mut worker, &old, DeliveryStep::Stale);
         assert_eq!(worker.state.journals[1].acknowledged, 0);
 
         let other_state = state_dir.with_file_name("other-delivery");
         let mut other = LocalAuditDelivery::open(&active, &other_state, "receiver-B").unwrap();
         let other_batch = prepared_batch(&mut other);
-        assert_eq!(
-            other
-                .finish(&current.token, ReceiverResult::Complete)
-                .unwrap(),
-            DeliveryStep::Stale
-        );
+        complete(&mut other, &current, DeliveryStep::Stale);
         assert_eq!(other.state.journals[0].acknowledged, 0);
-        assert_eq!(
-            other
-                .finish(&other_batch.token, ReceiverResult::Complete)
-                .unwrap(),
-            DeliveryStep::Accepted
-        );
-        assert_eq!(
-            worker
-                .finish(&current.token, ReceiverResult::Complete)
-                .unwrap(),
-            DeliveryStep::Accepted
-        );
+        complete(&mut other, &other_batch, DeliveryStep::Accepted);
+        complete(&mut worker, &current, DeliveryStep::Accepted);
     }
 
     #[test]
@@ -1946,24 +1887,11 @@ mod tests {
         let mut next_owner = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
         recorder.rotate().unwrap();
         record(&recorder, "second");
-        assert_eq!(
-            next_owner.prepare_once().unwrap(),
-            Preparation::Step(DeliveryStep::Gap)
-        );
+        assert_step(&mut next_owner, DeliveryStep::Gap);
         let current = prepared_batch(&mut next_owner);
-        assert_eq!(
-            first_owner
-                .finish(&old.token, ReceiverResult::Complete)
-                .unwrap(),
-            DeliveryStep::Stale
-        );
+        complete(&mut first_owner, &old, DeliveryStep::Stale);
         assert_eq!(first_owner.state.journals[1].acknowledged, 0);
-        assert_eq!(
-            next_owner
-                .finish(&current.token, ReceiverResult::Complete)
-                .unwrap(),
-            DeliveryStep::Accepted
-        );
+        complete(&mut next_owner, &current, DeliveryStep::Accepted);
     }
 
     #[test]
@@ -2020,10 +1948,7 @@ mod tests {
         let prepared_end = sink.batches[0].token.end();
         // Rewrite a byte beyond the 192-byte head fingerprint, preserving inode
         // and length. The range digest must catch the change before any send.
-        let mut file = OpenOptions::new().write(true).open(&active).unwrap();
-        file.seek(SeekFrom::Start(250)).unwrap();
-        file.write_all(b"X").unwrap();
-        file.sync_all().unwrap();
+        let _file = overwrite_byte(&active, 250);
         drop(worker);
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
         assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Gap);
@@ -2041,15 +1966,10 @@ mod tests {
         record(&recorder, "one");
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
         let mut sink = retry_first_batch(&mut worker);
-        let mut file = OpenOptions::new().write(true).open(&active).unwrap();
-        file.seek(SeekFrom::Start(1)).unwrap();
-        file.write_all(b"X").unwrap();
-        file.sync_all().unwrap();
+        let _file = overwrite_byte(&active, 1);
         assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Gap);
         assert_eq!(sink.batches.len(), 1);
-        assert_eq!(worker.gaps()[0].reason, GapReason::MissingSource);
-        assert_eq!(worker.gaps()[0].start, 0);
-        assert_eq!(worker.gaps()[0].end, None);
+        assert_missing(&worker, 0);
         assert!(worker.state.journals[0].missing);
         assert!(worker.state.journals[0].prepared.is_none());
         assert_eq!(worker.state.journals.len(), 2);
@@ -2080,9 +2000,7 @@ mod tests {
         worker.publish().unwrap();
         let mut sink = FakeReceiver::default();
         assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Gap);
-        assert_eq!(worker.gaps()[0].reason, GapReason::MissingSource);
-        assert_eq!(worker.gaps()[0].start, 0);
-        assert_eq!(worker.gaps()[0].end, None);
+        assert_missing(&worker, 0);
         assert!(worker.state.journals[0].missing);
         assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Accepted);
         assert_ne!(sink.batches[0].token.generation(), old_generation);
@@ -2092,9 +2010,7 @@ mod tests {
     #[test]
     fn torn_active_tail_waits_and_bad_line_skips_only_its_extent() {
         let (_dir, active, state_dir, recorder) = setup();
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver::default();
-        drain(&mut worker, &mut sink);
+        let (mut worker, mut sink) = open_drained(&active, &state_dir);
         let prior_end = fs::metadata(&active).unwrap().len();
         let mut file = OpenOptions::new().append(true).open(&active).unwrap();
         file.write_all(b"{broken").unwrap();
@@ -2117,9 +2033,7 @@ mod tests {
     #[test]
     fn adjacent_invalid_lines_coalesce_into_one_gap() {
         let (_dir, active, state_dir, _recorder) = setup();
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver::default();
-        drain(&mut worker, &mut sink);
+        let (mut worker, mut sink) = open_drained(&active, &state_dir);
         let start = fs::metadata(&active).unwrap().len();
         let mut file = OpenOptions::new().append(true).open(&active).unwrap();
         file.write_all(b"bad-one\nbad-two\n").unwrap();
@@ -2150,9 +2064,7 @@ mod tests {
     #[test]
     fn real_size_rotation_keeps_old_inode_and_drains_both_files() {
         let (_dir, active, state_dir, recorder) = setup();
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver::default();
-        drain(&mut worker, &mut sink);
+        let (mut worker, mut sink) = open_drained(&active, &state_dir);
         for index in 0..7000 {
             record(&recorder, &format!("row-{index:05}"));
             if fs::read_dir(active.parent().unwrap())
@@ -2196,11 +2108,7 @@ mod tests {
         let (_dir, active, state_dir, recorder) = setup();
         record(&recorder, "one");
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver {
-            next: Some(ReceiverResult::Partial),
-            ..Default::default()
-        };
-        assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Blocked);
+        first_attempt(&mut worker, ReceiverResult::Partial, DeliveryStep::Blocked);
         assert_eq!(worker.blocked(), vec![(1, PARTIAL_RECEIVER_BLOCK)]);
         assert_eq!(worker.state.journals[0].acknowledged, 0);
         drop(worker);
@@ -2242,24 +2150,11 @@ mod tests {
         first: u32,
         count: u32,
     ) -> Vec<PathBuf> {
-        record(recorder, "sealed");
-        let bytes = fs::read(active).unwrap();
-        let line = bytes
-            .split_inclusive(|b| *b == b'\n')
-            .next_back()
-            .unwrap()
-            .to_vec();
-        let stem = active
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .strip_suffix(".jsonl")
-            .unwrap()
-            .to_owned();
+        let line = recorded_line(recorder, active, "sealed");
+        let stem = active.file_stem().unwrap().to_str().unwrap();
         (first..first + count)
             .map(|index| {
-                let path = active.with_file_name(segment_name(&stem, index));
+                let path = active.with_file_name(segment_name(stem, index));
                 fs::write(&path, &line).unwrap();
                 path
             })
@@ -2277,6 +2172,34 @@ mod tests {
         fs::metadata(state_dir.join("local-delivery.json"))
             .unwrap()
             .len()
+    }
+
+    fn legacy_state(worker: &LocalAuditDelivery) -> serde_json::Value {
+        let mut legacy = serde_json::to_value(&worker.state).unwrap();
+        legacy["version"] = 1.into();
+        legacy.as_object_mut().unwrap().remove("source");
+        legacy
+    }
+
+    fn write_cursor(state_dir: &Path, value: &serde_json::Value) {
+        fs::write(
+            state_dir.join("local-delivery.json"),
+            serde_json::to_vec(value).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn read_cursor(state_dir: &Path) -> Vec<u8> {
+        fs::read(state_dir.join("local-delivery.json")).unwrap()
+    }
+
+    fn persisted_state(active: &Path, state_dir: &Path) -> State {
+        load_state(
+            &state_dir.join("local-delivery.json"),
+            "receiver-A",
+            active.file_name().unwrap().to_str().unwrap(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -2374,9 +2297,7 @@ mod tests {
             sealed += 50;
         }
         record(&recorder, "after-upgrade");
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver::default();
-        drain(&mut worker, &mut sink);
+        let (worker, sink) = open_drained(&active, &state_dir);
         // Nine backlog segments, then the active file with its new record.
         assert_eq!(sink.batches.len(), 10);
         assert!(worker.gaps().is_empty());
@@ -2490,9 +2411,7 @@ mod tests {
         }
         let (_dir, active, state_dir, recorder) = setup();
         seal_segments(&recorder, &active, 1, 300);
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver::default();
-        drain(&mut worker, &mut sink);
+        let (_worker, sink) = open_drained(&active, &state_dir);
         assert_eq!(sink.batches.len(), 301);
     }
 
@@ -2527,6 +2446,15 @@ mod tests {
             .to_vec()
     }
 
+    fn first_sealed_journal(worker: &mut LocalAuditDelivery) -> &mut Journal {
+        worker
+            .state
+            .journals
+            .iter_mut()
+            .find(|j| j.segment.ends_with("-seg000001.jsonl"))
+            .unwrap()
+    }
+
     #[test]
     fn compact_entry_whose_inode_is_reused_starts_a_new_generation() {
         let (_dir, active, state_dir, recorder) = setup();
@@ -2544,19 +2472,12 @@ mod tests {
         ));
         fs::write(&replacement, &fresh).unwrap();
         let identity = file_identity(&File::open(&replacement).unwrap()).unwrap();
-        let journal = worker
-            .state
-            .journals
-            .iter_mut()
-            .find(|j| j.segment.ends_with("-seg000001.jsonl"))
-            .unwrap();
+        let journal = first_sealed_journal(&mut worker);
         (journal.device, journal.inode) = identity;
         worker.publish().unwrap();
         drop(worker);
         // Reopen so the old journal is the compact on-disk form.
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver::default();
-        drain(&mut worker, &mut sink);
+        let (_worker, sink) = open_drained(&active, &state_dir);
         let delivered: Vec<u8> = sink
             .batches
             .iter()
@@ -2620,9 +2541,7 @@ mod tests {
     fn head_change_hidden_from_metadata_is_retired_despite_a_torn_active_tail() {
         let (_dir, active, state_dir, recorder) = setup();
         let sealed = seal_segments(&recorder, &active, 1, 1).remove(0);
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver::default();
-        drain(&mut worker, &mut sink);
+        let (mut worker, _sink) = open_drained(&active, &state_dir);
         drop(recorder);
         // Make the sealed segment unread again, then rewrite it so that even
         // its change time matches (a coarse-clock filesystem in one tick).
@@ -2630,12 +2549,7 @@ mod tests {
         bytes[1] = b'X';
         fs::write(&sealed, &bytes).unwrap();
         let metadata = fs::metadata(&sealed).unwrap();
-        let journal = worker
-            .state
-            .journals
-            .iter_mut()
-            .find(|j| j.segment.ends_with("-seg000001.jsonl"))
-            .unwrap();
+        let journal = first_sealed_journal(&mut worker);
         journal.acknowledged = 0;
         journal.change_time = change_time_ns(&metadata);
         worker.publish().unwrap();
@@ -2643,10 +2557,7 @@ mod tests {
         let mut tail = OpenOptions::new().append(true).open(&active).unwrap();
         tail.write_all(b"{\"partial").unwrap();
         drop(tail);
-        assert_eq!(
-            worker.prepare_once().unwrap(),
-            Preparation::Step(DeliveryStep::Gap)
-        );
+        assert_step(&mut worker, DeliveryStep::Gap);
         assert!(worker.gaps().iter().any(|gap| {
             gap.reason == GapReason::MissingSource && gap.segment.ends_with("-seg000001.jsonl")
         }));
@@ -2657,15 +2568,10 @@ mod tests {
         let (_dir, active, state_dir, recorder) = setup();
         let sealed = seal_segments(&recorder, &active, 1, 1).remove(0);
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let index = worker
-            .state
-            .journals
-            .iter()
-            .position(|j| j.segment.ends_with("-seg000001.jsonl"))
-            .unwrap();
-        let observed = worker.state.journals[index].observed_len;
-        worker.state.journals[index].fingerprint.clear();
-        worker.state.journals[index].fingerprint_len = 0;
+        let journal = first_sealed_journal(&mut worker);
+        let observed = journal.observed_len;
+        journal.fingerprint.clear();
+        journal.fingerprint_len = 0;
         worker.publish().unwrap();
         drop(worker);
         // Different, longer bytes under the same inode.
@@ -2673,12 +2579,7 @@ mod tests {
         replacement.write_all(b"{\"unrelated\":true}\n").unwrap();
         drop(replacement);
         assert!(retention::expire_closed_source(&sealed, &state_dir).unwrap());
-        let state = load_state(
-            &state_dir.join("local-delivery.json"),
-            "receiver-A",
-            active.file_name().unwrap().to_str().unwrap(),
-        )
-        .unwrap();
+        let state = persisted_state(&active, &state_dir);
         // The cursor still holds the old extent; discovery reports the loss.
         let journal = state
             .journals
@@ -2703,17 +2604,13 @@ mod tests {
             let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
             let mut sink = retry_first_batch(&mut worker);
             worker.state.journals[0].blocked = Some(reason.into());
-            let mut legacy = serde_json::to_value(&worker.state).unwrap();
-            if version == 1 {
-                legacy["version"] = 1.into();
-                legacy.as_object_mut().unwrap().remove("source");
-            }
+            let legacy = if version == 1 {
+                legacy_state(&worker)
+            } else {
+                serde_json::to_value(&worker.state).unwrap()
+            };
             drop(worker);
-            fs::write(
-                state_dir.join("local-delivery.json"),
-                serde_json::to_vec(&legacy).unwrap(),
-            )
-            .unwrap();
+            write_cursor(&state_dir, &legacy);
             let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
             assert!(worker.blocked().is_empty(), "{reason} v{version}");
             assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Accepted);
@@ -2727,9 +2624,7 @@ mod tests {
         let (_dir, active, state_dir, recorder) = setup();
         record(&recorder, "one");
         let worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut legacy = serde_json::to_value(&worker.state).unwrap();
-        legacy["version"] = 1.into();
-        legacy.as_object_mut().unwrap().remove("source");
+        let mut legacy = legacy_state(&worker);
         legacy["gaps"] = (0..7000u64)
             .map(|index| {
                 serde_json::json!({
@@ -2742,11 +2637,7 @@ mod tests {
             })
             .collect();
         drop(worker);
-        fs::write(
-            state_dir.join("local-delivery.json"),
-            serde_json::to_vec(&legacy).unwrap(),
-        )
-        .unwrap();
+        write_cursor(&state_dir, &legacy);
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
         assert_eq!(worker.gaps().len(), MAX_GAPS);
         assert_eq!(worker.state.dropped_gaps, 7000 - MAX_GAPS as u64);
@@ -2763,11 +2654,7 @@ mod tests {
         }
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
         // One rejection that a smaller retry no longer reproduces.
-        let mut sink = FakeReceiver {
-            next: Some(ReceiverResult::Permanent),
-            ..Default::default()
-        };
-        assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Split);
+        let mut sink = first_attempt(&mut worker, ReceiverResult::Permanent, DeliveryStep::Split);
         let rejected_end = sink.batches[0].token.end();
         while worker.state.journals[0].acknowledged < rejected_end {
             assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Accepted);
@@ -2811,8 +2698,8 @@ mod tests {
             }
             assert!(sink.sends < 64, "bisection did not converge");
         }
-        let mut expected = lines.clone();
-        expected.remove(bad);
+        let mut expected = lines;
+        let rejected = expected.remove(bad);
         assert_eq!(sink.accepted, expected);
         assert!(splits > 0 && splits <= 7);
         assert_eq!(
@@ -2821,7 +2708,7 @@ mod tests {
                 generation: 1,
                 segment: worker.state.source.clone(),
                 start: bad_start,
-                end: Some(bad_start + lines[bad].len() as u64),
+                end: Some(bad_start + rejected.len() as u64),
                 reason: GapReason::ReceiverRejected,
             }]
         );
@@ -2852,9 +2739,7 @@ mod tests {
     #[test]
     fn oversized_line_is_skipped_and_later_record_is_delivered() {
         let (_dir, active, state_dir, recorder) = setup();
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver::default();
-        drain(&mut worker, &mut sink);
+        let (mut worker, mut sink) = open_drained(&active, &state_dir);
         let start = fs::metadata(&active).unwrap().len();
         let mut file = OpenOptions::new().append(true).open(&active).unwrap();
         file.write_all(&vec![b'x'; MAX_LINE_BYTES + 1]).unwrap();
@@ -2897,9 +2782,7 @@ mod tests {
     #[test]
     fn rotation_between_active_open_and_segment_scan_preserves_generation() {
         let (_dir, active, state_dir, recorder) = setup();
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver::default();
-        drain(&mut worker, &mut sink);
+        let (mut worker, mut sink) = open_drained(&active, &state_dir);
         let old_generation = worker.state.journals[0].generation;
         let acknowledged = worker.state.journals[0].acknowledged;
         worker
@@ -2924,9 +2807,7 @@ mod tests {
     #[test]
     fn append_between_discover_and_open_persists_valid_observed_length() {
         let (_dir, active, state_dir, recorder) = setup();
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver::default();
-        drain(&mut worker, &mut sink);
+        let (mut worker, mut sink) = open_drained(&active, &state_dir);
         sink.next = Some(ReceiverResult::Retryable);
         assert_eq!(
             worker
@@ -3002,9 +2883,7 @@ mod tests {
             assert_eq!(sink.batches[0].bodies.concat(), fs::read(&active).unwrap());
             assert_ne!(sink.batches[0].token.generation(), old_generation);
             assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Gap);
-            assert_eq!(worker.gaps()[0].reason, GapReason::MissingSource);
-            assert_eq!(worker.gaps()[0].start, 0);
-            assert_eq!(worker.gaps()[0].end, None);
+            assert_missing(&worker, 0);
         }
     }
 
@@ -3016,9 +2895,7 @@ mod tests {
         let mut sink = retry_first_batch(&mut worker);
         recorder.rotate().unwrap();
         assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Gap);
-        assert_eq!(worker.gaps()[0].reason, GapReason::MissingSource);
-        assert_eq!(worker.gaps()[0].start, 0);
-        assert_eq!(worker.gaps()[0].end, None);
+        assert_missing(&worker, 0);
         assert!(worker.state.journals[0].prepared.is_none());
         assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Accepted);
     }
@@ -3026,9 +2903,7 @@ mod tests {
     #[test]
     fn destructive_clear_after_unseen_append_reports_unknown_gap() {
         let (_dir, active, state_dir, recorder) = setup();
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver::default();
-        drain(&mut worker, &mut sink);
+        let (mut worker, mut sink) = open_drained(&active, &state_dir);
         let acknowledged = worker.state.journals[0].acknowledged;
         record(&recorder, "unseen");
         recorder.rotate().unwrap();
@@ -3057,9 +2932,7 @@ mod tests {
     fn shrink_of_observed_unprepared_tail_records_gap_before_replay() {
         let (_dir, active, state_dir, recorder) = setup();
         record(&recorder, "accepted");
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver::default();
-        drain(&mut worker, &mut sink);
+        let (mut worker, mut sink) = open_drained(&active, &state_dir);
         let old_generation = worker.state.journals[0].generation;
         let acknowledged = worker.state.journals[0].acknowledged;
         assert!(acknowledged > FINGERPRINT_BYTES as u64);
@@ -3068,18 +2941,11 @@ mod tests {
         worker.discover().unwrap();
         assert!(worker.state.journals[0].observed_len > acknowledged);
         assert!(worker.state.journals[0].prepared.is_none());
-        OpenOptions::new()
-            .write(true)
-            .open(&active)
-            .unwrap()
-            .set_len(acknowledged)
-            .unwrap();
+        writable(&active).set_len(acknowledged).unwrap();
 
         assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Gap);
         assert_eq!(worker.gaps()[0].generation, old_generation);
-        assert_eq!(worker.gaps()[0].reason, GapReason::MissingSource);
-        assert_eq!(worker.gaps()[0].start, acknowledged);
-        assert_eq!(worker.gaps()[0].end, None);
+        assert_missing(&worker, acknowledged);
         assert!(worker.state.journals[0].missing);
         assert!(worker.state.journals[0].observed_len > acknowledged);
         drop(worker);
@@ -3155,26 +3021,20 @@ mod tests {
         let active_len = fs::metadata(&active).unwrap().len();
 
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
+        let backlog =
+            |path: &Path, undelivered_bytes, undelivered_segments, gaps| DeliveryBacklog {
+                undelivered_bytes,
+                undelivered_segments,
+                gaps,
+                oldest_undelivered_wall_time_ms: Some(first_wall_time(path)),
+            };
         assert_eq!(
             worker.backlog(),
-            DeliveryBacklog {
-                undelivered_bytes: sealed_len + active_len,
-                undelivered_segments: 2,
-                gaps: 0,
-                oldest_undelivered_wall_time_ms: Some(first_wall_time(&sealed)),
-            }
+            backlog(&sealed, sealed_len + active_len, 2, 0)
         );
         let mut sink = FakeReceiver::default();
         assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Accepted);
-        assert_eq!(
-            worker.backlog(),
-            DeliveryBacklog {
-                undelivered_bytes: active_len,
-                undelivered_segments: 1,
-                gaps: 0,
-                oldest_undelivered_wall_time_ms: Some(first_wall_time(&active)),
-            }
-        );
+        assert_eq!(worker.backlog(), backlog(&active, active_len, 1, 0));
         drain(&mut worker, &mut sink);
         assert_eq!(worker.backlog(), DeliveryBacklog::default());
 
@@ -3186,27 +3046,17 @@ mod tests {
         fs::rename(&active, &lost).unwrap();
         let _recorder = open_test_recorder(&active);
         fs::remove_file(&lost).unwrap();
-        assert_eq!(
-            worker.prepare_once().unwrap(),
-            Preparation::Step(DeliveryStep::Gap)
-        );
+        assert_step(&mut worker, DeliveryStep::Gap);
         // The reopened recorder's first rows are the only backlog left.
         assert_eq!(
             worker.backlog(),
-            DeliveryBacklog {
-                undelivered_bytes: fs::metadata(&active).unwrap().len(),
-                undelivered_segments: 1,
-                gaps: 1,
-                oldest_undelivered_wall_time_ms: Some(first_wall_time(&active)),
-            }
+            backlog(&active, fs::metadata(&active).unwrap().len(), 1, 1)
         );
     }
     #[test]
     fn acknowledged_daily_file_expiry_keeps_cursor_bounded_without_replays_or_false_gaps() {
         let (dir, active, state_dir, mut recorder) = setup();
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver::default();
-        drain(&mut worker, &mut sink);
+        let (mut worker, mut sink) = open_drained(&active, &state_dir);
         for index in 0..1000 {
             let sealed = dir
                 .path()
@@ -3223,17 +3073,26 @@ mod tests {
             assert_eq!(sink.batches.len(), batches_before);
             assert!(worker.gaps().is_empty());
             assert_eq!(worker.state.journals.len(), 1);
-            assert!(
-                fs::metadata(state_dir.join("local-delivery.json"))
-                    .unwrap()
-                    .len()
-                    < 4096
-            );
+            assert!(state_len(&state_dir) < 4096);
             // Keep one recorder binding across iterations without leaving an
             // old descriptor alive during the next rename.
             recorder = next;
         }
     }
+
+    fn writable(path: &Path) -> File {
+        OpenOptions::new().write(true).open(path).unwrap()
+    }
+
+    fn assert_sent(batches: &[DeliveryBatch], label: &[u8]) {
+        assert!(
+            batches
+                .iter()
+                .flat_map(|batch| &batch.bodies)
+                .any(|body| body.windows(label.len()).any(|w| w == label))
+        );
+    }
+
     #[test]
     fn retention_retires_fully_acknowledged_active_file_without_false_gap() {
         let (_dir, active, state_dir, recorder) = setup();
@@ -3241,10 +3100,7 @@ mod tests {
         drain(&mut worker, &mut FakeReceiver::default());
         drop(recorder);
         assert_closed_source_expired(&active, &state_dir);
-        assert_eq!(
-            worker.prepare_once().unwrap(),
-            Preparation::Step(DeliveryStep::Idle)
-        );
+        assert_step(&mut worker, DeliveryStep::Idle);
         assert!(worker.gaps().is_empty());
         assert!(worker.state.journals.is_empty());
     }
@@ -3253,9 +3109,7 @@ mod tests {
     fn age_expiry_records_expired_undelivered_gap_and_delivery_continues() {
         for prepare_tail in [false, true] {
             let (_dir, active, state_dir, recorder) = setup();
-            let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-            let mut sink = FakeReceiver::default();
-            drain(&mut worker, &mut sink);
+            let (mut worker, mut sink) = open_drained(&active, &state_dir);
             let acknowledged = worker.state.journals[0].acknowledged;
             record(&recorder, "not-yet-uploaded");
             let final_len = fs::metadata(&active).unwrap().len();
@@ -3266,10 +3120,7 @@ mod tests {
             assert_closed_source_expired(&active, &state_dir);
             // The loss is recorded before the unlink, so discovery finds
             // nothing missing afterwards.
-            assert_eq!(
-                worker.prepare_once().unwrap(),
-                Preparation::Step(DeliveryStep::Idle)
-            );
+            assert_step(&mut worker, DeliveryStep::Idle);
             assert_eq!(worker.gaps().len(), 1);
             assert_eq!(worker.gaps()[0].reason, GapReason::ExpiredUndelivered);
             assert_eq!(worker.gaps()[0].start, acknowledged);
@@ -3281,12 +3132,7 @@ mod tests {
             record(&recorder, "after-expiry");
             let before = sink.batches.len();
             drain(&mut worker, &mut sink);
-            assert!(
-                sink.batches[before..]
-                    .iter()
-                    .flat_map(|batch| &batch.bodies)
-                    .any(|body| body.windows(12).any(|w| w == b"after-expiry"))
-            );
+            assert_sent(&sink.batches[before..], b"after-expiry");
             assert_eq!(worker.gaps().len(), 1);
         }
     }
@@ -3294,9 +3140,7 @@ mod tests {
     #[test]
     fn age_expiry_of_a_segment_the_cursor_never_adopted_records_its_loss() {
         let (_dir, active, state_dir, recorder) = setup();
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver::default();
-        drain(&mut worker, &mut sink);
+        let (mut worker, mut sink) = open_drained(&active, &state_dir);
         let sealed = seal_segments(&recorder, &active, 1, 1).remove(0);
         let len = fs::metadata(&sealed).unwrap().len();
         assert!(retention::expire_closed_source(&sealed, &state_dir).unwrap());
@@ -3336,15 +3180,12 @@ mod tests {
         ] {
             assert_eq!(view.source_delivery(path).unwrap(), expected, "{path:?}");
         }
-        let cursor = fs::read(state_dir.join("local-delivery.json")).unwrap();
+        let cursor = read_cursor(&state_dir);
         for owed in [&adopted, &unadopted] {
             assert!(!retention::evict_delivered_source(owed, &state_dir).unwrap());
             assert!(owed.exists());
         }
-        assert_eq!(
-            fs::read(state_dir.join("local-delivery.json")).unwrap(),
-            cursor
-        );
+        assert_eq!(read_cursor(&state_dir), cursor);
         for evictable in [&delivered[0], &other] {
             assert!(retention::evict_delivered_source(evictable, &state_dir).unwrap());
             assert!(!evictable.exists());
@@ -3369,14 +3210,7 @@ mod tests {
         drain(&mut worker, &mut FakeReceiver::default());
         let owed = seal_segments(&recorder, &active, 2, 1).remove(0);
         worker.discover().unwrap();
-        let mut legacy = serde_json::to_value(&worker.state).unwrap();
-        legacy["version"] = 1.into();
-        legacy.as_object_mut().unwrap().remove("source");
-        fs::write(
-            state_dir.join("local-delivery.json"),
-            serde_json::to_vec(&legacy).unwrap(),
-        )
-        .unwrap();
+        write_cursor(&state_dir, &legacy_state(&worker));
         let view = DeliveryCursorView::load(&state_dir).unwrap();
         assert_eq!(
             view.source_delivery(&delivered).unwrap(),
@@ -3401,12 +3235,7 @@ mod tests {
         let mut bytes = fs::read(&delivered).unwrap();
         bytes[0] = b' ';
         std::thread::sleep(std::time::Duration::from_millis(5));
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&delivered)
-            .unwrap()
-            .write_all(&bytes)
-            .unwrap();
+        writable(&delivered).write_all(&bytes).unwrap();
         for discovered in [false, true] {
             if discovered {
                 // Discovery sees the changed head and adopts a new generation.
@@ -3438,9 +3267,7 @@ mod tests {
     fn age_expiry_of_changed_bytes_on_a_known_inode_records_their_loss() {
         let (_dir, active, state_dir, recorder) = setup();
         let sealed = seal_segments(&recorder, &active, 1, 1).remove(0);
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver::default();
-        drain(&mut worker, &mut sink);
+        let (mut worker, mut sink) = open_drained(&active, &state_dir);
         let length = overwrite_segment_head(&sealed);
         assert!(retention::expire_closed_source(&sealed, &state_dir).unwrap());
         drain(&mut worker, &mut sink);
@@ -3464,12 +3291,7 @@ mod tests {
         let last = bytes.len() - 2;
         bytes[last] = if bytes[last] == b' ' { b'x' } else { b' ' };
         std::thread::sleep(std::time::Duration::from_millis(5));
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&sealed)
-            .unwrap()
-            .write_all(&bytes)
-            .unwrap();
+        writable(&sealed).write_all(&bytes).unwrap();
         assert!(!retention::evict_delivered_source(&sealed, &state_dir).unwrap());
         assert!(sealed.exists());
     }
@@ -3480,23 +3302,13 @@ mod tests {
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
         let sealed = seal_segments(&recorder, &active, 1, 1).remove(0);
         worker.discover().unwrap();
-        let cursor = fs::read(state_dir.join("local-delivery.json")).unwrap();
+        let cursor = read_cursor(&state_dir);
         overwrite_segment_head(&sealed);
-        let error = retention::expire_with(
-            &sealed,
-            &state_dir,
-            retention::Expiry::Age,
-            |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
-            |delivery| delivery.publish(),
-        )
-        .unwrap_err();
+        let error = failed_expiry(&sealed, &state_dir, None).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(sealed.exists());
         // The old generation is still owed, not retired by the failed attempt.
-        assert_eq!(
-            fs::read(state_dir.join("local-delivery.json")).unwrap(),
-            cursor
-        );
+        assert_eq!(read_cursor(&state_dir), cursor);
     }
 
     #[test]
@@ -3507,13 +3319,8 @@ mod tests {
             drain(&mut worker, &mut FakeReceiver::default());
             let sealed = seal_segments(&recorder, &active, 1, 1).remove(0);
             worker.discover().unwrap();
-            let cursor = fs::read(state_dir.join("local-delivery.json")).unwrap();
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&sealed)
-                .unwrap()
-                .set_len(0)
-                .unwrap();
+            let cursor = read_cursor(&state_dir);
+            writable(&sealed).set_len(0).unwrap();
             let result = retention::expire_with(
                 &sealed,
                 &state_dir,
@@ -3529,21 +3336,13 @@ mod tests {
             );
             if fail_unlink {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-                assert_eq!(
-                    fs::read(state_dir.join("local-delivery.json")).unwrap(),
-                    cursor
-                );
+                assert_eq!(read_cursor(&state_dir), cursor);
                 continue;
             }
             assert!(result.unwrap());
             // Durable without any discovery: the reopened cursor validates
             // and names the lost generation.
-            let state = load_state(
-                &state_dir.join("local-delivery.json"),
-                "receiver-A",
-                active.file_name().unwrap().to_str().unwrap(),
-            )
-            .unwrap();
+            let state = persisted_state(&active, &state_dir);
             assert_eq!(state.gaps.len(), 1);
             assert_eq!(state.gaps[0].reason, GapReason::MissingSource);
             assert_eq!(
@@ -3560,11 +3359,7 @@ mod tests {
             record(&recorder, &format!("split-{index}"));
         }
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver {
-            next: Some(ReceiverResult::Permanent),
-            ..Default::default()
-        };
-        assert_eq!(worker.run_once(&mut sink).unwrap(), DeliveryStep::Split);
+        let mut sink = first_attempt(&mut worker, ReceiverResult::Permanent, DeliveryStep::Split);
         drop(recorder);
         assert_closed_source_expired(&active, &state_dir);
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
@@ -3572,12 +3367,7 @@ mod tests {
         record(&recorder, "after-split");
         let before = sink.batches.len();
         drain(&mut worker, &mut sink);
-        assert!(
-            sink.batches[before..]
-                .iter()
-                .flat_map(|batch| &batch.bodies)
-                .any(|body| body.windows(11).any(|w| w == b"after-split"))
-        );
+        assert_sent(&sink.batches[before..], b"after-split");
         assert_eq!(worker.gaps().len(), 1);
         assert_eq!(worker.gaps()[0].reason, GapReason::ExpiredUndelivered);
     }
@@ -3593,12 +3383,7 @@ mod tests {
             let sealed = seal_segments(&recorder, &active, index, 1).remove(0);
             assert!(retention::expire_closed_source(&sealed, &state_dir).unwrap());
         }
-        let state = load_state(
-            &state_dir.join("local-delivery.json"),
-            "receiver-A",
-            active.file_name().unwrap().to_str().unwrap(),
-        )
-        .unwrap();
+        let state = persisted_state(&active, &state_dir);
         assert!(
             state.journals.len() <= MAX_GAPS + 1,
             "{}",
@@ -3649,9 +3434,7 @@ mod tests {
     #[test]
     fn retention_reconciles_a_roll_the_cursor_has_not_observed() {
         let (dir, active, state_dir, recorder) = setup();
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver::default();
-        drain(&mut worker, &mut sink);
+        let (mut worker, mut sink) = open_drained(&active, &state_dir);
         drop(recorder);
         let sealed = dir
             .path()
@@ -3665,6 +3448,23 @@ mod tests {
         assert_eq!(sink.batches.len(), before + 1); // Only the new active session.
     }
 
+    fn failed_expiry(
+        path: &Path,
+        state_dir: &Path,
+        publication_error: Option<io::Error>,
+    ) -> io::Result<bool> {
+        retention::expire_with(
+            path,
+            state_dir,
+            retention::Expiry::Age,
+            |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            |delivery| {
+                delivery.publish()?;
+                publication_error.map_or(Ok(()), Err)
+            },
+        )
+    }
+
     #[test]
     fn retention_compensates_cursor_and_rename_when_publication_or_unlink_fails() {
         for fail_publication in [false, true] {
@@ -3673,27 +3473,12 @@ mod tests {
             drain(&mut worker, &mut FakeReceiver::default());
             drop(recorder);
             let bytes = fs::read(&active).unwrap();
-            let state_before = fs::read(state_dir.join("local-delivery.json")).unwrap();
-            let result = retention::expire_with(
-                &active,
-                &state_dir,
-                retention::Expiry::Age,
-                |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
-                |delivery| {
-                    delivery.publish()?;
-                    if fail_publication {
-                        Err(io::Error::other("injected post-commit failure"))
-                    } else {
-                        Ok(())
-                    }
-                },
-            );
-            assert!(result.is_err());
+            let state_before = read_cursor(&state_dir);
+            let publication_error =
+                fail_publication.then(|| io::Error::other("injected post-commit failure"));
+            assert!(failed_expiry(&active, &state_dir, publication_error).is_err());
             assert_eq!(fs::read(&active).unwrap(), bytes);
-            assert_eq!(
-                fs::read(state_dir.join("local-delivery.json")).unwrap(),
-                state_before
-            );
+            assert_eq!(read_cursor(&state_dir), state_before);
             assert_eq!(source_paths(&active).unwrap().len(), 1);
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
             assert_closed_source_expired(&active, &state_dir);
@@ -3712,22 +3497,10 @@ mod tests {
             let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
             let sealed = seal_segments(&recorder, &active, 1, 1).remove(0);
             worker.discover().unwrap();
-            let state_before = fs::read(state_dir.join("local-delivery.json")).unwrap();
-            let error = retention::expire_with(
-                &sealed,
-                &state_dir,
-                retention::Expiry::Age,
-                |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
-                |delivery| {
-                    delivery.publish()?;
-                    if fail_publication {
-                        Err(io::Error::from(io::ErrorKind::TimedOut))
-                    } else {
-                        Ok(())
-                    }
-                },
-            )
-            .unwrap_err();
+            let state_before = read_cursor(&state_dir);
+            let publication_error =
+                fail_publication.then(|| io::Error::from(io::ErrorKind::TimedOut));
+            let error = failed_expiry(&sealed, &state_dir, publication_error).unwrap_err();
             let expected = if fail_publication {
                 io::ErrorKind::TimedOut
             } else {
@@ -3735,10 +3508,7 @@ mod tests {
             };
             assert_eq!(error.kind(), expected);
             assert!(sealed.exists());
-            assert_eq!(
-                fs::read(state_dir.join("local-delivery.json")).unwrap(),
-                state_before
-            );
+            assert_eq!(read_cursor(&state_dir), state_before);
             assert!(retention::expire_closed_source(&sealed, &state_dir).unwrap());
             let mut sink = FakeReceiver::default();
             drain(&mut worker, &mut sink);
@@ -3809,9 +3579,7 @@ mod tests {
     #[test]
     fn retention_expires_idle_live_data_and_keeps_recording_without_false_gap() {
         let (_dir, active, state_dir, recorder) = setup();
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        let mut sink = FakeReceiver::default();
-        drain(&mut worker, &mut sink);
+        let (mut worker, mut sink) = open_drained(&active, &state_dir);
         let before = fs::read(&active).unwrap();
         let health = recorder.health_snapshot();
         assert!(
@@ -3824,10 +3592,7 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(recorder.health_snapshot(), health);
-        assert_eq!(
-            worker.prepare_once().unwrap(),
-            Preparation::Step(DeliveryStep::Idle)
-        );
+        assert_step(&mut worker, DeliveryStep::Idle);
         assert!(worker.gaps().is_empty());
         let count = sink.batches.len();
         record(&recorder, "after-expiry");

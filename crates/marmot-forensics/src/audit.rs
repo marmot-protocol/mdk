@@ -1958,10 +1958,7 @@ impl JsonlRecorder {
         // must not cost the caller its audit log entirely, so recording
         // continues into the existing file.
         if active_bytes > 0 {
-            let mut inner = recorder
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut inner = recorder.lock_inner();
             recorder.try_roll_segment(&mut inner, Instant::now());
         }
         recorder.record_v5_event(None, recording_started_event());
@@ -2061,139 +2058,42 @@ fn stamp_system_human_action(
 
 impl ForensicRecorder for JsonlRecorder {
     fn record(&self, record: AuditRecord) {
-        // Poisoning means a prior `record()` panicked while holding the lock.
-        // The inner state (writer + seq + engine_id) is plain data — no
-        // partially-mutated invariant survives across the panic boundary that
-        // would make it unsafe to read here. We recover and continue rather
-        // than propagate the panic: the forensic recorder must NEVER crash the
-        // engine's hot path, since the audit log is a debug aid layered on top
-        // of normal operation.
-        let mut inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut inner = self.lock_inner();
         if inner.recording_finished {
             return;
         }
-        if self.ensure_safe_writer(&mut inner).is_err() {
-            return;
-        }
-        // Seal before the first row after a quiet day, so a fresh event does
-        // not extend the lifetime of the preceding day's records.
-        if inner.source_prefix_pending {
-            inner.source_prefix_pending = false;
-            if let Some(source) = inner.retained_source_context.clone() {
-                Self::write_record(
-                    &mut inner,
-                    AuditRecord::new(None, AuditEventKind::SourceContext { source }),
-                );
-                inner.repeated_source_bytes = inner.active_bytes;
-            }
-        }
-        if inner.active_bytes == inner.repeated_source_bytes {
-            inner.active_started_at = SystemTime::now();
-        }
-        self.try_roll_segment(&mut inner, Instant::now());
-        if self.ensure_safe_writer(&mut inner).is_err() {
-            return;
-        }
-        Self::try_report_pending_capture_loss(&mut inner);
-        let before = inner.health.clone();
-        if Self::write_record(&mut inner, record) {
-            inner.seal_retry_after = None;
-            self.try_roll_segment(&mut inner, Instant::now());
-        } else {
-            Self::remember_failed_attempt(&mut inner, &before);
-        }
+        self.append(&mut inner, |inner| Self::write_record(inner, record));
     }
 
     fn record_v5_event(&self, group_ref: Option<crate::v5::GroupRef>, event: crate::v5::Event) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut inner = self.lock_inner();
         if inner.recording_finished {
             return;
         }
-        if self.ensure_safe_writer(&mut inner).is_err() {
-            return;
-        }
-        if inner.source_prefix_pending {
-            inner.source_prefix_pending = false;
-            if let Some(source) = inner.retained_source_context.clone() {
-                Self::write_record(
-                    &mut inner,
-                    AuditRecord::new(None, AuditEventKind::SourceContext { source }),
-                );
-                inner.repeated_source_bytes = inner.active_bytes;
-            }
-        }
-        if inner.active_bytes == inner.repeated_source_bytes {
-            inner.active_started_at = SystemTime::now();
-        }
-        self.try_roll_segment(&mut inner, Instant::now());
-        if self.ensure_safe_writer(&mut inner).is_err() {
-            return;
-        }
-        Self::try_report_pending_capture_loss(&mut inner);
-        let before = inner.health.clone();
-        if Self::write_v5_event(&mut inner, group_ref, event) {
-            inner.seal_retry_after = None;
-            self.try_roll_segment(&mut inner, Instant::now());
-        } else {
-            Self::remember_failed_attempt(&mut inner, &before);
-        }
+        self.append(&mut inner, |inner| {
+            Self::write_v5_event(inner, group_ref, event)
+        });
     }
 
     fn finish_v5_recording(&self, reason: crate::v5::RecordingStopReason) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut inner = self.lock_inner();
         if inner.recording_finished {
             return;
         }
         // The observed clean-close boundary is terminal even if its row
         // cannot be written. A later record must not follow it.
         inner.recording_finished = true;
-        if self.ensure_safe_writer(&mut inner).is_err() {
-            return;
-        }
         // A quiet shutdown must not refresh a month-old file's retention
         // clock merely by appending its terminal row.
-        if inner.source_prefix_pending {
-            inner.source_prefix_pending = false;
-            if let Some(source) = inner.retained_source_context.clone() {
-                Self::write_record(
-                    &mut inner,
-                    AuditRecord::new(None, AuditEventKind::SourceContext { source }),
-                );
-                inner.repeated_source_bytes = inner.active_bytes;
-            }
-        }
-        if inner.active_bytes == inner.repeated_source_bytes {
-            inner.active_started_at = SystemTime::now();
-        }
-        self.try_roll_segment(&mut inner, Instant::now());
-        if self.ensure_safe_writer(&mut inner).is_err() {
-            return;
-        }
-        Self::try_report_pending_capture_loss(&mut inner);
-        let before = inner.health.clone();
-        if !Self::write_v5_event(
-            &mut inner,
-            None,
-            crate::v5::Event::RecordingSessionStopped(crate::v5::RecordingSessionStopped {
-                reason,
-            }),
-        ) {
-            Self::remember_failed_attempt(&mut inner, &before);
-        }
-        // A size roll repeats SourceContext into the new active file. Do not
-        // roll after a terminal row: one bounded stop row may put this closed
-        // file over the segment threshold, but no same-session row follows it.
-        // A failed terminal row cannot be retried without another observed
-        // clean-close boundary. Absence of stop remains explicitly unknown.
+        self.append(&mut inner, |inner| {
+            Self::write_v5_event(
+                inner,
+                None,
+                crate::v5::Event::RecordingSessionStopped(crate::v5::RecordingSessionStopped {
+                    reason,
+                }),
+            )
+        });
     }
 
     fn records_v5(&self) -> bool {
@@ -2201,11 +2101,7 @@ impl ForensicRecorder for JsonlRecorder {
     }
 
     fn health_snapshot(&self) -> AuditRecorderHealthSnapshot {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .health
-            .clone()
+        self.lock_inner().health.clone()
     }
 
     fn audit_log_path(&self) -> Option<PathBuf> {
@@ -2218,7 +2114,7 @@ impl ForensicRecorder for JsonlRecorder {
         cutoff_ms: u64,
         expire: &mut dyn FnMut(&Path) -> std::io::Result<bool>,
     ) -> std::io::Result<bool> {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = self.lock_inner();
         if path == self.path || path == inner.writer_path {
             if path != inner.writer_path
                 || inner.writer_needs_seal
@@ -2237,45 +2133,95 @@ impl ForensicRecorder for JsonlRecorder {
     }
 
     fn rotate(&self) -> std::io::Result<()> {
-        let mut inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut inner = self.lock_inner();
         // An explicit destructive rotation must not flush or replace an
         // uncertain v5 inode before its already-visible bytes are sealed.
         self.ensure_safe_writer(&mut inner)?;
         self.swap_to_fresh_file(&mut inner)?;
         // Replay lifecycle rows under the same mutex. `record()` would
         // re-lock; size-based segment rolls must not take this path.
-        let before = inner.health.clone();
-        if !Self::write_v5_event(&mut inner, None, recording_started_event()) {
-            Self::remember_failed_attempt(&mut inner, &before);
-        }
+        Self::write_observed(&mut inner, |inner| {
+            Self::write_v5_event(inner, None, recording_started_event())
+        });
         if inner.writer_needs_seal {
             return Ok(());
         }
         Self::try_report_pending_capture_loss(&mut inner);
-        let before = inner.health.clone();
-        if !Self::write_record(&mut inner, AuditRecord::new(None, recorder_started_kind())) {
-            Self::remember_failed_attempt(&mut inner, &before);
-        }
-        if inner.writer_needs_seal {
-            return Ok(());
-        }
-        if let Some(source) = inner.retained_source_context.clone() {
-            let before = inner.health.clone();
-            if !Self::write_record(
-                &mut inner,
-                AuditRecord::new(None, AuditEventKind::SourceContext { source }),
-            ) {
-                Self::remember_failed_attempt(&mut inner, &before);
-            }
+        Self::write_observed(&mut inner, |inner| {
+            Self::write_record(inner, AuditRecord::new(None, recorder_started_kind()))
+        });
+        if !inner.writer_needs_seal {
+            Self::write_observed(&mut inner, Self::replay_source);
         }
         Ok(())
     }
 }
 
 impl JsonlRecorder {
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, JsonlInner> {
+        // Poisoning means a prior `record()` panicked while holding the lock.
+        // The inner state (writer + seq + engine_id) is plain data — no
+        // partially-mutated invariant survives across the panic boundary that
+        // would make it unsafe to read here. We recover and continue rather
+        // than propagate the panic: the forensic recorder must NEVER crash the
+        // engine's hot path, since the audit log is a debug aid layered on top
+        // of normal operation.
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn append(&self, inner: &mut JsonlInner, write: impl FnOnce(&mut JsonlInner) -> bool) {
+        if self.ensure_safe_writer(inner).is_err() {
+            return;
+        }
+        // Seal before the first row after a quiet day, so a fresh event does
+        // not extend the lifetime of the preceding day's records.
+        if inner.source_prefix_pending {
+            inner.source_prefix_pending = false;
+            if inner.retained_source_context.is_some() {
+                Self::replay_source(inner);
+                inner.repeated_source_bytes = inner.active_bytes;
+            }
+        }
+        if inner.active_bytes == inner.repeated_source_bytes {
+            inner.active_started_at = SystemTime::now();
+        }
+        self.try_roll_segment(inner, Instant::now());
+        if self.ensure_safe_writer(inner).is_err() {
+            return;
+        }
+        Self::try_report_pending_capture_loss(inner);
+        // A size roll repeats SourceContext into the new active file. Do not
+        // roll after a terminal row: one bounded stop row may put this closed
+        // file over the segment threshold, but no same-session row follows it.
+        // A failed terminal row cannot be retried without another observed
+        // clean-close boundary. Absence of stop remains explicitly unknown.
+        if Self::write_observed(inner, write) && !inner.recording_finished {
+            inner.seal_retry_after = None;
+            self.try_roll_segment(inner, Instant::now());
+        }
+    }
+
+    fn write_observed(inner: &mut JsonlInner, write: impl FnOnce(&mut JsonlInner) -> bool) -> bool {
+        let before = inner.health.clone();
+        let written = write(inner);
+        if !written {
+            Self::remember_failed_attempt(inner, &before);
+        }
+        written
+    }
+
+    fn replay_source(inner: &mut JsonlInner) -> bool {
+        let Some(source) = inner.retained_source_context.clone() else {
+            return true;
+        };
+        Self::write_record(
+            inner,
+            AuditRecord::new(None, AuditEventKind::SourceContext { source }),
+        )
+    }
+
     fn ensure_safe_writer(&self, inner: &mut JsonlInner) -> std::io::Result<()> {
         if !inner.writer_needs_seal {
             return Ok(());
@@ -2328,16 +2274,8 @@ impl JsonlRecorder {
                 inner.writer_path = self.path.clone();
                 inner.writer_needs_seal = false;
                 inner.source_prefix_pending = false;
-                if let Some(source) = inner.retained_source_context.clone() {
-                    let before = inner.health.clone();
-                    if !Self::write_record(
-                        inner,
-                        AuditRecord::new(None, AuditEventKind::SourceContext { source }),
-                    ) {
-                        Self::remember_failed_attempt(inner, &before);
-                    }
-                    inner.repeated_source_bytes = inner.active_bytes;
-                }
+                Self::write_observed(inner, Self::replay_source);
+                inner.repeated_source_bytes = inner.active_bytes;
                 if inner.writer_needs_seal {
                     return Err(std::io::Error::other("source context repeat failed"));
                 }
@@ -2356,24 +2294,18 @@ impl JsonlRecorder {
 
     fn remember_failed_attempt(inner: &mut JsonlInner, before: &AuditRecorderHealthSnapshot) {
         let pending = &mut inner.pending_capture_loss;
+        let health = &inner.health;
         pending.serialization = pending.serialization.saturating_add(
-            inner
-                .health
+            health
                 .serialization_failures
                 .saturating_sub(before.serialization_failures),
         );
-        pending.write = pending.write.saturating_add(
-            inner
-                .health
-                .write_failures
-                .saturating_sub(before.write_failures),
-        );
-        pending.flush = pending.flush.saturating_add(
-            inner
-                .health
-                .flush_failures
-                .saturating_sub(before.flush_failures),
-        );
+        pending.write = pending
+            .write
+            .saturating_add(health.write_failures.saturating_sub(before.write_failures));
+        pending.flush = pending
+            .flush
+            .saturating_add(health.flush_failures.saturating_sub(before.flush_failures));
     }
 
     fn try_report_pending_capture_loss(inner: &mut JsonlInner) {
@@ -2429,13 +2361,7 @@ impl JsonlRecorder {
                 ))),
             )
         });
-        if let Some(body) = body {
-            Self::write_body(inner, &body)
-        } else {
-            inner.health.serialization_failures =
-                inner.health.serialization_failures.saturating_add(1);
-            false
-        }
+        Self::write_serialized(inner, body)
     }
 
     fn write_v5_event(
@@ -2450,7 +2376,12 @@ impl JsonlRecorder {
             return false;
         }
         inner.seq = inner.seq.wrapping_add(1);
-        if let Some(body) = Self::v5_body(inner, group_ref, event) {
+        let body = Self::v5_body(inner, group_ref, event);
+        Self::write_serialized(inner, body)
+    }
+
+    fn write_serialized(inner: &mut JsonlInner, body: Option<Vec<u8>>) -> bool {
+        if let Some(body) = body {
             Self::write_body(inner, &body)
         } else {
             inner.health.serialization_failures =
@@ -2706,11 +2637,8 @@ impl JsonlRecorder {
                 inner.writer_path = self.path.clone();
                 // Use the same best-effort write and health accounting as all
                 // other rows. write_record neither relocks nor attempts rollover.
-                if repeat_context && let Some(source) = inner.retained_source_context.clone() {
-                    Self::write_record(
-                        inner,
-                        AuditRecord::new(None, AuditEventKind::SourceContext { source }),
-                    );
+                if repeat_context {
+                    Self::replay_source(inner);
                 }
                 inner.repeated_source_bytes = inner.active_bytes;
                 inner.source_prefix_pending = !repeat_context;
@@ -2751,29 +2679,17 @@ impl JsonlRecorder {
     /// Fail the next best-effort write after capturing any source context.
     #[cfg(test)]
     fn fail_next_write(&self) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.fail_next_write = true;
+        self.lock_inner().fail_next_write = true;
     }
 
     #[cfg(test)]
     fn fail_next_write_after_partial_bytes(&self) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.fail_next_partial_write = true;
+        self.lock_inner().fail_next_partial_write = true;
     }
 
     #[cfg(test)]
     fn fail_next_v5_write(&self) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.fail_next_v5_write = true;
+        self.lock_inner().fail_next_v5_write = true;
     }
 
     /// Make the *next* segment reopen fail, so a test can drive the
