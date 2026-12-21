@@ -121,7 +121,11 @@ known-green base and check conflict-freedom against `origin/master` via
 `git merge-tree --write-tree origin/master HEAD` before opening the PR; rebase
 onto `origin/master` only when there is a textual conflict (`DIRTY`) or when
 `origin/master` changed shared build inputs (`Cargo.toml`, `Cargo.lock`,
-`rust-toolchain.toml`, `.cargo/`, `vendor/`) or directly overlapping crates.
+`rust-toolchain.toml`, `.cargo/`, `vendor/`). Do not rebase onto `origin/master`
+solely because `master` touched the same crate while `merge-tree` is
+conflict-free: rebasing onto an unverified `master` tip re-introduces
+rebase-retest loops and can pull transient `master` regressions into your
+branch, while continuous Canary + Bisect Agent handle rare semantic collisions.
 
 Always run what the root `AGENTS.md` Verification section and the nearest
 crate `AGENTS.md` ask for:
@@ -187,8 +191,8 @@ team PR skips; a row you skip is a failure you push to `master`.
 | Your change touches | Run |
 | --- | --- |
 | A `pub` item other crates use (type, field, variant, trait, signature, feature) | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` and `just dependents-nextest --full` |
-| `cgka-traits`, `cgka-engine`, `transport-nostr-peeler`, or anything they depend on | `just wasm-check` |
-| A crate in `marmot-uniffi`'s tree (through `marmot-app` that is nearly every runtime crate; check with `cargo tree -p marmot-uniffi -i <crate>`) | `just android-check`, and `just binding-docs-gate` when the binding surface changed |
+| WASM-targeted `cfg(...)` code, WASM crate features/dependencies, or a `pub` item in `cgka-traits`, `cgka-engine`, or `transport-nostr-peeler` | `just wasm-check` |
+| `marmot-uniffi`, Android/target-specific `cfg(...)` code, FFI/platform dependencies, or a `pub` item used by `marmot-uniffi` (check with `cargo tree -p marmot-uniffi -i <crate>`) | `just android-check`, and `just binding-docs-gate` when the binding surface changed |
 | Convergence, delivery, branch selection, or multi-client behavior | `just simulator-smoke` |
 | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `Justfile`, `vendor/`, or `.github/workflows/` | `just fast-ci` (includes `cargo-audit-policy-gate`); `cargo --locked audit` for dependency changes |
 | Engine selection, convergence, freeze/settle, recovery, or protocol policy | `just convergence-verification-ci` (reference-model, mutation-adequacy, decision-gate, route-assurance and Stateright mirror tests against production code, then TLC) |
@@ -198,6 +202,8 @@ team PR skips; a row you skip is a failure you push to `master`.
 | Code compiled only for Apple targets (`target_os = "ios"` or `"macos"`, `target_vendor = "apple"`; `marmot-account`'s keychain, for one), or `marmot-uniffi`'s Swift bindings | On a Mac: step 2's clippy for each changed crate, plus the commands of the `iOS keychain and Swift cancellation` and `MarmotKit native host lifecycle` jobs (`ios-account-clippy`, `marmotkit-native-host`): `cargo clippy -p marmot-account -p marmot-session --target aarch64-apple-ios --locked -- -D warnings`, `bash crates/marmot-uniffi/subscription-cancellation-smoke.sh`, `bash crates/marmot-uniffi/native-host-smoke.sh`. Without a Mac, those jobs stand in (`ci:apple`, below) only for the targets they build: the `marmot-account` and `marmot-session` libraries for iOS, and for macOS `marmot-uniffi`'s library, `native-host-relay` example and the separate `marmot-uniffi-bindgen` package, plus the libraries they depend on. Apple-only code in any other target, tests included (`marmot-uniffi`'s `runtime_threads` test, `wn-cli`'s daemon), needs a Mac |
 | Code compiled only for Windows (`cfg(windows)`, `target_os = "windows"`; `fs-private`'s lease, for one) | On Windows: the `cargo nextest run` commands of the `Windows filesystem contracts` job (`windows-filesystem` in `.github/workflows/ci.yml`). Without Windows, that job stands in (`ci:full`, below) only for the targets it builds: the libraries and tests of `fs-private`, `marmot-account` and `marmot-forensics`, the `marmot-session` and `marmot-app` libraries with their unit tests, and the libraries they depend on. Windows-only code in any other target (`wn-cli`, or `marmot-session`'s integration tests) needs a Windows machine |
 | A gate the nearest `AGENTS.md` names for the files you touched | that gate |
+
+Internal crate-private refactors or bug fixes that do not touch target-specific `cfg(...)` code, dependencies, or cross-crate `pub` interfaces skip local `just wasm-check` and `just android-check`; continuous bare-metal Canary runs both on every `master` move.
 
 **A row you cannot run here.** Linux compiles neither Apple- nor Windows-only
 code, and an unlabelled team PR compiles nothing at all, so a row you skip
@@ -332,13 +338,14 @@ Push only when all of these hold on HEAD:
   stands in for (step 2) keeps the PR a draft until that job passes on HEAD.
 - HEAD merges cleanly against current `origin/master` (`git fetch origin
   master`; `git merge-tree --write-tree origin/master HEAD` succeeds with no
-  conflicts) and has no crate or shared build-input overlap with commits added
-  to `origin/master` since `$(git merge-base HEAD origin/master)` (`git diff
-  --stat "$(git merge-base HEAD origin/master)" origin/master`). Rebase onto
-  `origin/master` and apply step 3's clean-rebase rule if `merge-tree` reports
-  a conflict, if overlapping crates or shared build inputs changed on
-  `origin/master`, or if the repository ruleset currently requires branches to
-  be up to date (`BEHIND` in step 5).
+  conflicts) and `origin/master` has not changed shared build inputs
+  (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `vendor/`)
+  since `$(git merge-base HEAD origin/master)`. Rebase onto `origin/master` and
+  apply step 3's clean-rebase rule only if `merge-tree` reports a conflict, if
+  shared build inputs changed on `origin/master`, or if the repository ruleset
+  currently requires branches to be up to date (`BEHIND` in step 5). Do not
+  rebase solely because `origin/master` touched the same crate when
+  `merge-tree` is conflict-free.
 - `just pr-trailers-check` passes.
 
 Then push the branch and open a ready (not draft) PR with a description from
@@ -482,20 +489,20 @@ Merge only in land mode, and only the head that was verified and reviewed.
    block a concurrent freeze at merge time):
 
    ```sh
-   git fetch --no-tags --depth=1 origin refs/heads/tree-state && git show FETCH_HEAD:state.json
+   git fetch --no-tags origin refs/heads/tree-state && git show FETCH_HEAD:state.json
    ```
 
    Proceed only when `"state"` is `"green"`.
-3. Fetch `origin/master` and repeat the conflict and overlap check right before
-   merging (`git fetch origin master && git merge-tree --write-tree
+3. Fetch `origin/master` and repeat the conflict and shared-build-input check
+   right before merging (`git fetch origin master && git merge-tree --write-tree
    origin/master HEAD` and `git diff --stat "$(git merge-base HEAD
-   origin/master)" origin/master`). When strict up-to-date checks are off,
-   another PR can still touch an overlapping crate or shared build input while
-   this PR awaits CI: if `merge-tree` reports a conflict, or if `origin/master`
-   changed an overlapping crate or shared build input, rebase onto
-   `origin/master` and apply step 3's clean-rebase rule (or redo steps 2 and 3
-   on conflict), then push the rebased head, return to step 5 until
-   `Required CI` is green on it, and start this list again.
+   origin/master)" origin/master`). If `merge-tree` reports a conflict, or if
+   `origin/master` changed shared build inputs (`Cargo.toml`, `Cargo.lock`,
+   `rust-toolchain.toml`, `.cargo/`, `vendor/`), rebase onto `origin/master`
+   and apply step 3's clean-rebase rule (or redo steps 2 and 3 on conflict),
+   then push the rebased head, return to step 5 until `Required CI` is green on
+   it, and start this list again. Do not rebase solely because `origin/master`
+   touched the same crate when `merge-tree` is conflict-free.
 4. Re-read `gh pr view <pr> --json headRefOid,isDraft,mergeStateStatus,reviewDecision,latestReviews`.
    `headRefOid` must be the reviewed head, `isDraft` must be `false`, neither
    `reviewDecision` (`REVIEW_REQUIRED` / `CHANGES_REQUESTED`) nor `latestReviews`
