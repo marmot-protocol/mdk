@@ -2364,10 +2364,22 @@ async fn offline_test_cache_does_zero_io() {
     );
 
     // Offline cache ignores note_* and keeps zero I/O even if a storage opener exists.
-    let cache = RelayCapsCache::disabled_for_test();
+    let opener_calls = Arc::new(AtomicUsize::new(0));
+    let calls = opener_calls.clone();
+    let mut cache = RelayCapsCache::disabled_for_test();
+    cache.storage = Some(Arc::new(move || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        None
+    }));
+    let changes = cache.subscribe_learned_limit_changes();
     let policy = allow_loopback_policy();
-    cache.note_max_event_bytes_with_policy(&relay, &policy, 50_000);
-    cache.note_min_pow_difficulty_with_policy(&relay, &policy, 20);
+    let note_limits = |cache: &RelayCapsCache| {
+        cache.note_max_event_bytes_with_policy(&relay, &policy, 50_000);
+        cache.note_min_pow_difficulty_with_policy(&relay, &policy, 20);
+    };
+    note_limits(&cache);
+    assert_eq!(opener_calls.load(Ordering::SeqCst), 0);
+    assert!(!changes.has_changed().unwrap());
     assert_eq!(
         cache.cached_learned_max_event_bytes_with_policy(&relay, &policy),
         None
@@ -2375,6 +2387,28 @@ async fn offline_test_cache_does_zero_io() {
     assert_eq!(
         cache.cached_min_pow_difficulty_with_policy(&relay, &policy),
         None
+    );
+    assert_eq!(opener_calls.load(Ordering::SeqCst), 0);
+    cache.offline_disabled = false;
+    assert_eq!(
+        cache.cached_learned_max_event_bytes_with_policy(&relay, &policy),
+        None
+    );
+    assert_eq!(
+        cache.cached_min_pow_difficulty_with_policy(&relay, &policy),
+        None
+    );
+    let before_notes = opener_calls.load(Ordering::SeqCst);
+    note_limits(&cache);
+    assert!(opener_calls.load(Ordering::SeqCst) > before_notes);
+    assert!(changes.has_changed().unwrap());
+    assert_eq!(
+        cache.cached_learned_max_event_bytes_with_policy(&relay, &policy),
+        Some(50_000)
+    );
+    assert_eq!(
+        cache.cached_min_pow_difficulty_with_policy(&relay, &policy),
+        Some(20)
     );
 }
 

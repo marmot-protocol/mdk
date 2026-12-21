@@ -210,19 +210,31 @@ fn save_state_retains_only_recent_seen_events() {
         .into(),
     };
 
+    db.conn
+        .execute(
+            "INSERT INTO seen_events (event_id, seen_at) VALUES ('old', 1)",
+            [],
+        )
+        .unwrap();
     db.save_state(&state).unwrap();
+    let stored: i64 = db
+        .conn
+        .query_row("SELECT count(*) FROM seen_events", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(stored, i64::try_from(crate::MAX_SEEN_EVENT_IDS).unwrap());
+    assert_eq!(
+        db.load_state("alice").unwrap().seen_events,
+        state.seen_events[2..]
+    );
 
+    db.conn.execute_batch(
+        "INSERT INTO seen_events (event_id, seen_at) SELECT 'also-recent', MAX(seen_at) FROM seen_events;
+         INSERT INTO seen_events (event_id, seen_at) VALUES ('late-but-old', 1);",
+    ).unwrap();
     let restored = db.load_state("alice").unwrap();
-    assert_eq!(restored.seen_events.len(), crate::MAX_SEEN_EVENT_IDS);
-    assert_eq!(
-        restored.seen_events.first().map(String::as_str),
-        Some("event-00002")
-    );
-    let expected_last = format!("event-{:05}", crate::MAX_SEEN_EVENT_IDS + 1);
-    assert_eq!(
-        restored.seen_events.last().map(String::as_str),
-        Some(expected_last.as_str())
-    );
+    let (last, earlier) = restored.seen_events.split_last().unwrap();
+    assert_eq!(earlier, &state.seen_events[3..]);
+    assert_eq!(last, "also-recent");
 }
 
 #[test]
