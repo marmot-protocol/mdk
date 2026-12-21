@@ -115,6 +115,7 @@ struct Network {
         FixtureMutex<HashMap<(u64, String), transport_nostr::DirectoryInspectionError>>,
     inspected_endpoints: FixtureMutex<Vec<String>>,
     inspection_signers: FixtureMutex<Vec<(u64, bool)>>,
+    completed_inbox_lookups: FixtureMutex<HashSet<String>>,
     inbox_authentication:
         FixtureMutex<HashMap<String, Result<(), transport_nostr::DirectoryInspectionError>>>,
     block_inbox_route_check: AtomicBool,
@@ -180,6 +181,11 @@ impl DirectoryRelayFetcher for Network {
                     }
                 }
             }
+        }
+        if request.queries.iter().any(|q| q.kind == 10050) {
+            self.completed_inbox_lookups
+                .lock()
+                .extend(request.endpoints.iter().map(|e| relay_key(&e.0)));
         }
         Ok(events
             .iter()
@@ -1202,6 +1208,14 @@ async fn observations_survive_resume() {
         .unwrap();
     let new_evidence = &rechecked.steps[OnboardingStep::Relays.index()];
     assert_eq!(new_evidence.status, OnboardingStatus::Passed);
+    assert!(
+        new_evidence
+            .findings
+            .iter()
+            .any(|f| f.context == OnboardingFindingContext::DeclaredRoute
+                && f.issue == OnboardingIssue::InspectionCompleted
+                && f.endpoint.as_deref() == Some("wss://healthy.example"))
+    );
     for finding in &new_evidence.findings {
         assert!(finding.observed_revision.is_some_and(|revision| {
             revision > restored.revision && revision <= rechecked.revision
@@ -1901,7 +1915,7 @@ async fn minimal_relay_repair_falls_back_to_unapprovable_manual_review() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inspection_failures_never_select_allowed_endpoints_for_removal() {
-    let (_dir, runtime, _network, keys, id) = fixture().await;
+    let (_dir, runtime, network, keys, id) = fixture().await;
     let source = signed(
         &keys,
         10002,
@@ -1922,6 +1936,33 @@ async fn inspection_failures_never_select_allowed_endpoints_for_removal() {
         ],
     );
     checkpoint.records[OnboardingStep::Relays.index()] = Some(source.clone());
+    let legacy = runtime
+        .account_setup()
+        .relay_repair_preview(&checkpoint, OnboardingStep::Relays)
+        .unwrap();
+    assert_eq!(legacy.repair.mode, OnboardingRelayRepairMode::ManualReview);
+    assert_eq!(legacy.repair.before_tags, legacy.repair.after_tags);
+    checkpoint.records[OnboardingStep::Relays.index()] = None;
+    network.events.lock().push(source.clone());
+    network.inspection_errors.lock().insert(
+        "custom.example".into(),
+        transport_nostr::DirectoryInspectionError::Unreachable,
+    );
+    let (status, findings, record) = runtime
+        .account_setup()
+        .check_onboarding_step(&checkpoint, OnboardingStep::Relays)
+        .await;
+    assert_eq!(record.as_ref(), Some(&source));
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.context == OnboardingFindingContext::DeclaredRoute
+                && f.endpoint.as_deref() == Some("wss://custom.example")
+                && f.issue == OnboardingIssue::Unreachable)
+    );
+    assert_eq!(status, OnboardingStatus::RetryableFailure);
+    checkpoint.set(OnboardingStep::Relays, status, findings);
+    checkpoint.records[OnboardingStep::Relays.index()] = record;
     runtime
         .account_setup()
         .save_onboarding(&mut checkpoint)
@@ -3151,7 +3192,14 @@ async fn onboarding_rejects_unsafe_inbox_defaults() {
             },
         )
         .await;
-    assert!(result.is_err());
+    assert!(matches!(result, Err(AppError::OnboardingActionUnavailable)));
+    assert!(runtime.accounts().managed_accounts().unwrap().is_empty());
+    let valid = runtime
+        .account_setup()
+        .begin_with_keys(&keys, options())
+        .await
+        .unwrap();
+    assert_eq!(valid.account_id_hex, keys.public_key().to_hex());
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -4433,8 +4481,27 @@ async fn an_unanswered_lookup_offers_no_relay_edit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repairs_publish_to_host_and_declared_relays_never_to_indexers() {
-    let (dir, first, network, _keys, id) = fixture().await;
-    let proposal = propose_missing_relays(&first, &id).await;
+    let (dir, first, network, keys, id) = fixture().await;
+    let source = signed(
+        &keys,
+        10002,
+        vec![vec!["r".into(), "wss://declared.example".into()]],
+        "",
+        unix_now_seconds() - 1,
+    );
+    seed_relay_repair(&first, &network, &id, &source);
+    let proposal = first
+        .account_setup()
+        .propose_onboarding_relays(
+            &id,
+            OnboardingStep::Relays,
+            Some((
+                vec!["wss://read.example".into()],
+                vec!["wss://write.example".into()],
+            )),
+        )
+        .await
+        .unwrap();
     // The approval searches the indexers; the repair is not sent to them.
     network.zero_acks.store(true, Ordering::SeqCst);
     first
@@ -4458,7 +4525,21 @@ async fn repairs_publish_to_host_and_declared_relays_never_to_indexers() {
     let published = network.published_endpoints.lock().clone();
     assert_eq!(published.len(), 2);
     for endpoints in published {
-        assert!(endpoints.iter().any(|e| e.contains("index.example")));
+        assert_eq!(
+            endpoints
+                .iter()
+                .map(|e| relay_key(e))
+                .collect::<HashSet<_>>(),
+            [
+                "wss://index.example",
+                "wss://declared.example",
+                "wss://read.example",
+                "wss://write.example"
+            ]
+            .map(relay_key)
+            .into_iter()
+            .collect()
+        );
         assert!(endpoints.iter().all(|endpoint| {
             !indexers
                 .iter()
@@ -5031,13 +5112,17 @@ async fn pre_notice_checkpoint_upgrade_gates_incomplete_publication_and_preserve
 }
 
 fn repair_archive_bytes(root: &std::path::Path, id: &str) -> Vec<Vec<u8>> {
-    std::fs::read(
-        root.join("accounts")
-            .join(id)
-            .join("onboarding-cancelled.json"),
-    )
-    .into_iter()
-    .collect()
+    std::fs::read_dir(root.join("accounts").join(id))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("onboarding-cancelled")
+        })
+        .map(|path| std::fs::read(path).unwrap())
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5183,11 +5268,14 @@ async fn successive_cancellations_replace_latest_even_if_publication_is_uncertai
     let latest = repair_archive_bytes(dir.path(), &id);
     assert_eq!(latest.len(), 1);
     assert_ne!(latest, after_first);
+    let second_archive: OnboardingCheckpoint = serde_json::from_slice(&latest[0]).unwrap();
+    assert!(second_archive.approved && second_archive.signed_repair.is_some());
     runtime
         .account_setup()
         .begin_with_keys(&keys, options())
         .await
         .unwrap();
+    let third = runtime.account_setup().persisted_checkpoint(&id);
     runtime
         .account_setup()
         .cancel_onboarding(&id)
@@ -5196,6 +5284,16 @@ async fn successive_cancellations_replace_latest_even_if_publication_is_uncertai
     let latest = repair_archive_bytes(dir.path(), &id);
     assert_eq!(latest.len(), 1);
     assert_ne!(latest, after_first);
+    let archived: OnboardingCheckpoint = serde_json::from_slice(&latest[0]).unwrap();
+    assert_eq!(
+        archived.attempt_start_revision,
+        third.attempt_start_revision
+    );
+    assert_ne!(
+        archived.attempt_start_revision,
+        second_archive.attempt_start_revision
+    );
+    assert!(!archived.approved && archived.signed_repair.is_none());
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -5368,17 +5466,28 @@ async fn late_publish_responses_do_not_resurrect_cancelled_repairs() {
         (OnboardingStep::InboxRelays, true),
     ] {
         let (_dir, runtime, network, keys, id) = fixture().await;
-        network.zero_acks.store(zero_acks, Ordering::SeqCst);
         let (_proposal, task) = approve_blocked_repair(&runtime, &network, &id, step).await;
+        let sends = network.attempts.lock().len();
+        assert_eq!(sends, 1);
+        assert_eq!(network.held_publishes.load(Ordering::SeqCst), 1);
+        let mut pending = runtime.account_setup().persisted_checkpoint(&id);
         runtime
             .account_setup()
             .cancel_onboarding(&id)
             .await
             .unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(network.held_publishes.load(Ordering::SeqCst), 0);
         network.block_publish.store(false, Ordering::SeqCst);
-        network.release_publish.notify_waiters();
-        let _ = task.await.unwrap();
-        let sends = network.attempts.lock().len();
+        if zero_acks {
+            pending.set(step, OnboardingStatus::RetryableFailure, vec![]);
+        } else {
+            pending.repair_accepted_endpoints = Some(network.published_endpoints.lock()[0].clone());
+        }
+        assert!(matches!(
+            runtime.account_setup().save_onboarding(&mut pending),
+            Err(AppError::OnboardingActionUnavailable)
+        ));
         assert_cancelled_and_fresh(&runtime, &network, &keys, &id, sends).await;
         runtime.shutdown_and_close().await.unwrap();
     }
@@ -5389,6 +5498,8 @@ async fn late_publish_does_not_overwrite_a_newer_attempt() {
     let (_dir, runtime, network, keys, id) = fixture().await;
     let (_proposal, task) =
         approve_blocked_repair(&runtime, &network, &id, OnboardingStep::Relays).await;
+    let mut pending = runtime.account_setup().persisted_checkpoint(&id);
+    assert_eq!(network.held_publishes.load(Ordering::SeqCst), 1);
     runtime
         .account_setup()
         .cancel_onboarding(&id)
@@ -5409,11 +5520,17 @@ async fn late_publish_does_not_overwrite_a_newer_attempt() {
         .unwrap();
     let newer = runtime.account_setup().persisted_checkpoint(&id);
     assert_ne!(newer.attempt_start_revision, first.attempt_start_revision);
-    network.block_publish.store(false, Ordering::SeqCst);
-    network.release_publish.notify_waiters();
-    let _ = task.await.unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(network.held_publishes.load(Ordering::SeqCst), 0);
+    pending.repair_accepted_endpoints = Some(network.published_endpoints.lock()[0].clone());
+    assert!(matches!(
+        runtime.account_setup().save_onboarding(&mut pending),
+        Err(AppError::OnboardingActionUnavailable)
+    ));
+    assert_eq!(network.attempts.lock().len(), 1);
     let after = runtime.account_setup().persisted_checkpoint(&id);
     assert_eq!(after.attempt_start_revision, newer.attempt_start_revision);
+    assert_eq!(after.snapshot, newer.snapshot);
     assert!(!after.approved && after.signed_repair.is_none());
     runtime.shutdown_and_close().await.unwrap();
 }
@@ -6363,6 +6480,7 @@ async fn pre_generation_checkpoints_resume_retry_and_cancel_without_replay() {
         );
         let loaded = manager.account_setup().persisted_checkpoint(&id);
         assert_eq!(loaded.attempt_start_revision, 0);
+        let before = network.attempts.lock().len();
         let retried = manager
             .account_setup()
             .retry_onboarding_step(&id, OnboardingStep::Relays)
@@ -6373,8 +6491,9 @@ async fn pre_generation_checkpoints_resume_retry_and_cancel_without_replay() {
                 .actions
                 .contains(&OnboardingAction::Retry)
         );
-        let attempts = network.attempts.lock().clone();
-        assert!(!attempts.is_empty() && attempts.iter().all(|event| event == &signed));
+        let attempts = network.attempts.lock();
+        assert_eq!(&attempts[before..], std::slice::from_ref(&signed));
+        assert!(attempts.iter().all(|event| event == &signed));
     }
     write_legacy_checkpoint(dir.path(), &id, serde_json::to_value(&approved).unwrap(), 2);
     assert_eq!(
@@ -6386,6 +6505,8 @@ async fn pre_generation_checkpoints_resume_retry_and_cancel_without_replay() {
     );
     network.zero_acks.store(false, Ordering::SeqCst);
     network.block_publish.store(true, Ordering::SeqCst);
+    let before = network.attempts.lock().len();
+    assert!(futures::FutureExt::now_or_never(network.publishing.notified()).is_some());
     let blocked = tokio::spawn({
         let manager = manager.clone();
         let account = id.clone();
@@ -6397,6 +6518,11 @@ async fn pre_generation_checkpoints_resume_retry_and_cancel_without_replay() {
         }
     });
     network.publishing.notified().await;
+    assert_eq!(network.held_publishes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        &network.attempts.lock()[before..],
+        std::slice::from_ref(&signed)
+    );
     tokio::time::timeout(
         Duration::from_secs(2),
         manager.account_setup().cancel_onboarding(&id),
@@ -6736,18 +6862,33 @@ async fn cancelled_checkpoint_validation_rejects_malformed_archives() {
     let c = archive_cancelled_checkpoint(&manager, &id);
     let mut unsupported = serde_json::to_value(&c).unwrap();
     unsupported["version"] = serde_json::json!(999);
-    write_cancelled_checkpoint(dir.path(), &id, unsupported);
-    assert!(setup.begin_with_keys(&keys, options()).await.is_err());
-    assert!(manager.resolve(&id).unwrap().signed_out);
+
     let mut empty = serde_json::to_value(&c).unwrap();
     empty["snapshot"]["steps"] = serde_json::json!([]);
     empty["records"] = serde_json::json!([]);
-    write_cancelled_checkpoint(dir.path(), &id, empty);
-    assert!(setup.begin_with_keys(&keys, options()).await.is_err());
+
     let mut order = serde_json::to_value(&c).unwrap();
     order["snapshot"]["steps"][0]["step"] = serde_json::json!("Follows");
-    write_cancelled_checkpoint(dir.path(), &id, order);
-    assert!(setup.begin_with_keys(&keys, options()).await.is_err());
+    for malformed in [unsupported, empty, order] {
+        write_cancelled_checkpoint(dir.path(), &id, malformed);
+        assert!(matches!(
+            setup.begin_with_keys(&keys, options()).await,
+            Err(AppError::OnboardingActionUnavailable)
+        ));
+        assert!(manager.resolve(&id).unwrap().signed_out);
+        assert!(
+            manager
+                .app
+                .account_home()
+                .account_onboarding(&id)
+                .unwrap()
+                .is_none()
+        );
+    }
+    write_cancelled_checkpoint(dir.path(), &id, serde_json::to_value(&c).unwrap());
+    let fresh = setup.begin_with_keys(&keys, options()).await.unwrap();
+    assert!(fresh.revision > c.snapshot.revision);
+    assert!(!manager.resolve(&id).unwrap().signed_out);
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -9335,20 +9476,28 @@ async fn a_task_scheduled_under_a_fence_waits_for_it_to_drop() {
     // A teardown fences the account before its setup task exists, as when
     // it lands between local readiness and the task's start.
     let fence = state.fence_generated_setup("account").await;
+    let (polled, waiting) = tokio::sync::oneshot::channel();
     let (finished, mut attempted) = tokio::sync::oneshot::channel();
     assert!(
         state
             .generated_setup_tasks
             .spawn("account", move |gate| async move {
-                gate.wait_unfenced().await;
+                let wait = gate.wait_unfenced();
+                tokio::pin!(wait);
+                assert!(futures::poll!(&mut wait).is_pending());
+                polled.send(()).unwrap();
+                wait.await;
                 let ran = gate.attempt(async {}).await;
                 let _ = finished.send(ran.is_some());
             }),
         "a fenced account still gets its task"
     );
-    tokio::task::yield_now().await;
+    waiting.await.unwrap();
     assert!(
-        attempted.try_recv().is_err(),
+        matches!(
+            attempted.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
         "no attempt runs while the fence is held"
     );
     // The teardown is cancelled or fails: the account stays published.
@@ -9974,7 +10123,10 @@ async fn minimal_relay_repair_preserves_invalid_unknown_long_nip65_and_r_tag_inb
         false,
     );
     assert_eq!(repair.mode, OnboardingRelayRepairMode::Additive);
-    assert_eq!(repair.after_tags[..3].len(), 3);
+    assert_eq!(repair.after_tags.len(), 5);
+    for (tag, original) in repair.after_tags.iter().zip(&r_tag_inbox.tags) {
+        assert_eq!(&tag.fields, original);
+    }
     assert_eq!(
         repair.after_tags[3].fields,
         vec!["relay", "wss://inbox-a.example"]
@@ -10219,6 +10371,14 @@ async fn transient_relay_list_lookup_failure_retries_once_and_preserves_partial_
     );
     let state = &snapshot.steps[OnboardingStep::InboxRelays.index()];
     assert_eq!(state.status, OnboardingStatus::NeedsInput);
+    assert!(
+        state
+            .findings
+            .iter()
+            .any(|f| f.issue == OnboardingIssue::Missing
+                && f.context == OnboardingFindingContext::RecordDiscovery
+                && f.purpose == OnboardingCheckPurpose::RecordLookup)
+    );
     assert!(
         state
             .findings
@@ -10494,13 +10654,13 @@ async fn write_refused_key_package_surfaces_findings_and_recovers_after_relay_ed
             .actions
             .contains(&OnboardingAction::EditRelays)
     );
-    let (first_kp_event_id, primary_slot) = {
+    let (first_kp_event, primary_slot) = {
         let attempts = network.attempts.lock();
         let first = attempts
             .iter()
             .find(|event| event.kind == 30443)
             .expect("initial KeyPackage attempt recorded");
-        (first.id.clone(), d_tag(&first.tags))
+        (first.clone(), d_tag(&first.tags))
     };
 
     // User edits their NIP-65 write relays to a writable relay and approves.
@@ -10538,29 +10698,27 @@ async fn write_refused_key_package_surfaces_findings_and_recovers_after_relay_ed
         .await
         .unwrap();
     assert!(ready.ready);
-    let kp_attempts: Vec<_> = network
-        .attempts
-        .lock()
-        .iter()
-        // The primary slot's; the post-quantum slot has KeyPackages of its own.
-        .filter(|event| event.kind == 30443 && d_tag(&event.tags) == primary_slot)
-        .cloned()
-        .collect();
-    assert!(kp_attempts.len() >= 2);
-    assert!(
-        kp_attempts
+    {
+        let attempts = network.attempts.lock();
+        let routes = network.published_endpoints.lock();
+        assert_eq!(attempts.len(), routes.len());
+        let mut primary = attempts
             .iter()
-            .all(|event| event.id == first_kp_event_id),
-        "recovery after write-relay edit must reuse the exact durable signed KeyPackage"
-    );
-    assert!(
-        network
-            .events
-            .lock()
-            .iter()
-            .any(|event| event.id == first_kp_event_id),
-        "KeyPackage event must be accepted on the edited writable relay"
-    );
+            .zip(routes.iter())
+            .filter(|(event, _)| event.kind == 30443 && d_tag(&event.tags) == primary_slot);
+        let (_, initial) = primary.next().unwrap();
+        assert_eq!(initial, &["wss://readonly.example"]);
+        let mut primary = primary.peekable();
+        assert!(
+            primary.peek().is_some(),
+            "expected a retry for the primary slot"
+        );
+        for (event, endpoints) in primary {
+            assert_eq!(event, &first_kp_event);
+            assert_eq!(endpoints, &["wss://writable.example"]);
+        }
+    }
+    assert!(network.events.lock().contains(&first_kp_event));
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -11002,7 +11160,34 @@ async fn auto_create_missing_inbox_list_publishes_once_and_advances_smoothly() {
         .await
         .unwrap();
 
-    let snapshot = runtime.account_setup().run_onboarding(&id).await.unwrap();
+    network.block_publish.store(true, Ordering::SeqCst);
+    let setup = runtime.account_setup();
+    let onboarding = setup.run_onboarding(&id);
+    tokio::pin!(onboarding);
+    tokio::select! {
+        _ = network.publishing.notified() => (),
+        result = &mut onboarding => panic!("expected a held inbox publication: {result:?}"),
+    }
+    assert_eq!(network.attempts.lock()[0].kind, 10050);
+    let targets = network.published_endpoints.lock()[0]
+        .iter()
+        .map(|e| relay_key(e))
+        .collect::<HashSet<_>>();
+    assert_eq!(
+        targets,
+        [
+            "wss://index.example",
+            "wss://declared.example",
+            "wss://inbox-primary.example"
+        ]
+        .map(relay_key)
+        .into_iter()
+        .collect()
+    );
+    assert!(targets.is_subset(&network.completed_inbox_lookups.lock()));
+    network.block_publish.store(false, Ordering::SeqCst);
+    network.release_publish.notify_waiters();
+    let snapshot = onboarding.await.unwrap();
     assert!(snapshot.ready);
     assert_eq!(
         snapshot.steps[OnboardingStep::InboxRelays.index()].status,
@@ -11035,38 +11220,6 @@ async fn auto_create_missing_inbox_list_publishes_once_and_advances_smoothly() {
             "relay".to_string(),
             "wss://inbox-primary.example".to_string()
         ]]
-    );
-
-    // Every publish target was checked during complete discovery; secondary/unchecked relays and public indexers were not published to.
-    let inspected: HashSet<String> = network
-        .inspected_endpoints
-        .lock()
-        .iter()
-        .map(|e| relay_key(e))
-        .collect();
-    assert!(inspected.contains(&relay_key("wss://inbox-primary.example")));
-    let inbox_target_idx = network
-        .attempts
-        .lock()
-        .iter()
-        .position(|e| e.kind == 10050)
-        .unwrap();
-    let targets = network.published_endpoints.lock()[inbox_target_idx].clone();
-    assert!(!targets.is_empty());
-    for target in &targets {
-        assert!(
-            inspected.contains(&relay_key(target)),
-            "published to unchecked target {target}"
-        );
-        assert!(
-            !target.contains("inbox-secondary.example"),
-            "must not publish to unchecked fallback {target}"
-        );
-    }
-    assert!(
-        targets
-            .iter()
-            .any(|t| relay_key(t) == relay_key("wss://inbox-primary.example"))
     );
 
     // Directory cache was updated immediately with the created inbox list.
@@ -12249,6 +12402,14 @@ async fn auto_inbox_external_signer_incomplete_freshness_retries_exact_bytes() {
     assert!(network.attempts.lock().is_empty());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
+    let pending = runtime
+        .account_setup()
+        .persisted_checkpoint(&id)
+        .auto_inbox
+        .unwrap();
+    let auto_inbox::PendingAutoInboxPhase::Signed { event } = pending.phase else {
+        panic!("expected a signed inbox list awaiting freshness");
+    };
     network.inspection_errors.lock().clear();
     let recovered = runtime
         .account_setup()
@@ -12259,7 +12420,8 @@ async fn auto_inbox_external_signer_incomplete_freshness_retries_exact_bytes() {
         recovered.steps[OnboardingStep::InboxRelays.index()].status,
         OnboardingStatus::Passed
     );
-    assert!(recovered.created_inbox_list.is_some());
+    assert_eq!(recovered.created_inbox_list.unwrap().event_id, event.id);
+    assert_eq!(network.attempts.lock().as_slice(), &[event]);
     assert_eq!(
         calls.load(Ordering::SeqCst),
         1,
@@ -13110,7 +13272,7 @@ async fn auto_inbox_superseded_by_newer_directory_declaration_verifies_effective
                 .attempts
                 .lock()
                 .iter()
-                .all(|e| e.kind != 443 && e.kind != 10051),
+                .all(|e| !matches!(e.kind, 443 | 10051 | 30443)),
             "must not publish KeyPackage while the effective inbox is unusable"
         );
 
@@ -13132,7 +13294,7 @@ async fn auto_inbox_superseded_by_newer_directory_declaration_verifies_effective
                     .attempts
                     .lock()
                     .iter()
-                    .all(|e| e.kind != 443 && e.kind != 10051)
+                    .all(|e| !matches!(e.kind, 443 | 10051 | 30443))
             );
         }
         runtime.shutdown_and_close().await.unwrap();
