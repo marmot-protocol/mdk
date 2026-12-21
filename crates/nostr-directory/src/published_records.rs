@@ -2762,7 +2762,89 @@ pub(crate) fn evidence_allows_fetched_key_package(
 }
 
 #[cfg(test)]
+pub(crate) mod key_package_fixtures {
+    use super::*;
+    use nostr::prelude::{Event, EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
+    use std::sync::Arc;
+    use transport_nostr_adapter::NostrKeyPackagePublication;
+
+    struct TestProofSigner(Keys);
+    impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for TestProofSigner {
+        fn sign_account_identity_proof(
+            &self,
+            request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
+        ) -> Result<[u8; 64], String> {
+            let event = request
+                .proof_event()
+                .and_then(|event| event.finalize(&self.0).map_err(|err| err.to_string()))?;
+            request.signature_from_signed_event(event)
+        }
+    }
+
+    pub(crate) fn engine_builder(
+        keys: &Keys,
+    ) -> cgka_engine::EngineBuilder<storage_sqlite::SqliteAccountStorage> {
+        cgka_engine::EngineBuilder::new(storage_sqlite::SqliteAccountStorage::in_memory().unwrap())
+            .identity(keys.public_key().to_bytes().to_vec())
+            .account_identity_proof_signer(Arc::new(TestProofSigner(keys.clone())))
+            .peeler(Box::new(transport_nostr_peeler::NostrMlsPeeler::default()))
+    }
+
+    pub(crate) fn signed_key_package(
+        keys: &Keys,
+        key_package: KeyPackage,
+        slot: &str,
+        created_at: u64,
+        strip_0x8014_tag: bool,
+    ) -> Event {
+        let metadata = key_package_metadata(&key_package).unwrap();
+        let hex_id = |id: &u16| format!("0x{id:04x}");
+        let mut app_components: Vec<_> = metadata
+            .app_components
+            .iter()
+            .filter(|id| **id >= PRIVATE_USE_APP_COMPONENT_ID_START)
+            .map(hex_id)
+            .collect();
+        if strip_0x8014_tag {
+            app_components.retain(|tag| tag != "0x8014");
+        }
+        let unsigned = NostrKeyPackagePublication {
+            client_name: None,
+            account_id: cgka_traits::MemberId::new(keys.public_key().to_bytes().to_vec()),
+            key_package,
+            key_package_slot_id: slot.to_owned(),
+            key_package_ref: metadata.key_package_ref_hex,
+            mls_ciphersuite: hex_id(&metadata.ciphersuite),
+            mls_extensions: metadata.mls_extensions.iter().map(hex_id).collect(),
+            mls_proposals: metadata.mls_proposals.iter().map(hex_id).collect(),
+            app_components,
+            publish_endpoints: vec![TransportEndpoint("wss://relay.example".into())],
+        }
+        .to_event_at(created_at)
+        .unwrap();
+        EventBuilder::new(Kind::from(KIND_MARMOT_KEY_PACKAGE as u16), unsigned.content)
+            .tags(
+                unsigned
+                    .tags
+                    .into_iter()
+                    .map(|tag| Tag::parse(tag).unwrap()),
+            )
+            .custom_created_at(Timestamp::from_secs(created_at))
+            .finalize(keys)
+            .unwrap()
+    }
+
+    pub(crate) fn key_package_record(signed: &Event) -> RelayEventRecord {
+        RelayEventRecord {
+            endpoints: vec![TransportEndpoint("wss://relay.example".into())],
+            event: NostrTransportEvent::from_nostr_event(signed).unwrap(),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::key_package_fixtures::{engine_builder, key_package_record, signed_key_package};
     use super::*;
     use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
 
@@ -3058,33 +3140,10 @@ mod tests {
     #[test]
     fn select_fenced_founding_candidates_prefers_fresh_last_resort_over_stale_single_use() {
         use cgka_traits::CgkaEngine as _;
-        use nostr::prelude::Timestamp as NostrTimestamp;
-        use std::sync::Arc;
-        use transport_nostr_adapter::NostrKeyPackagePublication;
-
-        struct TestProofSigner(Keys);
-        impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for TestProofSigner {
-            fn sign_account_identity_proof(
-                &self,
-                request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
-            ) -> Result<[u8; 64], String> {
-                let event = request
-                    .proof_event()
-                    .and_then(|event| event.finalize(&self.0).map_err(|err| err.to_string()))?;
-                request.signature_from_signed_event(event)
-            }
-        }
 
         let keys = Keys::generate();
         let account = keys.public_key().to_hex();
-        let mut engine = cgka_engine::EngineBuilder::new(
-            storage_sqlite::SqliteAccountStorage::in_memory().unwrap(),
-        )
-        .identity(hex::decode(&account).unwrap())
-        .account_identity_proof_signer(Arc::new(TestProofSigner(keys.clone())))
-        .peeler(Box::new(transport_nostr_peeler::NostrMlsPeeler::default()))
-        .build()
-        .unwrap();
+        let mut engine = engine_builder(&keys).build().unwrap();
 
         let now = 1_700_000_000u64;
         let fresh_ts = now - 60;
@@ -3108,56 +3167,9 @@ mod tests {
         .with_protocol_profile(ProtocolProfile::Current);
         let fresh_last_resort = engine.fresh_key_package().unwrap();
 
-        let make_signed_kp =
-            |key_package: cgka_traits::engine::KeyPackage, slot: &str, created_at| {
-                let metadata = cgka_engine::key_package_metadata(&key_package).unwrap();
-                let unsigned = NostrKeyPackagePublication {
-                    client_name: None,
-                    account_id: cgka_traits::MemberId::new(hex::decode(&account).unwrap()),
-                    key_package,
-                    key_package_slot_id: slot.to_owned(),
-                    key_package_ref: metadata.key_package_ref_hex,
-                    mls_ciphersuite: format!("0x{:04x}", metadata.ciphersuite),
-                    mls_extensions: metadata
-                        .mls_extensions
-                        .iter()
-                        .map(|id| format!("0x{id:04x}"))
-                        .collect(),
-                    mls_proposals: metadata
-                        .mls_proposals
-                        .iter()
-                        .map(|id| format!("0x{id:04x}"))
-                        .collect(),
-                    app_components: metadata
-                        .app_components
-                        .iter()
-                        .filter(|id| {
-                            **id >= cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START
-                        })
-                        .map(|id| format!("0x{id:04x}"))
-                        .collect(),
-                    publish_endpoints: vec![cgka_traits::TransportEndpoint(
-                        "wss://relay.example".into(),
-                    )],
-                }
-                .to_event_at(created_at)
-                .unwrap();
-                let tags = unsigned
-                    .tags
-                    .iter()
-                    .map(|tag| Tag::parse(tag.iter().map(String::as_str)).unwrap())
-                    .collect::<Vec<_>>();
-                let signed =
-                    EventBuilder::new(Kind::from(KIND_MARMOT_KEY_PACKAGE as u16), unsigned.content)
-                        .tags(tags)
-                        .custom_created_at(NostrTimestamp::from_secs(created_at))
-                        .finalize(&keys)
-                        .unwrap();
-                RelayEventRecord {
-                    endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-                    event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
-                }
-            };
+        let make_signed_kp = |kp, slot: &str, created_at| {
+            key_package_record(&signed_key_package(&keys, kp, slot, created_at, false))
+        };
 
         let fresh_slot = hex::encode([0x22u8; 32]);
         let stale_slot = hex::encode([0x33u8; 32]);
@@ -3404,21 +3416,6 @@ mod tests {
     fn select_key_packages_enforces_0x8014_newest_slot_and_fail_closed_anti_downgrade() {
         use cgka_traits::CgkaEngine as _;
         use nostr::prelude::Timestamp as NostrTimestamp;
-        use std::sync::Arc;
-        use transport_nostr_adapter::NostrKeyPackagePublication;
-
-        struct TestProofSigner(Keys);
-        impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for TestProofSigner {
-            fn sign_account_identity_proof(
-                &self,
-                request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
-            ) -> Result<[u8; 64], String> {
-                let event = request
-                    .proof_event()
-                    .and_then(|event| event.finalize(&self.0).map_err(|err| err.to_string()))?;
-                request.signature_from_signed_event(event)
-            }
-        }
 
         let keys = Keys::generate();
         let account = keys.public_key().to_hex();
@@ -3427,75 +3424,27 @@ mod tests {
         let freshness = DirectoryFreshness::at(now, std::time::Duration::from_secs(300));
 
         let build_kp = |with_0x8014: bool| {
-            let store = storage_sqlite::SqliteAccountStorage::in_memory().unwrap();
             let mut supported: Vec<u16> = cgka_traits::app_components::default_group_components()
                 .into_iter()
                 .collect();
             if with_0x8014 {
                 supported.push(cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
             }
-            let mut engine = cgka_engine::EngineBuilder::new(store)
-                .identity(keys.public_key().to_bytes().to_vec())
-                .peeler(Box::new(transport_nostr_peeler::NostrMlsPeeler::default()))
-                .account_identity_proof_signer(Arc::new(TestProofSigner(keys.clone())))
+            let mut engine = engine_builder(&keys)
                 .supported_app_components(supported)
                 .build()
                 .unwrap();
             engine.fresh_key_package().unwrap()
         };
 
-        let sign_kp = |kp: KeyPackage, created_at: u64, strip_0x8014_tag: bool| {
-            let metadata = key_package_metadata(&kp).unwrap();
-            let mut app_components: Vec<String> = metadata
-                .app_components
-                .iter()
-                .filter(|id| **id >= PRIVATE_USE_APP_COMPONENT_ID_START)
-                .map(|id| format!("0x{id:04x}"))
-                .collect();
-            if strip_0x8014_tag {
-                app_components.retain(|tag| tag != "0x8014");
-            }
-            let unsigned = NostrKeyPackagePublication {
-                client_name: None,
-                account_id: cgka_traits::MemberId::new(hex::decode(&account).unwrap()),
-                key_package: kp,
-                key_package_slot_id: slot.clone(),
-                key_package_ref: metadata.key_package_ref_hex,
-                mls_ciphersuite: format!("0x{:04x}", metadata.ciphersuite),
-                mls_extensions: metadata
-                    .mls_extensions
-                    .iter()
-                    .map(|id| format!("0x{id:04x}"))
-                    .collect(),
-                mls_proposals: metadata
-                    .mls_proposals
-                    .iter()
-                    .map(|id| format!("0x{id:04x}"))
-                    .collect(),
-                app_components,
-                publish_endpoints: vec![TransportEndpoint("wss://relay.example".into())],
-            }
-            .to_event_at(created_at)
-            .unwrap();
-            let signed = EventBuilder::new(
-                Kind::from(KIND_MARMOT_KEY_PACKAGE as u16),
-                unsigned.content.clone(),
-            )
-            .tags(
-                unsigned
-                    .tags
-                    .into_iter()
-                    .map(Tag::parse)
-                    .collect::<Result<Vec<_>, _>>()
-                    .unwrap(),
-            )
-            .custom_created_at(NostrTimestamp::from_secs(created_at))
-            .finalize(&keys)
-            .unwrap();
-            RelayEventRecord {
-                endpoints: vec![TransportEndpoint("wss://relay.example".into())],
-                event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
-            }
+        let sign_kp = |kp, created_at, strip_0x8014_tag| {
+            key_package_record(&signed_key_package(
+                &keys,
+                kp,
+                &slot,
+                created_at,
+                strip_0x8014_tag,
+            ))
         };
 
         let kp_legacy = build_kp(false);

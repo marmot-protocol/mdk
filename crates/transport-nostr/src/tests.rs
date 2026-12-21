@@ -1361,6 +1361,11 @@ struct RecordingRelayClient {
 }
 
 impl RecordingRelayClient {
+    async fn finish_all(&self, endpoint: &TransportEndpoint) {
+        let issued = self.subscriptions.lock().unwrap().clone();
+        self.finish_requests(endpoint, &issued).await;
+    }
+
     fn without_relay_messages() -> Self {
         Self {
             no_relay_messages: true,
@@ -2187,8 +2192,7 @@ async fn settled_activation_uses_diff() {
         assert_eq!(relay.unsubscribed_accounts.lock().unwrap().len(), 1);
         activation.since = None;
         for expected in [4, 6] {
-            let issued = relay.subscriptions.lock().unwrap().clone();
-            relay.finish_requests(&endpoint, &issued).await;
+            relay.finish_all(&endpoint).await;
             adapter.activate_account(activation.clone()).await.unwrap();
             assert_eq!(
                 relay.subscriptions.lock().unwrap().len(),
@@ -2396,6 +2400,17 @@ async fn relay_label_resolution_is_gated_behind_opt_in() {
     );
 }
 
+fn blocking_directory(
+    events: Vec<DirectoryRelayEventRecord>,
+) -> (MarmotRelayPlane, Arc<BlockingDirectoryFetcher>) {
+    let fetcher = Arc::new(BlockingDirectoryFetcher {
+        events,
+        ..Default::default()
+    });
+    let plane = relay_plane_with_directory_fetcher(fetcher.clone());
+    (plane, fetcher)
+}
+
 /// Wait until a second identical fetch has joined the in-flight one.
 async fn wait_for_directory_waiter(plane: &MarmotRelayPlane) {
     timeout(Duration::from_secs(2), async {
@@ -2436,14 +2451,11 @@ async fn directory_fetches_coalesce_identical_inflight_requests() {
         endpoints: vec![TransportEndpoint("wss://relay.example".into())],
         event: group_event("33", &[0x44; 32]),
     };
-    let directory_fetcher = Arc::new(BlockingDirectoryFetcher {
-        events: vec![event.clone()],
-        ..Default::default()
-    });
-    let relay_plane = relay_plane_with_directory_fetcher(directory_fetcher.clone());
-    let first = spawn_directory_fetch(&relay_plane, " wss://relay.example ");
+    let (relay_plane, directory_fetcher) = blocking_directory(vec![event.clone()]);
+    let endpoint = " wss://relay.example ";
+    let first = spawn_directory_fetch(&relay_plane, endpoint);
     directory_fetcher.started.notified().await;
-    let second = spawn_directory_fetch(&relay_plane, " wss://relay.example ");
+    let second = spawn_directory_fetch(&relay_plane, endpoint);
     wait_for_directory_waiter(&relay_plane).await;
     directory_fetcher.release.notify_one();
 
@@ -2460,8 +2472,7 @@ async fn directory_fetches_coalesce_identical_inflight_requests() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_completion_coalesces_and_survives_waiter_cancellation() {
-    let fetcher = Arc::new(BlockingDirectoryFetcher::default());
-    let plane = relay_plane_with_directory_fetcher(fetcher.clone());
+    let (plane, fetcher) = blocking_directory(Vec::new());
     let first = spawn_strict_fetch(&plane);
     let second = spawn_strict_fetch(&plane);
     timeout(Duration::from_secs(2), async {
@@ -2501,14 +2512,11 @@ async fn directory_fetch_owner_cancellation_does_not_orphan_waiters() {
         endpoints: vec![TransportEndpoint("wss://relay.example".into())],
         event: group_event("44", &[0x55; 32]),
     };
-    let directory_fetcher = Arc::new(BlockingDirectoryFetcher {
-        events: vec![event.clone()],
-        ..Default::default()
-    });
-    let relay_plane = relay_plane_with_directory_fetcher(directory_fetcher.clone());
-    let first = spawn_directory_fetch(&relay_plane, "wss://relay.example");
+    let (relay_plane, directory_fetcher) = blocking_directory(vec![event.clone()]);
+    let endpoint = "wss://relay.example";
+    let first = spawn_directory_fetch(&relay_plane, endpoint);
     directory_fetcher.started.notified().await;
-    let second = spawn_directory_fetch(&relay_plane, "wss://relay.example");
+    let second = spawn_directory_fetch(&relay_plane, endpoint);
     wait_for_directory_waiter(&relay_plane).await;
     first.abort();
     let _ = first.await;
@@ -3025,11 +3033,7 @@ async fn full_account_queue_spills_before_it_omits() {
     };
     assert_eq!(health.account_delivery_spill_already_seen, 0);
     assert_eq!(
-        kept.lock()
-            .unwrap()
-            .iter()
-            .map(|delivery| delivery.message.timestamp.0)
-            .collect::<Vec<_>>(),
+        spilled_times(&kept),
         [
             1_700_100_000 - ACCOUNT_DELIVERY_BUFFER as u64,
             1_700_100_000 - (ACCOUNT_DELIVERY_BUFFER as u64 + 1),
@@ -3525,6 +3529,45 @@ async fn spill_hand_off_bounds_deliveries_by_byte_cap_including_overhead() {
 const OPENED_CURSOR: u64 = 1_700_000_000;
 const CURSOR_LOOKBACK: u64 = 30;
 
+async fn replay_group_event(
+    plane: &MarmotRelayPlane,
+    endpoint: &TransportEndpoint,
+    subscription: String,
+    route: &[u8],
+    name: &str,
+    created_at: u64,
+) {
+    let mut event = group_event(name, route);
+    event.created_at = created_at;
+    sign_group_event(&mut event);
+    observe_and_handle(
+        plane,
+        NostrRelayEvent {
+            endpoint: endpoint.clone(),
+            subscription_id: Some(subscription),
+            event,
+        },
+    )
+    .await;
+}
+
+fn route_cursor_group(plane: &MarmotRelayPlane, account: &MemberId, id: u8, created_at: u64) {
+    plane.route_account_delivery_for_test(cursor_floor_delivery(
+        account,
+        id,
+        created_at,
+        TransportDeliveryPlane::Group,
+    ));
+}
+
+fn spilled_times(kept: &StdMutex<Vec<TransportDelivery>>) -> Vec<u64> {
+    kept.lock()
+        .unwrap()
+        .iter()
+        .map(|delivery| delivery.message.timestamp.0)
+        .collect()
+}
+
 fn cursor_floor_delivery(
     account: &MemberId,
     id: u8,
@@ -3718,12 +3761,7 @@ async fn no_source_status_and_spill_pending_remain_data_only_fences() {
         adapter.seal_transport_cursor(candidate, |_| true),
         candidate
     );
-    plane.route_account_delivery_for_test(cursor_floor_delivery(
-        &account,
-        1,
-        OPENED_CURSOR + 1_000,
-        TransportDeliveryPlane::Group,
-    ));
+    route_cursor_group(&plane, &account, 1, OPENED_CURSOR + 1_000);
     {
         let status = adapter.replay_admission().await;
         assert_eq!(status.sources().count(), 0);
@@ -3956,8 +3994,7 @@ async fn replay_handoff_fences_cursor() {
         })
         .await
         .unwrap();
-    let issued = relay.subscriptions.lock().unwrap().clone();
-    relay.finish_requests(&endpoint, &issued).await;
+    relay.finish_all(&endpoint).await;
     let in_flight = timeout(
         Duration::from_secs(1),
         plane.inner.transport.adapter.receive(),
@@ -4010,11 +4047,14 @@ async fn replay_handoff_fences_cursor() {
     plane.shutdown().await;
 }
 
-/// A frame the adapter's fence holds is in no queue, yet a restart past it
-/// would never fetch it again: it caps the commit like a queued delivery,
-/// and stops capping once the owner's plan releases it.
-#[tokio::test(start_paused = true)]
-async fn fence_held_frame_caps_cursor() {
+async fn replay_held_frames(
+    frames: &[(&str, u64)],
+) -> (
+    MarmotRelayPlane,
+    MarmotRelayPlaneAccountAdapter,
+    Arc<RecordingRelayClient>,
+    TransportEndpoint,
+) {
     let (plane, relay) = recording_plane();
     let account = MemberId::new(vec![0xA1; 32]);
     let adapter = plane.account_adapter(account.clone(), relay.clone());
@@ -4033,27 +4073,33 @@ async fn fence_held_frame_caps_cursor() {
         .await
         .unwrap();
     let group = issued_id(&relay, group_batch);
-    let created_at = OPENED_CURSOR + 500;
-    let mut event = group_event("fence-held-history", &transport_group_id);
-    event.created_at = created_at;
-    sign_group_event(&mut event);
-    // The relay's stored copy counts before its EOSE, as the notification
-    // consumer reports it.
-    observe_and_handle(
-        &plane,
-        NostrRelayEvent {
-            endpoint: endpoint.clone(),
-            subscription_id: Some(group),
-            event,
-        },
-    )
-    .await;
-    let issued = relay.subscriptions.lock().unwrap().clone();
-    relay.finish_requests(&endpoint, &issued).await;
+    for &(name, created_at) in frames {
+        replay_group_event(
+            &plane,
+            &endpoint,
+            group.clone(),
+            &transport_group_id,
+            name,
+            created_at,
+        )
+        .await;
+    }
+    relay.finish_all(&endpoint).await;
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
     assert!(adapter.try_receive_account_delivery().is_none(), "held");
+    (plane, adapter, relay, endpoint)
+}
+
+/// A frame the adapter's fence holds is in no queue, yet a restart past it
+/// would never fetch it again: it caps the commit like a queued delivery,
+/// and stops capping once the owner's plan releases it.
+#[tokio::test(start_paused = true)]
+async fn fence_held_frame_caps_cursor() {
+    let created_at = OPENED_CURSOR + 500;
+    let (plane, adapter, relay, endpoint) =
+        replay_held_frames(&[("fence-held-history", created_at)]).await;
     let ticket = {
         let status = adapter.replay_admission().await;
         assert!(!status.pending, "a held frame is not pending admission");
@@ -4086,16 +4132,13 @@ async fn fence_held_frame_caps_cursor() {
         |subscription| matches!(subscription, NostrSubscription::GroupBatch { account_id, .. } if account_id == &other_account),
     );
     let other_at = created_at + 1;
-    let mut event = group_event("other-account-fence-history", &other_route);
-    event.created_at = other_at;
-    sign_group_event(&mut event);
-    observe_and_handle(
+    replay_group_event(
         &plane,
-        NostrRelayEvent {
-            endpoint: endpoint.clone(),
-            subscription_id: Some(other_group),
-            event,
-        },
+        &endpoint,
+        other_group,
+        &other_route,
+        "other-account-fence-history",
+        other_at,
     )
     .await;
     let issued = relay.subscriptions.lock().unwrap().clone();
@@ -4177,47 +4220,11 @@ async fn fence_held_frame_caps_cursor() {
 /// floor does not cover.
 #[tokio::test]
 async fn fence_held_frames_on_both_sides_of_the_floor_cap_at_the_upper() {
-    let (plane, relay) = recording_plane();
-    let account = MemberId::new(vec![0xA1; 32]);
-    let adapter = plane.account_adapter(account.clone(), relay.clone());
-    adapter.open_transport_cursor(Some(OPENED_CURSOR));
-    adapter.enable_replay_fencing().await;
-    let endpoint = TransportEndpoint("wss://relay.example/".into());
-    let transport_group_id = vec![0xD3; 32];
-    adapter
-        .activate_account(group_activation(
-            account,
-            GroupId::new(vec![0xC3; 16]),
-            transport_group_id.clone(),
-            vec![endpoint.clone()],
-            Some(Timestamp(OPENED_CURSOR - 1_000)),
-        ))
-        .await
-        .unwrap();
-    let group = issued_id(&relay, group_batch);
     let floor = OPENED_CURSOR - CURSOR_LOOKBACK;
     let below = floor - 500;
     let above = OPENED_CURSOR + 500;
-    for (name, created_at) in [("fence-held-below", below), ("fence-held-above", above)] {
-        let mut event = group_event(name, &transport_group_id);
-        event.created_at = created_at;
-        sign_group_event(&mut event);
-        observe_and_handle(
-            &plane,
-            NostrRelayEvent {
-                endpoint: endpoint.clone(),
-                subscription_id: Some(group.clone()),
-                event,
-            },
-        )
-        .await;
-    }
-    let issued = relay.subscriptions.lock().unwrap().clone();
-    relay.finish_requests(&endpoint, &issued).await;
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
-    assert!(adapter.try_receive_account_delivery().is_none(), "held");
+    let (plane, adapter, _, _) =
+        replay_held_frames(&[("fence-held-below", below), ("fence-held-above", above)]).await;
     {
         let status = adapter.replay_admission().await;
         assert_eq!(status.fence_held_since(0), Some(below));
@@ -4488,12 +4495,7 @@ async fn cursor_seal_stops_where_a_restart_still_fetches_every_queued_delivery()
         (2, OPENED_CURSOR + 500),
         (3, OPENED_CURSOR + 1_990),
     ] {
-        relay_plane.route_account_delivery_for_test(cursor_floor_delivery(
-            &alice,
-            id,
-            created_at,
-            TransportDeliveryPlane::Group,
-        ));
+        route_cursor_group(&relay_plane, &alice, id, created_at);
     }
     assert_eq!(
         adapter.seal_transport_cursor(candidate, |_| true),
@@ -4531,12 +4533,7 @@ async fn cursor_seal_stops_where_a_restart_still_fetches_every_queued_delivery()
         adapter.seal_transport_cursor(Some(OPENED_CURSOR + 1_000), |_| true),
         Some(OPENED_CURSOR + 1_000)
     );
-    relay_plane.route_account_delivery_for_test(cursor_floor_delivery(
-        &alice,
-        4,
-        OPENED_CURSOR + 1_500,
-        TransportDeliveryPlane::Group,
-    ));
+    route_cursor_group(&relay_plane, &alice, 4, OPENED_CURSOR + 1_500);
     wait_stored_spill_settled(&adapter).await;
     assert_eq!(kept.lock().unwrap().len(), 1);
 
@@ -4570,12 +4567,7 @@ async fn a_delivery_whose_ingest_failed_caps_commits_until_a_redelivery_is_relea
     let (store, _) = recording_spill_store();
     let (relay_plane, adapter, alice) = cursor_floor_adapter(Some(store), None);
     let route = |id: u8, created_at: u64| {
-        relay_plane.route_account_delivery_for_test(cursor_floor_delivery(
-            &alice,
-            id,
-            created_at,
-            TransportDeliveryPlane::Group,
-        ));
+        route_cursor_group(&relay_plane, &alice, id, created_at);
     };
     let older_at = OPENED_CURSOR + 1_000;
     route(1, OPENED_CURSOR + 2_000);
@@ -4629,12 +4621,7 @@ async fn a_new_queue_generation_drops_the_pins_of_the_last() {
     let (store, _) = recording_spill_store();
     let (relay_plane, first, alice) = cursor_floor_adapter(Some(store.clone()), None);
     let route = |id: u8, created_at: u64| {
-        relay_plane.route_account_delivery_for_test(cursor_floor_delivery(
-            &alice,
-            id,
-            created_at,
-            TransportDeliveryPlane::Group,
-        ));
+        route_cursor_group(&relay_plane, &alice, id, created_at);
     };
     let key_at = OPENED_CURSOR + 1_000;
     route(1, key_at);
@@ -4735,42 +4722,22 @@ async fn deliveries_placed_after_a_live_seal_spill_what_only_that_promotion_stop
 async fn a_settled_commit_spills_only_what_arrives_during_its_save() {
     let (store, kept) = recording_spill_store();
     let (relay_plane, adapter, alice) = cursor_floor_adapter(Some(store), None);
-    let settles = || wait_stored_spill_settled(&adapter);
     let drained = Some(OPENED_CURSOR + 2_000);
     assert_eq!(adapter.seal_transport_cursor(drained, |_| true), drained);
     // Arrives while the checkpoint's save runs.
-    relay_plane.route_account_delivery_for_test(cursor_floor_delivery(
-        &alice,
-        1,
-        OPENED_CURSOR + 1_000,
-        TransportDeliveryPlane::Group,
-    ));
-    settles().await;
+    route_cursor_group(&relay_plane, &alice, 1, OPENED_CURSOR + 1_000);
+    wait_stored_spill_settled(&adapter).await;
     adapter.settle_transport_cursor(drained);
     // Arrives once the checkpoint is durable.
-    relay_plane.route_account_delivery_for_test(cursor_floor_delivery(
-        &alice,
-        2,
-        OPENED_CURSOR + 1_001,
-        TransportDeliveryPlane::Group,
-    ));
+    route_cursor_group(&relay_plane, &alice, 2, OPENED_CURSOR + 1_001);
     let promoted = Some(OPENED_CURSOR + 3_000);
     assert_eq!(adapter.seal_transport_cursor(promoted, |_| true), promoted);
     for (id, created_at) in [(3, OPENED_CURSOR + 2_500), (4, OPENED_CURSOR + 1_500)] {
-        relay_plane.route_account_delivery_for_test(cursor_floor_delivery(
-            &alice,
-            id,
-            created_at,
-            TransportDeliveryPlane::Group,
-        ));
+        route_cursor_group(&relay_plane, &alice, id, created_at);
     }
-    settles().await;
+    wait_stored_spill_settled(&adapter).await;
     assert_eq!(
-        kept.lock()
-            .unwrap()
-            .iter()
-            .map(|delivery| delivery.message.timestamp.0)
-            .collect::<Vec<_>>(),
+        spilled_times(&kept),
         [OPENED_CURSOR + 1_000, OPENED_CURSOR + 2_500]
     );
     assert_eq!(
@@ -4794,12 +4761,7 @@ async fn without_a_spill_a_delivery_below_the_live_floor_becomes_bounded_loss() 
     let promoted = Some(OPENED_CURSOR + 2_000);
     assert_eq!(adapter.seal_transport_cursor(promoted, |_| true), promoted);
     let lost_at = OPENED_CURSOR + 1_000;
-    relay_plane.route_account_delivery_for_test(cursor_floor_delivery(
-        &alice,
-        1,
-        lost_at,
-        TransportDeliveryPlane::Group,
-    ));
+    route_cursor_group(&relay_plane, &alice, 1, lost_at);
     assert!(adapter.delivery_loss_blocks_cursor());
     assert_eq!(
         adapter.seal_transport_cursor(Some(OPENED_CURSOR + 3_000), |_| true),
@@ -4843,20 +4805,10 @@ async fn a_failed_save_lowers_the_floor_its_seal_raised() {
     let promoted = Some(OPENED_CURSOR + 2_000);
     assert_eq!(adapter.seal_transport_cursor(promoted, |_| true), promoted);
     // Placed while the save runs, below the promoted floor.
-    relay_plane.route_account_delivery_for_test(cursor_floor_delivery(
-        &alice,
-        1,
-        OPENED_CURSOR + 1_000,
-        TransportDeliveryPlane::Group,
-    ));
+    route_cursor_group(&relay_plane, &alice, 1, OPENED_CURSOR + 1_000);
     // The save failed; the opened cursor is still what a restart uses.
     adapter.unseal_transport_cursor(opened);
-    relay_plane.route_account_delivery_for_test(cursor_floor_delivery(
-        &alice,
-        2,
-        OPENED_CURSOR + 1_001,
-        TransportDeliveryPlane::Group,
-    ));
+    route_cursor_group(&relay_plane, &alice, 2, OPENED_CURSOR + 1_001);
     wait_stored_spill_settled(&adapter).await;
     assert_eq!(
         adapter.seal_transport_cursor(promoted, |_| true),
@@ -4864,11 +4816,7 @@ async fn a_failed_save_lowers_the_floor_its_seal_raised() {
         "what the restored floor covers is queued, and caps the next commit"
     );
     assert_eq!(
-        kept.lock()
-            .unwrap()
-            .iter()
-            .map(|delivery| delivery.message.timestamp.0)
-            .collect::<Vec<_>>(),
+        spilled_times(&kept),
         [OPENED_CURSOR + 1_000],
         "a delivery spilled before the failure stays spilled"
     );
@@ -4906,24 +4854,14 @@ async fn a_fenced_settled_commit_keeps_spilling_what_live_promotion_exposed() {
     let (relay_plane, adapter, alice) = cursor_floor_adapter(Some(store), None);
     let promoted = Some(OPENED_CURSOR + 2_000);
     assert_eq!(adapter.seal_transport_cursor(promoted, |_| true), promoted);
-    relay_plane.route_account_delivery_for_test(cursor_floor_delivery(
-        &alice,
-        1,
-        OPENED_CURSOR + 1_000,
-        TransportDeliveryPlane::Group,
-    ));
+    route_cursor_group(&relay_plane, &alice, 1, OPENED_CURSOR + 1_000);
     // A drain checkpoint while that hand-off is unsettled.
     let reached = adapter.seal_transport_cursor(Some(OPENED_CURSOR + 3_000), |_| true);
     assert_eq!(reached, None);
     adapter.settle_transport_cursor(reached);
     gate.open();
     wait_stored_spill_settled(&adapter).await;
-    relay_plane.route_account_delivery_for_test(cursor_floor_delivery(
-        &alice,
-        2,
-        OPENED_CURSOR + 1_001,
-        TransportDeliveryPlane::Group,
-    ));
+    route_cursor_group(&relay_plane, &alice, 2, OPENED_CURSOR + 1_001);
     wait_stored_spill_settled(&adapter).await;
     assert_eq!(kept.lock().unwrap().len(), 2);
     assert!(drain_queued_created_at(&adapter).is_empty());
@@ -4939,14 +4877,8 @@ async fn before_the_first_settled_cursor_a_seal_spills_every_older_arrival() {
     let (store, kept) = recording_spill_store();
     let (relay_plane, adapter, alice) = cursor_floor_adapter_opened(Some(store), None, None);
     let route = |id: u8, created_at: u64| {
-        relay_plane.route_account_delivery_for_test(cursor_floor_delivery(
-            &alice,
-            id,
-            created_at,
-            TransportDeliveryPlane::Group,
-        ));
+        route_cursor_group(&relay_plane, &alice, id, created_at);
     };
-    let settles = || wait_stored_spill_settled(&adapter);
     let candidate = Some(OPENED_CURSOR + 2_000);
     route(1, OPENED_CURSOR + 500);
     assert_eq!(
@@ -4963,13 +4895,9 @@ async fn before_the_first_settled_cursor_a_seal_spills_every_older_arrival() {
 
     route(2, OPENED_CURSOR - 50_000);
     route(3, OPENED_CURSOR + 2_000 - CURSOR_LOOKBACK);
-    settles().await;
+    wait_stored_spill_settled(&adapter).await;
     assert_eq!(
-        kept.lock()
-            .unwrap()
-            .iter()
-            .map(|delivery| delivery.message.timestamp.0)
-            .collect::<Vec<_>>(),
+        spilled_times(&kept),
         [OPENED_CURSOR - 50_000],
         "an arrival below the durable floor is spilled with no settled floor under it"
     );
@@ -5016,25 +4944,15 @@ async fn account_queue_overflow_invalidates_eose_without_blocking_other_accounts
     );
     let bob_adapter = relay_plane.account_adapter(bob.clone(), relay.clone());
 
-    for (adapter, account_id, group_id, transport_group_id) in [
-        (
-            &alice_adapter,
-            alice.clone(),
-            alice_group_id.clone(),
-            alice_transport_group_id.clone(),
-        ),
-        (
-            &bob_adapter,
-            bob.clone(),
-            bob_group_id.clone(),
-            bob_transport_group_id.clone(),
-        ),
+    for (adapter, group, route) in [
+        (&alice_adapter, &alice_group_id, &alice_transport_group_id),
+        (&bob_adapter, &bob_group_id, &bob_transport_group_id),
     ] {
         adapter
             .activate_account(group_activation(
-                account_id,
-                group_id,
-                transport_group_id,
+                adapter.account_id().clone(),
+                group.clone(),
+                route.clone(),
                 vec![endpoint.clone()],
                 Some(Timestamp(1_699_999_900)),
             ))
@@ -6015,10 +5933,15 @@ async fn directory_auth_required_blocks_only_the_rejecting_endpoint() {
     assert_eq!(stats.active_subscriptions, 0);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn directory_live_event_matching_active_subscription_is_accepted() {
+async fn profile_subscription() -> (DirectoryRelayPlane, String) {
     let author = "11".repeat(32);
     let directory = directory_with_profile("directory_users_0_abc", author.clone()).await;
+    (directory, author)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_live_event_matching_active_subscription_is_accepted() {
+    let (directory, author) = profile_subscription().await;
 
     assert!(
         directory
@@ -6030,8 +5953,7 @@ async fn directory_live_event_matching_active_subscription_is_accepted() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_live_event_with_unknown_subscription_id_is_rejected() {
-    let author = "11".repeat(32);
-    let directory = directory_with_profile("directory_users_0_abc", author.clone()).await;
+    let (directory, author) = profile_subscription().await;
 
     assert!(
         !directory
@@ -6043,9 +5965,8 @@ async fn directory_live_event_with_unknown_subscription_id_is_rejected() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_live_event_with_wrong_author_is_rejected() {
-    let author = "11".repeat(32);
+    let (directory, _) = profile_subscription().await;
     let other_author = "22".repeat(32);
-    let directory = directory_with_profile("directory_users_0_abc", author).await;
 
     assert!(
         !directory
@@ -6057,8 +5978,7 @@ async fn directory_live_event_with_wrong_author_is_rejected() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_live_event_with_wrong_kind_is_rejected() {
-    let author = "11".repeat(32);
-    let directory = directory_with_profile("directory_users_0_abc", author.clone()).await;
+    let (directory, author) = profile_subscription().await;
 
     // Kind 3 (contact list) is the unsolicited write the issue calls out: a
     // subscription requesting only kind 0 must never admit a kind-3 event.
@@ -6072,8 +5992,7 @@ async fn directory_live_event_with_wrong_kind_is_rejected() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_live_event_rejected_after_subscription_removed() {
-    let author = "11".repeat(32);
-    let directory = directory_with_profile("directory_users_0_abc", author.clone()).await;
+    let (directory, author) = profile_subscription().await;
     directory
         .replace_subscriptions(HashMap::new())
         .await
@@ -8383,21 +8302,11 @@ async fn shutdown_preserves_below_cursor_spill_deliveries_when_store_exceeds_dea
     // timestamp.
     let first_below = OPENED_CURSOR - 50_000;
     let second_below = OPENED_CURSOR - 60_000;
-    relay_plane.route_account_delivery_for_test(cursor_floor_delivery(
-        &alice,
-        1,
-        first_below,
-        TransportDeliveryPlane::Group,
-    ));
+    route_cursor_group(&relay_plane, &alice, 1, first_below);
     timeout(Duration::from_secs(2), spill_started.notified())
         .await
         .expect("in-flight spill writer must start");
-    relay_plane.route_account_delivery_for_test(cursor_floor_delivery(
-        &alice,
-        2,
-        second_below,
-        TransportDeliveryPlane::Group,
-    ));
+    route_cursor_group(&relay_plane, &alice, 2, second_below);
 
     // Pause time while `spill_store` is blocked, advance past the spill
     // shutdown deadline so `shutdown()` transfers both the in-flight batch and
