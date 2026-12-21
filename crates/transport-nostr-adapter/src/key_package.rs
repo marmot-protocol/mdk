@@ -85,35 +85,19 @@ impl NostrKeyPackagePublication {
                 "Marmot KeyPackage account id must be a 32-byte Nostr pubkey".into(),
             ));
         }
-        if self.key_package_slot_id.is_empty() {
-            return Err(TransportAdapterError::Publish(
-                "Marmot KeyPackage d tag must not be empty".into(),
-            ));
-        }
-        if self.key_package_ref.is_empty() {
-            return Err(TransportAdapterError::Publish(
-                "Marmot KeyPackage i tag must not be empty".into(),
-            ));
-        }
-        if self.mls_ciphersuite.is_empty() {
-            return Err(TransportAdapterError::Publish(
-                "Marmot KeyPackage mls_ciphersuite tag must not be empty".into(),
-            ));
-        }
-        if self.mls_extensions.is_empty() {
-            return Err(TransportAdapterError::Publish(
-                "Marmot KeyPackage mls_extensions tag must not be empty".into(),
-            ));
-        }
-        if self.mls_proposals.is_empty() {
-            return Err(TransportAdapterError::Publish(
-                "Marmot KeyPackage mls_proposals tag must not be empty".into(),
-            ));
-        }
-        if self.app_components.is_empty() {
-            return Err(TransportAdapterError::Publish(
-                "Marmot KeyPackage app_components tag must not be empty".into(),
-            ));
+        for (tag, empty) in [
+            (D_TAG, self.key_package_slot_id.is_empty()),
+            (IDENTITY_TAG, self.key_package_ref.is_empty()),
+            (MLS_CIPHERSUITE_TAG, self.mls_ciphersuite.is_empty()),
+            (MLS_EXTENSIONS_TAG, self.mls_extensions.is_empty()),
+            (MLS_PROPOSALS_TAG, self.mls_proposals.is_empty()),
+            (APP_COMPONENTS_TAG, self.app_components.is_empty()),
+        ] {
+            if empty {
+                return Err(TransportAdapterError::Publish(format!(
+                    "Marmot KeyPackage {tag} tag must not be empty"
+                )));
+            }
         }
         if self.publish_endpoints.is_empty() {
             return Err(TransportAdapterError::Publish(
@@ -244,15 +228,7 @@ impl NostrKeyPackagePublisher {
         publication: &NostrKeyPackagePublication,
     ) -> Result<NostrPublishOutcome, TransportAdapterError> {
         let event = publication.to_event()?;
-        let event_id = MessageId::new(hex::decode(&event.id).map_err(|err| {
-            TransportAdapterError::Publish(format!("invalid KeyPackage event id: {err}"))
-        })?);
-        let mut outcome = self
-            .relay_client
-            .publish_event(&publication.publish_endpoints, &event, self.required_acks)
-            .await?;
-        outcome.message_id.get_or_insert(event_id);
-        Ok(outcome)
+        self.publish(publication, &event).await
     }
 
     /// Publish a caller-prepared exact signed event. No fields are regenerated
@@ -267,6 +243,14 @@ impl NostrKeyPackagePublisher {
                 "prepared KeyPackage event does not match publication".into(),
             ));
         }
+        self.publish(publication, event).await
+    }
+
+    async fn publish(
+        &self,
+        publication: &NostrKeyPackagePublication,
+        event: &NostrTransportEvent,
+    ) -> Result<NostrPublishOutcome, TransportAdapterError> {
         let event_id = MessageId::new(hex::decode(&event.id).map_err(|err| {
             TransportAdapterError::Publish(format!("invalid KeyPackage event id: {err}"))
         })?);
@@ -343,6 +327,10 @@ mod tests {
                 vec!["mls_extensions", "0x0006", "0xf2f1", "0x000a"],
             ),
             ("mls_proposals", vec!["mls_proposals", "0x0008", "0x000a"]),
+            (
+                "app_components",
+                vec!["app_components", "0x8001", "0x8003", "0x8004"],
+            ),
         ] {
             assert_eq!(
                 event
@@ -353,21 +341,6 @@ mod tests {
                 &expected,
             );
         }
-        assert_eq!(
-            event
-                .tags
-                .iter()
-                .find(|candidate| candidate
-                    .first()
-                    .is_some_and(|name| name == "app_components"))
-                .unwrap(),
-            &vec![
-                "app_components".to_string(),
-                "0x8001".to_string(),
-                "0x8003".to_string(),
-                "0x8004".to_string()
-            ]
-        );
     }
 
     #[test]
@@ -558,25 +531,32 @@ mod tests {
         assert_eq!(sample_publication().to_event_at(42).unwrap().created_at, 42);
     }
 
+    fn sign(
+        unsigned: NostrTransportEvent,
+        kind: u16,
+        at: u64,
+        keys: &Keys,
+    ) -> nostr::prelude::Event {
+        let tags = unsigned
+            .tags
+            .into_iter()
+            .map(Tag::parse)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        EventBuilder::new(Kind::Custom(kind), unsigned.content)
+            .tags(tags)
+            .custom_created_at(Timestamp::from_secs(at))
+            .finalize(keys)
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn prepared_key_package_forwards_only_the_exact_signed_artifact() {
         let keys = Keys::generate();
         let mut publication = sample_publication();
         publication.account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
         let unsigned = publication.to_event_at(42).unwrap();
-        let signed = EventBuilder::new(Kind::Custom(30_443), unsigned.content.clone())
-            .tags(
-                unsigned
-                    .tags
-                    .iter()
-                    .cloned()
-                    .map(Tag::parse)
-                    .collect::<Result<Vec<_>, _>>()
-                    .unwrap(),
-            )
-            .custom_created_at(Timestamp::from_secs(42))
-            .finalize(&keys)
-            .unwrap();
+        let signed = sign(unsigned, 30_443, 42, &keys);
         let event = NostrTransportEvent::from_nostr_event(&signed).unwrap();
         let relay = Arc::new(RecordingRelay::default());
         let publisher = NostrKeyPackagePublisher::new(relay.clone()).required_acks(2);
@@ -681,22 +661,12 @@ mod tests {
         assert_eq!(tag(&unsigned, "i"), Some(sha384_ref_hex.as_str()));
         assert_eq!(tag(&unsigned, "mls_ciphersuite"), Some("0x0020"));
 
-        let signed = EventBuilder::new(
-            Kind::Custom(KIND_MARMOT_KEY_PACKAGE as u16),
-            unsigned.content.clone(),
-        )
-        .tags(
-            unsigned
-                .tags
-                .iter()
-                .cloned()
-                .map(Tag::parse)
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap(),
-        )
-        .custom_created_at(Timestamp::from_secs(1_700_000_000))
-        .finalize(&keys)
-        .unwrap();
+        let signed = sign(
+            unsigned,
+            KIND_MARMOT_KEY_PACKAGE as u16,
+            1_700_000_000,
+            &keys,
+        );
         let event = NostrTransportEvent::from_nostr_event(&signed).unwrap();
         assert!(publication.matches_prepared_event(&event).unwrap());
 
@@ -721,22 +691,12 @@ mod tests {
         pq_pub.account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
         pq_pub.app_components.push("0x8014".into());
         let pq_unsigned = pq_pub.to_event_at(1_700_000_001).unwrap();
-        let pq_signed = EventBuilder::new(
-            Kind::Custom(KIND_MARMOT_KEY_PACKAGE as u16),
-            pq_unsigned.content.clone(),
-        )
-        .tags(
-            pq_unsigned
-                .tags
-                .iter()
-                .cloned()
-                .map(Tag::parse)
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap(),
-        )
-        .custom_created_at(Timestamp::from_secs(1_700_000_001))
-        .finalize(&keys)
-        .unwrap();
+        let pq_signed = sign(
+            pq_unsigned,
+            KIND_MARMOT_KEY_PACKAGE as u16,
+            1_700_000_001,
+            &keys,
+        );
         let pq_event = NostrTransportEvent::from_nostr_event(&pq_signed).unwrap();
         assert!(pq_event.tags.iter().any(|t| {
             t.first().map(String::as_str) == Some(APP_COMPONENTS_TAG)
