@@ -324,7 +324,7 @@ message that carries the reference and fails with `HeldForBlockedAccount` while 
 `attachmentDownloadPolicy` / `setAttachmentDownloadPolicy` read/write a durable per-account
 policy. In `NativeAutomatic` mode automatic acquisition defaults on: 2 GiB retained quota, 256 MiB free-disk reserve plus
 SQLite/WAL headroom, 64 MiB automatic ciphertext ceiling, one runtime-wide acquisition at a time.
-Explicit queued downloads keep the existing 512 MiB hard limit and 15-minute transfer deadline;
+Explicit queued downloads keep the existing 900 MiB hard limit and 15-minute transfer deadline;
 bodies above the automatic cap stream through a private file sink instead of a whole-file
 array, so receiving never buffers more than the automatic cap in memory. Initial admission
 needs the disk reserve plus twice the automatic cap (64 MiB by default) free, less any saved
@@ -337,7 +337,7 @@ free disk is the only gate. A body the device cannot publish parks as `StorageBl
 the state table); an intentionally high disk reserve can pause work.
 Disable stops active automatic work and pauses automatic queues; explicit work and cached files
 remain. Re-enable preserves individual cancellations/removals. No automatic retained-byte eviction.
-Raising the cap readmits size-policy failures with remaining retry budget, never cryptographic failures. The legacy
+Raising the cap readmits automatic size-policy failures with remaining retry budget (exhausted automatic-history rows stay `RetryExhausted` until explicit Retry, and hard-ceiling or cryptographic failures stay `Failed`). The legacy
 `downloadMedia` API remains compatible and returns transient complete bytes.
 
 Regenerate Swift/Kotlin bindings and C headers with the matching library. Release/client adoption,
@@ -406,7 +406,7 @@ cancellation, retry deadlines, progress, budgets and their opaque reference.
 | State | Automatic request behavior |
 | --- | --- |
 | Not previously requested and allowed | Queues one job; `newly_queued=true`. |
-| PolicyBlocked / Paused | Blocked by policy (`policy_block_reason`: `NetworkOrCategory`, `UntrustedSender`, `UntrustedHost`, `SizeLimit`, or `Disabled`). Explicit tap (`requestExplicitAttachment`) overrides automatic category, network, sender-audience, and host-policy blocks for that attachment alone. |
+| PolicyBlocked / Paused | Blocked by automatic fetch policy (`policy_block_reason`: `NetworkOrCategory`, `UntrustedSender`, `UntrustedHost`, `SizeLimit`, or `Disabled`). Explicit tap (`requestExplicitAttachment`) overrides automatic category, network, sender-audience, host-policy, and automatic size-cap (`SizeLimit`) blocks below the 900 MiB hard ceiling without resetting retry budgets. An automatic-history size-cap (`SizeLimit`) or untrusted-host (`UntrustedHost`) block whose acquisition (4) or network (64) attempts are exhausted projects `RetryExhausted` (not `PolicyBlocked`) and is not promoted; use explicit Retry for it. |
 | Queued / downloading / RetryScheduled | Returns existing work without restarting it. |
 | Ready | Uses retained verified local bytes. |
 | PreviouslyAcquiredUnavailable | Previously published bytes are gone; no automatic reacquisition. |
@@ -459,9 +459,7 @@ parks again waits out its park streak (15 s, doubling to an hour, reset by expli
 checkpoint progress, completion and cancellation) before it is due, and explicit Retry readmits it
 immediately without inherited delay. Only storage-owned parks advance the streak. Storage parks
 refund the automatic-history claim and the network-backoff claim streak they consumed. Resource pressure before fetching can defer admission without spending an attempt. If receipt storage fails, the persisted budgets still bound
-subsequent fetches. A size-policy failure remains `PolicyBlocked` even if the budget
-is exhausted; raising the size cap does not replenish that budget, so explicit retry
-may also be needed.
+subsequent fetches. An automatic size-policy failure records the enforced automatic limit and projects `PolicyBlocked` (`SizeLimit`) while retry budget remains (even if the remote body also exceeds 900 MiB); once the automatic-history acquisition (4) or network (64) budget is exhausted, both size-cap (`SizeLimit`) and untrusted-host (`UntrustedHost`) blocks project `RetryExhausted` (`policy_block_reason: None`) instead and neither raising the size cap nor calling `requestExplicitAttachment` replenishes that budget, so explicit retry is required. An explicit download that exceeds the 900 MiB hard ceiling (or any persisted row whose recorded limit is at or above the 900 MiB hard ceiling) ends as `Failed` (`policy_block_reason: None`) and is neither promoted by `requestExplicitAttachment` nor readmitted by raising the automatic size cap.
 
 Source identity is the account store incarnation, group, original message and imeta
 index, authoritative source-event ID, epoch, exact slot descriptor and parsed

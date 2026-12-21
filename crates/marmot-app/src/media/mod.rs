@@ -1356,6 +1356,7 @@ async fn fetch_encrypted_media_blob(
     let mut last_error = None;
     let mut retryable_failure = false;
     let mut size_failure = None;
+    let mut integrity_failure = false;
     let mut terminal_failure = false;
     let expected_hash = &reference.ciphertext_sha256;
     let candidate_count = candidates.len();
@@ -1428,6 +1429,7 @@ async fn fetch_encrypted_media_blob(
                     // retry fetch from zero; a fresh hash miss stays terminal.
                     retryable_failure = true;
                 } else {
+                    integrity_failure = true;
                     terminal_failure = true;
                 }
                 record_candidate_failure(
@@ -1458,13 +1460,13 @@ async fn fetch_encrypted_media_blob(
     }
     let error =
         last_error.unwrap_or_else(|| AppError::MediaDownloadFailed("download failed".into()));
-    if terminal_failure && !retryable_failure {
+    if !retryable_failure && let Some(limit) = size_failure.filter(|_| !integrity_failure) {
+        Err(AttachmentDownloadFailure::SizeLimit(error, limit))
+    } else if terminal_failure && !retryable_failure {
         if !allow_untrusted_locators && safe_candidates(true).len() > candidate_count {
             return Err(AttachmentDownloadFailure::UntrustedHost(error));
         }
         Err(AttachmentDownloadFailure::Stop(error))
-    } else if let Some(limit) = size_failure.filter(|_| !terminal_failure && !retryable_failure) {
-        Err(AttachmentDownloadFailure::SizeLimit(error, limit))
     } else {
         Err(AttachmentDownloadFailure::Retry(error))
     }

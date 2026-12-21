@@ -2409,3 +2409,179 @@ async fn promoted_body_revocation_order(pause_first: bool) {
     );
     server.await.unwrap();
 }
+
+/// Regression for mdk#4661: `fetch_blossom_file_with_transport` reports the
+/// enforced transfer bound `limit` on `AttachmentDownloadFailure::SizeLimit`,
+/// never an untrusted `Content-Length` (even `> i64::MAX`) and never `limit + 1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_size_limit_reports_enforced_bound_not_declared_length() {
+    let (listener, reference, _) = listener_fixture(b"file size limit check").await;
+    let over_hard_ceiling = crate::MAX_FILE_MEDIA_CIPHERTEXT_BYTES + 1;
+    let huge_content_length: u64 = (i64::MAX as u64).saturating_add(1024);
+    let server = tokio::spawn(async move {
+        // 1. Explicit hard-ceiling bound with hostile Content-Length > i64::MAX.
+        {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = request_headers(&mut socket).await;
+            let _ = socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {huge_content_length}\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+        // 2. Smaller bound (64 B) with Content-Length above the 900 MiB hard ceiling.
+        {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = request_headers(&mut socket).await;
+            let _ = socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {over_hard_ceiling}\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+        // 3. Chunked stream without Content-Length that exceeds a 64 B bound.
+        {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = request_headers(&mut socket).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let chunk = vec![b'x'; 65];
+            let _ = socket
+                .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                .await;
+            let _ = socket.write_all(&chunk).await;
+            let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_, store) = client_at(dir.path(), &reference, true).await;
+    let job = claim(&store);
+    let transport = crate::media::BlossomHttpTransport::new(true);
+    let staging = dir.path().join("media-staging");
+
+    for (max_bytes, expected_limit, label) in [
+        (
+            crate::MAX_FILE_MEDIA_CIPHERTEXT_BYTES,
+            crate::MAX_FILE_MEDIA_CIPHERTEXT_BYTES,
+            "hard-ceiling Content-Length > i64::MAX",
+        ),
+        (64, 64, "small cap with Content-Length > hard ceiling"),
+        (64, 64, "chunked stream exceeding small cap"),
+    ] {
+        let context = Arc::new(resume_context(&store, &job, dir.path(), &reference));
+        let result = crate::media::fetch_blossom_file_with_transport(
+            &reference.locators[0].value,
+            &transport,
+            &staging,
+            context.ciphertext_digest,
+            max_bytes,
+            Arc::new(crate::MediaFileTransferControl::default()),
+            context,
+        )
+        .await;
+        match result {
+            Err(AttachmentDownloadFailure::SizeLimit(_, reported)) => {
+                assert_eq!(reported, expected_limit, "{label}");
+            }
+            Err(other) => {
+                panic!("expected SizeLimit(_, {expected_limit}) for {label}, got Err({other:?})")
+            }
+            Ok(_) => panic!("expected SizeLimit(_, {expected_limit}) for {label}, got Ok"),
+        }
+    }
+    server.await.unwrap();
+}
+
+/// Regression for mdk#4661: when one server serves a blob above the automatic
+/// transfer cap and a sibling server returns 404 (blob not mirrored there),
+/// `fetch_encrypted_media_blob` preserves `AttachmentDownloadFailure::SizeLimit`
+/// in both server orders instead of letting the 404 mask it as `Stop`/`Failed`.
+/// A fresh ciphertext hash mismatch still takes precedence as `Stop`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_size_limit_survives_missing_sibling_locator_in_both_orders() {
+    let cap: u64 = 64;
+    for (label, first_kind, second_kind, expect_size_limit) in [
+        ("oversized-then-404", "oversized", "missing", true),
+        ("404-then-oversized", "missing", "oversized", true),
+        ("corrupt-then-oversized", "corrupt", "oversized", false),
+        ("oversized-then-corrupt", "oversized", "corrupt", false),
+    ] {
+        let (mut reference, _) =
+            crate::media::tests::attachment_worker_fixture(b"two-server size policy check");
+        let mut listeners = Vec::new();
+        let mut servers = Vec::new();
+        for kind in [first_kind, second_kind] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let locator = loopback_locator(&listener, &reference.ciphertext_sha256, ".bin");
+            listeners.push(locator);
+            let response: Vec<u8> = match kind {
+                "missing" => {
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec()
+                }
+                "oversized" => {
+                    let body = vec![0xab; (cap + 32) as usize];
+                    let mut out = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(&body);
+                    out
+                }
+                "corrupt" => {
+                    let body = b"corrupt ciphertext";
+                    let mut out = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(body);
+                    out
+                }
+                other => panic!("unexpected fixture kind {other}"),
+            };
+            servers.push(tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = request_headers(&mut socket).await;
+                let _ = socket.write_all(&response).await;
+            }));
+        }
+        reference.locators = listeners;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, store) = client_at(dir.path(), &reference, true).await;
+        let job = claim(&store);
+        let prepared = client
+            .prepare_background_attachment_download(
+                &GroupId::new(vec![0xab; 16]),
+                reference.clone(),
+                cap,
+            )
+            .unwrap()
+            .unwrap();
+        let result = prepared
+            .run_classified(resume_context(&store, &job, dir.path(), &reference))
+            .await;
+        for server in servers {
+            server.await.unwrap();
+        }
+        match result {
+            Err(AttachmentDownloadFailure::SizeLimit(_, reported)) if expect_size_limit => {
+                assert_eq!(reported, cap, "{label}");
+            }
+            Err(AttachmentDownloadFailure::Stop(_)) if !expect_size_limit => {}
+            other => panic!("unexpected classification for {label}: {other:?}"),
+        }
+    }
+}

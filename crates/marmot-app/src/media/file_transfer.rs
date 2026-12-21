@@ -18,7 +18,7 @@ pub(crate) const FILE_TRANSFER_BUFFER_BYTES: usize = 64 * 1024;
 pub(crate) const MEDIA_AEAD_TAG_BYTES: u64 = 16;
 // Leave room below SQLite's default 1,000,000,000-byte row bound. Legacy
 // in-memory media keeps its existing, independently checked resource limits.
-pub const MAX_FILE_MEDIA_CIPHERTEXT_BYTES: u64 = 900 * 1024 * 1024;
+pub const MAX_FILE_MEDIA_CIPHERTEXT_BYTES: u64 = storage_sqlite::MAX_RETAINED_FILE_ATTACHMENT_BYTES;
 
 /// Host-local input only. Neither its path nor its bytes enter message tags.
 #[derive(Clone)]
